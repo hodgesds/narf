@@ -30,7 +30,7 @@ pub(super) const WOWLAN_PATTERNS: u8 = 0xe0;
 pub(super) const WOWLAN_CONFIGURATION: u8 = 0xe1;
 pub(super) const WOWLAN_TSC_RSC_PARAM: u8 = 0xe2;
 pub(super) const WOWLAN_KEK_KCK_MATERIAL: u8 = 0xe4;
-const SCAN_OFFLOAD_UPDATE_PROFILES_CMD: u8 = 0x6e;
+pub(super) const SCAN_OFFLOAD_UPDATE_PROFILES_CMD: u8 = 0x6e;
 pub(super) const D0I3_END_CMD: u8 = 0xed;
 /// `PROT_OFFLOAD_GROUP` notifications (`fw/api/offload.h`).
 pub(super) const PROT_OFFLOAD_GROUP: u8 = 0xb;
@@ -265,7 +265,7 @@ impl Wake {
             return Err("MVM WoWLAN trigger not advertised");
         }
         if let Some(detect) = &config.net_detect {
-            // No net-detect owner (Gen3): `WIPHY_WOWLAN_NET_DETECT` unset.
+            // No net-detect profiles: `WIPHY_WOWLAN_NET_DETECT` unset.
             if api.nd_profiles == 0
                 || detect.matches.len() > usize::from(api.nd_profiles)
                 || detect.plans.is_empty()

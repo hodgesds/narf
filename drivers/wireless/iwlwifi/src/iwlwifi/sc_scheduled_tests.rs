@@ -19,7 +19,7 @@ pub(super) struct Model {
     pub(super) live: bool,
 }
 impl Model {
-    fn new(request: SchedScanRequest, version: u8) -> Self {
+    pub(super) fn new(request: SchedScanRequest, version: u8) -> Self {
         Self {
             request,
             version,

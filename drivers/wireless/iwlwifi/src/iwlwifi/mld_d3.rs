@@ -51,8 +51,9 @@ pub(super) enum OpMode {
 /// The exact admitted Gen3 D3 surface of one parsed firmware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Api {
-    /// Shared facts: BTM offload, KEK/KCK v4 rekey offload. Net-detect is
-    /// not implemented on Gen3 (`nd_profiles` 0).
+    /// Shared facts: BTM offload, KEK/KCK v4 rekey offload, and the
+    /// net-detect match sets (8 with SCAN_OFFLOAD_UPDATE_PROFILES v3, the
+    /// only profile layout the Gen3 scheduled scan sends; else none).
     pub base: d3::D3Api,
     pub op: OpMode,
     /// `PROT_OFFLOAD_GROUP` WOWLAN_INFO notification version (3, 5 or 6).
@@ -116,7 +117,15 @@ impl Api {
             base: d3::D3Api {
                 btm: op == OpMode::Mld || api.has_capability(CAPA_OFFLOAD_BTM_SUPPORT),
                 rekey,
-                nd_profiles: 0,
+                // mvm `iwl_umac_scan_get_max_profiles` (v3: 8), mld
+                // `IWL_SCAN_MAX_PROFILES_V2` (mld_net_detect.rs).
+                nd_profiles: if api.command_version(0, d3::SCAN_OFFLOAD_UPDATE_PROFILES_CMD)
+                    == Some(3)
+                {
+                    8
+                } else {
+                    0
+                },
             },
             op,
             info,
@@ -126,10 +135,12 @@ impl Api {
 
     /// `wiphy->wowlan` as `mvm/mac80211.c::iwl_mvm_mac_setup_register` and
     /// `mld/mac80211.c::iwl_mld_hw_set_pm` register it, narrowed to the
-    /// triggers whose complete NARF path exists (§3.80); no net-detect.
+    /// triggers whose complete NARF path exists (§3.80), with net-detect
+    /// and `NL80211_FEATURE_ND_RANDOM_MAC_ADDR` (both op-modes) when the
+    /// profiles are admitted (§3.181).
     pub(super) fn support(&self) -> narf_wireless::WowlanSupport {
         narf_wireless::WowlanSupport {
-            net_detect_random_mac: false,
+            net_detect_random_mac: self.base.nd_profiles != 0,
             ..d3::support(&self.base)
         }
     }

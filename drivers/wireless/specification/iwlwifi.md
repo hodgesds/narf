@@ -7165,7 +7165,7 @@ and reopened receive epoch; the supplicant replay counter rises and
 `notify_gtk_rekey` reports it. A kept station restarts its beacon monitor;
 anything else runs the full restart and reports the disconnection.
 
-**Not covered.** Net-detect on Gen3, MLO WoWLAN (EMLSR block, MLO GTKs:
+**Not covered.** Net-detect is §3.181; MLO WoWLAN (EMLSR block, MLO GTKs:
 an MLD association takes the ordinary suspend, reported MLO keys fail
 closed), BIGTK (beacon protection is not supported; a reported BIGTK rekey
 restarts), mld fast resume without WoWLAN (`iwl_mld_no_wowlan_suspend`),
@@ -7686,6 +7686,54 @@ which the iwlwifi.ko manifest does not request. The thermal zone and
 cooling device: no KABI. Tests (unexecuted): `wireless/module-wire`
 `smoke_module_wire_rfkill_record`; `wireless/module-host`
 `smoke_module_host_rfkill_report_sets_hw_state`.
+
+### 3.181 Gen3 WoWLAN net-detect: AX210 API89 (mvm) and Bz/Sc (mld) (B26)
+
+**Linux source.** `mvm/d3.c::{iwl_mvm_netdetect_config,__iwl_mvm_suspend,iwl_mvm_d3_notif_wait,iwl_mvm_nd_match_info_handler,iwl_mvm_query_netdetect_reasons,__iwl_mvm_resume}`,
+`mvm/scan.c::iwl_umac_scan_get_max_profiles`,
+`mld/d3.c::{iwl_mld_wowlan_suspend,iwl_mld_netdetect_config,iwl_mld_wait_d3_notif,iwl_mld_netdetect_match_info_handler,iwl_mld_process_netdetect_res,iwl_mld_wowlan_resume}`,
+`mld/mac80211.c` (`WIPHY_WOWLAN_NET_DETECT`, `max_nd_match_sets =
+IWL_SCAN_MAX_PROFILES_V2`, `NL80211_FEATURE_ND_RANDOM_MAC_ADDR`). Code:
+`mld_net_detect.rs` (suspend/resume), `sc_scheduled.rs`
+(`scheduled_firmware_start`, `scheduled_channels`, `scheduled_address`,
+`abort_scheduled_scan`, shared with the scheduled scan), `mld_d3.rs`,
+`mld_wowlan_device.rs`; reuses `mvm_d3.rs` (`parse_match_info`,
+`report_net_detect`).
+
+**Advertisement.** The §3.125 D3 surface gains net-detect with 8 match sets
+when SCAN_OFFLOAD_UPDATE_PROFILES is version 3 (mvm
+`iwl_umac_scan_get_max_profiles`; mld always 8; the only profile layout the
+Gen3 scheduled scan sends), plus the ND random-address feature.
+`wowlan_net_detect_limits` is the scheduled-scan limits with that match
+count; SET_WOWLAN re-validates against them.
+
+**Suspend.** An unassociated station with `nd_config` ("if we're not
+associated, this must be netdetect"): a running scheduled scan is stopped
+(`iwl_*_scan_stop(SCHED)`), then the scheduled-scan firmware start runs
+with the request (channels from its frequencies, else every NVM channel,
+non-PSC 6 GHz removed; the random address; directed probes under the
+scheduled-scan power rules), then D3_CONFIG_CMD (mvm: 10 s minimum sleep;
+mld: zeroed) and the D3 transport (§3.124). No WOWLAN_CONFIGURATION,
+patterns or offloads are sent. Without `nd_config`, or with any station,
+MLME, P2P or reset state, the ordinary suspend runs.
+
+**Resume.** D3 exit, then WOWLAN_INFO, the wake packet when its reason is
+set, D3_END, and OFFLOAD_MATCH_INFO_NOTIF (SCAN_GROUP 0xfc): mld expects it
+(`IWL_D3_ND_MATCH_INFO`; without it the resume fails and restarts), mvm
+takes it when it came (notification-based results). The report is
+`iwl_mvm_query_netdetect_reasons` / `iwl_mld_process_netdetect_res` (§3.122
+rules: a firmware reason reports only itself, no match is a non-wireless
+wake, profile `i` is match set `n - i - 1` with the frequencies its channel
+bits select from the request's channel list). Unless D3_END requires a
+reset, mvm stops the scan (SCAN_ABORT_UMAC of the scheduled slot); in mld
+the match info ended it (`scan.status = 0`). Success keeps the idle
+station running without a restart; anything else restarts.
+
+**Not covered.** Query-based results (only without WOWLAN_INFO
+notifications), the D3 power/regulatory updates of the resume (as
+§3.125), 11-profile firmwares, iwlwifi.ko (B29). Tests (unexecuted):
+`smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match`
+(`drivers/wireless/iwlwifi/gen3/wowlan`).
 
 
 ## 4. References

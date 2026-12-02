@@ -327,7 +327,7 @@ fn smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend() -> TestResult {
         device
             .set_wowlan(Some(wake_config()))
             .map_err(|_| "Gen3 WoWLAN configuration refused")?;
-        // Net-detect is not advertised on Gen3.
+        // Net-detect is not advertised without its profiles.
         let mut detect = wake_config();
         detect.net_detect = Some(narf_wireless::NetDetectConfig {
             probe_ssids: Vec::new(),
@@ -363,4 +363,116 @@ fn smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen3/wowlan",
     smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend
+);
+
+/// The admitted API89 surface with SCAN_OFFLOAD_UPDATE_PROFILES v3
+/// (`iwl_umac_scan_get_max_profiles`: 8 match sets).
+const MVM_ND: Api = Api {
+    base: D3Api {
+        btm: true,
+        rekey: true,
+        nd_profiles: 8,
+    },
+    ..MVM
+};
+
+fn net_detect_request() -> narf_wireless::NetDetectConfig {
+    narf_wireless::NetDetectConfig {
+        probe_ssids: Vec::new(),
+        frequencies_mhz: vec![2412],
+        probe_ies: Vec::new(),
+        matches: vec![narf_wireless::NetDetectMatch {
+            ssid: b"narf".to_vec(),
+            rssi_threshold_dbm: None,
+        }],
+        plans: vec![narf_wireless::NetDetectScanPlan {
+            interval_secs: 30,
+            iterations: None,
+        }],
+        delay_secs: 0,
+        random_mac: None,
+    }
+}
+
+fn smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match() -> TestResult {
+    check(|| {
+        let guard =
+            gen3_station_tests::setup(gen3_station_tests::Case::Ty, true, None, None, Fault::None)?;
+        let device = guard.device();
+        let version = device
+            .state
+            .try_lock()
+            .ok_or("Gen3 net-detect state busy")?
+            .hardware
+            .version(1, 0xd)
+            .ok_or("Gen3 net-detect scan version absent")?
+            .0;
+        HARNESS.lock().as_mut().unwrap().1.scheduled = Some(super::scheduled_tests::Model::new(
+            net_detect_request(),
+            version,
+        ));
+        device.wowlan.model_set_capable(Some(MVM_ND));
+        require(
+            device
+                .wowlan_support()
+                .is_some_and(|s| s.net_detect_max_match_sets == 8 && s.net_detect_random_mac)
+                && device
+                    .wowlan_net_detect_limits()
+                    .is_some_and(|l| l.max_match_sets == 8 && l.max_scan_plans == 2),
+            "Gen3 net-detect not advertised with 8 match sets",
+        )?;
+        let config = narf_wireless::WowlanConfig {
+            net_detect: Some(net_detect_request()),
+            ..narf_wireless::WowlanConfig::default()
+        };
+        device
+            .set_wowlan(Some(config))
+            .map_err(|_| "Gen3 net-detect configuration refused")?;
+        let start = command_count();
+        run(device.system_suspend(), service)?.map_err(|_| "Gen3 net-detect suspend failed")?;
+        let commands: Vec<_> = HARNESS.lock().as_ref().unwrap().1.commands[start..]
+            .iter()
+            .filter(|(g, c, _)| *g == 1 && matches!(c, 0x6e | 0xd | 0xd3 | 0xe0..=0xe4 | 0xd4))
+            .map(|(_, c, body)| (*c, body.clone()))
+            .collect();
+        let order: Vec<u8> = commands.iter().map(|(c, _)| *c).collect();
+        require(
+            order == [0x6e, 0xd, 0xd3]
+                && commands[2].1 == d3::d3_config()
+                && device.wowlan.in_d3()
+                && device.suspended.load(Ordering::Acquire),
+            "net-detect suspend is not profiles, scan, D3_CONFIG then D3",
+        )?;
+        // Resume: no wake reason, profile 0 matched on the request's
+        // first channel.
+        let mut matched = vec![0; 24 + 8 * 18];
+        matched[0] = 1;
+        matched[24 + 11] = 1;
+        HARNESS
+            .lock()
+            .as_mut()
+            .unwrap()
+            .1
+            .firmware
+            .inject(0xfc, 6, 0x8000, &matched);
+        resume_notifications(&info(3, 0, 0, 0), None, None);
+        let start = command_count();
+        run(device.system_resume(), service)?.map_err(|_| "Gen3 net-detect resume failed")?;
+        let stopped = HARNESS.lock().as_ref().unwrap().1.commands[start..]
+            .iter()
+            .any(|(g, c, _)| (*g, *c) == (1, 0xe));
+        require(
+            stopped && !device.wowlan.in_d3() && !device.suspended.load(Ordering::Acquire),
+            "net-detect resume did not stop the scan and keep the idle station",
+        )?;
+        require(
+            device.wowlan_wakeup().and_then(|report| report.net_detect)
+                == Some(vec![(b"narf".to_vec(), vec![2412])]),
+            "net-detect match not reported with its frequency",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen3/wowlan",
+    smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match
 );

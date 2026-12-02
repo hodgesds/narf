@@ -21,6 +21,8 @@ pub(super) struct Host {
     /// `fw_status.in_d3`): nothing touches the transport.
     in_d3: AtomicBool,
     handoff: IrqSafeSpinLock<Option<Handoff>>,
+    /// The net-detect scan firmware runs in D3 (mld_net_detect.rs).
+    net_detect: IrqSafeSpinLock<Option<Box<net_detect::NetDetect>>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup`.
     wakeup: IrqSafeSpinLock<Option<mvm_d3::WakeReport>>,
 }
@@ -36,6 +38,7 @@ impl Host {
             rekey: IrqSafeSpinLock::new(None),
             in_d3: AtomicBool::new(false),
             handoff: IrqSafeSpinLock::new(None),
+            net_detect: IrqSafeSpinLock::new(None),
             wakeup: IrqSafeSpinLock::new(None),
         })
     }
@@ -131,7 +134,8 @@ impl Device {
 
     /// `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN configuration.
     /// `Ok(false)`: `__iwl_mvm_suspend`/`iwl_mld_wowlan_suspend` return 1
-    /// (no associated station, or net-detect, which Gen3 does not
+    /// (no associated station and no net-detect configuration; an
+    /// unassociated station with `nd_config` runs mld_net_detect.rs
     /// implement), so the ordinary suspend runs. `Err`: D3 entry failed;
     /// Linux's negative return aborts the system suspend and the station is
     /// lost (the transport repair runs).
@@ -148,8 +152,17 @@ impl Device {
         else {
             return Ok(false);
         };
-        if self.current_iftype() != 2 || !self.link_up() {
+        if self.current_iftype() != 2 {
             return Ok(false);
+        }
+        if !self.link_up() {
+            // "if we're not associated, this must be netdetect".
+            return match wake.net_detect.take() {
+                Some(request) => {
+                    crate::future_heap::build(|| self.net_detect_suspend(&api, *request)).await
+                }
+                None => Ok(false),
+            };
         }
         wake.addresses = mvm_d3::HostAddresses::of_interface(self.name());
         let external = self
@@ -211,6 +224,10 @@ impl Device {
         if !self.wowlan.in_d3.load(Ordering::Acquire) {
             return false;
         }
+        let detect = self.wowlan.net_detect.lock().take();
+        if let Some(detect) = detect {
+            return crate::future_heap::build(|| self.net_detect_resume(detect)).await;
+        }
         let handoff = self.wowlan.handoff.lock().take();
         let api = self.wowlan.capable();
         let mut state = self.state.lock().await;
@@ -250,3 +267,6 @@ impl Device {
         true
     }
 }
+
+#[path = "mld_net_detect.rs"]
+mod net_detect;

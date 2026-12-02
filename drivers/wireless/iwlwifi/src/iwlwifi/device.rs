@@ -2987,6 +2987,9 @@ impl WirelessNetIface for Device {
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
         self.wowlan_support_gen3()
     }
+    fn wowlan_net_detect_limits(&self) -> Option<narf_wireless::SchedScanSupport> {
+        self.net_detect_limits_gen3()
+    }
     fn supports_gtk_rekey_offload(&self) -> bool {
         self.rekey_offload_gen3()
     }

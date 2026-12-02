@@ -4,6 +4,7 @@ use super::*;
 use narf_wireless::ap_control::{RadioControlAuthority, RadioEventAuthority};
 use narf_wireless::SchedScanRequest;
 
+use super::super::native_band::{Band, Channel};
 use super::super::scheduled_wire as wire;
 
 pub(super) struct Owner {
@@ -212,49 +213,8 @@ impl Device {
             // new firmware merely because the interface name stayed equal.
             authority.check_for(self).map_err(|_| 1)?;
         }
-        use super::super::native_band::{Band, Channel};
-        let supported: Vec<_> = self
-            .channels
-            .iter()
-            .filter_map(|&ch| Channel::legacy(ch))
-            .chain(self.six_channels.iter().copied())
-            .collect();
-        let mut channels = if request.frequencies_mhz.is_empty() {
-            supported.clone()
-        } else {
-            let mut channels = Vec::new();
-            for &frequency in &request.frequencies_mhz {
-                let channel = supported
-                    .iter()
-                    .copied()
-                    .find(|ch| ch.frequency() == frequency)
-                    .ok_or(22)?;
-                if !channels.contains(&channel) {
-                    channels.push(channel);
-                }
-            }
-            channels
-        };
-        // Linux removes non-PSC6GHz from periodic scans and transmits no
-        // probes on the surviving6GHz entries. Geometry grants no RF right.
-        channels.retain(|ch| ch.band != Band::Six || ch.number % 16 == 5);
-        if channels.is_empty() {
-            return Err(22);
-        }
-        let local = if let Some(random) = &request.random_mac {
-            let mut bytes = [0; 6];
-            narf_crypto::try_fill_random_bytes(&mut bytes).map_err(|_| 5)?;
-            bytes[0] = (bytes[0] | 2) & !1;
-            for (i, byte) in bytes.iter_mut().enumerate() {
-                *byte = (*byte & !random.mask[i]) | (random.addr[i] & random.mask[i]);
-            }
-            if bytes[0] & 1 != 0 || bytes == [0; 6] {
-                return Err(22);
-            }
-            bytes
-        } else {
-            self.mac
-        };
+        let channels = self.scheduled_channels(&request)?;
+        let local = self.scheduled_address(&request)?;
         // Pure structural preflight precedes the first native mutation.
         let profile = wire::profiles(&request.matches).map_err(|_| 22)?;
         let version = state.hardware.version(1, 0xd).ok_or(95)?.0;
@@ -290,92 +250,16 @@ impl Device {
         state.needs_reset = true;
         state.stop_completed = false;
         let result = {
-            let native = async {
-                let hw = &mut state.hardware;
-                if let (Some(home), Some(scan)) = (&home, &scan) {
-                    let fence = self.policy.bind(home.clone())?;
-                    hw.install_rf_policy(super::super::mld_policy::Authority::StationAndScan {
-                        home: fence,
-                        scan: scan.clone(),
-                    })?;
-                } else {
-                    hw.clear_rf_policy();
-                }
-                let mut permitted = alloc::vec![false;channels.len()];
-                let mut phy = self.phy;
-                if !request.probe_ssids.is_empty() {
-                    if let Ok(domain) = self.policy.snapshot() {
-                        if !associated {
-                            hw.install_rf_policy(
-                                super::super::mld_policy::Authority::Transaction(
-                                    self.policy.transaction(&domain)?,
-                                ),
-                            )?;
-                        }
-                        let mcc =
-                            super::super::connection::regulatory_channels_in_domain(hw, &domain)
-                                .await?;
-                        if let Some(home) = &home {
-                            // A correlated response updates current facts for every
-                            // old home capture, preserving its original geometry.
-                            home.refresh_mcc(&domain, mcc.clone())?;
-                        }
-                        let powers: Vec<_> = channels
-                            .iter()
-                            .map(|&channel| {
-                                if channel.band == Band::Six {
-                                    None
-                                } else {
-                                    super::super::connection::channel_power(
-                                        &domain,
-                                        channel.number,
-                                        &mcc.channels,
-                                        true,
-                                    )
-                                }
-                            })
-                            .collect();
-                        if let Some(power) = powers.iter().flatten().min() {
-                            // SET_DEVICE is a lasting additional global bound.
-                            // Never loosen the existing serving-link ceiling.
-                            let power = home
-                                .as_ref()
-                                .map_or(*power, |home| (*power).min(home.power()));
-                            hw.ensure_platform_power().await?;
-                            let mut body = station_api::tx_power(
-                                hw.version(1, 0x9f)
-                                    .ok_or("scheduled TX power version absent")?
-                                    .0,
-                                power,
-                            )?;
-                            body[0] = 1;
-                            let receipt = hw.command(1, 0x9f, &body).await?;
-                            if !receipt.payload.is_empty() {
-                                return Err("scheduled global power receipt ambiguous");
-                            }
-                        }
-                        permitted = powers.iter().map(Option::is_some).collect();
-                        phy.he &= mcc.he_allowed;
-                    }
-                }
-                let mut body =
-                    wire::request_channels(version, &channels, &permitted, local, phy, &request)?;
-                if associated {
-                    // scan.h GENERAL_PARAMS_API_VER_12: link0 is our actual
-                    // single serving link; WILD timing for the current low-load
-                    // owner, with no additional host PHY or channel switch.
-                    body[11] = 0;
-                    body[20..24].copy_from_slice(&120u32.to_le_bytes());
-                    body[28..32].copy_from_slice(&30u32.to_le_bytes());
-                }
-                discard_notifications(hw, associated);
-                // Linux MLD sends this fixed API3 layout. The narrow ID is
-                // normalized to LONG_GROUP by the HostCommand owner; actual
-                // Sc metadata reports command3 in that normalized group.
-                hw.command(0, 0x6e, &profile).await?;
-                hw.command(1, 0xd, &body).await?;
-                Ok::<(), &'static str>(())
-            };
+            let hw = &mut state.hardware;
+            let native = self.scheduled_firmware_start(
+                hw,
+                &channels,
+                &request,
+                local,
+                &profile,
+                version,
+                home.as_ref().zip(scan.as_ref()),
+            );
             let mut native = Box::pin(native);
             poll_fn(|cx| {
                 if cancel.load(Ordering::Acquire)
@@ -404,6 +288,162 @@ impl Device {
         });
         state.needs_reset = false;
         Ok(())
+    }
+
+    /// The firmware start of a scheduled scan, also the WoWLAN net-detect
+    /// scan (`iwl_mvm_sched_scan_start` / `iwl_mld_sched_scan_start` with
+    /// `IWL_*_SCAN_NETDETECT`: the same commands): the RF policy, MCC and
+    /// probe power for directed probes, then SCAN_OFFLOAD_UPDATE_PROFILES
+    /// and SCAN_REQ_UMAC. `home` is the serving link of an associated MLD
+    /// station and its scan authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn scheduled_firmware_start(
+        &self,
+        hw: &mut Hardware,
+        channels: &[Channel],
+        request: &SchedScanRequest,
+        local: [u8; 6],
+        profile: &[u8],
+        version: u8,
+        home: Option<(
+            &super::super::mld_policy::Program,
+            &super::super::mld_policy::ScanAuthority,
+        )>,
+    ) -> Result<(), &'static str> {
+        let associated = home.is_some();
+        if let Some((home, scan)) = home {
+            let fence = self.policy.bind(home.clone())?;
+            hw.install_rf_policy(super::super::mld_policy::Authority::StationAndScan {
+                home: fence,
+                scan: scan.clone(),
+            })?;
+        } else {
+            hw.clear_rf_policy();
+        }
+        let mut permitted = alloc::vec![false;channels.len()];
+        let mut phy = self.phy;
+        if !request.probe_ssids.is_empty() {
+            if let Ok(domain) = self.policy.snapshot() {
+                if !associated {
+                    hw.install_rf_policy(super::super::mld_policy::Authority::Transaction(
+                        self.policy.transaction(&domain)?,
+                    ))?;
+                }
+                let mcc =
+                    super::super::connection::regulatory_channels_in_domain(hw, &domain).await?;
+                if let Some((home, _)) = home {
+                    // A correlated response updates current facts for every
+                    // old home capture, preserving its original geometry.
+                    home.refresh_mcc(&domain, mcc.clone())?;
+                }
+                let powers: Vec<_> = channels
+                    .iter()
+                    .map(|&channel| {
+                        if channel.band == Band::Six {
+                            None
+                        } else {
+                            super::super::connection::channel_power(
+                                &domain,
+                                channel.number,
+                                &mcc.channels,
+                                true,
+                            )
+                        }
+                    })
+                    .collect();
+                if let Some(power) = powers.iter().flatten().min() {
+                    // SET_DEVICE is a lasting additional global bound.
+                    // Never loosen the existing serving-link ceiling.
+                    let power = home.map_or(*power, |(home, _)| (*power).min(home.power()));
+                    hw.ensure_platform_power().await?;
+                    let mut body = station_api::tx_power(
+                        hw.version(1, 0x9f)
+                            .ok_or("scheduled TX power version absent")?
+                            .0,
+                        power,
+                    )?;
+                    body[0] = 1;
+                    let receipt = hw.command(1, 0x9f, &body).await?;
+                    if !receipt.payload.is_empty() {
+                        return Err("scheduled global power receipt ambiguous");
+                    }
+                }
+                permitted = powers.iter().map(Option::is_some).collect();
+                phy.he &= mcc.he_allowed;
+            }
+        }
+        let mut body =
+            wire::request_channels(version, &channels, &permitted, local, phy, &request)?;
+        if associated {
+            // scan.h GENERAL_PARAMS_API_VER_12: link0 is our actual
+            // single serving link; WILD timing for the current low-load
+            // owner, with no additional host PHY or channel switch.
+            body[11] = 0;
+            body[20..24].copy_from_slice(&120u32.to_le_bytes());
+            body[28..32].copy_from_slice(&30u32.to_le_bytes());
+        }
+        discard_notifications(hw, associated);
+        // Linux MLD sends this fixed API3 layout. The narrow ID is
+        // normalized to LONG_GROUP by the HostCommand owner; actual
+        // Sc metadata reports command3 in that normalized group.
+        hw.command(0, 0x6e, &profile).await?;
+        hw.command(1, 0xd, &body).await?;
+        Ok(())
+    }
+
+    /// The scan channels of a scheduled request: its frequencies, else
+    /// every NVM channel; non-PSC 6 GHz entries are removed as Linux does.
+    pub(super) fn scheduled_channels(
+        &self,
+        request: &SchedScanRequest,
+    ) -> Result<Vec<Channel>, i32> {
+        let supported: Vec<_> = self
+            .channels
+            .iter()
+            .filter_map(|&ch| Channel::legacy(ch))
+            .chain(self.six_channels.iter().copied())
+            .collect();
+        let mut channels = if request.frequencies_mhz.is_empty() {
+            supported.clone()
+        } else {
+            let mut channels = Vec::new();
+            for &frequency in &request.frequencies_mhz {
+                let channel = supported
+                    .iter()
+                    .copied()
+                    .find(|ch| ch.frequency() == frequency)
+                    .ok_or(22)?;
+                if !channels.contains(&channel) {
+                    channels.push(channel);
+                }
+            }
+            channels
+        };
+        // Linux removes non-PSC6GHz from periodic scans and transmits no
+        // probes on the surviving6GHz entries. Geometry grants no RF right.
+        channels.retain(|ch| ch.band != Band::Six || ch.number % 16 == 5);
+        if channels.is_empty() {
+            return Err(22);
+        }
+        Ok(channels)
+    }
+
+    /// The probe source address: the request's random address under its
+    /// mask (`get_random_mask_addr`), else the station's.
+    pub(super) fn scheduled_address(&self, request: &SchedScanRequest) -> Result<[u8; 6], i32> {
+        let Some(random) = &request.random_mac else {
+            return Ok(self.mac);
+        };
+        let mut bytes = [0; 6];
+        narf_crypto::try_fill_random_bytes(&mut bytes).map_err(|_| 5)?;
+        bytes[0] = (bytes[0] | 2) & !1;
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (*byte & !random.mask[i]) | (random.addr[i] & random.mask[i]);
+        }
+        if bytes[0] & 1 != 0 || bytes == [0; 6] {
+            return Err(22);
+        }
+        Ok(bytes)
     }
 
     /// Forced transport retirement must close copied passive results too:
@@ -439,32 +479,7 @@ impl Device {
         }
         let result = async {
             restored?;
-            let mut abort = [0; 8];
-            abort[..4].copy_from_slice(&wire::UID.to_le_bytes());
-            let reply = state.hardware.command(1, 0xe, &abort).await?;
-            if !wire::aborted_reply(&reply.payload)? {
-                let deadline = narf_time::Deadline::after_ms(2000);
-                loop {
-                    let activity = state.hardware.activity();
-                    state.hardware.poll()?;
-                    if let Some(index) = state.hardware.notifications.iter().position(|p| {
-                        p.header.group_id == 0
-                            && p.header.cmd == 0xf
-                            && p.payload.get(..4) == Some(wire::UID.to_le_bytes().as_slice())
-                    }) {
-                        wire::complete(
-                            &state.hardware.notifications.remove(index).unwrap().payload,
-                        )?;
-                        break;
-                    }
-                    if deadline.expired() {
-                        return Err("scheduled abort terminal UID timed out");
-                    }
-                    activity.await;
-                }
-            }
-            discard_notifications(&mut state.hardware, owner.associated);
-            Ok(())
+            abort_scheduled_scan(&mut state.hardware, owner.associated).await
         }
         .await;
         // A queued result retains an epoch, not permission after retirement.
@@ -673,6 +688,38 @@ impl Device {
             let _ = device.retire_scheduled(&mut state).await;
         }));
     }
+}
+
+/// SCAN_ABORT_UMAC of the scheduled slot and its terminal UID
+/// (`iwl_umac_scan_stop`), as `iwl_mvm_scan_stop(SCHED | NETDETECT)`.
+pub(super) async fn abort_scheduled_scan(
+    hw: &mut Hardware,
+    associated: bool,
+) -> Result<(), &'static str> {
+    let mut abort = [0; 8];
+    abort[..4].copy_from_slice(&wire::UID.to_le_bytes());
+    let reply = hw.command(1, 0xe, &abort).await?;
+    if !wire::aborted_reply(&reply.payload)? {
+        let deadline = narf_time::Deadline::after_ms(2000);
+        loop {
+            let activity = hw.activity();
+            hw.poll()?;
+            if let Some(index) = hw.notifications.iter().position(|p| {
+                p.header.group_id == 0
+                    && p.header.cmd == 0xf
+                    && p.payload.get(..4) == Some(wire::UID.to_le_bytes().as_slice())
+            }) {
+                wire::complete(&hw.notifications.remove(index).unwrap().payload)?;
+                break;
+            }
+            if deadline.expired() {
+                return Err("scheduled abort terminal UID timed out");
+            }
+            activity.await;
+        }
+    }
+    discard_notifications(hw, associated);
+    Ok(())
 }
 
 fn discard_notifications(hw: &mut Hardware, associated: bool) {
