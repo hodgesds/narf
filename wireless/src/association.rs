@@ -1596,6 +1596,27 @@ impl JoinPlan {
             && bytes[10..16] == self.peer
             && bytes[16..22] == self.peer
     }
+    /// Userspace MLME (`NL80211_CMD_AUTHENTICATE`, mac80211
+    /// `ieee80211_mgd_auth`/`ieee80211_mark_sta_auth`): the owner sent
+    /// userspace's own authentication frames (Open System, SAE commit and
+    /// confirm, FT) and userspace completed that exchange, so the plan runs
+    /// no authentication of its own and goes straight to association,
+    /// returning the request. Only an Open or `External` plan takes it; the
+    /// in-driver PSK and SAE owners (`Wpa2Psk`, `Wpa3Sae`) keep their own
+    /// authentication. A multi-link plan is refused (no MLO MLME).
+    pub fn authenticated_externally(&mut self) -> Result<&[u8], Error> {
+        if !matches!(self.security, SecurityMode::Open | SecurityMode::External { .. })
+            || self.sae.is_some()
+            || self.mld.is_some()
+        {
+            return Err(Error::UnsupportedSecurity);
+        }
+        if self.phase != Phase::Prepared {
+            return Err(Error::Busy);
+        }
+        self.phase = Phase::AwaitAssociation;
+        Ok(&self.assoc)
+    }
     /// Ignore other peers/subtypes; a matching rejection is terminal.
     pub fn authentication_response(&mut self, bytes: &[u8]) -> Result<Option<&[u8]>, Error> {
         // An SAE plan takes Open System authentication only for a cached

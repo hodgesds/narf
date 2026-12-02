@@ -713,7 +713,12 @@ takes its suites from `JoinOptions::ciphers` and `pmf()` from `mfp`
 (`NL80211_ATTR_USE_MFP`); `append_sme_ies` (`SmeRsna::External`) admits at
 most one supplicant RSNE, its RSNXE and FT MDE/FTE/TIE, or a WPA (TKIP)
 vendor element, or no security element (WEP), and transmits them as
-given; the response RSNE is the supplicant's to validate. Fragmented responses (including a final fragment with nonzero
+given; the response RSNE is the supplicant's to validate.
+`JoinPlan::authenticated_externally` serves userspace MLME
+(`ieee80211_mgd_auth`): an Open or `External` plan whose owner ran
+userspace's own authentication frames (Open System, SAE, FT) skips its
+authentication and returns the association request; the in-driver PSK/SAE
+plans and multi-link plans refuse it (`UnsupportedSecurity`). Fragmented responses (including a final fragment with nonzero
 SequenceControl fragment number) leave the phase unchanged.
 `mgmt_defrag::Reassembler` is the admission path for them: it reassembles
 unprotected unicast management MPDUs per IEEE802.11-2020 10.6/10.7 with

@@ -179,3 +179,52 @@ kernel_test_in!(
     "wireless/association",
     smoke_shared_join_external_wep_and_wpa
 );
+
+/// Userspace MLME: an externally authenticated plan (Open or External)
+/// skips its own authentication and returns the association request; the
+/// in-driver PSK/SAE plans keep theirs, and the phase is enforced.
+fn smoke_shared_join_external_authentication() -> TestResult {
+    let mode = SecurityMode::External { mfp: false };
+    let Ok(mut plan) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", mode) else {
+        return TestResult::Fail("external plan refused");
+    };
+    let station = rsne(8, true);
+    let mut elements = vec![48, station.len() as u8];
+    elements.extend_from_slice(&station);
+    if plan.append_sme_ies(&elements).is_err() {
+        return TestResult::Fail("supplicant SAE RSNE refused");
+    }
+    let Ok(assoc) = plan.authenticated_externally().map(<[u8]>::to_vec) else {
+        return TestResult::Fail("external authentication refused");
+    };
+    if assoc.first() != Some(&0x00)
+        || !assoc.windows(elements.len()).any(|w| w == elements.as_slice())
+        || plan.phase() != Phase::AwaitAssociation
+    {
+        return TestResult::Fail("association request after external authentication");
+    }
+    if plan.authenticated_externally().is_ok() || plan.start_authentication().is_ok() {
+        return TestResult::Fail("external authentication outside the prepared phase");
+    }
+    let Ok(mut psk) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", SecurityMode::Wpa2Psk)
+    else {
+        return TestResult::Fail("PSK plan refused");
+    };
+    if psk.authenticated_externally() != Err(Error::UnsupportedSecurity) {
+        return TestResult::Fail("in-driver PSK plan skipped its authentication");
+    }
+    let mut open = protected_bss();
+    open.capability = 1;
+    open.information_elements.truncate(12);
+    let Ok(mut open) = JoinPlan::prepare(&open, OWN, b"narf", SecurityMode::Open) else {
+        return TestResult::Fail("open plan refused");
+    };
+    if open.authenticated_externally().is_err() {
+        return TestResult::Fail("open plan refused external authentication");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/association",
+    smoke_shared_join_external_authentication
+);
