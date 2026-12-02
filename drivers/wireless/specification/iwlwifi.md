@@ -6892,6 +6892,33 @@ Tests (unexecuted): `smoke_iwl_d3_ax210_doorbell_suspend_and_resume`,
 `smoke_iwl_d3_handshake_errors_fail_the_transport`
 (`drivers/wireless/iwlwifi/d3`).
 
+### 3.130 CSME/AMT link sharing: MEI host stack (B24)
+
+Linux `drivers/misc/mei/` (hw-me.c, hbm.c, client.c, bus.c, init.c). The
+HECI driver predates this work (`narf-drivers-platform` `mei.rs`: link
+reset, HBM 2.2, enumeration, connect, flow control, framed send/receive,
+GSC proxy and HDCP clients). Added for iwlmei: the capability message
+between start and enumeration from HBM 2.2 on (client DMA requested; VT and
+GSC headers are never requested because NARF refuses extended headers),
+`MEI_HBM_CLIENT_DMA_MAP/UNMAP` on a linked, unconnected host client
+(`cl_link` / `cl_dma_map` / `cl_connect_linked` / `cl_dma_unmap`, with
+`mei_cldev_disable` keeping a mapped client linked),
+`mei_cldev_recv_nonblock`, an MSI vector whose handler acknowledges `H_IS`
+and wakes async waiters (`wait_event`; without MSI the Linux polling
+cadence 100..500 ms), and an MEI client bus (`mei_bus.rs`: drivers bind
+by UUID, removed before suspend, re-probed after resume). New IDs: CMP-V
+`a3ba` (PCH12) and NVL-H `d370` (PCH15). x86_64 only (`cfg(target_arch)`
+on the module, as before).
+
+- **Not covered.** Nova Lake S `6e68` (needs `MEI_ME_PCH22_IOE_CFG`'s
+  quirk). The display 9-11 PCHs (Ice Lake `34e0`, Jasper Lake `4de0`, ...)
+  stay claimed only under `narf.intel.hdcp=1`, so AX201-on-Ice-Lake CSME
+  sharing needs that option. Synchronous client waits still poll; the
+  GSC proxy and HDCP clients keep their direct bind calls. Suspend removes
+  the client drivers with the link still enabled (Linux marks it powering
+  down first). D0i3 is not used.
+
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

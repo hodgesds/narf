@@ -60,6 +60,10 @@ pub mod lid;
 /// that only appear on Intel PCHs.
 #[cfg(target_arch = "x86_64")]
 pub mod mei;
+/// MEI client bus (`bus.c`): client drivers bind to firmware clients
+/// by UUID.
+#[cfg(target_arch = "x86_64")]
+pub mod mei_bus;
 /// MEI GSC proxy client: the CSME end of the Intel GSC proxy, handed
 /// to the display driver through `narf_drivers::gsc_proxy`.
 #[cfg(target_arch = "x86_64")]

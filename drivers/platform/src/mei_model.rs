@@ -40,6 +40,14 @@ use crate::mei::{
     MEI_CLIENT_PROPERTIES_LEN, MEI_FLOW_CONTROL_CMD, MEI_HBMS_CLIENT_NOT_FOUND, MEI_HBMS_SUCCESS,
     MEI_MSG_MAX_PAYLOAD, ME_RDY_HRA, REG_H_CB_WW, REG_H_CSR, REG_ME_CB_RW, REG_ME_CSR_HA,
 };
+use crate::mei::{
+    HBM_CAP_CD, HBM_CAP_GSC, HBM_CAP_VT, MEI_HBM_CAPABILITIES_REQ_CMD,
+    MEI_HBM_CAPABILITIES_RES_CMD, MEI_HBM_CLIENT_DMA_MAP_REQ_CMD, MEI_HBM_CLIENT_DMA_MAP_RES_CMD,
+    MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD, MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD,
+};
+
+/// One client DMA buffer firmware holds: (buffer id, bus address, size).
+pub type ModelDmaMap = (u8, u64, u32);
 
 /// How a firmware client answers a complete host message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +136,13 @@ struct State {
     props_addr_skew: u8,
     /// Firmware's highest HBM version (major, minor).
     fw_hbm: (u8, u8),
+    /// Capabilities firmware grants out of those requested.
+    caps_grant: u8,
+    /// Largest client DMA buffer firmware accepts (status 1 above).
+    dma_max: u32,
+    /// Ignore client DMA map / unmap requests.
+    ignore_dma: bool,
+    dma_maps: Vec<ModelDmaMap>,
     clients: Vec<ModelClient>,
     enum_only: Vec<u8>,
     conns: Vec<Conn>,
@@ -175,6 +190,7 @@ impl State {
 
     fn reset(&mut self) {
         self.resets += 1;
+        self.dma_maps.clear();
         self.h_bits = H_RST;
         self.hbuf.clear();
         self.h_wp = 0;
@@ -321,6 +337,32 @@ impl State {
                 self.deliver(me, host);
             }
             HOST_STOP_REQ_CMD => self.push_hbm(&[HOST_STOP_RES_CMD, 0, 0, 0]),
+            MEI_HBM_CAPABILITIES_REQ_CMD => {
+                let granted = arg(1) & self.caps_grant;
+                self.push_hbm(&[MEI_HBM_CAPABILITIES_RES_CMD, granted, 0, 0]);
+            }
+            MEI_HBM_CLIENT_DMA_MAP_REQ_CMD if !self.ignore_dma => {
+                let word =
+                    |k: usize| u32::from_le_bytes([arg(k), arg(k + 1), arg(k + 2), arg(k + 3)]);
+                let (id, addr, size) = (
+                    arg(1),
+                    u64::from(word(4)) | (u64::from(word(8)) << 32),
+                    word(12),
+                );
+                let taken = self.dma_maps.iter().any(|m| m.0 == id);
+                let status = u8::from(taken || size > self.dma_max || id == 0);
+                if status == 0 {
+                    self.dma_maps.push((id, addr, size));
+                }
+                self.push_hbm(&[MEI_HBM_CLIENT_DMA_MAP_RES_CMD, status]);
+            }
+            MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD if !self.ignore_dma => {
+                let id = arg(2);
+                let before = self.dma_maps.len();
+                self.dma_maps.retain(|m| m.0 != id);
+                let status = u8::from(self.dma_maps.len() == before);
+                self.push_hbm(&[MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD, status]);
+            }
             _ => {}
         }
     }
@@ -425,6 +467,10 @@ impl HeciModel {
                 ignore_disconnect: false,
                 props_addr_skew: 0,
                 fw_hbm: (HBM_MAJOR_VERSION, HBM_MINOR_VERSION),
+                caps_grant: HBM_CAP_VT | HBM_CAP_GSC | HBM_CAP_CD,
+                dma_max: u32::MAX,
+                ignore_dma: false,
+                dma_maps: Vec::new(),
                 clients,
                 enum_only: Vec::new(),
                 conns: Vec::new(),
@@ -532,6 +578,27 @@ impl HeciModel {
     /// answered `host_version_supported = 0`.
     pub fn set_fw_hbm_version(&self, major: u8, minor: u8) {
         self.st.lock().fw_hbm = (major, minor);
+    }
+
+    /// Capabilities granted out of those a `MEI_HBM_CAPABILITIES_REQ_CMD`
+    /// asks for (default: all).
+    pub fn set_caps_grant(&self, caps: u8) {
+        self.st.lock().caps_grant = caps;
+    }
+
+    /// Refuse client DMA buffers larger than `bytes`.
+    pub fn set_dma_max(&self, bytes: u32) {
+        self.st.lock().dma_max = bytes;
+    }
+
+    /// Leave client DMA map / unmap requests unanswered.
+    pub fn set_ignore_dma(&self, on: bool) {
+        self.st.lock().ignore_dma = on;
+    }
+
+    /// The client DMA buffers firmware currently holds.
+    pub fn dma_maps(&self) -> Vec<ModelDmaMap> {
+        self.st.lock().dma_maps.clone()
     }
 
     /// Set `addr` in the enumeration bitmap without a client behind it
