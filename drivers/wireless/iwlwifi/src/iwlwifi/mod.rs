@@ -126,6 +126,12 @@ mod mld_power;
 mod mld_regulatory;
 mod mld_start;
 pub mod mlme;
+#[cfg(feature = "builtin")]
+mod monitor_rx;
+#[cfg(feature = "builtin")]
+mod monitor_session;
+#[cfg(feature = "builtin")]
+mod monitor_wire;
 mod mvm_boot;
 mod mvm_d3;
 #[cfg(feature = "builtin")]

@@ -19,6 +19,10 @@ pub struct Local {
     /// Raw, valid 5GHz NVM_CHANNEL_160MHZ facts in station_api's channel
     /// order. A SKU bit or later MCC response cannot create these facts.
     pub(super) width160_channels: u64,
+    /// Raw valid NVM_CHANNEL_40MHZ / NVM_CHANNEL_80MHZ facts (bits 9/10) in
+    /// station_api's channel order, for cfg80211_chandef_usable checks.
+    pub(super) width40_channels: u64,
+    pub(super) width80_channels: u64,
     /// Actual complete native rate-consumer namespace, selected after NVM
     /// parsing from the retained firmware metadata (zero means not proved).
     pub(super) native_rates: u8,
@@ -40,6 +44,8 @@ impl Local {
             tx_streams: tx.count_ones().min(limit) as u8,
             rx_streams: rx.count_ones().min(limit) as u8,
             width160_channels: 0,
+            width40_channels: 0,
+            width80_channels: 0,
             native_rates: 0,
             six_channels: [0; 3],
             six_widths: [0; 3],
@@ -60,6 +66,17 @@ impl Local {
                     0
                 }
             });
+        let legacy = |bit: u32| {
+            flags
+                .iter()
+                .take(51)
+                .enumerate()
+                .fold(0u64, |mask, (i, flags)| {
+                    mask | u64::from(flags & (1 | (1 << bit)) == (1 | (1 << bit))) << i
+                })
+        };
+        self.width40_channels = legacy(9);
+        self.width80_channels = legacy(10);
         for (index, &flags) in flags.iter().skip(51).take(64).enumerate() {
             if flags & 1 != 0 {
                 self.six_channels[0] |= 1 << index;

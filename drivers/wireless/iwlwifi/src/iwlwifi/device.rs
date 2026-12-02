@@ -36,6 +36,7 @@ pub struct Device {
     go_capable: bool,
     ap_host: ap::Host,
     p2p: p2p::Host,
+    monitor: monitor::Host,
     state: Mutex<State>,
     control: Mutex<Option<Work>>,
     publication: AtomicBool,
@@ -95,6 +96,7 @@ struct State {
     connection: Option<Connection>,
     ap: Option<super::ap_session::Session>,
     ap_probes: VecDeque<Vec<u8>>,
+    monitor: Option<super::monitor_session::Session>,
     needs_reset: bool,
     stop_completed: bool,
     producer: Option<Producer<Frame, RX_RING_N>>,
@@ -275,6 +277,7 @@ impl Device {
         let irq_vector = hardware.irq_vector();
         let source = hardware.source_fence()?;
         let ap_capable = super::ap_session::supported(&hardware);
+        let monitor_capable = Self::monitor_capable(&hardware);
         let go_capable = ap_capable
             && matches!(
                 hardware.version(3, 0xfc).map(|version| version.1),
@@ -292,6 +295,7 @@ impl Device {
             go_capable,
             ap_host: ap::Host::new(),
             p2p: p2p::Host::new(),
+            monitor: monitor::Host::new(monitor_capable),
             state: Mutex::new(State {
                 hardware,
                 scan_uid: 0,
@@ -301,6 +305,7 @@ impl Device {
                 connection: None,
                 ap: None,
                 ap_probes: VecDeque::new(),
+                monitor: None,
                 needs_reset: false,
                 stop_completed: false,
                 producer: None,
@@ -360,6 +365,7 @@ impl Device {
         state.stop_completed = false;
         state.connection = None;
         self.retire_ap(state);
+        self.retire_monitor(state);
         self.abandon_scheduled(state);
         state.clear_transmit();
         state.eapol.clear();
@@ -624,6 +630,7 @@ impl Device {
     /// pins uncertain DMA. It does not need continuing RF/source authority.
     async fn stop_locked(&self, state: &mut State) {
         self.retire_ap(state);
+        self.retire_monitor(state);
         self.set_link(false);
         self.retire_receive_ipc(state);
         state.needs_reset = true;
@@ -845,6 +852,10 @@ impl Device {
     /// waits. Dispatch to the network stack only after releasing state:
     /// an ARP/ICMP response can call send_frame synchronously.
     fn step(self: &Arc<Self>, cx: Option<&mut Context<'_>>) -> Vec<Delivery> {
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            self.monitor_step(cx);
+            return Vec::new();
+        }
         let outcome = self.step_owned(cx);
         // Every native State/control guard is gone before a source/cache
         // callback can run, including receive/transport error paths.
@@ -1521,13 +1532,34 @@ impl WirelessNetIface for Device {
         iftype: u32,
         mac: Option<[u8; 6]>,
     ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+        // iwlwifi's interface limits never pair a monitor with another vif.
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            return Err(WirelessError::Busy);
+        }
         self.new_p2p_control(authority, name, iftype, mac).await
     }
     fn current_iftype(&self) -> u32 {
         self.mode.load(Ordering::Acquire)
     }
     fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        if mode == super::monitor_wire::IFTYPE
+            || self.current_iftype() == super::monitor_wire::IFTYPE
+        {
+            self.monitor_set_mode(mode)?;
+            if matches!(mode, 2 | 6) {
+                return Ok(());
+            }
+        }
         self.ap_set_mode(mode)
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        self.monitor_validate_flags(flags)
+    }
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        self.monitor_set_channel(channel)
     }
     fn supports_ap(&self) -> bool {
         self.ap_capable
@@ -1957,6 +1989,10 @@ impl WirelessNetIface for Device {
                 WirelessModes::STATION
             }) | if self.go_capable || self.p2p_capable() {
                 WirelessModes::P2P
+            } else {
+                WirelessModes::empty()
+            } | if self.monitor.capable {
+                WirelessModes::MONITOR
             } else {
                 WirelessModes::empty()
             },
@@ -2656,6 +2692,8 @@ mod dhcp_composition;
 
 #[path = "ap_device.rs"]
 mod ap;
+#[path = "monitor_device.rs"]
+mod monitor;
 #[path = "p2p_parent.rs"]
 pub(in crate::iwlwifi) mod p2p;
 #[path = "sc_scheduled.rs"]

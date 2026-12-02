@@ -48,6 +48,7 @@ impl Fixture {
             ap_capable: false,
             go_capable: false,
             ap_host: ap::Host::new(),
+            monitor: super::monitor::Host::new(false),
             p2p: p2p::Host::new(),
             state: Mutex::new(State {
                 hardware,
@@ -63,6 +64,7 @@ impl Fixture {
                 producer: None,
                 receive_ipc: None,
                 receive_ap_data: None,
+                monitor: None,
                 eapol: VecDeque::new(),
                 tx: consumers,
                 pending: core::array::from_fn(|_| None),

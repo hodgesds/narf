@@ -5536,6 +5536,61 @@ behaviour) requires retiring that gate for every Gen2 emission program and
 is flagged for user review. LED sync, UATS (AX210+ only) and RFI from
 `iwl_mvm_up` are outside this step.
 
+### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
+
+Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with
+another interface. mld/mac80211.c and mvm/mld-mac80211.c add the vif as
+`FW_MAC_TYPE_LISTENER` with `MAC_CFG_FILTER_PROMISC | ACCEPT_CONTROL_AND_MGMT
+| ACCEPT_GRP | ACCEPT_BEACON | ACCEPT_PROBE_REQ`, activate its link on the
+monitor chanctx and add the `STATION_TYPE_BCAST_MGMT` monitor/sniffer
+station with its TID-8 queue (`iwl_mld_add_mon_sta`,
+`iwl_mvm_mld_add_snif_sta`); RX sets `RX_INCLUDES_FCS`.
+
+**NARF.** The Gen3 netdev (`device.rs`, `monitor_device.rs`) switches its
+single role into and out of `NL80211_IFTYPE_MONITOR` only while down
+(`set_iftype`), moving the netdev to the radiotap link layer.
+`set_monitor_channel` validates the chandef as `cfg80211_chandef_usable`
+does against the actual NVM (every subchannel valid, 2.4/5 GHz HT40
+direction, NVM 40/80/160 MHz flags, 6 GHz width bitmaps); 20/20NOHT/40/80/
+160 MHz are accepted, 80+80 and 320 MHz are refused. The default channel is
+cfg80211's first channel of the first band. `MNTR_FLAGS` CONTROL and
+OTHER_BSS are accepted (they only move mac80211 FIF totals the fixed
+listener filter already passes); FCSFAIL, PLCPFAIL, COOK, ACTIVE and
+SKIP_TX are refused. On administrative UP the pump starts
+`monitor_session::Session` (default link/MAC replacement, LISTENER
+`MAC_CONFIG` with MLD-op-mode HE/EHT support, `LINK_CONFIG` add,
+`PHY_CONTEXT` with width/`iwl_mvm_get_ctrl_pos`, link activation, monitor
+`STA_CONFIG`, `SCD_QUEUE_CONFIG` TID 8) and only after those receipts
+begins the `narf_net` monitor RX generation. DOWN, mode change, suspend or
+failure ends the generation and runs the ordinary transport stop; the next
+UP or station operation restarts the firmware. Gating: MAC_CONFIG 3 /
+LINK 8 / PHY 6 (MLD) or MAC 2 / LINK 2 / PHY 4 (API89), queue config v3
+and rates format v2/v3; `WirelessModes::MONITOR` is advertised only then.
+
+**RX metadata** (`monitor_rx.rs`). Each `REPLY_RX_MPDU_CMD` (v1 48-octet
+or v3 64-octet descriptor) becomes mac80211's `ieee80211_rx_status`:
+mvm/rxmq.c for API89/Gen2 (PLCP-start TSF unless TSF_OVERLOAD, HE common/
+SU/MU/MU-EXT/TB/TB-EXT descriptor PHY data, RU allocation, HE-MU SIG-B,
+L-SIG length, default-queue A-MPDU reference and EOF) and mld/rx.c for
+Sc/Bz (rate_n_flags-only HE, EHT TLV with GI/LTF and one user_info word,
+HE/EHT single-frame EOF). Signal/chains, short preamble, legacy rate,
+HT/VHT/HE rate fields, GP2 TIMESTAMP (us, PLCP signal acquisition, 22 us
+accuracy) and the retained FCS follow Linux. `narf_wireless::monitor::
+encode_rx` is a field-for-field port of `ieee80211_add_rx_radiotap_header`
+(including per-chain namespaces, mac80211's VHT/HE fill and TLVs at the
+end). CRC/overrun failures are dropped (no FCSFAIL); a high-band CCK rate
+or an unknown TSFT rate leaves RATE/TSFT absent instead of Linux's index-0
+or zero value.
+
+**Not covered.** Frame injection (narf_net refuses transmit on a radiotap
+link layer, so the allocated monitor queue carries nothing),
+`PHY_AIR_SNIFFER_NOTIF` (MLD U-SIG/EHT/VHT/HE-MU details),
+`RX_NO_DATA_NOTIF` no-PSDU captures, `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`
+and the debugfs sniffer AID/PTP timestamps, transmit-status monitor copies,
+the Gen2 (API77) listener and the `iwlwifi.ko` module. Kernel tests
+(`drivers/wireless/iwlwifi/monitor`, `wireless/monitor`) cover the radiotap
+layouts and descriptor decoding only and are not yet executed.
+
 
 ## 4. References
 
