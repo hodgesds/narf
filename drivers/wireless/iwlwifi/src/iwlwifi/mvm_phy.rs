@@ -500,7 +500,7 @@ impl Profile {
         if self.vht {
             // rs_fw_vht_set_enabled_rates: per stream BIT(highest + 1) - 1,
             // from the (intersected) peer receive map; MCS9 is invalid at
-            // 20MHz only, and this program is always 80MHz.
+            // 20MHz only (associations are 80MHz; a switch may narrow).
             // The 160MHz entry (IWL_TLC_MCS_PER_BW_160) repeats the 80MHz one
             // when the peer supports 160MHz at that NSS (no Extended NSS BW
             // here, so ieee80211_get_vht_max_nss gives every stream).
@@ -516,9 +516,15 @@ impl Profile {
                         continue;
                     }
                 };
-                put16(&mut out, at, (1u16 << (highest + 1)) - 1);
+                let mut supported = (1u16 << (highest + 1)) - 1;
+                // A followed channel switch can leave VHT at 20MHz, where
+                // MCS9 is invalid (IEEE80211_STA_RX_BW_20).
+                if !self.width40 {
+                    supported &= !(1 << 9);
+                }
+                put16(&mut out, at, supported);
                 if self.width160 {
-                    put16(&mut out, at + 2, (1u16 << (highest + 1)) - 1);
+                    put16(&mut out, at + 2, supported);
                 }
             }
         }

@@ -332,11 +332,26 @@ impl Prepared {
     pub(super) fn ap_acknowledge(&mut self, planned: i16) {
         self.applied = Some(planned);
     }
+    /// Move the station's power owner to a channel-switch target
+    /// (mvm_csa.rs); the caller programs and acknowledges its new SET_LINK.
+    pub(super) fn rebind_channel(&mut self, channel: u8, span: Option<Span>) {
+        self.channel = channel;
+        self.span = span;
+    }
     /// Bind the span of a granted HT40/VHT program.
     pub(super) fn bind_span(&mut self, span: Option<Span>) {
         self.span = span;
     }
     pub(super) fn host_ceiling(&self, domain: &RegulatoryDomain) -> Result<i16, &'static str> {
+        self.host_ceiling_for(domain, self.channel, self.span)
+    }
+    /// [`Self::host_ceiling`] on `channel`/`span` (a channel-switch target).
+    pub(super) fn host_ceiling_for(
+        &self,
+        domain: &RegulatoryDomain,
+        channel: u8,
+        span: Option<Span>,
+    ) -> Result<i16, &'static str> {
         if self.emission == Emission::P2pClient {
             let client = self
                 .client
@@ -350,7 +365,7 @@ impl Prepared {
         if !self.source_current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
             return Err("MVM platform power authority or host policy is no longer valid");
         }
-        let power = span_power(domain, self.channel, self.span)
+        let power = span_power(domain, channel, span)
             .ok_or("MVM current host channel prohibits initial transmit-power preparation")?;
         let applied = (i16::from(power) * 8)
             .checked_sub(self.gain)
@@ -1068,10 +1083,26 @@ impl Owner {
             .prepared
             .as_ref()
             .ok_or("MVM power input was not retained")?;
+        self.channel_power(domain, prepared.channel, prepared.span)
+    }
+
+    /// [`Self::current_power`] for `channel`/`span`: the firmware channel
+    /// permissions and the host ceiling there (a channel-switch target).
+    pub(super) fn channel_power(
+        &self,
+        domain: &RegulatoryDomain,
+        channel: u8,
+        span: Option<Span>,
+    ) -> Result<i16, &'static str> {
+        let prepared = self
+            .power
+            .prepared
+            .as_ref()
+            .ok_or("MVM power input was not retained")?;
         if !prepared.source_current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
             return Err("MVM platform power authority or host policy is no longer valid");
         }
-        let index = super::super::station_api::channel_index(prepared.channel)
+        let index = super::super::station_api::channel_index(channel)
             .ok_or("MVM power channel has no firmware index")?;
         let (permissions, ibss_required) = if let Some(current) = self.scan.permissions.as_ref() {
             (current, false)
@@ -1096,7 +1127,7 @@ impl Owner {
                 "MVM current firmware channel prohibits initial transmit-power preparation",
             );
         }
-        if let Some(span) = prepared.span {
+        if let Some(span) = span {
             // NVM_CHANNEL_40MHZ (bit 9) / 80MHZ (bit 10) on every
             // subchannel, each with the same transmit permissions.
             let required = required | (1 << (8 + span.width));
@@ -1109,7 +1140,7 @@ impl Owner {
                 }
             }
         }
-        prepared.host_ceiling(domain)
+        prepared.host_ceiling_for(domain, channel, span)
     }
 
     async fn prepare_power_inner(

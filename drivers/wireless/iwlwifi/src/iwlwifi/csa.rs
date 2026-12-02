@@ -261,7 +261,7 @@ fn class_chandef(class: u8, primary: u8) -> Option<Chandef> {
 }
 
 /// mac80211 `wbcs_elem_to_chandef` (no 80+80 owner: its primary 80).
-fn wide_chandef(primary: u8, [width, ccfs0, ccfs1]: [u8; 3]) -> Option<Chandef> {
+pub(super) fn wide_chandef(primary: u8, [width, ccfs0, ccfs1]: [u8; 3]) -> Option<Chandef> {
     match width {
         1 if ccfs1 != 0 && ccfs0.abs_diff(ccfs1) == 8 => Chandef::one_sixty(primary, ccfs1),
         1 | 3 => Chandef::eighty(primary, ccfs0),

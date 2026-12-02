@@ -31,7 +31,11 @@ pub(super) mod tests;
 fn response_rates(ies: &[u8], channel: u8) -> Result<(u8, u8), &'static str> {
     response_rates_for(ies, channel, 0)
 }
-fn response_rates_for(ies: &[u8], channel: u8, mode: u8) -> Result<(u8, u8), &'static str> {
+pub(super) fn response_rates_for(
+    ies: &[u8],
+    channel: u8,
+    mode: u8,
+) -> Result<(u8, u8), &'static str> {
     let rates = Rates::parse_for_phy(ies, channel, mode)?;
     let mut cursor = ies;
     let (mut supported, mut extended, mut basic) = (false, false, false);
@@ -87,7 +91,7 @@ pub(super) fn completed_response_rates(basic: u16) -> (u8, u8) {
     (cck, ofdm)
 }
 
-fn command(local: [u8; 6], active: Option<ActiveLinkStatus>) -> [u8; 208] {
+pub(super) fn command(local: [u8; 6], active: Option<ActiveLinkStatus>) -> [u8; 208] {
     let mut body = [0; 208];
     put32(&mut body, 0, 2); // MODIFY existing link0/MAC0/PHY0
     body[16..22].copy_from_slice(&local);

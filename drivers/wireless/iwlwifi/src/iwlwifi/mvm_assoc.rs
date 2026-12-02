@@ -57,6 +57,18 @@ fn peer(aid: u16) -> [u8; 48] {
     put16(&mut body, 36, aid);
     body
 }
+/// The associated station's MAC_CONFIG modify (`iwl_mvm_mld_mac_ctxt_changed`).
+pub(super) fn station_mac(local: [u8; 6], aid: u16, he: bool) -> [u8; 52] {
+    let mut body = mac(local, Some(aid));
+    if he {
+        station_he(&mut body);
+    }
+    body
+}
+fn station_he(mac: &mut [u8; 52]) {
+    put32(mac, 24, 1); // wifi_gen.he_support, MAC_CONFIG v1
+    put32(mac, 32, 1); // NIC not ACK-enabled
+}
 fn mac(local: [u8; 6], aid: Option<u16>) -> [u8; 52] {
     let mut body = [0; 52];
     put32(&mut body, 4, 2);
@@ -311,8 +323,7 @@ impl Owner {
             None => mac(local, Some(status.aid)),
         };
         if he.is_some() {
-            put32(&mut mac, 24, 1); // wifi_gen.he_support, MAC_CONFIG v1
-            put32(&mut mac, 32, 1); // NIC not ACK-enabled
+            station_he(&mut mac);
         }
         let commands = if he.is_some() {
             alloc::vec![(3, 8, mac.to_vec()), (3, 9, link.to_vec())]

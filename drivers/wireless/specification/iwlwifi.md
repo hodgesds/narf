@@ -5666,9 +5666,7 @@ and `connection_csa.rs` (Gen3 owner).
   PHY is the AP's last operation elements re-encoded for the target and
   parsed by the ordinary beacon parser; later beacons are confirmed
   against it.
-- **Not covered.** Gen2 AX200/AX201 (mvm_*.rs): the data owner still
-  ends the link on an HT-operation change (its exact-HT-operation profile,
-  qualified PHY/binding/ADD_STA DISABLE_TX path are not yet ported). 6 GHz,
+- **Not covered.** Gen2 AX200/AX201 is §3.95. 6 GHz,
   MLO (and its per-link CSA/EMLSR exit and silent deactivation) and
   P2P-client owners keep "reassociation required". Linux uses a second
   PHY context (REASSIGN_VIF) when one is free; NARF keeps PHY 0
@@ -6135,6 +6133,82 @@ firmware-decrypted CCM or GCM status (`rx_decrypted`).
 Linux iwlwifi). Tests (unexecuted): `smoke_iwl_ap_aead_cipher_admission`,
 `smoke_iwl_go_host_gcmp_group_round_trip`, `smoke_iwl_ap_host_bip_gmac_mmie`.
 
+### 3.85 User TX power limit (B16, part)
+
+**Linux source.** mac80211 `cfg.c::ieee80211_set_tx_power` /
+`ieee80211_get_tx_power`, `iface.c::__ieee80211_recalc_txpower` (link power
+= min(channel, user, AP)), BSS_CHANGED_TXPOWER into mvm/mac80211.c
+`iwl_mvm_set_tx_power` and mld/power.c `iwl_mld_set_tx_power`
+(REDUCE_TX_POWER SET_LINK, 1/8 dBm). Code: narf-wireless
+`WirelessNetIface::set_tx_power` + `user_power_level` (SET_WIPHY
+`NL80211_ATTR_WIPHY_TX_POWER_SETTING`/`_LEVEL`), `runtime.rs`
+(`Hardware::{set_user_tx_power,take_user_tx_power_pending}`),
+`connection.rs` (`prepare_links`, `service_power`), `device.rs`,
+`mvm_txpower.rs`, `mvm_power.rs` (`prepare_power_inner`), `mvm_device.rs`.
+
+**Behaviour.** AUTOMATIC clears the limit; LIMITED and FIXED cap at whole
+dBm (a negative or non-dBm level is -EOPNOTSUPP, as mac80211). Gen3: the
+association's first REDUCE_TX_POWER and `service_power` take
+min(regulatory ceiling, AP limit, user level); a change re-sends the link
+power from the maintenance worker. Gen2: the Linux or signed link power
+from `current_power` (signed maximum/gain unchanged) is further bounded by
+the user level at preparation, and a change re-sends SET_LINK from
+`station_security` maintenance (`IWL_DEV_MAX_TX_POWER` still only at the
+22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
+link's committed power.
+
+**Not covered.** AP and P2P GO link power ignore the user level;
+iwlwifi.ko (no WIFI v2 host event); per-vif power (NL80211_FEATURE_VIF_TXPOWER
+is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
+antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
+not done. Tests (unexecuted): `smoke_iwl_user_tx_power_bounds_link`,
+narf-wireless `smoke_nl80211_frag_threshold_sched_scan_and_random_sn`
+(extended with SET_WIPHY TX power).
+
+### 3.95 Station channel switch following on Gen2 (B11, AX200/AX201)
+
+Linux mvm/mac80211.c `iwl_mvm_{pre,post,abort}_channel_switch` and
+`iwl_mvm_channel_switch` (dummy op), mvm/mac-ctxt.c
+`iwl_mvm_channel_switch_{start,error}_notif`, mvm/sta.c
+`iwl_mvm_csa_client_absent` / `iwl_mvm_sta_modify_disable_tx`,
+mvm/mld-mac80211.c `__iwl_mvm_mld_{un,}assign_vif_chanctx` (SWAP_CONTEXTS),
+rs-fw.c `rs_fw_vht_set_enabled_rates`; mac80211 as in §3.93 (csa.rs). Code
+in `mvm_csa.rs`, owned by the prepared data owner.
+
+- **Flow.** cc-a0-77 advertises `CHANNEL_SWITCH_ERROR_NOTIF` (v1), so mvm's
+  firmware-timed new flow applies; without it no owner is installed and the
+  old "changed WMM/HT profile" drop stays. P2P-client owners keep it too.
+  Beacons, spectrum-management CSA actions (robust: under PMF only when the
+  firmware decrypted them with the station key and the management PN
+  advances) and public / protected-dual ECSA actions run the csa.rs state
+  machine with the association's width as `conn->bw_limit` (a later switch
+  may widen back to it). A target the Gen2 PHY/power owner cannot use (NVM
+  or current MCC permission for each subchannel, host power) drops the
+  link; this includes radar and NO_IR channels, which the Gen2 power stage
+  never transmits on (Linux follows the AP there).
+- **Switch.** Pre: `ps_disabled` (MAC power resent); a quiet CSA holds host
+  TX (no `HANDLES_QUIET_CSA`). `CHANNEL_SWITCH_START_NOTIF` (unlisted on
+  cc-a0-77, so v1 `id_and_color`, MAC 0): ADD_STA modify DISABLE_TX
+  (no NO_HOST_DISABLE_TX API; only for an open port, NARF's ADD_STA
+  station encoding rather than STA_DISABLE_TX_CMD), then LINK_CONFIG
+  ACTIVE=0, PHY_CONTEXT REMOVE/ADD on the new chandef with RLC v2,
+  REDUCE_TX_POWER SET_LINK for the new channel from the §3.11 source,
+  LINK_CONFIG bind (mask 0) and ACTIVE|RATES_INFO, TLC (5:15) when the
+  width changed (VHT at 20 MHz drops MCS9), MAC power and SMPS RLC resend.
+  Every channel-bound record moves (PHY, power owner, link, association
+  and data status, AP peer, BSS entry). A start without a known CSA sends
+  `CANCEL_CHANNEL_SWITCH_CMD` (3:6, as Linux, unversioned); error
+  COUNT/LONG_DELAY/TX_BLOCK_TIMER disconnects. Post (first beacon on the
+  new channel): ADD_STA DISABLE_TX cleared for an open port, MAC_CONFIG
+  modify, `ps_disabled` cleared, nl80211 `CH_SWITCH_NOTIFY`; host TX
+  resumes. The retained profile then takes that beacon's HT/VHT operation
+  when it describes the programmed chandef with unchanged HT protection;
+  anything else is the existing profile-change drop.
+- **Not covered.** The HE operation, BSS color and MU EDCA stay as
+  associated (a change drops the link as before); no ADD_STA width flag
+  update (Linux sends none either). The iwlwifi.ko KABI has no
+  channel-switch event (the switch itself runs there).
+
 ### 3.113 Gen2 (API77) monitor frame injection (implementation, validation pending)
 
 Linux: mvm/tx.c `iwl_mvm_tx_skb_non_sta` sends a monitor vif's frame on
@@ -6171,37 +6245,6 @@ retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
 firmware MCC flags of the primary only after start. Test (unexecuted):
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
 
-### 3.85 User TX power limit (B16, part)
-
-**Linux source.** mac80211 `cfg.c::ieee80211_set_tx_power` /
-`ieee80211_get_tx_power`, `iface.c::__ieee80211_recalc_txpower` (link power
-= min(channel, user, AP)), BSS_CHANGED_TXPOWER into mvm/mac80211.c
-`iwl_mvm_set_tx_power` and mld/power.c `iwl_mld_set_tx_power`
-(REDUCE_TX_POWER SET_LINK, 1/8 dBm). Code: narf-wireless
-`WirelessNetIface::set_tx_power` + `user_power_level` (SET_WIPHY
-`NL80211_ATTR_WIPHY_TX_POWER_SETTING`/`_LEVEL`), `runtime.rs`
-(`Hardware::{set_user_tx_power,take_user_tx_power_pending}`),
-`connection.rs` (`prepare_links`, `service_power`), `device.rs`,
-`mvm_txpower.rs`, `mvm_power.rs` (`prepare_power_inner`), `mvm_device.rs`.
-
-**Behaviour.** AUTOMATIC clears the limit; LIMITED and FIXED cap at whole
-dBm (a negative or non-dBm level is -EOPNOTSUPP, as mac80211). Gen3: the
-association's first REDUCE_TX_POWER and `service_power` take
-min(regulatory ceiling, AP limit, user level); a change re-sends the link
-power from the maintenance worker. Gen2: the Linux or signed link power
-from `current_power` (signed maximum/gain unchanged) is further bounded by
-the user level at preparation, and a change re-sends SET_LINK from
-`station_security` maintenance (`IWL_DEV_MAX_TX_POWER` still only at the
-22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
-link's committed power.
-
-**Not covered.** AP and P2P GO link power ignore the user level;
-iwlwifi.ko (no WIFI v2 host event); per-vif power (NL80211_FEATURE_VIF_TXPOWER
-is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
-antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
-not done. Tests (unexecuted): `smoke_iwl_user_tx_power_bounds_link`,
-narf-wireless `smoke_nl80211_frag_threshold_sched_scan_and_random_sn`
-(extended with SET_WIPHY TX power).
 
 ## 4. References
 

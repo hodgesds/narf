@@ -1311,6 +1311,22 @@ impl Device {
             if let Some((high, level)) = owner.station_take_cqm_rssi() {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
             }
+            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+            while let Some(event) = owner.station_take_channel_switch_event() {
+                let (frequency, width, center) = event.chandef;
+                narf_wireless::nl80211::notify_channel_switch(
+                    self.name(),
+                    frequency,
+                    width,
+                    center,
+                    0,
+                    event.count,
+                    event.block_tx,
+                    event.started,
+                );
+            }
+            // iface.c ieee80211_vif_block_queues_csa: frames wait queued.
+            let tx_blocked = owner.station_tx_blocked();
             if owner.station_needs_security() || owner.station_external() && self.external.pending()
             {
                 for (frame, _) in output.into_iter().rev() {
@@ -1352,7 +1368,7 @@ impl Device {
                     })?;
                 }
             }
-            if state.pending.is_none() {
+            if state.pending.is_none() && !tx_blocked {
                 if let Some(tx) = &mut state.transmit {
                     for _ in 0..16 {
                         let Some(frame) =
@@ -1367,7 +1383,7 @@ impl Device {
                     }
                 }
             }
-            let send = state.pending.is_some();
+            let send = state.pending.is_some() && !tx_blocked;
             Ok((
                 output
                     .into_iter()

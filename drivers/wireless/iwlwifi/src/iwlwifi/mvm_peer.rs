@@ -15,7 +15,8 @@ const LEGACY_SISO_MASK: u32 = DISABLE_TX | (1 << 17) | (3 << 26) | (3 << 28);
 #[derive(Clone, Copy)]
 pub(super) struct ApPeer {
     bssid: [u8; 6],
-    channel: u8,
+    /// Moved by a followed channel switch (mvm_csa.rs).
+    pub(super) channel: u8,
 }
 
 fn add_command(bssid: [u8; 6]) -> [u8; 48] {

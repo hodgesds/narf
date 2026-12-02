@@ -48,7 +48,7 @@ impl ChannelContext {
     ) -> Result<(Vec<u8>, Option<[u8; 32]>), &'static str> {
         Ok((self.command(1, primary, span, nvm)?, self.rlc_command(nvm)))
     }
-    fn rlc_command(&self, nvm: &Nvm) -> Option<[u8; 32]> {
+    pub(super) fn rlc_command(&self, nvm: &Nvm) -> Option<[u8; 32]> {
         if self.rlc_version != 2 {
             // Linux mvm/phy-ctxt.c sends only v2. Earlier versions keep RX
             // chains in PHY; v3+ explicitly offloads RLC to firmware.
@@ -68,7 +68,7 @@ impl ChannelContext {
         );
         Some(super::super::smps::rlc_command(0, info))
     }
-    fn command(
+    pub(super) fn command(
         &self,
         action: u32,
         channel: u8,
@@ -124,7 +124,7 @@ fn receive_chains(nvm: &Nvm) -> u32 {
     (nvm.rx_chains << 1) | (count << 10) | (count << 12)
 }
 
-fn inactive_binding(local: [u8; 6], bound: bool) -> [u8; 208] {
+pub(super) fn inactive_binding(local: [u8; 6], bound: bool) -> [u8; 208] {
     let mut body = [0; 208];
     put32(&mut body, 0, 2); // MODIFY link0 of MAC0
     put32(&mut body, 12, if bound { 0 } else { u32::MAX });

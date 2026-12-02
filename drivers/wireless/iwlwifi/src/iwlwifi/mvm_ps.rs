@@ -194,6 +194,21 @@ impl Owner {
         }
     }
 
+    /// mvm `ps_disabled` across a followed channel switch and the MAC
+    /// power / RLC resend after its chanctx reassignment (mvm_csa.rs).
+    pub(super) fn power_save_channel_switch(&mut self, disabled: Option<bool>, reassigned: bool) {
+        let Some((owner, _)) = self.power_save_owner() else {
+            return;
+        };
+        if let Some(disabled) = disabled {
+            owner.station.set_vif_ps_disabled(disabled);
+        }
+        if reassigned {
+            owner.station.resend_mac();
+            owner.rlc = 0;
+        }
+    }
+
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
     pub(in crate::iwlwifi) fn station_take_cqm_rssi(&mut self) -> Option<(bool, i32)> {
         self.power_save_owner()?.0.cqm_event.take()

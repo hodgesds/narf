@@ -343,6 +343,8 @@ pub(super) type PowerFence = power::Fence;
 pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, channel: u8) -> bool {
     scan::passive_permitted(domain, channel)
 }
+#[path = "mvm_csa.rs"]
+mod csa_station;
 #[path = "mvm_ps.rs"]
 mod ps_station;
 #[path = "mvm_station.rs"]

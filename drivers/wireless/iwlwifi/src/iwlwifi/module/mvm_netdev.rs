@@ -697,8 +697,11 @@ impl Radio {
             state
                 .owner
                 .station_set_power(self.power_save.load(Ordering::Acquire), None);
-            // The WIFI v2 host has no CQM event.
+            // The WIFI v2 host has no CQM or channel-switch event.
             let _ = state.owner.station_take_cqm_rssi();
+            while state.owner.station_take_channel_switch_event().is_some() {}
+            // mac80211 ieee80211_vif_block_queues_csa: frames wait queued.
+            let tx_blocked = state.owner.station_tx_blocked();
             if state.owner.station_needs_security()
                 || state.owner.station_external() && self.external.pending()
             {
@@ -729,7 +732,7 @@ impl Radio {
                 })?;
                 delivered.push(frame);
             }
-            if state.pending.is_none() {
+            if state.pending.is_none() && !tx_blocked {
                 let mut tx = self.tx.lock();
                 while let Some(frame) = tx.pop_front() {
                     if self.admitted_tx(&frame) {
@@ -738,7 +741,12 @@ impl Radio {
                     }
                 }
             }
-            Ok((delivered, control, false, state.pending.is_some()))
+            Ok((
+                delivered,
+                control,
+                false,
+                state.pending.is_some() && !tx_blocked,
+            ))
         })();
         let (output, control, maintenance, transmit) = match result {
             Ok(step) => step,

@@ -64,6 +64,8 @@ pub(super) struct Prepared {
     /// Station power save and CQM RSSI (mvm_ps.rs); `None` without a
     /// supported MAC/device power ABI.
     pub(super) ps: Option<alloc::boxed::Box<super::ps_station::PowerSave>>,
+    /// Station channel-switch following (mvm_csa.rs).
+    pub(super) csa: Option<alloc::boxed::Box<super::csa_station::Switch>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -351,6 +353,7 @@ impl Owner {
             pmf: super::pmf::PmfRx::default(),
             tx_amsdu: super::tx_amsdu::Limits::default(),
             ps: self.power_save_station(association.bssid),
+            csa: self.channel_switch_station(),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -780,7 +783,7 @@ impl Owner {
             self.data_ready(&domain)?
         };
         let local = self.mac.unwrap();
-        let phy = self.power.phy.negotiated;
+        let mut phy = self.power.phy.negotiated;
         if !status.protected || self.security.ready() && self.phase == Phase::DataPrepared {
             let data = self
                 .power
@@ -801,6 +804,7 @@ impl Owner {
         // before ordinary receive selection so they cannot accumulate in
         // the notification queue or get mistaken for an Ethernet frame.
         self.power_save_notifications();
+        self.channel_switch_notifications()?;
         for _ in 0..32 {
             let Some(index) = self
                 .hardware
@@ -869,7 +873,9 @@ impl Owner {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }
-            if self.receive_phy_action(&mpdu, local, status.bssid) {
+            if self.channel_switch_action(&mpdu, local, &domain)?
+                || self.receive_phy_action(&mpdu, local, status.bssid)
+            {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }
@@ -907,11 +913,20 @@ impl Owner {
                             && (beacon.capability_info & 16 != 0) == status.protected
                     })
             {
-                if phy.is_some_and(|p| {
-                    mpdu.body(24, 0)
-                        .and_then(|b| b.get(12..))
-                        .is_none_or(|ies| !p.matches_beacon(ies))
-                }) {
+                // mlme.c ieee80211_rx_mgmt_beacon ->
+                // ieee80211_sta_process_chanswitch (mvm_csa.rs).
+                let switching = match mpdu.body(24, 0).and_then(|b| b.get(12..)) {
+                    Some(ies) => self.channel_switch_beacon(ies, &domain)?,
+                    None => false,
+                };
+                phy = self.power.phy.negotiated;
+                if !switching
+                    && phy.is_some_and(|p| {
+                        mpdu.body(24, 0)
+                            .and_then(|b| b.get(12..))
+                            .is_none_or(|ies| !p.matches_beacon(ies))
+                    })
+                {
                     return Err("MVM current AP changed retained WMM/HT profile");
                 }
                 self.power_save_beacon(mpdu.body(24, 0), mpdu.rate_n_flags);

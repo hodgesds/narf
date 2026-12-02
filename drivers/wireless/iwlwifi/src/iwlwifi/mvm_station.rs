@@ -281,6 +281,7 @@ impl Owner {
             || self.power.phy.ba.needs_work()
             || self.power_save_pending()
             || self.user_tx_power_pending()
+            || self.channel_switch_pending()
     }
     pub(in crate::iwlwifi) fn station_defer_packet(&mut self, frame: Vec<u8>) {
         self.power
@@ -352,8 +353,11 @@ impl Owner {
         if self.security.needs_service() {
             self.service_security_using(nonce, &mut policy).await?;
         }
+        // The followed channel switch (mvm_csa.rs), the user TX power
+        // limit, then mvm/power.c iwl_mvm_power_update_mac once the port or
+        // PS state changed.
+        self.service_channel_switch(&mut policy).await?;
         self.service_user_tx_power(&mut policy).await?;
-        // mvm/power.c iwl_mvm_power_update_mac once the port state changed.
         self.service_power_save(&mut policy).await
     }
 
