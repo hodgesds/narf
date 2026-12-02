@@ -35,7 +35,8 @@
 //!   AP, then reassociate to another BSS of the last scan with `roam_from`.
 //! - **system sleep** (`module/system_pm.rs`) — `Device::system_suspend` /
 //!   `system_resume`: an associated station with a WoWLAN configuration
-//!   enters D3 (`mld_wowlan_device.rs`'s branches, module `wowlan.rs`);
+//!   enters D3 (`mld_wowlan_device.rs`'s branches, module `wowlan.rs`), an
+//!   idle one with `nd_config` runs net-detect (`module/net_detect.rs`);
 //!   otherwise leave the BSS, stop the transport, restart the firmware on
 //!   resume.
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
@@ -51,9 +52,9 @@
 //!   `monitor_session` listener with its captures published to AF_PACKET.
 //!
 //! Not carried (built-in only): AP, P2P, monitor injection and virtual
-//! interfaces; the scheduled scan beside an association; MLO (the v2 `CONNECT` has no MLO request); net-detect;
-//! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
-//! (`module/platform_power.rs`).
+//! interfaces; the scheduled scan beside an association; MLO (the v2
+//! `CONNECT` has no MLO request); checksum offload (the bridge carries no
+//! frame metadata); BIOS SAR/PPAG (`module/platform_power.rs`).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -85,6 +86,9 @@ use super::regulatory;
 use super::scheduled;
 use super::station_ext;
 use super::wowlan;
+
+#[path = "net_detect.rs"]
+mod net_detect;
 
 /// KABI exports the netdev glue calls.
 pub(super) mod ffi {
@@ -211,6 +215,8 @@ struct State {
     monitor: Option<Box<monitor_session::Session>>,
     /// The running scheduled scan (`sc_scheduled.rs`'s owner).
     scheduled: Option<Box<scheduled::Owner>>,
+    /// The net-detect scan firmware runs in D3 (`Host::net_detect` built in).
+    net_detect: Option<Box<super::super::mld_net_detect_d3::NetDetect>>,
 }
 
 impl State {
@@ -1205,7 +1211,13 @@ impl Radio {
             return Ok(false);
         };
         if !self.link_up() {
-            return Ok(false);
+            // "if we're not associated, this must be netdetect".
+            return match wake.net_detect.take() {
+                Some(request) if !self.dead.load(Ordering::Acquire) => {
+                    crate::future_heap::build(|| self.net_detect_suspend(&api, *request)).await
+                }
+                _ => Ok(false),
+            };
         }
         let external = wake.rekey.take();
         let mut state = self.state.lock().await;
@@ -1253,6 +1265,9 @@ impl Radio {
     /// `true`: the connection was kept; `false`: the caller restarts and
     /// reports the disconnection.
     async fn wowlan_system_resume(&self, state: &mut State) -> bool {
+        if let Some(detect) = state.net_detect.take() {
+            return crate::future_heap::build(|| self.net_detect_resume(state, detect)).await;
+        }
         let handoff = self.handoff.lock().take();
         let resumed = {
             let State {
@@ -2578,6 +2593,7 @@ pub(crate) fn publish(
             stop_completed: false,
             monitor: None,
             scheduled: None,
+            net_detect: None,
         }),
         policy: mld_policy::Source::native(),
         policy_fence: IrqSafeSpinLock::new(None),

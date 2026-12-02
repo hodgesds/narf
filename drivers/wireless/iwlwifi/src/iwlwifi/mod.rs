@@ -132,6 +132,7 @@ pub mod mac_ctx;
 #[cfg(feature = "builtin")]
 mod mei;
 mod mld_d3;
+mod mld_net_detect_d3;
 #[cfg(feature = "builtin")]
 mod mld_platform;
 mod mld_policy;

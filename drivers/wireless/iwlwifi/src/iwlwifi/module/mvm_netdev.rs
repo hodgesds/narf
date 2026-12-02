@@ -29,8 +29,10 @@
 //! - **system sleep** (`module/system_pm.rs`) — `system_suspend` /
 //!   `system_resume`: an associated station with a WoWLAN configuration
 //!   enters D3 (`Operation::WowlanSuspend` / `WowlanResume`, module
-//!   `wowlan.rs`); otherwise leave the BSS, `Operation::Suspend`, and the
-//!   retained restart on resume;
+//!   `wowlan.rs`), an idle one with `nd_config` runs net-detect
+//!   (`Operation::NetDetectSuspend`, `module/mvm_net_detect.rs`); otherwise
+//!   leave the BSS, `Operation::Suspend`, and the retained restart on
+//!   resume;
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
 //!   switch and Michael MIC failure events, station statistics and survey,
 //!   the user TX power, as `step_native` raises and applies them;
@@ -46,8 +48,8 @@
 //! the current regulatory domain's channel policy and, for maintenance and
 //! TX, the current power qualification. Signed power programs are read
 //! through the module's firmware loader with their verified signer, as built
-//! in. Not carried: AP/P2P, net-detect; no control-port TX status (the
-//! WIFI v2 host has no record for it).
+//! in. Not carried: AP/P2P; no control-port TX status (the WIFI v2 host
+//! has no record for it).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -83,6 +85,8 @@ use super::scheduled;
 use super::station_ext;
 use super::wowlan;
 
+#[path = "mvm_net_detect.rs"]
+mod gen2_net_detect;
 #[path = "mvm_scheduled.rs"]
 mod gen2_scheduled;
 
@@ -200,6 +204,8 @@ struct State {
     monitor: Option<Box<Session>>,
     /// The running scheduled scan (`mvm_device` `state.scheduled`).
     scheduled: Option<Box<gen2_scheduled::Running>>,
+    /// The net-detect scan firmware runs in D3 (`mvm_device` `d3_scan`).
+    d3_scan: Option<Box<mvm_boot::scheduled::Scheduled>>,
 }
 
 /// One bound Gen2 radio (module build).
@@ -477,6 +483,7 @@ impl Radio {
         state.pending = None;
         state.scan_time = None;
         state.scheduled = None;
+        state.d3_scan = None;
         self.tx.lock().clear();
         let boot = state.owner.station_source(self.firmware, false);
         let result = {
@@ -770,6 +777,15 @@ impl Radio {
             self.suspended.store(false, Ordering::Release);
             return Err("MVM WoWLAN suspend did not enter D3");
         }
+        // No AP station: `iwl_mvm_netdetect_config` when nd_config is set.
+        if let Some(request) = self
+            .wowlan
+            .wake(None)
+            .and_then(|wake| wake.net_detect)
+            .filter(|_| !self.link_up() && !self.terminal.load(Ordering::Acquire))
+        {
+            return crate::future_heap::build(|| self.net_detect_suspend(*request)).await;
+        }
         let associated = self.link_up();
         if !self.terminal.load(Ordering::Acquire) {
             if self.disassociate().await.is_err() {
@@ -834,9 +850,17 @@ impl Radio {
     async fn wowlan_resume(&self, state: &mut State) -> bool {
         self.wowlan.set_in_d3(false);
         let result = {
-            let State { owner, .. } = &mut *state;
-            self.fenced(Fence::Source, None, owner.wowlan_resume())
-                .await
+            let State { owner, d3_scan, .. } = &mut *state;
+            match d3_scan.take() {
+                Some(scan) => {
+                    self.fenced(Fence::Source, None, owner.net_detect_resume(*scan))
+                        .await
+                }
+                None => {
+                    self.fenced(Fence::Source, None, owner.wowlan_resume())
+                        .await
+                }
+            }
         };
         let Ok(resumed) = result else {
             self.wowlan.set_wakeup_report(None);
@@ -845,8 +869,9 @@ impl Radio {
         };
         let rekey = resumed.rekey_replay;
         self.wowlan.set_wakeup_report(Some(resumed.report));
-        let mut keep = resumed.keep && !resumed.idle;
-        if keep {
+        // Net-detect (`idle`): the idle station continues, no port reopens.
+        let mut keep = resumed.keep;
+        if keep && !resumed.idle {
             let bssid = state
                 .owner
                 .prepared_legacy_data()
@@ -1729,6 +1754,7 @@ pub(crate) async fn start(
             scan_time: None,
             monitor: None,
             scheduled: None,
+            d3_scan: None,
         }),
         terminal: AtomicBool::new(false),
         suspended: AtomicBool::new(false),

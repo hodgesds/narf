@@ -1799,6 +1799,118 @@ kernel_test_in!(
     smoke_module_host_wowlan_follows_ext_flags
 );
 
+/// WoWLAN net-detect: the module's match sets make `wowlan_net_detect_limits`
+/// its scheduled-scan limits with that count (the low-power profile
+/// without `SCHED_SCAN_SUPPORT`), and an `nd_config` reaches the module as
+/// SET_WOWLAN's trailing request record.
+fn smoke_module_host_wowlan_net_detect_limits() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&(wire::ext::WOWLAN | wire::ext::SCHED_SCAN).to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    let capability = wire::WowlanCapability {
+        support: crate::WowlanSupport {
+            magic_packet: true,
+            net_detect_max_match_sets: 11,
+            net_detect_random_mac: true,
+            ..crate::WowlanSupport::default()
+        },
+        ext_kek_kck: false,
+    };
+    if report(
+        f.id,
+        wire::OP_WOWLAN_SUPPORT,
+        &wire::encode_wowlan_support(&capability),
+    ) != 0
+        || shell.wowlan_support() != Some(capability.support)
+    {
+        return TestResult::Fail("net-detect WOWLAN_SUPPORT not published");
+    }
+    let low_power = crate::SchedScanSupport {
+        max_match_sets: 11,
+        random_mac: true,
+        ..crate::SchedScanSupport::NET_DETECT
+    };
+    if shell.wowlan_net_detect_limits() != Some(low_power) {
+        return TestResult::Fail("net-detect limits without SCHED_SCAN_SUPPORT wrong");
+    }
+    let sched = crate::SchedScanSupport {
+        max_match_sets: 8,
+        max_ssids: 20,
+        max_ie_len: 256,
+        max_scan_plans: 2,
+        max_plan_interval_secs: 65535,
+        max_plan_iterations: 254,
+        max_frequencies: 3,
+        random_mac: true,
+    };
+    if report(
+        f.id,
+        wire::OP_SCHED_SCAN_SUPPORT,
+        &wire::encode_sched_scan_support(&sched, true),
+    ) != 0
+        || shell.wowlan_net_detect_limits()
+            != Some(crate::SchedScanSupport {
+                max_match_sets: 11,
+                ..sched
+            })
+    {
+        return TestResult::Fail("net-detect limits are not the scheduled-scan limits");
+    }
+    let nd = crate::NetDetectConfig {
+        probe_ssids: Vec::new(),
+        frequencies_mhz: alloc::vec![2437],
+        probe_ies: Vec::new(),
+        matches: alloc::vec![crate::NetDetectMatch {
+            ssid: b"narf".to_vec(),
+            rssi_threshold_dbm: None,
+        }],
+        plans: alloc::vec![crate::NetDetectScanPlan {
+            interval_secs: 30,
+            iterations: None,
+        }],
+        delay_secs: 0,
+        random_mac: None,
+    };
+    let Some(record) = wire::encode_sched_scan_request(&nd) else {
+        return TestResult::Fail("net-detect request not encodable");
+    };
+    let config = crate::WowlanConfig {
+        net_detect: Some(nd),
+        ..crate::WowlanConfig::default()
+    };
+    if shell.set_wowlan(Some(config.clone())).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_WOWLAN)
+        || LAST_LEN.load(Ordering::Acquire) != 4 + record.len()
+        || LAST_U32.load(Ordering::Acquire) != u32::from_le_bytes([1, 0x08, 0, 0])
+        || shell.wowlan_config() != Some(config)
+    {
+        return TestResult::Fail("net-detect SET_WOWLAN did not reach the module");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_wowlan_net_detect_limits
+);
+
 /// `ext::ROAM`: a connected station shell offers roaming and sends `ROAM`
 /// with the `CONNECT` record; the module's `CONNECT_RESULT` moves the
 /// association. Without the bit there is no roam.

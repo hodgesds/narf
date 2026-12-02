@@ -1651,11 +1651,16 @@ copy-mode host services").
   power. `KNOWN_CIPHERS` also admits WEP-40 and WEP-104. With
   `ext::WOWLAN` (bit 3) the module reports `wiphy->wowlan` once as
   `WOWLAN_SUPPORT` (0x0d: triggers, pattern limits, GTK rekey and
-  extended KEK/KCK; no net-detect), and the shell answers
-  `wowlan_support`, `supports_gtk_rekey_offload` and
-  `supports_ext_kek_kck` from it. `set_wowlan` becomes `SET_WOWLAN`
-  (0x0e: triggers and patterns, mask `(len + 7) / 8` bytes; net-detect is
-  refused with `-EINVAL`). The module's acceptance is the nl80211 result,
+  extended KEK/KCK, and the net-detect match sets and random-address flag
+  in what was a reserved zero byte and a free flag bit), and the shell
+  answers `wowlan_support`, `supports_gtk_rekey_offload` and
+  `supports_ext_kek_kck` from it. With net-detect match sets,
+  `wowlan_net_detect_limits` is the module's `SCHED_SCAN_SUPPORT` (or the
+  trait's low-power profile without one) with that match count, for
+  `nl80211_parse_sched_scan` of `nd_config`. `set_wowlan` becomes
+  `SET_WOWLAN` (0x0e: triggers and patterns, mask `(len + 7) / 8` bytes,
+  then with the net-detect trigger 0x08 its request as the
+  `SCHED_SCAN_START` record). The module's acceptance is the nl80211 result,
   and the shell keeps the accepted configuration for `wowlan_config`.
   `set_gtk_rekey_material` becomes `SET_REKEY_DATA` (0x0f), and a D3 rekey
   comes back as `GTK_REKEY` (0x0e: BSSID and big-endian replay counter →

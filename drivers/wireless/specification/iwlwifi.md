@@ -7436,8 +7436,7 @@ both radios over the `WIFI` host's `ext::WOWLAN` records
 
 While suspended, neither service step touches the transport.
 
-**Not covered.** Net-detect (the module has no scheduled-scan owner; nothing
-is advertised). The ARP/NS protocol offload is sent with no addresses,
+**Not covered.** Net-detect is §3.178. The ARP/NS protocol offload is sent with no addresses,
 because a module cannot read the interface's IPv4/IPv6 addresses (built in:
 `HostAddresses::of_interface`). The wake report is kept but not delivered
 (neither is it built in). Tests (unexecuted): `wireless/module-wire`
@@ -7995,7 +7994,7 @@ notification stops the transport and ends the request.
 **Not covered.** The associated (MLD serving-link) scheduled scan: its
 RF authority (`mld_policy::ScanAuthority`) is bound to the built-in
 device, so the module refuses a start while associated, as mvm does.
-WoWLAN net-detect in the module. The Gen2 radio is §3.177.
+The Gen2 radio is §3.177, net-detect §3.178.
 Tests (unexecuted): `wireless/module-wire`
 `smoke_module_wire_sched_scan_records`; `wireless/module-host`
 `smoke_module_host_sched_scan_follows_ext_flags`.
@@ -8137,51 +8136,6 @@ restart. The host request epoch replaces the built-in scan generation.
 
 **Not covered.** The associated scheduled scan (mvm idle-only as built in).
 Tests: none new (the wire and host records are §3.176's).
-
-### 3.186 Region-based firmware error dump (B28, part 3)
-
-**Linux source.** fw/dbg.c (`iwl_fw_error_ini_dump`,
-`iwl_dump_ini_file_gen`, `iwl_dump_ini_trigger`,
-`iwl_dump_ini_dump_regions_prep`, `iwl_dump_ini_mem_prep`,
-`iwl_dump_ini_mem`, `iwl_dump_ini_info`, `iwl_dump_ini_region_ops`,
-`iwl_fw_dbg_ini_collect`, `iwl_fw_dbg_collect_sync`), iwl-dbg-tlv.c
-(`iwl_dbg_tlv_tp_trigger`), fw/error-dump.h, drivers/base/devcoredump.c.
-Code: `fw_ini_dump.rs` (file format, region collectors),
-`runtime_debug_ini.rs` (`debug_sync_time_point`, device reads),
-`fw_coredump.rs` (the file).
-
-**Behaviour.** At `FW_ASSERT` / `FW_HW_ERROR` (after the error logs of
-§3.107) and `HOST_ALIVE_TIMEOUT` (ALIVE not received), each active
-trigger of the time point (§3.185) with occurrences left fires once,
-synchronously: the regions of its mask minus the unsupported ones, in id
-order, with the verbose dump type (a v2+ region needs the `NO_LIMIT`
-policy), PHY-periphery regions only at `FW_ASSERT`, all read under one
-NIC-access grab (NIC-access regions are dropped without it). Collectors:
-internal (SMEM) and DRAM monitor buffers with their monitor-pointer header
-(per-family `mon_*_regs`), LMAC/UMAC error tables, special device memory,
-device memory, periphery MAC/PHY (WMAL indirect)/MAC range/PHY range/SNPS
-DPHYIP, CSR, PCI config space (built-in only), DBGI SRAM, paging blocks
-and the response/notification packet when one is given. The file is
-Linux's: `iwl_fw_ini_dump_file_hdr` (barker 0x14789633), the dump-info
-TLV (time point, reason, versions from ALIVE, `CSR_HW_REV` type/step,
-`CSR_HW_RF_ID` fields, monitor mode, regions mask, build tag, debug
-config names), then one TLV per collected region. Built in, the dump
-becomes `/sys/kernel/debug/iwlwifi/<pci device>/devcoredump` (read-only,
-`CAP_SYSLOG`, one dump per device kept for devcoredump's 5 minutes, a
-newer dump dropped meanwhile); the module logs its size. Both builds
-collect.
-
-**Not covered.** TXF/RXF and DRAM_IMR regions; the reset handshake
-(`RESET_DURING_ASSERT`, `SPLIT_DUMP_RESET`: all regions are read in one
-pass); the consecutive-trigger window, dump delay and the worker queue
-(collection is synchronous); stop/restart of recording,
-`DUMP_COMPLETE_CMD`, `reset_fw` policy (NARF always restarts) and the
-NMI for `STOP_FW_ONLY`; triggers at the other time points (§3.185); the
-Bz CNVI MAC step (`hw_step` is `CSR_HW_REV & 0xf`); devcoredump's
-write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
-(unexecuted): `smoke_iwl_fw_ini_dump_file_layout`,
-`smoke_iwl_fw_ini_dump_collection_rules`
-(`drivers/wireless/iwlwifi/fw_dump`).
 
 ### 3.164 MLO channel switch following (B27, Sc/Bz MLD; implementation, validation pending)
 
@@ -8327,6 +8281,95 @@ Linux 7.3/7.4 mld (`IWL_MLD_EMLSR_EXIT_RFI` is only declared); low-latency
 causes other than traffic do not exist natively. Tests (unexecuted):
 `smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan`
 (`drivers/wireless/iwlwifi/mlo`).
+
+### 3.178 iwlwifi.ko WoWLAN net-detect (B29, part; Gen2 and Gen3)
+
+**Linux.** `mvm/d3.c::{__iwl_mvm_suspend,iwl_mvm_netdetect_config,__iwl_mvm_resume,iwl_mvm_query_netdetect_reasons}`
+(AX200/AX201 and AX210), `mld/d3.c::{iwl_mld_wowlan_suspend,iwl_mld_netdetect_config,iwl_mld_wowlan_resume,iwl_mld_process_netdetect_res}`
+(Bz/Sc); `nl80211_parse_wowlan_nd` with the wiphy's scheduled-scan limits
+and `max_nd_match_sets`.
+
+**Host.** `WOWLAN_SUPPORT` carries `max_nd_match_sets` in its formerly
+reserved byte 3 and the ND random-address flag as 0x20 (old modules send
+zero: no net-detect). With match sets the shell answers
+`wowlan_net_detect_limits` with the module's `SCHED_SCAN_SUPPORT` and that
+match count (the trait's low-power profile without one). `SET_WOWLAN`
+gains trigger 0x08: the `nd_config` follows the patterns as the
+`SCHED_SCAN_START` record (drivers/wireless/specification/spec.md §4.1).
+
+**Module.** Both radios advertise the built-in D3 surface's net-detect
+(`mvm_d3::support` / `mld_d3::Api::support`: the match sets of the
+admitted SCAN_OFFLOAD_UPDATE_PROFILES version, ND random address).
+`SET_WOWLAN` re-validates with `Wake::from_config` as built in. A system
+suspend of an unassociated station with `nd_config`:
+
+- Gen2 (`module/mvm_net_detect.rs`): the ordinary close (which also ends a
+  scheduled scan, §3.177), the channels of `net_detect_channels`, then
+  `Owner::net_detect_suspend` (scheduled start, D3_CONFIG_CMD, D3
+  transport) under the passive channel fence, with the scan power program
+  only for directed probes. Resume: `Owner::net_detect_resume`; a kept
+  idle station continues without a restart.
+- Gen3 (`module/net_detect.rs`): a running scheduled scan stops (reported
+  STOPPED), the scheduled-start preflight, `scheduled_start::firmware_start`,
+  D3_CONFIG_CMD (mvm 10 s, mld zeroed) and the D3 transport. Resume: the
+  D3 exit, notifications, match report and mvm scan stop, now shared with
+  the built-in device in `mld_net_detect_d3.rs` (`mld_net_detect.rs`
+  delegates).
+
+A failed D3 entry stops the transport and aborts the suspend; any other
+resume outcome restarts the station, as built in.
+
+**Not covered.** The wake report is kept, not delivered (as built in);
+the built-in gaps of §3.181 (query-based results, the resume's D3
+power/regulatory updates, 11-profile Gen3 firmwares). Tests (unexecuted):
+`wireless/module-wire` `smoke_module_wire_wowlan_net_detect_records`;
+`wireless/module-host` `smoke_module_host_wowlan_net_detect_limits`.
+
+### 3.186 Region-based firmware error dump (B28, part 3)
+
+**Linux source.** fw/dbg.c (`iwl_fw_error_ini_dump`,
+`iwl_dump_ini_file_gen`, `iwl_dump_ini_trigger`,
+`iwl_dump_ini_dump_regions_prep`, `iwl_dump_ini_mem_prep`,
+`iwl_dump_ini_mem`, `iwl_dump_ini_info`, `iwl_dump_ini_region_ops`,
+`iwl_fw_dbg_ini_collect`, `iwl_fw_dbg_collect_sync`), iwl-dbg-tlv.c
+(`iwl_dbg_tlv_tp_trigger`), fw/error-dump.h, drivers/base/devcoredump.c.
+Code: `fw_ini_dump.rs` (file format, region collectors),
+`runtime_debug_ini.rs` (`debug_sync_time_point`, device reads),
+`fw_coredump.rs` (the file).
+
+**Behaviour.** At `FW_ASSERT` / `FW_HW_ERROR` (after the error logs of
+§3.107) and `HOST_ALIVE_TIMEOUT` (ALIVE not received), each active
+trigger of the time point (§3.185) with occurrences left fires once,
+synchronously: the regions of its mask minus the unsupported ones, in id
+order, with the verbose dump type (a v2+ region needs the `NO_LIMIT`
+policy), PHY-periphery regions only at `FW_ASSERT`, all read under one
+NIC-access grab (NIC-access regions are dropped without it). Collectors:
+internal (SMEM) and DRAM monitor buffers with their monitor-pointer header
+(per-family `mon_*_regs`), LMAC/UMAC error tables, special device memory,
+device memory, periphery MAC/PHY (WMAL indirect)/MAC range/PHY range/SNPS
+DPHYIP, CSR, PCI config space (built-in only), DBGI SRAM, paging blocks
+and the response/notification packet when one is given. The file is
+Linux's: `iwl_fw_ini_dump_file_hdr` (barker 0x14789633), the dump-info
+TLV (time point, reason, versions from ALIVE, `CSR_HW_REV` type/step,
+`CSR_HW_RF_ID` fields, monitor mode, regions mask, build tag, debug
+config names), then one TLV per collected region. Built in, the dump
+becomes `/sys/kernel/debug/iwlwifi/<pci device>/devcoredump` (read-only,
+`CAP_SYSLOG`, one dump per device kept for devcoredump's 5 minutes, a
+newer dump dropped meanwhile); the module logs its size. Both builds
+collect.
+
+**Not covered.** TXF/RXF and DRAM_IMR regions; the reset handshake
+(`RESET_DURING_ASSERT`, `SPLIT_DUMP_RESET`: all regions are read in one
+pass); the consecutive-trigger window, dump delay and the worker queue
+(collection is synchronous); stop/restart of recording,
+`DUMP_COMPLETE_CMD`, `reset_fw` policy (NARF always restarts) and the
+NMI for `STOP_FW_ONLY`; triggers at the other time points (§3.185); the
+Bz CNVI MAC step (`hw_step` is `CSR_HW_REV & 0xf`); devcoredump's
+write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
+(unexecuted): `smoke_iwl_fw_ini_dump_file_layout`,
+`smoke_iwl_fw_ini_dump_collection_rules`
+(`drivers/wireless/iwlwifi/fw_dump`).
+
 
 ## 4. References
 

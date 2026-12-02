@@ -28,8 +28,8 @@
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
 //!
 //! Scope is every id of the built-in table. Built in only: AP/P2P, monitor
-//! injection, the associated (MLD) scheduled scan, net-detect, MLO further
-//! links, Gen2 roaming, and BIOS SAR/PPAG.
+//! injection, the associated (MLD) scheduled scan, MLO further links, Gen2
+//! roaming, and BIOS SAR/PPAG.
 
 pub(crate) mod absent;
 pub mod kernel;

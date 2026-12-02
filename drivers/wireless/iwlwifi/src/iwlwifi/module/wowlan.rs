@@ -8,8 +8,8 @@
 //! same state here, fed by the `WIFI` host's `ext::WOWLAN` records:
 //!
 //! - `WOWLAN_SUPPORT` once after `REGISTER_WIPHY` (`mvm_d3::support` /
-//!   `mld_d3::Api::support`, without net-detect: the module has no
-//!   scheduled-scan owner);
+//!   `mld_d3::Api::support`, with net-detect when the D3 surface admits
+//!   its profiles: `module/mvm_net_detect.rs`, `module/net_detect.rs`);
 //! - `SET_WOWLAN`, re-validated with `mvm_d3::Wake::from_config` exactly as
 //!   built in (`-EINVAL` like nl80211's `parse_wowlan`), and a change of
 //!   enablement runs `.set_wakeup` through `narf_pci_pm_op` (result ignored,
@@ -72,13 +72,17 @@ impl Host {
     }
 
     /// `WOWLAN_SUPPORT` from the radio's `wiphy->wowlan` (`support`),
-    /// without net-detect.
+    /// net-detect included (`WIPHY_WOWLAN_NET_DETECT`,
+    /// `NL80211_FEATURE_ND_RANDOM_MAC_ADDR`).
     pub(super) fn support_report(&self, support: Option<WowlanSupport>) -> Option<Report> {
         let api = self.api?;
+        // `mvm_d3::support` names the ND random address unconditionally;
+        // cfg80211 only reads it beside `WIPHY_WOWLAN_NET_DETECT`.
+        let support = support?;
         let support = WowlanSupport {
-            net_detect_max_match_sets: 0,
-            net_detect_random_mac: false,
-            ..support?
+            net_detect_random_mac: support.net_detect_random_mac
+                && support.net_detect_max_match_sets != 0,
+            ..support
         };
         let capability = wire::WowlanCapability {
             support,

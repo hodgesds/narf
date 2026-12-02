@@ -9,27 +9,14 @@
 //! `IWL_D3_ND_MATCH_INFO` expected, `iwl_mld_netdetect_match_info_handler`,
 //! `iwl_mld_process_netdetect_res`). The scan is the Gen3 scheduled-scan
 //! firmware start (sc_scheduled.rs); D3 entry and exit are those of the
-//! associated WoWLAN (§3.124, §3.125).
-use super::super::super::mld_d3::{self, OpMode};
+//! associated WoWLAN (§3.124, §3.125). The D3 framing over the transport
+//! is shared with iwlwifi.ko (mld_net_detect_d3.rs).
+use super::super::super::mld_d3;
+use super::super::super::mld_net_detect_d3 as nd;
+pub(super) use super::super::super::mld_net_detect_d3::NetDetect;
 use super::super::super::mvm_d3 as d3;
-use super::super::super::native_band::Channel;
 use super::super::super::scheduled_wire as wire;
-use super::super::scheduled::abort_scheduled_scan;
 use super::*;
-
-/// `WIDE_ID(SCAN_GROUP, OFFLOAD_MATCH_INFO_NOTIF)`.
-const SCAN_GROUP: u8 = 0x6;
-const OFFLOAD_MATCH_INFO_NOTIF: u8 = 0xfc;
-/// `IWL_MVM_D3_NOTIF_TIMEOUT`: the resume notifications' wait.
-const NOTIF_TIMEOUT_MS: u64 = 333;
-
-/// What the D3 scan was programmed with: `mvm->nd_channels` (the match
-/// info's channel bits index the request's channel list) and the match
-/// sets (`nd_config->match_sets`).
-pub(super) struct NetDetect {
-    channels: Vec<Channel>,
-    matches: Vec<narf_wireless::NetDetectMatch>,
-}
 
 impl Device {
     /// cfg80211 parses `nd_config` with the wiphy's scheduled-scan limits
@@ -93,10 +80,7 @@ impl Device {
         // A cancelled entry leaves this set: the pump repairs it.
         state.needs_reset = true;
         state.stop_completed = false;
-        let d3_config = match api.op {
-            OpMode::Mvm => d3::d3_config(),
-            OpMode::Mld => [0; 12],
-        };
+        let d3_config = nd::d3_config(api.op);
         let result = {
             let hw = &mut state.hardware;
             crate::future_heap::build(|| async {
@@ -132,7 +116,7 @@ impl Device {
         let result = match api {
             Some(api) => {
                 let hw = &mut state.hardware;
-                crate::future_heap::build(|| net_detect_exit(hw, &api, &detect)).await
+                crate::future_heap::build(|| nd::exit(hw, &api, &detect)).await
             }
             None => Err("Gen3 net-detect resume without its D3 surface"),
         };
@@ -152,70 +136,4 @@ impl Device {
             }
         }
     }
-}
-
-/// `iwl_trans_d3_resume`, the D3 notifications (WOWLAN_INFO, the wake
-/// packet when its reason is set, D3_END and the match info: mld expects
-/// it, mvm takes it when it came), the report of
-/// `iwl_mvm_query_netdetect_reasons` / `iwl_mld_process_netdetect_res`,
-/// and the scan stop. Returns the report and whether the station is kept.
-async fn net_detect_exit(
-    hw: &mut Hardware,
-    api: &mld_d3::Api,
-    detect: &NetDetect,
-) -> Result<(d3::WakeReport, bool), &'static str> {
-    if !hw.is_in_d3() {
-        return Err("Gen3 net-detect resume without D3");
-    }
-    hw.d3_resume().await?;
-    let deadline = narf_time::Deadline::after_ms(NOTIF_TIMEOUT_MS);
-    let remaining =
-        || (narf_time::wall::cycles_to_ns(deadline.remaining_cycles()) / 1_000_000).max(1);
-    let info = hw
-        .wait_notification(
-            d3::PROT_OFFLOAD_GROUP,
-            d3::WOWLAN_INFO_NOTIFICATION,
-            remaining(),
-        )
-        .await?;
-    let status = mld_d3::parse_info(api.info, &info.payload)?;
-    if status.reasons & d3::reason::HAS_WAKE_PACKET != 0 {
-        hw.wait_notification(
-            d3::PROT_OFFLOAD_GROUP,
-            d3::WOWLAN_WAKE_PKT_NOTIFICATION,
-            remaining(),
-        )
-        .await?;
-    }
-    let end = hw
-        .wait_notification(d3::PROT_OFFLOAD_GROUP, d3::D3_END_NOTIFICATION, remaining())
-        .await?;
-    let reset = d3::parse_d3_end(&end.payload)?;
-    let arrived = hw
-        .notifications
-        .iter()
-        .position(|p| p.header.group_id == SCAN_GROUP && p.header.cmd == OFFLOAD_MATCH_INFO_NOTIF)
-        .and_then(|at| hw.notifications.remove(at));
-    let packet = match arrived {
-        Some(packet) => Some(packet),
-        None if api.op == OpMode::Mld => Some(
-            hw.wait_notification(SCAN_GROUP, OFFLOAD_MATCH_INFO_NOTIF, remaining())
-                .await?,
-        ),
-        None => None,
-    };
-    let info = packet.and_then(|packet| {
-        d3::parse_match_info(&packet.payload, usize::from(api.base.nd_profiles)).ok()
-    });
-    let frequencies: Vec<u32> = detect.channels.iter().map(|ch| ch.frequency()).collect();
-    let report = d3::report_net_detect(&status, info.as_ref(), &detect.matches, &frequencies);
-    // mvm stops the scan unless a reset is required (a failure keeps the
-    // error and restarts); in mld the match info ended it
-    // (`mld->scan.status = 0`), so its stop sends nothing.
-    let keep = !reset
-        && match api.op {
-            OpMode::Mvm => abort_scheduled_scan(hw, false).await.is_ok(),
-            OpMode::Mld => true,
-        };
-    Ok((report, keep))
 }

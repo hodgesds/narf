@@ -702,24 +702,28 @@ pub struct WowlanCapability {
 }
 
 /// Encode [`OP_WOWLAN_SUPPORT`]: `flags u8 | max_patterns u8 |
-/// min_pattern_len u8 | reserved u8 | max_pattern_len u16 |
+/// min_pattern_len u8 | nd_match_sets u8 | max_pattern_len u16 |
 /// max_packet_offset u16`; flags: disconnect 0x01, magic packet 0x02, GTK
-/// rekey 0x04, GTK rekey failure 0x08, extended KEK/KCK 0x10. The
-/// net-detect fields are not carried.
+/// rekey 0x04, GTK rekey failure 0x08, extended KEK/KCK 0x10, net-detect
+/// random address 0x20 (`NL80211_FEATURE_ND_RANDOM_MAC_ADDR`).
+/// `nd_match_sets` is `wowlan->max_nd_match_sets`: nonzero offers
+/// `WIPHY_WOWLAN_NET_DETECT`. A module without net-detect sends zero there
+/// (the byte was reserved zero before net-detect was carried).
 pub fn encode_wowlan_support(capability: &WowlanCapability) -> [u8; 8] {
     let s = &capability.support;
     let flags = u8::from(s.disconnect)
         | u8::from(s.magic_packet) << 1
         | u8::from(s.gtk_rekey) << 2
         | u8::from(s.gtk_rekey_failure) << 3
-        | u8::from(capability.ext_kek_kck) << 4;
+        | u8::from(capability.ext_kek_kck) << 4
+        | u8::from(s.net_detect_random_mac) << 5;
     let max = s.max_pattern_len.to_le_bytes();
     let offset = s.max_packet_offset.to_le_bytes();
     [
         flags,
         s.max_patterns,
         s.min_pattern_len,
-        0,
+        s.net_detect_max_match_sets,
         max[0],
         max[1],
         offset[0],
@@ -728,9 +732,9 @@ pub fn encode_wowlan_support(capability: &WowlanCapability) -> [u8; 8] {
 }
 
 /// Patterns need `1 <= min <= max` when any is offered; extended KEK/KCK
-/// needs GTK rekeying.
+/// needs GTK rekeying; the net-detect random address needs net-detect.
 pub fn decode_wowlan_support(b: &[u8]) -> Result<WowlanCapability, i32> {
-    if b.len() != 8 || b[0] & !0x1f != 0 || b[3] != 0 {
+    if b.len() != 8 || b[0] & !0x3f != 0 || (b[0] & 0x20 != 0 && b[3] == 0) {
         return Err(EINVAL);
     }
     let support = WowlanSupport {
@@ -742,8 +746,8 @@ pub fn decode_wowlan_support(b: &[u8]) -> Result<WowlanCapability, i32> {
         min_pattern_len: b[2],
         max_pattern_len: u16_at(b, 4),
         max_packet_offset: u16_at(b, 6),
-        net_detect_max_match_sets: 0,
-        net_detect_random_mac: false,
+        net_detect_max_match_sets: b[3],
+        net_detect_random_mac: b[0] & 0x20 != 0,
     };
     let ext_kek_kck = b[0] & 0x10 != 0;
     let patterns_ok = if support.max_patterns == 0 {
@@ -762,22 +766,25 @@ pub fn decode_wowlan_support(b: &[u8]) -> Result<WowlanCapability, i32> {
 }
 
 /// Encode [`EVENT_SET_WOWLAN`]: `enabled u8 | triggers u8 (disconnect 0x01,
-/// magic packet 0x02, GTK rekey failure 0x04) | pattern_count u8 | reserved
-/// u8`, then per pattern `offset u32 | len u16 | reserved u16 |
-/// mask[(len + 7) / 8] | pattern[len]`. `None` (cleared) is four zero bytes.
-/// `None` back for a configuration the record cannot carry: net-detect,
-/// more than 255 patterns, or a pattern whose mask length is not
-/// `(len + 7) / 8`.
+/// magic packet 0x02, GTK rekey failure 0x04, net-detect 0x08) |
+/// pattern_count u8 | reserved u8`, then per pattern `offset u32 | len u16 |
+/// reserved u16 | mask[(len + 7) / 8] | pattern[len]`, then with
+/// net-detect its `nd_config` as [`encode_sched_scan_request`]'s record
+/// (to the end). `None` (cleared) is four zero bytes. `None` back for a
+/// configuration the record cannot carry: more than 255 patterns, a
+/// pattern whose mask length is not `(len + 7) / 8`, or a net-detect
+/// request the scheduled-scan record cannot carry.
 pub fn encode_set_wowlan(config: Option<&WowlanConfig>) -> Option<Vec<u8>> {
     let Some(config) = config else {
         return Some(alloc::vec![0; 4]);
     };
-    if config.net_detect.is_some() || config.patterns.len() > 255 {
+    if config.patterns.len() > 255 {
         return None;
     }
     let triggers = u8::from(config.disconnect)
         | u8::from(config.magic_packet) << 1
-        | u8::from(config.gtk_rekey_failure) << 2;
+        | u8::from(config.gtk_rekey_failure) << 2
+        | u8::from(config.net_detect.is_some()) << 3;
     let mut out = alloc::vec![1, triggers, config.patterns.len() as u8, 0];
     for pattern in &config.patterns {
         let len = u16::try_from(pattern.pattern.len()).ok()?;
@@ -790,11 +797,14 @@ pub fn encode_set_wowlan(config: Option<&WowlanConfig>) -> Option<Vec<u8>> {
         out.extend_from_slice(&pattern.mask);
         out.extend_from_slice(&pattern.pattern);
     }
+    if let Some(request) = &config.net_detect {
+        out.extend_from_slice(&encode_sched_scan_request(request)?);
+    }
     Some(out)
 }
 
 pub fn decode_set_wowlan(b: &[u8]) -> Result<Option<WowlanConfig>, i32> {
-    if b.len() < 4 || b[0] > 1 || b[1] & !0x07 != 0 || b[3] != 0 {
+    if b.len() < 4 || b[0] > 1 || b[1] & !0x0f != 0 || b[3] != 0 {
         return Err(EINVAL);
     }
     if b[0] == 0 {
@@ -824,15 +834,19 @@ pub fn decode_set_wowlan(b: &[u8]) -> Result<Option<WowlanConfig>, i32> {
         });
         at += 8 + mask_len + len;
     }
-    if at != b.len() {
+    let net_detect = if b[1] & 0x08 != 0 {
+        Some(decode_sched_scan_request(&b[at..])?)
+    } else if at != b.len() {
         return Err(EINVAL);
-    }
+    } else {
+        None
+    };
     Ok(Some(WowlanConfig {
         disconnect: b[1] & 0x01 != 0,
         magic_packet: b[1] & 0x02 != 0,
         gtk_rekey_failure: b[1] & 0x04 != 0,
         patterns,
-        net_detect: None,
+        net_detect,
     }))
 }
 

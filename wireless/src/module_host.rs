@@ -49,7 +49,7 @@
 //! | `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED` / `CONTROL_PORT_TX` | key, key id, port and EAPOL records; only with `FLAG_EXTERNAL_SME` |
 //! | `SET_CQM_RSSI` | one RSSI threshold and its hysteresis, or disabled; only with `ext::CQM_RSSI` |
 //! | `SET_TX_POWER` | the user TX power limit in dBm, or automatic; only with `ext::TX_POWER` |
-//! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers and patterns; the GTK rekey material; only with `ext::WOWLAN` |
+//! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers, patterns and net-detect request; the GTK rekey material; only with `ext::WOWLAN` |
 //! | `ROAM` | [`encode_connect`] for another BSS of the associated ESS; only with `ext::ROAM` |
 //! | `SCHED_SCAN_START` / `SCHED_SCAN_STOP` | the parsed scheduled-scan request; empty; only with `ext::SCHED_SCAN` |
 //!
@@ -1145,13 +1145,29 @@ impl WirelessNetIface for ModuleWiphy {
         }
     }
 
-    /// `wiphy->wowlan` as the module reported it (no net-detect).
+    /// `wiphy->wowlan` as the module reported it.
     fn wowlan_support(&self) -> Option<crate::WowlanSupport> {
         self.wowlan_capability()
             .map(|capability| capability.support)
     }
+    /// `nl80211_parse_sched_scan` for `nd_config` takes the wiphy's
+    /// scheduled-scan limits with `wowlan->max_nd_match_sets`: the module's
+    /// `SCHED_SCAN_SUPPORT` when it reported one, else the trait's
+    /// low-power profile.
     fn wowlan_net_detect_limits(&self) -> Option<crate::SchedScanSupport> {
-        None
+        let support = self.wowlan_capability()?.support;
+        if support.net_detect_max_match_sets == 0 {
+            return None;
+        }
+        let base = (self.ext & wire::ext::SCHED_SCAN != 0)
+            .then(|| self.sched.lock().support)
+            .flatten()
+            .unwrap_or(crate::SchedScanSupport::NET_DETECT);
+        Some(crate::SchedScanSupport {
+            max_match_sets: support.net_detect_max_match_sets,
+            random_mac: support.net_detect_random_mac,
+            ..base
+        })
     }
     /// `nl80211_set_wowlan`: the module validates and keeps it (its
     /// `.set_wakeup`); the shell keeps what the module accepted.

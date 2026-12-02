@@ -311,6 +311,95 @@ fn smoke_module_wire_wowlan_records() -> TestResult {
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_wowlan_records);
 
+/// WoWLAN net-detect: the match sets and random-address flag of
+/// `WOWLAN_SUPPORT`, and `SET_WOWLAN`'s trailing `nd_config` record.
+fn smoke_module_wire_wowlan_net_detect_records() -> TestResult {
+    let capability = WowlanCapability {
+        support: WowlanSupport {
+            disconnect: true,
+            magic_packet: true,
+            net_detect_max_match_sets: 11,
+            net_detect_random_mac: true,
+            ..WowlanSupport::default()
+        },
+        ext_kek_kck: false,
+    };
+    let record = encode_wowlan_support(&capability);
+    if record[3] != 11 || record[0] & 0x20 == 0 || decode_wowlan_support(&record) != Ok(capability)
+    {
+        return TestResult::Fail("net-detect WoWLAN support did not round-trip");
+    }
+    // A module without net-detect: the old record, zero match sets.
+    let plain = encode_wowlan_support(&WowlanCapability {
+        support: WowlanSupport {
+            magic_packet: true,
+            ..WowlanSupport::default()
+        },
+        ext_kek_kck: false,
+    });
+    if plain[3] != 0
+        || decode_wowlan_support(&plain).map(|c| c.support.net_detect_max_match_sets) != Ok(0)
+    {
+        return TestResult::Fail("plain WoWLAN support carries net-detect");
+    }
+    let mut random_only = plain;
+    random_only[0] |= 0x20;
+    let mut unknown = plain;
+    unknown[0] |= 0x40;
+    if decode_wowlan_support(&random_only).is_ok() || decode_wowlan_support(&unknown).is_ok() {
+        return TestResult::Fail("malformed net-detect support accepted");
+    }
+    let request = sched_request();
+    let config = WowlanConfig {
+        disconnect: false,
+        magic_packet: true,
+        gtk_rekey_failure: false,
+        patterns: alloc::vec![WowlanPattern {
+            mask: alloc::vec![0xff],
+            pattern: (0u8..8).collect(),
+            offset: 0,
+        }],
+        net_detect: Some(request.clone()),
+    };
+    let (Some(wire), Some(nd)) = (
+        encode_set_wowlan(Some(&config)),
+        encode_sched_scan_request(&request),
+    ) else {
+        return TestResult::Fail("net-detect configuration not encoded");
+    };
+    if wire[1] != 0x0a
+        || wire.len() != 4 + 8 + 1 + 8 + nd.len()
+        || wire[4 + 8 + 1 + 8..] != nd[..]
+        || decode_set_wowlan(&wire) != Ok(Some(config.clone()))
+    {
+        return TestResult::Fail("net-detect configuration did not round-trip");
+    }
+    let mut no_record = wire.clone();
+    no_record.truncate(4 + 8 + 1 + 8);
+    let mut no_trigger = wire.clone();
+    no_trigger[1] &= !0x08;
+    let mut long = wire.clone();
+    long.push(0);
+    if decode_set_wowlan(&no_record).is_ok()
+        || decode_set_wowlan(&no_trigger).is_ok()
+        || decode_set_wowlan(&long).is_ok()
+    {
+        return TestResult::Fail("malformed net-detect configuration accepted");
+    }
+    let mut zero = config;
+    if let Some(nd) = zero.net_detect.as_mut() {
+        nd.plans[0].iterations = Some(0);
+    }
+    if encode_set_wowlan(Some(&zero)).is_some() {
+        return TestResult::Fail("unencodable net-detect request encoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-wire",
+    smoke_module_wire_wowlan_net_detect_records
+);
+
 fn smoke_module_wire_rfkill_record() -> TestResult {
     if decode_rfkill(&encode_rfkill(true)) != Ok(true)
         || decode_rfkill(&encode_rfkill(false)) != Ok(false)
