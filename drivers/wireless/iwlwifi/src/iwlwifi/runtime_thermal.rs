@@ -191,6 +191,27 @@ impl Hardware {
         Ok(true)
     }
 
+    /// mvm/rfi.c `iwl_rfi_deactivate_notif_handler`: firmware reports that
+    /// RFI mitigation was deactivated (SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF`,
+    /// `struct iwl_rfi_deactivate_notif`); mvm logs the reason. mld has no
+    /// handler. Linux never activates RFI (`iwl_rfi_supported()` is false),
+    /// so neither does NARF.
+    pub(super) fn rfi_notification(&self, packet: &Packet) -> bool {
+        if (packet.header.group_id, packet.header.cmd) != (2, 0xff)
+            || self.thermal_op() != OpMode::Mvm
+            || packet.payload.len() < 4
+        {
+            return false;
+        }
+        let reason = u32::from_le_bytes(packet.payload[..4].try_into().unwrap());
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "iwlwifi: RFIm is deactivated, reason = {reason}"
+        );
+        true
+    }
+
     /// The radio is hardware-killed: CT-kill or the RF-kill switch
     /// (`iwl_mvm_is_radio_killed`, mld `radio_kill.hw || radio_kill.ct`).
     pub(in crate::iwlwifi) fn radio_killed(&self) -> bool {

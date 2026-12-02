@@ -18,14 +18,18 @@ fn packet(group: u8, cmd: u8, payload: &[u8]) -> Packet {
     }
 }
 
-struct Model(Option<Hardware>);
+/// The model transport and the firmware side that owns its RAM registers;
+/// the registers outlive the transport (fields drop after `Drop::drop`).
+struct Model(Option<Hardware>, model::Firmware);
 impl Model {
-    fn mvm(capabilities: &[usize]) -> Self {
-        let (mut hw, _firmware, _trace) =
-            model::station_model_for_format(rx_rfh::CompletionFormat::Ax210);
+    fn new(format: rx_rfh::CompletionFormat, capabilities: &[usize]) -> Self {
+        let (mut hw, firmware, _trace) = model::station_model_for_format(format);
         hw.platform_facts =
             super::super::super::firmware_api::PlatformFacts::with(capabilities, &[], 0x4d);
-        Self(Some(hw))
+        Self(Some(hw), firmware)
+    }
+    fn mvm(capabilities: &[usize]) -> Self {
+        Self::new(rx_rfh::CompletionFormat::Ax210, capabilities)
     }
     fn hw(&mut self) -> &mut Hardware {
         self.0.as_mut().unwrap()
@@ -105,4 +109,26 @@ fn smoke_iwl_rfkill_switch_reports_hardware_block() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/rfkill",
     smoke_iwl_rfkill_switch_reports_hardware_block
+);
+
+/// mvm/rfi.c `iwl_rfi_deactivate_notif_handler`: mvm consumes (and logs)
+/// SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF`; mld has no handler; a notification
+/// shorter than its 4-byte reason is not consumed.
+fn smoke_iwl_rfi_deactivate_notification_is_mvm_only() -> TestResult {
+    let mut model = Model::mvm(&[]);
+    if !model.hw().rfi_notification(&packet(2, 0xff, &[3, 0, 0, 0]))
+        || model.hw().rfi_notification(&packet(2, 0xff, &[3]))
+        || model.hw().rfi_notification(&packet(2, 0xfe, &[3, 0, 0, 0]))
+    {
+        return TestResult::Fail("mvm RFI_DEACTIVATE_NOTIF intake differs");
+    }
+    let mut mld = Model::new(rx_rfh::CompletionFormat::Bz, &[]);
+    if mld.hw().rfi_notification(&packet(2, 0xff, &[3, 0, 0, 0])) {
+        return TestResult::Fail("mld consumed RFI_DEACTIVATE_NOTIF");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/rfi",
+    smoke_iwl_rfi_deactivate_notification_is_mvm_only
 );

@@ -1425,7 +1425,7 @@ impl Hardware {
                 }
                 self.responses.push_back(packet);
             } else {
-                if self.thermal_notification(&packet)? {
+                if self.thermal_notification(&packet)? || self.rfi_notification(&packet) {
                     continue;
                 }
                 if self.notifications.len() == 256 {

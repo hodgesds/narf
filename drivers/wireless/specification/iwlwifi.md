@@ -5872,6 +5872,25 @@ CT-kill, §3.102).
   `-ERFKILL`. iwlwifi.ko: the kill edge still stops the transport, but no
   rfkill report (no KABI).
 
+### 3.104 RFI mitigation (B22)
+
+Linux mvm/rfi.c, fw/api/rfi.h, fw/regulatory.c `iwl_rfi_is_enabled_in_bios`.
+mvm sends `RFI_CONFIG_CMD` (SYSTEM_GROUP 0x0B, the default DDR/DLVR
+lookup table) from `iwl_mvm_up` only when `iwl_rfi_supported()` holds and
+the `_DSM` RFI function (11) enables it. `iwl_rfi_supported()` is hard-wired
+to false ("depends on a platform bugfix"), so Linux never sends
+`RFI_CONFIG_CMD` or `RFI_GET_FREQ_TABLE_CMD`. mld has no RFI code beyond
+command names and an unused EMLSR exit reason. NARF matches: no RFI command
+is sent on any family, and the §3.100 `_DSM` read of function 11 stays
+unused.
+
+The one active Linux path, mvm's `iwl_rfi_deactivate_notif_handler`, is
+ported: a SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF` (0xFF, at least the 4-byte
+`reason`) is consumed on the receive path and its reason logged
+(`runtime_thermal.rs::rfi_notification`), on mvm firmware only. Not covered:
+the debugfs RFI table read and the RFI configuration itself, which Linux
+also keeps disabled.
+
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 
 Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with
