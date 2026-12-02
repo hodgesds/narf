@@ -1133,7 +1133,7 @@ impl Device {
                 Ok(Outcome::Joined(request.bssid))
             }
             Operation::Thermal => {
-                owner.service_thermal().await?;
+                crate::future_heap::build(|| owner.service_thermal()).await?;
                 Ok(Outcome::Done)
             }
             Operation::Maintain => {
@@ -1276,8 +1276,12 @@ impl Device {
             Operation::NetDetectSuspend(detect) => {
                 *pending = None;
                 *scan_time = None;
-                self.execute_net_detect(owner, scheduled, d3_scan, *detect)
-                    .await
+                // Heap-held: keep execute's poll frame inside
+                // build/frame-budget.txt.
+                crate::future_heap::build(|| {
+                    self.execute_net_detect(owner, scheduled, d3_scan, *detect)
+                })
+                .await
             }
         }
     }

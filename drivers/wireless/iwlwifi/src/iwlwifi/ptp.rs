@@ -158,7 +158,9 @@ impl narf_time::phc::HardwareClock for Phc {
 static CLOCKS: IrqSafeSpinLock<alloc::vec::Vec<(usize, u32, Arc<Phc>)>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Register the PHC of `device` (idempotent) and return its index.
+/// Register the PHC of `device` (idempotent) and return its index. Out of
+/// line: it runs inside the async boot/publish chain (build/frame-budget.txt).
+#[inline(never)]
 pub(super) fn register(device: &Arc<dyn Gp2>) -> u32 {
     let key = Arc::as_ptr(device) as *const () as usize;
     if let Some((_, index, _)) = CLOCKS.lock().iter().find(|(k, _, _)| *k == key) {
