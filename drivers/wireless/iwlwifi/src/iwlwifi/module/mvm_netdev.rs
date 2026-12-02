@@ -671,6 +671,8 @@ impl Radio {
             state
                 .owner
                 .set_user_power_save(self.power_save.load(Ordering::Acquire));
+            // BT coex sees the station link, or its absence (mvm_ps.rs).
+            state.owner.station_coex();
             if state.owner.phase() != Phase::DataPrepared {
                 state.owner.station_poll_idle()?;
                 return Ok((Vec::new(), Vec::new(), false, false));

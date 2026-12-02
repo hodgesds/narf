@@ -5925,6 +5925,59 @@ defaults to `IWL_LED_RF_STATE` and NARF has no `led_mode` parameter.
   `led_mode` (blink, disable) is not configurable. iwlwifi.ko registers no
   LED (no LED class KABI).
 
+### 3.106 BT coexistence runtime (B20)
+
+Linux mvm/coex.c (AX200/AX201 and AX210, which mvm drives), mld/coex.c and
+mld/mlo.c (Bz/Sc), fw/api/coex.h; code in `coex.rs` (decisions and
+layouts) and `runtime_coex.rs` (the transport's coexistence owner, kept in
+the boxed platform owner of §3.102).
+
+- **Init.** `BT_CONFIG` (v6, `struct iwl_bt_coex_cmd`) at each firmware
+  start: mode `BT_COEX_NW`; mvm enables `SYNC2SCO`, `MPLUT` only with
+  `IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT` (67) and `HIGH_BAND_RET`
+  (`iwl_mvm_send_bt_init_conf`); mld always `MPLUT | HIGH_BAND_RET`.
+  Sending it clears the last notification, the last `BT_COEX_CI` and mld's
+  `bt_is_active`. (NARF previously sent the mld body to mvm firmware.)
+- **Intake.** mvm: `BT_PROFILE_NOTIFICATION` (legacy 0xCE, at least the
+  40-byte `iwl_bt_coex_prof_old_notif`) is consumed on the receive path and
+  re-evaluated (`iwl_mvm_bt_coex_notif_handle`). mld: `BT_COEX_GROUP`
+  `PROFILE_NOTIF` is consumed; it is applied only when firmware advertises
+  notification version 1 and the body has 12 bytes; all zero means BT off.
+- **Station SMPS (mvm).** The station link's `IWL_MVM_SMPS_REQ_BT_COEX`
+  request (smps.rs, §3.92): STATIC from `BT_VERY_HIGH_TRAFFIC` with
+  `COEX_SCHEMA_2` (45), else from `BT_HIGH_TRAFFIC`; DYNAMIC from
+  `BT_LOW_TRAFFIC`; AUTOMATIC off 2.4GHz, before association, or with the
+  PHY's `rrc_status` bit. Gen2 (`mvm_ps.rs`) and AX210 (`connection_ps.rs`)
+  feed it each step; mld has no driver SMPS.
+- **Before AX210 only (AX200/AX201).** On a notification or a station link
+  change (`iwl_mvm_bt_coex_vif_change`: association, channel, width) the
+  2.4GHz station channel becomes the primary channel inhibition
+  (`iwl_ci_mask`, 20 / 40 below / 40 above) and `BT_COEX_CI` (24 bytes) is
+  sent when it differs from the last one. The station's reduced TX power
+  (`BT_COEX_UPDATE_REDUCED_TXP`, `sta_id | BIT(7)`) follows the averaged
+  beacon signal against -62/-65 dBm, off under the LOOSE LUT
+  (`iwl_get_coex_type`), with BT off or unassociated, with the RSSI-event
+  hysteresis of `iwl_mvm_update_link_sig` / `iwl_mvm_bt_rssi_event`. Both
+  commands go out from the runtime command slot (built in) and from the
+  station's power-save maintenance (both builds), without a version lookup,
+  as Linux sends them.
+- **EMLSR input (mld).** `bt_is_active` reaches link selection
+  (`iwl_mld_emlsr_disallowed_with_link`: `EXIT_BT_COEX` on a 2.4GHz link).
+- **Not covered.** mld `iwl_mld_emlsr_check_bt` (exit EMLSR when BT turns
+  on with a 2.4GHz link, retry when it turns off) waits for the MLO exit
+  path (B27). The channel inhibition covers the one station vif: an AP/GO on
+  2.4GHz is not made primary, so no secondary channel or 10 s TCM swap
+  exists. A station that left keeps the last inhibition until the next
+  notification, as Linux. The 2.4GHz non-shared-antenna choice for
+  host-rate frames (`iwl_mvm_get_tx_ant` with
+  `iwl_mvm_bt_coex_is_shared_ant_avail`) is not applied. The rs.c inputs
+  (`coex_agg_time_limit`, `is_mimo_allowed`, `is_ant_avail`,
+  `is_tpc_allowed`, `ttc_status`) and the TX-command `tx_prio` do not apply:
+  these firmware-TLC families use the new TX API and beacon template v9.
+  The debugfs `bt_force_ant` and `bt_tx_prio` overrides are not offered.
+  iwlwifi.ko: intake, `BT_CONFIG`, the Gen2 SMPS request and the Gen2
+  commands through station maintenance; no runtime slot.
+
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 
 Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with

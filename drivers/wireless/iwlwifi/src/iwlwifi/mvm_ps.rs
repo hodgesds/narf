@@ -195,6 +195,31 @@ impl Owner {
         }
     }
 
+    /// mvm/coex.c for the station link (coex.rs): the link facts
+    /// `iwl_mvm_bt_notif_per_link` reads, re-evaluated on a change as
+    /// `iwl_mvm_bt_coex_vif_change` does, and the link's
+    /// `IWL_MVM_SMPS_REQ_BT_COEX` request. The station uses PHY context 0.
+    pub(in crate::iwlwifi) fn station_coex(&mut self) {
+        use super::super::{coex, smps::Requester};
+        let link = self.power_save_owner().is_some().then(|| {
+            let primary = self.power.phy.primary;
+            let span = self.power.phy.span();
+            coex::Link {
+                sta_id: super::data::STATION,
+                phy_id: 0,
+                two_ghz: (1..=14).contains(&primary),
+                channel: primary,
+                width_mhz: span.map_or(20, |span| span.mhz()),
+                center: span.map_or(primary, |span| span.center),
+                associated: true,
+            }
+        });
+        let mode = self.hardware.coex_station(link);
+        if let Some(smps) = self.power_save_owner().and_then(|(ps, _)| ps.smps.as_mut()) {
+            smps.request(Requester::BtCoex, mode);
+        }
+    }
+
     /// mvm `ps_disabled` across a followed channel switch and the MAC
     /// power / RLC resend after its chanctx reassignment (mvm_csa.rs).
     pub(super) fn power_save_channel_switch(&mut self, disabled: Option<bool>, reassigned: bool) {
@@ -247,6 +272,7 @@ impl Owner {
             if let Some(event) = owner.station.cqm_signal(sig) {
                 owner.cqm_event = Some(event);
             }
+            self.hardware.coex_signal(sig);
         }
     }
 
@@ -266,20 +292,22 @@ impl Owner {
 
     pub(super) fn power_save_pending(&self) -> bool {
         let now = low_latency_now();
-        self.power
-            .prepared
-            .as_ref()
-            .and_then(|p| p.mlme.data.as_ref())
-            .and_then(|data| data.ps.as_ref())
-            .is_some_and(|ps| {
-                ps.low_latency.due(now)
-                    || ps.low_latency.pending().is_some()
-                    || ps.station.pending()
-                    || ps.action_queued
-                    || ps.smps.as_ref().is_some_and(|smps| {
-                        smps.action().is_some() || smps.rx_chain_info() != ps.rlc
-                    })
-            })
+        self.hardware.coex_pending()
+            || self
+                .power
+                .prepared
+                .as_ref()
+                .and_then(|p| p.mlme.data.as_ref())
+                .and_then(|data| data.ps.as_ref())
+                .is_some_and(|ps| {
+                    ps.low_latency.due(now)
+                        || ps.low_latency.pending().is_some()
+                        || ps.station.pending()
+                        || ps.action_queued
+                        || ps.smps.as_ref().is_some_and(|smps| {
+                            smps.action().is_some() || smps.rx_chain_info() != ps.rlc
+                        })
+                })
     }
 
     /// One beacon from the current AP: the first is BSS_CHANGED_BEACON_INFO.
@@ -303,6 +331,8 @@ impl Owner {
     ) -> Result<(), &'static str> {
         self.service_smps_action()?;
         self.service_low_latency(policy).await?;
+        // BT_COEX_CI / BT_COEX_UPDATE_REDUCED_TXP (runtime_coex.rs).
+        self.hardware.service_coex().await?;
         loop {
             let Some(command) = self
                 .power_save_owner()

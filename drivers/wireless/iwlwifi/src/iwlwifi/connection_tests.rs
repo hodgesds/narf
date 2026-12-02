@@ -68,6 +68,7 @@ fn connection() -> Connection {
         emlsr: super::super::sc_emlsr::Emlsr::default(),
         mlo_select: super::super::sc_emlsr::Selector::default(),
         active_request: None,
+        bt_active: false,
         mld_association: None,
         ttlm: Default::default(),
         neg_ttlm: Default::default(),

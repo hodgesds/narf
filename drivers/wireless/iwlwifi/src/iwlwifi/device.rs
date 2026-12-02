@@ -1154,7 +1154,14 @@ impl Device {
         state.hardware.set_user_tx_power(self.user_tx_limit());
         let user_power = state.hardware.take_user_tx_power_pending();
         let thermal_smps = state.hardware.thermal_smps();
+        // BT coexistence sees the station link (runtime_coex.rs).
+        let coex_link = state.connection.as_ref().map(|c| c.coex_link());
+        let bt_coex = (
+            state.hardware.coex_station(coex_link),
+            state.hardware.bt_active(),
+        );
         if let Some(connection) = state.connection.as_mut() {
+            connection.set_bt_coex(bt_coex);
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
             connection.set_thermal_smps(thermal_smps);
             if user_power {

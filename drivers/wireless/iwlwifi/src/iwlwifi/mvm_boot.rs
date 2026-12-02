@@ -153,9 +153,7 @@ impl Owner {
         self.hardware
             .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
             .await?;
-        self.hardware
-            .command(1, 0x9b, &defaults.coexistence)
-            .await?;
+        self.hardware.send_bt_init_conf().await?;
         self.hardware.command(2, 1, &defaults.soc).await?;
         // mvm/fw.c::iwl_mvm_lari_cfg follows SoC latency configuration.
         self.hardware
@@ -217,14 +215,10 @@ impl Owner {
     }
 }
 struct Configuration {
-    coexistence: [u8; 8],
     soc: [u8; 8],
 }
 fn configuration(profile: Profile) -> Configuration {
-    let mut c = Configuration {
-        coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
-        soc: [0; 8],
-    };
+    let mut c = Configuration { soc: [0; 8] };
     let flags = if !profile.integrated {
         1
     } else {

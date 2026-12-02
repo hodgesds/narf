@@ -197,6 +197,37 @@ impl Connection {
         }
     }
 
+    /// The station link mvm/coex.c `iwl_mvm_bt_notif_per_link` reads
+    /// (PHY context 0; the AP station id only matters before AX210).
+    pub(in crate::iwlwifi) fn coex_link(&self) -> super::super::coex::Link {
+        let channel = self.beacon.channel;
+        super::super::coex::Link {
+            sta_id: 0,
+            phy_id: 0,
+            two_ghz: self.beacon.band == super::super::native_band::Band::Two,
+            channel,
+            width_mhz: 20 << self.phy.width.min(3),
+            center: if self.phy.center == 0 {
+                channel
+            } else {
+                self.phy.center
+            },
+            associated: true,
+        }
+    }
+
+    /// The BT coexistence inputs (runtime_coex.rs): mvm's
+    /// `IWL_MVM_SMPS_REQ_BT_COEX` request and mld's `bt_is_active` for EMLSR.
+    pub(in crate::iwlwifi) fn set_bt_coex(
+        &mut self,
+        (mode, bt_active): (super::super::smps::Mode, bool),
+    ) {
+        self.bt_active = bt_active;
+        if let Some(smps) = self.ps.as_mut().and_then(|ps| ps.smps.as_mut()) {
+            smps.request(super::super::smps::Requester::BtCoex, mode);
+        }
+    }
+
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
     /// The AP station moved to/from `IEEE80211_STA_AUTHORIZED` after
     /// association (external-supplicant SET_STATION, connection_external.rs).

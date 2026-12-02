@@ -559,7 +559,9 @@ impl Actor {
                     vec![]
                 }
                 (1, 0x9b) => {
-                    if b != [1, 0, 0, 0, 17, 0, 0, 0] {
+                    // coex.rs: SYNC2SCO | HIGH_BAND_RET; the model firmware
+                    // has no BT_MPLUT_SUPPORT.
+                    if b != [1, 0, 0, 0, 0x14, 0, 0, 0] {
                         return Err("MVM configure coexistence");
                     }
                     vec![]

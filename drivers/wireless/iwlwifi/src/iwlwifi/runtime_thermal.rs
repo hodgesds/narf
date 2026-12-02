@@ -29,6 +29,8 @@ pub(in crate::iwlwifi) struct Thermal {
     led: Option<alloc::sync::Arc<super::super::led::Led>>,
     #[cfg(feature = "builtin")]
     led_radio: Option<bool>,
+    /// BT coexistence (runtime_coex.rs).
+    pub(super) coex: Option<alloc::boxed::Box<super::super::coex::Device>>,
 }
 
 impl core::fmt::Debug for Thermal {
@@ -408,8 +410,8 @@ impl Hardware {
         )
     }
 
-    /// Runtime commands are pending: thermal (cTDP, host backoff) or, built
-    /// in, the LED's `LEDS_CMD`.
+    /// Runtime commands are pending: thermal (cTDP, host backoff), BT
+    /// coexistence or, built in, the LED's `LEDS_CMD`.
     pub(in crate::iwlwifi) fn thermal_pending(&self) -> bool {
         #[cfg(feature = "builtin")]
         let led = self.led_command_pending();
@@ -417,6 +419,7 @@ impl Hardware {
         let led = false;
         !self.failed
             && (led
+                || self.coex_pending()
                 || self
                     .thermal_state()
                     .is_some_and(thermal::State::command_pending))
@@ -427,6 +430,7 @@ impl Hardware {
     /// `REPLY_THERMAL_MNG_BACKOFF`. Without running firmware they are
     /// dropped, as Linux refuses them (`-EIO`).
     pub(in crate::iwlwifi) async fn service_thermal(&mut self) -> Result<(), &'static str> {
+        self.service_coex().await?;
         // iwl_m{vm,ld}_send_led_fw_cmd (CMD_ASYNC in Linux).
         #[cfg(feature = "builtin")]
         if self.led_command_pending() && !self.failed {

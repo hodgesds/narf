@@ -311,7 +311,6 @@ impl Hardware {
                 _ => 0,
             };
         let mut runtime = super::super::station_api::RuntimeConfiguration {
-            coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
             soc: [0; 8],
             // AX210/AX211 are mvm-driven: mvm/power.c iwl_mvm_power_update_device.
             power: super::super::ps::device_power(

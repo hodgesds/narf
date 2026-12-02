@@ -96,6 +96,8 @@ pub struct Connection {
     /// Internal MLO scan, measurements and link-selection triggers.
     mlo_select: super::sc_emlsr::Selector,
     active_request: Option<u16>,
+    /// mld `bt_is_active` (runtime_coex.rs), an EMLSR grading input.
+    bt_active: bool,
     /// The association link's final PHY/LINK/STA/TLC bodies, retained so a
     /// primary-link switch can deactivate and later restore it.
     mld_association: Option<super::sc_mlo_assoc::AssociationBodies>,
@@ -274,6 +276,7 @@ impl Connection {
             emlsr: super::sc_emlsr::Emlsr::default(),
             mlo_select: super::sc_emlsr::Selector::default(),
             active_request: None,
+            bt_active: false,
             mld_association: None,
             ttlm: Default::default(),
             neg_ttlm: Default::default(),
@@ -927,6 +930,7 @@ impl Connection {
             emlsr: super::sc_emlsr::Emlsr::default(),
             mlo_select: super::sc_emlsr::Selector::default(),
             active_request: None,
+            bt_active: false,
             mld_association: None,
             ttlm: Default::default(),
             neg_ttlm: Default::default(),
@@ -3148,10 +3152,12 @@ impl Connection {
                 load_not_by_us: phy_id.map_or(0, |p| measure.avg_not_by_us[usize::from(p)]),
             });
         }
-        // BT coexistence notifications are not consumed and no low-latency
-        // classification exists: BT is treated as inactive.
+        // No low-latency classification reaches link selection yet.
         let capable = self.emlsr_capable();
-        if let Some(selection) = self.emlsr.select(&candidates, capable, false, false) {
+        if let Some(selection) = self
+            .emlsr
+            .select(&candidates, capable, self.bt_active, false)
+        {
             self.active_request = Some(selection.active);
         }
     }

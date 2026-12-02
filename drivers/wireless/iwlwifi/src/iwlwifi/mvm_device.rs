@@ -1284,6 +1284,8 @@ impl Device {
                 i32::MIN => None,
                 dbm => Some(dbm.clamp(0, 127) as i8),
             });
+            // BT coex sees the station link, or its absence (mvm_ps.rs).
+            owner.station_coex();
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false, Vec::new()));

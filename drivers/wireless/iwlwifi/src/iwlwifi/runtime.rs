@@ -1455,7 +1455,10 @@ impl Hardware {
                 }
                 self.responses.push_back(packet);
             } else {
-                if self.thermal_notification(&packet)? || self.rfi_notification(&packet) {
+                if self.thermal_notification(&packet)?
+                    || self.rfi_notification(&packet)
+                    || self.coex_notification(&packet)
+                {
                     continue;
                 }
                 if self.notifications.len() == 256 {
@@ -2484,6 +2487,9 @@ pub(super) mod source;
 
 #[path = "runtime_thermal.rs"]
 mod thermal_owner;
+
+#[path = "runtime_coex.rs"]
+mod coex_owner;
 
 #[cfg(feature = "builtin")]
 #[path = "runtime_mld_power.rs"]

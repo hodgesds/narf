@@ -32,7 +32,6 @@ impl Hardware {
         profile: Profile,
     ) -> super::super::station_api::RuntimeConfiguration {
         let mut runtime = super::super::station_api::RuntimeConfiguration {
-            coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
             soc: [0; 8],
             // mld/power.c iwl_mld_update_device_power (D0).
             power: super::super::ps::device_power(

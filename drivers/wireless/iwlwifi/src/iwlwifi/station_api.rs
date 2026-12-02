@@ -180,13 +180,13 @@ pub fn scan_config(nvm: &Nvm) -> [u8; 12] {
 
 /// Required post-INIT_COMPLETE defaults for the station profile (device
 /// power save under the default balanced power scheme, ps.rs). Linux:
-/// mld/coex.c, fw/init.c, mld/power.c and cfg/{ax210,bz,sc}.c.
+/// fw/init.c, mld/power.c and cfg/{ax210,bz,sc}.c; `BT_CONFIG` is built
+/// by coex.rs.
 /// Choose by the PCI configuration, since BE200 uses the discrete GL
 /// configuration while Sc uses the integrated configuration despite both
 /// having Bz-format RFH completions.
 #[derive(Debug)]
 pub struct RuntimeConfiguration {
-    pub coexistence: [u8; 8],
     pub soc: [u8; 8],
     pub power: [u8; 4],
 }
@@ -218,7 +218,6 @@ pub fn runtime_configuration(
         super::ps::OpMode::Mld
     };
     let mut out = RuntimeConfiguration {
-        coexistence: [0; 8],
         soc: [0; 8],
         power: super::ps::device_power(
             op,
@@ -229,8 +228,6 @@ pub fn runtime_configuration(
             false,
         ),
     };
-    put32(&mut out.coexistence, 0, 1); // BT_COEX_NW.
-    put32(&mut out.coexistence, 4, 1 | (1 << 4)); // MPLUT + HIGH_BAND_RET.
     put32(&mut out.soc, 0, flags);
     put32(&mut out.soc, 4, latency);
     Ok(out)

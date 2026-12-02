@@ -16,8 +16,7 @@ fn smoke_runtime_configuration_matches_linux_pci_profiles() -> TestResult {
             Ok(config) => config,
             Err(_) => return TestResult::Fail("known runtime PCI configuration rejected"),
         };
-        if config.coexistence != [1, 0, 0, 0, 17, 0, 0, 0]
-            || config.soc[..4] != flags.to_le_bytes()
+        if config.soc[..4] != flags.to_le_bytes()
             || config.soc[4..] != latency.to_le_bytes()
             || config.power != [1, 0, 0, 0]
         {
