@@ -1202,7 +1202,7 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
     };
     use crate::{ntp, wall};
     const NOW_SEC: i64 = 1_700_000_000;
-    const WINDOW_NS: u64 = 20_000_000;
+    const WINDOW_NS: u64 = 1_000_000_000;
     let set = |modes: u32, freq: i64, offset: i64, status: i32| {
         let mut tx = Timex {
             modes,
@@ -1215,20 +1215,24 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
         tx
     };
 
-    // Discriminator for #2654 (clock trio): the old failure strings carry
-    // no measured value, so a still-failing run cannot tell "steering is a
-    // no-op" (ppm ~0 with rate/mult unset) from a wrong-scale or reader
-    // defect. Report the measured ppm plus the live steer state: rate()
-    // is what set_rate last installed, params().mult the live multiplier,
-    // and the raw pair the counter scale it was derived from. Same
-    // Box::leak pattern as the timer-pump discriminator (#2659).
-    fn fail_rate(what: &str, ppm: i64) -> TestResult {
+    // Discriminator for #2654 (clock trio): a failing run must carry the
+    // measured values, so it can tell "steering is a no-op" (ppm ~0 with
+    // rate/mult unset) from a wrong-scale or reader defect. All four
+    // measurements are reported in one message: the freq-0 reading decides
+    // whether a loss is steer-coupled (freq-0 ~0) or measurement-inherent
+    // (freq-0 shows the same loss). Report the live steer state too:
+    // rate() is what set_rate last installed, params().mult the live
+    // multiplier, and the raw pair the counter scale it was derived from.
+    // Same Box::leak pattern as the timer-pump discriminator (#2659).
+    fn fail_all(ppm_250: i64, ppm_500: i64, ppm_0: i64, ppm_slew: i64) -> TestResult {
         let p = crate::steer::params();
         let (raw_mult, raw_shift) = crate::wall::cyc_to_ns_mult_shift();
         let msg = alloc::format!(
-            "{} (measured {} ppm, steer rate {} ns/s<<32, mult {} shift {}, raw mult {} shift {})",
-            what,
-            ppm,
+            "clock-steer rates out of band (+250 measured {} ppm, want 230..=270; +500 measured {} ppm, want 480..=520; freq 0 measured {} ppm, want |ppm| <= 20; slew measured {} ppm, want 2700..=3300; steer rate {} ns/s<<32, mult {} shift {}, raw mult {} shift {})",
+            ppm_250,
+            ppm_500,
+            ppm_0,
+            ppm_slew,
             crate::steer::rate(),
             p.mult,
             p.shift,
@@ -1242,29 +1246,14 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
     wall::__test_reset();
     let result = (|| {
         let _ = set(ADJ_FREQUENCY, 250 << 16, 0, 0);
-        let ppm = wall_rate_ppm(WINDOW_NS);
-        if !(230..=270).contains(&ppm) {
-            return fail_rate(
-                "ADJ_FREQUENCY +250 ppm did not run the clock 250 ppm fast",
-                ppm,
-            );
-        }
+        let ppm_250 = wall_rate_ppm(WINDOW_NS);
         let tx = set(ADJ_FREQUENCY, 600 << 16, 0, 0);
         if tx.freq != 500 << 16 {
             return TestResult::Fail("ADJ_FREQUENCY +600 ppm must read back as the 500 ppm limit");
         }
-        let ppm = wall_rate_ppm(WINDOW_NS);
-        if !(480..=520).contains(&ppm) {
-            return fail_rate("a frequency clamped to 500 ppm must steer 500 ppm", ppm);
-        }
+        let ppm_500 = wall_rate_ppm(WINDOW_NS);
         let _ = set(ADJ_FREQUENCY, 0, 0, 0);
-        let ppm = wall_rate_ppm(WINDOW_NS);
-        if ppm.abs() > 20 {
-            return fail_rate(
-                "frequency 0 must return the clock to the counter's rate",
-                ppm,
-            );
-        }
+        let ppm_0 = wall_rate_ppm(WINDOW_NS);
         // Slew only: PLL on, then a +50 ms phase (µs units).
         let _ = set(ADJ_STATUS, 0, 0, STA_PLL);
         let _ = set(ADJ_OFFSET, 0, 50_000, 0);
@@ -1275,9 +1264,16 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
         }
         // One chunk is 3125 ppm; a live tick crossing a second boundary
         // mid-measurement may already apply the next, 2930 ppm.
-        let ppm = wall_rate_ppm(WINDOW_NS);
-        if !(2_700..=3_300).contains(&ppm) {
-            return fail_rate("a 50 ms slew did not run the clock ~3125 ppm fast", ppm);
+        let ppm_slew = wall_rate_ppm(WINDOW_NS);
+        // All four measurements run before any rate is judged, so a
+        // failing run reports every reading in one message instead of
+        // failing fast at the +250 check.
+        if !(230..=270).contains(&ppm_250)
+            || !(480..=520).contains(&ppm_500)
+            || ppm_0.abs() > 20
+            || !(2_700..=3_300).contains(&ppm_slew)
+        {
+            return fail_all(ppm_250, ppm_500, ppm_0, ppm_slew);
         }
         TestResult::Pass
     })();
