@@ -136,7 +136,8 @@ fn smoke_tb_reg_caps_layout_matches_linux() -> TestResult {
     if nhi::REG_CAPS_VERSION_SHIFT != 16 {
         return TestResult::Fail("thunderbolt: REG_CAPS version shift mismatch");
     }
-    if nhi::REG_CAPS_HOP_COUNT_MASK != 0x0000_07FF {
+    // Linux `nhi.c:1365`: `hop_count = ioread32(REG_CAPS) & 0x3ff`.
+    if nhi::REG_CAPS_HOP_COUNT_MASK != 0x0000_03FF {
         return TestResult::Fail("thunderbolt: REG_CAPS hop count mask mismatch");
     }
     // Compose a synthetic REG_CAPS word: version = 0x40, hops = 12.
@@ -145,6 +146,13 @@ fn smoke_tb_reg_caps_layout_matches_linux() -> TestResult {
     let h = (synth & nhi::REG_CAPS_HOP_COUNT_MASK) as u16;
     if v != 0x40 || h != 12 {
         return TestResult::Fail("thunderbolt: REG_CAPS decode round-trip failed");
+    }
+    // Negative: bit 10 is not part of the hop count. Linux sizes the
+    // rings and interrupt banks from the 10-bit value; a set bit 10
+    // must not inflate the count by 1024.
+    let with_bit10: u32 = (0x20u32 << 16) | (1 << 10) | 12;
+    if (with_bit10 & nhi::REG_CAPS_HOP_COUNT_MASK) != 12 {
+        return TestResult::Fail("thunderbolt: REG_CAPS bit 10 leaked into the hop count");
     }
     TestResult::Pass
 }

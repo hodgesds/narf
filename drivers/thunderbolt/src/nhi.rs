@@ -13,7 +13,7 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 /// Intel PCI vendor ID.
 pub const INTEL_VENDOR: u16 = 0x8086;
 
-/// `REG_CAPS` — last 11 bits hold the hop (adapter port) count for
+/// `REG_CAPS` — the low bits hold the hop (adapter port) count for
 /// the NHI port, bits 23:16 hold the NHI silicon version. Linux
 /// `drivers/thunderbolt/nhi_regs.h` line 113. Stable across every
 /// NHI revision since Falcon Ridge.
@@ -22,8 +22,11 @@ pub const REG_CAPS: u64 = 0x39640;
 pub const REG_CAPS_VERSION_MASK: u32 = 0x00FF_0000;
 /// Right-shift applied to extract the version byte.
 pub const REG_CAPS_VERSION_SHIFT: u32 = 16;
-/// Mask covering the hop (adapter-port) count in the low 11 bits.
-pub const REG_CAPS_HOP_COUNT_MASK: u32 = 0x0000_07FF;
+/// Mask covering the hop (adapter-port) count: the low 10 bits, as
+/// Linux reads it (`nhi.c:1365`: `ioread32(... + REG_CAPS) & 0x3ff`).
+/// The `nhi_regs.h` comment says "the last 11 bits"; the code that
+/// sizes the rings and interrupt banks uses 10, and so do we.
+pub const REG_CAPS_HOP_COUNT_MASK: u32 = 0x0000_03FF;
 /// `REG_CAPS` version byte of a USB4 v2 host interface. Linux
 /// `nhi_regs.h`: `#define REG_CAPS_VERSION_2 0x40`. Only hosts at or
 /// above it implement the host-router reset (`REG_RESET`); USB4 v1
@@ -112,7 +115,7 @@ static TB_INSTANCE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Test-observable; on real-HW Maple Ridge / Goshen Ridge the silicon
 /// reports `REG_CAPS_VERSION_2` (0x40).
 static TB_LAST_NHI_VERSION: AtomicU32 = AtomicU32::new(0);
-/// Most recently observed hop / adapter-port count (low 11 bits of
+/// Most recently observed hop / adapter-port count (low 10 bits of
 /// `REG_CAPS`). Test-observable.
 static TB_LAST_HOP_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -143,7 +146,7 @@ pub struct Nhi {
     pub bar0: MmioRegion,
     /// `REG_CAPS[23:16]` — NHI silicon version byte.
     pub nhi_version: u8,
-    /// `REG_CAPS[10:0]` — hop / adapter-port count.
+    /// `REG_CAPS[9:0]` — hop / adapter-port count.
     pub hop_count: u16,
 }
 
@@ -442,7 +445,7 @@ pub fn last_nhi_version() -> u8 {
     TB_LAST_NHI_VERSION.load(Ordering::Acquire) as u8
 }
 
-/// Last-observed hop (adapter-port) count (`REG_CAPS[10:0]`).
+/// Last-observed hop (adapter-port) count (`REG_CAPS[9:0]`).
 pub fn last_hop_count() -> u16 {
     TB_LAST_HOP_COUNT.load(Ordering::Acquire) as u16
 }
