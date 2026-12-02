@@ -7,8 +7,11 @@ pub(crate) use control::scheduled_results;
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
 pub use control::ibss::{notify_ibss_joined, notify_station};
-pub use control::tdls::notify_tdls_oper_request;
 pub use control::notify_assoc_comeback;
+pub use control::pmsr::{
+    complete as pmsr_complete, report as pmsr_report, wdev_down as pmsr_wdev_down,
+};
+pub use control::tdls::notify_tdls_oper_request;
 
 pub use control::station::{
     control_port_over_nl80211, notify_control_port_tx_status, notify_gtk_rekey,
@@ -994,6 +997,14 @@ fn wiphy_attrs(
     if iface.is_some_and(|iface| iface.supports_offchannel_mgmt_tx()) {
         push_attr(&mut attrs, NL80211_ATTR_OFFCHANNEL_TX_OK, &[]);
     }
+    // nl80211_send_pmsr_capa (split dump part 14).
+    if let Some(capa) = iface.and_then(|iface| iface.pmsr_capabilities()) {
+        push_attr(
+            &mut attrs,
+            control::pmsr::ATTR_PEER_MEASUREMENTS | NLA_F_NESTED,
+            &control::pmsr::capability_attrs(&capa),
+        );
+    }
     // WIPHY_FLAG_SUPPORTS_TDLS; mac80211 adds WIPHY_FLAG_TDLS_EXTERNAL_SETUP.
     if iface.is_some_and(|iface| iface.supports_tdls()) {
         push_attr(&mut attrs, 139, &[]); // NL80211_ATTR_TDLS_SUPPORT
@@ -1424,6 +1435,9 @@ fn wiphy_attrs(
             43, // JOIN_IBSS
             44, // LEAVE_IBSS
         ]);
+    }
+    if iface.is_some_and(|iface| iface.pmsr_capabilities().is_some()) {
+        command_list.push(131); // PEER_MEASUREMENT_START
     }
     if iface.is_some_and(|iface| iface.supports_tdls()) {
         command_list.extend_from_slice(&[81, 82]); // TDLS_OPER, TDLS_MGMT
@@ -1919,8 +1933,9 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(107, DO, UNS), // CHANNEL_SWITCH
     op(142, DO, UNS), // COLOR_CHANGE_REQUEST
     // IBSS (ad-hoc) commands.
-    op(43, DO, UNS), // JOIN_IBSS
-    op(44, DO, UNS), // LEAVE_IBSS
+    op(43, DO, UNS),  // JOIN_IBSS
+    op(44, DO, UNS),  // LEAVE_IBSS
+    op(131, DO, UNS), // PEER_MEASUREMENT_START
     // External-supplicant station commands.
     op(9, DO, UNS),          // GET_KEY: AP transmit sequence only
     op(10, DO, UNS),         // SET_KEY
@@ -1986,6 +2001,10 @@ pub fn register() -> bool {
         );
         // nl80211_netlink_notifier.
         narf_net::netlink_generic::register_release_notifier(control::station::release);
+        // cfg80211_release_pmsr, and cfg80211_leave's cfg80211_pmsr_wdev_down.
+        narf_net::netlink_generic::register_release_notifier(control::pmsr::release);
+        let _ =
+            narf_net::netdev_notifier::register_netdevice_notifier(&control::pmsr::NETDEV_NOTIFIER);
     }
     registered
 }

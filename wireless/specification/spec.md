@@ -1456,6 +1456,22 @@ driver (`tdls::Peers`: add/change/oper/expire/route/receives_from and
 `mgmt`, the tdls.c frame builder over a `tdls::Local` without PHY
 capability elements) plus `ie_split` and `operating_class`.
 
+**Peer measurement (FTM).** `pmsr_capabilities()` is `wiphy->pmsr_capa`
+(`pmsr::Capabilities`: max peers, AP TSF, random MAC, the FTM flags,
+preamble and bandwidth bitmaps, burst limits); GET_WIPHY then carries the
+`NL80211_ATTR_PEER_MEASUREMENTS` nest (`nl80211_send_pmsr_capa`) and lists
+`PEER_MEASUREMENT_START` (131). START is parsed as cfg80211 pmsr.c does
+(`nl80211/pmsr.rs`; PD, RSTA and per-role limits are refused, having no
+capability) on an up netdev named by IFINDEX or WDEV, assigned a nonzero
+cookie (returned in the extended ACK) and kept with the sender's port id
+before `start_pmsr(pmsr::Request)` runs; the ACK waits for that call
+(deferred request) and an error drops the request. The driver reports
+with `nl80211::pmsr_report(name, cookie, &PmsrResult)` and
+`nl80211::pmsr_complete(name, cookie)`, unicast to the requesting port
+(PEER_MEASUREMENT_RESULT 132 / _COMPLETE 133). A NETLINK_URELEASE of that
+port, NETDEV_GOING_DOWN / NETDEV_UNREGISTER or `nl80211::pmsr_wdev_down`
+call `abort_pmsr(cookie)` and free the request without a completion.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a

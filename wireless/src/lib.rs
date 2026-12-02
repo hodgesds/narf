@@ -33,6 +33,7 @@ pub mod monitor;
 #[cfg(feature = "kernel")]
 pub mod nl80211;
 pub mod packet_key;
+pub mod pmsr;
 pub mod rate;
 #[cfg(feature = "kernel")]
 pub mod reconnect;
@@ -802,6 +803,25 @@ pub trait WirelessNetIface: Interface {
     fn tdls(&self, _request: tdls::Request) -> Result<(), i32> {
         Err(EOPNOTSUPP)
     }
+
+    /// `wiphy->pmsr_capa`: the peer measurements this wdev starts
+    /// (NL80211_ATTR_PEER_MEASUREMENTS, NL80211_CMD_PEER_MEASUREMENT_START).
+    fn pmsr_capabilities(&self) -> Option<pmsr::Capabilities> {
+        None
+    }
+
+    /// `rdev_start_pmsr`, with the request validated as cfg80211's
+    /// `nl80211_pmsr_start` validates it and its cookie assigned. Results
+    /// and the completion go through `nl80211::pmsr_report` /
+    /// `nl80211::pmsr_complete` keyed on `request.cookie`. An error leaves
+    /// the request with the caller (no completion is sent).
+    async fn start_pmsr(&self, _request: pmsr::Request) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// `rdev_abort_pmsr`: drop request `cookie` (its socket closed or the
+    /// interface went down). No completion follows.
+    fn abort_pmsr(&self, _cookie: u64) {}
 
     /// Whether this netdev can join an IBSS (`NL80211_IFTYPE_ADHOC`,
     /// `rdev->ops->join_ibss`). A driver returning true also reports
