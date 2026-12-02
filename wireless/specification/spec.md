@@ -1342,6 +1342,21 @@ Radiotap formatting grants no device, mode or raw-socket authority. The
 consumable capture path is `narf_net::iface::on_monitor_frame_from` under its
 current monitor token; only already authorized AF_PACKET sockets can read.
 
+`monitor::encode_rx(frame, &RxStatus)` is the richer form for receivers that
+report PHY state: a field-for-field port of mac80211's
+`ieee80211_add_rx_radiotap_header` for a `SIGNAL_DBM` device. `RxStatus`
+mirrors `ieee80211_rx_status` (`Encoding::{Legacy, Ht, Vht, He, Eht}` with
+their rate fields, width, SGI/LDPC/STBC, per-chain signals, PLCP-start
+mactime, `Timestamp` = `hw->radiotap_timestamp`, `Ampdu` = `RX_FLAG_AMPDU_*`,
+`hw->radiotap_mcs_details`/`radiotap_vht_details`, driver-filled VHT/HE/
+HE-MU/L-SIG structures and pre-built TLVs). FLAGS, CHANNEL and RX_FLAGS are
+always present; per-chain antenna namespaces, TSFT (computed as
+`ieee80211_calculate_rx_timestamp` with the `rate` module; absent when that
+rate is not computable), RATE, MCS, A-MPDU, VHT/HE fills, TIMESTAMP and the
+TLV tail follow mac80211's order and alignment. `fcs` marks an MPDU that
+keeps its trailing FCS (`RX_INCLUDES_FCS`). `monitor::tlv(type, data)`
+builds one padded `ieee80211_radiotap_tlv`. `encode` is unchanged.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
