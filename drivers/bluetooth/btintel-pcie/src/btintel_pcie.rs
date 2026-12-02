@@ -848,7 +848,8 @@ impl narf_power::device_pm::DevicePmOps for BtIntelPciePm {
         }
         // Park first: the pump must not issue HCI into a device
         // that is about to sleep.
-        if let Some(index) = narf_bluetooth::controller::index_of_transport(&self.transport) {
+        let index = narf_bluetooth::controller::index_of_transport(&self.transport);
+        if let Some(index) = index {
             narf_bluetooth::pm::suspend_controller(index);
         } else {
             let _ = writeln!(
@@ -862,12 +863,23 @@ impl narf_power::device_pm::DevicePmOps for BtIntelPciePm {
             narf_time::Deadline::after_ms(D3_TRANSITION_TIMEOUT_MS),
         );
         if !ready {
+            // Linux `btintel_pcie_suspend_late` returns
+            // `btintel_pcie_set_dxstate`'s -EBUSY with the D3 request
+            // written and nothing undone, and the PM core does not resume
+            // a device whose suspend failed (`device_resume` checks
+            // `power.is_suspended`). The HCI side comes back through
+            // `hci_suspend_notifier`'s PM_POST_SUSPEND (`hci_resume_dev`),
+            // which runs whatever the suspend's outcome; the park is that
+            // `hci_suspend_dev`, so it is undone here.
             let _ = writeln!(
                 narf_console::Writer,
-                "  btintel-pcie: D3 not acknowledged within {} ms; suspend aborted, pump stays parked for rollback",
+                "  btintel-pcie: D3 not acknowledged within {} ms; suspend aborted, pump unparked",
                 D3_TRANSITION_TIMEOUT_MS,
             );
-            return Err(PmErr::DriverError);
+            if let Some(index) = index {
+                narf_bluetooth::pm::resume_controller(index);
+            }
+            return Err(PmErr::Busy);
         }
         Ok(())
     }
