@@ -1019,6 +1019,11 @@ fn local_deliver_finish(
         Some(t) => t,
         None => return,
     };
+    if let Some(protocol) = crate::icmp_sock::raw::Protocol::from_number(u32::from(ip.protocol)) {
+        // Linux raw_local_deliver runs before the transport validates its
+        // header. UDP datagram sockets still receive through handle_udp.
+        protocol.deliver_rx(net_ns_id, iface_in, eth, &body[..usize::from(ip.total_len)]);
+    }
     // TTL is at byte offset 8 in the raw IPv4 header, TOS at offset 1.
     let ttl = if body.len() >= 9 { body[8] } else { 64 };
     let tos = if body.len() >= 2 { body[1] } else { 0 };

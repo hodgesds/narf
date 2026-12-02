@@ -2606,11 +2606,15 @@ while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
 
-`AF_INET/SOCK_RAW/IPPROTO_ICMP` transmits the caller's ICMP identifier,
-sequence, checksum and payload on the selected IPv4 route. With `IP_HDRINCL`
+`AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
+caller’s transport header and payload on the selected IPv4 route. A raw UDP
+probe supplies its own ports, length and checksum and can select its hop
+limit with `IP_TTL`. With `IP_HDRINCL`
 the caller supplies the IPv4 header and its options. Each matching raw socket
 in the receiving network namespace obtains the complete IPv4 datagram with
-the IPv4 header, filtered by bound address, connected peer and bound device.
+the IPv4 header, filtered by protocol, bound address, connected peer and
+bound device. A matching UDP datagram socket also receives the payload
+after UDP validates the transport header.
 An ICMP_FILTER mask can block selected ICMP types. An attached classic BPF
 program sees the IPv4 header at offset zero and its return value limits the
 bytes queued. A local ping delivers both Echo Request and Echo Reply to an

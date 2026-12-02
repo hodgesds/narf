@@ -2045,8 +2045,8 @@ impl SocketFile {
             protocol
         };
         let state = if domain == AF_INET && kind == SOCK_RAW {
-            if protocol == IPPROTO_ICMP {
-                narf_net::icmp_sock::raw::install_rx_hook(inet_raw::deliver_icmp);
+            if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
+                transport.install_rx_hook(inet_raw::deliver);
             }
             SocketState::InetRaw {
                 rx_bytes: 0,
@@ -9302,8 +9302,8 @@ impl SocketFile {
                 if dest.0 == 0xFFFF_FFFF && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
-                if protocol == IPPROTO_ICMP {
-                    return self.send_raw_icmp(buf, dest.0, src, connected);
+                if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
+                    return self.send_raw_ipv4(transport, buf, dest.0, src, connected);
                 }
                 SocketOpResult::Ok(buf.len() as u64)
             }
@@ -12397,7 +12397,7 @@ impl Drop for SocketFile {
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);
         if proc_sockets::tracked(self.domain, self.kind) {
-            proc_sockets::forget(self.domain, self.kind, self.inode.ino);
+            proc_sockets::forget(self);
         }
         let native = self.native_source.lock().retire();
         native.notify();

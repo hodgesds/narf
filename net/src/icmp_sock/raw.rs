@@ -1,24 +1,49 @@
-//! IPv4 ICMP raw sockets (Linux net/ipv4/raw.c).
+//! IPv4 raw ICMP and UDP sockets (Linux net/ipv4/raw.c).
 
 use super::*;
+use narf_lib::sync::OnceLock;
 
 type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]);
-static RX_HOOK: IrqSafeSpinLock<Option<RxHook>> = IrqSafeSpinLock::new(None);
+static ICMP_RX: OnceLock<RxHook> = OnceLock::new();
+static UDP_RX: OnceLock<RxHook> = OnceLock::new();
 
-/// Register the userspace raw socket fanout. Receivers see the full IPv4
-/// datagram after reassembly and LOCAL_IN, before ICMP consumes its header.
-pub fn install_rx_hook(hook: RxHook) {
-    *RX_HOOK.lock() = Some(hook);
+/// Transport headers supplied by the caller in the raw IPv4 output path.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum Protocol {
+    Icmp = IP_PROTO_ICMP,
+    Udp = IP_PROTO_UDP,
 }
 
-pub(crate) fn deliver_rx(ns: u64, device: &str, eth: &crate::pkt::EthHeader, datagram: &[u8]) {
-    let hook = *RX_HOOK.lock();
-    if let Some(hook) = hook {
-        hook(ns, device, eth, datagram);
+impl Protocol {
+    pub fn from_number(number: u32) -> Option<Self> {
+        match number {
+            n if n == u32::from(IP_PROTO_ICMP) => Some(Self::Icmp),
+            n if n == u32::from(IP_PROTO_UDP) => Some(Self::Udp),
+            _ => None,
+        }
+    }
+
+    fn rx_hook(self) -> &'static OnceLock<RxHook> {
+        match self {
+            Self::Icmp => &ICMP_RX,
+            Self::Udp => &UDP_RX,
+        }
+    }
+
+    /// Install the socket fanout on first use of this protocol.
+    pub fn install_rx_hook(self, hook: RxHook) {
+        let _ = self.rx_hook().set(hook);
+    }
+
+    pub(crate) fn deliver_rx(self, ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) {
+        if let Some(hook) = self.rx_hook().get() {
+            hook(ns, device, eth, ip);
+        }
     }
 }
 
-/// Per-send options from the privileged IPv4 ICMP socket.
+/// Per-send options from the privileged IPv4 raw socket.
 #[derive(Debug)]
 pub struct SendOptions {
     pub route: EchoSendOpts,
@@ -43,9 +68,10 @@ pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32) -> Option<iface::Ipv4Egress
     iface::ethernet_route_in(ns, dst, oif)
 }
 
-/// Send the caller's ICMP bytes, including its identifier and checksum.
+/// Send the caller's transport header, checksum and payload intact.
 /// With IP_HDRINCL the user provides the IP header and options too.
 pub fn send(
+    protocol: Protocol,
     ns: u64,
     dst: [u8; 4],
     data: &[u8],
@@ -82,7 +108,7 @@ pub fn send(
             return Err(IcmpError2::InvalidHeader);
         }
         let ihl = usize::from(data[0] & 15) * 4;
-        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total || data[9] != IP_PROTO_ICMP {
+        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total || data[9] != protocol as u8 {
             return Err(IcmpError2::InvalidHeader);
         }
         ip.copy_from_slice(data);
@@ -97,7 +123,7 @@ pub fn send(
         let sum = ip_checksum(&ip[..ihl]);
         ip[10..12].copy_from_slice(&sum.to_be_bytes());
     } else {
-        write_ipv4_header(ip, wire_len, IP_PROTO_ICMP, src, dst);
+        write_ipv4_header(ip, wire_len, protocol as u8, src, dst);
         ip[1] = options.tos;
         ip[8] = options.ttl;
         crate::ip_output::make_header(ns, ip, options.pmtudisc, mtu, inet_id);

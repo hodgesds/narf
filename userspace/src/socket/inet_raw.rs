@@ -1,9 +1,10 @@
-//! Linux IPv4 raw ICMP send and local input (net/ipv4/raw.c).
+//! Linux IPv4 raw ICMP and UDP send and local input (net/ipv4/raw.c).
 use super::*;
 
 impl SocketFile {
-    pub(super) fn send_raw_icmp(
+    pub(super) fn send_raw_ipv4(
         &self,
+        protocol: narf_net::icmp_sock::raw::Protocol,
         data: &[u8],
         dst: u32,
         src: u32,
@@ -28,6 +29,7 @@ impl SocketFile {
             }
         };
         match raw::send(
+            protocol,
             self.net_ns_id(),
             dst.to_be_bytes(),
             data,
@@ -52,11 +54,12 @@ impl SocketFile {
 
 /// raw_local_deliver → raw_v4_input. Match every receiver, including the
 /// sender on a local route. Remote transmits never enter this input path.
-pub(super) fn deliver_icmp(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, bytes: &[u8]) {
-    let Some((ip, icmp)) = narf_net::pkt::parse_ipv4(bytes) else {
+pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, bytes: &[u8]) {
+    let Some((ip, payload)) = narf_net::pkt::parse_ipv4(bytes) else {
         return;
     };
-    if icmp.len() < 8 {
+    let is_icmp = ip.protocol == narf_net::pkt::IP_PROTO_ICMP;
+    if is_icmp && payload.len() < 8 {
         return;
     }
     let ifindex = narf_net::iface::ifindex_of(device).unwrap_or(0);
@@ -65,7 +68,7 @@ pub(super) fn deliver_icmp(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader
     let mut delivered = false;
     // Allocate the contiguous link+IP view only when a socket has a filter.
     let mut filter_packet = None;
-    for socket in proc_sockets::raw_icmp_sockets_in(ns) {
+    for socket in proc_sockets::raw_sockets_in(ns, u32::from(ip.protocol)) {
         let (limit, filter) = {
             let opts = socket.options.lock();
             if opts.bindtodevice_index != 0 && opts.bindtodevice_index != ifindex {
@@ -88,7 +91,7 @@ pub(super) fn deliver_icmp(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader
         if (*local_addr != 0 && *local_addr != dst)
             || peer.is_some_and(|(peer, _)| peer != src)
             || *rx_bytes >= limit
-            || (icmp[0] < 32 && *icmp_filter & (1u32 << icmp[0]) != 0)
+            || (is_icmp && payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0)
         {
             continue;
         }

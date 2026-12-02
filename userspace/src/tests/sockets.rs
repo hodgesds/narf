@@ -430,6 +430,72 @@ fn smoke_socket_inet_raw_icmp_loopback() -> TestResult {
 }
 kernel_test_in!("userspace/raw-icmp", smoke_socket_inet_raw_icmp_loopback);
 
+/// mtr supplies the entire UDP segment and sets the hop limit on its raw
+/// socket. A normal UDP listener also receives just the application payload.
+fn smoke_socket_inet_raw_udp_probe() -> TestResult {
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_INET, IPPROTO_ICMP, IPPROTO_IP, IPPROTO_UDP,
+        IP_TTL, SOCK_RAW,
+    };
+    use narf_filesystem::FileOps;
+    use narf_net::{pkt, pkt_tcp, udp_sock};
+
+    const LOCAL: [u8; 4] = [127, 0, 0, 1];
+    let raw = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_UDP);
+    let icmp = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    narf_net::iface::register_loopback_iface();
+    if !matches!(
+        raw.dispatch_op(SocketOp::SetSockOpt {
+            level: IPPROTO_IP,
+            name: IP_TTL,
+            value: &1u32.to_ne_bytes(),
+        }),
+        SocketOpResult::Ok(_)
+    ) {
+        return TestResult::Fail("raw UDP set TTL");
+    }
+    let Ok(listener) =
+        udp_sock::udp_bind(udp_sock::SocketAddrV4::new(LOCAL, 0), Default::default())
+    else {
+        return TestResult::Fail("UDP listener bind");
+    };
+    let mut probe = *b"\x00\x12\x00\x00\x00\x0c\x00\x00test";
+    probe[2..4].copy_from_slice(&listener.local.port.to_be_bytes());
+    let checksum = pkt_tcp::ipv4_pseudo_checksum_proto(LOCAL, LOCAL, pkt::IP_PROTO_UDP, &probe);
+    probe[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let sent = raw.dispatch_op(SocketOp::Send {
+        buf: &probe,
+        flags: 0,
+        addr: Some(build_sockaddr_in(u32::from_be_bytes(LOCAL), 0)),
+    });
+    let mut body = [0; 16];
+    let delivered = udp_sock::udp_recv(&listener, &mut body);
+    udp_sock::udp_close(&listener);
+    if !matches!(sent, SocketOpResult::Ok(12))
+        || !matches!(delivered, Ok((4, peer)) if peer.port == 18 && peer.ip == LOCAL)
+        || &body[..4] != b"test"
+    {
+        return TestResult::Fail("raw UDP probe missed UDP port or changed its header");
+    }
+    let mut datagram = [0; 32];
+    if !matches!(
+        raw.dispatch_op(SocketOp::Recv {
+            buf: &mut datagram,
+            flags: 0
+        }),
+        SocketOpResult::Received { n: 32, .. }
+    ) || datagram[8] != 1
+        || datagram[9] != pkt::IP_PROTO_UDP
+        || pkt::ip_checksum(&datagram[..20]) != 0
+        || datagram[20..] != probe
+        || icmp.poll_readiness() & narf_filesystem::POLL_IN != 0
+    {
+        return TestResult::Fail("raw UDP IPv4 header, transport bytes or protocol demux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/raw-udp", smoke_socket_inet_raw_udp_probe);
+
 /// SOL_RAW blocks the outgoing request; a locked classic filter reads the
 /// Ethernet type relative to the MAC header, then trims the IP Echo Reply.
 fn smoke_socket_inet_raw_icmp_input_filters() -> TestResult {
