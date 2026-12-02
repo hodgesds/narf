@@ -7596,6 +7596,31 @@ Tests (unexecuted): `smoke_iwl_mld_ap_link_removal_timer_and_cancel`
 (`drivers/wireless/iwlwifi/mlo`), `smoke_mld_basic_mle_beside_reconfiguration_mle`
 (narf-wireless association).
 
+### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
+
+**Linux.** cfg80211 `cfg80211_connect` on a connected station with another
+BSS of the ESS makes mac80211 reassociate: the Reassociation Request names
+the current AP (`ieee80211_mgd_assoc` with `prev_bssid`), and the driver
+moves its station, keys and queues.
+
+**Module.** The Gen3 radio (`module/netdev.rs`) registers `ext::ROAM`, and
+`ROAM` events run `Device::roam`'s steps. A refusal before anything
+changes keeps the link: an External credential (as built in), a target that
+is not in the last scan, or no authorized association. Otherwise the radio
+drops the carrier, leaves the current AP (`Connection::disconnect`),
+installs a policy transaction, and runs
+`Connection::associate_links_in_domain` with `roam_from` (the current AP),
+followed by the station policy fence and carrier. The outcome is
+`CONNECT_RESULT`. If a failure comes after the old AP was left, the radio
+stops the transport and reports `DISCONNECTED`, as built in, where the roam
+failure loses the station. The user TX power and power save are applied to
+the new link as on a connect.
+
+**Not covered.** Gen2: the built-in AX200/AX201 owner does not roam
+either, so `supports_roam` stays false. MLO roaming (B27). Tests
+(unexecuted): `wireless/module-host`
+`smoke_module_host_roam_follows_ext_flags`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

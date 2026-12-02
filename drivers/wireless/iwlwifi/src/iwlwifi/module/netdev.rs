@@ -31,6 +31,8 @@
 //!   and policy-loss detection (reported as `DISCONNECTED`), and a transport
 //!   stop with firmware restart before the next operation on any failure.
 //! - **disconnect** — `DISCONNECT` runs `Device::close_locked`.
+//! - **roam** — `ROAM` (`ext::ROAM`) runs `Device::roam`: leave the current
+//!   AP, then reassociate to another BSS of the last scan with `roam_from`.
 //! - **system sleep** (`module/system_pm.rs`) — `Device::system_suspend` /
 //!   `system_resume`: an associated station with a WoWLAN configuration
 //!   enters D3 (`mld_wowlan_device.rs`'s branches, module `wowlan.rs`);
@@ -42,9 +44,8 @@
 //!   them.
 //!
 //! Not carried (built-in only): AP, P2P, monitor and virtual interfaces;
-//! scheduled scan; MLO (the v2 `CONNECT` has no MLO request); roaming
-//! between BSSes of one ESS; WoWLAN and system PM; checksum offload (the
-//! bridge carries no frame metadata); BIOS SAR/PPAG
+//! scheduled scan; MLO (the v2 `CONNECT` has no MLO request); net-detect;
+//! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
 //! (`module/platform_power.rs`).
 
 use alloc::boxed::Box;
@@ -946,6 +947,123 @@ impl Radio {
         }
     }
 
+    /// `Device::roam`: reassociate to `request`'s BSS of the current ESS
+    /// (Reassociation Request with the current AP, `roam_from`). The old
+    /// association is left first; any failure after that stops the
+    /// transport and loses the station (`Err(true)`), while a refusal
+    /// before it keeps the current link (`Err(false)`).
+    async fn roam(&self, request: ConnectRequest) -> Result<[u8; 6], (WirelessError, bool)> {
+        let refuse = |error| Err((error, false));
+        if request.ssid.len() > 32 || request.bssid[0] & 1 != 0 {
+            return refuse(WirelessError::InvalidArgs);
+        }
+        // The MLD firmware path runs the handshake itself (no external
+        // supplicant on a roam, as built in).
+        if matches!(request.auth, AuthMethod::External(_)) {
+            return refuse(WirelessError::NotSupported);
+        }
+        let mut state = match self.state.try_lock() {
+            Some(state) => state,
+            None => return refuse(WirelessError::Busy),
+        };
+        let Some(current_ap) = state
+            .connection
+            .as_ref()
+            .filter(|connection| connection.authorized)
+            .map(|connection| connection.beacon.bssid)
+        else {
+            return refuse(WirelessError::InvalidArgs);
+        };
+        if current_ap == request.bssid {
+            return Ok(current_ap);
+        }
+        let Some(beacon) = state
+            .beacons
+            .iter()
+            .find(|b| {
+                b.bssid == request.bssid
+                    && b.ssid == request.ssid
+                    && Channel {
+                        band: b.band,
+                        number: b.channel,
+                    }
+                    .frequency()
+                        == request.frequency_mhz
+            })
+            .cloned()
+        else {
+            // Target not in the scan cache: keep the current link.
+            return refuse(WirelessError::InvalidArgs);
+        };
+        // Close the carrier before replacing peer/queue/key authority.
+        let _ = self.link_down();
+        state.clear_transmit(&self.tx);
+        state.eapol.clear();
+        state.needs_reset = true;
+        state.stop_completed = false;
+        let old = state.connection.take();
+        if let Some(old) = old {
+            if old.disconnect(&mut state.hardware).await.is_err() {
+                let _ = self.stop_locked(&mut state).await;
+                return Err((WirelessError::HardwareError, true));
+            }
+        }
+        state.hardware.clear_rf_policy();
+        *self.policy_fence.lock() = None;
+        let lost = |error| Err((error, true));
+        let Ok(domain) = self.policy.snapshot() else {
+            let _ = self.stop_locked(&mut state).await;
+            return lost(WirelessError::HardwareError);
+        };
+        let installed = match self.policy.transaction(&domain) {
+            Ok(transaction) => state
+                .hardware
+                .install_rf_policy(mld_policy::Authority::Transaction(transaction))
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !installed {
+            let _ = self.stop_locked(&mut state).await;
+            return lost(WirelessError::HardwareError);
+        }
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
+        let bssid = request.bssid;
+        match Connection::associate_links_in_domain(
+            &mut state.hardware,
+            self.mac,
+            beacon,
+            request.auth,
+            self.tx_chains,
+            self.phy,
+            Some(current_ap),
+            &domain,
+            None,
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(connection) => {
+                state.connection = Some(*connection);
+                if self.install_station_policy(&mut state).is_err()
+                    || self.publish_link(bssid).is_err()
+                {
+                    let _ = self.stop_locked(&mut state).await;
+                    return lost(WirelessError::HardwareError);
+                }
+                state.needs_reset = false;
+                Ok(bssid)
+            }
+            Err(error) => {
+                log(format_args!("roam failed: {}", error));
+                let _ = self.stop_locked(&mut state).await;
+                lost(WirelessError::HardwareError)
+            }
+        }
+    }
+
     /// `Device::disassociate` / `close_locked`.
     async fn disassociate(&self) -> Result<(), WirelessError> {
         let _ = self.link_down();
@@ -1529,7 +1647,10 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
         unsafe { core::slice::from_raw_parts(payload, len) }.to_vec()
     };
     if radio.suspended.load(Ordering::Acquire)
-        && matches!(event, wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT)
+        && matches!(
+            event,
+            wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT | narf_wireless::module_wire::EVENT_ROAM
+        )
     {
         return EBUSY;
     }
@@ -1546,6 +1667,13 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
                 return EINVAL;
             };
             let _ = super::EXEC.spawn(async move { connect_and_report(&radio, request).await });
+            0
+        }
+        narf_wireless::module_wire::EVENT_ROAM => {
+            let Some(request) = decode_connect(&bytes) else {
+                return EINVAL;
+            };
+            let _ = super::EXEC.spawn(async move { roam_and_report(&radio, request).await });
             0
         }
         wifi::EVENT_DISCONNECT => {
@@ -1635,6 +1763,31 @@ async fn connect_and_report(radio: &Radio, request: ConnectRequest) {
                 wifi::OP_CONNECT_RESULT,
                 &encode_connect_result(wifi::STATUS_UNSPECIFIED_FAILURE, bssid, frequency),
             );
+        }
+    }
+}
+
+/// `ROAM`: `CONNECT_RESULT`, then `DISCONNECTED` when the failed
+/// reassociation had already left the old AP (cfg80211 reports the lost
+/// connection).
+async fn roam_and_report(radio: &Radio, request: ConnectRequest) {
+    let (bssid, frequency) = (request.bssid, request.frequency_mhz);
+    match radio.roam(request).await {
+        Ok(bssid) => {
+            let _ = radio.report(
+                wifi::OP_CONNECT_RESULT,
+                &encode_connect_result(0, bssid, frequency),
+            );
+        }
+        Err((error, lost)) => {
+            log(format_args!("roam failed: {:?}", error));
+            let _ = radio.report(
+                wifi::OP_CONNECT_RESULT,
+                &encode_connect_result(wifi::STATUS_UNSPECIFIED_FAILURE, bssid, frequency),
+            );
+            if lost {
+                radio.report_loss();
+            }
         }
     }
 }
@@ -1918,7 +2071,8 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.push(0);
         out.extend_from_slice(list);
     }
-    let mut ext = station_ext::EXT;
+    // `Device::supports_roam` (station iftype).
+    let mut ext = station_ext::EXT | narf_wireless::module_wire::ext::ROAM;
     if radio.wowlan_api.is_some() {
         ext |= narf_wireless::module_wire::ext::WOWLAN;
     }

@@ -47,8 +47,13 @@ pub mod ext {
     /// [`super::EVENT_SET_REKEY_DATA`]; a firmware rekey in D3 comes back as
     /// [`super::OP_GTK_REKEY`]. Net-detect is not carried.
     pub const WOWLAN: u32 = 1 << 3;
+    /// cfg80211 roaming (`supports_roam`): a CONNECT to another BSS of the
+    /// associated ESS becomes [`super::EVENT_ROAM`] (the `CONNECT` record);
+    /// the outcome is `CONNECT_RESULT`, followed by `DISCONNECTED` when a
+    /// failed reassociation also lost the old link.
+    pub const ROAM: u32 = 1 << 4;
     /// Every bit this host knows.
-    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN;
+    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM;
 }
 
 /// CQM report: `kind u8 | high u8 | reserved u16 | level_dbm i32`. Kind
@@ -89,6 +94,9 @@ pub const EVENT_SET_TX_POWER: u32 = 0x0d;
 pub const EVENT_SET_WOWLAN: u32 = 0x0e;
 /// `rdev_set_rekey_data`: [`encode_rekey_data`].
 pub const EVENT_SET_REKEY_DATA: u32 = 0x0f;
+/// `cfg80211_connect` while associated (a roam): the `CONNECT` record
+/// (`module_host::encode_connect`), only with [`ext::ROAM`].
+pub const EVENT_ROAM: u32 = 0x10;
 
 /// [`OP_CQM`] kinds.
 pub const CQM_RSSI: u8 = 0;

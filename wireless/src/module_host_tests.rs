@@ -749,7 +749,7 @@ extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: u
             let _ = report(id, OP_SCAN_RESULT, &scan_result(AP2, b"lab", 5180, 36, &[]));
             let _ = report(id, OP_SCAN_DONE, &0i32.to_le_bytes());
         }
-        EVENT_CONNECT => {
+        EVENT_CONNECT | wire::EVENT_ROAM => {
             let status = if mode == 2 { 17 } else { 0 };
             let _ = report(id, OP_CONNECT_RESULT, &connect_result(status, AP, 2437));
         }
@@ -1728,4 +1728,69 @@ fn smoke_module_host_wowlan_follows_ext_flags() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_wowlan_follows_ext_flags
+);
+
+/// `ext::ROAM`: a connected station shell offers roaming and sends `ROAM`
+/// with the `CONNECT` record; the module's `CONNECT_RESULT` moves the
+/// association. Without the bit there is no roam.
+fn smoke_module_host_roam_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::ROAM.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if !shell.supports_roam() {
+        return TestResult::Fail("roaming not advertised");
+    }
+    let join = |bssid| AssociateRequest {
+        bssid,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(join(AP))).is_err() {
+        return TestResult::Fail("associate failed");
+    }
+    // The scripted module answers ROAM like CONNECT; its result names AP.
+    LAST_EVENT.store(0, Ordering::Release);
+    if narf_scheduler::block_on_spin(shell.roam(join(AP2))).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_ROAM)
+        || LAST_BYTE6.load(Ordering::Acquire) != usize::from(SECURITY_PSK)
+    {
+        return TestResult::Fail("ROAM did not reach the module with the CONNECT record");
+    }
+    let Some(g) = scripted_fixture(1) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.supports_roam()
+        || narf_scheduler::block_on_spin(plain.roam(join(AP2))) != Err(WirelessError::NotSupported)
+    {
+        return TestResult::Fail("roaming offered without ext::ROAM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_roam_follows_ext_flags
 );

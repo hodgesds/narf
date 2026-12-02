@@ -1659,7 +1659,11 @@ copy-mode host services").
   and the shell keeps the accepted configuration for `wowlan_config`.
   `set_gtk_rekey_material` becomes `SET_REKEY_DATA` (0x0f), and a D3 rekey
   comes back as `GTK_REKEY` (0x0e: BSSID and big-endian replay counter →
-  `notify_gtk_rekey`, the association's BSSID only).
+  `notify_gtk_rekey`, the association's BSSID only). With `ext::ROAM`
+  (bit 4) the shell reports `supports_roam` on a station, and a roam
+  (nl80211 CONNECT to another BSS of the ESS) becomes `ROAM` (0x10, the
+  `CONNECT` record). The module answers with `CONNECT_RESULT`, followed by
+  `DISCONNECTED` when a failed reassociation also lost the old link.
 - **Not carried (version 2).** The frame-level userspace MLME
   (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
   interfaces. Those are a later protocol version. Station power save is carried for a module that sets

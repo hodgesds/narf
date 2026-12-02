@@ -48,6 +48,7 @@
 //! | `SET_CQM_RSSI` | one RSSI threshold and its hysteresis, or disabled; only with `ext::CQM_RSSI` |
 //! | `SET_TX_POWER` | the user TX power limit in dBm, or automatic; only with `ext::TX_POWER` |
 //! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers and patterns; the GTK rekey material; only with `ext::WOWLAN` |
+//! | `ROAM` | [`encode_connect`] for another BSS of the associated ESS; only with `ext::ROAM` |
 //!
 //! The records from `CQM` on are [`crate::module_wire`]'s, which the
 //! kernel-free module build compiles too. Their capability bits ride the
@@ -332,6 +333,7 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | wire::EVENT_SET_TX_POWER
             | wire::EVENT_SET_WOWLAN
             | wire::EVENT_SET_REKEY_DATA
+            | wire::EVENT_ROAM
     ) {
         return -95;
     }
@@ -709,6 +711,38 @@ impl ModuleWiphy {
         *self.wowlan.lock()
     }
 
+    /// `CONNECT` or `ROAM`: send the event, wait for `CONNECT_RESULT`.
+    async fn join(&self, event: u32, req: AssociateRequest) -> Result<(), WirelessError> {
+        let payload = encode_connect(&req, self.flags)?;
+        {
+            let mut state = self.state.lock();
+            if state.pending == Pending::Connect || state.pending == Pending::Disconnect {
+                return Err(WirelessError::Busy);
+            }
+            state.pending = Pending::Connect;
+        }
+        if let Err(error) = self.event(event, &payload) {
+            self.state.lock().pending = Pending::Idle;
+            return Err(error);
+        }
+        let reported = self
+            .wait_for(CONNECT_TIMEOUT_MS, |state| {
+                state.pending != Pending::Connect
+            })
+            .await;
+        let outcome = core::mem::replace(&mut self.state.lock().pending, Pending::Idle);
+        match outcome {
+            Pending::Connected => Ok(()),
+            Pending::Refused(_) => Err(WirelessError::Denied),
+            _ if !reported => {
+                // Abandon the attempt so the module does not finish it later.
+                let _ = self.event(EVENT_DISCONNECT, &encode_disconnect(3));
+                Err(WirelessError::Timeout)
+            }
+            _ => Err(WirelessError::HardwareError),
+        }
+    }
+
     fn event(&self, event: u32, payload: &[u8]) -> Result<(), WirelessError> {
         match deliver_event(self.session_id, event, payload) {
             0 => Ok(()),
@@ -1037,34 +1071,18 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     async fn associate(&self, req: AssociateRequest) -> Result<(), WirelessError> {
-        let payload = encode_connect(&req, self.flags)?;
-        {
-            let mut state = self.state.lock();
-            if state.pending == Pending::Connect || state.pending == Pending::Disconnect {
-                return Err(WirelessError::Busy);
-            }
-            state.pending = Pending::Connect;
+        self.join(EVENT_CONNECT, req).await
+    }
+
+    /// `ext::ROAM` on a station: the module reassociates (`roam_from`).
+    fn supports_roam(&self) -> bool {
+        self.ext & wire::ext::ROAM != 0 && self.current_iftype() == 2
+    }
+    async fn roam(&self, req: AssociateRequest) -> Result<(), WirelessError> {
+        if !self.supports_roam() {
+            return Err(WirelessError::NotSupported);
         }
-        if let Err(error) = self.event(EVENT_CONNECT, &payload) {
-            self.state.lock().pending = Pending::Idle;
-            return Err(error);
-        }
-        let reported = self
-            .wait_for(CONNECT_TIMEOUT_MS, |state| {
-                state.pending != Pending::Connect
-            })
-            .await;
-        let outcome = core::mem::replace(&mut self.state.lock().pending, Pending::Idle);
-        match outcome {
-            Pending::Connected => Ok(()),
-            Pending::Refused(_) => Err(WirelessError::Denied),
-            _ if !reported => {
-                // Abandon the attempt so the module does not finish it later.
-                let _ = self.event(EVENT_DISCONNECT, &encode_disconnect(3));
-                Err(WirelessError::Timeout)
-            }
-            _ => Err(WirelessError::HardwareError),
-        }
+        self.join(wire::EVENT_ROAM, req).await
     }
 
     async fn disassociate(&self) -> Result<(), WirelessError> {
