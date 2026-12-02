@@ -12,6 +12,10 @@ fn register(name: &str) -> usize {
 fn unregister(handle: usize) {
     UNREGISTERED.lock().push(handle);
 }
+static HARD: IrqSafeSpinLock<Vec<(usize, bool)>> = IrqSafeSpinLock::new(Vec::new());
+fn set_hard(handle: usize, blocked: bool) {
+    HARD.lock().push((handle, blocked));
+}
 
 /// cfg80211's wiphy rfkill: a wiphy seen before the core is connected is
 /// registered on install, a later one at once; the core's switch blocks
@@ -31,6 +35,7 @@ fn smoke_wiphy_rfkill_registration_and_block() -> TestResult {
     install(Backend {
         register,
         unregister,
+        set_hard,
     });
     wiphy_added(LATE);
     if REGISTERED.lock().len() != 2 || !REGISTERED.lock().iter().all(|n| n.starts_with("phy")) {
@@ -54,3 +59,45 @@ fn smoke_wiphy_rfkill_registration_and_block() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_registration_and_block);
+
+/// `wiphy_rfkill_set_hw_state`: a hardware block reported before the
+/// wiphy registers reaches the core at registration; later changes reach it
+/// at once and only on a change; the hard block blocks the wiphy whatever
+/// the soft state, and clearing the soft block leaves it blocked.
+fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
+    __test_reset();
+    REGISTERED.lock().clear();
+    HARD.lock().clear();
+    const PHY: u64 = 0x51_0003;
+    set_hw_blocked(PHY, true);
+    if !blocked(PHY) || !hw_blocked(PHY) || !REGISTERED.lock().is_empty() {
+        return TestResult::Fail("early hardware block not kept or registered early");
+    }
+    install(Backend {
+        register,
+        unregister,
+        set_hard,
+    });
+    wiphy_added(PHY);
+    if REGISTERED.lock().len() != 1 || *HARD.lock() != [(100, true)] {
+        return TestResult::Fail("early hardware block not reported at registration");
+    }
+    set_hw_blocked(PHY, true);
+    if HARD.lock().len() != 1 {
+        return TestResult::Fail("unchanged hardware state reported again");
+    }
+    if !set_soft_blocked(100, false) || !blocked(PHY) {
+        return TestResult::Fail("soft unblock cleared a hardware block");
+    }
+    set_hw_blocked(PHY, false);
+    if blocked(PHY) || hw_blocked(PHY) || *HARD.lock() != [(100, true), (100, false)] {
+        return TestResult::Fail("hardware unblock not applied or not reported");
+    }
+    wiphy_added(PHY);
+    if REGISTERED.lock().len() != 1 {
+        return TestResult::Fail("registered wiphy registered twice");
+    }
+    __test_reset();
+    TestResult::Pass
+}
+kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_hardware_block);

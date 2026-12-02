@@ -2265,17 +2265,26 @@ radio named `phyN`:
 
 - It is registered when the wiphy's first interface registers and
   unregistered when the last one leaves. A wiphy seen before the core is
-  connected is registered on `install(Backend { register, unregister })`.
+  connected is registered on `install(Backend { register, unregister,
+  set_hard })`.
 - `narf-drivers-wireless` connects it to the platform rfkill core
   (`register_radio_indexed`), so `/dev/rfkill`, `/sys/class/rfkill` and
   the airplane key drive it.
 - `set_soft_blocked(index, true)` is `cfg80211_rfkill_set_block`. Every
   connected interface of the wiphy disassociates from its own task and
   reports a locally generated DISCONNECT (reason 3).
+- `set_hw_blocked(wiphy, blocked)` is `wiphy_rfkill_set_hw_state`: the
+  driver's hardware block (RF-kill switch, thermal CT-kill) goes to the
+  core through `Backend::set_hard` (platform `set_hard_block`), and a newly
+  blocked wiphy shuts its interfaces down as above. Software cannot clear
+  it; clearing it brings nothing up. A report before the wiphy's first
+  interface registers is kept and sent at registration. `blocked(wiphy)`
+  is soft OR hard; `hw_blocked(wiphy)` the hardware part.
 - While the wiphy is blocked, every nl80211 do-operation on its netdevs
   other than DISCONNECT is -ERFKILL: that radio's interfaces are shut down
   (`cfg80211_rfkill_block_work`).
-- Tests: `wireless/rfkill` and
+- Tests: `wireless/rfkill` (`smoke_wiphy_rfkill_hardware_block` for the
+  hardware block) and
   `smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect`.
 
 ### 3.4.1 CCMP packet helpers (`ccmp.rs`)

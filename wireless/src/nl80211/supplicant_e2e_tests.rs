@@ -951,6 +951,7 @@ fn rfkill_register(name: &str) -> usize {
     names.len() - 1
 }
 fn rfkill_unregister(_: usize) {}
+fn rfkill_set_hard(_: usize, _: bool) {}
 
 /// The SAE station's wiphy is one rfkill radio. Soft-blocked, the
 /// supplicant's CONNECT and TRIGGER_SCAN are -ERFKILL (its interfaces are
@@ -970,6 +971,7 @@ fn smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect() -> TestResult {
     crate::rfkill::install(crate::rfkill::Backend {
         register: rfkill_register,
         unregister: rfkill_unregister,
+        set_hard: rfkill_set_hard,
     });
     let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(SAE_NAME) else {
         return TestResult::Fail("SAE stub has no ifindex");

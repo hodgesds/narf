@@ -126,6 +126,7 @@ pub fn register_initcalls() {
             )
         },
         unregister: narf_drivers_platform::rfkill::unregister_radio,
+        set_hard: narf_drivers_platform::rfkill::set_hard_block,
     });
     // Register wireless drivers with the bus dispatcher.
     narf_init::register(Stage::Subsys, "iwlwifi", || {
