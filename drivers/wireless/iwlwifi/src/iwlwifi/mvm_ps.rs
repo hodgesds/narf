@@ -6,6 +6,8 @@
 //! regulatory qualification.
 use super::super::ps;
 use super::Owner;
+#[cfg(feature = "module")]
+use crate::iwlwifi::module::kernel::*;
 use alloc::boxed::Box;
 use narf_wireless::reg::RegulatoryDomain;
 
@@ -26,6 +28,8 @@ pub(super) struct PowerSave {
     smps: Option<super::super::smps::Smps>,
     rlc: u32,
     action_queued: bool,
+    /// Traffic-driven low latency (low_latency.rs, mvm TCM).
+    low_latency: super::super::low_latency::Detector,
 }
 
 impl Owner {
@@ -104,6 +108,11 @@ impl Owner {
             smps,
             rlc,
             action_queued: false,
+            low_latency: super::super::low_latency::Detector::new(
+                super::super::low_latency::OpMode::Mvm,
+                fw.dynamic_quota,
+                low_latency_now(),
+            ),
         }))
     }
 
@@ -225,14 +234,31 @@ impl Owner {
         }
     }
 
+    /// One unicast data MPDU from the AP (`iwl_mvm_rx_handle_tcm`).
+    pub(super) fn low_latency_rx(&mut self, tid: Option<u8>) {
+        if let Some((owner, _)) = self.power_save_owner() {
+            owner.low_latency.count_rx(tid, low_latency_now());
+        }
+    }
+
+    /// One queued data MPDU (`iwl_mvm_tx_pkt_queued`).
+    pub(super) fn low_latency_tx(&mut self, tid: Option<u8>) {
+        if let Some((owner, _)) = self.power_save_owner() {
+            owner.low_latency.count_tx(tid, low_latency_now());
+        }
+    }
+
     pub(super) fn power_save_pending(&self) -> bool {
+        let now = low_latency_now();
         self.power
             .prepared
             .as_ref()
             .and_then(|p| p.mlme.data.as_ref())
             .and_then(|data| data.ps.as_ref())
             .is_some_and(|ps| {
-                ps.station.pending()
+                ps.low_latency.due(now)
+                    || ps.low_latency.pending().is_some()
+                    || ps.station.pending()
                     || ps.action_queued
                     || ps.smps.as_ref().is_some_and(|smps| {
                         smps.action().is_some() || smps.rx_chain_info() != ps.rlc
@@ -260,6 +286,7 @@ impl Owner {
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
         self.service_smps_action()?;
+        self.service_low_latency(policy).await?;
         loop {
             let Some(command) = self
                 .power_save_owner()
@@ -276,6 +303,42 @@ impl Owner {
             }
             receipt?;
         }
+    }
+
+    /// mvm/utils.c `iwl_mvm_tcm_work` -> `iwl_mvm_update_low_latency`:
+    /// LOW_LATENCY_CMD (DYNAMIC_QUOTA; failures only logged), then the MAC
+    /// power update through the station's power owner.
+    async fn service_low_latency(
+        &mut self,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<(), &'static str> {
+        let now = low_latency_now();
+        let Some((owner, _)) = self.power_save_owner() else {
+            return Ok(());
+        };
+        if owner.low_latency.due(now) {
+            owner.low_latency.evaluate(now);
+        }
+        if let Some(state) = owner.low_latency.pending() {
+            self.check_link_power(&policy()?)?;
+            let (group, command) = super::super::low_latency::LOW_LATENCY_CMD;
+            let body = super::super::low_latency::command(0, state);
+            let receipt = self
+                .qualified_link_command(group, command, &body, policy)
+                .await;
+            let accepted = receipt.is_ok();
+            if !accepted && self.hardware.is_failed() {
+                receipt?;
+            }
+            if let Some((owner, _)) = self.power_save_owner() {
+                owner.low_latency.complete(state, accepted);
+            }
+        }
+        if let Some((owner, _)) = self.power_save_owner() {
+            let low_latency = owner.low_latency.low_latency();
+            owner.station.set_low_latency(low_latency);
+        }
+        Ok(())
     }
 
     /// ht.c `ieee80211_send_smps_action` through the ordered PHY action
@@ -349,4 +412,9 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+/// Boot-time monotonic milliseconds for the TCM window.
+fn low_latency_now() -> u64 {
+    narf_time::wall::monotonic_ns() / 1_000_000
 }

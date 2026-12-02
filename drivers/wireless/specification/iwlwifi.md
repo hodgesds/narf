@@ -5682,6 +5682,32 @@ and `connection_csa.rs` (Gen3 owner).
   iwlwifi.ko KABI has no channel-switch event (the receive path is shared,
   events are not delivered).
 
+### 3.94 Traffic-driven low latency (B13)
+
+Linux mvm/utils.c TCM (`iwl_mvm_rx_handle_tcm`, `iwl_mvm_tx_pkt_queued`,
+`iwl_mvm_calc_tcm_stats`, `iwl_mvm_tcm_iter`,
+`iwl_mvm_update_low_latency`, `iwl_mvm_send_low_latency_cmd`) and
+mld/low_latency.c; code in `low_latency.rs`, hooks in `connection_ps.rs`
+(Gen3) and `mvm_ps.rs` (Gen2).
+
+- **Detection.** More than 100 VO/VI (TID 4-7) packets inside the 10 s
+  window turn the vif's `LOW_LATENCY_TRAFFIC` cause on at the next 500 ms
+  evaluation; a window that ends at or below the threshold turns it off.
+  mvm counts unicast data RX from the AP and every queued data MPDU (TX,
+  A-MSDU batches count once); mld counts unicast QoS data RX only.
+- **Firmware.** `LOW_LATENCY_CMD` (MAC_CONF_GROUP 0x3, `mac_id` 0,
+  rx = tx = 1 or 0) on a change: mvm only with
+  `IWL_UCODE_TLV_CAPA_DYNAMIC_QUOTA` (all claimed images have it, so no
+  TIME_QUOTA update; a failed receipt is only logged), mld always (a
+  failure reverts the cause). Then the MAC power update: `ps::Station`
+  `low_latency` (mvm drops beacon abort; P2P short timeouts).
+- **Not covered.** Low-latency scan type/dwell selection (NARF scans have
+  no scan-type selection yet; lane sec owns scan flags), BT-coex vif change
+  (lane plat), mld EMLSR retry, the P2P-client owners' low latency, the
+  AP `LOW_LATENCY_VIF_TYPE` cause (mvm/mld start_ap for a non-P2P AP) and
+  the debugfs/vendor-command causes. mvm's uAPSD non-aggregation TCM and
+  airtime load classes are not consumed.
+
 ### 3.100 BIOS platform tables: ACPI/UEFI acquisition and commands
 
 Linux `fw/regulatory.c`, `fw/acpi.c`, `fw/uefi.c`, `mvm/fw.c` and

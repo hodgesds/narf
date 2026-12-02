@@ -1914,6 +1914,7 @@ impl Connection {
             result => result?,
         }
         self.sequence = self.sequence.wrapping_add(1);
+        self.low_latency_tx(&frame);
         Ok(true)
     }
 
@@ -2158,6 +2159,9 @@ impl Connection {
                 }
                 if frame.len() >= 24 && frame[0] & 12 == 8 {
                     self.count_mpdu(queue, mpdu.raw_fw_link, false);
+                    if frame[4] & 1 == 0 {
+                        self.low_latency_rx(frame);
+                    }
                 }
                 if frame.len() >= 24
                     && frame[0] == 0xd0
@@ -4370,10 +4374,10 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
     domain.map_err(|_| "wireless regulatory domain is not configured")
 }
 
-#[path = "connection_external.rs"]
-mod external;
 #[path = "connection_csa.rs"]
 pub(super) mod channel_switch;
+#[path = "connection_external.rs"]
+mod external;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_tx_amsdu.rs"]

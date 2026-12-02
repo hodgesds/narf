@@ -662,6 +662,7 @@ impl Owner {
         match result {
             Ok(()) => {
                 self.phase = Phase::DataPrepared;
+                self.low_latency_tx(qos.then_some(tid));
                 Ok(())
             }
             Err(error) => self.data_failed(error),
@@ -1093,6 +1094,9 @@ impl Owner {
                     .as_mut()
                     .unwrap()
                     .last_peer = narf_time::now_cycles();
+                if !group {
+                    self.low_latency_rx(super::super::low_latency::qos_tid(f));
+                }
                 let meta = super::super::csum::rx_meta_l3l4(l3l4, &ethernet);
                 return Ok(Some(if meta == narf_net::RxMeta::default() {
                     LegacyReceive::Ethernet(ethernet)

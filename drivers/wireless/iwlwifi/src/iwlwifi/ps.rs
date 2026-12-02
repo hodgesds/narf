@@ -140,6 +140,8 @@ pub(in crate::iwlwifi) struct Firmware {
     pub p2p_scm_uapsd: bool,
     /// `IWL_UCODE_TLV_CAPA_SHORT_PM_TIMEOUTS`.
     pub short_pm_timeouts: bool,
+    /// `IWL_UCODE_TLV_CAPA_DYNAMIC_QUOTA` (mvm sends LOW_LATENCY_CMD).
+    pub dynamic_quota: bool,
 }
 
 impl Firmware {
@@ -159,6 +161,7 @@ impl Firmware {
             uapsd: api.flags & Self::UAPSD_FLAG != 0,
             p2p_scm_uapsd: api.has_capability(Self::P2P_SCM_UAPSD_CAPA),
             short_pm_timeouts: api.has_capability(Self::SHORT_PM_TIMEOUTS_CAPA),
+            dynamic_quota: api.has_capability(super::low_latency::CAPA_DYNAMIC_QUOTA as usize),
         }
     }
 
@@ -739,6 +742,11 @@ impl Station {
     /// `ieee80211_set_power_mgmt` (NL80211_CMD_SET_POWER_SAVE).
     pub(in crate::iwlwifi) fn set_user_ps(&mut self, enabled: bool) {
         self.user_ps = enabled;
+    }
+
+    /// `iwl_mvm_vif_low_latency` / `iwl_mld_vif_low_latency` (traffic).
+    pub(in crate::iwlwifi) fn set_low_latency(&mut self, low_latency: bool) {
+        self.low_latency = low_latency;
     }
 
     /// mvm `mvmvif->ps_disabled`: set by `iwl_mvm_pre_channel_switch` and

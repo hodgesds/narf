@@ -23,6 +23,8 @@ pub(in crate::iwlwifi) struct PowerSave {
     /// chain info firmware last accepted for the station PHY.
     smps: Option<super::super::smps::Smps>,
     rlc: u32,
+    /// Traffic-driven low latency (low_latency.rs).
+    low_latency: super::super::low_latency::Detector,
 }
 
 /// mac80211 `IEEE80211_AC_VO..BK` from the WMM parameter order
@@ -131,6 +133,14 @@ impl Connection {
             cqm_event: None,
             smps,
             rlc,
+            low_latency: super::super::low_latency::Detector::new(
+                match op {
+                    ps::OpMode::Mvm => super::super::low_latency::OpMode::Mvm,
+                    ps::OpMode::Mld => super::super::low_latency::OpMode::Mld,
+                },
+                op == ps::OpMode::Mld || hw.power_save_firmware().dynamic_quota,
+                now_ms(),
+            ),
         }));
     }
 
@@ -228,9 +238,29 @@ impl Connection {
         }
     }
 
+    /// One unicast data MPDU from the AP (mvm `iwl_mvm_rx_handle_tcm`,
+    /// mld `iwl_mld_low_latency_update_counters`).
+    pub(super) fn low_latency_rx(&mut self, frame: &[u8]) {
+        if let Some(ps) = self.ps.as_mut() {
+            ps.low_latency
+                .count_rx(super::super::low_latency::qos_tid(frame), now_ms());
+        }
+    }
+
+    /// One queued data MPDU (mvm `iwl_mvm_tx_pkt_queued`).
+    pub(super) fn low_latency_tx(&mut self, frame: &[u8]) {
+        if let Some(ps) = self.ps.as_mut() {
+            ps.low_latency
+                .count_tx(super::super::low_latency::qos_tid(frame), now_ms());
+        }
+    }
+
     pub(super) fn power_save_pending(&self) -> bool {
+        let now = now_ms();
         self.ps.as_ref().is_some_and(|ps| {
-            !ps.statistics
+            ps.low_latency.due(now)
+                || ps.low_latency.pending().is_some()
+                || !ps.statistics
                 || ps.station.pending()
                 || ps
                     .smps
@@ -301,6 +331,30 @@ impl Connection {
         let Some(ps) = self.ps.as_mut() else {
             return Ok(());
         };
+        // mvm iwl_mvm_tcm_work / mld iwl_mld_low_latency_wk, then
+        // iwl_*_vif_update_low_latency: LOW_LATENCY_CMD and MAC power.
+        let now = now_ms();
+        if ps.low_latency.due(now) {
+            ps.low_latency.evaluate(now);
+        }
+        if let Some(state) = ps.low_latency.pending() {
+            let (group, command) = super::super::low_latency::LOW_LATENCY_CMD;
+            let body = super::super::low_latency::command(0, state);
+            let receipt = hw.command(group, command, &body).await;
+            let Some(ps) = self.ps.as_mut() else {
+                return Ok(());
+            };
+            ps.low_latency.complete(state, receipt.is_ok());
+            if ps.op == ps::OpMode::Mld {
+                receipt?;
+            } else if receipt.is_err() && hw.is_failed() {
+                receipt?;
+            }
+        }
+        let Some(ps) = self.ps.as_mut() else {
+            return Ok(());
+        };
+        ps.station.set_low_latency(ps.low_latency.low_latency());
         while let Some(command) = ps.station.next() {
             let receipt = hw
                 .command(command.group, command.command, &command.body)

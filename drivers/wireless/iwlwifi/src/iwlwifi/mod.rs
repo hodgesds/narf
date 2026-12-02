@@ -101,9 +101,9 @@ mod context_v1;
 mod csa;
 pub mod csum;
 pub mod data_queue;
-pub mod external_sme;
 #[cfg(feature = "builtin")]
 pub mod device;
+pub mod external_sme;
 pub mod firmware_api;
 mod firmware_identity;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -119,6 +119,7 @@ mod gen3_wire;
 pub mod handshake;
 pub mod ht_vht;
 pub mod iwl_msix;
+mod low_latency;
 pub mod mac_ctx;
 #[cfg(feature = "builtin")]
 mod mld_platform;
