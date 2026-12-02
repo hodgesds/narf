@@ -5547,9 +5547,14 @@ fw/api/power.h and mac80211 mlme.c `ieee80211_powersave_allowed`; code in
   `Operation::Maintain` under the link qualification). A failed receipt
   leaves the slot unknown for resend. The iwlwifi.ko netdevs advertise
   `FLAG_POWER_SAVE` and apply `SET_POWER_SAVE`.
-- **Not covered.** MAC power before the port opens (Linux sends the awake
-  form at add_interface/BEACON_INFO; NARF sends it after authorization);
-  P2P-client PS on Gen3; D3 power (WoWLAN rounds); explicit
+- **Port.** Gen3 installs the power-save owner when the association is
+  programmed, before the 802.1X handshake (mac80211 BSS_CHANGED_ASSOC): the
+  MAC power goes out in its awake form (the station is not yet
+  `IEEE80211_STA_AUTHORIZED`) with the beacon filter (after BEACON_INFO)
+  and the statistics request, and authorization then switches it to the
+  PS form. Gen2 installs it with the data owner after association, and its
+  first maintenance step sends the awake form before the port opens.
+- **Not covered.** P2P-client PS on Gen3; D3 power (WoWLAN rounds); explicit
   beacon-filter disable at deauthorization (the MAC is removed);
   mvm U-APSD no-aggregation TCM detection (only with non-default
   `uapsd_disable`); the CSA/low-latency inputs (§§3.93–3.94).

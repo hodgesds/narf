@@ -1556,6 +1556,11 @@ impl Connection {
             Some(client) => regulatory.with_client(client.plan.binding())?,
             None => regulatory,
         };
+        // mvm/mld BSS_CHANGED_ASSOC: the vif's MAC power (its awake form
+        // while the port is closed), beacon filter and statistics request
+        // precede the 802.1X handshake (connection_ps.rs).
+        this.start_power_save(hw);
+        crate::future_heap::build(|| this.service_power_save(hw)).await?;
         if handshake {
             let deadline = narf_time::Deadline::after_ms(8000);
             while !this.security.as_ref().unwrap().complete() {
@@ -1588,7 +1593,9 @@ impl Connection {
         }
         hw.poll()?;
         this.authorized = true;
-        this.start_power_save(hw);
+        // IEEE80211_STA_AUTHORIZED -> ieee80211_recalc_ps_vif.
+        let authorized = this.port_authorized();
+        this.set_power_authorized(authorized);
         Ok(this)
     }
 
