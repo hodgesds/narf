@@ -469,17 +469,25 @@ fn smoke_mld_periodic_source_close_and_dropped_stop_wait_for_exact_uid_keep_home
                 let authority = control.authority()?;
                 let mut stop = Box::pin(control.device().stop_sched_scan_async(&authority));
                 let mut cx = Context::from_waker(Waker::noop());
+                // A completed future must never be polled again: a stop that
+                // finishes early (e.g. EBUSY) fails this test instead.
+                let mut finished = false;
                 until(|| {
-                    let _ = stop.as_mut().poll(&mut cx);
-                    HARNESS
-                        .lock()
-                        .as_ref()
-                        .unwrap()
-                        .1
-                        .commands
-                        .iter()
-                        .any(|(g, c, _)| (*g, *c) == (1, 0xe))
+                    finished = finished || stop.as_mut().poll(&mut cx).is_ready();
+                    finished
+                        || HARNESS
+                            .lock()
+                            .as_ref()
+                            .unwrap()
+                            .1
+                            .commands
+                            .iter()
+                            .any(|(g, c, _)| (*g, *c) == (1, 0xe))
                 })?;
+                require(
+                    !finished,
+                    "associated PNO stop completed before its native command",
+                )?;
                 require(
                     stop.as_mut().poll(&mut cx).is_pending(),
                     "associated PNO command ACK became emitter absence proof",
