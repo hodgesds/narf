@@ -1925,6 +1925,7 @@ impl Guard {
             receive_ipc: None,
             receive_ap_data: None,
             monitor: None,
+            ibss: None,
             eapol: VecDeque::new(),
             tx: core::array::from_fn(|_| None),
             pending: core::array::from_fn(|_| None),

@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 mod ap_async;
 #[path = "ap_key_async.rs"]
 mod ap_key_async;
+#[path = "ibss.rs"]
+pub(super) mod ibss;
 #[path = "p2p_async.rs"]
 mod p2p_async;
 #[path = "p2p_scan_async.rs"]
@@ -1509,6 +1511,9 @@ fn route(
     if matches!(command, SET_INTERFACE | GET_STATION) {
         return interface_handle(command, bytes, dump, context);
     }
+    if matches!(command, ibss::JOIN_IBSS | ibss::LEAVE_IBSS) && !dump {
+        return ibss::handle(command, bytes, context);
+    }
     if !matches!(command, SCAN | GET_SCAN | CONNECT | DISCONNECT) {
         return super::handle_in(command, bytes, dump, context.net_ns_id);
     }
@@ -2981,7 +2986,8 @@ fn interface_handle(
             } else {
                 Some(mac_attr(&attrs, 6)?.ok_or(EINVAL)?)
             };
-            let ap = matches!(iface.current_iftype(), 3 | 9);
+            // IBSS peers are listed like AP stations (mac80211 sta_info).
+            let ap = matches!(iface.current_iftype(), 1 | 3 | 9);
             let peers = if ap {
                 match wanted {
                     Some(peer) if iface.ap_station_info(peer).is_some() => alloc::vec![peer],

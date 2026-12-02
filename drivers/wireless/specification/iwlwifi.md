@@ -6637,6 +6637,52 @@ fields), iwlwifi.ko (no D3, B29). Tests (unexecuted):
 the updated `smoke_mvm_d3_*` admission/limits/info tests, and in
 narf-wireless `smoke_nl80211_gtk_rekey_offload` (extended lengths).
 
+### 3.115 IBSS / ad-hoc (B2; Gen3 MLD-API owners, implementation, validation pending)
+
+Linux: mld/iface.c (`FW_MAC_TYPE_IBSS`, `iwl_mld_fill_mac_cmd_ibss`),
+mld/link.c (`ibss_bssid_addr`), mld/ap.c (`iwl_mld_start_ap_ibss`),
+mld/sta.c (broadcast station at the BSSID, multicast station),
+mld/tx.c (`iwl_mld_get_tx_queue_id` for ADHOC), mld/notif.c and
+mvm/mac-ctxt.c (`ibss_manager` from BEACON_NOTIFICATION v5/v6,
+`tx_last_beacon`), mvm/mld-mac.c (`iwl_mvm_mld_mac_ctxt_cmd_ibss`);
+mac80211 ibss.c through `narf_wireless::ibss`.
+
+The Sc/Bz MLD and API89 netdev (`ibss_device.rs`) advertises ADHOC when
+the retained AP command consumers are present (`ap_session::supported`).
+ADHOC is an alternative role switched while down, like AP and monitor;
+it never runs beside another role. JOIN_IBSS selects a matching IBSS from
+the scan cache, else creates one (random locally administered BSSID, or
+the fixed BSSID). The owner (`ibss_session.rs`) installs the AP-class
+emission program (signed host policy plus firmware MCC ACTIVE/non-radar),
+replaces the default station MAC/LINK and adds MAC_CONFIG type IBSS with
+the GRP|BEACON|PROBE_REQ filter, LINK_CONFIG with the IBSS BSSID, the BSS
+basic rates, long slot on 2.4 GHz and non-QoS default EDCA (AIFSN 2). Then
+come PHY, link activation, TX power, a BEACON_TEMPLATE built by
+`ibss::build_presp` (no TIM), the multicast station and the broadcast
+station at the BSSID, each with a queue and a firmware receipt. RX accepts
+DATA with no DS bits for our BSSID (or broadcast) and own/group DA, and
+delivers it as Ethernet. A frame or beacon from an unknown member queues a
+peer (`ieee80211_ibss_rx_no_sta`): STA_CONFIG PEER (AID 0), four AC queues
+and TLC. Peers expire after 60 s of silence with a DEAUTH (reason 3), and
+leave on a received DEAUTH. Probe Requests are answered only as beacon
+sender (BEACON_NOTIFICATION `ibss_mgr_status`; v6 on MLD or with
+`IWL_UCODE_TLV_API_SHORT_BEACON_NOTIF`, else v5). Open-system AUTH seq 1
+gets seq 2. A beacon of another BSSID with our SSID and a TSF later than
+the local descriptor TSF (`tsf_on_air_rise`, rate_n_flags v2/v3) is merged
+into by a transport restart and rejoin. TX: unicast to a peer on its AC
+queue (QoS for WMM peers), group frames on the multicast queue at the
+lowest basic rate, unknown unicast on the broadcast queue. Leave, DOWN,
+source/policy loss and firmware failure use the ordinary transport stop.
+GET_STATION lists peers; NEW/DEL_STATION events follow peer add/remove.
+
+Not covered: IBSS_RSN (privacy/control port refused), static WEP,
+HT/VHT IBSS (`NL80211_FEATURE_HT_IBSS`/`VHT_IBSS` unadvertised), merge
+scans off the joined channel, IBSS CSA/DFS, more than 8 peers, Gen2/API77
+(the API77 adapter needs a role-qualified power plan, §3.11), and
+`iwlwifi.ko` (built-in only, like AP). Tests (unexecuted):
+`drivers/wireless/iwlwifi/ibss` layouts, `wireless/ibss` protocol and
+JOIN_IBSS contract.
+
 ### 3.121 Gen2 ARP and IPv6 NS offload in D3 (B25)
 
 **Linux source.** `mvm/offloading.c::iwl_mvm_send_proto_offload`
@@ -6671,6 +6717,7 @@ command only in D3); iwlwifi.ko (B29). Tests (unexecuted):
 `smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout`,
 `smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses`, and the
 updated `smoke_mvm_d3_rsc_offload_and_d3_config_layouts`.
+
 
 ## 4. References
 

@@ -112,6 +112,8 @@ struct State {
     ap: Option<super::ap_session::Session>,
     ap_probes: VecDeque<Vec<u8>>,
     monitor: Option<Box<super::monitor_session::Session>>,
+    /// The IBSS owner (ibss_device.rs).
+    ibss: Option<Box<super::ibss_session::Session>>,
     needs_reset: bool,
     stop_completed: bool,
     producer: Option<Producer<Frame, RX_RING_N>>,
@@ -347,6 +349,7 @@ impl Device {
                 ap: None,
                 ap_probes: VecDeque::new(),
                 monitor: None,
+                ibss: None,
                 needs_reset: false,
                 stop_completed: false,
                 producer: None,
@@ -412,6 +415,7 @@ impl Device {
         state.needs_reset = true;
         state.stop_completed = false;
         state.connection = None;
+        self.retire_ibss(state);
         self.retire_ap(state);
         self.retire_monitor(state);
         self.abandon_scheduled(state);
@@ -687,6 +691,7 @@ impl Device {
     /// pins uncertain DMA. It does not need continuing RF/source authority.
     async fn stop_locked(&self, state: &mut State) {
         state.mlme = None;
+        self.retire_ibss(state);
         self.retire_ap(state);
         self.retire_monitor(state);
         self.set_link(false);
@@ -708,6 +713,7 @@ impl Device {
     }
     fn start_repair(self: &Arc<Self>, state: &mut State) {
         state.mlme = None;
+        self.retire_ibss(state);
         self.retire_ap(state);
         self.set_link(false);
         // Copied scan callbacks leave State before the retained physical
@@ -933,6 +939,9 @@ impl Device {
         if self.current_iftype() == super::monitor_wire::IFTYPE {
             self.monitor_step(cx);
             return Vec::new();
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_step(cx);
         }
         let outcome = self.step_owned(cx);
         // Every native State/control guard is gone before a source/cache
@@ -1744,6 +1753,9 @@ impl WirelessNetIface for Device {
         self.mode.load(Ordering::Acquire)
     }
     fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        if mode == ibss::IFTYPE || self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_set_mode(mode);
+        }
         if mode == super::monitor_wire::IFTYPE
             || self.current_iftype() == super::monitor_wire::IFTYPE
         {
@@ -1756,6 +1768,24 @@ impl WirelessNetIface for Device {
     }
     fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
         self.monitor_validate_flags(flags)
+    }
+    fn supports_ibss(&self) -> bool {
+        self.ibss_capable()
+    }
+    async fn join_ibss(
+        &self,
+        params: narf_wireless::ibss::IbssParams,
+    ) -> Result<(), WirelessError> {
+        self.ibss_join(params).await
+    }
+    async fn leave_ibss(&self) -> Result<(), WirelessError> {
+        self.ibss_leave().await
+    }
+    fn ap_station_macs(&self) -> Vec<[u8; 6]> {
+        self.ibss_station_macs()
+    }
+    fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        self.ibss_station_info(peer)
     }
     fn set_monitor_channel(
         &self,
@@ -2337,6 +2367,10 @@ impl WirelessNetIface for Device {
                 WirelessModes::empty()
             } | if self.monitor.capable {
                 WirelessModes::MONITOR
+            } else {
+                WirelessModes::empty()
+            } | if self.ibss_capable() {
+                WirelessModes::ADHOC
             } else {
                 WirelessModes::empty()
             },
@@ -3072,6 +3106,8 @@ mod dhcp_composition;
 
 #[path = "ap_device.rs"]
 mod ap;
+#[path = "ibss_device.rs"]
+mod ibss;
 #[path = "monitor_device.rs"]
 mod monitor;
 #[path = "p2p_parent.rs"]

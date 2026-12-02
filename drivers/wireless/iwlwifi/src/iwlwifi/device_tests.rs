@@ -66,6 +66,7 @@ impl Fixture {
                 receive_ipc: None,
                 receive_ap_data: None,
                 monitor: None,
+                ibss: None,
                 eapol: VecDeque::new(),
                 tx: consumers,
                 pending: core::array::from_fn(|_| None),

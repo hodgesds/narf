@@ -118,6 +118,8 @@ mod gen3_profile;
 mod gen3_wire;
 pub mod handshake;
 pub mod ht_vht;
+#[cfg(feature = "builtin")]
+mod ibss_session;
 pub mod iwl_msix;
 mod low_latency;
 pub mod mac_ctx;

@@ -6,6 +6,7 @@ pub(crate) use control::scheduled_results;
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
+pub use control::ibss::{notify_ibss_joined, notify_station};
 pub use control::notify_assoc_comeback;
 
 pub use control::station::{
@@ -1033,6 +1034,9 @@ fn wiphy_attrs(
         );
     }
     let mut modes = Vec::new();
+    if info.modes.contains(crate::iface::WirelessModes::ADHOC) {
+        push_attr(&mut modes, 1, &[]); // NL80211_IFTYPE_ADHOC
+    }
     if info.modes.contains(crate::iface::WirelessModes::STATION) {
         push_attr(&mut modes, NL80211_IFTYPE_STATION as u16, &[]);
     }
@@ -1407,6 +1411,12 @@ fn wiphy_attrs(
             18, // SET_STATION
             19, // NEW_STATION
             20, // DEL_STATION
+        ]);
+    }
+    if iface.is_some_and(|iface| iface.supports_ibss()) {
+        command_list.extend_from_slice(&[
+            43, // JOIN_IBSS
+            44, // LEAVE_IBSS
         ]);
     }
     if p2p_go_power {
@@ -1892,6 +1902,9 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(25, DO, UNS),  // bounded P2P GO SET_BSS
     op(107, DO, UNS), // CHANNEL_SWITCH
     op(142, DO, UNS), // COLOR_CHANGE_REQUEST
+    // IBSS (ad-hoc) commands.
+    op(43, DO, UNS), // JOIN_IBSS
+    op(44, DO, UNS), // LEAVE_IBSS
     // External-supplicant station commands.
     op(9, DO, UNS),          // GET_KEY: AP transmit sequence only
     op(10, DO, UNS),         // SET_KEY

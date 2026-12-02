@@ -21,6 +21,7 @@ pub mod caps;
 pub mod ccmp;
 pub mod cqm;
 pub mod eapol;
+pub mod ibss;
 pub mod iface;
 pub mod mfp;
 pub mod mgmt_defrag;
@@ -765,6 +766,26 @@ pub trait WirelessNetIface: Interface {
 
     /// Disconnects from the current Access Point.
     async fn disassociate(&self) -> Result<(), WirelessError>;
+
+    /// Whether this netdev can join an IBSS (`NL80211_IFTYPE_ADHOC`,
+    /// `rdev->ops->join_ibss`). A driver returning true also reports
+    /// `WirelessModes::ADHOC` and accepts `set_iftype(1)`.
+    fn supports_ibss(&self) -> bool {
+        false
+    }
+
+    /// `NL80211_CMD_JOIN_IBSS` (`rdev_join_ibss`), already validated as
+    /// cfg80211 `nl80211_join_ibss` does. Joining completes asynchronously:
+    /// the driver reports it with `nl80211::notify_ibss_joined`, as
+    /// mac80211 calls `cfg80211_ibss_joined`.
+    async fn join_ibss(&self, _params: ibss::IbssParams) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
+    /// `NL80211_CMD_LEAVE_IBSS` (`rdev_leave_ibss`).
+    async fn leave_ibss(&self) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
 
     /// BSSID of the current association, if any. Lets the control plane route
     /// a connect request targeting a different BSS of the same ESS as a roam.

@@ -1391,6 +1391,29 @@ Mapping a legacy rate onto the band's bitrates, the retry cap and every
 emission/regulatory decision stay with the driver; parsing grants no RF
 authority.
 
+**IBSS (ad-hoc).** `WirelessModes::ADHOC` advertises
+`NL80211_IFTYPE_ADHOC`; `supports_ibss()` adds `JOIN_IBSS`/`LEAVE_IBSS`
+(43/44) to the supported commands, and `SET_INTERFACE` reaches
+`set_iftype(1)`. JOIN_IBSS decodes `ibss::IbssParams` as cfg80211
+`nl80211_join_ibss` does (SSID required, beacon interval 10..=10000
+defaulting to 100, unicast BSSID, `ieee80211_get_ratemask` basic rates
+defaulting to the band's mandatory set, `nl80211_parse_mcast_rate`, static
+WEP keys refused, CONTROL_PORT_OVER_NL80211 only with the ext feature); only
+20 MHz no-HT is accepted because neither `NL80211_FEATURE_HT_IBSS` nor
+`NL80211_EXT_FEATURE_VHT_IBSS` is advertised. The netdev must be up and of
+type ADHOC. `join_ibss(params)` / `leave_ibss()` run on a spawned task; the
+driver reports the join with `nl80211::notify_ibss_joined(name, bssid)`
+(`cfg80211_ibss_joined`) and peers with `nl80211::notify_station(name, mac,
+added)` (`cfg80211_new_sta`/`cfg80211_del_sta`). GET_STATION lists IBSS
+peers through `ap_station_macs`/`ap_station_info`. `ibss.rs` holds the
+mac80211 ibss.c rules a driver applies: `build_presp` (probe response and
+beacon template: rates with basic flags, DS on 2.4 GHz, IBSS Parameter
+Set, extra IEs, WMM Information), `create_bssid`, `Frame::parse`,
+`selectable` (`ieee80211_sta_find_ibss`), `merge_wanted`
+(`ieee80211_rx_bss_info`), `probe_reply` (`tx_last_beacon`),
+`peer_rates` and `rx_timestamp` (`ieee80211_calculate_rx_timestamp`,
+legacy). IBSS_RSN is not advertised.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
