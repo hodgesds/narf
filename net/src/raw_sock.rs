@@ -1503,7 +1503,7 @@ pub fn dev_queue_xmit_nit(
     protocol: u16,
     origin: Option<&PacketSock>,
 ) {
-    if RUNNING.load(Ordering::Acquire) == 0 || frame.len() < ETH_HDR_LEN {
+    if RUNNING.load(Ordering::Acquire) == 0 {
         return;
     }
     // Read the device's live state: callers may hold a snapshot taken long
@@ -1512,13 +1512,16 @@ pub fn dev_queue_xmit_nit(
     let Some(dev) = dev_by_index(dev.net_ns_id, dev.ifindex) else {
         return;
     };
-    if !dev.up {
+    // A monitor's injected radiotap frame has no Ethernet header; its
+    // outgoing tap sees the whole frame, as its capture does.
+    let radiotap = dev.hatype == ARPHRD_IEEE80211_RADIOTAP;
+    if !dev.up || !radiotap && frame.len() < ETH_HDR_LEN {
         return;
     }
     // `packet_parse_headers` / the IP stack leave the network header past
     // any in-frame VLAN tags of a VLAN-typed frame.
-    let mut net_off = ETH_HDR_LEN;
-    if eth_type_vlan(protocol) {
+    let mut net_off = if radiotap { 0 } else { ETH_HDR_LEN };
+    if !radiotap && eth_type_vlan(protocol) {
         let mut proto = protocol;
         while eth_type_vlan(proto) && frame.len() >= net_off + VLAN_HLEN {
             proto = u16::from_be_bytes([frame[net_off + 2], frame[net_off + 3]]);

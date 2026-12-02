@@ -210,3 +210,74 @@ kernel_test_in!(
     "net/monitor",
     monitor_down_stop_rebind_namespace_and_mode_require_fresh_bound_owner
 );
+
+static INJECTED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+fn injection_hook(cookie: u64, frame: &[u8]) -> Result<(), ()> {
+    if cookie != 7 || frame != capture() {
+        return Err(());
+    }
+    INJECTED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    Ok(())
+}
+fn injection() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    let mut fixture = Fixture::new();
+    iface::set_link_layer(&fixture.name, LinkLayer::Ieee80211Radiotap)
+        .map_err(|_| "monitor type")?;
+    let token = fixture.start()?;
+    let raw = fixture.bind(0, raw_sock::SOCK_RAW, raw_sock::ETH_P_ALL)?;
+    let before = INJECTED.load(Ordering::Acquire);
+    let dev = iface::lookup(&fixture.name).ok_or("monitor snapshot")?;
+    if dev.xmit(&capture()).is_ok() || raw.recv(false).is_ok() {
+        return Err("radiotap transmit without a driver injection hook");
+    }
+    if !iface::enable_monitor_tx(token, 7, injection_hook) {
+        return Err("current generation refused its injection hook");
+    }
+    let dev = iface::lookup(&fixture.name).ok_or("monitor snapshot after hook")?;
+    if dev.xmit(&capture()).is_err() || INJECTED.load(Ordering::Acquire) != before + 1 {
+        return Err("current injection hook did not receive the radiotap frame");
+    }
+    // dev_queue_xmit_nit: the outgoing tap sees the whole radiotap frame.
+    let record = raw
+        .recv(false)
+        .map_err(|_| "injected frame missing from the outgoing tap")?;
+    if record.data != capture()
+        || record.pkttype != raw_sock::PACKET_OUTGOING
+        || record.net_off != 0
+        || record.hatype != 803
+    {
+        return Err("outgoing monitor tap metadata differs");
+    }
+    // ieee80211_validate_radiotap_len: version 0 and an in-frame length.
+    if dev.xmit(&[1, 0, 8, 0, 0, 0, 0, 0, 0xd4, 0]).is_ok()
+        || dev.xmit(&[0, 0, 64, 0, 0, 0, 0, 0, 0xd4, 0]).is_ok()
+        || dev.xmit(&[0, 0, 8, 0]).is_ok()
+    {
+        return Err("malformed radiotap header reached the driver");
+    }
+    // PACKET_QDISC_BYPASS skips the taps.
+    if dev.xmit_direct(&capture()).is_err()
+        || INJECTED.load(Ordering::Acquire) != before + 2
+        || raw.recv(false).is_ok()
+    {
+        return Err("bypass injection tapped or dropped");
+    }
+    iface::end_monitor_rx(token);
+    if dev.xmit(&capture()).is_ok() {
+        return Err("retired generation kept its injection hook");
+    }
+    let second = fixture.start()?;
+    let dev = iface::lookup(&fixture.name).ok_or("monitor snapshot after restart")?;
+    if second == token || dev.xmit(&capture()).is_ok() {
+        return Err("new capture generation inherited the old injection hook");
+    }
+    Ok(())
+}
+fn monitor_injection_needs_the_current_generation_hook() -> TestResult {
+    injection().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "net/monitor",
+    monitor_injection_needs_the_current_generation_hook
+);
