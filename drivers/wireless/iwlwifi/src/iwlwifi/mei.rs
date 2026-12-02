@@ -27,6 +27,14 @@ static OWNER_MAC: AtomicU64 = AtomicU64::new(0);
 /// `mvm->mei_rfkill_blocked`, and whether the wiphy has seen it.
 static RFKILL_BLOCKED: AtomicBool = AtomicBool::new(false);
 static RFKILL_DIRTY: AtomicBool = AtomicBool::new(false);
+/// A start deferred while CSME owned the device may retry: SAP connected
+/// (`iwl_mvm_mei_sap_connected`) or CSME handed the device over (its "not
+/// owner" RF-kill cleared).
+static RETRY: AtomicBool = AtomicBool::new(false);
+/// `iwl_mvm_mei_get_ownership` refused or timed out: CSME owns the device.
+pub(super) const NOT_OWNER: &str = "CSME did not hand the Wi-Fi device over";
+/// `MEI_OWNERSHIP_RETAKE_TIMEOUT_MS`: iwlmei asks again after this long.
+const RETAKE_MS: u64 = 60_000;
 /// `mvm->csme_conn_info` (`iwl_mvm_me_conn_status`).
 static CSME_CONN: IrqSafeSpinLock<Option<iwlmei::ConnInfo>> = IrqSafeSpinLock::new(None);
 
@@ -55,6 +63,9 @@ impl iwlmei::MeiOps for Ops {
         if blocked && !csme_taking_ownership {
             return;
         }
+        if !blocked {
+            RETRY.store(true, Ordering::Release);
+        }
         RFKILL_BLOCKED.store(blocked, Ordering::Release);
         RFKILL_DIRTY.store(true, Ordering::Release);
     }
@@ -64,9 +75,11 @@ impl iwlmei::MeiOps for Ops {
     fn roaming_forbidden(&self, _forbidden: bool) {}
 
     /// `iwl_mvm_mei_sap_connected` registers a hardware that could not
-    /// start while CSME owned it; NARF starts the device at probe, so
-    /// there is nothing deferred to finish.
-    fn sap_connected(&self) {}
+    /// start while CSME owned it (`sap_connected_wk`): the deferred start
+    /// (bootstrap.rs) retries.
+    fn sap_connected(&self) {
+        RETRY.store(true, Ordering::Release);
+    }
 
     /// `iwl_mvm_mei_nic_stolen` shuts every interface down; here the
     /// hard block does (`narf_wireless::rfkill` disconnects on it).
@@ -94,11 +107,33 @@ pub(super) async fn before_start(addr: narf_bus::BusAddr) -> Result<(), &'static
         *owner == Some(addr)
     };
     if owner {
-        iwlmei::get_ownership()
-            .await
-            .map_err(|_| "CSME did not hand the Wi-Fi device over")?;
+        iwlmei::get_ownership().await.map_err(|_| NOT_OWNER)?;
     }
     Ok(())
+}
+
+/// `iwl_op_mode_mvm_start` with `trans->csme_own`: the device is not
+/// registered while CSME owns it, and `sap_connected_wk` finishes the
+/// start later. Wait for SAP to connect or CSME to hand the device over
+/// (iwlmei repeats the ownership request after
+/// `MEI_OWNERSHIP_RETAKE_TIMEOUT_MS`), at most that long.
+pub(super) async fn wait_for_owner() {
+    let deadline = narf_time::Deadline::after_ms(RETAKE_MS);
+    while !RETRY.swap(false, Ordering::AcqRel) && !deadline.expired() {
+        narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(500_000_000)).await;
+    }
+}
+
+/// Whether a retry of a CSME-deferred start was signalled (test view).
+#[cfg(any(test, feature = "kernel-test"))]
+pub(super) fn model_take_retry() -> bool {
+    RETRY.swap(false, Ordering::AcqRel)
+}
+
+/// The mei callbacks as iwlmei calls them (test view).
+#[cfg(any(test, feature = "kernel-test"))]
+pub(super) fn model_ops() -> Arc<dyn iwlmei::MeiOps> {
+    Arc::new(Ops)
 }
 
 /// The registered device is up (`iwl_mvm_up` → `iwl_mvm_mei_device_state(true)`,
@@ -262,3 +297,7 @@ pub(super) fn set_power_limit(table: &[u16; 10]) {
         iwlmei::set_power_limit(table);
     }
 }
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "mei_tests.rs"]
+mod tests;

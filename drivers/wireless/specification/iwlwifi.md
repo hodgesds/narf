@@ -6951,9 +6951,8 @@ completion format (Linux mld has no iwlmei). One device registers
 - **Regulatory.** AX210 MCC_UPDATE results go to CSME
   (`iwl_mei_set_country_code`); an enabled BIOS SAR profile's first ten
   per-chain values go with `iwl_mei_set_power_limit` (mvm layout).
-- **Not covered.** Booting while CSME owns the NIC (Linux reads the NVM
-  from CSME, `iwl_parse_mei_nvm_data`, registers with RF-kill and finishes
-  on `sap_connected`): NARF fails that start and does not retry. The
+- **Not covered.** Booting while CSME owns the NIC: §3.183 (deferred
+  start; registration from CSME's NVM is not done). The
   CSME-limited scan (`iwl_mvm_mei_limited_scan`, scan-result filter), the
   roaming-forbidden vendor event and `get_csme_conn_info` vendor command
   (NARF has no vendor commands), product reset / PLDR (NARF has no
@@ -7758,6 +7757,36 @@ link power from the current level; a failed re-send stops the AP.
 advertised); iwlwifi.ko; the remaining B16 items of §3.88. Tests
 (unexecuted): `smoke_iwl_user_tx_power_bounds_ap_link`
 (`drivers/wireless/iwlwifi/power`).
+
+### 3.183 Starting while CSME owns the device (B24)
+
+**Linux source.** `pcie/gen1_2/trans.c::iwl_pcie_prepare_card_hw`
+(`trans->csme_own`), `mvm/ops.c::{iwl_op_mode_mvm_start,iwl_mvm_start_get_nvm,iwl_mvm_start_post_nvm,iwl_mvm_mei_sap_connected,iwl_mvm_sap_connected_wk}`,
+`mvm/mac80211.c::iwl_mvm_mac_start` (`iwl_mvm_mei_get_ownership`), iwlmei
+`iwl_mei_get_ownership` (`MEI_OWNERSHIP_RETAKE_TIMEOUT_MS`). Code:
+`bootstrap.rs` (`start`, `start_mvm`, `schedule`), `mei.rs`
+(`NOT_OWNER`, `wait_for_owner`, the `sap_connected`/`rfkill` callbacks).
+
+**Behaviour.** The mvm families (AX200/AX201, AX210/AX211) ask CSME for
+the device before the retained startup leaves `Parked`
+(`iwl_mvm_mei_get_ownership`, 500 ms). A refusal or timeout no longer
+fails the device for good: it stays parked, registers nothing, and the
+startup waits for SAP to connect (`sap_connected` → `sap_connected_wk`) or
+CSME to hand the device over (iwlmei's ownership reply clears the "not
+owner" RF-kill; iwlmei repeats the request after 60 s), at most 60 s
+between tries, without consuming the firmware-staging attempts. Once CSME
+grants ownership the ordinary start runs (the later ownership request in
+`Hardware::start` returns at once). Without SAP, or with AMT off, nothing
+changes. Bz/Sc (mld) have no iwlmei.
+
+**Not covered.** Linux registers the wiphy at once from CSME's NVM
+(`iwl_mei_get_nvm`, `iwl_parse_mei_nvm_data`) with the hard RF-kill
+"not owner" set and loads firmware at interface up; NARF boots firmware at
+probe, so its interface appears only when CSME hands the device over (the
+Linux path for a NULL CSME NVM). A device already started that CSME takes
+later keeps §3.132's RF-kill behaviour. Tests (unexecuted):
+`smoke_iwl_mei_deferred_start_retries_on_sap_events`
+(`drivers/wireless/iwlwifi/mei`).
 
 
 ## 4. References
