@@ -6171,6 +6171,37 @@ retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
 firmware MCC flags of the primary only after start. Test (unexecuted):
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
 
+### 3.85 User TX power limit (B16, part)
+
+**Linux source.** mac80211 `cfg.c::ieee80211_set_tx_power` /
+`ieee80211_get_tx_power`, `iface.c::__ieee80211_recalc_txpower` (link power
+= min(channel, user, AP)), BSS_CHANGED_TXPOWER into mvm/mac80211.c
+`iwl_mvm_set_tx_power` and mld/power.c `iwl_mld_set_tx_power`
+(REDUCE_TX_POWER SET_LINK, 1/8 dBm). Code: narf-wireless
+`WirelessNetIface::set_tx_power` + `user_power_level` (SET_WIPHY
+`NL80211_ATTR_WIPHY_TX_POWER_SETTING`/`_LEVEL`), `runtime.rs`
+(`Hardware::{set_user_tx_power,take_user_tx_power_pending}`),
+`connection.rs` (`prepare_links`, `service_power`), `device.rs`,
+`mvm_txpower.rs`, `mvm_power.rs` (`prepare_power_inner`), `mvm_device.rs`.
+
+**Behaviour.** AUTOMATIC clears the limit; LIMITED and FIXED cap at whole
+dBm (a negative or non-dBm level is -EOPNOTSUPP, as mac80211). Gen3: the
+association's first REDUCE_TX_POWER and `service_power` take
+min(regulatory ceiling, AP limit, user level); a change re-sends the link
+power from the maintenance worker. Gen2: the Linux or signed link power
+from `current_power` (signed maximum/gain unchanged) is further bounded by
+the user level at preparation, and a change re-sends SET_LINK from
+`station_security` maintenance (`IWL_DEV_MAX_TX_POWER` still only at the
+22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
+link's committed power.
+
+**Not covered.** AP and P2P GO link power ignore the user level;
+iwlwifi.ko (no WIFI v2 host event); per-vif power (NL80211_FEATURE_VIF_TXPOWER
+is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
+antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
+not done. Tests (unexecuted): `smoke_iwl_user_tx_power_bounds_link`,
+narf-wireless `smoke_nl80211_frag_threshold_sched_scan_and_random_sn`
+(extended with SET_WIPHY TX power).
 
 ## 4. References
 

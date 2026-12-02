@@ -645,6 +645,11 @@ pub struct Hardware {
     /// `sdata->u.mgd.powersave` for the next association (smps.rs) and the
     /// station PHY's valid RX antennas as last programmed through RLC.
     user_power_save: bool,
+    /// The nl80211 user TX power limit in dBm (`link->user_power_level`;
+    /// `None` = NL80211_TX_POWER_AUTOMATIC), a further bound on link power.
+    user_tx_power: Option<i8>,
+    /// The user limit changed since the station owner last serviced it.
+    user_tx_power_pending: bool,
     station_rx_chains: u32,
     /// The actual installed6GHz AP power/HE snapshot. This constraint
     /// gate is checked after native credit waits at every TX publication.
@@ -797,6 +802,8 @@ impl Hardware {
                 | (u8::from(parsed.api.has_capability(10)) << 1),
             power_save_firmware: super::ps::Firmware::from_api(&parsed.api),
             user_power_save: super::ps::ps_on_by_default(super::ps::POWER_SCHEME),
+            user_tx_power: None,
+            user_tx_power_pending: false,
             station_rx_chains: 0,
             six_tx_profile: None,
             #[cfg(feature = "builtin")]
@@ -935,6 +942,22 @@ impl Hardware {
     }
     pub(in crate::iwlwifi) fn user_power_save(&self) -> bool {
         self.user_power_save
+    }
+    /// Record the user TX power limit; a change is pending until taken.
+    pub(in crate::iwlwifi) fn set_user_tx_power(&mut self, limit: Option<i8>) {
+        if core::mem::replace(&mut self.user_tx_power, limit) != limit {
+            self.user_tx_power_pending = true;
+        }
+    }
+    /// Whether the user limit changed since the last call.
+    pub(in crate::iwlwifi) fn take_user_tx_power_pending(&mut self) -> bool {
+        core::mem::take(&mut self.user_tx_power_pending)
+    }
+    pub(in crate::iwlwifi) fn user_tx_power_pending(&self) -> bool {
+        self.user_tx_power_pending
+    }
+    pub(in crate::iwlwifi) fn user_tx_power(&self) -> Option<i8> {
+        self.user_tx_power
     }
     /// The NVM RX antenna mask the station RLC was programmed with.
     pub(in crate::iwlwifi) fn station_rx_chains(&self) -> u32 {

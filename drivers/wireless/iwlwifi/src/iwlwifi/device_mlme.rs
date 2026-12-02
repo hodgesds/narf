@@ -219,6 +219,7 @@ impl Device {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.user_tx_limit());
         let auth = userspace::provisional_auth();
         let prepared = crate::future_heap::build(|| {
             Connection::prepare_links(

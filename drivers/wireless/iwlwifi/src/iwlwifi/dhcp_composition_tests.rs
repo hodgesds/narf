@@ -2002,6 +2002,7 @@ impl Guard {
             cqm: IrqSafeSpinLock::new(None),
             external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
             mlme_link: core::sync::atomic::AtomicU8::new(0),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

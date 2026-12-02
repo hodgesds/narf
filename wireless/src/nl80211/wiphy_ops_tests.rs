@@ -15,6 +15,8 @@ struct OpsIface {
     sched_started: AtomicU32,
     sched_match_sets: AtomicU32,
     sched_stopped: AtomicU32,
+    /// The last user TX power level + 1 (0: AUTOMATIC).
+    txpower: AtomicU32,
 }
 impl Interface for OpsIface {
     fn name(&self) -> &str {
@@ -55,6 +57,12 @@ impl crate::WirelessNetIface for OpsIface {
     }
     async fn set_config(&self, _: crate::WirelessConfig) -> Result<(), crate::WirelessError> {
         Err(crate::WirelessError::NotSupported)
+    }
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        let level = crate::user_power_level(setting, mbm)?;
+        self.txpower
+            .store(level.map_or(0, |dbm| dbm as u32 + 1), Ordering::Relaxed);
+        Ok(())
     }
     fn fragmentation_threshold(&self) -> Option<u32> {
         Some(self.frag.load(Ordering::Relaxed))
@@ -132,6 +140,7 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         sched_started: AtomicU32::new(0),
         sched_match_sets: AtomicU32::new(0),
         sched_stopped: AtomicU32::new(0),
+        txpower: AtomicU32::new(0),
     });
     let iface: Arc<dyn crate::WirelessNetIface> = ops.clone();
     narf_net::iface::register(NAME, iface.mac(), |_, _| Ok(()));
@@ -155,6 +164,33 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         || ops.frag.load(Ordering::Relaxed) != u32::MAX
     {
         return TestResult::Fail("disabling fragmentation failed");
+    }
+
+    // SET_WIPHY TX power (97 SETTING, 98 LEVEL mBm): LIMITED 15 dBm, a
+    // level required unless AUTOMATIC, mac80211's whole-dBm rule.
+    let limited = [
+        (97, &1u32.to_ne_bytes()[..]),
+        (98, &1500u32.to_ne_bytes()[..]),
+    ];
+    if send(2, &with_ifindex(ifindex, &limited)) != 0 || ops.txpower.load(Ordering::Relaxed) != 16 {
+        return TestResult::Fail("LIMITED TX power not delivered as 15 dBm");
+    }
+    if send(2, &with_ifindex(ifindex, &[(97, &2u32.to_ne_bytes())])) != EINVAL
+        || send(
+            2,
+            &with_ifindex(
+                ifindex,
+                &[(97, &1u32.to_ne_bytes()), (98, &1550u32.to_ne_bytes())],
+            ),
+        ) != EOPNOTSUPP
+        || ops.txpower.load(Ordering::Relaxed) != 16
+    {
+        return TestResult::Fail("TX power without a level or with a fractional dBm accepted");
+    }
+    if send(2, &with_ifindex(ifindex, &[(97, &0u32.to_ne_bytes())])) != 0
+        || ops.txpower.load(Ordering::Relaxed) != 0
+    {
+        return TestResult::Fail("AUTOMATIC TX power did not clear the limit");
     }
 
     // START_SCHED_SCAN: one SSID match set and one plan.

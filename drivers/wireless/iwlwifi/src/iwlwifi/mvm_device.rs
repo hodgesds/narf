@@ -244,6 +244,8 @@ pub(super) struct Device {
     wowlan_d3: AtomicBool,
     /// `wdev->ps` (SET_POWER_SAVE), applied by maintenance (ps.rs).
     power_save: AtomicBool,
+    /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
+    user_tx_power: core::sync::atomic::AtomicI32,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::external_sme::Requests>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
@@ -487,6 +489,7 @@ impl Device {
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
@@ -1273,6 +1276,10 @@ impl Device {
             let owner = state.owner.as_mut().ok_or("MVM retained owner missing")?;
             self.source.invoke(|| Ok(()))?;
             owner.set_user_power_save(self.power_save.load(Ordering::Acquire));
+            owner.station_set_tx_power_limit(match self.user_tx_power.load(Ordering::Acquire) {
+                i32::MIN => None,
+                dbm => Some(dbm.clamp(0, 127) as i8),
+            });
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false, Vec::new()));
@@ -1712,6 +1719,20 @@ impl WirelessNetIface for Device {
     }
     /// mac80211 without an in-driver supplicant (external_sme.rs): needs the
     /// station key path (`self.wpa2`, ADD_STA_KEY v2/v3).
+    /// mac80211 `ieee80211_set_tx_power` -> BSS_CHANGED_TXPOWER ->
+    /// `iwl_mvm_set_tx_power`: the user level bounds the station link power
+    /// (mvm_txpower.rs), re-sent by maintenance when it changes.
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        let level = narf_wireless::user_power_level(setting, mbm)?;
+        self.user_tx_power
+            .store(level.unwrap_or(i32::MIN), Ordering::Release);
+        Ok(())
+    }
+    /// `ieee80211_get_tx_power`: the associated station link's power.
+    fn tx_power_dbm(&self) -> Option<i32> {
+        let state = self.state.try_lock()?;
+        state.owner.as_ref()?.station_tx_power_dbm()
+    }
     fn supports_external_supplicant(&self) -> bool {
         self.wpa2
     }

@@ -521,6 +521,16 @@ pub trait WirelessNetIface: Interface {
         None
     }
 
+    /// cfg80211 `rdev_set_tx_power` (SET_WIPHY
+    /// `NL80211_ATTR_WIPHY_TX_POWER_SETTING`): `setting` is
+    /// `enum nl80211_tx_power_setting` and `mbm` its level in mBm (0 for
+    /// AUTOMATIC). A mac80211-style driver maps it with
+    /// [`user_power_level`] and bounds every link by the result. The default
+    /// refuses, as cfg80211 does for a driver without the op.
+    fn set_tx_power(&self, _setting: u32, _mbm: i32) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
     /// `set_sar_specs`: replace the physical radio's complete BIOS SAR
     /// limitation table. The generic nl80211 layer has already checked the
     /// type, range indices and duplicate entries before this is called.
@@ -1624,6 +1634,20 @@ pub trait WirelessNetIface: Interface {
 
 /// `EOPNOTSUPP`.
 pub const EOPNOTSUPP: i32 = 95;
+
+/// mac80211 `ieee80211_set_tx_power`'s user power level: `None` for
+/// `NL80211_TX_POWER_AUTOMATIC`, the whole-dBm limit for LIMITED and FIXED
+/// (both bound the link: `__ieee80211_recalc_txpower` takes the minimum of
+/// the channel, user and AP levels). A negative or non-dBm-multiple level is
+/// EOPNOTSUPP, an unknown setting EINVAL (positive errnos).
+pub fn user_power_level(setting: u32, mbm: i32) -> Result<Option<i32>, i32> {
+    match setting {
+        0 => Ok(None),
+        1 | 2 if mbm < 0 || mbm % 100 != 0 => Err(EOPNOTSUPP),
+        1 | 2 => Ok(Some(mbm / 100)),
+        _ => Err(22),
+    }
+}
 
 pub struct AssociateRequest {
     pub bssid: [u8; 6],

@@ -1130,7 +1130,9 @@ impl Owner {
                 return Err("invalid MVM SAR command receipt");
             }
         }
-        let applied = self.current_power(&policy()?)?;
+        // bss_conf.txpower: the user level bounds the link (mvm_txpower.rs).
+        self.hardware.take_user_tx_power_pending();
+        let applied = self.user_bounded_power(self.current_power(&policy()?)?);
         let link = self.power.prepared.as_ref().unwrap().link_command(applied);
         let reply = self.hardware.command(1, REDUCE_TX_POWER, &link).await?;
         if !reply.payload.is_empty() {
@@ -1166,3 +1168,5 @@ impl Owner {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "mvm_power_tests.rs"]
 pub(super) mod tests;
+#[path = "mvm_txpower.rs"]
+mod user_power;

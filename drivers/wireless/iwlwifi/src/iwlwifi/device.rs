@@ -77,6 +77,8 @@ pub struct Device {
     external: Box<super::external_sme::Requests>,
     /// How the carrier's loss is reported (device_mlme.rs `LINK_*`).
     mlme_link: core::sync::atomic::AtomicU8,
+    /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
+    user_tx_power: core::sync::atomic::AtomicI32,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -357,6 +359,7 @@ impl Device {
             cqm: IrqSafeSpinLock::new(None),
             external: Box::new(super::external_sme::Requests::new()),
             mlme_link: core::sync::atomic::AtomicU8::new(userspace_mlme::LINK_CONNECT),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -581,6 +584,13 @@ impl Device {
         Ok(())
     }
 
+    /// The user TX power limit (`set_tx_power`), clamped to the i8 dBm range.
+    fn user_tx_limit(&self) -> Option<i8> {
+        match self.user_tx_power.load(Ordering::Acquire) {
+            i32::MIN => None,
+            dbm => Some(dbm.clamp(0, 127) as i8),
+        }
+    }
     fn set_link(&self, up: bool) {
         let _admission = self.admission.lock();
         self.set_link_locked(up);
@@ -1137,10 +1147,16 @@ impl Device {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.user_tx_limit());
+        let user_power = state.hardware.take_user_tx_power_pending();
         let thermal_smps = state.hardware.thermal_smps();
         if let Some(connection) = state.connection.as_mut() {
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
             connection.set_thermal_smps(thermal_smps);
+            if user_power {
+                // BSS_CHANGED_TXPOWER: re-send the link power.
+                connection.request_power_update();
+            }
         }
         let maintenance = !state.needs_reset
             && !state.hardware.is_failed()
@@ -1580,6 +1596,7 @@ impl Device {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.user_tx_limit());
         match Connection::associate_links_in_domain(
             &mut state.hardware,
             self.mac,
@@ -2005,6 +2022,24 @@ impl WirelessNetIface for Device {
     /// leaves the 4-way handshake, 802.1X and FT/OWE to userspace.
     fn supports_external_supplicant(&self) -> bool {
         true
+    }
+    /// mac80211 `ieee80211_set_tx_power`: the user level bounds every link
+    /// (`__ieee80211_recalc_txpower`); the pump re-sends the link power
+    /// (mld/power.c `iwl_mld_set_tx_power` SET_LINK) when it changes.
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        let level = narf_wireless::user_power_level(setting, mbm)?;
+        self.user_tx_power
+            .store(level.unwrap_or(i32::MIN), Ordering::Release);
+        Ok(())
+    }
+    /// `ieee80211_get_tx_power`: the associated link's power (`bss_conf.txpower`).
+    fn tx_power_dbm(&self) -> Option<i32> {
+        let state = self.state.try_lock()?;
+        state
+            .connection
+            .as_ref()
+            .filter(|connection| connection.authorized)
+            .map(|connection| i32::from(connection.link_power_dbm()))
     }
     /// mac80211 drives the station MLME (mlme.c) for wpa_supplicant's SME;
     /// device_mlme.rs. An MLO-capable wiphy keeps the in-driver CONNECT.

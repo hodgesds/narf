@@ -1746,6 +1746,8 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
     const ATTR_RTS_THRESHOLD: u16 = 64;
     const ATTR_ANTENNA_TX: u16 = 105;
     const ATTR_ANTENNA_RX: u16 = 106;
+    const ATTR_TX_POWER_SETTING: u16 = 97;
+    const ATTR_TX_POWER_LEVEL: u16 = 98;
 
     let attrs = attributes(bytes)?;
     reject_unknown(
@@ -1758,6 +1760,8 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
             ATTR_RTS_THRESHOLD,
             ATTR_ANTENNA_TX,
             ATTR_ANTENNA_RX,
+            ATTR_TX_POWER_SETTING,
+            ATTR_TX_POWER_LEVEL,
             38,  // WIPHY_FREQ
             159, // CHANNEL_WIDTH
             160, // CENTER_FREQ1
@@ -1810,6 +1814,17 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
             return Err(EINVAL);
         }
         iface.set_antenna(tx, rx)?;
+    }
+
+    // `nl80211_set_wiphy`: a level is required unless the setting is
+    // AUTOMATIC; the driver's `set_tx_power` validates the rest.
+    if let Some(setting) = u32_attr(&attrs, ATTR_TX_POWER_SETTING)? {
+        let mbm = match u32_attr(&attrs, ATTR_TX_POWER_LEVEL)? {
+            _ if setting == 0 => 0,
+            Some(level) => level as i32,
+            None => return Err(EINVAL),
+        };
+        iface.set_tx_power(setting, mbm)?;
     }
 
     if let Some(threshold) = u32_attr(&attrs, ATTR_RTS_THRESHOLD)? {

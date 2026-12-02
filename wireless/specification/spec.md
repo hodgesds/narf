@@ -1522,6 +1522,12 @@ for later virtual-interface creation. `SET_WIPHY`'s
 `WirelessNetIface::set_fragmentation_threshold(u32) -> Result<(), i32>` after
 `nl80211_set_wiphy`'s validation: values below 256 are `-EINVAL`, `u32::MAX`
 disables fragmentation, and other values are rounded down to an even length.
+`NL80211_ATTR_WIPHY_TX_POWER_SETTING` (with `_LEVEL` in mBm, required unless
+AUTOMATIC) goes to `WirelessNetIface::set_tx_power(setting, mbm) -> Result<(),
+i32>` (default `-EOPNOTSUPP`); `narf_wireless::user_power_level` maps it as
+mac80211 `ieee80211_set_tx_power` does (AUTOMATIC clears the limit,
+LIMITED/FIXED cap every link at whole dBm, a negative or non-dBm level is
+`-EOPNOTSUPP`).
 The default is `-EOPNOTSUPP` (ath11k keeps it because its target firmware
 cannot transmit More Fragments frames). A driver that implements the setter
 reports the retained value through `fragmentation_threshold()`, and a wiphy

@@ -681,6 +681,10 @@ impl Connection {
             )?
         };
         let max_power = ap_power.map_or(max_power, |limit| i16::from(max_power).min(limit) as i8);
+        // __ieee80211_recalc_txpower: the user level bounds the link too.
+        let max_power = hw
+            .user_tx_power()
+            .map_or(max_power, |user| max_power.min(user));
         let qos = if six.is_some() {
             permissions.limit_qos_band(
                 domain,
@@ -1957,6 +1961,15 @@ impl Connection {
         windows.next().is_some_and(|first| first.expired(now))
             && windows.all(|window| window.expired(now))
     }
+    /// BSS_CHANGED_TXPOWER (the user level changed): `service_power`
+    /// re-sends the link power (mld/power.c `iwl_mld_set_tx_power`).
+    pub(in crate::iwlwifi) fn request_power_update(&mut self) {
+        self.power_pending = true;
+    }
+    /// The committed link power in dBm (`bss_conf.txpower`).
+    pub(in crate::iwlwifi) fn link_power_dbm(&self) -> i8 {
+        self.regulatory.power()
+    }
     pub(super) fn maintenance_pending(&self) -> bool {
         self.power_pending
             || self.power_save_pending()
@@ -2343,10 +2356,15 @@ impl Connection {
         }
         let domain = hw.current_policy_domain()?;
         let ceiling = self.regulatory.ceiling(&domain)?;
-        let power = i16::from(ceiling).min(
-            self.ap_power_limit
-                .ok_or("MLD AP power update has no bound")?,
-        ) as i8;
+        // __ieee80211_recalc_txpower: min(channel, AP, user) levels.
+        let mut power = i16::from(ceiling);
+        if let Some(limit) = self.ap_power_limit {
+            power = power.min(limit);
+        }
+        if let Some(user) = hw.user_tx_power() {
+            power = power.min(i16::from(user));
+        }
+        let power = power as i8;
         if power == self.regulatory.power() {
             self.power_pending = false;
             return Ok(());
