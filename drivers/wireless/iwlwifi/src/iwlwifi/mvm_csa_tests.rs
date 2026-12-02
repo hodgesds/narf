@@ -137,31 +137,39 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_csa_operation_chandef() -> TestResult {
     check(|| {
+        // 48 with its secondary below (44/48, centre 46): 40/44 is no HT40
+        // pair, so 44 itself has no HT40- (iwl-nvm-parse NO_HT40MINUS).
         let mut ht = [0; 22];
-        ht[0] = 44;
+        ht[0] = 48;
         ht[1] = 7; // below + width
         require(
-            operation_chandef(ht, None, false) == Some(def(44, 1, 42)),
+            operation_chandef(ht, None, false) == Some(def(48, 1, 46)),
             "HT40 below",
         )?;
         // STA channel width 0 is 20 MHz whatever the offset says.
         ht[1] = 3;
         require(
-            operation_chandef(ht, None, false) == Some(def(44, 0, 44)),
+            operation_chandef(ht, None, false) == Some(def(48, 0, 48)),
             "HT20 by width",
         )?;
         ht[1] = 7;
         require(
-            operation_chandef(ht, Some([1, 42, 0, 0, 0]), false) == Some(def(44, 2, 42)),
+            operation_chandef(ht, Some([1, 42, 0, 0, 0]), false) == Some(def(48, 2, 42)),
             "VHT80",
         )?;
         require(
-            operation_chandef(ht, Some([1, 42, 50, 0, 0]), false) == Some(def(44, 3, 50)),
+            operation_chandef(ht, Some([1, 42, 50, 0, 0]), false) == Some(def(48, 3, 50)),
             "VHT160 (CCFS1)",
         )?;
         require(
-            operation_chandef(ht, Some([0, 0, 0, 0, 0]), false) == Some(def(44, 1, 42)),
+            operation_chandef(ht, Some([0, 0, 0, 0, 0]), false) == Some(def(48, 1, 46)),
             "VHT op 20/40 uses HT",
+        )?;
+        // 44 below names the 40/44 non-pair.
+        ht[0] = 44;
+        require(
+            operation_chandef(ht, None, false).is_none(),
+            "HT40- on 44 accepted",
         )?;
         // 2.4 GHz ignores VHT; HT40 above on 1.
         let mut ht = [0; 22];
