@@ -212,3 +212,140 @@ fn smoke_bus_wakeup_source_stats_and_sysfs() -> TestResult {
     }
 }
 kernel_test_in!("bus/pme", smoke_bus_wakeup_source_stats_and_sysfs);
+
+/// `dev_pm_qos_flags` (`__dev_pm_qos_flags`): undefined without a request,
+/// the union of the live requests against the mask, a dropped request gone.
+fn smoke_bus_pm_qos_flags_follow_requests() -> TestResult {
+    use crate::pm_qos::{self, PmQosFlagsStatus, PM_QOS_FLAG_NO_POWER_OFF};
+    let dev = fake_pcie(0x7f42, 1, 0x1d6a, 0x04c0, 0x020000, 0);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::Undefined {
+        return TestResult::Fail("no request is PM_QOS_FLAGS_UNDEFINED");
+    }
+    let a = pm_qos::dev_pm_qos_add_request(&dev, 0);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::None
+        || pm_qos::no_power_off(&dev)
+    {
+        return TestResult::Fail("a request without the flag is PM_QOS_FLAGS_NONE");
+    }
+    let b = pm_qos::dev_pm_qos_add_request(&dev, PM_QOS_FLAG_NO_POWER_OFF);
+    if !pm_qos::no_power_off(&dev)
+        || pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF | 1 << 1)
+            != PmQosFlagsStatus::Some
+    {
+        return TestResult::Fail("the union of requests decides ALL / SOME");
+    }
+    b.update(0);
+    if pm_qos::no_power_off(&dev) {
+        return TestResult::Fail("dev_pm_qos_update_request must take effect");
+    }
+    b.update(PM_QOS_FLAG_NO_POWER_OFF);
+    drop(b);
+    if pm_qos::no_power_off(&dev) {
+        return TestResult::Fail("dev_pm_qos_remove_request must drop the flag");
+    }
+    drop(a);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::Undefined {
+        return TestResult::Fail("no request left is undefined again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/wakeup", smoke_bus_pm_qos_flags_follow_requests);
+
+/// `dev_pm_set_wake_irq` (`-EEXIST` twice) and `device_wakeup_arm_wake_irqs`
+/// / `device_wakeup_disarm_wake_irqs`: only a device that may wake gets its
+/// wake IRQ armed, and the disarm undoes exactly that.
+fn smoke_bus_wake_irq_arms_only_devices_that_may_wake() -> TestResult {
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let dev = fake_pcie(0x7f42, 2, 0x1d6a, 0x04c0, 0x020000, 0);
+    let Ok(v) = narf_interrupts::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let r = (|| {
+        wakeup::dev_pm_set_wake_irq(&cap, &dev, v).map_err(|_| "set wake irq")?;
+        if wakeup::dev_pm_set_wake_irq(&cap, &dev, v) != Err(WakeupError::Exists)
+            || wakeup::device_wake_irq(&dev) != Some(v)
+        {
+            return Err("a second wake IRQ is -EEXIST");
+        }
+        // Not wakeup-capable: nothing is armed.
+        wakeup::device_wakeup_arm_wake_irqs();
+        let armed = narf_interrupts::wake::wake_armed(v);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if armed {
+            return Err("a device that may not wake has its wake IRQ armed");
+        }
+        wakeup::device_init_wakeup(&cap, &dev, true).map_err(|_| "init wakeup")?;
+        wakeup::device_wakeup_arm_wake_irqs();
+        let armed = narf_interrupts::wake::wake_armed(v);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        let disarmed = !narf_interrupts::wake::wake_armed(v);
+        // A second disarm without an arm must not unbalance the depth.
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if !armed || !disarmed {
+            return Err("dev_pm_arm_wake_irq / dev_pm_disarm_wake_irq differ from Linux");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::dev_pm_clear_wake_irq(&cap, &dev);
+    let _ = wakeup::device_init_wakeup(&cap, &dev, false);
+    let _ = narf_interrupts::vector::free(v);
+    if let Err(e) = r {
+        return TestResult::Fail(e);
+    }
+    if wakeup::device_wake_irq(&dev).is_some() {
+        return TestResult::Fail("dev_pm_clear_wake_irq must detach it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/wakeup",
+    smoke_bus_wake_irq_arms_only_devices_that_may_wake
+);
+
+/// Wakeup source ids (`wakeup_ida`: the lowest free, released with the
+/// source) and `wakeup_source_sysfs_add` / `_remove`, which put
+/// `/sys/class/wakeup/wakeup<id>` in place; the name is `dev_name(dev)`.
+fn smoke_bus_wakeup_source_ids_and_class() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static ADDS: AtomicU32 = AtomicU32::new(0);
+    static REMOVES: AtomicU32 = AtomicU32::new(0);
+    fn hook(_: &crate::BusDevice, _: u32, add: bool) {
+        if add {
+            ADDS.fetch_add(1, Ordering::AcqRel);
+        } else {
+            REMOVES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let a = fake_pcie(0x7f44, 1, 0x1d6a, 0x04c0, 0x020000, 0);
+    let b = fake_pcie(0x7f44, 2, 0x1d6a, 0x04c0, 0x020000, 0);
+    let saved_hook = wakeup::__test_swap_class_hook(Some(hook));
+    ADDS.store(0, Ordering::Release);
+    REMOVES.store(0, Ordering::Release);
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let r = (|| {
+        wakeup::device_init_wakeup(&cap, &a, true).map_err(|_| "enable a")?;
+        wakeup::device_init_wakeup(&cap, &b, true).map_err(|_| "enable b")?;
+        let (ia, name) = wakeup::wakeup_source(&a).ok_or("a has a source")?;
+        let (ib, _) = wakeup::wakeup_source(&b).ok_or("b has a source")?;
+        if ia == ib || name != "7f44:00:01.0" || ADDS.load(Ordering::Acquire) != 2 {
+            return Err("each source gets its own id, named dev_name(dev)");
+        }
+        wakeup::device_wakeup_disable(&cap, &a).map_err(|_| "disable a")?;
+        if wakeup::wakeup_source(&a).is_some() || REMOVES.load(Ordering::Acquire) != 1 {
+            return Err("unregistering the source removes its class device");
+        }
+        wakeup::device_wakeup_enable(&cap, &a).map_err(|_| "re-enable a")?;
+        if wakeup::wakeup_source(&a).map(|(id, _)| id) != Some(ia) {
+            return Err("ida_alloc hands out the lowest free id again");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::device_init_wakeup(&cap, &a, false);
+    let _ = wakeup::device_init_wakeup(&cap, &b, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_source_ids_and_class);

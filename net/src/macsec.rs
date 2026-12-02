@@ -38,6 +38,9 @@ pub mod genl;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "macsec_tests.rs"]
 mod tests;
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "macsec_w5_tests.rs"]
+mod w5_tests;
 
 pub type Result<T> = core::result::Result<T, i32>;
 
@@ -206,12 +209,17 @@ pub struct MacsecKeyId {
 struct SaState {
     next_pn: IrqSafeSpinLock<u64>,
     active: AtomicBool,
+    /// The SA object's identity ([`RxSa::object_id`]), never reused.
+    id: u64,
 }
+/// Identities handed to SA objects (0 is never one).
+static NEXT_SA_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 impl SaState {
     fn new(next_pn: u64) -> Arc<Self> {
         Arc::new(Self {
             next_pn: IrqSafeSpinLock::new(next_pn),
             active: AtomicBool::new(false),
+            id: NEXT_SA_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
 }
@@ -306,6 +314,13 @@ macro_rules! sa_common {
             /// Both values are the same SA (Linux pointer equality).
             pub fn same_sa(&self, other: &Self) -> bool {
                 Arc::ptr_eq(&self.state, &other.state)
+            }
+            /// The SA object's identity: equal for clones of one SA, never
+            /// equal for two SAs (also an SA deleted and re-added at the
+            /// same AN), and never 0. What crosses a C ABI in place of the
+            /// pointer [`Self::same_sa`] compares.
+            pub fn object_id(&self) -> u64 {
+                self.state.id
             }
         }
     };
@@ -643,19 +658,54 @@ pub trait MacsecOffload: core::fmt::Debug + Send + Sync {
     fn get_rx_sa_stats(&self, _: &MacsecContext<'_>, _: &mut RxSaStats) -> Result<()> {
         Err(95)
     }
-    /// `ops->rx_uses_md_dst`: the device marks decrypted frames with the
-    /// SCI they matched. NARF's receive metadata has no MACsec field, so
-    /// an offload that needs it never sees its frames diverted.
+    /// `ops->rx_uses_md_dst`: the device marks the frames it decrypted
+    /// with the SCI they matched ([`netif_receive_with_md_dst`]); the MACsec
+    /// core then diverts only marked frames, to the SecY with that RX SC.
     fn rx_uses_md_dst(&self) -> bool {
         false
     }
+}
+
+/// The `METADATA_MACSEC` dst (`md_dst->u.macsec_info.sci`) of the frame
+/// this CPU's driver is delivering now, 0 for none (an SCI is never 0).
+static RX_MD_DST: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+fn md_dst_slot() -> &'static AtomicU64 {
+    &RX_MD_DST[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+}
+
+/// `skb_dst_set(skb, &md_dst->dst)` with a `METADATA_MACSEC` dst on the
+/// frame a driver hands the stack in `receive` (its receive call for that
+/// one frame): the SCI of the RX SC the hardware decrypted it for, which
+/// `handle_not_macsec` reads (`skb_metadata_dst`). A driver whose
+/// [`MacsecOffload::rx_uses_md_dst`] is true marks every frame it
+/// decrypted this way.
+/// LINUX-GAP: the mark rides beside the frame on the receiving CPU for the
+/// synchronous call, so a frame RPS steers to another CPU's backlog loses
+/// it.
+pub fn netif_receive_with_md_dst<R>(sci: Sci, receive: impl FnOnce() -> R) -> R {
+    let slot = md_dst_slot();
+    let prev = slot.swap(sci, Ordering::AcqRel);
+    let r = receive();
+    md_dst_slot().store(prev, Ordering::Release);
+    r
+}
+
+/// `skb_metadata_dst(skb)` of type `METADATA_MACSEC` for the frame being
+/// received on this CPU.
+pub(crate) fn rx_md_dst() -> Option<Sci> {
+    Some(md_dst_slot().load(Ordering::Acquire)).filter(|s| *s != 0)
 }
 
 type Registry = Vec<(String, Arc<dyn MacsecOffload>)>;
 static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Vec::new());
 
 /// Install `ops` as interface `iface`'s MAC-level MACsec offload (Linux
-/// `netdev->macsec_ops` + `NETIF_F_HW_MACSEC`). Replaces an earlier one;
+/// `netdev->macsec_ops`). `NETIF_F_HW_MACSEC` is the driver's feature bit:
+/// toggleable when the driver lists it in its `hw_features`
+/// ([`crate::iface::set_hw_features`]), else fixed on while the ops are
+/// registered (`macsec_check_offload` checks both). Replaces an earlier one;
 /// `false` when `iface` is not registered. Unregistering the interface
 /// drops it.
 pub fn set_macsec_offload(iface: &str, ops: Arc<dyn MacsecOffload>) -> bool {
@@ -690,9 +740,9 @@ pub fn clear_macsec_offload(iface: &str) -> bool {
 /// (`macsec_notify`: the MACsec devices on `name` are deleted, calling
 /// their offload's `mdo_del_secy`; a MACsec device itself leaves the
 /// core), then the offload registered on `name` goes.
-pub(crate) fn netdev_unregister(name: &str) {
-    dev::netdev_unregistered(name);
-    clear_macsec_offload(name);
+pub(crate) fn netdev_unregister(gone: &crate::iface::NetIfaceSnapshot) {
+    dev::netdev_unregistered(gone);
+    clear_macsec_offload(&gone.name);
 }
 
 /// The live SecY of one MACsec device (Linux `struct macsec_secy *`

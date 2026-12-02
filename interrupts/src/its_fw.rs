@@ -562,3 +562,32 @@ pub fn find_rd_frame(
     }
     None
 }
+
+/// Linux `gic_populate_rdist` → `gic_iterate_rdists(__gic_populate_rdist)`:
+/// the redistributor frame whose `GICR_TYPER` affinity (bits [63:32]) is
+/// `aff`. With redistributor regions (DT `reg` / `#redistributor-regions`,
+/// ACPI MADT GICR structures) every region is walked frame by frame
+/// ([`find_rd_frame`]); an ACPI MADT without GICR structures describes one
+/// frame per CPU in its GICC structures instead (`single_redist`), each
+/// checked the same way. `None` when no frame matches.
+pub fn populate_rdist(
+    regions: &[(u64, u64)],
+    stride: Option<u64>,
+    gicc_rd: &[(u32, u64)],
+    aff: u32,
+    mut read_typer: impl FnMut(u64) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    if regions.is_empty() {
+        for &(_, base) in gicc_rd {
+            if let Some(typer) = read_typer(base) {
+                if (typer >> 32) as u32 == aff {
+                    return Some((base, typer));
+                }
+            }
+        }
+        return None;
+    }
+    regions
+        .iter()
+        .find_map(|&region| find_rd_frame(region, stride, aff, &mut read_typer))
+}

@@ -40,17 +40,30 @@ pub type SendFn = fn(&[u8], crate::TxMeta) -> Result<(), ()>;
 /// independently unloadable module/device instances.
 pub type SendCtxFn = fn(u64, &[u8], crate::TxMeta) -> Result<(), ()>;
 
+/// Send hook that also receives the skb fields the stack carries with the
+/// frame (`skb->priority`, the recorded RX queue): what an upper device
+/// whose `ndo_start_xmit` reads them needs (the VLAN egress priority map,
+/// MACsec passing them to the real device). Installed with
+/// [`set_send_info`].
+pub type SendInfoCtxFn = fn(u64, &[u8], crate::TxMeta, TxSkbInfo) -> Result<(), ()>;
+
 #[derive(Copy, Clone, Debug)]
 enum SendDispatch {
     Plain(SendFn),
     Context { cookie: u64, send: SendCtxFn },
+    ContextInfo { cookie: u64, send: SendInfoCtxFn },
 }
 
 impl SendDispatch {
     fn call(self, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+        self.call_info(frame, meta, TxSkbInfo::default())
+    }
+    /// `ndo_start_xmit` with the skb's fields; the plain hooks ignore them.
+    fn call_info(self, frame: &[u8], meta: crate::TxMeta, info: TxSkbInfo) -> Result<(), ()> {
         match self {
             Self::Plain(send) => send(frame, meta),
             Self::Context { cookie, send } => send(cookie, frame, meta),
+            Self::ContextInfo { cookie, send } => send(cookie, frame, meta, info),
         }
     }
 }
@@ -64,6 +77,17 @@ impl SendDispatch {
 /// completes it from its own task, and brings the interface back down with
 /// [`set_link_state`] when the open fails.
 pub type OpenStopFn = fn(&str, bool);
+
+/// A fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]): called with
+/// the interface name and `true` before `IFF_UP` is committed (Linux
+/// `__dev_open`: after `NETDEV_PRE_UP`, with the registry locks released);
+/// an `Err` (positive errno) leaves the device down and is what
+/// `ip link set up` / `SIOCSIFFLAGS` return. Called with `false` after
+/// `NETDEV_GOING_DOWN` of a close (`__dev_close_many`), its result ignored
+/// as Linux ignores `ndo_stop`'s. Like [`OpenStopFn`] it runs in the
+/// caller's context and must not `block_on`; unlike it, the open must have
+/// finished (or failed) when it returns.
+pub type NdoOpenStopFn = fn(&str, bool) -> Result<(), i32>;
 
 /// Hardware configuration applied before registry metadata is committed.
 /// Calls run without the registry lock. Drivers must reject unsupported
@@ -130,7 +154,7 @@ impl TxPoolSet {
         })
     }
 
-    fn acquire_pool(&self) -> Option<(u16, &DmaPool)> {
+    fn acquire_pool(&self) -> Option<(u16, &Arc<DmaPool>)> {
         let len = self.pools.len();
         let queue = self.next.fetch_add(1, Ordering::Relaxed) % len;
         self.acquire_pool_on(queue)
@@ -142,7 +166,7 @@ impl TxPoolSet {
         dst: [u8; 4],
         src_port: u16,
         dst_port: u16,
-    ) -> Option<(u16, &DmaPool)> {
+    ) -> Option<(u16, &Arc<DmaPool>)> {
         if !self.flow_affine {
             return self.acquire_pool();
         }
@@ -150,8 +174,8 @@ impl TxPoolSet {
         self.acquire_pool_on(queue)
     }
 
-    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &DmaPool)> {
-        Some((queue as u16, Arc::as_ref(self.pools.get(queue)?)))
+    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &Arc<DmaPool>)> {
+        Some((queue as u16, self.pools.get(queue)?))
     }
 
     fn pool(&self, queue: u16) -> Option<Arc<DmaPool>> {
@@ -182,6 +206,8 @@ pub struct NetIfaceEntry {
     monitor_epoch: u64,
     pub send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
+    /// [`SendInfoCtxFn`] hook, preferred over the others when set.
+    send_info: Option<(u64, SendInfoCtxFn)>,
     /// The interface's primary IPv4 address (the stack's source address),
     /// `0.0.0.0` while it has none. [`add_addr`] / [`del_addr`] keep it on
     /// the first address configured, as Linux's primary `ifa_list` entry.
@@ -194,6 +220,8 @@ pub struct NetIfaceEntry {
     /// The driver's `ndo_open` / `ndo_stop` ([`set_open_stop`]); `None` for
     /// a device that is always running.
     pub open_stop: Option<OpenStopFn>,
+    /// The driver's fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]).
+    pub(crate) ndo_open_stop: Option<NdoOpenStopFn>,
     control: Option<Arc<Control>>,
     open_stop_target: Option<Arc<dyn OpenStopTarget>>,
     /// Owning network namespace. Zero is the initial namespace.
@@ -239,6 +267,10 @@ pub struct NetIfaceEntry {
     /// Physical carrier/link-mode state, distinct from administrative
     /// `link_up` (IFF_UP). Drivers update it from hardware observations.
     pub carrier: bool,
+    /// The driver has reported carrier at least once. Until then the
+    /// device counts as having carrier for the link watch (Linux's
+    /// `__LINK_STATE_NOCARRIER` starts clear).
+    pub carrier_known: bool,
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
@@ -439,6 +471,25 @@ pub fn set_open_stop(name: &str, hook: OpenStopFn) -> bool {
         return false;
     };
     entry.open_stop = Some(hook);
+    entry.ndo_open_stop = None;
+    entry.open_stop_target = None;
+    true
+}
+
+/// Install interface `name`'s fallible `ndo_open` / `ndo_stop`
+/// ([`NdoOpenStopFn`]) in place of any other open/stop hook. A driver calls
+/// this right after [`register`]. Returns `false` when `name` is not
+/// registered.
+pub fn set_ndo_open_stop(name: &str, hook: NdoOpenStopFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.ndo_open_stop = Some(hook);
+    entry.open_stop = None;
     entry.open_stop_target = None;
     true
 }
@@ -867,10 +918,24 @@ pub fn stable_ifindex(name: &str) -> u32 {
     if let Some(ifindex) = ifindex_of(name) {
         return ifindex;
     }
+    if let Some(ifindex) = REGISTRY_IFINDEX.lock().get(name) {
+        return *ifindex;
+    }
+    // An index a registration requested is skipped (`dev_index_reserve`).
+    let candidate = loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        let used = IFACES
+            .lock()
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|e| e.ifindex == ifindex));
+        if !used {
+            break ifindex;
+        }
+    };
     *REGISTRY_IFINDEX
         .lock()
         .entry(String::from(name))
-        .or_insert_with(|| NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed))
+        .or_insert(candidate)
 }
 
 /// Names handed out by [`reserve_name`] that are not registered yet. They
@@ -1028,7 +1093,7 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
     NET_SYSFS_HOOK.swap(hook, Ordering::AcqRel)
 }
 
-fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -1242,7 +1307,25 @@ pub fn register_loopback_iface() {
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
 /// the returned name afterwards.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_inner(name, mac, send, None, None)
+    register_infallible(register_inner(name, mac, send, None, None, 0))
+}
+
+/// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
+/// the next free index, another one that index (`dev_index_reserve`:
+/// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
+/// `NETDEV_REGISTER` notifier's errno unregisters the new device again
+/// (`unregister_netdevice_queue`) and is returned.
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
+    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+}
+
+/// The name a registration gave, also when a `NETDEV_REGISTER` notifier
+/// refused it and unregistered the device again (the infallible
+/// registrations keep returning the name; [`try_register`] reports it).
+fn register_infallible(r: Result<String, (String, i32)>) -> String {
+    match r {
+        Ok(name) | Err((name, _)) => name,
+    }
 }
 
 /// Register a NIC driver as a network interface along with its driver
@@ -1257,13 +1340,14 @@ pub fn register_with_driver(
     driver_version: Option<&'static str>,
     bus_info: String,
 ) -> String {
-    register_inner(
+    register_infallible(register_inner(
         name,
         mac,
         send,
         None,
         Some((driver, driver_version, bus_info)),
-    )
+        0,
+    ))
 }
 
 fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
@@ -1275,22 +1359,77 @@ fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), (
 /// after releasing it, with the same deadlock/re-entry guarantees as
 /// [`register`]'s plain hook.
 pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCtxFn) -> String {
+    register_infallible(register_inner(
+        name,
+        mac,
+        context_send_placeholder,
+        Some((cookie, send)),
+        None,
+        0,
+    ))
+}
+
+/// [`register_with_context`] with [`try_register`]'s requested ifindex and
+/// result (the rtnl link kinds' `register_netdevice`).
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32> {
     register_inner(
         name,
         mac,
         context_send_placeholder,
         Some((cookie, send)),
         None,
+        ifindex,
     )
+    .map_err(|(_, e)| e)
 }
 
+/// Whether `ifindex` belongs to a device: registered, retired for a rebind,
+/// or known to the frame-ring registry (`dev_index_reserve`'s xarray).
+/// NARF keeps ifindexes unique across namespaces.
+fn ifindex_in_use(entries: &[NetIfaceEntry], ifindex: u32, except: &str) -> bool {
+    ifindex == LOOPBACK_IFINDEX
+        || entries
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || RETIRED
+            .lock()
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || REGISTRY_IFINDEX
+            .lock()
+            .iter()
+            .any(|(name, i)| *i == ifindex && name != except)
+}
+
+/// `dev_index_reserve(net, 0)`: the next index no device holds.
+fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
+    loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        if !ifindex_in_use(entries, ifindex, "") {
+            return ifindex;
+        }
+    }
+}
+
+/// `register_netdevice`. `Err` carries the name with the errno of a
+/// refused registration (`ifindex` taken: no device was made; a
+/// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
     mac: [u8; 6],
     send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
-) -> String {
+    requested_ifindex: u32,
+) -> Result<String, (String, i32)> {
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
     let enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
@@ -1299,6 +1438,16 @@ fn register_inner(
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
+    // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
+    // anything is allocated. A re-registration of a name keeps its own.
+    if requested_ifindex != 0 {
+        if requested_ifindex > i32::MAX as u32 {
+            return Err((String::from(name), EINVAL));
+        }
+        if ifindex_in_use(v, requested_ifindex, name) {
+            return Err((String::from(name), EBUSY));
+        }
+    }
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
@@ -1324,8 +1473,10 @@ fn register_inner(
         1
     } else if let Some(old) = old.as_ref() {
         old.ifindex
+    } else if requested_ifindex != 0 {
+        requested_ifindex
     } else {
-        NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed)
+        alloc_ifindex(v)
     };
     // `register_netdevice`: a new device is down (no IFF_UP) and has no
     // address; userspace (NetworkManager, `ip`) or the boot-time IP
@@ -1368,6 +1519,7 @@ fn register_inner(
         .as_ref()
         .is_some_and(|old| old.carrier && old.link_layer == LinkLayer::Ethernet)
         || name == "lo";
+    let carrier_known = old.as_ref().is_some_and(|old| old.carrier_known);
     let carrier_changes = old.as_ref().map_or(0, |old| old.carrier_changes);
     let carrier_up_count = old.as_ref().map_or(0, |old| old.carrier_up_count);
     let carrier_down_count = old.as_ref().map_or(0, |old| old.carrier_down_count);
@@ -1405,12 +1557,14 @@ fn register_inner(
         }),
         send,
         send_context,
+        send_info: None,
         ipv4,
         gateway,
         mtu,
         link_up,
         // Installed by the driver after every (re-)registration.
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -1439,6 +1593,7 @@ fn register_inner(
         proto_down,
         threaded,
         carrier,
+        carrier_known,
         carrier_changes,
         carrier_up_count,
         carrier_down_count,
@@ -1503,12 +1658,16 @@ fn register_inner(
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_REGISTER,
-            &dev,
-        );
+        use crate::netdev_notifier as nn;
+        let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
+        if err != 0 {
+            // "Expect explicit free_netdev() on failure":
+            // `unregister_netdevice_queue`, then the error.
+            unregister(&name);
+            return Err((name, -err));
+        }
     }
-    name
+    Ok(name)
 }
 
 /// Remove a registered interface by name. Any snapshots copied before this
@@ -1545,8 +1704,8 @@ pub fn unregister(name: &str) -> bool {
         // state of the device's RX queues goes with it.
         if let Some(old) = old.as_ref() {
             crate::rps::remove_device(old.ifindex);
+            crate::macsec::netdev_unregister(old);
         }
-        crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);
@@ -1562,6 +1721,9 @@ pub fn unregister(name: &str) -> bool {
                 nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
             }
             nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+            // The notifiers unlinked the device's upper / lower devices
+            // (Linux WARNs on any left); drop whatever remains.
+            crate::netdev_adj::netdev_unregistered(dev.ifindex);
         }
     }
     removed
@@ -1945,10 +2107,29 @@ pub fn note_rx_crc_error(name: &str, n: u64) {
 }
 
 fn send_dispatch(entry: &NetIfaceEntry) -> SendDispatch {
+    if let Some((cookie, send)) = entry.send_info {
+        return SendDispatch::ContextInfo { cookie, send };
+    }
     match entry.send_context {
         Some((cookie, send)) => SendDispatch::Context { cookie, send },
         None => SendDispatch::Plain(entry.send),
     }
+}
+
+/// Install a send hook that receives the skb fields ([`SendInfoCtxFn`])
+/// on the registered interface `name`; from then on every lent frame
+/// reaches it with the sender's `skb->priority` and recorded RX queue.
+/// Re-registration clears it, as it does the context hook.
+pub fn set_send_info(name: &str, cookie: u64, send: SendInfoCtxFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(e) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    e.send_info = Some((cookie, send));
+    true
 }
 
 /// Send a complete Ethernet frame out the interface named `iface_name`.
@@ -2052,8 +2233,62 @@ pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
 }
 
 /// Move an interface between network namespaces. Callers must gate this with
-/// the interface's live `AdminHandle`; this primitive only changes ownership.
+/// the interface's live `AdminHandle`; this primitive only changes ownership
+/// ([`dev_change_net_namespace`]); the tests' form.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn set_net_ns(name: &str, net_ns_id: u64) -> bool {
+    dev_change_net_namespace(name, net_ns_id).is_ok()
+}
+
+/// Linux `__dev_change_net_namespace(dev, net, NULL, 0)`: -EINVAL for a
+/// namespace-local device (`netns_immutable`: `lo`), nothing for the same
+/// namespace; else the "mini version of register_netdevice /
+/// unregister_netdevice": a running device is closed (`netif_close`:
+/// NETDEV_GOING_DOWN, `ndo_stop`, NETDEV_DOWN), NETDEV_UNREGISTER is raised
+/// in the old namespace, the unicast and multicast lists are flushed
+/// (`dev_uc_flush` / `dev_mc_flush`), the device moves, and NETDEV_REGISTER
+/// is raised in the new one. NARF names and ifindexes are unique across
+/// namespaces, so neither a name clash (-EEXIST) nor an ifindex clash
+/// (re-numbering) can arise. `Err(19)` when `name` is not registered.
+pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const EINVAL: i32 = 22;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.name == "lo" {
+        return Err(EINVAL);
+    }
+    if dev.net_ns_id == net_ns_id {
+        return Ok(());
+    }
+    // "If device is running close it first."
+    if dev.link_up {
+        let _ = admin::apply_name(name, admin::Change::Link(false));
+    }
+    // "Notify protocols, that we are about to destroy this device."
+    if let Some(closed) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
+    }
+    let _ = configure_device(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
+    if !move_net_ns(name, net_ns_id) {
+        return Err(19);
+    }
+    // "Notify protocols, that a new device appeared."
+    if let Some(moved) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+    }
+    Ok(())
+}
+
+/// The namespace switch of [`dev_change_net_namespace`] (and of a released
+/// namespace's devices): ownership, identities, routes and the per-device
+/// state the old namespace held.
+fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let Some(entry) = g
@@ -2300,12 +2535,14 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         monitor_epoch: 0,
         send: context_send_placeholder,
         send_context: Some((net_ns_id, namespace_loopback_send)),
+        send_info: None,
         ipv4: [0; 4],
         gateway: [0; 4],
         // `gen_lo_setup(dev, (64 * 1024), ...)`.
         mtu: 64 * 1024,
         link_up: false,
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -2332,6 +2569,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         proto_down: false,
         threaded: false,
         carrier: true,
+        carrier_known: true,
         carrier_changes: 0,
         carrier_up_count: 0,
         carrier_down_count: 0,
@@ -2449,6 +2687,8 @@ pub struct NetIfaceSnapshot {
     pub proto_down: bool,
     pub threaded: bool,
     pub carrier: bool,
+    /// See `NetIfaceEntry::carrier_known`.
+    pub carrier_known: bool,
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
@@ -2469,6 +2709,13 @@ pub struct NetIfaceSnapshot {
     /// Offloads this interface's send path honors; the stack requests them
     /// via [`crate::TxMeta`] rather than computing in software.
     pub offloads: crate::OffloadCapabilities,
+    /// The driver's toggleable and active feature bits (Linux
+    /// `dev->hw_features` / `dev->features`), mirrored from the entry, so a
+    /// NETDEV_UNREGISTER listener reads them from the device being
+    /// unregistered after it left the registry (`unlist_netdevice` runs
+    /// before the notifier in `unregister_netdevice_many_notify`).
+    pub(crate) driver_hw_features: u64,
+    pub(crate) driver_features: u64,
     /// Whether ingress on this interface uses software GRO.
     pub software_gro: bool,
     /// Zero-copy TX hook, mirrored from the entry. `Some` ⇒ the stack may hand
@@ -2522,9 +2769,14 @@ impl NetIfaceSnapshot {
             crate::raw_sock::tx_protocol(frame.payload()),
             None,
         );
+        crate::sock_tstamp::tstamp_sched(&frame);
+        let tstamp = frame.tx_tstamp().cloned();
         let result = driver.try_xmit(q, frame, meta);
         if result != Err(crate::txq::TxRefusal::Busy) {
             record_tx_result_dev(self, len, result.is_ok());
+        }
+        if let (Ok(()), Some(tstamp)) = (result, tstamp) {
+            tstamp.tx_handed_off();
         }
         result
     }
@@ -2678,13 +2930,19 @@ impl NetIfaceSnapshot {
     fn tx_acquire_from_pool(
         &self,
         len: usize,
-        (queue, pool): (u16, &DmaPool),
+        (queue, pool): (u16, &Arc<DmaPool>),
     ) -> Option<crate::Frame> {
         if self.tx_headroom + len > pool.buf_len() {
             return None;
         }
+        let Some(buf) = pool.try_acquire() else {
+            // The pool ran dry: it grows from task context
+            // (`txq::tx_pool_grow`); this frame is built in memory.
+            crate::txq::tx_pool_grow(pool);
+            return None;
+        };
         Some(crate::Frame::with_offset_on_queue(
-            pool.try_acquire()?,
+            buf,
             self.tx_headroom as u32,
             len as u32,
             queue,
@@ -2752,6 +3010,10 @@ impl NetIfaceSnapshot {
         if frame.tx_timing() != crate::TxTiming::default() && self.send_frame_context.is_none() {
             return Err(());
         }
+        if !bypass {
+            // `__dev_queue_xmit`: `SCM_TSTAMP_SCHED` before the qdisc.
+            crate::sock_tstamp::tstamp_sched(&frame);
+        }
         if let Some(driver) = self.tx_backpressure.clone() {
             let protocol = crate::raw_sock::tx_protocol(frame.payload());
             return if bypass {
@@ -2776,15 +3038,39 @@ impl NetIfaceSnapshot {
     /// The owned-frame send hook, or the copy hook when the interface has
     /// none.
     fn owned_hook(&self, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), ()> {
-        if let Some((cookie, send)) = self.send_frame_context {
+        let tstamp = frame.tx_tstamp().cloned();
+        let result = if let Some((cookie, send)) = self.send_frame_context {
             send(cookie, frame, meta)
         } else {
             match self.send_frame {
                 Some(send_frame) => send_frame(frame, meta),
                 None => self.driver_send.call(frame.payload(), meta),
             }
+        };
+        // The driver's `skb_tx_timestamp`, for a hook that did not make it.
+        if let (Ok(()), Some(tstamp)) = (result, tstamp) {
+            tstamp.tx_handed_off();
+        }
+        result
+    }
+    /// Whether the owned-frame hook takes [`crate::TxTiming`] (a hardware
+    /// timestamp cookie, a launch time): [`Self::xmit_frame`] refuses a timed
+    /// frame otherwise.
+    #[must_use]
+    pub fn takes_tx_timing(&self) -> bool {
+        self.send_frame_context.is_some()
+    }
+    /// The cookie of a context send hook ([`register_with_context`],
+    /// [`set_send_info`]) and the hook's address, which tells its owner its
+    /// own devices (`dev->netdev_ops`).
+    pub(crate) fn send_context(&self) -> Option<(u64, usize)> {
+        match self.driver_send {
+            SendDispatch::Context { cookie, send } => Some((cookie, send as usize)),
+            SendDispatch::ContextInfo { cookie, send } => Some((cookie, send as usize)),
+            SendDispatch::Plain(_) => None,
         }
     }
+
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
     pub fn hatype(&self) -> u16 {
@@ -2879,11 +3165,25 @@ impl NetIfaceSnapshot {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
+        // `dev->header_ops->create` of a device whose stack-built frames
+        // need another link header than Ethernet's (`vlan_dev_hard_header`).
+        // A packet socket's frame arrives with its header built.
+        let rebuilt;
+        let (frame, protocol) = match origin.get() {
+            None => match crate::vlan::dev_hard_header(self, frame, info.priority) {
+                Some(f) => {
+                    rebuilt = f;
+                    (&rebuilt[..], crate::raw_sock::tx_protocol(&rebuilt))
+                }
+                None => (frame, protocol),
+            },
+            Some(_) => (frame, protocol),
+        };
         if let Some(driver) = self.tx_backpressure.clone() {
             return self.dev_queue_xmit(&driver, TxSkb::Lent(frame), meta, info, protocol, origin);
         }
         crate::raw_sock::dev_queue_xmit_nit(self, frame, protocol, origin.get());
-        let result = self.driver_send.call(frame, meta);
+        let result = self.driver_send.call_info(frame, meta, info);
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
     }
@@ -2902,7 +3202,9 @@ impl NetIfaceSnapshot {
         if let Some(driver) = self.tx_backpressure.clone() {
             return self.dev_direct_xmit(&driver, TxSkb::Lent(frame), crate::TxMeta::plain(), info);
         }
-        let result = self.driver_send.call(frame, crate::TxMeta::plain());
+        let result = self
+            .driver_send
+            .call_info(frame, crate::TxMeta::plain(), info);
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
     }
@@ -2931,13 +3233,16 @@ impl NetIfaceSnapshot {
 
     /// `__dev_queue_xmit` for a device with a transmit-queue contract:
     /// `netdev_core_pick_tx` ([`crate::txq::TxBackpressure::tx_select_queue_skb`]),
-    /// then `__dev_xmit_skb` on that queue's qdisc. A running queue with an
-    /// empty qdisc sends the frame at once (`TCQ_F_CAN_BYPASS` →
-    /// `sch_direct_xmit`); a busy refusal requeues it (`dev_requeue_skb`).
-    /// A stopped queue, or one with frames waiting, enqueues it
-    /// (`pfifo_fast_enqueue`, `tx_queue_len` per band); a full band drops it
-    /// (`NET_XMIT_DROP`, `Err`). Taps see a frame each time the driver is
-    /// offered it (`dev_hard_start_xmit` → `dev_queue_xmit_nit`).
+    /// then `__dev_xmit_skb` on that queue's `TCQ_F_NOLOCK` qdisc. An empty
+    /// qdisc (`nolock_qdisc_is_empty`) whose run this sender takes
+    /// (`qdisc_run_begin`) sends the frame at once (`TCQ_F_CAN_BYPASS` →
+    /// `sch_direct_xmit`): a stopped queue or a busy refusal requeues it
+    /// (`dev_requeue_skb`) and the run owed is scheduled (`qdisc_run_end` →
+    /// `__netif_schedule`). Otherwise the frame is enqueued
+    /// (`pfifo_fast_enqueue`, `tx_queue_len` per band; a full band drops it,
+    /// `NET_XMIT_DROP`, `Err`) and the qdisc run. Taps see a frame each time
+    /// the driver is offered it (`dev_hard_start_xmit` →
+    /// `dev_queue_xmit_nit`).
     fn dev_queue_xmit(
         &self,
         driver: &Arc<dyn crate::txq::TxBackpressure>,
@@ -2953,7 +3258,8 @@ impl NetIfaceSnapshot {
             return self.hook_xmit(skb, meta, protocol, origin.get());
         };
         let len = skb.bytes().len();
-        if !txq.is_active() {
+        let kind = txq.qdisc_kind();
+        if !txq.is_active() || kind == crate::txq::QdiscKind::Noop {
             // `noop_enqueue`: dropped, `tx_dropped`, `NET_XMIT_CN` (which
             // senders count as sent).
             if let TxSkb::Owned(frame) = skb {
@@ -2964,6 +3270,9 @@ impl NetIfaceSnapshot {
             });
             return Ok(());
         }
+        if kind == crate::txq::QdiscKind::Noqueue {
+            return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin);
+        }
         let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
             frame,
             meta,
@@ -2971,18 +3280,96 @@ impl NetIfaceSnapshot {
             protocol,
             origin: origin.weak(),
         };
-        if !txq.is_stopped() && txq.qdisc_len() == 0 {
+        // `__dev_xmit_skb`: an empty qdisc this sender can run takes the
+        // frame straight to the driver (`TCQ_F_CAN_BYPASS` →
+        // `sch_direct_xmit`), inside the run. `pfifo_fast` is
+        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
+        // empty queue when its limit is at least one (`__fifo_init`).
+        let can_bypass = match kind {
+            crate::txq::QdiscKind::Pfifo => txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0,
+            _ => txq.nolock_qdisc_is_empty(),
+        };
+        if can_bypass && txq.qdisc_run_begin() {
+            // "Retest nolock_qdisc_is_empty() within the protection of
+            // q->seqlock to protect from racing with requeuing."
+            if !txq.nolock_qdisc_is_empty() {
+                let rc = self.qdisc_enqueue(&txq, q, skb, len, qdisc_skb);
+                txq.qdisc_run_locked(Some(self));
+                txq.qdisc_run_end();
+                return rc;
+            }
+            // `qdisc_bstats_cpu_update`, then `sch_direct_xmit`: a stopped
+            // queue takes nothing and the frame is requeued
+            // (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
+            txq.bstats_update(len as u32);
+            if txq.xmit_stopped() {
+                txq.qdisc_maybe_clear_missed();
+                let rc = match self.qdisc_frame(skb, q) {
+                    Some(frame) => {
+                        txq.qdisc_requeue(self, q, qdisc_skb(frame));
+                        Ok(())
+                    }
+                    None => {
+                        record_tx_result_dev(self, len, false);
+                        Err(())
+                    }
+                };
+                txq.qdisc_run_end();
+                return rc;
+            }
             crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
-            let (sent, requeue) = if driver.tx_uses_picked_queue() {
-                match skb {
-                    TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
-                        Ok(()) => (true, None),
-                        Err(crate::txq::TxRefusal::Busy) => {
-                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
-                        }
-                        Err(crate::txq::TxRefusal::Dropped) => (false, None),
-                    },
-                    TxSkb::Owned(frame) => match driver.try_xmit_requeue(q, frame, meta) {
+            let (sent, requeue) = self.hard_start_xmit(driver, &txq, q, skb, meta);
+            let rc = if let Some(frame) = requeue {
+                txq.qdisc_requeue(self, q, qdisc_skb(frame));
+                Ok(())
+            } else {
+                record_tx_result_dev(self, len, sent);
+                // `sch_direct_xmit` returned true: send what queued behind.
+                if sent && !txq.nolock_qdisc_is_empty() {
+                    txq.qdisc_run_locked(Some(self));
+                }
+                if sent {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            };
+            txq.qdisc_run_end();
+            return rc;
+        }
+        let rc = self.qdisc_enqueue(&txq, q, skb, len, qdisc_skb);
+        txq.qdisc_run_on(self);
+        rc
+    }
+
+    /// `dev_hard_start_xmit` for one frame that did not wait in the qdisc:
+    /// whether the driver took it, and the frame to requeue when it
+    /// answered `NETDEV_TX_BUSY`.
+    fn hard_start_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+    ) -> (bool, Option<crate::Frame>) {
+        if driver.tx_uses_picked_queue() {
+            match skb {
+                TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
+                    Ok(()) => (true, None),
+                    Err(crate::txq::TxRefusal::Busy) => {
+                        (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
+                    }
+                    Err(crate::txq::TxRefusal::Dropped) => (false, None),
+                },
+                TxSkb::Owned(frame) => {
+                    // The driver's `skb_tx_timestamp`, for one that did not
+                    // make it.
+                    let tstamp = frame.tx_tstamp().cloned();
+                    let sent = driver
+                        .try_xmit_requeue(q, frame, meta)
+                        .inspect(|()| tstamp.iter().for_each(|t| t.tx_handed_off()));
+                    match sent {
                         Ok(()) => (true, None),
                         Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
                         Err((_, frame)) => {
@@ -2991,38 +3378,75 @@ impl NetIfaceSnapshot {
                             }
                             (false, None)
                         }
-                    },
+                    }
                 }
-            } else {
-                match skb {
-                    TxSkb::Lent(bytes) => match self.driver_send.call(bytes, meta) {
-                        Ok(()) => (true, None),
-                        // A driver that stopped its queue refusing the
-                        // frame answered `NETDEV_TX_BUSY`.
-                        Err(()) if txq.is_stopped() => {
-                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
-                        }
-                        Err(()) => (false, None),
-                    },
-                    TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
-                }
-            };
-            if let Some(frame) = requeue {
-                txq.qdisc_requeue(self, q, qdisc_skb(frame));
+            }
+        } else {
+            match skb {
+                TxSkb::Lent(bytes) => match self.driver_send.call(bytes, meta) {
+                    Ok(()) => (true, None),
+                    // A driver that stopped its queue refusing the
+                    // frame answered `NETDEV_TX_BUSY`.
+                    Err(()) if txq.is_stopped() => (false, self.qdisc_frame(TxSkb::Lent(bytes), q)),
+                    Err(()) => (false, None),
+                },
+                TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
+            }
+        }
+    }
+
+    /// `__dev_queue_xmit` for a qdisc without `enqueue` (`noqueue`): an up
+    /// device whose queue runs hands the frame to the driver; a frame the
+    /// device is down for, that finds the queue stopped or that the driver
+    /// refuses is dropped and counted (`dev_core_stats_tx_dropped_inc`),
+    /// `-ENETDOWN` ("Virtual device %s asks to queue packet!").
+    #[allow(clippy::too_many_arguments)]
+    fn noqueue_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+        protocol: u16,
+        origin: TxOrigin<'_>,
+    ) -> Result<(), ()> {
+        let len = skb.bytes().len();
+        if self.link_up && !txq.xmit_stopped() {
+            crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
+            let (sent, refused) = self.hard_start_xmit(driver, txq, q, skb, meta);
+            if let Some(frame) = refused {
+                self.tx_return(frame);
+            }
+            if sent {
+                record_tx_result_dev(self, len, true);
                 return Ok(());
             }
-            record_tx_result_dev(self, len, sent);
-            return if sent { Ok(()) } else { Err(()) };
+        } else if let TxSkb::Owned(frame) = skb {
+            self.tx_return(frame);
         }
+        with_stats_mut(&self.name, |stats| {
+            stats.tx_drop = stats.tx_drop.saturating_add(1);
+        });
+        Err(())
+    }
+
+    /// `dev_qdisc_enqueue` → `pfifo_fast_enqueue` for a frame the qdisc keeps
+    /// ([`Self::qdisc_frame`]); a full band drops it (`NET_XMIT_DROP`).
+    fn qdisc_enqueue(
+        &self,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        len: usize,
+        wrap: impl FnOnce(crate::Frame) -> crate::txq::QdiscSkb,
+    ) -> Result<(), ()> {
         let Some(frame) = self.qdisc_frame(skb, q) else {
             record_tx_result_dev(self, len, false);
             return Err(());
         };
-        match txq.qdisc_enqueue(self, q, qdisc_skb(frame), self.tx_queue_len) {
-            Ok(()) => {
-                txq.qdisc_run_on(self);
-                Ok(())
-            }
+        match txq.qdisc_enqueue(self, q, wrap(frame), self.tx_queue_len) {
+            Ok(()) => Ok(()),
             Err(skb) => {
                 self.tx_return(skb.frame);
                 Err(())
@@ -3051,11 +3475,17 @@ impl NetIfaceSnapshot {
             }
             Some(_) if driver.tx_uses_picked_queue() => match skb {
                 TxSkb::Lent(bytes) => driver.try_xmit_copy(q, bytes, meta, None).map_err(drop),
-                TxSkb::Owned(frame) => driver.try_xmit_requeue(q, frame, meta).map_err(|(_, f)| {
-                    if let Some(f) = f {
-                        self.tx_return(f);
-                    }
-                }),
+                TxSkb::Owned(frame) => {
+                    let tstamp = frame.tx_tstamp().cloned();
+                    driver
+                        .try_xmit_requeue(q, frame, meta)
+                        .map(|()| tstamp.iter().for_each(|t| t.tx_handed_off()))
+                        .map_err(|(_, f)| {
+                            if let Some(f) = f {
+                                self.tx_return(f);
+                            }
+                        })
+                }
             },
             _ => match skb {
                 TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
@@ -3103,8 +3533,12 @@ impl NetIfaceSnapshot {
         let sender = origin.as_ref().and_then(alloc::sync::Weak::upgrade);
         crate::raw_sock::dev_queue_xmit_nit(self, frame.payload(), protocol, sender.as_deref());
         let len = frame.len() as usize;
+        let tstamp = frame.tx_tstamp().cloned();
         match driver.try_xmit_requeue(queue, frame, meta) {
             Ok(()) => {
+                if let Some(tstamp) = tstamp {
+                    tstamp.tx_handed_off();
+                }
                 record_tx_result_dev(self, len, true);
                 crate::txq::QdiscXmit::Sent
             }
@@ -3129,6 +3563,104 @@ impl NetIfaceSnapshot {
                 crate::txq::QdiscXmit::Dropped
             }
         }
+    }
+}
+
+/// A frame the stack builds for one interface: straight in a buffer of the
+/// zero-copy pool of the queue the driver picks for it, which the driver
+/// maps where it lies, or in memory the driver copies. Linux builds every
+/// skb in memory the driver maps (`dma_map_single`); a pool buffer is
+/// NARF's form of it.
+pub(crate) enum TxBuf {
+    Pool(crate::Frame),
+    Mem(Vec<u8>),
+}
+
+impl core::ops::Deref for TxBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            TxBuf::Pool(f) => f.payload(),
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl core::ops::DerefMut for TxBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            TxBuf::Pool(f) => f.payload_mut(),
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl TxBuf {
+    /// A zeroed in-memory buffer.
+    pub(crate) fn mem(len: usize) -> Self {
+        TxBuf::Mem(alloc::vec![0u8; len])
+    }
+    /// Keep the first `len` bytes.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match self {
+            TxBuf::Pool(f) => f.truncate(len as u32),
+            TxBuf::Mem(v) => v.truncate(len),
+        }
+    }
+    /// `dev_queue_xmit`: a pool frame owned ([`NetIfaceSnapshot::xmit_frame_info`]),
+    /// a memory one lent ([`NetIfaceSnapshot::xmit_meta_info`]).
+    pub(crate) fn xmit(
+        self,
+        dev: &NetIfaceSnapshot,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+    ) -> Result<(), ()> {
+        match self {
+            TxBuf::Pool(f) => dev.xmit_frame_info(f, meta, info),
+            TxBuf::Mem(v) => dev.xmit_meta_info(&v, meta, info),
+        }
+    }
+    /// Not sent (a netfilter drop): a pool buffer goes back to its pool.
+    pub(crate) fn discard(self, dev: &NetIfaceSnapshot) {
+        if let TxBuf::Pool(f) = self {
+            dev.tx_return(f);
+        }
+    }
+    /// The bytes in memory, for a frame that must wait (a neighbour) or be
+    /// fragmented; a pool buffer goes back to its pool.
+    pub(crate) fn into_vec(self, dev: &NetIfaceSnapshot) -> Vec<u8> {
+        match self {
+            TxBuf::Pool(f) => {
+                let v = f.payload().to_vec();
+                dev.tx_return(f);
+                v
+            }
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl NetIfaceSnapshot {
+    /// A zeroed buffer for a `len`-byte frame: from the zero-copy pool of
+    /// the queue the driver picks (`netdev_core_pick_tx` on `probe`, a
+    /// prefix of the frame such as `rss::flow_probe_ipv4`, with `info`)
+    /// when the interface has pools and one has a buffer, else memory.
+    pub(crate) fn tx_buf(&self, len: usize, probe: &[u8], info: TxSkbInfo) -> TxBuf {
+        if self.zero_copy_tx() {
+            if let Some(pools) = self.tx_pools.as_ref() {
+                let selected = match self.tx_backpressure.as_ref() {
+                    Some(driver) => {
+                        pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(probe, info)))
+                    }
+                    None => pools.acquire_pool(),
+                };
+                if let Some(mut f) = selected.and_then(|sel| self.tx_acquire_from_pool(len, sel)) {
+                    f.payload_mut().fill(0);
+                    return TxBuf::Pool(f);
+                }
+            }
+        }
+        TxBuf::mem(len)
     }
 }
 
@@ -3207,6 +3739,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         proto_down: entry.proto_down,
         threaded: entry.threaded,
         carrier: entry.carrier,
+        carrier_known: entry.carrier_known,
         carrier_changes: entry.carrier_changes,
         carrier_up_count: entry.carrier_up_count,
         carrier_down_count: entry.carrier_down_count,
@@ -3218,6 +3751,8 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         stats: stats_of(entry),
         rx_counters: entry.rx_counters.clone(),
         offloads: entry.offloads,
+        driver_hw_features: entry.driver_hw_features,
+        driver_features: entry.driver_features,
         software_gro: entry.software_gro,
         send_frame: entry.send_frame,
         send_frame_context: entry.send_frame_context,
@@ -3256,14 +3791,23 @@ fn with_dev<R>(net_ns_id: u64, ifindex: u32, f: impl FnOnce(&mut NetIfaceEntry) 
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
 pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressure>) -> bool {
-    let mut g = IFACES.lock();
-    let Some(e) = g
-        .as_mut()
-        .and_then(|v| v.iter_mut().find(|e| e.name == name))
-    else {
-        return false;
+    let dev = {
+        let mut g = IFACES.lock();
+        let Some(e) = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+        else {
+            return false;
+        };
+        e.tx_backpressure = Some(driver);
+        snapshot(e)
     };
-    e.tx_backpressure = Some(driver);
+    // An up device's new queues get the qdisc state the link watch gave
+    // the device (`dev_activate` after `netif_set_real_num_tx_queues`).
+    crate::txq::linkwatch_attach(&dev);
+    // `queues/tx-<n>/` follow the device's queues
+    // (`netdev_queue_update_kobjects`).
+    net_sysfs_notify(NetSysfsEvent::Updated(name));
     true
 }
 
@@ -3478,8 +4022,23 @@ pub fn dev_promisc_counts(net_ns_id: u64, ifindex: u32) -> Option<(u32, u32)> {
     with_dev(net_ns_id, ifindex, |e| (e.promiscuity, e.allmulti))
 }
 
+/// Publish an administrative `IFF_UP` change (`dev_open` / `dev_close`
+/// from inside the kernel). Returns `false` when `name` is not registered
+/// or the open failed ([`try_set_link_state`]).
 pub fn set_link_state(name: &str, up: bool) -> bool {
+    try_set_link_state(name, up).is_ok()
+}
+
+/// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
+/// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
+/// (the device stays down).
+pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
+    if up {
+        admin::dev_pre_open(name)?;
+    }
     admin::apply_name(name, admin::Change::Link(up))
+        .then_some(())
+        .ok_or(19)
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is
@@ -3697,6 +4256,7 @@ fn update_link_metadata(
     duplex: Option<LinkDuplex>,
 ) -> Option<NetIfaceSnapshot> {
     let changed = entry.carrier != carrier;
+    entry.carrier_known = true;
     if entry.carrier != carrier {
         entry.carrier = carrier;
         entry.carrier_changes = entry.carrier_changes.saturating_add(1);
@@ -3711,9 +4271,12 @@ fn update_link_metadata(
     (changed && entry.link_up).then(|| snapshot(entry))
 }
 
-/// NETDEV_CHANGE for a carrier change [`update_link_metadata`] reported.
+/// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
+/// reported on an up device: `dev_activate` / `dev_deactivate`, then
+/// NETDEV_CHANGE (`netif_state_change`).
 fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
     if let Some(dev) = dev {
+        crate::txq::linkwatch_do_dev(&dev);
         crate::netdev_notifier::call_netdevice_notifiers(
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,
@@ -3753,30 +4316,103 @@ fn update_link_media(
     }
 }
 
+/// `netif_change_tx_queue_len`: a new `tx_queue_len`, NETDEV_CHANGE_TX_QUEUE_LEN,
+/// then `dev_qdisc_change_tx_queue_len` (`pfifo_fast` rings resized).
+pub fn change_tx_queue_len(name: &str, len: u32) -> Result<(), i32> {
+    let old = lookup(name)
+        .ok_or(crate::raw_sock::errno::ENODEV)?
+        .tx_queue_len;
+    if old == len {
+        return Ok(());
+    }
+    configure_device(
+        |e| e.name == name,
+        |e| {
+            e.tx_queue_len = len;
+            Ok(())
+        },
+    )?;
+    if let Some(dev) = lookup(name) {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE_TX_QUEUE_LEN,
+            &dev,
+        );
+        crate::txq::dev_qdisc_change_tx_queue_len(&dev);
+    }
+    Ok(())
+}
+
 pub fn set_mtu(name: &str, mtu: u32) -> bool {
     try_set_mtu(name, mtu).is_ok()
 }
 
-/// Hardware-aware MTU mutation, preserving the driver's Linux errno.
+/// Hardware-aware MTU mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mtu_ext`, see [`netif_set_mtu_ext`]).
 pub fn try_set_mtu(name: &str, mtu: u32) -> Result<(), i32> {
-    let old_mtu = lookup(name).map(|d| d.mtu);
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.mtu = mtu;
-            Ok(())
-        },
-    )?;
-    // `netif_set_mtu_ext`: NETDEV_CHANGEMTU with the old MTU (an
-    // unchanged MTU returns before anything happens).
-    if let (Some(old), Some(dev)) = (old_mtu, lookup(name)) {
-        if old != mtu {
-            crate::netdev_notifier::call_netdevice_notifiers_mtu(
-                crate::netdev_notifier::NETDEV_CHANGEMTU,
-                &dev,
-                old,
-            );
+    netif_set_mtu_ext(name, mtu, false)
+}
+
+/// Linux `netif_device_present`: a driver's
+/// [`crate::nic::NicControl::device_present`]; a device without one is
+/// present.
+pub fn netif_device_present(name: &str) -> bool {
+    crate::nic::with_control(name, |d| Ok(d.device_present())) != Ok(false)
+}
+
+/// `netif_set_mtu_ext`'s checks before the change: `netif_device_present`
+/// (-ENODEV), then a `NETDEV_PRECHANGEMTU` notifier's veto.
+pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_PRECHANGEMTU, dev));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mtu_ext`: an unchanged MTU does nothing; then
+/// [`netif_pre_changemtu`] (unless the caller ran it: `checked`); the change
+/// (`__netif_set_mtu`: the driver's `DeviceControl`, else the registry);
+/// `NETDEV_CHANGEMTU` with the old MTU, whose errno puts the old MTU back,
+/// notifies again (with the refused MTU as the old one) and is returned.
+pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.mtu == mtu {
+        return Ok(());
+    }
+    if !checked {
+        netif_pre_changemtu(&dev)?;
+    }
+    let set = |mtu: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.mtu = mtu;
+                Ok(())
+            },
+        )
+    };
+    set(mtu)?;
+    let Some(now) = lookup(name) else {
+        return Ok(());
+    };
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_mtu(
+        nn::NETDEV_CHANGEMTU,
+        &now,
+        dev.mtu,
+    ));
+    if err != 0 {
+        // "setting mtu back and notifying everyone again, so that they have
+        // a chance to revert changes."
+        let _ = set(dev.mtu);
+        if let Some(back) = lookup(name) {
+            nn::call_netdevice_notifiers_mtu(nn::NETDEV_CHANGEMTU, &back, mtu);
         }
+        return Err(-err);
     }
     Ok(())
 }
@@ -3785,21 +4421,57 @@ pub fn set_mac(name: &str, mac: [u8; 6]) -> bool {
     try_set_mac(name, mac).is_ok()
 }
 
-/// Hardware-aware MAC mutation, preserving the driver's Linux errno.
+/// Hardware-aware MAC mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mac_address`, see [`netif_set_mac_address`]).
 pub fn try_set_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            if e.mac != mac {
-                e.ownership_epoch = next_ownership_epoch();
-            }
-            e.mac = mac;
-            e.addr_assign_type = 3;
-            Ok(())
+    netif_set_mac_address(name, mac, false)
+}
+
+/// Linux `netif_pre_changeaddr_notify` with `netif_set_mac_address`'s
+/// `netif_device_present` check first: -ENODEV, else a
+/// `NETDEV_PRE_CHANGEADDR` notifier's veto (the info carries `mac`).
+pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
+        nn::NETDEV_PRE_CHANGEADDR,
+        &nn::NetdevNotifierInfo {
+            new_addr: Some(mac),
+            ..nn::NetdevNotifierInfo::new(dev)
         },
-    )?;
-    // `netif_set_mac_address`: NETDEV_CHANGEADDR after every successful
-    // set.
+    ));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mac_address`: [`netif_pre_changeaddr`] (unless the
+/// caller ran it: `checked`); `ndo_set_mac_address` (the driver's
+/// `DeviceControl`, else the registry) only for a different address;
+/// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
+pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let dev = lookup(name).ok_or(19)?;
+    if !checked {
+        netif_pre_changeaddr(&dev, mac)?;
+    }
+    if dev.mac != mac {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                if e.mac != mac {
+                    e.ownership_epoch = next_ownership_epoch();
+                }
+                e.mac = mac;
+                e.addr_assign_type = 3;
+                Ok(())
+            },
+        )?;
+    } else {
+        with_features(name, |e| e.addr_assign_type = 3)?;
+    }
     crate::netdev_notifier::call_netdevice_notifiers_by_name(
         crate::netdev_notifier::NETDEV_CHANGEADDR,
         name,
@@ -4024,8 +4696,10 @@ pub enum RxHandlerResult {
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the
-/// packet taps (`__netif_receive_skb_core`).
-pub type NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta) -> RxHandlerResult;
+/// packet taps (`__netif_receive_skb_core`), with the skb's metadata and
+/// recorded RX queue (`skb_get_rx_queue`, `None` when not recorded).
+pub type NetdevRxHandler =
+    fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta, Option<u16>) -> RxHandlerResult;
 
 static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
     IrqSafeSpinLock::new(Vec::new());
@@ -4072,9 +4746,10 @@ pub(crate) fn run_rx_handler(
     dev: &NetIfaceSnapshot,
     frame: &mut [u8],
     meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) -> RxHandlerResult {
     match netdev_rx_handler(&dev.name) {
-        Some(handler) => handler(dev, frame, meta),
+        Some(handler) => handler(dev, frame, meta, queue),
         None => RxHandlerResult::Pass(None),
     }
 }

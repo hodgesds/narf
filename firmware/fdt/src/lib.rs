@@ -499,6 +499,40 @@ where
     }
 }
 
+/// The root node's own properties, which [`walk_nodes`] does not pass to
+/// its callback (it starts at the root's children). `None` for a blob whose
+/// struct block does not open with the root node.
+pub fn root_props(blob: &[u8]) -> Option<PropIter<'_>> {
+    let hdr = parse_header(blob)?;
+    let struct_start = hdr.off_dt_struct as usize;
+    let struct_end = struct_start.checked_add(hdr.size_dt_struct as usize)?;
+    let strings_start = hdr.off_dt_strings as usize;
+    let strings_end = strings_start.checked_add(hdr.size_dt_strings as usize)?;
+    if struct_end > blob.len() || strings_end > blob.len() {
+        return None;
+    }
+    let mut cur = struct_start;
+    while be_u32(blob, cur)? == FDT_NOP {
+        cur += 4;
+    }
+    if be_u32(blob, cur)? != FDT_BEGIN_NODE {
+        return None;
+    }
+    // The root's name is empty: one NUL, padded to 4 bytes.
+    let name_end = cur
+        + 4
+        + blob
+            .get(cur + 4..struct_end)?
+            .iter()
+            .position(|&b| b == 0)?;
+    Some(PropIter {
+        blob,
+        cur: (name_end + 1 + 3) & !3,
+        end: struct_end,
+        strings: &blob[strings_start..strings_end],
+    })
+}
+
 fn skip_props(blob: &[u8], mut cur: usize, end: usize) -> usize {
     while cur + 4 <= end {
         let token = match be_u32(blob, cur) {

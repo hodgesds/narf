@@ -110,6 +110,36 @@ pub mod errno {
     pub const EOVERFLOW: i32 = 75;
 }
 
+/// What a `BPF_PROG_TYPE_SOCKET_FILTER` program runs on: `skb->data ..
+/// skb->len` as the hook sees it (from the MAC header for a `SOCK_RAW`
+/// packet socket, from the network header for `SOCK_DGRAM` and for a
+/// fanout group's demux), `skb->protocol` (host order), `skb->pkt_type`
+/// and `skb->dev->ifindex`.
+#[derive(Clone, Copy, Debug)]
+pub struct SkFilterSkb<'a> {
+    pub data: &'a [u8],
+    pub protocol: u16,
+    pub pkt_type: u8,
+    pub ifindex: u32,
+}
+
+/// An eBPF socket filter program (`BPF_PROG_TYPE_SOCKET_FILTER`), as
+/// `SO_ATTACH_BPF` and `PACKET_FANOUT_DATA` take it. `narf-bpf` implements
+/// it for its programs; this crate cannot depend on that one.
+pub trait SkFilterProg: Send + Sync + core::fmt::Debug {
+    /// `bpf_prog_run_clear_cb(prog, skb)`: the program's 32-bit return (a
+    /// program that could not run answers 0).
+    fn run(&self, skb: &SkFilterSkb<'_>) -> u32;
+}
+
+/// `sk->sk_filter`: a classic program (`SO_ATTACH_FILTER`) or an eBPF one
+/// (`SO_ATTACH_BPF`).
+#[derive(Clone, Debug)]
+pub enum SkFilter {
+    Classic(Arc<cbpf::Program>),
+    Ebpf(Arc<dyn SkFilterProg>),
+}
+
 /// Readiness bits (`POLLIN` / `POLLOUT` / `POLLERR`).
 pub const POLL_IN: u32 = 0x0001;
 pub const POLL_OUT: u32 = 0x0004;
@@ -185,11 +215,24 @@ pub struct PacketRecord {
     /// `TP_STATUS_CSUM_VALID`: a received frame (not `PACKET_OUTGOING`)
     /// whose driver set `CHECKSUM_UNNECESSARY` (`skb_csum_unnecessary`).
     pub csum_valid: bool,
+    /// A segment software GRO merged: `skb_is_gso_tcp` and
+    /// `CHECKSUM_PARTIAL` (`tcp_gro_complete`), so `packet_recvmsg` reports
+    /// `TP_STATUS_GSO_TCP | TP_STATUS_CSUMNOTREADY` instead of
+    /// `TP_STATUS_CSUM_VALID`.
+    pub gso_tcp: bool,
     /// `skb->tstamp` (CLOCK_REALTIME) taken at enqueue.
     pub tstamp_secs: i64,
     pub tstamp_nanos: u32,
     pub hardware_ns: Option<u64>,
+    /// `ee_errno` of an error-queue report (`ENOMSG`), `None` for a
+    /// received frame.
     pub timestamp_error: Option<i32>,
+    /// An error-queue report's `ee_info` (`SCM_TSTAMP_*`) and `ee_data`
+    /// (the `SOF_TIMESTAMPING_OPT_ID` key).
+    pub tstamp_info: u32,
+    pub tstamp_key: u32,
+    /// `serr->opt_stats`.
+    pub opt_stats: bool,
     /// `spkt_device` for `SOCK_PACKET` receivers.
     pub dev_name: [u8; 14],
     charge: usize,
@@ -241,7 +284,10 @@ struct Inner {
     bound_generation: Option<u64>,
     /// `PACKET_SOCK_RUNNING`: the hook is registered.
     running: bool,
-    filter: Option<Arc<cbpf::Program>>,
+    /// When the hook was last registered ([`next_hook_seq`]): `dev_add_pack`
+    /// puts it at the head of its list, so later hooks run first.
+    hook_seq: u64,
+    filter: Option<SkFilter>,
     queue: VecDeque<PacketRecord>,
     timestamp_queue: VecDeque<PacketRecord>,
     /// `sk_rmem_alloc`.
@@ -277,6 +323,8 @@ pub struct PacketSock {
     /// socket's send completes synchronously, so `sock_writeable` holds),
     /// POLL_ERR while `sk_err` is set.
     readiness: Readiness,
+    /// `sk_tsflags`, `sk_tskey` and the error queue reports go to.
+    tstamp: Arc<crate::sock_tstamp::SockTstamp>,
 }
 
 /// `net->packet.sklist`: every live packet socket.
@@ -284,6 +332,15 @@ static SKLIST: IrqSafeSpinLock<Vec<Arc<PacketSock>>> = IrqSafeSpinLock::new(Vec:
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The registration clock of the hook lists ([`next_hook_seq`]).
+static HOOK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `dev_add_pack`'s `list_add_rcu(&pt->list, head)`: a hook registered now
+/// goes in front of every hook already on its list. The lists are walked in
+/// descending order of this stamp.
+fn next_hook_seq() -> u64 {
+    HOOK_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 impl PacketSock {
     /// `packet_create` after its checks: `po->num = protocol` and, for a
@@ -291,6 +348,20 @@ impl PacketSock {
     /// `protocol_be` is the `socket(2)` argument as given (network order).
     #[must_use]
     pub fn create(net_ns_id: u64, sock_type: u32, protocol_be: u16, rcvbuf: usize) -> Arc<Self> {
+        Self::create_with_tstamp(net_ns_id, sock_type, protocol_be, rcvbuf, None)
+    }
+
+    /// [`Self::create`] for a socket whose `SO_TIMESTAMPING` state (and the
+    /// error queue it reports to) the socket layer owns; `None` gives the
+    /// socket its own, reporting to this socket's error queue.
+    #[must_use]
+    pub fn create_with_tstamp(
+        net_ns_id: u64,
+        sock_type: u32,
+        protocol_be: u16,
+        rcvbuf: usize,
+        tstamp: Option<Arc<crate::sock_tstamp::SockTstamp>>,
+    ) -> Arc<Self> {
         let num = u16::from_be(protocol_be);
         let sock = Arc::new_cyclic(|me| Self {
             net_ns_id,
@@ -301,6 +372,7 @@ impl PacketSock {
                 bound_dev: None,
                 bound_generation: None,
                 running: false,
+                hook_seq: 0,
                 filter: None,
                 queue: VecDeque::new(),
                 timestamp_queue: VecDeque::new(),
@@ -320,6 +392,14 @@ impl PacketSock {
             }),
             tp_drops: AtomicU32::new(0),
             readiness: Readiness::new(POLL_OUT),
+            // `packet_create` requires `CAP_NET_RAW` of its opener.
+            tstamp: tstamp.clone().unwrap_or_else(|| {
+                Arc::new(crate::sock_tstamp::SockTstamp::new(
+                    false,
+                    true,
+                    me.clone() as Weak<dyn crate::sock_tstamp::ErrQueue>,
+                ))
+            }),
         });
         if num != 0 {
             let mut g = sock.inner.lock();
@@ -333,6 +413,12 @@ impl PacketSock {
     #[must_use]
     pub fn readiness(&self) -> &Readiness {
         &self.readiness
+    }
+
+    /// The socket's `SO_TIMESTAMPING` state (`sk_tsflags`, `sk_tskey`).
+    #[must_use]
+    pub fn tstamp(&self) -> &Arc<crate::sock_tstamp::SockTstamp> {
+        &self.tstamp
     }
 
     /// The live POLL_IN / POLL_OUT / POLL_ERR level (`packet_poll` →
@@ -371,9 +457,7 @@ impl PacketSock {
     /// the queue.
     pub fn release(self: &Arc<Self>) {
         SKLIST.lock().retain(|s| !Arc::ptr_eq(s, self));
-        TX_TIMESTAMPS
-            .lock()
-            .retain(|p| !p.socket.ptr_eq(&Arc::downgrade(self)));
+        crate::sock_tstamp::forget_socket(&self.tstamp);
         let mclist = {
             let mut g = self.inner.lock();
             unregister_prot_hook(&mut g);
@@ -477,8 +561,14 @@ impl PacketSock {
         }
     }
 
-    /// Install (or with `None`, remove) the socket filter `run_filter` uses.
+    /// Install (or with `None`, remove) the classic socket filter
+    /// `run_filter` uses.
     pub fn set_filter(&self, filter: Option<Arc<cbpf::Program>>) {
+        self.set_sk_filter(filter.map(SkFilter::Classic));
+    }
+
+    /// Install (or with `None`, remove) `sk->sk_filter`, classic or eBPF.
+    pub fn set_sk_filter(&self, filter: Option<SkFilter>) {
         self.inner.lock().filter = filter;
     }
 
@@ -660,7 +750,16 @@ impl PacketSock {
         };
         let mut snaplen = len;
         if let Some(filter) = &g.filter {
-            let res = cbpf::run(filter, &view) as usize;
+            // `run_filter` → `bpf_prog_run_clear_cb(filter->prog, skb)`.
+            let res = match filter {
+                SkFilter::Classic(prog) => cbpf::run(prog, &view),
+                SkFilter::Ebpf(prog) => prog.run(&SkFilterSkb {
+                    data: &skb.frame[data_off..],
+                    protocol: skb.protocol,
+                    pkt_type: skb.pkt_type,
+                    ifindex: dev.ifindex,
+                }),
+            } as usize;
             if res == 0 {
                 return;
             }
@@ -734,13 +833,17 @@ impl PacketSock {
             protocol,
             net_off: (skb.net_off - data_off) as u16,
             vlan,
-            // `packet_recvmsg`: `skb->pkt_type != PACKET_OUTGOING &&
-            // skb_csum_unnecessary(skb)`.
-            csum_valid: skb.pkt_type != PACKET_OUTGOING && skb.csum_unnecessary,
+            // `packet_recvmsg`: `CHECKSUM_PARTIAL` first, else
+            // `skb->pkt_type != PACKET_OUTGOING && skb_csum_unnecessary(skb)`.
+            csum_valid: !skb.gso_tcp && skb.pkt_type != PACKET_OUTGOING && skb.csum_unnecessary,
+            gso_tcp: skb.gso_tcp,
             tstamp_secs: wall.secs,
             tstamp_nanos: wall.nanos,
             hardware_ns: skb.hardware_ns,
             timestamp_error: None,
+            tstamp_info: 0,
+            tstamp_key: 0,
+            opt_stats: false,
             dev_name,
             charge,
         };
@@ -791,12 +894,10 @@ impl PacketSock {
         self.sendmsg_tsflags(data, name, tsflags, launch_time_ns, priority)
     }
 
-    /// `packet_sendmsg` with the socket's `SO_TIMESTAMPING` flags
-    /// (`sock_tx_timestamp`: `SOF_TIMESTAMPING_TX_HARDWARE` →
-    /// `SKBTX_HW_TSTAMP`, `_TX_SOFTWARE` → `SKBTX_SW_TSTAMP`,
-    /// `_OPT_TX_SWHW`), the launch time (`SCM_TXTIME`) and `skb->priority`
-    /// (`sockc.priority`, the socket's `SO_PRIORITY`: `packet_snd` sets it
-    /// on every frame).
+    /// `packet_sendmsg` from an in-kernel caller that sets the socket's
+    /// `SO_TIMESTAMPING` flags to `tsflags` first (stored as given, without
+    /// `sock_set_timestamping`'s checks) and sends with `sockcm_init`'s
+    /// cookie.
     pub fn sendmsg_tsflags(
         self: &Arc<Self>,
         data: &[u8],
@@ -805,8 +906,24 @@ impl PacketSock {
         launch_time_ns: Option<u64>,
         priority: u32,
     ) -> Result<usize, i32> {
-        let hardware = tsflags & SOF_TIMESTAMPING_TX_HARDWARE != 0;
-        let software = tsflags & SOF_TIMESTAMPING_TX_SOFTWARE != 0;
+        self.tstamp.store_tsflags(tsflags);
+        let sockc = crate::sock_tstamp::Sockcm::init(&self.tstamp);
+        self.sendmsg_sockc(data, name, sockc, launch_time_ns, priority)
+    }
+
+    /// `packet_sendmsg` → `packet_snd` with the send's `sockcm_cookie`:
+    /// its `tsflags` (`skb_setup_tx_timestamp`: `SKBTX_HW_TSTAMP`,
+    /// `SKBTX_SW_TSTAMP`, `SKBTX_SCHED_TSTAMP` and the `OPT_ID` key), the
+    /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
+    /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
+    pub fn sendmsg_sockc(
+        self: &Arc<Self>,
+        data: &[u8],
+        name: Option<&[u8]>,
+        sockc: crate::sock_tstamp::Sockcm,
+        launch_time_ns: Option<u64>,
+        priority: u32,
+    ) -> Result<usize, i32> {
         if self.sock_type == SOCK_PACKET {
             return self.sendmsg_spkt(data, name);
         }
@@ -883,7 +1000,13 @@ impl PacketSock {
             };
             frame.extend_from_slice(&h_proto.to_be_bytes());
             frame.extend_from_slice(data);
-            frame
+            // `header_ops->create` of a VLAN device (`vlan_dev_hard_header`).
+            match crate::iface::by_index_in(self.net_ns_id, dev.ifindex)
+                .and_then(|d| crate::vlan::dev_hard_header(&d, &frame, priority))
+            {
+                Some(tagged) => tagged,
+                None => frame,
+            }
         } else {
             // `dev_validate_header`: an Ethernet frame needs its whole
             // 14-byte header (`min_header_len == hard_header_len`).
@@ -913,78 +1036,37 @@ impl PacketSock {
         let Some(snap) = crate::iface::by_index_in(self.net_ns_id, dev.ifindex) else {
             return Err(errno::ENXIO);
         };
-        if hardware || software || launch_time_ns.is_some() {
-            let tstamp = if hardware || software {
-                let cookie = NEXT_TIMESTAMP.fetch_add(1, Ordering::Relaxed);
-                let pending = PendingTimestamp {
-                    name: snap.name.clone(),
-                    socket: Arc::downgrade(self),
-                    cookie,
-                    record: PacketRecord {
-                        data: frame.clone(),
-                        origlen: frame.len() as u32,
-                        ifindex: dev.ifindex,
-                        hatype: dev.hatype,
-                        pkttype: PACKET_OUTGOING,
-                        halen: 6,
-                        addr: [0; 8],
-                        protocol,
-                        net_off: 14,
-                        vlan: None,
-                        csum_valid: false,
-                        tstamp_secs: 0,
-                        tstamp_nanos: 0,
-                        hardware_ns: None,
-                        timestamp_error: None,
-                        dev_name: [0; 14],
-                        charge: 0,
-                    },
-                };
-                {
-                    let mut requests = TX_TIMESTAMPS.lock();
-                    if requests.len() >= TX_TIMESTAMPS_MAX {
-                        return Err(errno::ENOBUFS);
-                    }
-                    requests.push(pending);
+        // `skb_setup_tx_timestamp(skb, &sockc)`.
+        let req = crate::sock_tstamp::TxReq::sock_tx_timestamp(&self.tstamp, &sockc);
+        if req.is_some() || launch_time_ns.is_some() {
+            // The request lives as long as the frame (or a driver's
+            // reference to it); `SKBTX_HW_TSTAMP` is the cookie the driver's
+            // timestamp names, on a device whose hook takes timing.
+            let (tstamp, cookie) = match &req {
+                Some(req) => {
+                    let (t, c) = req.frame_tstamp(&frame, &snap, protocol, Some(ETH_HDR_LEN));
+                    (Some(t), c)
                 }
-                Some(Arc::new(TxTstamp {
-                    cookie,
-                    software,
-                    opt_tx_swhw: tsflags & SOF_TIMESTAMPING_OPT_TX_SWHW != 0,
-                    in_progress: core::sync::atomic::AtomicBool::new(false),
-                    kept: core::sync::atomic::AtomicBool::new(false),
-                }))
-            } else {
-                None
+                None => (None, None),
             };
-            // `SKBTX_HW_TSTAMP`: the cookie the driver's timestamp names.
-            let cookie = tstamp.as_ref().filter(|_| hardware).map(|t| t.cookie);
             let mut buffer =
                 match narf_io::alloc_coherent(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
                     Ok(b) => b,
-                    Err(_) => {
-                        if let Some(cookie) = cookie {
-                            cancel_tx_timestamp(cookie);
-                        }
-                        return Err(errno::ENOBUFS);
-                    }
+                    Err(_) => return Err(errno::ENOBUFS),
                 };
             buffer.as_mut_slice()[..frame.len()].copy_from_slice(&frame);
             let mut owned = crate::Frame::new(buffer, frame.len() as u32);
-            owned.set_tx_timing(crate::TxTiming {
-                timestamp_cookie: cookie,
-                launch_time_ns,
-                queue,
-            });
-            // The request now lives as long as the frame (or a driver's
-            // reference to it).
+            if cookie.is_some() || launch_time_ns.is_some() {
+                owned.set_tx_timing(crate::TxTiming {
+                    timestamp_cookie: cookie,
+                    launch_time_ns,
+                    queue,
+                });
+            }
             if let Some(tstamp) = tstamp {
                 owned.set_tx_tstamp(tstamp);
             }
             if snap.xmit_frame_sock(owned, info, self, bypass).is_err() {
-                if let Some(cookie) = cookie {
-                    cancel_tx_timestamp(cookie);
-                }
                 return Err(errno::ENOBUFS);
             }
             return Ok(len);
@@ -1001,9 +1083,12 @@ impl PacketSock {
         Ok(len)
     }
 
+    /// `sock_recv_errqueue` → `sock_dequeue_err_skb`: the oldest report,
+    /// uncharged from `sk_rmem_alloc`.
     pub fn recv_timestamp(&self) -> Result<PacketRecord, i32> {
         let mut g = self.inner.lock();
         let record = g.timestamp_queue.pop_front().ok_or(errno::EAGAIN)?;
+        g.rmem = g.rmem.saturating_sub(record.charge);
         self.sync_readiness(&g);
         Ok(record)
     }
@@ -1093,8 +1178,10 @@ fn register_prot_hook(g: &mut Inner) {
     if !g.running {
         g.running = true;
         RUNNING.fetch_add(1, Ordering::AcqRel);
-        if let Some(f) = &g.fanout {
-            f.link(g.me.clone());
+        match &g.fanout {
+            Some(f) => f.link(g.me.clone()),
+            // `dev_add_pack(&po->prot_hook)`.
+            None => g.hook_seq = next_hook_seq(),
         }
     }
 }
@@ -1138,6 +1225,9 @@ struct Skb<'a> {
     l4_hash: bool,
     /// `skb_csum_unnecessary`.
     csum_unnecessary: bool,
+    /// Merged by software GRO (`RxMeta::gro_segs` above 1): `skb_is_gso_tcp`
+    /// with `CHECKSUM_PARTIAL`.
+    gso_tcp: bool,
 }
 
 impl Skb<'_> {
@@ -1155,6 +1245,16 @@ impl Skb<'_> {
         }
         proto
     }
+}
+
+/// [`eth_skb_pkt_type`] for callers outside the crate (`BPF_PROG_TEST_RUN`'s
+/// `eth_type_trans` on the loopback device).
+#[must_use]
+pub fn eth_skb_pkt_type_for(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 {
+    if frame.len() < 6 {
+        return PACKET_HOST;
+    }
+    eth_skb_pkt_type(frame, dev_addr, hatype)
 }
 
 /// `eth_skb_pkt_type` for a device with address `dev_addr` and type
@@ -1179,29 +1279,66 @@ pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> 
     }
 }
 
-/// Snapshot the hooks that match `(dev, protocol)` in `net_ns_id`.
-fn hooks(net_ns_id: u64, ifindex: u32, matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
-    hooks_on(net_ns_id, &[ifindex], matches)
+/// One entry of a hook list: a packet socket's own `prot_hook`, or a
+/// fanout group's (`match->prot_hook`, `packet_rcv_fanout`).
+enum Hook {
+    Sock(Arc<PacketSock>),
+    Group(Arc<Fanout>),
 }
 
-/// The hooks that match `protocol` and are either unbound or bound to one
-/// of `devs` (`ptype_head`: an unbound hook is on the namespace list, a
-/// bound one on its device's list).
-fn hooks_on(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
-    SKLIST
+/// The packet hooks of one list for a matching protocol, in Linux's walk
+/// order (newest first, `dev_add_pack`): `dev` `None` is the namespace's
+/// list of unbound hooks (`net->ptype_all` / `net->ptype_specific`, by
+/// `ptype_head` for an `af_packet_net` hook), `Some(ifindex)` that device's
+/// own (`dev->ptype_all` / `dev->ptype_specific`). Sockets and fanout
+/// groups share the lists.
+fn ptype_list(net_ns_id: u64, dev: Option<u32>, matches: impl Fn(u16) -> bool) -> Vec<Hook> {
+    let mut list: Vec<(u64, Hook)> = SKLIST
         .lock()
         .iter()
         .filter(|s| s.net_ns_id == net_ns_id)
-        .filter(|s| {
+        .filter_map(|s| {
             let g = s.inner.lock();
             // A fanout member's own hook is off the lists; its group's is on.
-            g.running
-                && g.fanout.is_none()
-                && g.bound_dev.is_none_or(|d| devs.contains(&d))
-                && matches(g.num)
+            (g.running && g.fanout.is_none() && g.bound_dev == dev && matches(g.num))
+                .then(|| (g.hook_seq, Hook::Sock(s.clone())))
         })
-        .cloned()
+        .collect();
+    {
+        let all = FANOUTS.lock();
+        for f in all.iter() {
+            if f.net_ns_id != net_ns_id || f.dev != dev || !matches(f.num) {
+                continue;
+            }
+            let st = f.state.lock();
+            if !st.arr.is_empty() {
+                list.push((st.hook_seq, Hook::Group(f.clone())));
+            }
+        }
+    }
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Tests: the `ptype_all` walk for `ifindex` as `(group?, id)` — a fanout
+/// group's id, or a socket's address.
+#[doc(hidden)]
+pub fn __ptype_all_order_for_test(net_ns_id: u64, ifindex: u32) -> Vec<(bool, usize)> {
+    ptype_all(net_ns_id, ifindex)
+        .into_iter()
+        .map(|h| match h {
+            Hook::Sock(s) => (false, Arc::as_ptr(&s) as usize),
+            Hook::Group(f) => (true, usize::from(f.id)),
+        })
         .collect()
+}
+
+/// `ptype_all` hooks for a frame on `ifindex`: the namespace's list, then the
+/// device's (`__netif_receive_skb_core`, `dev_queue_xmit_nit`).
+fn ptype_all(net_ns_id: u64, ifindex: u32) -> Vec<Hook> {
+    let mut hooks = ptype_list(net_ns_id, None, |num| num == ETH_P_ALL);
+    hooks.extend(ptype_list(net_ns_id, Some(ifindex), |num| num == ETH_P_ALL));
+    hooks
 }
 
 /// mac80211 monitor ingress: no Ethernet header or protocol-stack delivery.
@@ -1225,11 +1362,22 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
         hash: 0,
         l4_hash: false,
         csum_unnecessary: false,
+        gso_tcp: false,
     };
-    for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
-        num == ETH_P_ALL || num == ETH_P_802_2
-    }) {
-        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
+    // `__netif_receive_skb_core`: the `ptype_all` lists, then the
+    // `ETH_P_802_2` ones (`ptype_specific` of the namespace and the device).
+    let mut hooks = ptype_all(dev.net_ns_id, dev.ifindex);
+    let llc = |num| num == ETH_P_802_2;
+    hooks.extend(ptype_list(dev.net_ns_id, None, llc));
+    hooks.extend(ptype_list(dev.net_ns_id, Some(dev.ifindex), llc));
+    for hook in hooks {
+        match hook {
+            Hook::Sock(sock) => sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb),
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
+            }
+        }
     }
 }
 
@@ -1275,6 +1423,7 @@ fn hook_skb<'a>(skb: &'a crate::rx_core::RxSkb<'_>) -> Skb<'a> {
         hash: skb.meta.rx_hash,
         l4_hash: skb.meta.l4_hash(),
         csum_unnecessary: skb.meta.csum_unnecessary(),
+        gso_tcp: skb.meta.gro_segs > 1,
     }
 }
 
@@ -1288,25 +1437,29 @@ fn hooks_live(dev: &NetIfaceSnapshot) -> bool {
 }
 
 /// `__netif_receive_skb_core`'s `ptype_all` walk for one round: the
-/// namespace's unbound `ETH_P_ALL` hooks, then `dev`'s own.
+/// namespace's unbound `ETH_P_ALL` hooks, then `dev`'s own, each list newest
+/// first, sockets and fanout groups interleaved as registered.
 pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::RxSkb<'_>) {
     if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
         return;
     }
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
-    for sock in hooks(net_dev.net_ns_id, net_dev.ifindex, |num| num == ETH_P_ALL) {
-        sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view);
-    }
-    for f in fanout_hooks(net_dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &net_dev, dev.ifindex, hook_dev, &view);
+    for hook in ptype_all(net_dev.net_ns_id, dev.ifindex) {
+        match hook {
+            Hook::Sock(sock) => sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view),
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &net_dev, dev.ifindex, hook_dev, &view);
+            }
+        }
     }
 }
 
-/// `deliver_ptype_list_skb` over `ptype_base[protocol]`, the namespace's
-/// specific list, `orig_dev->ptype_specific` and, for a frame another
-/// device took over (a VLAN device), `skb->dev->ptype_specific`. `dev` is
+/// `deliver_ptype_list_skb` over the namespace's specific list (unbound
+/// hooks; `ptype_base[protocol]` holds only the stack's own handlers),
+/// `orig_dev->ptype_specific` and, for a frame another device took over (a
+/// VLAN device), `skb->dev->ptype_specific`, each newest first. `dev` is
 /// `skb->dev`, `orig` the device the frame arrived on.
 pub(crate) fn deliver_ptype_base(
     dev: &NetIfaceSnapshot,
@@ -1319,18 +1472,24 @@ pub(crate) fn deliver_ptype_base(
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
     let protocol = skb.protocol;
-    let devs = [dev.ifindex, orig.ifindex];
-    for sock in hooks_on(net_dev.net_ns_id, &devs, |num| {
-        num == protocol && num != ETH_P_ALL
-    }) {
-        let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
-        sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
+    let matches = |num: u16| num == protocol && num != ETH_P_ALL;
+    let ns = net_dev.net_ns_id;
+    let mut hooks = ptype_list(ns, None, matches);
+    hooks.extend(ptype_list(ns, Some(orig.ifindex), matches));
+    if dev.ifindex != orig.ifindex {
+        hooks.extend(ptype_list(ns, Some(dev.ifindex), matches));
     }
-    for f in fanout_hooks(net_dev.net_ns_id, &devs, |num| {
-        num == protocol && num != ETH_P_ALL
-    }) {
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &net_dev, orig.ifindex, hook_dev, &view);
+    for hook in hooks {
+        match hook {
+            Hook::Sock(sock) => {
+                let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
+                sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
+            }
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &net_dev, orig.ifindex, hook_dev, &view);
+            }
+        }
     }
 }
 
@@ -1377,26 +1536,31 @@ pub fn dev_queue_xmit_nit(
         hash: 0,
         l4_hash: false,
         csum_unnecessary: false,
+        gso_tcp: false,
     };
-    for sock in hooks(dev.net_ns_id, dev.ifindex, |num| num == ETH_P_ALL) {
-        if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
-            continue;
-        }
-        if sock.inner.lock().opts.ignore_outgoing {
-            continue;
-        }
-        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
-    }
     // Fanout groups on `ptype_all`: `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`
     // skips, and so does the sender's own group (`skb_loop_sk` →
     // `match_fanout_group`).
     let origin_group = origin.and_then(|o| o.inner.lock().fanout.clone());
-    for f in fanout_hooks(dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
-        if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
-            continue;
+    for hook in ptype_all(dev.net_ns_id, dev.ifindex) {
+        match hook {
+            Hook::Sock(sock) => {
+                if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
+                    continue;
+                }
+                if sock.inner.lock().opts.ignore_outgoing {
+                    continue;
+                }
+                sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
+            }
+            Hook::Group(f) => {
+                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
+                    continue;
+                }
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
+            }
         }
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
     }
 }
 
@@ -1564,168 +1728,60 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     }
 }
 
-#[derive(Debug)]
-struct PendingTimestamp {
-    name: String,
-    socket: Weak<PacketSock>,
-    cookie: u64,
-    record: PacketRecord,
-}
-static NEXT_TIMESTAMP: AtomicU64 = AtomicU64::new(1 << 63);
-static TX_TIMESTAMPS: IrqSafeSpinLock<Vec<PendingTimestamp>> = IrqSafeSpinLock::new(Vec::new());
-/// Timestamp requests in flight at once (frames in rings and qdiscs).
-const TX_TIMESTAMPS_MAX: usize = 1024;
-fn cancel_tx_timestamp(cookie: u64) {
-    TX_TIMESTAMPS.lock().retain(|r| r.cookie != cookie);
-}
+// ── transmit timestamps (`SO_TIMESTAMPING`) ─────────────────────────────
 
-/// `SOF_TIMESTAMPING_TX_HARDWARE`.
-pub const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
-/// `SOF_TIMESTAMPING_TX_SOFTWARE`.
-pub const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
-/// `SOF_TIMESTAMPING_OPT_TX_SWHW`: report a software timestamp even while a
-/// hardware one is in progress.
-pub const SOF_TIMESTAMPING_OPT_TX_SWHW: u32 = 1 << 14;
-/// `ENOMSG`: `ee_errno` of a timestamping error-queue entry.
-const ENOMSG: i32 = 42;
-
-/// A frame's transmit-timestamp request: the `SKBTX_HW_TSTAMP` /
-/// `SKBTX_SW_TSTAMP` flags `sock_tx_timestamp` sets on the skb, with the
-/// skb's own lifetime. The pending error-queue record lives exactly as long
-/// as some holder does — the frame, or a driver that took a reference for
-/// the hardware timestamp (Linux `skb_get`). When the last one goes without
-/// a hardware timestamp nothing is reported and nothing stays pending, as
-/// when Linux frees the skb (a driver that never stamps it, a frame that
-/// left on a non-PTP ring, a timeout). A driver that delivers the
-/// timestamp by cookie after freeing the frame calls [`Self::keep`].
-#[derive(Debug)]
-pub struct TxTstamp {
-    cookie: u64,
-    /// `SKBTX_SW_TSTAMP` (`SOF_TIMESTAMPING_TX_SOFTWARE`).
-    software: bool,
-    /// The socket's `SOF_TIMESTAMPING_OPT_TX_SWHW`.
-    opt_tx_swhw: bool,
-    /// `SKBTX_IN_PROGRESS`: a driver took the frame for a hardware
-    /// timestamp.
-    in_progress: core::sync::atomic::AtomicBool,
-    /// The driver completes the cookie itself after the frame is gone.
-    kept: core::sync::atomic::AtomicBool,
-}
-
-impl TxTstamp {
-    /// The cookie [`complete_tx_timestamp`] matches.
-    pub fn cookie(&self) -> u64 {
-        self.cookie
-    }
-    /// `skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS`: the driver will
-    /// produce the hardware timestamp. A software timestamp taken after
-    /// this is suppressed unless the socket set
-    /// `SOF_TIMESTAMPING_OPT_TX_SWHW` (`__skb_tstamp_tx`).
-    pub fn set_in_progress(&self) {
-        self.in_progress.store(true, Ordering::Release);
-    }
-    /// The driver reports this cookie itself through
-    /// [`complete_tx_timestamp`] — a timestamp or an error — after it has
-    /// freed the frame: the request then outlives the frame until it does.
-    pub fn keep(&self) {
-        self.kept.store(true, Ordering::Release);
-    }
-    /// `skb_tx_timestamp` → `skb_tstamp_tx(skb, NULL)` → `__skb_tstamp_tx`
-    /// for `SCM_TSTAMP_SND`: with `SKBTX_SW_TSTAMP` the sender's error queue
-    /// gets a clone of the frame stamped now (`__net_timestamp`), unless a
-    /// hardware timestamp is in progress and the socket did not ask for
-    /// both. NARF has no PHY timestamping (`skb_clone_tx_timestamp`).
-    pub fn skb_tx_timestamp(&self) {
-        if !self.software || (self.in_progress.load(Ordering::Acquire) && !self.opt_tx_swhw) {
-            return;
-        }
-        let found = {
-            let requests = TX_TIMESTAMPS.lock();
-            requests
-                .iter()
-                .find(|p| p.cookie == self.cookie)
-                .map(|p| (p.socket.clone(), p.record.clone()))
-        };
-        if let Some((socket, record)) = found {
-            if let Some(socket) = socket.upgrade() {
-                queue_tx_timestamp(&socket, record, None, ENOMSG);
-            }
-        }
-    }
-}
-
-impl Drop for TxTstamp {
-    fn drop(&mut self) {
-        if !self.kept.load(Ordering::Acquire) {
-            cancel_tx_timestamp(self.cookie);
-        }
-    }
-}
-
-/// `skb_tx_timestamp(skb)` for a driver: the frame's software transmit
-/// timestamp, if its sender asked for one ([`TxTstamp::skb_tx_timestamp`]).
-pub fn skb_tx_timestamp(frame: &crate::Frame) {
-    if let Some(tstamp) = frame.tx_tstamp() {
-        tstamp.skb_tx_timestamp();
-    }
-}
-
-/// `__skb_complete_tx_timestamp` → `sock_queue_err_skb`: `record` (the
-/// frame's clone) stamped now, with `hardware_ns` (`skb_hwtstamps`), on
-/// the socket's error queue (`ee_errno`, `SO_EE_ORIGIN_TIMESTAMPING`,
-/// `SCM_TSTAMP_SND`).
-fn queue_tx_timestamp(
-    socket: &Arc<PacketSock>,
-    mut record: PacketRecord,
-    hardware_ns: Option<u64>,
-    error: i32,
-) {
-    record.hardware_ns = hardware_ns;
-    record.timestamp_error = Some(error);
-    let wall = narf_scheduler::narf_time::now_wall();
-    record.tstamp_secs = wall.secs;
-    record.tstamp_nanos = wall.nanos;
-    {
-        let mut g = socket.inner.lock();
-        if g.timestamp_queue.len() >= 64 {
-            return;
-        }
-        g.timestamp_queue.push_back(record);
-        socket.sync_readiness(&g);
-    }
-    socket.readiness.notify(POLL_ERR);
-    crate::readiness::notify(0);
-}
-
-/// Requests waiting for a frame to be stamped or freed.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) fn pending_tx_timestamps() -> usize {
-    TX_TIMESTAMPS.lock().len()
-}
+pub(crate) use crate::sock_tstamp::pending_tx_timestamps;
+pub use crate::sock_tstamp::{
+    complete_tx_timestamp, skb_tx_timestamp, TxTstamp, SOF_TIMESTAMPING_OPT_TX_SWHW,
+    SOF_TIMESTAMPING_TX_HARDWARE, SOF_TIMESTAMPING_TX_SOFTWARE,
+};
 
-/// Route a driver timestamp to its AF_PACKET error queue. Unmatched cookies
-/// remain available to native users of the NIC timestamp API.
-pub fn complete_tx_timestamp(name: &str, event: crate::nic::Timestamp) -> bool {
-    let pending = {
-        let mut requests = TX_TIMESTAMPS.lock();
-        requests
-            .iter()
-            .position(|p| p.cookie == event.cookie && p.name == name)
-            .map(|i| requests.remove(i))
-    };
-    let Some(pending) = pending else {
-        return false;
-    };
-    let Some(socket) = pending.socket.upgrade() else {
-        return true;
-    };
-    queue_tx_timestamp(
-        &socket,
-        pending.record,
-        event.error.is_none().then_some(event.nanoseconds),
-        event.error.unwrap_or(ENOMSG),
-    );
-    true
+/// `sock_queue_err_skb(sk, skb)` for a packet socket: the report is
+/// charged to `sk_rmem_alloc` (-ENOMEM when it would reach `sk_rcvbuf`),
+/// marked `PACKET_OUTGOING` (`skb_set_err_queue`) and queued on
+/// `sk_error_queue`; `sk_error_report` raises POLL_ERR.
+impl crate::sock_tstamp::ErrQueue for PacketSock {
+    fn queue_err_skb(&self, skb: crate::sock_tstamp::TstampSkb) -> bool {
+        let truesize = skb.truesize();
+        {
+            let mut g = self.inner.lock();
+            if g.rmem + truesize >= g.rcvbuf {
+                return false;
+            }
+            let secs = skb.tstamp_ns.div_euclid(1_000_000_000);
+            let nanos = skb.tstamp_ns.rem_euclid(1_000_000_000) as u32;
+            let record = PacketRecord {
+                origlen: skb.data.len() as u32,
+                ifindex: skb.iif,
+                hatype: skb.hatype,
+                pkttype: PACKET_OUTGOING,
+                halen: 6,
+                addr: [0; 8],
+                protocol: skb.protocol,
+                net_off: skb.network_offset.unwrap_or(0) as u16,
+                vlan: None,
+                csum_valid: false,
+                gso_tcp: false,
+                tstamp_secs: secs,
+                tstamp_nanos: nanos,
+                hardware_ns: skb.hwtstamp_ns,
+                timestamp_error: Some(crate::sock_tstamp::ENOMSG as i32),
+                tstamp_info: skb.tstype,
+                tstamp_key: skb.ee_data,
+                opt_stats: skb.opt_stats,
+                dev_name: [0; 14],
+                charge: truesize,
+                data: skb.data,
+            };
+            g.rmem += truesize;
+            g.timestamp_queue.push_back(record);
+            self.sync_readiness(&g);
+        }
+        self.readiness.notify(POLL_ERR);
+        crate::readiness::notify(0);
+        true
+    }
 }
 
 // ── PACKET_FANOUT (`fanout_add`, `packet_rcv_fanout`) ──────────────────────
@@ -1787,10 +1843,15 @@ pub struct Fanout {
 struct FanoutState {
     /// `f->arr[0 .. num_members]`: the members whose hook is registered.
     arr: Vec<Weak<PacketSock>>,
+    /// When `match->prot_hook` was last added to its list (the first member
+    /// linking, [`next_hook_seq`]).
+    hook_seq: u64,
     /// `sk_ref`: every member, linked or not.
     sk_ref: u32,
     /// `f->bpf_prog` (CBPF mode).
     prog: Option<Arc<cbpf::Program>>,
+    /// `f->bpf_prog` (EBPF mode).
+    ebpf: Option<Arc<dyn SkFilterProg>>,
 }
 
 impl Fanout {
@@ -1798,9 +1859,14 @@ impl Fanout {
         self.flags & (flag >> 8) as u8 != 0
     }
 
-    /// `__fanout_link`.
+    /// `__fanout_link`: the first member registers the group's hook
+    /// (`dev_add_pack(&f->prot_hook)`).
     fn link(&self, me: Weak<PacketSock>) {
-        self.state.lock().arr.push(me);
+        let mut st = self.state.lock();
+        st.arr.push(me);
+        if st.arr.len() == 1 {
+            st.hook_seq = next_hook_seq();
+        }
     }
 
     /// `__fanout_unlink`: the last member moves into the hole.
@@ -1816,23 +1882,6 @@ impl Fanout {
 static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
-
-/// The groups on the hook lists for `devs` and a matching protocol.
-fn fanout_hooks(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<Fanout>> {
-    let all = FANOUTS.lock();
-    if all.is_empty() {
-        return Vec::new();
-    }
-    all.iter()
-        .filter(|f| {
-            f.net_ns_id == net_ns_id
-                && f.dev.is_none_or(|d| devs.contains(&d))
-                && matches(f.num)
-                && !f.state.lock().arr.is_empty()
-        })
-        .cloned()
-        .collect()
-}
 
 /// `__packet_rcv_has_room` for a socket without a ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1888,7 +1937,6 @@ impl Skb<'_> {
             queue: None,
             vlan_otherhost: false,
             priority: 0,
-            wire_tags: Default::default(),
         };
         crate::rps::skb_get_hash(&rx).0
     }
@@ -1964,6 +2012,13 @@ fn fanout_demux_rollover(
     idx
 }
 
+/// A fanout group's members and its classic / eBPF demux programs.
+type FanoutView = (
+    Vec<Arc<PacketSock>>,
+    Option<Arc<cbpf::Program>>,
+    Option<Arc<dyn SkFilterProg>>,
+);
+
 /// `packet_rcv_fanout`: pick one member of `f` for the frame and run its
 /// `packet_rcv`.
 fn packet_rcv_fanout(
@@ -1973,11 +2028,12 @@ fn packet_rcv_fanout(
     hook_dev: u32,
     skb: &Skb<'_>,
 ) {
-    let (arr, prog): (Vec<Arc<PacketSock>>, Option<Arc<cbpf::Program>>) = {
+    let (arr, prog, ebpf): FanoutView = {
         let st = f.state.lock();
         (
             st.arr.iter().filter_map(Weak::upgrade).collect(),
             st.prog.clone(),
+            st.ebpf.clone(),
         )
     };
     let num = arr.len();
@@ -2021,7 +2077,21 @@ fn packet_rcv_fanout(
         // `skb_get_queue_mapping`: the recorded RX queue + 1.
         PACKET_FANOUT_QM => usize::from(skb.queue_mapping) % num,
         PACKET_FANOUT_ROLLOVER => fanout_demux_rollover(&arr, skb, 0, false, truesize),
-        PACKET_FANOUT_CBPF | PACKET_FANOUT_EBPF => match &prog {
+        // `fanout_demux_bpf`: the program sees the skb from its network
+        // header, as the hook got it.
+        PACKET_FANOUT_EBPF => match &ebpf {
+            Some(prog) => {
+                let view = SkFilterSkb {
+                    data: &skb.frame[skb.net_off..],
+                    protocol: skb.protocol,
+                    pkt_type: skb.pkt_type,
+                    ifindex: dev.ifindex,
+                };
+                (prog.run(&view) % n) as usize
+            }
+            None => 0,
+        },
+        PACKET_FANOUT_CBPF => match &prog {
             Some(prog) => {
                 let view = cbpf::SkbView {
                     frame: skb.frame,
@@ -2202,6 +2272,21 @@ impl PacketSock {
         match f.kind {
             PACKET_FANOUT_CBPF => {
                 f.state.lock().prog = Some(prog);
+                Ok(())
+            }
+            _ => Err(errno::EINVAL),
+        }
+    }
+
+    /// setsockopt `PACKET_FANOUT_DATA` for a `PACKET_FANOUT_EBPF` group
+    /// (`fanout_set_data_ebpf`, after `bpf_prog_get_type(fd,
+    /// BPF_PROG_TYPE_SOCKET_FILTER)`): the eBPF program that picks the
+    /// member. `-EINVAL` without a group or for another mode.
+    pub fn fanout_set_data_ebpf(&self, prog: Arc<dyn SkFilterProg>) -> Result<(), i32> {
+        let f = self.inner.lock().fanout.clone().ok_or(errno::EINVAL)?;
+        match f.kind {
+            PACKET_FANOUT_EBPF => {
+                f.state.lock().ebpf = Some(prog);
                 Ok(())
             }
             _ => Err(errno::EINVAL),

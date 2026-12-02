@@ -15087,6 +15087,15 @@ struct ScmSendAncillary {
     udp_gso: Option<Result<u16, i64>>,
     /// Hardware launch time in nanoseconds supplied via `SCM_TXTIME` (61).
     txtime: Option<u64>,
+    /// The record flags of the last `SO_TIMESTAMPING_OLD` / `_NEW` record
+    /// (`__sock_cmsg_send`, already checked against
+    /// `SOF_TIMESTAMPING_TX_RECORD_MASK`).
+    tsflags: Option<u32>,
+    /// The `SCM_TS_OPT_ID` key; whether the socket may take one is the
+    /// send path's check.
+    ts_opt_id: Option<u32>,
+    /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
+    priority: Option<u32>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -15100,6 +15109,9 @@ fn parse_scm_send_ancillary(
     const SCM_RIGHTS: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
     const SCM_TXTIME: i32 = 61;
+    const SO_PRIORITY: i32 = 12;
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_NET_RAW: u32 = 13;
     const SCM_MAX_FD: usize = 253;
     const SOL_UDP: i32 = 17;
     // struct cmsghdr { u64 cmsg_len; i32 cmsg_level; i32 cmsg_type; } = 16 B.
@@ -15109,6 +15121,9 @@ fn parse_scm_send_ancillary(
         src_override: None,
         udp_gso: None,
         txtime: None,
+        tsflags: None,
+        ts_opt_id: None,
+        priority: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -15186,6 +15201,40 @@ fn parse_scm_send_ancillary(
                     out.txtime = Some(u64::from_ne_bytes(
                         ctrl[off + 16..off + 24].try_into().unwrap(),
                     ));
+                }
+                // `__sock_cmsg_send`: `cmsg_len == CMSG_LEN(sizeof(u32))`,
+                // only `SOF_TIMESTAMPING_TX_RECORD_MASK` bits.
+                t if t as u32 == narf_net::sock_tstamp::SO_TIMESTAMPING_OLD
+                    || t as u32 == narf_net::sock_tstamp::SO_TIMESTAMPING_NEW =>
+                {
+                    let flags =
+                        narf_net::sock_tstamp::parse_cmsg_timestamping(&ctrl[off + 16..end])
+                            .map_err(|_| EINVAL)?;
+                    out.tsflags = Some(flags);
+                }
+                t if t as u32 == narf_net::sock_tstamp::SCM_TS_OPT_ID => {
+                    if cmsg_len != 16 + 4 {
+                        return Err(EINVAL);
+                    }
+                    out.ts_opt_id = Some(u32::from_ne_bytes(
+                        ctrl[off + 16..off + 20].try_into().unwrap(),
+                    ));
+                }
+                SO_PRIORITY => {
+                    // `__sock_cmsg_send`: exactly `CMSG_LEN(sizeof(u32))`,
+                    // and `sk_set_prio_allowed` (TC_PRIO_BESTEFFORT ..=
+                    // TC_PRIO_INTERACTIVE, or CAP_NET_RAW / CAP_NET_ADMIN).
+                    if cmsg_len != 20 {
+                        return Err(EINVAL);
+                    }
+                    let prio = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
+                    if prio > 6
+                        && !crate::handlers::capable(CAP_NET_RAW)
+                        && !crate::handlers::capable(CAP_NET_ADMIN)
+                    {
+                        return Err(EPERM);
+                    }
+                    out.priority = Some(prio);
                 }
                 _ => return Err(EINVAL),
             }
@@ -15301,53 +15350,18 @@ fn push_udp_gro_cmsg(
     }
 }
 
-/// `net/socket.c::__sock_recv_timestamp` for a software receive timestamp:
-/// a socket with `SOCK_RCVTSTAMP` gets the datagram's arrival time
-/// (`skb->tstamp`, CLOCK_REALTIME) as one `SOL_SOCKET` record —
-/// `SCM_TIMESTAMPNS` (a timespec) under `SOCK_RCVTSTAMPNS`, `SCM_TIMESTAMP`
-/// (a timeval) otherwise, each in the `_OLD` or `_NEW` numbering the socket
-/// selected (`SOCK_TSTAMP_NEW`). On a 64-bit kernel all four carry two
-/// `long long`s. `timestamp_mode` is `(enabled, ns, new)`.
-///
-/// `udp_recvmsg` / `udpv6_recvmsg` call `sock_recv_cmsgs` first, so this
-/// record precedes the `UDP_GRO` and IP-level ones.
-fn push_rcv_timestamp_cmsg(
-    records: &mut alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>,
-    timestamp_mode: (bool, bool, bool),
-    tstamp_ns: i64,
-) {
-    const SOL_SOCKET: i32 = 1;
-    const SCM_TIMESTAMP_OLD: i32 = 29;
-    const SCM_TIMESTAMPNS_OLD: i32 = 35;
-    const SCM_TIMESTAMP_NEW: i32 = 63;
-    const SCM_TIMESTAMPNS_NEW: i32 = 64;
-    let (enabled, nanos, new_abi) = timestamp_mode;
-    if !enabled {
-        return;
-    }
-    let secs = tstamp_ns.div_euclid(1_000_000_000);
-    let sub_ns = tstamp_ns.rem_euclid(1_000_000_000);
-    let fraction = if nanos { sub_ns } else { sub_ns / 1_000 };
-    let mut value = alloc::vec::Vec::with_capacity(16);
-    value.extend_from_slice(&secs.to_ne_bytes());
-    value.extend_from_slice(&fraction.to_ne_bytes());
-    let kind = match (nanos, new_abi) {
-        (false, false) => SCM_TIMESTAMP_OLD,
-        (true, false) => SCM_TIMESTAMPNS_OLD,
-        (false, true) => SCM_TIMESTAMP_NEW,
-        (true, true) => SCM_TIMESTAMPNS_NEW,
-    };
-    records.push((SOL_SOCKET, kind, value));
-}
-
+/// IPv6 receive control messages: `sock_recv_cmsgs` (the
+/// `SO_TIMESTAMP*` / `SCM_TIMESTAMPING*` records of `__sock_recv_timestamp`),
+/// then `UDP_GRO`, then the IPv6-level ones. `udpv6_recvmsg` calls
+/// `sock_recv_cmsgs` first.
 fn install_ipv6_ancillary(
     msg_ptr: u64,
+    sock: &crate::socket::SocketFile,
     ancillary: Option<crate::socket::Inet6RecvAncillary>,
     pktinfo: bool,
     hoplimit: bool,
     tclass: bool,
     udp_gro: bool,
-    timestamp_mode: (bool, bool, bool),
 ) -> bool {
     const SOL_IPV6: i32 = 41;
     const IPV6_PKTINFO: i32 = 50;
@@ -15355,7 +15369,12 @@ fn install_ipv6_ancillary(
     const IPV6_TCLASS: i32 = 67;
     let mut records = alloc::vec::Vec::new();
     if let Some(ancillary) = ancillary {
-        push_rcv_timestamp_cmsg(&mut records, timestamp_mode, ancillary.tstamp_ns);
+        records.extend(sock.recv_tstamp_cmsgs(
+            ancillary.tstamp_ns,
+            ancillary.hwtstamp_ns,
+            ancillary.ifindex,
+            ancillary.pkt_len,
+        ));
         push_udp_gro_cmsg(&mut records, udp_gro, ancillary.gso_size);
         // `ip6_datagram_recv_common_ctl` emits PKTINFO first, followed by
         // `ip6_datagram_recv_specific_ctl`'s HOPLIMIT and TCLASS records.
@@ -15433,20 +15452,34 @@ fn put_cmsgs(msg_ptr: u64, records: &[(i32, i32, alloc::vec::Vec<u8>)]) -> bool 
 /// so — as on Linux for such a packet — they produce nothing.
 fn install_ipv4_ancillary(
     msg_ptr: u64,
+    sock: &crate::socket::SocketFile,
     rx: Option<crate::socket::Inet4RxInfo>,
     opts: crate::socket::Inet4CmsgOptions,
     udp_gro: bool,
-    timestamp_mode: (bool, bool, bool),
 ) -> bool {
+    let mut records = alloc::vec::Vec::new();
+    if let Some(rx) = rx {
+        // `sock_recv_cmsgs` → `__sock_recv_timestamp`.
+        records.extend(sock.recv_tstamp_cmsgs(rx.tstamp_ns, rx.hwtstamp_ns, rx.ifindex, rx.pkt_len));
+        push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
+        push_ip_cmsgs(&mut records, &rx, opts);
+    }
+    put_cmsgs(msg_ptr, &records)
+}
+
+/// `ip_cmsg_recv_offset`'s records for `rx` the socket asked for, in its
+/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR.
+fn push_ip_cmsgs(
+    records: &mut alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>,
+    rx: &crate::socket::Inet4RxInfo,
+    opts: crate::socket::Inet4CmsgOptions,
+) {
     const SOL_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
     const IP_PKTINFO: i32 = 8;
     const IP_ORIGDSTADDR: i32 = 20;
-    let mut records = alloc::vec::Vec::new();
-    if let Some(rx) = rx {
-        push_rcv_timestamp_cmsg(&mut records, timestamp_mode, rx.tstamp_ns);
-        push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
+    {
         if opts.pktinfo {
             let mut info = alloc::vec::Vec::with_capacity(12);
             info.extend_from_slice(&(rx.ifindex as i32).to_ne_bytes());
@@ -15468,7 +15501,6 @@ fn install_ipv4_ancillary(
             records.push((SOL_IP, IP_ORIGDSTADDR, sin));
         }
     }
-    put_cmsgs(msg_ptr, &records)
 }
 
 /// Install the `IP_RECVERR` control message for a `recvmsg(MSG_ERRQUEUE)` on an
@@ -15502,51 +15534,36 @@ fn install_ipv4_errqueue(msg_ptr: u64, ext: crate::socket::ExtSockError) -> bool
 }
 
 /// Install the control records produced by `packet_recvmsg`: generic receive
-/// timestamp first (`sock_recv_cmsgs`), then `PACKET_AUXDATA` (`put_cmsg`).
-/// Returns whether any requested record was truncated.
+/// timestamp first (`sock_recv_cmsgs` → `__sock_recv_timestamp`), then
+/// `PACKET_AUXDATA` (`put_cmsg`); for an error-queue read
+/// (`sock_recv_errqueue`) the timestamps, then `PACKET_TX_TIMESTAMP` with
+/// the report's `sock_extended_err`. Returns whether any requested record
+/// was truncated.
 fn install_packet_ancillary(
     msg_ptr: u64,
+    sock: &crate::socket::SocketFile,
     ancillary: Option<crate::socket::packet::PacketRecvAncillary>,
-    timestamp_mode: (bool, bool, bool),
 ) -> bool {
-    const SOL_SOCKET: i32 = 1;
     const SOL_PACKET: i32 = 263;
     const PACKET_AUXDATA: i32 = 8;
-    const SCM_TIMESTAMP_OLD: i32 = 29;
-    const SCM_TIMESTAMPNS_OLD: i32 = 35;
-    const SCM_TIMESTAMP_NEW: i32 = 63;
-    const SCM_TIMESTAMPNS_NEW: i32 = 64;
+    const PACKET_TX_TIMESTAMP: i32 = 16;
 
     let mut records = alloc::vec::Vec::new();
     if let Some(ancillary) = ancillary {
-        let (timestamp, nanos, new_abi) = timestamp_mode;
-        if timestamp {
-            let mut value = alloc::vec::Vec::with_capacity(16);
-            value.extend_from_slice(&ancillary.tstamp_secs.to_ne_bytes());
-            let fraction = if nanos {
-                i64::from(ancillary.tstamp_nanos)
-            } else {
-                i64::from(ancillary.tstamp_nanos / 1_000)
-            };
-            value.extend_from_slice(&fraction.to_ne_bytes());
-            let kind = match (nanos, new_abi) {
-                (false, false) => SCM_TIMESTAMP_OLD,
-                (true, false) => SCM_TIMESTAMPNS_OLD,
-                (false, true) => SCM_TIMESTAMP_NEW,
-                (true, true) => SCM_TIMESTAMPNS_NEW,
-            };
-            records.push((SOL_SOCKET, kind, value));
-        }
-        let flags=ancillary.timestamping_flags;
-        if flags&0x50!=0 && (ancillary.hardware_ns.is_some() || flags&0x10!=0){
-            let mut times=[0u8;48];
-            if flags&0x10!=0{times[..8].copy_from_slice(&ancillary.tstamp_secs.to_ne_bytes());times[8..16].copy_from_slice(&i64::from(ancillary.tstamp_nanos).to_ne_bytes());}
-            if flags&0x40!=0{if let Some(ns)=ancillary.hardware_ns{times[32..40].copy_from_slice(&((ns/1_000_000_000)as i64).to_ne_bytes());times[40..48].copy_from_slice(&((ns%1_000_000_000)as i64).to_ne_bytes());}}
-            records.push((SOL_SOCKET,if ancillary.timestamping_new{65}else{37},times.to_vec()));
-        }
-        if let Some(error)=ancillary.timestamp_error{
-            let mut extended=[0u8;16];extended[..4].copy_from_slice(&error.to_ne_bytes());extended[4]=4;
-            records.push((SOL_PACKET,16,extended.to_vec()));
+        records.extend(narf_net::sock_tstamp::sock_recv_timestamp(
+            sock.rcv_ts_mode(),
+            sock.sock_tstamp().tsflags(),
+            &narf_net::sock_tstamp::RxSkbTstamp {
+                tstamp_ns: ancillary.tstamp_ns,
+                hwtstamp_ns: ancillary.hardware_ns,
+                err_queue: ancillary.errqueue.is_some(),
+                opt_stats: ancillary.opt_stats,
+                pktinfo: Some((ancillary.ifindex, ancillary.pkt_len)),
+            },
+            &[],
+        ));
+        if let Some(ee) = ancillary.errqueue {
+            records.push((SOL_PACKET, PACKET_TX_TIMESTAMP, ee.to_vec()));
         }
         if let Some(auxdata) = ancillary.auxdata {
             records.push((SOL_PACKET, PACKET_AUXDATA, auxdata.to_vec()));

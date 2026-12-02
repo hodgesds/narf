@@ -136,6 +136,9 @@ pub struct PciRuntimePm {
     /// `pci_dev->state_saved`, cleared before the driver's suspend.
     state_saved: AtomicBool,
     current: IrqSafeSpinLock<PciTarget>,
+    /// The function's system-sleep PCI state (`struct pci_dev`), when one
+    /// is linked ([`link_pci_dev_pm`]): runtime wake goes through it.
+    dev_pm: IrqSafeSpinLock<Option<Arc<crate::pci_pm::PciDevPm>>>,
 }
 impl fmt::Debug for PciRuntimePm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -157,6 +160,7 @@ impl PciRuntimePm {
             platform,
             state_saved: AtomicBool::new(false),
             current: IrqSafeSpinLock::new(PciTarget::D0),
+            dev_pm: IrqSafeSpinLock::new(None),
         }
     }
     /// `pci_save_state` from a driver's runtime_suspend: the PCI layer then
@@ -175,22 +179,54 @@ impl PciRuntimePm {
             _ => RpmError::Failed,
         }
     }
-    /// `pci_finish_runtime_suspend` → `pci_set_power_state(target)`.
+    /// `pci_finish_runtime_suspend` → `__pci_enable_wake(dev, target,
+    /// pci_dev_run_wake(dev))` (for a linked [`crate::pci_pm::PciDevPm`];
+    /// undone when the transition fails) → `pci_set_power_state(target)`.
     async fn finish_suspend(&self) -> Result<(), RpmError> {
         let d3cold = self.platform.as_ref().is_some_and(|p| p.d3cold_supported());
-        if self.io.power_state().map_err(Self::pci_error)? != Some(PciPowerState::D3Hot) {
+        let dev_pm = self.dev_pm.lock().clone();
+        if let Some(pm) = dev_pm.as_ref() {
+            pm.pci_runtime_suspend_wake(if d3cold {
+                crate::pci_pm::PciState::D3Cold
+            } else {
+                crate::pci_pm::PciState::D3Hot
+            });
+        }
+        let undo = |pm: &Option<Arc<crate::pci_pm::PciDevPm>>| {
+            if let Some(pm) = pm.as_ref() {
+                pm.pci_runtime_resume_wake();
+            }
+        };
+        let state = match self.io.power_state() {
+            Ok(state) => state,
+            Err(e) => {
+                undo(&dev_pm);
+                return Err(Self::pci_error(e));
+            }
+        };
+        if state != Some(PciPowerState::D3Hot) {
             match self.io.set_power_state(PciPowerState::D3Hot) {
                 // No PM capability: pci_target_state is D0, nothing to do.
                 Err(PciError::CapNotPresent) => return Ok(()),
-                other => other.map_err(Self::pci_error)?,
+                Err(e) => {
+                    undo(&dev_pm);
+                    return Err(Self::pci_error(e));
+                }
+                Ok(()) => {}
             }
             self.io.delay_ms(narf_bus::pci::PM_D3HOT_DELAY_MS).await;
         }
         *self.current.lock() = PciTarget::D3Hot;
+        if let Some(pm) = dev_pm.as_ref() {
+            pm.note_runtime_state(crate::pci_pm::PciState::D3Hot);
+        }
         if d3cold {
             let platform = self.platform.as_ref().unwrap();
             platform.power_off().await.map_err(Self::pci_error)?;
             *self.current.lock() = PciTarget::D3Cold;
+            if let Some(pm) = dev_pm.as_ref() {
+                pm.note_runtime_state(crate::pci_pm::PciState::D3Cold);
+            }
         }
         Ok(())
     }
@@ -214,7 +250,14 @@ impl PciRuntimePm {
             }
         }
         *self.current.lock() = PciTarget::D0;
-        self.io.restore_state().map_err(Self::pci_error)
+        self.io.restore_state().map_err(Self::pci_error)?;
+        // pci_pm_runtime_resume: __pci_enable_wake(pci_dev, PCI_D0, false).
+        let dev_pm = self.dev_pm.lock().clone();
+        if let Some(pm) = dev_pm {
+            pm.note_runtime_state(crate::pci_pm::PciState::D0);
+            pm.pci_runtime_resume_wake();
+        }
+        Ok(())
     }
 }
 impl RuntimePmOps for PciRuntimePm {
@@ -330,6 +373,27 @@ pub fn register_with_io(
     device.get_noresume();
     device.set_forbidden_active()?;
     Ok(PciRuntimeNode { device, pci })
+}
+
+/// Make `node` the runtime-PM owner of `dev_pm`, the same function's
+/// system-sleep PCI state: the PME poll list then sees the function as
+/// runtime-suspended while it is (`pm_runtime_suspended`), a PME it finds
+/// (or an ACPI wake notify, or a power resource coming back) queues the
+/// node's resume (`pm_request_resume`), and runtime suspend / resume arm
+/// and disarm PME through it (`pci_finish_runtime_suspend`,
+/// `pci_pm_runtime_resume`). `None` unlinks.
+pub fn link_pci_dev_pm(node: &PciRuntimeNode, dev_pm: Option<&Arc<crate::pci_pm::PciDevPm>>) {
+    match dev_pm {
+        Some(pm) => {
+            pm.set_runtime_pm(Some(&node.device));
+            *node.pci.dev_pm.lock() = Some(pm.clone());
+        }
+        None => {
+            if let Some(pm) = node.pci.dev_pm.lock().take() {
+                pm.set_runtime_pm(None);
+            }
+        }
+    }
 }
 
 #[doc(hidden)]

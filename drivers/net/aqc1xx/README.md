@@ -36,23 +36,29 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   no interrupt type available (no MSI-X / MSI, no routable INTx) the
   probe keeps going in Linux's 2 s polling mode instead of failing
   `-ENOSPC`. MSI-X affinity masks are hints only, as in Linux; every
-  vector starts on the probing CPU and moves only through
-  `irq_set_affinity` (there is no `/proc/irq` to drive it from user
-  space). INTx is a masked oneshot line on both architectures (x86_64:
-  the `_PRT` walk of `acpi_pci_irq_lookup`; aarch64: `of_irq_parse_raw`
-  through every `interrupt-map` nexus), so a GSI / SPI another owner
-  already routes is not shared and the probe polls instead.
+  vector starts on the probing CPU and moves through `irq_set_affinity`
+  (`/proc/irq/<n>/smp_affinity`). Built in, INTx is Linux's
+  `request_irq(.., aq_vec_isr_legacy, IRQF_SHARED)`: a shared GSI / SPI
+  descriptor (`narf_interrupts::shared_intx`; x86_64: the `_PRT` walk of
+  `acpi_pci_irq_lookup`, aarch64: `of_irq_parse_pci`), whose hard-IRQ action
+  reads the cause register and masks the vector at the chip; the NAPI poll
+  runs in the vector's task. The module build keeps the kernel's exclusive
+  oneshot line (the KABI has no shared INTx), so there a GSI / SPI another
+  owner routes is not shared and the probe polls instead.
 - PCI power management goes through the PCI core (`narf_bus::wakeup`,
   `narf_power::pci_pm` with the ACPI platform of `narf_power::pci_acpi`):
   WoL arms the endpoint's PME and, when the firmware has a wake-capable
   companion on the path, its `_PRW` GPE, `_DSW` and wake power resources;
   `aq_pci_shutdown`'s `pci_wake_from_d3` before power-off leaves that GPE
-  in the S5 wake mask. The rings are allocated against the function's DMA
-  device.
+  in the S5 wake mask. The rings, the RX data pages, the TX pool buffers and
+  the copies of lent TX frames are allocated against the function's DMA
+  device (`dma_alloc_coherent`: its coherent mask, its pool when it is not
+  coherent); RX pages stay coherent instead of streaming-mapped.
 - TX maps the frames the stack builds in place: each `netdev_queue` has a
-  zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, one per
-  worst-case frame its ring holds (`txds / 33`), registered when a
-  registered device's queues start. TCP segments, UDP datagrams and the
+  zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, registered when a
+  registered device's queues start with `AQ_TX_POOL_INITIAL` (8) buffers and
+  grown by the stack when it runs dry (`narf_net::txq::tx_pool_grow`) up to one
+  per worst-case frame its ring holds (`txds / 33`). TCP segments, UDP datagrams and the
   qdisc's copies are built in them and `aq_nic_map_skb` maps them where they
   lie; the clean returns the buffer to the ring's pool. A frame a sender
   lends (`try_xmit_copy`) is copied into a pool buffer, or into a coherent
@@ -83,8 +89,15 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   clean loop on the `xdp_buff` in place (head window with headroom, frags of a
   chained frame for a frags-capable program); XDP_TX maps the RX pages on the
   same-index TX ring (no copy), a redirect queues for `xdp_do_flush` after the
-  NIC lock. Rings keep the program they were allocated with. Vectors and the
-  PTP ring are NAPI instances: the ISR schedules, a poll task polls.
+  NIC lock as an owned `xdp_frame` over the RX pages (no copy; the target
+  returns it), and an `xdp_frame` another device hands over is mapped in place
+  (`aq_xdp_xmit_frames`; a lent one is still copied). Rings keep the program
+  they were allocated with. Vectors and the
+  PTP ring are NAPI instances: the ISR schedules, a poll task polls — a
+  vector's pinned to the CPU its interrupt is steered to (`aq_ring_param.cpu`),
+  ahead of that CPU's tasks, with a normal-class deferral task as `ksoftirqd`;
+  `napi_disable` waits for a pass in flight (outside the NIC lock), and a pass
+  delivers its frames before the refill, as Linux's clean does.
 - The interface registers down; `aq_ndev_open` / `aq_ndev_close` run on
   admin up / down from the driver's admin worker (NARF's open/stop hook
   must not block its caller), not synchronously in `dev_open`.
@@ -105,11 +118,14 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   - Its datapath is the built-in one over the netdev datapath exports (`src/os/module/data*.rs`):
     per-queue TX queues behind the stack's `pfifo_fast` (busy frames handed back for requeue), owned
     frames built in kernel zero-copy pools and mapped in place by `aq_nic_map_skb`, `skb->priority`
-    and `skb_tx_timestamp` with each frame, the `Interface` registry adapter with per-queue RX rings
-    (attached on the next poller pass), and native XDP run on the RX pages in place.
+    and `skb_tx_timestamp` with each frame, the driver's own `try_xmit_copy` with the sender's byte
+    charge, the `Interface` registry adapter with per-queue RX rings (attached before the next
+    receive pass, the consumer copy handed over without a second copy), and native XDP run on the
+    RX pages in place.
   - Its control plane crosses as op channels (`src/os/module/ctl*.rs` over `modules/src/kabi_ctl.rs`,
     `kabi_ptp.rs`, `kabi_macsec.rs`): ethtool (every `aq_ethtool_ops` member), `ETHTOOL_GDRVINFO`,
     the hwmon temperatures, the PHC (`aq_ptp`'s clock, pins and EXTTS events) and the MACsec offload
-    on the live SecY. `aq_pci_shutdown`, the Devicetree MAC, the routed INTx line (as a oneshot
-    line) and `readq` reach the kernel through the PCI platform exports.
+    on the live SecY (SAs compared by object). `aq_pci_shutdown`, `aq_pci_remove` on a kernel
+    unbind, the Devicetree MAC (with the nvmem `mac-address` cell), the routed INTx line (as a
+    oneshot line, with `set_wake`) and `readq` reach the kernel through the PCI platform exports.
 - Firmware lives in the device's flash; nothing is loaded.

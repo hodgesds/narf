@@ -1627,6 +1627,52 @@ kernel_abi! {
         crate::kabi_data_rx::ring_rx(owner, dev, ifindex, ring, bytes, queue as u16, meta)
     }
 
+    /// [`narf_netif_ring_rx`] without the copy: the module's coherent buffer
+    /// `dma` (a `narf_dma_alloc_mapped` handle of DMA device `dma_dev`)
+    /// becomes the consumer's frame, payload `offset..offset + len`. `0`
+    /// and `-ENOBUFS` (ring full) took the buffer — the module must not use
+    /// or free it again; any other result left it the module's.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_ring_rx_dma(
+        dev: u64,
+        ifindex: u32,
+        ring: u32,
+        dma_dev: u64,
+        dma: u64,
+        offset: u32,
+        len: u32,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32 {
+        if len == 0 || len > u32::from(u16::MAX) || queue > u32::from(u16::MAX) {
+            return -22;
+        }
+        let meta = match crate::kabi_net::rx_meta(vlan, csum, hash, hash_type, timestamp_ns) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::ring_rx_dma(
+            owner,
+            dev,
+            ifindex,
+            ring,
+            dma_dev,
+            dma,
+            offset,
+            len,
+            queue as u16,
+            meta,
+        )
+    }
+
     /// Register (`callback` non-zero) or withdraw the interface's `ndo_bpf`
     /// / `ndo_xdp_xmit`: `extern "C" fn(dev, op, a, b, c) -> i64`
     /// (`kabi_data_xdp::ModuleXdpFn`) with `xdp_features`
@@ -1660,9 +1706,10 @@ kernel_abi! {
     /// `bpf_prog_run_xdp` over the module's buffer: `hard` .. `hard_len` is
     /// `data_hard_start` .. `frame_sz`, `rec` the `rec_len`-word in/out
     /// record (`data`, `data_end`, `queue_index`, frags flag and
-    /// `frag_size`, `nr_frags`, then address / length / size per frag).
-    /// Returns the verdict (`kabi_data_xdp::ACT_*`, target in bits 32..63)
-    /// or `-EINVAL`.
+    /// `frag_size`, `nr_frags`, `data_meta` — `data + 1` without metadata
+    /// room — then address / length / size per frag; see
+    /// `kabi_data_xdp::RUN_HDR_WORDS`). Returns the verdict
+    /// (`kabi_data_xdp::ACT_*`, target in bits 32..63) or `-EINVAL`.
     ///
     /// # Safety
     /// `hard`, `rec` and every frag address name writable, non-overlapping
@@ -3444,6 +3491,49 @@ kernel_abi! {
         crate::kabi_ctl::pci_register_shutdown(owner, dev, callback, cookie)
     }
 
+    /// `pci_driver.remove` for the module's function: `callback(cookie)`
+    /// runs in the module's domain when the function is unbound while the
+    /// module stays loaded (Linux `pci_device_remove`: hot removal), before
+    /// its device context goes. A second call replaces it.
+    ///
+    /// # Safety
+    /// `callback` is an `extern "C" fn(u64) -> i32` that stays mapped
+    /// until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::ModuleRemoveFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::pci_register_remove(owner, dev, callback, cookie)
+    }
+
+    /// `of_get_mac_address_nvmem` for the function's Devicetree node: the
+    /// node's `mac-address` NVMEM cell, 6 bytes into `out`. `-ENODEV`
+    /// without a Devicetree or node, `-ENOENT` without the cell,
+    /// `-EPROBE_DEFER` for a provider the kernel does not register,
+    /// `-EINVAL` for a cell that is no valid unicast address.
+    ///
+    /// # Safety
+    /// `out` names 6 writable bytes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_of_mac_nvmem(dev: u64, out: *mut u8) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::pci_of_mac_nvmem(owner, dev) {
+            Ok(mac) => {
+                // SAFETY: non-null (checked); the module promises 6 bytes.
+                unsafe { core::ptr::copy_nonoverlapping(mac.as_ptr(), out, 6) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
     /// The properties of the function's Devicetree node into `out`
     /// (records: `u32` name length, `u32` value length, name, value);
     /// the length in `out_len`. `-ENODEV` without a Devicetree or node,
@@ -3553,6 +3643,18 @@ kernel_abi! {
     fn narf_pci_intx_unmask(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ctl::intx_unmask(owner, dev)
+    }
+
+    /// `enable_irq_wake` / `disable_irq_wake` (`on` 1 / 0) for the bound
+    /// INTx line. `-ENOENT` without one, `-ENXIO` when the interrupt
+    /// controller cannot route a wake.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_set_wake(dev: u64, on: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::intx_set_wake(owner, dev, on != 0)
     }
 
     /// Release the bound INTx line (masked, handler removed, vector freed).
@@ -3725,14 +3827,24 @@ kernel_abi! {
     }
 
     /// `sa->next_pn = pn` on the live SA of `handle`'s SecY: `rx` 1 the RX
-    /// SA `an` of channel `sci`, 0 the TX SA `an`. `-ENOENT` for none.
+    /// SA `an` of channel `sci`, 0 the TX SA `an`, which must still be the
+    /// SA object `sa_id` names (the view's `CSa::sa_id`). `-ENOENT` for
+    /// none.
     ///
     /// # Safety
     /// The caller must use its module execution context.
     requires narf_capabilities::CapKind::NetIface;
-    fn narf_macsec_sa_set_next_pn(dev: u64, handle: u64, rx: u32, sci: u64, an: u32, pn: u64) -> i32 {
+    fn narf_macsec_sa_set_next_pn(
+        dev: u64,
+        handle: u64,
+        rx: u32,
+        sci: u64,
+        an: u32,
+        pn: u64,
+        sa_id: u64,
+    ) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
-        crate::kabi_macsec::sa_set_next_pn(owner, dev, handle, rx != 0, sci, an, pn)
+        crate::kabi_macsec::sa_set_next_pn(owner, dev, handle, rx != 0, sci, an, pn, sa_id)
     }
 
     /// `macsec_pn_wrapped(secy, tx_sa)` for TX SA `an` of `handle`'s SecY.

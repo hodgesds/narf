@@ -760,6 +760,9 @@ fn one(
             if b != current {
                 put(&mut b, 0, cmd + 1);
                 execute(name, &mut b)?;
+                // `ethnl_default_set_doit`: a set that changed something
+                // notifies `ops->set_ntf_cmd`.
+                ethtool_notify(name, command + 1);
             }
         } else {
             for &(kind, offset, width) in fields {
@@ -816,6 +819,9 @@ fn one(
                     }
                 }
                 let mut b = wire(name, 0x4c)?;
+                // `netif_get_link_ksettings`' `ksettings->lanes` and the
+                // driver's `cap_link_lanes_supported`.
+                let (cur_lanes, lanes_cap) = link_lanes(name)?;
                 if set {
                     // `ethnl_update_linkmodes`. The device reports
                     // MASTER_SLAVE_CFG_UNSUPPORTED (NARF models no
@@ -830,15 +836,24 @@ fn one(
                         b[11] = v;
                     }
                     let autoneg = b[11] != 0;
-                    // No NARF driver sets `cap_link_lanes_supported`:
-                    // LANES with autoneg off is -EOPNOTSUPP; with autoneg
-                    // on it changes `ksettings->lanes` (0 = not reported),
-                    // which `set_link_ksettings` does not carry.
-                    let lanes_mod = match lanes {
-                        Some(_) if !autoneg => return Err(95),
-                        Some(_) => true,
-                        None => false,
-                    };
+                    // LANES with autoneg off needs
+                    // `cap_link_lanes_supported` (-EOPNOTSUPP); without
+                    // LANES, autoneg off clears a reported lane count.
+                    // Then `ethnl_update_u32(&ksettings->lanes, ..)`.
+                    let mut new_lanes = cur_lanes;
+                    let mut lanes_mod = false;
+                    match lanes {
+                        Some(_) if !autoneg && !lanes_cap => return Err(95),
+                        Some(l) => {
+                            lanes_mod = l != new_lanes;
+                            new_lanes = l;
+                        }
+                        None if !autoneg && new_lanes != 0 => {
+                            new_lanes = 0;
+                            lanes_mod = true;
+                        }
+                        None => {}
+                    }
                     if let Some(p) = attrs[3] {
                         let (v, m) = parse_bitset(p, global_strings(9).unwrap())?;
                         let old = link_mask_get(&b, LINK_ADVERTISING_AT);
@@ -865,12 +880,20 @@ fn one(
                     // (`!mod`), no `set_link_ksettings`.
                     if b != current || lanes_mod {
                         put(&mut b, 0, 0x4d);
-                        execute(name, &mut b)?;
+                        set_link_ksettings_netlink(name, &b, new_lanes)?;
+                        ethtool_notify(name, ETHTOOL_MSG_LINKMODES_NTF);
                     }
                 } else {
                     push_nla(&mut out, 2, &[b[11]]);
                     push_nla(&mut out, 5, &b[4..8]);
                     push_nla(&mut out, 6, &[b[8]]);
+                    // `linkmodes_fill_reply`: LANES when nonzero, which
+                    // `linkmodes_prepare_data` keeps only for a driver with
+                    // `cap_link_lanes_supported`.
+                    let lanes = if lanes_cap { cur_lanes } else { 0 };
+                    if lanes != 0 {
+                        push_nla(&mut out, 9, &lanes.to_ne_bytes());
+                    }
                     let supported = link_mask_get(&b, LINK_SUPPORTED_AT);
                     let adv = link_mask_get(&b, LINK_ADVERTISING_AT);
                     let peer = link_mask_get(&b, LINK_LP_ADVERTISING_AT);
@@ -949,6 +972,8 @@ fn one(
                     if changed {
                         put(&mut b, 0, cmd + 1);
                         execute(name, &mut b)?;
+                        // DEBUG_NTF 8, WOL_NTF 10, PRIVFLAGS_NTF 15.
+                        ethtool_notify(name, if command == 14 { 15 } else { command });
                     }
                 } else {
                     bitset(
@@ -1111,6 +1136,7 @@ fn coalesce(
     let mask = nic::with_control(name, |d| Ok(d.coalesce_supported()))?
         .unwrap_or(nic::ETHTOOL_COALESCE_USECS);
     let mut b = wire(name, 0x0e)?;
+    let current = b.clone();
     let width = |k: usize| if matches!(k, 11 | 12) { 1 } else { 4 };
     for k in 2..=COALESCE_LAST_ATTR {
         let offset = 4 + (k - 2) * 4;
@@ -1131,9 +1157,12 @@ fn coalesce(
             push_nla(out, k as u16, &v[..width(k)]);
         }
     }
-    if command == 20 {
+    // `__ethnl_set_coalesce`: nothing changed (`!mod && !mod_mode`), no
+    // driver call and no notification.
+    if command == 20 && b != current {
         put(&mut b, 0, 0x0f);
         execute(name, &mut b)?;
+        ethtool_notify(name, ETHTOOL_MSG_COALESCE_NTF);
     }
     Ok(())
 }
@@ -1225,4 +1254,262 @@ fn strsets(
         command: 1,
         attrs: out,
     }])
+}
+
+/// `ETHNL_MCGRP_MONITOR`, the family's "monitor" multicast group (NARF's
+/// generic-netlink group numbering).
+pub(crate) const ETHNL_MCGRP_MONITOR: u32 = 50;
+
+/// The `ETHTOOL_MSG_*_NTF` kernel message ids (`ethtool_netlink_generated.h`).
+pub const ETHTOOL_MSG_LINKINFO_NTF: u8 = 3;
+pub const ETHTOOL_MSG_LINKMODES_NTF: u8 = 5;
+pub const ETHTOOL_MSG_DEBUG_NTF: u8 = 8;
+pub const ETHTOOL_MSG_WOL_NTF: u8 = 10;
+pub const ETHTOOL_MSG_FEATURES_NTF: u8 = 13;
+pub const ETHTOOL_MSG_PRIVFLAGS_NTF: u8 = 15;
+pub const ETHTOOL_MSG_RINGS_NTF: u8 = 17;
+pub const ETHTOOL_MSG_CHANNELS_NTF: u8 = 19;
+pub const ETHTOOL_MSG_COALESCE_NTF: u8 = 21;
+pub const ETHTOOL_MSG_PAUSE_NTF: u8 = 23;
+pub const ETHTOOL_MSG_EEE_NTF: u8 = 25;
+pub const ETHTOOL_MSG_MM_NTF: u8 = 43;
+
+/// `ethnl_default_notify_ops`: the GET request whose reply data a
+/// notification carries.
+fn notify_get(cmd: u8) -> Option<u8> {
+    Some(match cmd {
+        ETHTOOL_MSG_LINKINFO_NTF => 2,
+        ETHTOOL_MSG_LINKMODES_NTF => 4,
+        ETHTOOL_MSG_DEBUG_NTF => 7,
+        ETHTOOL_MSG_WOL_NTF => 9,
+        ETHTOOL_MSG_FEATURES_NTF => 11,
+        ETHTOOL_MSG_PRIVFLAGS_NTF => 13,
+        ETHTOOL_MSG_RINGS_NTF => 15,
+        ETHTOOL_MSG_CHANNELS_NTF => 17,
+        ETHTOOL_MSG_COALESCE_NTF => 19,
+        ETHTOOL_MSG_PAUSE_NTF => 21,
+        ETHTOOL_MSG_EEE_NTF => 23,
+        _ => return None,
+    })
+}
+
+/// Linux `ethtool_notify(dev, cmd)` → `ethnl_default_notify`: the reply of
+/// `cmd`'s GET request for device `name` (`ETHTOOL_FLAG_COMPACT_BITSETS`,
+/// the device header), sent as `cmd` to the "monitor" group of the device's
+/// namespace (`ethnl_multicast`). A notification whose data cannot be
+/// prepared is not sent (`err_rep`); an unknown `cmd` is Linux's "notification
+/// %u not implemented" WARN and nothing else.
+pub fn ethtool_notify(name: &str, cmd: u8) {
+    let Some(dev) = crate::iface::lookup(name) else {
+        return;
+    };
+    let attrs = if cmd == ETHTOOL_MSG_MM_NTF {
+        match nic::with_control(name, |d| d.preemption()) {
+            Ok((cfg, status)) => super::encode_mm_reply(dev.ifindex, name, cfg, status, None).attrs,
+            Err(_) => return,
+        }
+    } else {
+        let Some(get) = notify_get(cmd) else {
+            return;
+        };
+        let context = RequestContext {
+            net_ns_id: dev.net_ns_id,
+            capable: true,
+            ..RequestContext::default()
+        };
+        match one(get, &[None; 32], name, dev.ifindex, 1, context) {
+            Ok(mut replies) if !replies.is_empty() => replies.swap_remove(0).attrs,
+            _ => return,
+        }
+    };
+    crate::netlink_generic::publish_event(
+        super::GENL_ID_ETHTOOL,
+        ETHNL_MCGRP_MONITOR,
+        dev.net_ns_id,
+        GenlReply {
+            command: cmd,
+            attrs,
+        },
+    );
+}
+
+/// `ethnl_netdev_event`: NETDEV_FEAT_CHANGE → `ETHTOOL_MSG_FEATURES_NTF`
+/// (`ethnl_notify_features`).
+fn ethnl_netdev_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    if event == crate::netdev_notifier::NETDEV_FEAT_CHANGE {
+        ethtool_notify(&info.dev.name, ETHTOOL_MSG_FEATURES_NTF);
+    }
+    crate::netdev_notifier::NOTIFY_DONE
+}
+
+/// `ethnl_netdev_notifier`.
+pub(super) static ETHNL_NETDEV_NOTIFIER: crate::netdev_notifier::NotifierBlock =
+    crate::netdev_notifier::NotifierBlock {
+        notifier_call: ethnl_netdev_event,
+        priority: 0,
+    };
+
+/// Linux `dev_ethtool`'s change notifications for an `SIOCETHTOOL` set
+/// (`ethtool_set_*` in `net/ethtool/ioctl.c`), by ioctl command.
+pub(super) fn ioctl_notifications(cmd: u32) -> &'static [u8] {
+    match cmd {
+        // ETHTOOL_SSET, ETHTOOL_SLINKSETTINGS.
+        0x02 | 0x4d => &[ETHTOOL_MSG_LINKINFO_NTF, ETHTOOL_MSG_LINKMODES_NTF],
+        0x06 => &[ETHTOOL_MSG_WOL_NTF],
+        0x08 => &[ETHTOOL_MSG_DEBUG_NTF],
+        0x0f => &[ETHTOOL_MSG_COALESCE_NTF],
+        0x11 => &[ETHTOOL_MSG_RINGS_NTF],
+        0x13 => &[ETHTOOL_MSG_PAUSE_NTF],
+        0x28 => &[ETHTOOL_MSG_PRIVFLAGS_NTF],
+        0x3d => &[ETHTOOL_MSG_CHANNELS_NTF],
+        0x45 => &[ETHTOOL_MSG_EEE_NTF],
+        _ => &[],
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod notify_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    const NAME: &str = "ethntf0";
+    static CAPTURE: AtomicBool = AtomicBool::new(false);
+    /// `(namespace, group, genl command)` of captured ethtool messages.
+    static EVENTS: IrqSafeSpinLock<Vec<(u64, u32, u8)>> = IrqSafeSpinLock::new(Vec::new());
+    fn sink(ns: u64, group: u32, msg: &[u8]) {
+        let ours = msg.len() > 20
+            && u16::from_ne_bytes([msg[4], msg[5]]) == crate::ethtool::GENL_ID_ETHTOOL
+            && msg.windows(NAME.len()).any(|w| w == NAME.as_bytes());
+        if CAPTURE.load(Ordering::Acquire) && ours {
+            EVENTS.lock().push((ns, group, msg[16]));
+        }
+    }
+    fn take() -> Vec<(u64, u32, u8)> {
+        core::mem::take(&mut *EVENTS.lock())
+    }
+
+    /// Rings `(rx, tx)` and WoL options of a test device.
+    #[derive(Debug)]
+    struct Nic(IrqSafeSpinLock<(u32, u32, u32)>);
+    impl crate::iface::DeviceControl for Nic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn nic::NicControl> {
+            Some(self)
+        }
+    }
+    impl nic::NicControl for Nic {
+        fn ringparam(&self) -> nic::Result<nic::RingParamInfo> {
+            let (rx, tx, _) = *self.0.lock();
+            Ok(nic::RingParamInfo {
+                rx_max_pending: 4096,
+                tx_max_pending: 4096,
+                rx_pending: rx,
+                tx_pending: tx,
+                ..Default::default()
+            })
+        }
+        fn set_ringparam(&self, ring: nic::RingParam) -> nic::Result<()> {
+            let mut g = self.0.lock();
+            g.0 = ring.rx_pending;
+            g.1 = ring.tx_pending;
+            Ok(())
+        }
+        fn wol(&self) -> nic::Result<nic::WolInfo> {
+            Ok(nic::WolInfo {
+                supported: 0x20,
+                wolopts: self.0.lock().2,
+                sopass: [0; 6],
+            })
+        }
+        fn set_wol(&self, wol: nic::WolInfo) -> nic::Result<()> {
+            self.0.lock().2 = wol.wolopts;
+            Ok(())
+        }
+    }
+    fn send(_: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
+        Ok(())
+    }
+
+    /// Linux `ethtool_notify`: the GET reply data as `ETHTOOL_MSG_*_NTF` on
+    /// the "monitor" group of the device's namespace, after an ioctl set
+    /// (`ethtool_set_ringparam`; `ethtool_set_wol` only when it changes
+    /// something), a netlink set that changed something
+    /// (`ethnl_default_set_doit`), and NETDEV_FEAT_CHANGE
+    /// (`ethnl_notify_features`).
+    fn smoke_ethtool_change_notifications() -> TestResult {
+        crate::ethtool::ensure_genl_registered();
+        let previous = crate::netlink_generic::install_event_sink(sink);
+        let name = crate::iface::register(NAME, [2, 0x45, 0x4e, 0, 0, 1], send);
+        crate::iface::set_device_control(
+            &name,
+            alloc::sync::Arc::new(Nic(IrqSafeSpinLock::new((256, 256, 0)))),
+        );
+        take();
+        CAPTURE.store(true, Ordering::Release);
+        let result = (|| {
+            let mut ring = alloc::vec![0u8; 36];
+            put(&mut ring, 0, 0x11);
+            put(&mut ring, 20, 1024);
+            put(&mut ring, 32, 512);
+            crate::ethtool::dev_ethtool(&name, &mut ring).map_err(|_| "SRINGPARAM")?;
+            if take() != [(0, ETHNL_MCGRP_MONITOR, ETHTOOL_MSG_RINGS_NTF)] {
+                return Err("SRINGPARAM did not send RINGS_NTF on the monitor group");
+            }
+            let mut wol = alloc::vec![0u8; 20];
+            put(&mut wol, 0, 0x06);
+            crate::ethtool::dev_ethtool(&name, &mut wol).map_err(|_| "SWOL same")?;
+            if !take().is_empty() {
+                return Err("an unchanged SWOL notified");
+            }
+            put(&mut wol, 0, 0x06);
+            put(&mut wol, 8, 0x20);
+            crate::ethtool::dev_ethtool(&name, &mut wol).map_err(|_| "SWOL")?;
+            if take() != [(0, ETHNL_MCGRP_MONITOR, ETHTOOL_MSG_WOL_NTF)] {
+                return Err("a changing SWOL did not send WOL_NTF");
+            }
+            // RINGS_SET over netlink: the same RX count is no change.
+            let rings_set = |rx: u32| {
+                let mut hdr = Vec::new();
+                let mut n = Vec::from(NAME.as_bytes());
+                n.push(0);
+                push_nla(&mut hdr, 2, &n);
+                let mut raw = Vec::new();
+                push_nla(&mut raw, 1 | NLA_F_NESTED, &hdr);
+                push_nla(&mut raw, 6, &rx.to_ne_bytes());
+                let context = RequestContext {
+                    capable: true,
+                    ..RequestContext::default()
+                };
+                handle(16, &raw, false, context)
+            };
+            rings_set(1024).map_err(|_| "RINGS_SET same")?;
+            if !take().is_empty() {
+                return Err("an unchanged RINGS_SET notified");
+            }
+            rings_set(2048).map_err(|_| "RINGS_SET")?;
+            if take() != [(0, ETHNL_MCGRP_MONITOR, ETHTOOL_MSG_RINGS_NTF)] {
+                return Err("a changing RINGS_SET did not send RINGS_NTF");
+            }
+            crate::iface::set_hw_features(&name, 1 << 39, 1 << 39);
+            if take() != [(0, ETHNL_MCGRP_MONITOR, ETHTOOL_MSG_FEATURES_NTF)] {
+                return Err("NETDEV_FEAT_CHANGE did not send FEATURES_NTF");
+            }
+            Ok(())
+        })();
+        CAPTURE.store(false, Ordering::Release);
+        if let Some(previous) = previous {
+            crate::netlink_generic::install_event_sink(previous);
+        }
+        crate::iface::unregister(&name);
+        take();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_change_notifications);
 }

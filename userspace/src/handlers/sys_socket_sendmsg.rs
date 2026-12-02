@@ -290,16 +290,47 @@ pub(super) fn sendmsg_on_socket(
         }
         sock.stash_send_txtime(txtime);
     }
+    // `__sock_cmsg_send`: `SO_TIMESTAMPING` replaces the send's record flags;
+    // `SCM_TS_OPT_ID` needs `SOF_TIMESTAMPING_OPT_ID` and a non-TCP socket.
+    let ts_cmsg = ancillary.tsflags.is_some() || ancillary.ts_opt_id.is_some();
+    if ts_cmsg {
+        if let Some(key) = ancillary.ts_opt_id {
+            if sock.check_ts_opt_id(key).is_err() {
+                if udp_cmsg {
+                    let _ = sock.take_send_udp_gso();
+                }
+                if ancillary.txtime.is_some() {
+                    let _ = sock.take_send_txtime();
+                }
+                return SendMsgResult::Error(EINVAL);
+            }
+        }
+        sock.stash_send_tscmsg(crate::socket::SendTsCmsg {
+            tsflags: ancillary.tsflags,
+            ts_opt_id: ancillary.ts_opt_id,
+        });
+    }
+    // `sockc.priority` for this send (`ipc.sockc` / `sockcm_init` then
+    // `sock_cmsg_send`): the stack's paths take it, the rest is cleared.
+    if let Some(priority) = ancillary.priority {
+        sock.stash_send_priority(priority);
+    }
     let result = sock.dispatch_op(crate::socket::SocketOp::Send {
         buf: &total,
         flags,
         addr: dest,
     });
+    if ancillary.priority.is_some() {
+        let _ = sock.take_send_priority();
+    }
     if udp_cmsg {
         let _ = sock.take_send_udp_gso();
     }
     if ancillary.txtime.is_some() {
         let _ = sock.take_send_txtime();
+    }
+    if ts_cmsg {
+        let _ = sock.take_send_tscmsg();
     }
     match result {
         crate::socket::SocketOpResult::Ok(n) => SendMsgResult::Sent {

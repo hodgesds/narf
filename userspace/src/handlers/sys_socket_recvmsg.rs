@@ -120,6 +120,8 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 let _ = sock.take_netlink_user_recv_cred();
                 let _ = sock.netlink_pktinfo();
                 let _ = sock.take_packet_recv_ancillary();
+                let _ = sock.take_inet_err_ancillary();
+                let _ = sock.take_tcp_recv_tstamp();
                 ctx.set_return(errno_ret(errno));
             };
             // Scatter into iovec destinations under SMAP bracket.
@@ -172,11 +174,8 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                     write_user_u32(msg_ptr + 48, 0x8); // MSG_CTRUNC
                 }
             } else if sock.domain == crate::socket::AF_PACKET {
-                let ancillary_truncated = install_packet_ancillary(
-                    msg_ptr,
-                    sock.take_packet_recv_ancillary(),
-                    sock.rcv_timestamp_mode(),
-                );
+                let ancillary_truncated =
+                    install_packet_ancillary(msg_ptr, &sock, sock.take_packet_recv_ancillary());
                 let report_flags = if ancillary_truncated { 0x8 } else { 0 }
                     | (flags & crate::socket::MSG_ERRQUEUE);
                 if report_flags != 0 {
@@ -216,29 +215,59 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                     // buffer: both installers write `msg_controllen`, so
                     // running the receive-cmsg one first left a 0-byte
                     // buffer and the IP_RECVERR record was always dropped.
-                    if let Some(ext) = sock.take_inet_err_ancillary() {
-                        errqueue = true;
-                        install_ipv4_errqueue(msg_ptr, ext)
-                    } else {
-                        install_ipv4_ancillary(
-                            msg_ptr,
-                            rx,
-                            sock.inet4_cmsg_options(),
-                            sock.udp_gro_enabled(),
-                            sock.rcv_timestamp_mode(),
-                        )
+                    match sock.take_inet_err_ancillary() {
+                        Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
+                            errqueue = true;
+                            install_ipv4_errqueue(msg_ptr, ext)
+                        }
+                        // `ip_recv_error` for a timestamp report.
+                        Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
+                            errqueue = true;
+                            let opts = sock.inet4_cmsg_options();
+                            let records = sock.ip_recv_error_tstamp_cmsgs(&skb, |rx, out| {
+                                push_ip_cmsgs(out, rx, opts)
+                            });
+                            put_cmsgs(msg_ptr, &records)
+                        }
+                        None => match sock.take_tcp_recv_tstamp() {
+                            // `tcp_recvmsg` → `tcp_recv_timestamp`.
+                            Some(records) => put_cmsgs(msg_ptr, &records),
+                            None => install_ipv4_ancillary(
+                                msg_ptr,
+                                &sock,
+                                rx,
+                                sock.inet4_cmsg_options(),
+                                sock.udp_gro_enabled(),
+                            ),
+                        },
                     }
                 } else if sock.domain == crate::socket::AF_INET6 {
-                    let (pktinfo, hoplimit, tclass) = sock.inet6_ancillary_options();
-                    install_ipv6_ancillary(
-                        msg_ptr,
-                        sock.take_inet6_recv_ancillary(),
-                        pktinfo,
-                        hoplimit,
-                        tclass,
-                        sock.udp_gro_enabled(),
-                        sock.rcv_timestamp_mode(),
-                    )
+                    match sock.take_inet_err_ancillary() {
+                        Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
+                            errqueue = true;
+                            install_ipv4_errqueue(msg_ptr, ext)
+                        }
+                        // `ipv6_recv_error` for a timestamp report.
+                        Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
+                            errqueue = true;
+                            put_cmsgs(msg_ptr, &sock.ipv6_recv_error_tstamp_cmsgs(&skb))
+                        }
+                        None => match sock.take_tcp_recv_tstamp() {
+                            Some(records) => put_cmsgs(msg_ptr, &records),
+                            None => {
+                                let (pktinfo, hoplimit, tclass) = sock.inet6_ancillary_options();
+                                install_ipv6_ancillary(
+                                    msg_ptr,
+                                    &sock,
+                                    sock.take_inet6_recv_ancillary(),
+                                    pktinfo,
+                                    hoplimit,
+                                    tclass,
+                                    sock.udp_gro_enabled(),
+                                )
+                            }
+                        },
+                    }
                 } else {
                     install_recv_ancillary(msg_ptr, recv_fds, cred, flags & MSG_CMSG_CLOEXEC != 0)
                 };

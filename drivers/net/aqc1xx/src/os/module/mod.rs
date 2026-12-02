@@ -49,6 +49,11 @@ pub(crate) mod net_rss;
 /// (kernel-free) source.
 #[path = "../../../../../../net/src/bypass/xdp_buff.rs"]
 pub(crate) mod net_xdp_buff;
+/// `narf_net::bypass::xdp_frame` (the owned `xdp_frame`), compiled from the
+/// kernel's own (kernel-free) source; it names its sibling `xdp_buff`.
+#[path = "../../../../../../net/src/bypass/xdp_frame.rs"]
+pub(crate) mod net_xdp_frame;
+pub(crate) use net_xdp_buff as xdp_buff;
 mod sched;
 
 pub(crate) use bus::{

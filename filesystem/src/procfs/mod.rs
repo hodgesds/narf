@@ -77,6 +77,7 @@ pub use x86_cpuinfo::record_current_cpu_info;
 
 pub mod aggregate;
 pub mod bus;
+pub mod irq;
 pub mod kallsyms;
 pub mod mem;
 pub use mem::{install_proc_mem_hook, ProcMemAccess, ProcMemOpenFn};

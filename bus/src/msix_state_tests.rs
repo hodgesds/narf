@@ -113,7 +113,10 @@ kernel_test_in!("bus/msix", smoke_bus_msix_state_survives_power_loss);
 /// `irq_set_affinity` on an MSI-X vector (x86_64): the chip hook rewrites
 /// the entry's destination to the target CPU's APIC, masking an unmasked
 /// entry around the write (`__pci_write_msi_msg`), and keeps the data
-/// (the vector) and Vector Control.
+/// (the vector) and Vector Control. The vector starts on CPU 63 (never
+/// online here): `assign_vector_locked` leaves a vector whose CPU is
+/// already in the mask alone, so only a move off another CPU reaches the
+/// chip.
 #[cfg(target_arch = "x86_64")]
 fn smoke_bus_msix_set_affinity_rewrites_the_destination() -> TestResult {
     use narf_interrupts::affinity::{irq_get_affinity, irq_set_affinity, set_retarget, Retarget};
@@ -134,7 +137,7 @@ fn smoke_bus_msix_set_affinity_rewrites_the_destination() -> TestResult {
             retarget: msix_retarget,
             cookie: va,
         },
-        0,
+        63,
     );
     let r = irq_set_affinity(v, 1);
     let words = entry.clone();

@@ -406,6 +406,10 @@ where
     /// apply Linux's `xdp_buff` bounds (`net::bypass::xdp_buff`) instead of
     /// the staged buffer's.
     xdp_frags: Option<&'a mut (dyn narf_net::bypass::xdp_buff::XdpFragOps + 'a)>,
+    /// The receiving driver's `xdp_metadata_ops` answers for the frame
+    /// ([`Vm::with_xdp_meta`]), which the `bpf_xdp_metadata_rx_*` intrinsics
+    /// return; `None` is a driver without the ops (`-EOPNOTSUPP`).
+    xdp_meta: Option<narf_net::bypass::xdp_buff::XdpRxMeta>,
     /// The live tracing wrapper a typed-probe program reads its declared fields
     /// from, paired with the certified typed-load sites the verifier proved.
     ///
@@ -492,6 +496,7 @@ impl<'a, S: VmStack> Vm<'a, S> {
             map_indices: &[],
             packet_region: None,
             xdp_frags: None,
+            xdp_meta: None,
             typed_probe: None,
             reserve_map: None,
             reserve_len: 0,
@@ -686,99 +691,31 @@ impl<'a, S: VmStack> Vm<'a, S> {
         self.reserve_len = 0;
     }
 
-    /// The staged frame buffer's `[base, base + len)` real-address extent, or
-    /// `None` when no packet region is bound.
-    ///
-    /// The XDP entry path stages the packet into a per-CPU buffer with headroom
-    /// before it and tailroom after, and binds that whole buffer as the packet
-    /// region (see `crate::prog::run_xdp`). The adjust intrinsics move
-    /// `data`/`data_end` within this extent — into the headroom to grow the head,
-    /// into the tailroom to grow the tail — and every access remains confined to
-    /// it by the same runtime bound the read/store paths apply.
-    #[inline]
-    fn packet_extent(&self) -> Option<(u64, u64)> {
-        let region = self.packet_region.as_deref()?;
-        let base = region.as_ptr() as u64;
-        Some((base, base + region.len() as u64))
-    }
-
-    /// `bpf_xdp_adjust_head(ctx, delta)`: move `data` (`ctx[0]`) by `delta`.
-    ///
-    /// `delta > 0` shrinks from the front (`data += delta`); `delta < 0` grows,
-    /// prepending headroom (`data -= |delta|`). The new `data` must stay within
-    /// the staged buffer and at or below `data_end`. Returns `0` on success, or
-    /// `-ENOMEM` (`-12`) when there is no room — in which case `data` is left
-    /// unmoved, so the operation is fail-closed. The verifier drops every proven
-    /// packet bound at the call, so the program must re-compare `data < data_end`
-    /// before its next packet access; that re-read sees the value written here.
-    fn xdp_adjust_head(&mut self, delta: i32) -> u64 {
-        let Some((buf_start, buf_end)) = self.packet_extent() else {
-            return (-12i64) as u64;
-        };
-        let data = self.ctx[0];
-        let data_end = self.ctx[1];
-        // `delta` is a byte count; apply it as a signed offset on `data`.
-        // `checked_add_signed` catches a wrap the bounds test below would
-        // otherwise have to reason about.
-        let Some(new_data) = data.checked_add_signed(i64::from(delta)) else {
-            return (-12i64) as u64;
-        };
-        if new_data < buf_start || new_data > buf_end || new_data > data_end {
-            return (-12i64) as u64;
-        }
-        self.ctx[0] = new_data;
-        0
-    }
-
-    /// `bpf_xdp_adjust_tail(ctx, delta)`: move `data_end` (`ctx[1]`) by `delta`.
-    ///
-    /// `delta > 0` grows the tail (appends tailroom); `delta < 0` shrinks
-    /// (`data_end += delta`). The new `data_end` must stay at or above `data` and
-    /// within the staged buffer. Returns `0` on success or `-ENOMEM` (`-12`) with
-    /// `data_end` unmoved. As with the head, the verifier invalidates the packet
-    /// bounds at the call, so the moved end is re-read on the next comparison.
-    fn xdp_adjust_tail(&mut self, delta: i32) -> u64 {
-        let Some((buf_start, buf_end)) = self.packet_extent() else {
-            return (-12i64) as u64;
-        };
-        let data = self.ctx[0];
-        let data_end = self.ctx[1];
-        let Some(new_end) = data_end.checked_add_signed(i64::from(delta)) else {
-            return (-12i64) as u64;
-        };
-        if new_end < buf_start || new_end > buf_end || new_end < data {
-            return (-12i64) as u64;
-        }
-        self.ctx[1] = new_end;
-        0
-    }
-
     /// Dispatch an XDP interpreter intrinsic (`kfuncs::is_xdp_intrinsic`):
     /// R2.. carry its arguments (R1 is the synthetic context pointer).
+    ///
+    /// Every buffer follows Linux's `xdp_buff` helpers
+    /// (`net::bypass::xdp_buff`): a driver's buffer (with its frags), the
+    /// per-CPU staged buffer of the generic path and a bare frame alike, so
+    /// an adjust out of bounds is `-EINVAL` wherever the program runs.
     fn xdp_intrinsic(&mut self, at: u32, id: i32) -> Result<u64, Trap> {
         const EINVAL: i64 = -22;
         let delta = self.regs[2] as i32;
-        if self.xdp_frags.is_none() {
-            // A staged (or bare) frame: NARF's staged-buffer bounds for the
-            // adjust calls, and a linear frame for the accessors.
-            if id == crate::kfuncs::XDP_ADJUST_HEAD_ID {
-                return Ok(self.xdp_adjust_head(delta));
-            }
-            if id == crate::kfuncs::XDP_ADJUST_TAIL_ID {
-                return Ok(self.xdp_adjust_tail(delta));
-            }
+        if crate::kfuncs::is_xdp_metadata(id) {
+            return self.xdp_metadata(at, id);
         }
         let Some(region) = self.packet_region.as_deref_mut() else {
             return Ok(EINVAL as u64);
         };
         let base = region.as_ptr() as u64;
-        let (Some(data), Some(data_end)) = (
+        let (Some(data), Some(data_end), Some(data_meta)) = (
             self.ctx[0].checked_sub(base).map(|v| v as usize),
             self.ctx[1].checked_sub(base).map(|v| v as usize),
+            self.ctx[2].checked_sub(base).map(|v| v as usize),
         ) else {
             return Ok(EINVAL as u64);
         };
-        if data > data_end || data_end > region.len() {
+        if data > data_end || data_end > region.len() || data_meta > data + 1 {
             return Ok(EINVAL as u64);
         }
         let mut none = narf_net::bypass::xdp_buff::NoFrags;
@@ -789,9 +726,17 @@ impl<'a, S: VmStack> Vm<'a, S> {
             };
         use narf_net::bypass::xdp_buff as xb;
         let r: i64 = if id == crate::kfuncs::XDP_ADJUST_HEAD_ID {
-            let mut d = data;
-            let r = xb::xdp_adjust_head(&mut d, data_end, delta);
+            let (mut d, mut m) = (data, data_meta);
+            let r = xb::xdp_adjust_head(region, &mut d, &mut m, data_end, delta);
             self.ctx[0] = base + d as u64;
+            self.ctx[2] = base + m as u64;
+            // The metadata area ends where the packet starts.
+            self.ctx[3] = base + d as u64;
+            i64::from(r)
+        } else if id == crate::kfuncs::XDP_ADJUST_META_ID {
+            let mut m = data_meta;
+            let r = xb::xdp_adjust_meta(&mut m, data, delta);
+            self.ctx[2] = base + m as u64;
             i64::from(r)
         } else if id == crate::kfuncs::XDP_ADJUST_TAIL_ID {
             let mut e = data_end;
@@ -836,6 +781,52 @@ impl<'a, S: VmStack> Vm<'a, S> {
             i64::from(r)
         };
         Ok(r as u64)
+    }
+
+    /// The `bpf_xdp_metadata_rx_*` intrinsics: the driver's answer
+    /// ([`Vm::with_xdp_meta`]) written to the program's stack outputs (R2,
+    /// and R3 for the two-output kfuncs), or `-EOPNOTSUPP` / `-ENODATA` with
+    /// the outputs untouched.
+    fn xdp_metadata(&mut self, at: u32, id: i32) -> Result<u64, Trap> {
+        let meta = self.xdp_meta.unwrap_or_default();
+        let (r2, r3) = (self.regs[2], self.regs[3]);
+        let r = if id == crate::kfuncs::XDP_METADATA_RX_TIMESTAMP_ID {
+            meta.timestamp.get().map(|ts| {
+                [(r2, ts.to_ne_bytes().to_vec())]
+                    .into_iter()
+                    .collect::<alloc::vec::Vec<_>>()
+            })
+        } else if id == crate::kfuncs::XDP_METADATA_RX_HASH_ID {
+            meta.hash.get().map(|(hash, ty)| {
+                alloc::vec![
+                    (r2, hash.to_ne_bytes().to_vec()),
+                    (r3, ty.to_ne_bytes().to_vec()),
+                ]
+            })
+        } else {
+            meta.vlan_tag.get().map(|(proto, tci)| {
+                alloc::vec![
+                    // __be16 vlan_proto.
+                    (r2, proto.to_be_bytes().to_vec()),
+                    (r3, tci.to_ne_bytes().to_vec()),
+                ]
+            })
+        };
+        let outs = match r {
+            Ok(outs) => outs,
+            Err(e) => return Ok(i64::from(e) as u64),
+        };
+        for (addr, bytes) in &outs {
+            let Some((lo, hi)) = self.stack_range(*addr, bytes.len()) else {
+                return Err(Trap::BadAccess {
+                    at,
+                    addr: *addr,
+                    len: bytes.len(),
+                });
+            };
+            self.stack.bytes_mut()[lo..hi].copy_from_slice(bytes);
+        }
+        Ok(0)
     }
 
     /// The address a map handle carries.
@@ -1778,19 +1769,20 @@ impl<'a, S: VmStack> Vm<'a, S> {
             // `SIZED_BY_NEXT` puts the length in the following register. The
             // descriptor validator guarantees that register exists and is a
             // scalar, so `k + 1` is in range.
+            let fixed = arg.flags.fixed_len();
             let len = if arg
                 .flags
                 .contains(narf_bpf_verifier::ArgFlags::SIZED_BY_NEXT)
             {
                 args.get(k + 1).copied().unwrap_or(0)
             } else {
-                // No declared length: the callee reads a fixed-size `T`, and
-                // the narrowest thing we can safely admit is a single byte —
-                // anything more would be asserting a size the descriptor did
-                // not state. `check_mem_arg` currently rejects this shape
-                // outright, so this arm is unreachable today and exists so that
-                // enabling it cannot silently skip the bounds check.
-                1
+                // `&mut MaybeUninit<T>`: `size_of::<T>()`, as the descriptor
+                // states (`ArgFlags::fixed_size`). With no declared length
+                // `check_mem_arg` rejects the shape outright, so the fallback
+                // is unreachable; the narrowest thing to admit is a single
+                // byte, so that reaching it cannot silently skip the bounds
+                // check.
+                fixed.unwrap_or(1)
             };
             let (lo, hi) = self
                 .stack_range(synthetic, usize::try_from(len).unwrap_or(usize::MAX))
@@ -1803,7 +1795,22 @@ impl<'a, S: VmStack> Vm<'a, S> {
             let base = self.stack.bytes_mut().as_mut_ptr();
             // SAFETY: `stack_range` proved `lo..hi` lies inside the frame, so
             // `base.add(lo)` is in bounds of the same allocation.
-            args[k] = unsafe { base.add(lo) } as u64;
+            let real = unsafe { base.add(lo) } as u64;
+            // A fixed-size region becomes a `&mut MaybeUninit<T>`: the
+            // verifier proved the frame offset aligned, and this proves the
+            // address is (the frame's backing bytes have no alignment of
+            // their own).
+            if let Some(n) = fixed {
+                let align = 1u64 << n.trailing_zeros().min(3);
+                if real % align != 0 {
+                    return Err(Trap::BadAccess {
+                        at,
+                        addr: synthetic,
+                        len: usize::try_from(len).unwrap_or(usize::MAX),
+                    });
+                }
+            }
+            args[k] = real;
         }
         let (a0, a1, a2, a3, a4) = (args[0], args[1], args[2], args[3], args[4]);
         self.regs[0] = match entry.shim {
@@ -1850,6 +1857,14 @@ impl<'a> Vm<'a, StackFrame<'a>> {
         frags: &'a mut (dyn narf_net::bypass::xdp_buff::XdpFragOps + 'a),
     ) -> Self {
         self.xdp_frags = Some(frags);
+        self
+    }
+
+    /// The receiving driver's `xdp_metadata_ops` answers for the frame, read
+    /// by the `bpf_xdp_metadata_rx_*` intrinsics.
+    #[must_use]
+    pub fn with_xdp_meta(mut self, meta: Option<narf_net::bypass::xdp_buff::XdpRxMeta>) -> Self {
+        self.xdp_meta = meta;
         self
     }
 }

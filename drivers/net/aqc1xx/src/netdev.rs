@@ -92,8 +92,9 @@ pub struct AqNdevStats {
 
 /// The shared part of `struct net_device`.
 pub struct AqNdev {
-    /// The published `eth%d` name.
-    pub ifname: crate::publish::IfName,
+    /// The published `eth%d` name (shared with `AqNicInner::ifname`, so
+    /// the messages under the NIC lock name the interface).
+    pub ifname: Arc<crate::publish::IfName>,
     /// `netif_carrier_ok`; the lock also serialises publication.
     carrier: IrqSafeSpinLock<bool>,
     /// `netif_running`.
@@ -154,7 +155,7 @@ impl AqNdev {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         Self {
-            ifname: crate::publish::IfName::new(),
+            ifname: Arc::new(crate::publish::IfName::new()),
             carrier: IrqSafeSpinLock::new(false),
             running: AtomicBool::new(false),
             tx_enabled: AtomicBool::new(false),
@@ -240,6 +241,10 @@ impl AqNdev {
 /// (TCP segments, UDP datagrams, the qdisc's copies) and `aq_nic_map_skb`
 /// maps them in place; with all of them in flight it builds in memory and
 /// the driver copies (`try_xmit_copy`).
+/// Buffers a TX queue's zero-copy pool starts with; it grows to
+/// [`aq_tx_pool_bufs`] on demand.
+pub const AQ_TX_POOL_INITIAL: usize = 8;
+
 pub fn aq_tx_pool_bufs(txds: u32) -> usize {
     ((txds / (AQ_CFG_SKB_FRAGS_MAX + 1)) as usize).max(1)
 }
@@ -449,15 +454,19 @@ pub fn aq_ndev_bind_tx_queues(nic: &AqNic) {
 /// sized for another ring length ([`aq_tx_pool_bufs`]), allocated and
 /// filled outside the NIC lock.
 pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
-    let wanted: Vec<(usize, u32)> = {
+    let (wanted, dev): (Vec<(usize, u32)>, _) = {
         let g = nic.lock();
         let rpt = g.hw.cfg.ring_per_tc().max(1);
         let vecs = g.aq_vecs();
-        g.aq_vec
+        let wanted = g
+            .aq_vec
             .iter()
             .flat_map(|v| v.tx.iter())
             .map(|r| ((r.idx / rpt * vecs + r.idx % rpt) as usize, r.size))
-            .collect()
+            .collect();
+        // The pool buffers are DMA buffers of the PCI function
+        // (dma_alloc_coherent(aq_nic_get_dev(aq_nic), ..)).
+        (wanted, crate::ring::ring_dev(&g.hw.cfg).clone())
     };
     for (q, size) in wanted {
         let current = nic.ndev.tx_pools.lock().get(q).cloned().flatten();
@@ -465,12 +474,16 @@ pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
             continue;
         }
         let n = aq_tx_pool_bufs(size);
-        let pool = Arc::new(narf_io::pool::DmaPool::new(
+        let pool = Arc::new(narf_io::pool::DmaPool::new_for(
+            dev.clone(),
             AQ_GSO_MAX_SIZE as usize,
             DomainId::DRIVER_0,
             n,
         ));
-        let _ = pool.prefill(n);
+        // The pool starts small and the stack grows it up to `n` when the
+        // traffic needs it (`narf_net::txq::tx_pool_grow`), as Linux
+        // allocates skbs only when frames are built.
+        let _ = pool.prefill(n.min(AQ_TX_POOL_INITIAL));
         if let Some(slot) = nic.ndev.tx_pools.lock().get_mut(q) {
             *slot = Some((size, pool));
         }
@@ -581,6 +594,11 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
     };
     let name = nic.ndev.ifname.get();
     narf_net::iface::set_offloads(name, aq_ndev_offloads(hw_features));
+    // `ndev->vlan_features` (`aq_nic_ndev_init`): the offloads for tagged
+    // frames; `aq_nic_map_skb` finds the network header past an in-frame
+    // tag (`skb_network_offset`).
+    let vlan_features = nic.lock().ndev.vlan_features;
+    narf_net::vlan::set_vlan_features(name, crate::ethtool::netif_features_from_aq(vlan_features));
     let _ = narf_net::iface::set_hw_features(
         name,
         hw_features & !AQ_CONTRACT_FEATURES,
@@ -1021,6 +1039,19 @@ impl narf_net::bypass::classifier::XdpDevice for AqXdpDev {
         Ok(nic.aq_xdp_xmit(frames))
     }
 
+    /// `aq_xdp_xmit` with the frames handed over: each is mapped in place
+    /// (`aq_nic_map_xdp`) and held by its TX ring until the clean returns
+    /// it; a busy one is returned here. The count taken (`num_frames -
+    /// drop`).
+    fn xdp_xmit_frames(
+        &self,
+        frames: Vec<narf_net::bypass::classifier::XdpFrameBuf>,
+        _flags: u32,
+    ) -> Result<u32, i32> {
+        let nic = self.0.upgrade().ok_or(NicError::NoDevice.errno())?;
+        Ok(nic.aq_xdp_xmit_frames(frames))
+    }
+
     /// `ndev->xdp_features` (`aq_nic_ndev_init`).
     fn xdp_features(&self) -> u64 {
         self.1
@@ -1410,17 +1441,15 @@ fn aq_ndev_rx_stack(name: &str, bytes: &mut [u8], meta: &narf_net::RxMeta, queue
 
 /// What the XDP receive path queued under the NIC lock, now that it is
 /// released: the ring consumers' copies, then `xdp_do_flush` for each
-/// redirected frame (`bq_xmit_all` → the target's `ndo_xdp_xmit`), after
-/// which the frame's page references go (`xdp_return_frame`).
+/// redirected frame (`bq_xmit_all` → the target's `ndo_xdp_xmit`), which
+/// takes the `xdp_frame` and its page references; a frame the target did
+/// not take is returned (`xdp_return_frame_rx_napi`).
 pub(crate) fn aq_ndev_xdp_finish(nic: &AqNic, out: crate::ring::AqXdpOut) {
     for m in out.mirrors {
         aq_ndev_rx_mirror(nic, &m.bytes, m.meta, m.queue);
     }
     for r in out.redirects {
-        let xdpf = r.frame.as_xdp_frame();
-        for t in &r.targets {
-            narf_net::bypass::classifier::xdp_do_flush(t, core::slice::from_ref(&xdpf));
-        }
+        narf_net::bypass::classifier::xdp_do_flush_frames(&r.target, alloc::vec![r.frame]);
     }
 }
 

@@ -985,6 +985,35 @@ unsafe impl BpfType for XdpCtx {
     }
 }
 
+/// The XDP context for a kfunc that only reads the frame's metadata
+/// (`bpf_xdp_metadata_rx_*`): as [`XdpCtx`], `READONLY`, so the verifier
+/// keeps the proven packet bounds across the call — Linux's metadata kfuncs
+/// leave `data` / `data_end` where they were.
+#[derive(Copy, Clone, Debug)]
+pub struct XdpMdCtx(u64);
+
+// SAFETY: as `XdpCtx`; never dereferenced, the interpreter intercepts every
+// kfunc that takes one.
+unsafe impl BpfType for XdpMdCtx {
+    const DESC: ArgDesc = ArgDesc {
+        kind: TypeKind::Ptr {
+            kind: PtrKind::Ctx,
+            key: TypeKey::NONE,
+        },
+        domain: ValidityDomain::NonPreemptible,
+        flags: ArgFlags::READONLY,
+    };
+    const LEGAL_IN_RET: bool = false;
+    #[inline]
+    unsafe fn from_raw(raw: u64, _next: u64) -> Self {
+        Self(raw)
+    }
+    #[inline]
+    fn into_raw(self) -> u64 {
+        self.0
+    }
+}
+
 // ── flag-carrying wrappers ──────────────────────────────────────────
 
 /// A value the verifier has proved constant. Linux spells it `__k`.
@@ -1111,9 +1140,9 @@ unsafe impl BpfType for &[u8] {
 /// and `check_mem_arg` refuses outright; without `UNINIT` the caller would have
 /// to have initialised a buffer it only ever reads back.
 ///
-/// This is the shape a copy-out kfunc needs, and `&mut MaybeUninit<T>` cannot
-/// serve: it carries no length, so `check_mem_arg` rejects it. `crate::map`'s
-/// lookup kfunc is the first caller.
+/// This is the shape a copy-out kfunc of a caller-chosen length needs, which
+/// `&mut MaybeUninit<T>` cannot serve: its length is `size_of::<T>()`, fixed by
+/// the signature. `crate::map`'s lookup kfunc is the first caller.
 ///
 // SAFETY: as `&[u8]` — the slice is built from a program-supplied
 // pointer/length pair the verifier proved describes an in-bounds region, and
@@ -1150,7 +1179,15 @@ unsafe impl BpfType for &mut [u8] {
     }
 }
 
-/// A region the callee initialises. Linux spells it `__uninit`.
+/// A region of `size_of::<T>()` bytes the callee initialises. Linux spells it
+/// `__uninit` on a pointer to a scalar or a struct of scalars, which the
+/// verifier sizes from the pointee type (`MEM_FIXED_SIZE`) — the out-parameters
+/// of `bpf_xdp_metadata_rx_hash(ctx, u32 *hash, enum xdp_rss_hash_type
+/// *rss_type)`, for one.
+///
+/// The descriptor carries the size as [`ArgFlags::fixed_size`]. A `T` the
+/// encoding cannot carry (zero-sized, above 255 bytes, or aligned above 8) gets
+/// no size, and the verifier refuses the argument at every call site.
 ///
 // SAFETY: as `&[u8]`, plus the `UNINIT` flag telling the verifier the caller
 // need not have initialised the region — so the kfunc must write it before
@@ -1162,13 +1199,21 @@ unsafe impl<T: 'static> BpfType for &mut MaybeUninit<T> {
             key: TypeKey::NONE,
         },
         domain: ValidityDomain::NonPreemptible,
-        flags: ArgFlags::UNINIT,
+        flags: ArgFlags::UNINIT.with(if core::mem::align_of::<T>() <= 8 {
+            ArgFlags::fixed_size(core::mem::size_of::<T>())
+        } else {
+            ArgFlags::NONE
+        }),
     };
     const LEGAL_IN_RET: bool = false;
     #[inline]
     unsafe fn from_raw(raw: u64, _next: u64) -> Self {
-        // SAFETY: the verifier proves the register names a writable region of
-        // at least `size_of::<T>()` bytes, correctly aligned for `T`.
+        // SAFETY: the verifier (`check_mem_arg`) proves the register names a
+        // stack slot of `size_of::<T>()` bytes at a frame offset aligned to
+        // the largest power of two dividing the size (at most 8, which covers
+        // `align_of::<T>()`: the descriptor has no size when that is larger),
+        // and the interpreter re-checks the translated address's alignment
+        // before the call. No other region reaches a fixed-size argument.
         unsafe { &mut *(raw as *mut MaybeUninit<T>) }
     }
     #[inline]

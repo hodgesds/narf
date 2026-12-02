@@ -4,7 +4,9 @@
 //!
 //! Every Ethernet frame the stack receives, by bytes or with driver
 //! metadata, comes through [`netif_receive_skb`] once its XDP verdict was
-//! PASS. In Linux's order it:
+//! PASS and software GRO ([`crate::gro::napi_gro_receive`]) released it,
+//! merged or not; RPS may first move it to another CPU's backlog. In
+//! Linux's order the core then:
 //!
 //! 1. sets `skb->protocol` and `skb->pkt_type` (`eth_type_trans`);
 //! 2. splits an in-frame 802.1Q / 802.1ad tag into `skb->vlan_all`
@@ -14,7 +16,8 @@
 //! 3. runs the `ptype_all` taps (AF_PACKET `ETH_P_ALL` sockets);
 //! 4. resolves a tag that no VLAN device claims (`check_vlan_id`): a
 //!    non-zero VID makes the frame `PACKET_OTHERHOST`, which `ip_rcv_core`,
-//!    `ipv6_rcv` and `arp_rcv` drop; a priority tag (VID 0) is cleared and,
+//!    `ipv6_rcv` and `arp_rcv` drop (as they drop a frame `eth_type_trans`
+//!    found addressed to another host); a priority tag (VID 0) is cleared and,
 //!    when another tag follows, that one is examined in turn, at most
 //!    `VLAN_MAX_DEPTH` deep;
 //! 5. delivers to the protocol-specific hooks (`ptype_base` and the
@@ -59,21 +62,17 @@ pub struct RxSkb<'a> {
     /// `skb_record_rx_queue`; `None` when not recorded.
     pub queue: Option<u16>,
     /// `check_vlan_id` found a tag with a non-zero VID that no VLAN device
-    /// claimed: `PACKET_OTHERHOST` from the VLAN layer. Only this mark
-    /// drops the frame in the protocol handlers; a destination MAC that is
-    /// not the device's own does not (NARF's L3 never checked it).
+    /// claimed: `PACKET_OTHERHOST` from the VLAN layer, whatever device the
+    /// packet type was computed against.
     pub vlan_otherhost: bool,
     /// `skb->priority`: set from a VLAN device's ingress priority map
     /// (`vlan_get_ingress_priority`), else 0.
     pub priority: u32,
-    /// Every tag the frame carried when it arrived, outermost first: the
-    /// hardware-stripped one (`skb->vlan_all` at `napi_gro_receive`) and the
-    /// in-frame ones (`vlan_gro_receive`'s headers). GRO keeps flows whose
-    /// tags differ apart.
-    pub wire_tags: TagTrail,
 }
 
-/// The tags a frame arrived with (see [`RxSkb::wire_tags`]).
+/// The tags a frame arrived with, outermost first: the hardware-stripped one
+/// (`skb->vlan_all` at `napi_gro_receive`) and the in-frame ones
+/// (`vlan_gro_receive`'s headers). GRO keeps flows whose tags differ apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TagTrail {
     tags: [(u16, u16); VLAN_MAX_DEPTH + 1],
@@ -122,10 +121,6 @@ impl<'a> RxSkb<'a> {
         });
         // `__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci)`.
         let vlan = meta.vlan_tag.map(|tci| (tci, crate::raw_sock::ETH_P_8021Q));
-        let mut wire_tags = TagTrail::default();
-        if let Some(tag) = vlan {
-            wire_tags.push(tag);
-        }
         Self {
             frame: Cow::Borrowed(frame),
             net_off: ETH_HDR_LEN,
@@ -136,7 +131,6 @@ impl<'a> RxSkb<'a> {
             queue,
             vlan_otherhost: false,
             priority: 0,
-            wire_tags,
         }
     }
 
@@ -180,7 +174,6 @@ pub fn skb_vlan_untag(skb: &mut RxSkb<'_>) -> bool {
     }
     let tci = u16::from_be_bytes([skb.frame[off], skb.frame[off + 1]]);
     skb.vlan = Some((tci, skb.protocol));
-    skb.wire_tags.push((tci, skb.protocol));
     skb.protocol = eth_proto(&skb.frame, off + 2);
     // The type field in front of the tag and the TCI go; what was the
     // encapsulated type now ends the MAC header.
@@ -249,8 +242,9 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         return true;
     }
     let meta = skb.meta;
+    let queue = skb.queue;
     let frame = skb.frame.to_mut();
-    match crate::iface::run_rx_handler(dev, frame, &meta) {
+    match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
         crate::iface::RxHandlerResult::Consumed => false,
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
             let end = end.min(frame.len());
@@ -391,7 +385,8 @@ fn receive_core(
     // `skb->dev` once a VLAN device took the frame over.
     let mut steered: Option<Box<NetIfaceSnapshot>> = None;
     loop {
-        // `another_round`.
+        // `another_round`: `__this_cpu_inc(softnet_data.processed)`.
+        crate::rps::note_processed();
         let next = {
             let here = steered.as_deref().or(orig);
             if let Some(vdev) = steered.as_deref() {
@@ -438,13 +433,36 @@ fn receive_core(
     let here = steered.as_deref().or(orig);
     if let Some(here) = here {
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
-    }
-    if stack {
-        match steered.as_deref() {
-            Some(vdev) => {
-                crate::tcp_stack::l3_receive(orig, Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
-            }
-            None => crate::tcp_stack::l3_receive(orig, name, net_ns_id, &skb),
+        // The kernel's own `ptype_base` handlers of the 802 layer (MRP,
+        // LLC/STP for GARP).
+        if stack {
+            crate::vlan::ptype_base_rcv(here, &skb);
         }
     }
+    if stack {
+        let (deliver_name, deliver_ns) = match steered.as_deref() {
+            Some(vdev) => (Some(vdev.name.as_str()), vdev.net_ns_id),
+            None => (name, net_ns_id),
+        };
+        let otherhost = skb.vlan_otherhost || otherhost_by_mac(here, deliver_name, &skb);
+        crate::tcp_stack::l3_receive(deliver_name, deliver_ns, &skb, otherhost);
+    }
+}
+
+/// `eth_type_trans` made the frame `PACKET_OTHERHOST` (a unicast destination
+/// other than the device's address, `vlan_do_receive` having found no VLAN
+/// device of that address either), which `ip_rcv_core`, `ipv6_rcv` and
+/// `arp_rcv` drop. Only a packet type computed against the device the frame
+/// is delivered on counts: a legacy caller that named no device, or named
+/// one that is not registered, is classified against the primary NIC for
+/// the taps only. NARF's loopback carries whatever next-hop address the
+/// neighbour code produced rather than Linux's `NUD_NOARP` `dev_addr`
+/// (all zeros, always `PACKET_HOST`), so `lo` is not checked.
+fn otherhost_by_mac(here: Option<&NetIfaceSnapshot>, name: Option<&str>, skb: &RxSkb<'_>) -> bool {
+    skb.pkt_type == crate::raw_sock::PACKET_OTHERHOST
+        && here.is_some_and(|dev| {
+            Some(dev.name.as_str()) == name
+                && dev.hatype() != crate::raw_sock::ARPHRD_LOOPBACK
+                && dev.link_layer == crate::iface::LinkLayer::Ethernet
+        })
 }

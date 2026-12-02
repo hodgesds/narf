@@ -211,8 +211,8 @@ pub mod narf_net {
     /// `ctl.rs`).
     pub(crate) use super::super::ctl_nic as nic;
 
-    /// `netdev_info!` / `netdev_err!` (`netdev_printk`).
-    pub(crate) use super::super::ctl::{netdev_err, netdev_info};
+    /// `netdev_info!` / `netdev_warn!` / `netdev_err!` (`netdev_printk`).
+    pub(crate) use super::super::ctl::{netdev_err, netdev_info, netdev_warn};
 
     /// `narf_net::macsec`: the offload behind the kernel's MACsec core
     /// (`ctl_macsec.rs`).
@@ -295,6 +295,45 @@ pub mod narf_net {
             pub fn is_deferred(&self) -> bool {
                 self.deferred.load(Ordering::Acquire)
             }
+            /// The deferral task's wait: the module runs no deferral task
+            /// (`rx_deferral_spec` is `None`), so nothing awaits this.
+            pub fn taken(&self) -> impl core::future::Future<Output = ()> + '_ {
+                core::future::poll_fn(move |_| {
+                    if self.is_deferred() {
+                        core::task::Poll::Ready(())
+                    } else {
+                        core::task::Poll::Pending
+                    }
+                })
+            }
+            /// The pump's wait for a deferral task (none in the module).
+            pub fn returned(&self) -> impl core::future::Future<Output = ()> + '_ {
+                core::future::poll_fn(move |_| {
+                    if self.is_deferred() {
+                        core::task::Poll::Pending
+                    } else {
+                        core::task::Poll::Ready(())
+                    }
+                })
+            }
+            /// The deferral task gives the instance back.
+            pub fn hand_back(&self) {
+                self.deferred.store(false, Ordering::Release);
+            }
+        }
+
+        /// `rx_pump_spec`: the module executor has one context, so a pump's
+        /// CPU is the upcall's.
+        pub fn rx_pump_spec(_cpu: u32) -> super::super::super::sched::narf_scheduler::TaskSpec {
+            super::super::super::sched::narf_scheduler::TaskSpec
+        }
+
+        /// `rx_deferral_spec`: no deferral task in the module; the pump
+        /// carries on as `ksoftirqd`.
+        pub fn rx_deferral_spec(
+            _cpu: u32,
+        ) -> Option<super::super::super::sched::narf_scheduler::TaskSpec> {
+            None
         }
 
         /// How a softirq pass ended.
@@ -349,6 +388,26 @@ pub mod narf_net {
                 }
                 narf_module_rt::time::yield_now().await;
             }
+        }
+    }
+
+    /// `narf_net::netdev_genl`: NAPI instances are the kernel's netdev
+    /// family's; the module's are not registered there.
+    pub mod netdev_genl {
+        /// `netif_napi_add` + `napi_hash_add` (no id in the module).
+        pub fn napi_add(_ifname: &str) -> u32 {
+            0
+        }
+        /// `napi_hash_del`.
+        pub fn napi_del(_napi_id: u32) {}
+    }
+
+    /// `narf_net::vlan`: the module KABI carries no `vlan_features`.
+    pub mod vlan {
+        /// LINUX-GAP: no KABI entry; a module interface's VLAN devices take
+        /// its offloads only with hardware tag insertion.
+        pub fn set_vlan_features(_name: &str, _features: u64) -> bool {
+            false
         }
     }
 

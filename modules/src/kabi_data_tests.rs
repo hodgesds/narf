@@ -208,7 +208,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
         set_tx_frame_callback(OWNER + 7, TOKEN, ifindex, xmit, dom) == ENODEV,
         set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == 0,
         set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == EBUSY,
-        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, 2) == EINVAL,
+        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, 1 << 2) == EINVAL,
         set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, BP_USES_PICKED_QUEUE) == 0,
     ];
     let bp = narf_net::iface::lookup(&name).and_then(|s| s.tx_backpressure().cloned());
@@ -486,7 +486,12 @@ impl narf_net::bypass::classifier::XdpProgram for FlipProg {
 
 /// `ndo_bpf` reaches the module with a program handle the module can run
 /// on its own buffer (writes and window changes land there); `ndo_xdp_xmit`
-/// lends it the frames; a foreign owner cannot run the program.
+/// lends it the frames; a foreign owner cannot run the program. The run
+/// record is [`RUN_HDR_WORDS`] header words ending in `data_meta`, `data +
+/// 1` for a buffer prepared without metadata room
+/// (`xdp_prepare_buff(.., meta_valid = false)`, as Atlantic's
+/// `__aq_ring_xdp_clean` does); a record in the five-word layout from before
+/// `data_meta` is refused.
 fn smoke_kabi_data_native_xdp_runs_on_module_memory() -> TestResult {
     use crate::kabi_data_xdp::*;
     use narf_net::bypass::classifier::{self, XdpFrame, XdpProgInfo};
@@ -522,10 +527,11 @@ fn smoke_kabi_data_native_xdp_runs_on_module_memory() -> TestResult {
     let h = XDP_PROG.load(SeqCst);
     let mut hard = vec![0u8; 512];
     hard[256] = 0x11;
-    let mut rec = [256u64, 256 + 64, 7, 0, 0];
+    let mut rec = [256u64, 256 + 64, 7, 0, 0, 256 + 1];
     // SAFETY: `hard` is a live, unaliased buffer; no frags.
     let act = unsafe { xdp_run(OWNER, h, &mut hard, &mut rec) };
-    let mut bad = [256u64, 9999, 0, 0, 0];
+    let mut bad = [256u64, 9999, 0, 0, 0, 256 + 1];
+    let mut five_words = [256u64, 256 + 64, 7, 0, 0];
     results.extend([
         dev.xdp_features() == features,
         attached,
@@ -534,6 +540,11 @@ fn smoke_kabi_data_native_xdp_runs_on_module_memory() -> TestResult {
         act == ACT_TX,
         hard[256] == 0xee,
         rec[0] == 256 && rec[1] == 256 + 60,
+        // No metadata room before or after the run.
+        rec[5] == 256 + 1,
+        // SAFETY: as above.
+        unsafe { xdp_run(OWNER, h, &mut hard, &mut five_words) } == i64::from(EINVAL),
+        hard[256] == 0xee,
         // SAFETY: as above.
         unsafe { xdp_run(OWNER + 1, h, &mut hard, &mut rec) } == i64::from(EINVAL),
         // SAFETY: as above.
@@ -629,6 +640,7 @@ fn smoke_kabi_data_exports_are_cap_gated() -> TestResult {
         "narf_netif_set_queue_affinity",
         "narf_netif_ring_attach_state",
         "narf_netif_ring_rx",
+        "narf_netif_ring_rx_dma",
         "narf_netif_set_xdp",
         "narf_xdp_prog_release",
         "narf_xdp_run",
@@ -653,3 +665,203 @@ fn smoke_kabi_data_exports_are_cap_gated() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_data_exports_are_cap_gated);
+
+static COPY_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A module that runs `try_xmit_copy` itself: it records the lent frame's
+/// first byte and length and keeps the charge handle (`XMIT_COPY`).
+extern "C" fn xmit_copy_module(
+    _dev: u64,
+    _q: u32,
+    mode: u32,
+    charge: u64,
+    bytes: *const u8,
+    len: usize,
+    _meta: u64,
+) -> i32 {
+    if mode != XMIT_COPY || bytes.is_null() || len == 0 {
+        return XMIT_DROPPED;
+    }
+    // SAFETY: the kernel lends the frame for the call.
+    let first = unsafe { *bytes };
+    LAST_FRAME.store(charge, SeqCst);
+    COPY_SEEN.store((u64::from(first) << 32) | len as u64, SeqCst);
+    XMIT_OK
+}
+
+/// `BP_XMIT_COPY`: the lent frame crosses for the call and the sender's
+/// byte charge by handle; the connection's queued bytes stay charged until
+/// the module ends the handle (`narf_txf_free`, its clean), and a module
+/// that cannot be entered gives the charge straight back.
+fn smoke_kabi_data_try_xmit_copy_charge_crosses() -> TestResult {
+    const TOKEN: u64 = 0xffff_ff36;
+    let dom = DomainId::DRIVER_0;
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+        OWNER,
+        TOKEN,
+        [2, 0, 0, 0, 0x36, 1],
+    ) else {
+        return TestResult::Fail("netif fixture unavailable");
+    };
+    let txq = txq_create(OWNER, 256, 33);
+    TXQ_H.store(txq, SeqCst);
+    let setup = [
+        set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit_copy_module, dom) == 0,
+        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, BP_XMIT_COPY) == 0,
+    ];
+    let bp = narf_net::iface::lookup(&name).and_then(|s| s.tx_backpressure().cloned());
+    let queue = owner_txq(OWNER, txq);
+    let (Some(bp), Some(queue)) = (bp, queue) else {
+        narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+        return TestResult::Fail("queue contract not installed on the interface");
+    };
+    let account = narf_net::txq::TxAccount::new(36, queue);
+    let mut lent = vec![0u8; 90];
+    lent[0] = 0x44;
+    COPY_SEEN.store(0, SeqCst);
+    let sent = bp
+        .try_xmit_copy(
+            0,
+            &lent,
+            narf_net::TxMeta::plain(),
+            Some(account.charge(90)),
+        )
+        .is_ok();
+    let h = LAST_FRAME.load(SeqCst);
+    let mut results: Vec<bool> = setup.to_vec();
+    results.extend([
+        sent,
+        COPY_SEEN.load(SeqCst) == (0x44u64 << 32) | 90,
+        h != 0,
+        // The module holds the charge: the bytes are still queued.
+        account.queued() == 90,
+        held_count(OWNER, TOKEN) == 1,
+        frame_free(OWNER + 1, TOKEN, h) == EINVAL,
+        frame_free(OWNER, TOKEN, h) == 0,
+        account.queued() == 0,
+        frame_free(OWNER, TOKEN, h) == EINVAL,
+    ]);
+    // Without a charge the module still gets the bytes (handle 0).
+    let plain = bp
+        .try_xmit_copy(0, &lent, narf_net::TxMeta::plain(), None)
+        .is_ok()
+        && LAST_FRAME.load(SeqCst) == 0;
+    results.push(plain);
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    retire_token(OWNER, TOKEN);
+    // A retired device: the charge comes straight back.
+    let late = account.charge(30);
+    let refused = bp.try_xmit_copy(0, &lent, narf_net::TxMeta::plain(), Some(late))
+        == Err(TxRefusal::Dropped);
+    results.extend([refused, account.queued() == 0]);
+    let _ = owner_release(OWNER, txq);
+    if fail_at("copy", &results).is_some() {
+        return TestResult::Fail("try_xmit_copy's charge did not cross the KABI");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);
+
+/// The single-copy ring consumer copy (`narf_netif_ring_rx_dma`): the
+/// module's coherent buffer becomes the consumer's frame in place (same CPU
+/// address, the payload window kept) and leaves the module's DMA table; a
+/// window past the buffer, a ring nobody took or a handle already given
+/// leave the buffer where it was. "The buffer" is what
+/// `narf_dma_alloc_mapped` reserved and reported (`out_len`, a power-of-two
+/// page count, so a 256-byte request owns a whole page), not the request.
+/// The smoke retires its own adapter rather than relying on the bus's
+/// retired-context hook, so it leaves no registry entry behind for a later
+/// smoke that gets the same `eth<N>` name.
+fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
+    use crate::kabi_data_rx::*;
+    const TOKEN: u64 = 0xffff_ff37;
+    let dom = DomainId::DRIVER_0;
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+        OWNER,
+        TOKEN,
+        [2, 0, 0, 0, 0x37, 1],
+    ) else {
+        return TestResult::Fail("netif fixture unavailable");
+    };
+    let mut results = vec![set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == 0];
+    match publish_rings(OWNER, TOKEN, ifindex, dom) {
+        0 => {}
+        EOPNOTSUPP => {
+            retire_token(OWNER, TOKEN);
+            narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+            return TestResult::Skip("no trusted net registry authority");
+        }
+        _ => results.push(false),
+    }
+    let dma = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
+    let other = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
+    let (Ok(dma), Ok(other)) = (dma, other) else {
+        retire_token(OWNER, TOKEN);
+        narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+        return TestResult::Skip("no DMA memory for the fixture");
+    };
+    // A window that starts inside the reserved buffer and runs 44 bytes
+    // past its end.
+    let past_end = other.len as u32 - 6;
+    // SAFETY: the fixture's own fresh buffer of at least 256 bytes.
+    unsafe {
+        for i in 0..64usize {
+            *((dma.cpu + i) as *mut u8) = i as u8;
+        }
+    }
+    let meta = narf_net::RxMeta {
+        rx_hash: 0x77,
+        ..Default::default()
+    };
+    let reg = narf_net::registry();
+    // Nobody took the aggregate ring's consumer yet: it is not attached,
+    // but the ring exists, so the push lands and waits for the consumer.
+    results.extend([
+        ring_rx_dma(OWNER, TOKEN, ifindex, 5, TOKEN, dma.handle, 4, 50, 1, meta) == -2,
+        ring_rx_dma(
+            OWNER,
+            TOKEN,
+            ifindex,
+            RING_ALL,
+            TOKEN,
+            other.handle,
+            past_end,
+            50,
+            1,
+            meta,
+        ) == EBUSY,
+        ring_rx_dma(
+            OWNER, TOKEN, ifindex, RING_ALL, TOKEN, dma.handle, 4, 50, 1, meta,
+        ) == 0,
+        // Given away: the handle no longer names a module buffer.
+        ring_rx_dma(
+            OWNER, TOKEN, ifindex, RING_ALL, TOKEN, dma.handle, 4, 50, 1, meta,
+        ) == EBUSY,
+        narf_bus::driver_match::module_dma_free(OWNER, TOKEN, dma.handle) == -22,
+        // The refused one is still the module's.
+        narf_bus::driver_match::module_dma_free(OWNER, TOKEN, other.handle) == 0,
+    ]);
+    let mut all = reg
+        .with_interface(&name, |i| i.rx_ring().lock().take())
+        .flatten();
+    let got = all.as_mut().and_then(|c| c.try_recv().ok().flatten());
+    results.push(got.is_some_and(|f| {
+        f.len() == 50
+            && f.queue() == 1
+            && f.payload().as_ptr() as usize == dma.cpu + 4
+            && f.payload()[0] == 4
+            && f.rx_meta().rx_hash == 0x77
+    }));
+    retire_token(OWNER, TOKEN);
+    results.push(reg.with_interface(&name, |_| ()).is_none());
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    drop(all);
+    if fail_at("ring-dma", &results).is_some() {
+        return TestResult::Fail("the module's mirror buffer was not handed over in place");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi",
+    smoke_kabi_data_ring_rx_hands_over_module_buffer
+);

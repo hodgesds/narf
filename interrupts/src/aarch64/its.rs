@@ -411,6 +411,22 @@ unsafe fn acpi_tables(rsdp: PhysAddr, fw: &mut GicFirmware) {
     }
 }
 
+/// The redistributor description firmware gave [`discover_firmware`]:
+/// regions, explicit stride and the ACPI GICC frames, for
+/// `gic::populate_rdist`. `None` before discovery or when firmware described
+/// no redistributor.
+/// `(regions, stride, (affinity, base) per GICC)` from firmware.
+pub(crate) type FirmwareRdists = (Vec<(u64, u64)>, Option<u64>, Vec<(u32, u64)>);
+
+pub(crate) fn firmware_rdists() -> Option<FirmwareRdists> {
+    match FIRMWARE.lock().as_ref() {
+        Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => {
+            Some((fw.rd_regions.clone(), fw.rd_stride, fw.gicc_rd.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// Where the ITS layout came from (`Source::None` = QEMU defaults).
 pub fn source() -> Source {
     match SOURCE.load(Ordering::Acquire) {

@@ -556,3 +556,109 @@ fn smoke_rtnl_ifla_xdp() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/xdp", smoke_rtnl_ifla_xdp);
+
+/// `NETDEV_CMD_NAPI_GET` / `NAPI_SET` / `QUEUE_GET` / `QSTATS_GET` and the
+/// page-pool ones (net/core/netdev-genl.c): a registered NAPI instance of an
+/// up device fills id, ifindex, threaded, defer-hard-irqs and the two
+/// timeouts (no IRQ until `netif_napi_set_irq`); `NAPI_SET` stores its
+/// config (threaded past 2 `-EINVAL`, an unknown id `-ENOENT`); a queue
+/// reports id / type / ifindex and the NAPI `netif_queue_set_napi` gave it,
+/// a queue past the device's count is `-EINVAL`; `QSTATS_GET` with an
+/// unknown scope bit is `-EINVAL` and otherwise empty (no `stat_ops`); a
+/// page pool id is `-ENOENT`.
+fn smoke_netdev_genl_napi_queue() -> TestResult {
+    use crate::netdev_genl::*;
+    const IF: &str = "xdpgenl1";
+    ensure_registered();
+    iface::register(IF, MAC, capture);
+    iface::set_link_state(IF, true);
+    let Some(ifindex) = iface::ifindex_of(IF) else {
+        return TestResult::Fail("no ifindex");
+    };
+    let napi = napi_add(IF);
+    netif_napi_set_irq(napi, Some(42));
+    netif_queue_set_napi(IF, 0, NETDEV_QUEUE_TYPE_RX, Some(napi));
+    let a32 = |t: u16, v: u32| {
+        let mut a = Vec::new();
+        a.extend_from_slice(&8u16.to_ne_bytes());
+        a.extend_from_slice(&t.to_ne_bytes());
+        a.extend_from_slice(&v.to_ne_bytes());
+        a
+    };
+    let ctx = crate::netlink_generic::RequestContext::default();
+    let got = handle(
+        NETDEV_CMD_NAPI_GET,
+        &a32(NETDEV_A_NAPI_ID, napi),
+        false,
+        ctx,
+    );
+    let unknown = handle(NETDEV_CMD_NAPI_GET, &a32(NETDEV_A_NAPI_ID, 1), false, ctx).err();
+    let mut set = a32(NETDEV_A_NAPI_ID, napi);
+    set.extend_from_slice(&a32(NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT, 20_000));
+    let set_ok = handle(NETDEV_CMD_NAPI_SET, &set, false, ctx);
+    let mut bad = a32(NETDEV_A_NAPI_ID, napi);
+    bad.extend_from_slice(&a32(NETDEV_A_NAPI_THREADED, 3));
+    let set_bad = handle(NETDEV_CMD_NAPI_SET, &bad, false, ctx).err();
+    let after = napi_by_id(napi).map(|n| n.gro_flush_timeout);
+    let mut q = a32(NETDEV_A_QUEUE_ID, 0);
+    q.extend_from_slice(&a32(NETDEV_A_QUEUE_TYPE, NETDEV_QUEUE_TYPE_RX));
+    q.extend_from_slice(&a32(NETDEV_A_QUEUE_IFINDEX, ifindex));
+    let queue = handle(NETDEV_CMD_QUEUE_GET, &q, false, ctx);
+    let mut q9 = a32(NETDEV_A_QUEUE_ID, 9);
+    q9.extend_from_slice(&a32(NETDEV_A_QUEUE_TYPE, NETDEV_QUEUE_TYPE_RX));
+    q9.extend_from_slice(&a32(NETDEV_A_QUEUE_IFINDEX, ifindex));
+    let past = handle(NETDEV_CMD_QUEUE_GET, &q9, false, ctx).err();
+    let qstats_bad = handle(
+        NETDEV_CMD_QSTATS_GET,
+        &a32(NETDEV_A_QSTATS_SCOPE, 2),
+        true,
+        ctx,
+    )
+    .err();
+    let qstats = handle(NETDEV_CMD_QSTATS_GET, &[], true, ctx).map(|v| v.len());
+    let pool = handle(
+        NETDEV_CMD_PAGE_POOL_GET,
+        &a32(NETDEV_A_PAGE_POOL_ID, 1),
+        false,
+        ctx,
+    )
+    .err();
+    napi_del(napi);
+    iface::set_link_state(IF, false);
+    let _ = iface::unregister(IF);
+    let Ok(got) = got else {
+        return TestResult::Fail("napi-get failed");
+    };
+    let Some(m) = got.first() else {
+        return TestResult::Fail("napi-get filled nothing for an up device");
+    };
+    let a = &m.attrs;
+    if nla_u64(a, NETDEV_A_NAPI_ID) != Some(u64::from(napi))
+        || nla_u64(a, NETDEV_A_NAPI_IFINDEX) != Some(u64::from(ifindex))
+        || nla_u64(a, NETDEV_A_NAPI_IRQ) != Some(42)
+        || nla_u64(a, NETDEV_A_NAPI_THREADED) != Some(0)
+        || nla_u64(a, NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT) != Some(0)
+        || nla_u64(a, NETDEV_A_NAPI_PID).is_some()
+    {
+        return TestResult::Fail("netdev_nl_napi_fill_one attributes wrong");
+    }
+    if unknown != Some(2) || set_ok.is_err() || set_bad != Some(22) || after != Some(20_000) {
+        return TestResult::Fail("napi-get / napi-set errnos or config differ from Linux");
+    }
+    let Ok(queue) = queue else {
+        return TestResult::Fail("queue-get failed");
+    };
+    let qa = queue.first().map(|m| m.attrs.clone()).unwrap_or_default();
+    if nla_u64(&qa, NETDEV_A_QUEUE_ID) != Some(0)
+        || nla_u64(&qa, NETDEV_A_QUEUE_TYPE) != Some(0)
+        || nla_u64(&qa, NETDEV_A_QUEUE_IFINDEX) != Some(u64::from(ifindex))
+        || nla_u64(&qa, NETDEV_A_QUEUE_NAPI_ID) != Some(u64::from(napi))
+    {
+        return TestResult::Fail("netdev_nl_queue_fill_one attributes wrong");
+    }
+    if past != Some(22) || qstats_bad != Some(22) || qstats != Ok(0) || pool != Some(2) {
+        return TestResult::Fail("queue / qstats / page-pool answers differ from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/xdp", smoke_netdev_genl_napi_queue);

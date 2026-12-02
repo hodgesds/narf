@@ -114,8 +114,9 @@ fn pool_frame(nic: &AqNic, q: u16, bytes: &[u8]) -> Option<Frame> {
     Some(Frame::with_offset_on_queue(buf, 0, bytes.len() as u32, q))
 }
 
-/// The pools: one 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffer per worst-case
-/// frame the ring holds (`txds / 33`). A frame the stack built in one is
+/// The pools: 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, starting with
+/// `AQ_TX_POOL_INITIAL` and growing on demand to one per worst-case frame
+/// the ring holds (`txds / 33`). A frame the stack built in one is
 /// mapped where it lies — the descriptor points into the pool buffer —
 /// and the clean returns the buffer to the pool (`dev_kfree_skb_any`). A
 /// lent frame is copied into a pool buffer, which comes back the same way.
@@ -131,7 +132,8 @@ fn smoke_aqc_w3_txmap_pool_frames_mapped_in_place() -> TestResult {
     kt_assert_eq!(pool.buf_len(), AQ_GSO_MAX_SIZE as usize);
     kt_assert_eq!(crate::netdev::aq_tx_pool_bufs(512), 15);
     kt_assert_eq!(crate::netdev::aq_tx_pool_bufs(16), 1);
-    kt_assert_eq!(pool.available(), 15);
+    kt_assert_eq!(pool.available(), crate::netdev::AQ_TX_POOL_INITIAL);
+    let full = pool.available();
     kt_assert!(
         ring0(&nic, |r| r
             .tx_pool
@@ -145,25 +147,29 @@ fn smoke_aqc_w3_txmap_pool_frames_mapped_in_place() -> TestResult {
         return TestResult::Fail("pool frame");
     };
     let base = f.buf().dma_addr().raw();
-    kt_assert_eq!(pool.available(), 14);
+    kt_assert_eq!(pool.available(), full - 1);
     kt_assert_eq!(ndev.try_xmit(0, f, TxMeta::plain()), Ok(()));
     let w = desc(&nic, 0);
     kt_assert_eq!(u64::from(w[0]) | (u64::from(w[1]) << 32), base);
     kt_assert_eq!(w[2], (60 << 4) | 0x1 | (1 << 21) | (1 << 27));
     kt_assert_eq!(w[3], 60 << 14);
     complete(&regs, &nic, 1);
-    kt_assert_eq!(pool.available(), 15, "the clean did not return the buffer");
+    kt_assert_eq!(
+        pool.available(),
+        full,
+        "the clean did not return the buffer"
+    );
 
     // A lent frame: copied into a pool buffer, mapped, returned.
     let bytes = [0x5Au8; 100];
     kt_assert_eq!(ndev.try_xmit_copy(0, &bytes, TxMeta::plain(), None), Ok(()));
-    kt_assert_eq!(pool.available(), 14, "the copy did not use the pool");
+    kt_assert_eq!(pool.available(), full - 1, "the copy did not use the pool");
     kt_assert_eq!(
         ring0(&nic, |r| r.copy_from_slot(1, 100)),
         Some(bytes.to_vec())
     );
     complete(&regs, &nic, 2);
-    kt_assert_eq!(pool.available(), 15);
+    kt_assert_eq!(pool.available(), full);
     TestResult::Pass
 }
 kernel_test_in!(

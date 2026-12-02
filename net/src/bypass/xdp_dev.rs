@@ -25,6 +25,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
+use super::xdp_frame::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
 
 // ── uapi ────────────────────────────────────────────────────────────
 
@@ -144,11 +145,36 @@ pub trait XdpDevice: Send + Sync {
         let _ = (frames, flags);
         Err(EOPNOTSUPP)
     }
+    /// `ndo_xdp_xmit(dev, n, frames, flags)` with the frames handed over
+    /// (`struct xdp_frame **`): a driver that maps them in place keeps each
+    /// frame it took until its TX clean returns it (`xdp_return_frame`);
+    /// frames it did not take are dropped, which returns them
+    /// (`bq_xmit_all`'s `xdp_return_frame_rx_napi`). Returns how many it
+    /// took, or an errno for none. The default lends them to
+    /// [`Self::xdp_xmit`], which copies, and returns them all afterwards.
+    fn xdp_xmit_frames(&self, frames: Vec<XdpFrameBuf>, flags: u32) -> Result<u32, i32> {
+        let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+        let r = self.xdp_xmit(&views, flags);
+        drop(views);
+        drop(frames);
+        r
+    }
     /// `dev->xdp_features` (`NETDEV_XDP_ACT_*`); a redirect needs
     /// [`NETDEV_XDP_ACT_NDO_XMIT`] (and `_NDO_XMIT_SG` for a multi-buffer
     /// frame) here, whatever [`Self::xdp_xmit`] does.
     fn xdp_features(&self) -> u64 {
         0
+    }
+    /// `dev->xdp_metadata_ops` as `netdev_nl_dev_fill` reports it
+    /// (`NETDEV_XDP_RX_METADATA_*`): which `bpf_xdp_metadata_rx_*` kfuncs the
+    /// driver answers. None by default.
+    fn xdp_rx_metadata_features(&self) -> u64 {
+        0
+    }
+    /// `dev->xdp_zc_max_segs`: the most buffers an AF_XDP zero-copy frame may
+    /// span; 1 unless the driver sets it (`alloc_netdev_mqs`).
+    fn xdp_zc_max_segs(&self) -> u32 {
+        1
     }
 }
 
@@ -320,6 +346,18 @@ pub fn xdp_features(iface: &str) -> u64 {
     xdp_device(iface).map_or(0, |d| d.xdp_features() & NETDEV_XDP_ACT_MASK)
 }
 
+/// `dev->xdp_metadata_ops` of `iface` as `NETDEV_XDP_RX_METADATA_*` (0
+/// without a native driver).
+pub fn xdp_rx_metadata_features(iface: &str) -> u64 {
+    xdp_device(iface).map_or(0, |d| d.xdp_rx_metadata_features())
+}
+
+/// `dev->xdp_zc_max_segs` of `iface` (1 without a native driver, the
+/// `alloc_netdev_mqs` default).
+pub fn xdp_zc_max_segs(iface: &str) -> u32 {
+    xdp_device(iface).map_or(1, |d| d.xdp_zc_max_segs())
+}
+
 // ── registration ────────────────────────────────────────────────────
 
 /// Register `iface`'s native XDP driver (`register_netdevice` of a netdev
@@ -370,6 +408,34 @@ pub fn unregister_xdp_device(iface: &str) {
         d.dev = None;
         d.slots = [None, None, None];
     });
+}
+
+/// `unregister_netdevice_many_notify` → `dev_xdp_uninstall(dev)` for every
+/// device, also one without an `ndo_bpf` driver (its generic slot): the
+/// interface keeps no XDP state past its unregistration. A namespace move
+/// raises `NETDEV_UNREGISTER` too but keeps the device (and, as
+/// `__dev_change_net_namespace`, its programs): only a device that is gone
+/// is uninstalled. Registered with the first attach.
+fn xdp_netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    if event == crate::netdev_notifier::NETDEV_UNREGISTER
+        && crate::iface::lookup(&info.dev.name).is_none()
+        && DEVS.lock().iter().any(|d| d.iface == info.dev.name)
+    {
+        unregister_xdp_device(&info.dev.name);
+    }
+    crate::netdev_notifier::NOTIFY_DONE
+}
+
+static XDP_NB: crate::netdev_notifier::NotifierBlock = crate::netdev_notifier::NotifierBlock {
+    notifier_call: xdp_netdevice_event,
+    priority: 0,
+};
+static XDP_NB_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_uninstall_notifier() {
+    if !XDP_NB_REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = crate::netdev_notifier::register_netdevice_notifier(&XDP_NB);
+    }
 }
 
 fn info(prog: &Arc<dyn XdpProgram>, flags: u32) -> XdpProgInfo {
@@ -450,6 +516,16 @@ fn dev_xdp_install(
                 "Native and generic XDP can't be active at the same time",
             ));
         }
+        let bound = prog.map_or(0, |p| p.dev_bound_ifindex());
+        if bound != 0 && crate::iface::ifindex_of(iface) != Some(bound) {
+            return Err(attach_err(EINVAL, "Program bound to different device"));
+        }
+        if bound != 0 && mode == XdpMode::Skb {
+            return Err(attach_err(
+                EINVAL,
+                "Can't attach device-bound programs in generic mode",
+            ));
+        }
     }
     let info = prog.map(|p| info(p, flags));
     match mode {
@@ -482,6 +558,7 @@ fn dev_xdp_install(
 /// install (`-EOPNOTSUPP` without a driver for DRV / HW, `-EEXIST` while the
 /// other of SKB / DRV holds a program, the driver's errno).
 fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyError> {
+    ensure_uninstall_notifier();
     let flags = req.flags;
     let num_modes = (flags & XDP_FLAGS_MODES).count_ones();
     // Either link or prog attachment, never both.
@@ -518,9 +595,15 @@ fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyE
         return Err(attach_err(EBUSY, "Can't replace active BPF XDP link"));
     }
     // Don't allow if an upper device already has a program
-    // (`netdev_for_each_upper_dev_rcu`: VLAN devices).
-    for upper in crate::vlan::upper_devs(iface) {
-        if dev_xdp_prog_count(&upper) > 0 {
+    // (`netdev_for_each_upper_dev_rcu`).
+    let uppers = crate::iface::ifindex_of(iface)
+        .map(crate::netdev_adj::netdev_upper_devs)
+        .unwrap_or_default();
+    for upper in uppers {
+        let Some(upper) = crate::iface::lookup_ifindex(upper) else {
+            continue;
+        };
+        if dev_xdp_prog_count(&upper.name) > 0 {
             return Err(attach_err(
                 EEXIST,
                 "Cannot attach when an upper device already has a program",
@@ -774,6 +857,135 @@ pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
     for _ in sent..frames.len() {
         count_xdp_tx_drop();
     }
+}
+
+/// `xdp_do_flush` → `bq_xmit_all` for frames handed over: the target's
+/// `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)` takes them; those it did not take are
+/// returned (`xdp_return_frame_rx_napi`) and counted as XDP send drops.
+pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+    let n = frames.len();
+    if n == 0 {
+        return;
+    }
+    let sent = match target.dev.xdp_xmit_frames(frames, XDP_XMIT_FLUSH) {
+        Ok(s) => (s as usize).min(n),
+        Err(_) => 0,
+    };
+    for _ in sent..n {
+        count_xdp_tx_drop();
+    }
+}
+
+/// `SKB_WITH_OVERHEAD(PAGE_SIZE)` (64-bit): what `xdpf_clone` fits in its
+/// page.
+const SKB_WITH_OVERHEAD_PAGE: usize = 4096 - super::xdp_buff::XDP_SKB_SHARED_INFO_SIZE;
+
+/// `xdpf_clone`: a copy in a fresh order-0 page (`dev_alloc_page`) of the
+/// headroom (the `xdp_frame` and the metadata) and the linear data —
+/// `SKB_WITH_OVERHEAD(PAGE_SIZE)` at most, else `NULL` — with `frame_sz =
+/// PAGE_SIZE` and `MEM_TYPE_PAGE_ORDER0`. Frags are not copied
+/// (`dev_map_enqueue_clone` refuses a frame that has them).
+pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+    let src = xdpf.hard_start_and_data();
+    let totalsize = src.len();
+    if totalsize > SKB_WITH_OVERHEAD_PAGE {
+        return None;
+    }
+    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let base = page.cpu_mut_ptr_at::<u8>(0);
+    // SAFETY: the fresh page holds 4096 >= totalsize bytes and does not
+    // overlap the frame's memory.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), base, totalsize) };
+    let headroom = totalsize - xdpf.data_seg().len as usize;
+    let data = XdpFrameSeg {
+        cpu: base as usize + headroom,
+        dma: page.dma_addr().raw() + headroom as u64,
+        len: xdpf.data_seg().len,
+    };
+    // SAFETY: `data` and the headroom in front of it are inside `page`,
+    // which the frame owns from here on.
+    Some(unsafe {
+        XdpFrameBuf::from_clone(
+            data,
+            xdpf.headroom,
+            xdpf.metasize,
+            4096,
+            XdpMemType::PageOrder0,
+            xdpf.dev_rx,
+            alloc::boxed::Box::new(page),
+        )
+    })
+}
+
+/// An owned `xdp_frame` holding a copy of a frame a driver lent
+/// (`xdp_convert_zc_to_xdp_frame`'s shape: a fresh order-0 page, the data
+/// after `XDP_PACKET_HEADROOM`, frags linearised), for a driver whose receive
+/// buffer cannot become an `xdp_frame` in place. `None` when the frame does
+/// not fit the page or no page is free.
+pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> {
+    const HEADROOM: usize = 256;
+    let len = frame.len();
+    if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
+        return None;
+    }
+    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let base = page.cpu_mut_ptr_at::<u8>(0);
+    let mut at = HEADROOM;
+    for part in core::iter::once(frame.data).chain(frame.frags().iter().copied()) {
+        // SAFETY: `HEADROOM + len` bytes fit the fresh page, which nothing
+        // else references.
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), base.add(at), part.len()) };
+        at += part.len();
+    }
+    let data = XdpFrameSeg {
+        cpu: base as usize + HEADROOM,
+        dma: page.dma_addr().raw() + HEADROOM as u64,
+        len: len as u32,
+    };
+    // SAFETY: the data and its headroom lie in `page`, which the frame owns.
+    Some(unsafe {
+        XdpFrameBuf::from_clone(
+            data,
+            (HEADROOM - super::xdp_buff::XDP_FRAME_SIZE) as u32,
+            0,
+            4096,
+            XdpMemType::PageOrder0,
+            dev_rx,
+            alloc::boxed::Box::new(page),
+        )
+    })
+}
+
+/// `dev_map_enqueue_multi`'s frame hand-out over the targets
+/// [`xdp_do_redirect_multi`] kept: every target but the last gets a clone
+/// (`dev_map_enqueue_clone`: `-EOPNOTSUPP` for a frame with frags, which
+/// "cannot be cloned safely", `-ENOMEM` when `xdpf_clone` fails), the last
+/// one the frame itself; with no target the frame is returned. On an error
+/// the clones queued so far stay queued, as Linux's `bq` entries do, and
+/// the frame is returned.
+pub fn xdp_enqueue_multi_frames(
+    targets: Vec<XdpRedirectTarget>,
+    frame: XdpFrameBuf,
+) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+    let mut out = Vec::with_capacity(targets.len());
+    let mut it = targets.into_iter().peekable();
+    while let Some(t) = it.next() {
+        if it.peek().is_none() {
+            // consume the last copy of the frame
+            out.push((t, frame));
+            return (out, Ok(()));
+        }
+        // Frags live outside the linear frame and cannot be cloned safely.
+        if frame.has_frags() {
+            return (out, Err(-EOPNOTSUPP));
+        }
+        let Some(c) = xdpf_clone(&frame) else {
+            return (out, Err(-12));
+        };
+        out.push((t, c));
+    }
+    // dtab is empty: xdp_return_frame_rx_napi.
+    (out, Ok(()))
 }
 
 /// `xdp_do_redirect` + `xdp_do_flush` for one frame a native driver's

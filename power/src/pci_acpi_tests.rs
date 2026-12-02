@@ -457,3 +457,113 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_pci_platform_waits_for_the_power_grant
 );
+
+/// `acpi_pci_link_allocate` for link devices without a current IRQ: the
+/// last `_PRS` IRQ unless another has a lower penalty (`acpi_irq_balance`),
+/// `_SRS` with a descriptor of the `_PRS` type and sense (shared when
+/// level), and the allocation kept for the next lookup.
+fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
+    use super::{irq_lookup, FwNamespace, PciIrq};
+    super::__test_reset_links();
+    let prt = |rows: &[(u64, u64, &str)]| {
+        pkg(&rows
+            .iter()
+            .map(|(a, p, l)| {
+                Value::Package(alloc::vec![
+                    Value::Integer(*a),
+                    Value::Integer(*p),
+                    Value::String((*l).into()),
+                    Value::Integer(0),
+                ])
+            })
+            .collect::<Vec<_>>())
+    };
+    let buf = |b: &[u8]| Obj::Value(Value::Buffer(b.to_vec()));
+    let model = Model::new(
+        &[
+            ("\\_SB.PCI0", Obj::Device),
+            (
+                "\\_SB.PCI0._HID",
+                Obj::Value(Value::String("PNP0A08".into())),
+            ),
+            (
+                "\\_SB.PCI0._PRT",
+                prt(&[
+                    (0x0001_ffff, 0, "\\_SB.LNKA"),
+                    (0x0002_ffff, 0, "\\_SB.LNKC"),
+                ]),
+            ),
+            ("\\_SB.LNKA", Obj::Device),
+            // No current IRQ.
+            (
+                "\\_SB.LNKA._CRS",
+                buf(&[0x89, 6, 0, 0x0d, 1, 0, 0, 0, 0, 0x79, 0]),
+            ),
+            // ExtendedInterrupt (Consumer, Level, ActiveLow, Shared) {20, 21, 22}
+            (
+                "\\_SB.LNKA._PRS",
+                buf(&[
+                    0x89, 14, 0, 0x0d, 3, 20, 0, 0, 0, 21, 0, 0, 0, 22, 0, 0, 0, 0x79, 0,
+                ]),
+            ),
+            ("\\_SB.LNKA._SRS", Obj::Method),
+            ("\\_SB.LNKC", Obj::Device),
+            ("\\_SB.LNKC._CRS", buf(&[0x23, 0, 0, 0x18, 0x79, 0])),
+            // IRQ (Level, ActiveLow, Shared) {3, 4, 5, 9, 10, 11}
+            ("\\_SB.LNKC._PRS", buf(&[0x23, 0x38, 0x0e, 0x18, 0x79, 0])),
+            ("\\_SB.LNKC._SRS", Obj::Method),
+        ],
+        &[],
+    );
+    let ns = FwNamespace(model.as_ref());
+    let level_low = |gsi| {
+        Some(PciIrq {
+            gsi,
+            level: true,
+            active_low: true,
+        })
+    };
+    let r = (|| {
+        if irq_lookup(&ns, 0, 0, &[0x01 << 3], 1) != level_low(22) {
+            return Err("the last _PRS IRQ of an unused GSI range must be chosen");
+        }
+        let srs = model
+            .taken()
+            .iter()
+            .filter(|c| matches!(c, Call::Exec(p, _) if p == "\\_SB.LNKA._SRS"))
+            .count();
+        if srs != 1 {
+            return Err("acpi_pci_link_set must run _SRS once");
+        }
+        // Initialized: the same IRQ, no second _SRS.
+        if irq_lookup(&ns, 0, 0, &[0x01 << 3], 1) != level_low(22) || !model.taken().is_empty() {
+            return Err("an allocated link keeps its IRQ");
+        }
+        // ISA IRQs: 11, 10 and 9 carry no penalty, 3..5 are ISA_TYPICAL.
+        if irq_lookup(&ns, 0, 0, &[0x02 << 3], 1) != level_low(11) {
+            return Err("acpi_isa_irq_penalty must steer to IRQ 11");
+        }
+        let srs_buf = super::link_srs_buffer(
+            &super::Link {
+                path: "\\_SB.LNKC".into(),
+                possible: alloc::vec![3, 4, 5, 9, 10, 11],
+                active: 0,
+                extended: false,
+                level: true,
+                active_low: true,
+                initialized: false,
+            },
+            11,
+        );
+        if srs_buf != [0x23, 0x00, 0x08, 0x18, 0x79, 0] {
+            return Err("the _SRS IRQ descriptor differs from acpi_pci_link_set");
+        }
+        Ok(())
+    })();
+    super::__test_reset_links();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_pci_link_allocate_from_prs);

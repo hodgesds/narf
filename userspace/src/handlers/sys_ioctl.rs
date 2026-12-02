@@ -2126,6 +2126,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // SIOCETHTOOL: a command the device's driver does not implement
             // is `__dev_ethtool`'s -EOPNOTSUPP, not an unknown ioctl.
             const SIOCETHTOOL: u32 = 0x8946;
+            // SIOCGIFVLAN / SIOCSIFVLAN: `vlan_ioctl_handler`'s
+            // -EOPNOTSUPP for a command it has no case for.
+            const SIOCXIFVLAN: [u32; 2] = [0x8982, 0x8983];
             // NVME_IOCTL_IO_CMD / NVME_IOCTL_IO64_CMD on a controller node:
             // recognised, refused (no I/O-queue passthrough) — EOPNOTSUPP,
             // not the ENOTTY of an unknown ioctl.
@@ -2134,6 +2137,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 || cmd == DRM_IOCTL_MODE_ATOMIC
                 || DRM_IOCTL_VBLANK.contains(&cmd)
                 || cmd == SIOCETHTOOL
+                || SIOCXIFVLAN.contains(&cmd)
                 || NVME_IOCTL_IO_CMDS.contains(&cmd)
             {
                 ctx.set_return(errno_ret(EOPNOTSUPP));

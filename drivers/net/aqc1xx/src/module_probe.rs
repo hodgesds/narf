@@ -18,7 +18,9 @@
 //!   module executor's heartbeat);
 //! - a bound function's `aq_pci_ops.shutdown` is registered with
 //!   `narf_pci_register_shutdown` (`aq_pci_shutdown` at power-off arms WoL
-//!   and drops to D3hot, as built in);
+//!   and drops to D3hot, as built in), and its `aq_pci_ops.remove` with
+//!   `narf_pci_register_remove` (`aq_pci_remove` when the kernel unbinds
+//!   the function, as `pci_device_remove` does);
 //! - `narf_module_exit` is `pci_unregister_driver`: `aq_pci_remove` for
 //!   every bound function, then the executor stops, and a function whose
 //!   descriptor engines read back disabled releases its DMA.
@@ -58,8 +60,9 @@ extern "C" fn aq_pci_probe_thunk(dev_token: u64, _reserved: u64) -> i32 {
     let probed = crate::pci::aq_pci_probe(device, Cap::device(dev_token));
     let ok = probed.is_ok() && rt::spawn_poller(dev_token).is_ok();
     if ok {
-        // `aq_pci_ops.shutdown`.
+        // `aq_pci_ops.shutdown` and `aq_pci_ops.remove`.
         let _ = crate::os::module::ctl_pci::register_shutdown(dev_token, aq_pci_shutdown_thunk);
+        let _ = crate::os::module::ctl_pci::register_remove(dev_token, aq_pci_remove_thunk);
     }
     rt::end_probe(dev_token, ok);
     rt::run();
@@ -91,6 +94,34 @@ extern "C" fn aq_pci_shutdown_thunk(token: u64, state: u32) -> i32 {
                 rt::run();
                 return 0;
             }
+        }
+    }
+    0
+}
+
+/// `aq_pci_ops.remove` (`narf_pci_register_remove`'s callback, run by the
+/// kernel's `pci_device_remove` when the function goes while the module
+/// stays): `aq_pci_remove` for the function the token names; a function
+/// whose descriptor engines read back disabled releases its DMA, as at
+/// module exit.
+extern "C" fn aq_pci_remove_thunk(token: u64) -> i32 {
+    for family in [AqFamily::Atl, AqFamily::Atl2] {
+        let mut i = 0;
+        while let Some(nic) = crate::pci::family_entry(family, i) {
+            i += 1;
+            let bound = !nic.removed.load(Ordering::Acquire)
+                && nic.pdev.as_ref().is_some_and(|p| p.device.token == token);
+            if !bound {
+                continue;
+            }
+            crate::pci::aq_pci_remove_nic(&nic);
+            if dma_engines_idle(&nic.lock().hw) {
+                // SAFETY: the function's descriptor engines are stopped and
+                // bus mastering is off (`pci_disable_device`).
+                let _ = unsafe { ffi::narf_dma_retain_on_teardown(token, 0) };
+            }
+            rt::run();
+            return 0;
         }
     }
     0

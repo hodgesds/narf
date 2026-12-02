@@ -2276,11 +2276,16 @@ state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
 zero-filled statistics snapshot is synthesized. Once the network stack's
-`sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store })`
-is installed (which re-publishes every device), each device also has
-`queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
+`sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store,
+added })` is installed (which re-publishes every device), each device also
+has `queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
 `rx_queue_default_groups`), read and written through the hooks; a store's
-errno maps to `EPERM`, `ENOMEM`, `ENODEV` or `EINVAL`. Ethernet
+errno maps to `EPERM`, `ENOMEM`, `ENODEV`, `ERANGE`, `EOVERFLOW` or
+`EINVAL`. Each re-publication (`sync_net_iface`) follows the count as
+`net_rx_queue_update_kobjects` does: `rx-<n>` directories past it are
+removed, new ones created with `added(dev, n)` run for each
+(`rx_queue_add_kobject` → `rx_queue_default_mask`); other `queues/`
+entries are not touched. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
 reserved for a future implemented TUN/TAP backend and is not synthesized as an
@@ -2357,6 +2362,8 @@ optional local address. Queued stream connections have inode zero until
 accepted. Abstract names render NUL bytes as `@` and retain other bytes.
 The address column is masked and the reference count reports native socket
 ownership, excluding the temporary reference used for enumeration.
+`procfs::net::register_private_table` registers such a table with mode
+0600 (`/proc/net/vlan/config`).
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
@@ -2588,6 +2595,24 @@ one row per online CPU: reschedule IPIs received, sent, and avoided (target
 already notified, target polling in idle, kick already in flight), whether it
 is polling in idle now, and TLB-shootdown IPIs received, requests published
 (kernel and tagged), peers targeted and IPIs sent.
+
+### 3.16 Interrupt descriptors (`/proc/irq`)
+
+`procfs::irq::init` is `kernel/irq/proc.c::init_irq_proc`: it registers
+`/proc/irq/default_smp_affinity` (`irq_default_affinity`; a write without an
+online CPU is `EINVAL`) and installs `register_irq_proc` /
+`unregister_irq_proc` into `narf_interrupts::affinity::set_irq_proc_hooks`, so
+every allocated vector (NARF's interrupt number, as in `/proc/interrupts`) has
+`/proc/irq/<n>/{smp_affinity, smp_affinity_list, affinity_hint, node,
+effective_affinity, effective_affinity_list, spurious}` until it is freed.
+Masks print `nr_cpu_ids` wide (`%*pb` 32-bit hex chunks, `%*pbl` ranges) and
+parse 64 bits wide (`procfs::irq::bitmap_parse` / `bitmap_parselist`, Linux
+`bitmap_parse` / `bitmap_parselist` with their EINVAL / ERANGE / EOVERFLOW
+cases; EOVERFLOW surfaces as `FsError::InvalidData`). A write of
+`smp_affinity{,_list}` is `write_irq_affinity`: `EPERM` unless
+`irq_can_set_affinity_usr` (the files are then 0444), `EINVAL` for a mask
+with no online CPU, otherwise `irq_set_affinity`. A handler's own
+`/proc/irq/<n>/<name>/` directory is not created.
 
 ## 4. Invariants & safety properties
 

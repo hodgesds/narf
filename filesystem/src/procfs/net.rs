@@ -1261,6 +1261,30 @@ pub fn register_table(path: &str, render: fn(u64) -> Vec<u8>) {
     register_proc(path, Arc::new(NetworkTable(render)));
 }
 
+/// A network table only its owner reads (`proc_create_net(..., S_IFREG |
+/// 0600, ...)`, e.g. `/proc/net/vlan/config`).
+#[derive(Debug)]
+struct PrivateNetworkTable(NetworkTable);
+
+impl ProcFile for PrivateNetworkTable {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        self.0.net_view(target)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        self.0.read()
+    }
+
+    fn perms(&self) -> u16 {
+        0o600
+    }
+}
+
+/// [`register_table`] for a mode-0600 table.
+pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
+    register_proc(path, Arc::new(PrivateNetworkTable(NetworkTable(render))));
+}
+
 /// Register every /proc/net/* file. Called from a single boot-time
 /// initcall so the files appear together. Idempotent — repeated
 /// calls just replace the old `Arc<dyn ProcFile>` handles.

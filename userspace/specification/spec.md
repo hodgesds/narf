@@ -86,9 +86,18 @@ GLINK requires administrative up and carrier. Generic Netlink exposes the
 implemented native controls and both compact and verbose feature bitsets.
 Existing network namespace checks and `CAP_NET_ADMIN` policy precede mutations.
 `SIOCSHWTSTAMP`/`SIOCGHWTSTAMP` report the effective ALL/NONE RX and ON/OFF TX
-configuration. AF_PACKET `SO_TIMESTAMPING` reports raw hardware RX times and
-TX `MSG_ERRQUEUE` records (`SCM_TIMESTAMPING`, `PACKET_TX_TIMESTAMP`), preserving
-error-queue readiness and Linux cmsg layouts.
+configuration. `SO_TIMESTAMPING` (`_OLD`/`_NEW`, `struct so_timestamping`)
+works on AF_PACKET, UDP, ping and TCP sockets (`sock_set_timestamping`); a
+send's `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control messages apply to it
+(`__sock_cmsg_send`). TX reports (`SCHED`, `SND` software and hardware, TCP
+`ACK`; `OPT_ID`, `OPT_TSONLY`, `OPT_STATS`, `OPT_TX_SWHW`) share the error
+queue with ICMP errors and are read with `MSG_ERRQUEUE`: `SCM_TIMESTAMPING{,_NEW}`
+(+ `SCM_TIMESTAMPING_OPT_STATS`) then `PACKET_TX_TIMESTAMP`, `IP_RECVERR`
+(with `ip_cmsg_recv` under `OPT_CMSG`) or `IPV6_RECVERR`, raising POLLERR.
+Datagrams the socket layer loops back in-process are stamped as `lo` stamps
+them (`SCHED`, `SND`; TCP's `ACK` at once). Receives report
+`SCM_TIMESTAMPING` (software and driver hardware stamps,
+`SCM_TIMESTAMPING_PKTINFO`) per `__sock_recv_timestamp` / `tcp_recv_timestamp`.
 
 Dynamic CLOCKFD ids resolve the open file's `hardware_clock` interface for
 clock_gettime/getres/settime/adjtime. As Linux `kernel/time/posix-clock.c`,
@@ -2491,8 +2500,8 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   newest binding, `SO_REUSEPORT` groups split by flow. A full `SO_RCVBUF`
   drops the arriving datagram.
 - `recv` supports `MSG_PEEK`, `MSG_TRUNC` (and sets it in `msg_flags`), and
-  `MSG_DONTWAIT`; `MSG_ERRQUEUE` returns `EAGAIN` (no ICMP error queue is
-  kept). An empty queue is `EAGAIN` even when unbound, and `0` after
+  `MSG_DONTWAIT`; `MSG_ERRQUEUE` reads the error queue (`ip_recv_error`:
+  ICMP / local errors and timestamp reports), `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
   `SHUT_RD`. A connected socket whose datagram reaches no local socket gets
   `ECONNREFUSED` once, from the next `recv`/`send`/`SO_ERROR`, and polls
   `POLLERR`.

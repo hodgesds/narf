@@ -1563,12 +1563,14 @@ impl Analysis<'_, '_> {
         st.regs[Reg::R0.as_usize()] = ret;
 
         // A kfunc handed the mutable context pointer can resize the packet
-        // frame — `bpf_xdp_adjust_head`/`_tail` move `data`/`data_end`. Its
-        // `PtrKind::Ctx` argument is the structural marker: no read-only helper
-        // takes one, so its presence is exactly "this call may have moved the
-        // packet window". Every proven packet extent is therefore struck off,
-        // so a subsequent packet access without a fresh `data < data_end`
-        // comparison is rejected. See [`AbsState::invalidate_packet_bounds`].
+        // frame — `bpf_xdp_adjust_head`/`_tail`/`_meta` move `data`/
+        // `data_end`/`data_meta`. Its writable `PtrKind::Ctx` argument is the
+        // structural marker: a read-only helper (the XDP metadata kfuncs)
+        // takes a `READONLY` one, so the presence of a writable one is exactly
+        // "this call may have moved the packet window". Every proven packet
+        // extent is therefore struck off, so a subsequent packet access
+        // without a fresh `data < data_end` comparison is rejected. See
+        // [`AbsState::invalidate_packet_bounds`].
         if desc.args.iter().any(|a| {
             matches!(
                 a.kind,
@@ -1576,7 +1578,7 @@ impl Analysis<'_, '_> {
                     kind: PtrKind::Ctx,
                     ..
                 }
-            )
+            ) && !a.flags.contains(ArgFlags::READONLY)
         }) {
             st.invalidate_packet_bounds();
         }
@@ -1851,8 +1853,9 @@ impl Analysis<'_, '_> {
             })
     }
 
-    /// Check a `&[u8]`-shaped argument: a pointer plus the following
-    /// argument's length.
+    /// Check a byte-region argument: a `&[u8]`-shaped pointer plus the
+    /// following argument's length, or a `&mut MaybeUninit<T>` of its
+    /// [`ArgFlags::fixed_size`].
     fn check_mem_arg(
         &mut self,
         st: &mut AbsState,
@@ -1867,21 +1870,47 @@ impl Analysis<'_, '_> {
             arg: k,
             expected: arg,
         };
-        if !arg.flags.contains(ArgFlags::SIZED_BY_NEXT) {
+        let fixed = arg.flags.fixed_len();
+        let len_max = if arg.flags.contains(ArgFlags::SIZED_BY_NEXT) {
+            let Some(len_reg) = Reg::new(k as u8 + 2) else {
+                return Err(bad);
+            };
+            let AbsValue::Scalar(len) = self.get(st, at, len_reg)? else {
+                return Err(bad);
+            };
+            len.unsigned_bounds().1
+        } else if let Some(n) = fixed {
+            // Linux's `MEM_FIXED_SIZE`: the pointee's size bounds the region
+            // (`check_func_arg` → `check_mem_reg(.., arg_size, ..)`).
+            n
+        } else {
             // An unsized byte pointer carries no length, so there is nothing
             // to check the region against. `validate()` permits the shape
             // because a descriptor is not wrong for having it; the verifier
             // simply cannot prove anything about the access.
             return Err(bad);
-        }
-        let Some(len_reg) = Reg::new(k as u8 + 2) else {
-            return Err(bad);
         };
-        let AbsValue::Scalar(len) = self.get(st, at, len_reg)? else {
-            return Err(bad);
-        };
-        let (_, len_max) = len.unsigned_bounds();
         let writes = arg.flags.contains(ArgFlags::UNINIT);
+        // A fixed-size region is handed to the kfunc as a `&mut T`-shaped
+        // reference (`<&mut MaybeUninit<T>>::from_raw`), and the runtime has
+        // only the program's stack to hand over as one (the interpreter
+        // translates stack offsets alone). Linux's `check_helper_mem_access`
+        // also takes packet, map-value and context memory here; NARF refuses
+        // those, and requires the slot to be naturally aligned (the largest
+        // power of two dividing the size, at most 8) because a Rust reference
+        // must be, where Linux's C kfunc takes a plain pointer.
+        if let Some(n) = fixed {
+            if p.class != PtrClass::Stack {
+                return Err(bad);
+            }
+            let align = 1i64 << n.trailing_zeros().min(3);
+            if p.off
+                .as_const()
+                .is_some_and(|off| off.rem_euclid(align) != 0)
+            {
+                return Err(bad);
+            }
+        }
 
         match p.class {
             PtrClass::Stack => {

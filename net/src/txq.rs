@@ -55,14 +55,36 @@
 //! leave in the order they were sent. Nothing reaches the driver while its
 //! queue is stopped.
 //!
+//! `pfifo_fast` is a `TCQ_F_NOLOCK` qdisc: one runner at a time
+//! (`qdisc_run_begin`, a trylock), and what a run could not finish goes to
+//! the CPU's `NET_TX_SOFTIRQ` through `__QDISC_STATE_MISSED`: a contender
+//! that found the qdisc running, a busy refusal (`dev_requeue_skb`) and a
+//! run that spent its `dev_tx_weight` quota ([`DEV_TX_WEIGHT`], 64 frames)
+//! set it, and `qdisc_run_end` then schedules the qdisc on this CPU's
+//! output queue (`__netif_schedule`). [`net_tx_action`] — a work on the
+//! CPU's high-priority workqueue pool, NARF's stand-in for the softirq —
+//! runs every scheduled qdisc again, so a busy refusal on a queue the
+//! driver did not stop is retried at once. A stopped queue is not
+//! rescheduled (`qdisc_maybe_clear_missed` marks it draining); its
+//! driver's wake pass runs it.
+//!
 //! [`stats`] counts the conditions that should not last: a queue stopped
 //! for more than a second, a connection waiting that long, a sender refused
 //! many times in a row, and a transmit pool with no buffer.
 //!
-//! Not implemented: the adaptive per-queue byte limit of
-//! `lib/dynamic_queue_limits.c`. `sent`/`completed` already carry the byte
-//! and packet counts `netdev_tx_sent_queue`/`netdev_tx_completed_queue`
-//! take, so it can be added here without touching a driver.
+//! # Byte queue limits
+//!
+//! Every queue has its `struct dql` ([`crate::dql::Dql`], `dql_init(HZ)`).
+//! A driver whose Linux original reports its bytes to BQL creates the queue
+//! with [`TxQueue::with_bql`]; then [`TxQueue::sent`] is
+//! `netdev_tx_sent_queue` (`dql_queued`, and `__QUEUE_STATE_STACK_XOFF`
+//! when `dql_avail` goes negative) and [`TxQueue::completed`]
+//! `netdev_tx_completed_queue` (`dql_completed`, clearing `STACK_XOFF` and
+//! scheduling the wake pass once the limit allows). The stack treats a
+//! queue stopped either way as stopped ([`TxQueue::xmit_stopped`],
+//! `netif_xmit_stopped`); the driver's own test stays
+//! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
+//! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -70,7 +92,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// What the device reports for one transmit ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +206,70 @@ pub const PFIFO_FAST_BANDS: usize = 3;
 pub const PRIO2BAND: [u8; TC_PRIO_MAX as usize + 1] =
     [1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
 
+/// A queue's qdisc (`Qdisc_ops`): what `tc qdisc` attaches to one transmit
+/// queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QdiscKind {
+    /// `pfifo_fast` (`TCQ_F_NOLOCK`, three bands of `tx_queue_len` frames):
+    /// the default.
+    PfifoFast = 0,
+    /// `pfifo` (`sch_fifo.c`): one FIFO of `limit` frames, requeued ones
+    /// included.
+    Pfifo = 1,
+    /// `noqueue`: no enqueue; `__dev_queue_xmit` hands the frame to the
+    /// driver or drops it.
+    Noqueue = 2,
+    /// `noop_qdisc` left by deleting a class's qdisc (`mq_graft` with no
+    /// qdisc): every frame is dropped.
+    Noop = 3,
+}
+
+impl QdiscKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Pfifo,
+            2 => Self::Noqueue,
+            3 => Self::Noop,
+            _ => Self::PfifoFast,
+        }
+    }
+    /// `Qdisc_ops->id`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::PfifoFast => "pfifo_fast",
+            Self::Pfifo => "pfifo",
+            Self::Noqueue => "noqueue",
+            Self::Noop => "noop",
+        }
+    }
+}
+
+/// A queue qdisc's counters (`gnet_stats_basic` + `gnet_stats_queue`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QdiscStats {
+    pub bytes: u64,
+    pub packets: u64,
+    pub qlen: u32,
+    pub backlog: u64,
+    pub drops: u64,
+    pub requeues: u64,
+    pub overlimits: u64,
+}
+
+impl QdiscStats {
+    /// `gnet_stats_add_basic` + `gnet_stats_add_queue` (`mq_dump`).
+    pub fn add(&mut self, o: &QdiscStats) {
+        self.bytes += o.bytes;
+        self.packets += o.packets;
+        self.qlen += o.qlen;
+        self.backlog += o.backlog;
+        self.drops += o.drops;
+        self.requeues += o.requeues;
+        self.overlimits += o.overlimits;
+    }
+}
+
 /// One frame in a queue's qdisc: the skb with what `dev_hard_start_xmit`
 /// needs to send it later.
 #[derive(Debug)]
@@ -213,10 +301,7 @@ struct QdiscState {
 }
 
 impl QdiscState {
-    fn dequeue(&mut self) -> Option<QdiscSkb> {
-        if let Some(skb) = self.requeued.pop_front() {
-            return Some(skb);
-        }
+    fn band_dequeue(&mut self) -> Option<QdiscSkb> {
         self.bands.iter_mut().find_map(VecDeque::pop_front)
     }
     fn take_all(&mut self) -> Vec<QdiscSkb> {
@@ -262,10 +347,35 @@ pub struct TxQueue {
     active: AtomicBool,
     /// `qdisc_qlen`, readable without the lock.
     qlen: AtomicU32,
-    /// `qdisc_run_begin` / `qdisc_run_end`: one runner at a time.
+    /// `qdisc_run_begin` / `qdisc_run_end`: one runner at a time
+    /// (`qdisc->seqlock` of a `TCQ_F_NOLOCK` qdisc).
     qdisc_running: AtomicBool,
+    /// `__QDISC_STATE_MISSED`: a run is owed; `qdisc_run_end` schedules it.
+    qdisc_missed: AtomicBool,
+    /// `__QDISC_STATE_DRAINING`: frames wait behind a stopped queue.
+    qdisc_draining: AtomicBool,
+    /// `__QDISC_STATE_SCHED`: on a CPU's output queue.
+    qdisc_sched: AtomicBool,
     qdisc_drops: AtomicU64,
     qdisc_requeues: AtomicU64,
+    /// The attached qdisc's [`QdiscKind`], `tc` handle (0: the default one)
+    /// and `pfifo` limit.
+    qdisc_kind: core::sync::atomic::AtomicU8,
+    qdisc_handle: AtomicU32,
+    fifo_limit: AtomicU32,
+    /// `bstats` (frames that left the qdisc) and `qstats.backlog`.
+    bstats_bytes: AtomicU64,
+    bstats_packets: AtomicU64,
+    backlog: AtomicU64,
+    /// This queue, for `__netif_schedule` to list it.
+    me: Weak<TxQueue>,
+    /// `dev_queue->dql`.
+    dql: crate::dql::Dql,
+    /// The driver reports its bytes (`netdev_tx_sent_queue` /
+    /// `netdev_tx_completed_queue`).
+    uses_bql: bool,
+    /// `__QUEUE_STATE_STACK_XOFF`: BQL stopped the queue.
+    stack_xoff: AtomicBool,
 }
 
 impl TxQueue {
@@ -274,13 +384,25 @@ impl TxQueue {
     /// wake at twice that (`TX_WAKE_THRESHOLD`), both bounded by what an
     /// empty ring offers so a small ring still wakes.
     pub fn new(geometry: TxQueueGeometry) -> Arc<Self> {
+        Self::build(geometry, false)
+    }
+
+    /// [`Self::new`] for a driver whose Linux original uses byte queue
+    /// limits (igc: `netdev_tx_sent_queue` in `igc_tx_map`,
+    /// `netdev_tx_completed_queue` in `igc_clean_tx_irq`,
+    /// `netdev_tx_reset_queue` in `igc_clean_tx_ring`).
+    pub fn with_bql(geometry: TxQueueGeometry) -> Arc<Self> {
+        Self::build(geometry, true)
+    }
+
+    fn build(geometry: TxQueueGeometry, uses_bql: bool) -> Arc<Self> {
         let usable = geometry.ring_len.saturating_sub(1).max(1);
         let stop_thrs = geometry.max_frame_descs.clamp(1, usable);
         let wake_thrs = geometry
             .max_frame_descs
             .saturating_mul(2)
             .clamp(stop_thrs, usable);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             geometry,
             stop_thrs,
             wake_thrs,
@@ -298,8 +420,21 @@ impl TxQueue {
             active: AtomicBool::new(true),
             qlen: AtomicU32::new(0),
             qdisc_running: AtomicBool::new(false),
+            qdisc_missed: AtomicBool::new(false),
+            qdisc_draining: AtomicBool::new(false),
+            qdisc_sched: AtomicBool::new(false),
             qdisc_drops: AtomicU64::new(0),
             qdisc_requeues: AtomicU64::new(0),
+            qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
+            qdisc_handle: AtomicU32::new(0),
+            fifo_limit: AtomicU32::new(0),
+            bstats_bytes: AtomicU64::new(0),
+            bstats_packets: AtomicU64::new(0),
+            backlog: AtomicU64::new(0),
+            me: me.clone(),
+            dql: crate::dql::Dql::default(),
+            uses_bql,
+            stack_xoff: AtomicBool::new(false),
         })
     }
 
@@ -318,6 +453,20 @@ impl TxQueue {
     /// `netif_tx_queue_stopped`.
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+    /// `netif_xmit_frozen_or_stopped` / `netif_xmit_stopped`: the driver
+    /// (`__QUEUE_STATE_DRV_XOFF`) or BQL (`__QUEUE_STATE_STACK_XOFF`)
+    /// stopped the queue, so the stack must not offer it a frame.
+    pub fn xmit_stopped(&self) -> bool {
+        self.is_stopped() || self.stack_xoff.load(Ordering::SeqCst)
+    }
+    /// Whether the queue reports its bytes to BQL ([`Self::with_bql`]).
+    pub fn uses_bql(&self) -> bool {
+        self.uses_bql
+    }
+    /// The queue's `struct dql` (`byte_queue_limits/`).
+    pub fn dql(&self) -> &crate::dql::Dql {
+        &self.dql
     }
     /// Times the queue was woken (`tx_queue_%u_restart`).
     pub fn restarts(&self) -> u64 {
@@ -340,11 +489,33 @@ impl TxQueue {
     pub fn sent(&self, bytes: u32, free: impl Fn() -> u32) {
         self.sent_bytes
             .fetch_add(u64::from(bytes), Ordering::Relaxed);
+        self.netdev_tx_sent_queue(bytes);
         if free() < self.stop_thrs {
             self.mark_stopped();
             if free() >= self.wake_thrs {
                 self.stopped.store(false, Ordering::SeqCst);
             }
+        }
+    }
+
+    /// Driver: `netdev_tx_sent_queue` alone, for a frame posted outside
+    /// [`Self::sent`] (an XSK or launch-time filler frame Linux reports to
+    /// BQL without its stop test): `dql_queued`, and BQL stops the queue
+    /// (`__QUEUE_STATE_STACK_XOFF`) when `dql_avail` goes negative,
+    /// re-checked for a completion that made room meanwhile. Nothing for a
+    /// queue without BQL.
+    pub fn netdev_tx_sent_queue(&self, bytes: u32) {
+        if !self.uses_bql {
+            return;
+        }
+        self.dql.queued(bytes);
+        if self.dql.avail() >= 0 {
+            return;
+        }
+        self.stack_xoff.store(true, Ordering::SeqCst);
+        // "check again in case another CPU has just made room avail"
+        if self.dql.avail() >= 0 {
+            self.stack_xoff.store(false, Ordering::SeqCst);
         }
     }
 
@@ -419,6 +590,7 @@ impl TxQueue {
     /// batch, and only once the wake threshold is reached.
     pub fn completed(&self, pkts: u32, bytes: u64, free: u32) {
         self.completed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.netdev_tx_completed_queue(bytes);
         if pkts != 0 && free >= self.wake_thrs && self.stopped.load(Ordering::SeqCst) {
             self.stopped.store(false, Ordering::SeqCst);
             self.restarts.fetch_add(1, Ordering::Relaxed);
@@ -426,12 +598,35 @@ impl TxQueue {
         }
     }
 
+    /// `netdev_tx_completed_queue`: `dql_completed` for the batch's bytes;
+    /// once the new limit leaves room, a queue BQL stopped runs again
+    /// (`test_and_clear_bit(__QUEUE_STATE_STACK_XOFF)` →
+    /// `netif_schedule_queue`: the driver's wake pass).
+    fn netdev_tx_completed_queue(&self, bytes: u64) {
+        if !self.uses_bql || bytes == 0 {
+            return;
+        }
+        self.dql.completed(bytes.min(u64::from(u32::MAX)) as u32);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.dql.avail() < 0 {
+            return;
+        }
+        if self.stack_xoff.swap(false, Ordering::SeqCst) {
+            self.wake_pending.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Driver: the ring was reset and everything in it discarded
-    /// (`netdev_tx_reset_queue`). Every waiter is released; the frames it
-    /// held are gone and their owners recover them as losses.
+    /// (`netdev_tx_reset_queue`: `STACK_XOFF` cleared, `dql_reset`). Every
+    /// waiter is released; the frames it held are gone and their owners
+    /// recover them as losses.
     pub fn reset(&self) {
         self.sent_bytes.store(0, Ordering::Relaxed);
         self.completed_bytes.store(0, Ordering::Relaxed);
+        if self.uses_bql {
+            self.stack_xoff.store(false, Ordering::SeqCst);
+            self.dql.reset();
+        }
         self.stopped.store(false, Ordering::SeqCst);
         self.wake_pending.store(true, Ordering::SeqCst);
     }
@@ -450,7 +645,7 @@ impl TxQueue {
             let tsq = core::mem::take(&mut lists.tsq);
             // Waiters stay put if the queue stopped again; the next wake
             // sets `wake_pending` and takes them.
-            let waiters = if self.is_stopped() {
+            let waiters = if self.xmit_stopped() {
                 Vec::new()
             } else {
                 core::mem::take(&mut lists.waiters)
@@ -473,7 +668,7 @@ impl TxQueue {
         if !account.waiting.swap(true, Ordering::SeqCst) {
             self.lists.lock().waiters.push(account.id);
         }
-        self.is_stopped()
+        self.xmit_stopped()
     }
 
     // ── qdisc (`pfifo_fast`) ────────────────────────────────────────
@@ -538,9 +733,27 @@ impl TxQueue {
         skb: QdiscSkb,
         limit: u32,
     ) -> Result<(), QdiscSkb> {
-        let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
+        let kind = self.qdisc_kind();
+        // `pfifo_enqueue`: one FIFO (band 0) of `sch->limit` frames counted
+        // with the requeued ones (`sch->q.qlen`).
+        let (band, full) = match kind {
+            QdiscKind::PfifoFast => {
+                let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
+                (band, None)
+            }
+            QdiscKind::Pfifo => (0, Some(self.fifo_limit.load(Ordering::SeqCst))),
+            QdiscKind::Noqueue | QdiscKind::Noop => {
+                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(skb);
+            }
+        };
+        let len = u64::from(skb.frame.len());
         let mut state = self.qdisc.lock();
-        if state.bands[band].len() >= limit as usize {
+        let over = match full {
+            Some(limit) => self.qdisc_len() >= limit,
+            None => state.bands[band].len() >= limit as usize,
+        };
+        if over {
             drop(state);
             self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
             return Err(skb);
@@ -548,41 +761,119 @@ impl TxQueue {
         Self::note_dev(&mut state, dev, queue);
         state.bands[band].push_back(skb);
         self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.backlog.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
 
+    /// The attached qdisc's kind.
+    pub fn qdisc_kind(&self) -> QdiscKind {
+        QdiscKind::from_u8(self.qdisc_kind.load(Ordering::SeqCst))
+    }
+    /// The attached qdisc's `tc` handle; 0 for the default qdisc.
+    pub fn qdisc_handle(&self) -> u32 {
+        self.qdisc_handle.load(Ordering::SeqCst)
+    }
+    /// `pfifo`'s `limit`.
+    pub fn qdisc_limit(&self) -> u32 {
+        self.fifo_limit.load(Ordering::SeqCst)
+    }
+    /// The qdisc's counters (`tc -s qdisc`).
+    pub fn qdisc_stats(&self) -> QdiscStats {
+        QdiscStats {
+            bytes: self.bstats_bytes.load(Ordering::Relaxed),
+            packets: self.bstats_packets.load(Ordering::Relaxed),
+            qlen: self.qdisc_len(),
+            backlog: self.backlog.load(Ordering::Relaxed),
+            drops: self.qdisc_drops(),
+            requeues: self.qdisc_requeues(),
+            overlimits: 0,
+        }
+    }
+    /// `qdisc_bstats_update`: a frame left the qdisc (bypass or dequeue).
+    pub(crate) fn bstats_update(&self, len: u32) {
+        self.bstats_bytes
+            .fetch_add(u64::from(len), Ordering::Relaxed);
+        self.bstats_packets.fetch_add(1, Ordering::Relaxed);
+    }
+    /// `dev_graft_qdisc`: `kind` (handle, `pfifo` limit) replaces the
+    /// queue's qdisc; the old one is reset (`qdisc_reset`, its frames
+    /// dropped) and its counters go with it.
+    pub(crate) fn qdisc_graft(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        kind: QdiscKind,
+        handle: u32,
+        limit: u32,
+    ) {
+        self.qdisc_purge(dev);
+        self.qdisc_drops.store(0, Ordering::Relaxed);
+        self.qdisc_requeues.store(0, Ordering::Relaxed);
+        self.bstats_bytes.store(0, Ordering::Relaxed);
+        self.bstats_packets.store(0, Ordering::Relaxed);
+        self.backlog.store(0, Ordering::Relaxed);
+        self.fifo_limit.store(limit, Ordering::SeqCst);
+        self.qdisc_handle.store(handle, Ordering::SeqCst);
+        self.qdisc_kind.store(kind as u8, Ordering::SeqCst);
+    }
+    /// `fifo_init` as `pfifo`'s `change`: a new `limit`.
+    pub(crate) fn qdisc_set_limit(&self, limit: u32) {
+        self.fifo_limit.store(limit, Ordering::SeqCst);
+    }
+
     /// `dev_requeue_skb`: a frame the driver refused goes back ahead of the
-    /// bands (`q->gso_skb`) and the queue is scheduled (`__netif_schedule`):
-    /// the next wake pass, or the next frame enqueued, sends it.
+    /// bands (`q->gso_skb`, at its head) and a run is owed
+    /// (`__QDISC_STATE_MISSED`, `TCQ_F_NOLOCK`'s `__netif_schedule`):
+    /// `qdisc_run_end` schedules the qdisc on this CPU's output queue.
     pub(crate) fn qdisc_requeue(
         &self,
         dev: &crate::iface::NetIfaceSnapshot,
         queue: u16,
         skb: QdiscSkb,
     ) {
+        let len = u64::from(skb.frame.len());
         {
             let mut state = self.qdisc.lock();
             Self::note_dev(&mut state, dev, queue);
-            state.requeued.push_back(skb);
+            state.requeued.push_front(skb);
         }
         self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.backlog.fetch_add(len, Ordering::Relaxed);
         self.qdisc_requeues.fetch_add(1, Ordering::Relaxed);
         self.wake_pending.store(true, Ordering::SeqCst);
+        self.qdisc_missed.store(true, Ordering::SeqCst);
     }
 
-    fn qdisc_dequeue(&self) -> Option<QdiscSkb> {
-        let skb = self.qdisc.lock().dequeue()?;
-        self.qlen.fetch_sub(1, Ordering::SeqCst);
-        Some(skb)
+    /// [`Self::qdisc_requeue`] for what is left of a dequeued list: the
+    /// frames go back at the head in their order ("appending them would let
+    /// the ones still parked overtake them").
+    fn qdisc_requeue_list(&self, mut list: VecDeque<QdiscSkb>) {
+        let n = list.len();
+        if n != 0 {
+            let bytes: u64 = list.iter().map(|s| u64::from(s.frame.len())).sum();
+            self.backlog.fetch_add(bytes, Ordering::Relaxed);
+            let mut state = self.qdisc.lock();
+            while let Some(skb) = list.pop_back() {
+                state.requeued.push_front(skb);
+            }
+            drop(state);
+            self.qlen.fetch_add(n as u32, Ordering::SeqCst);
+            self.qdisc_requeues.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        self.wake_pending.store(true, Ordering::SeqCst);
+        self.qdisc_missed.store(true, Ordering::SeqCst);
     }
 
-    /// `qdisc_reset`: every waiting frame is dropped; pool buffers go back
-    /// to the pools they came from when the device is still there.
+    /// `qdisc_reset` (with `dev_reset_queue`'s clearing of `MISSED` and
+    /// `DRAINING`): every waiting frame is dropped; pool buffers go back to
+    /// the pools they came from when the device is still there.
     fn qdisc_purge(&self, dev: Option<&crate::iface::NetIfaceSnapshot>) {
+        self.qdisc_missed.store(false, Ordering::SeqCst);
+        self.qdisc_draining.store(false, Ordering::SeqCst);
         let frames = self.qdisc.lock().take_all();
         if frames.is_empty() {
             return;
         }
+        self.backlog.store(0, Ordering::Relaxed);
         self.qlen.fetch_sub(frames.len() as u32, Ordering::SeqCst);
         self.qdisc_drops
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
@@ -594,12 +885,78 @@ impl TxQueue {
         }
     }
 
-    /// `qdisc_run` → `__qdisc_run` → `qdisc_restart` → `sch_direct_xmit`:
-    /// hand the qdisc's frames to the driver while the queue runs. One
-    /// runner at a time (`qdisc_run_begin`); a frame enqueued while another
-    /// ran is sent by it (`qdisc_run_end` re-checks). A busy refusal
-    /// requeues the frame and ends the run until the next wake. A device
-    /// that went away, or no longer uses this queue, has the qdisc reset.
+    /// `qdisc_maybe_clear_missed`: a run that found the queue stopped owes
+    /// nothing (the driver's wake runs the qdisc), unless the queue woke
+    /// meanwhile; a still-stopped queue is marked draining, so senders
+    /// queue behind it instead of bypassing.
+    pub(crate) fn qdisc_maybe_clear_missed(&self) {
+        self.qdisc_missed.store(false, Ordering::SeqCst);
+        if !self.xmit_stopped() {
+            self.qdisc_missed.store(true, Ordering::SeqCst);
+        } else {
+            self.qdisc_draining.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `nolock_qdisc_is_empty`: no run owed and nothing draining. NARF also
+    /// reads `qlen`, closing the window between another sender's enqueue
+    /// and its run that Linux's re-test in `__dev_xmit_skb` narrows.
+    pub(crate) fn nolock_qdisc_is_empty(&self) -> bool {
+        !self.qdisc_missed.load(Ordering::SeqCst)
+            && !self.qdisc_draining.load(Ordering::SeqCst)
+            && self.qdisc_len() == 0
+    }
+
+    /// `qdisc_run_begin` of a `TCQ_F_NOLOCK` qdisc: take the run, or mark
+    /// it owed (`MISSED`) and try once more, so that either this caller
+    /// runs or the runner sees `MISSED` in `qdisc_run_end`.
+    pub(crate) fn qdisc_run_begin(&self) -> bool {
+        if !self.qdisc_running.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        if self.qdisc_missed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        !self.qdisc_running.swap(true, Ordering::SeqCst)
+    }
+
+    /// `qdisc_run_end`: release the run; a run owed meanwhile is scheduled
+    /// (`__netif_schedule`).
+    pub(crate) fn qdisc_run_end(&self) {
+        self.qdisc_running.store(false, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.qdisc_missed.load(Ordering::SeqCst) {
+            self.netif_schedule();
+        }
+    }
+
+    /// `__netif_schedule`: put the qdisc on this CPU's output queue and
+    /// raise `NET_TX_SOFTIRQ` ([`net_tx_action`]), once until it runs
+    /// (`__QDISC_STATE_SCHED`). A deactivated qdisc (`noop_qdisc`) is not
+    /// scheduled.
+    pub fn netif_schedule(&self) {
+        if !self.is_active() || self.qdisc_sched.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            self.qdisc_sched.store(false, Ordering::SeqCst);
+            return;
+        };
+        let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+        OUTPUT_QUEUES[cpu].list.lock().push(me);
+        raise_net_tx_softirq(cpu);
+    }
+
+    /// Whether the qdisc is listed for [`net_tx_action`]
+    /// (`__QDISC_STATE_SCHED`).
+    pub fn qdisc_scheduled(&self) -> bool {
+        self.qdisc_sched.load(Ordering::SeqCst)
+    }
+
+    /// `qdisc_run` → `qdisc_run_begin`, `__qdisc_run`, `qdisc_run_end`:
+    /// hand the qdisc's frames to the driver while the queue runs. A run
+    /// that could not finish is rescheduled (`MISSED`). A device that went
+    /// away, or no longer uses this queue, has the qdisc reset.
     pub(crate) fn qdisc_run(&self) {
         self.qdisc_run_with(None);
     }
@@ -611,54 +968,201 @@ impl TxQueue {
     }
 
     fn qdisc_run_with(&self, dev: Option<&crate::iface::NetIfaceSnapshot>) {
+        if self.qdisc_run_begin() {
+            self.qdisc_run_locked(dev);
+            self.qdisc_run_end();
+        }
+    }
+
+    /// `__qdisc_run`, between `qdisc_run_begin` and `qdisc_run_end`:
+    /// `qdisc_restart` while it sends, at most `dev_tx_weight` frames; a
+    /// spent quota leaves the rest to [`net_tx_action`]
+    /// (`set_bit(__QDISC_STATE_MISSED)`).
+    pub(crate) fn qdisc_run_locked(&self, held: Option<&crate::iface::NetIfaceSnapshot>) {
+        if self.qdisc_len() == 0 {
+            // `pfifo_fast_dequeue` on empty bands: nothing is owed.
+            self.qdisc_missed.store(false, Ordering::SeqCst);
+            self.qdisc_draining.store(false, Ordering::SeqCst);
+            return;
+        }
+        let Some(dev) = self.qdisc.lock().dev.clone() else {
+            return;
+        };
+        let looked_up;
+        let snap = match held {
+            Some(s) if s.net_ns_id == dev.net_ns_id && s.name == dev.name => Some(s),
+            _ => {
+                looked_up = crate::iface::lookup_in(dev.net_ns_id, &dev.name);
+                looked_up.as_ref()
+            }
+        };
+        let driver = snap.and_then(|s| s.tx_backpressure().cloned());
+        let current = driver
+            .as_ref()
+            .and_then(|d| d.tx_queue(dev.queue))
+            .is_some_and(|q| core::ptr::eq(Arc::as_ptr(&q), self));
+        let (Some(snap), Some(driver), true) = (snap, driver, current) else {
+            self.qdisc_purge(snap);
+            return;
+        };
+        // `int quota = READ_ONCE(net_hotdata.dev_tx_weight)`.
+        let mut quota = i64::from(DEV_TX_WEIGHT.load(Ordering::Relaxed) as i32);
         loop {
-            if self.qdisc_len() == 0 || self.is_stopped() {
+            let mut packets = 0u32;
+            if !self.qdisc_restart(snap, &*driver, dev.queue, &mut packets, quota) {
                 return;
             }
-            if self.qdisc_running.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let busy = self.qdisc_restart(dev);
-            self.qdisc_running.store(false, Ordering::SeqCst);
-            if busy {
+            quota -= i64::from(packets);
+            if quota <= 0 {
+                self.qdisc_missed.store(true, Ordering::SeqCst);
                 return;
             }
         }
     }
 
-    /// One `qdisc_run_begin` .. `qdisc_run_end` pass. True when the driver
-    /// refused a frame as busy.
-    fn qdisc_restart(&self, held: Option<&crate::iface::NetIfaceSnapshot>) -> bool {
-        let Some(dev) = self.qdisc.lock().dev.clone() else {
+    /// `qdisc_restart`: `dequeue_skb`, then `sch_direct_xmit`. False when
+    /// nothing more should be sent now: the qdisc is empty, the queue
+    /// stopped, or the driver refused a frame as busy.
+    fn qdisc_restart(
+        &self,
+        snap: &crate::iface::NetIfaceSnapshot,
+        driver: &dyn TxBackpressure,
+        queue: u16,
+        packets: &mut u32,
+        budget: i64,
+    ) -> bool {
+        let Some((first, rest)) = self.dequeue_skb(packets, budget) else {
             return false;
         };
-        let snap = match held {
-            Some(s) if s.net_ns_id == dev.net_ns_id && s.name == dev.name => Some(s.clone()),
-            _ => crate::iface::lookup_in(dev.net_ns_id, &dev.name),
-        };
-        let driver = snap.as_ref().and_then(|s| s.tx_backpressure().cloned());
-        let current = driver
-            .as_ref()
-            .and_then(|d| d.tx_queue(dev.queue))
-            .is_some_and(|q| core::ptr::eq(Arc::as_ptr(&q), self));
-        let (Some(snap), Some(driver), true) = (snap.as_ref(), driver, current) else {
-            self.qdisc_purge(snap.as_ref());
-            return false;
-        };
-        while !self.is_stopped() {
-            let Some(skb) = self.qdisc_dequeue() else {
-                return false;
+        self.sch_direct_xmit(snap, driver, queue, first, rest)
+    }
+
+    /// `dequeue_skb`: a requeued frame first if the queue runs; otherwise,
+    /// unless the queue is stopped (`TCQ_F_ONETXQUEUE`), the next band frame
+    /// and, while the byte budget lasts (`try_bulk_dequeue_skb` with
+    /// `qdisc_avail_bulklimit`), up to `budget` more. A stopped queue yields
+    /// nothing (`qdisc_maybe_clear_missed`).
+    fn dequeue_skb(
+        &self,
+        packets: &mut u32,
+        budget: i64,
+    ) -> Option<(QdiscSkb, VecDeque<QdiscSkb>)> {
+        *packets = 1;
+        let mut state = self.qdisc.lock();
+        if !state.requeued.is_empty() {
+            if self.xmit_stopped() {
+                drop(state);
+                self.qdisc_maybe_clear_missed();
+                return None;
+            }
+            let skb = state.requeued.pop_front()?;
+            drop(state);
+            self.qlen.fetch_sub(1, Ordering::SeqCst);
+            self.backlog
+                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+            return Some((skb, VecDeque::new()));
+        }
+        if self.xmit_stopped() {
+            drop(state);
+            self.qdisc_maybe_clear_missed();
+            return None;
+        }
+        let first = self.pfifo_fast_dequeue(&mut state)?;
+        let mut rest = VecDeque::new();
+        let mut bytelimit = i64::from(self.qdisc_avail_bulklimit()) - i64::from(first.frame.len());
+        let mut cnt = 0i64;
+        while bytelimit > 0 {
+            let Some(next) = self.pfifo_fast_dequeue(&mut state) else {
+                break;
             };
-            match snap.qdisc_xmit(&*driver, dev.queue, skb) {
-                QdiscXmit::Sent | QdiscXmit::Dropped => {}
-                QdiscXmit::Busy(Some(skb)) => {
-                    self.qdisc_requeue(snap, dev.queue, skb);
-                    return true;
-                }
-                QdiscXmit::Busy(None) => return true,
+            bytelimit -= i64::from(next.frame.len());
+            rest.push_back(next);
+            cnt += 1;
+            if cnt >= budget {
+                break;
             }
         }
-        false
+        *packets += cnt as u32;
+        Some((first, rest))
+    }
+
+    /// `pfifo_fast_dequeue`: band 0 first. Empty bands with a run owed or
+    /// draining clear both and look once more.
+    fn pfifo_fast_dequeue(&self, state: &mut QdiscState) -> Option<QdiscSkb> {
+        let mut need_retry = true;
+        loop {
+            if let Some(skb) = state.band_dequeue() {
+                self.qlen.fetch_sub(1, Ordering::SeqCst);
+                // `qdisc_update_stats_at_dequeue`.
+                self.backlog
+                    .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+                self.bstats_update(skb.frame.len());
+                return Some(skb);
+            }
+            if need_retry
+                && (self.qdisc_missed.load(Ordering::SeqCst)
+                    || self.qdisc_draining.load(Ordering::SeqCst))
+            {
+                self.qdisc_missed.store(false, Ordering::SeqCst);
+                self.qdisc_draining.store(false, Ordering::SeqCst);
+                need_retry = false;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    /// `qdisc_avail_bulklimit`: the bytes BQL lets the queue take now
+    /// (`dql_avail`); 0 for a queue without byte limits ("Non-BQL migrated
+    /// drivers will return 0, too"), which dequeues one frame at a time.
+    fn qdisc_avail_bulklimit(&self) -> i32 {
+        self.dql.avail()
+    }
+
+    /// `sch_direct_xmit` → `dev_hard_start_xmit`: the frames go to the
+    /// driver in order, each but the last with `xmit_more`; a stopped queue
+    /// takes none (`qdisc_maybe_clear_missed`), and one that stops after a
+    /// frame takes no more (`NETDEV_TX_BUSY`). What was not sent is
+    /// requeued at the head (`dev_requeue_skb`) and the run ends.
+    fn sch_direct_xmit(
+        &self,
+        snap: &crate::iface::NetIfaceSnapshot,
+        driver: &dyn TxBackpressure,
+        queue: u16,
+        first: QdiscSkb,
+        mut rest: VecDeque<QdiscSkb>,
+    ) -> bool {
+        if self.xmit_stopped() {
+            self.qdisc_maybe_clear_missed();
+            rest.push_front(first);
+            self.qdisc_requeue_list(rest);
+            return false;
+        }
+        let mut skb = first;
+        loop {
+            skb.meta.more = !rest.is_empty();
+            match snap.qdisc_xmit(driver, queue, skb) {
+                QdiscXmit::Sent | QdiscXmit::Dropped => {}
+                QdiscXmit::Busy(Some(skb)) => {
+                    rest.push_front(skb);
+                    self.qdisc_requeue_list(rest);
+                    return false;
+                }
+                QdiscXmit::Busy(None) => {
+                    self.qdisc_requeue_list(rest);
+                    return false;
+                }
+            }
+            let Some(next) = rest.pop_front() else {
+                return true;
+            };
+            if self.is_stopped() {
+                rest.push_front(next);
+                self.qdisc_requeue_list(rest);
+                return false;
+            }
+            skb = next;
+        }
     }
 
     fn tsq_ready(&self, id: u32) {
@@ -670,6 +1174,291 @@ impl TxQueue {
     pub(crate) fn waiter_count(&self) -> usize {
         self.lists.lock().waiters.len()
     }
+}
+
+/// `net_hotdata.dev_tx_weight`: `weight_p` (64) × `dev_weight_tx_bias` (1),
+/// the frames one `__qdisc_run` sends before it hands the qdisc to
+/// [`net_tx_action`] (`proc_do_dev_weight` keeps it in step with
+/// `net.core.dev_weight` and `net.core.dev_weight_tx_bias`).
+pub static DEV_TX_WEIGHT: AtomicU32 = AtomicU32::new(64);
+
+/// `weight_p`, `dev_weight_rx_bias`, `dev_weight_tx_bias`.
+static DEV_WEIGHT: IrqSafeSpinLock<(u32, u32, u32)> = IrqSafeSpinLock::new((64, 1, 1));
+
+/// `(weight_p, dev_weight_rx_bias, dev_weight_tx_bias)`
+/// (`net.core.dev_weight`, `dev_weight_rx_bias`, `dev_weight_tx_bias`).
+pub fn dev_weight() -> (u32, u32, u32) {
+    *DEV_WEIGHT.lock()
+}
+
+/// `proc_do_dev_weight`: store the given values, then `dev_tx_weight =
+/// weight_p * dev_weight_tx_bias` (C `int` arithmetic). NARF's backlog
+/// polls with the NAPI budget, so `dev_rx_weight` is kept but not used.
+pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option<u32>) {
+    let mut w = DEV_WEIGHT.lock();
+    if let Some(v) = weight {
+        w.0 = v;
+    }
+    if let Some(v) = rx_bias {
+        w.1 = v;
+    }
+    if let Some(v) = tx_bias {
+        w.2 = v;
+    }
+    DEV_TX_WEIGHT.store(w.0.wrapping_mul(w.2), Ordering::Relaxed);
+}
+
+/// `softnet_data.output_queue` of one CPU and its `NET_TX_SOFTIRQ`: a work
+/// on that CPU's high-priority workqueue pool. Raising is one queued work
+/// (`raise_softirq_irqoff`); running it takes the whole list.
+struct OutputQueue {
+    list: IrqSafeSpinLock<Vec<Arc<TxQueue>>>,
+    work: WorkStruct,
+}
+
+static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
+    OutputQueue {
+        list: IrqSafeSpinLock::new(Vec::new()),
+        work: WorkStruct::new(WorkFn::Sync(net_tx_action_work)),
+    }
+}; MAX_CPUS];
+
+/// Tests run [`net_tx_action`] themselves (`__net_tx_action_for_test`).
+static TX_ACTION_INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+/// `raise_softirq_irqoff(NET_TX_SOFTIRQ)` on `cpu`.
+fn raise_net_tx_softirq(cpu: usize) {
+    if TX_ACTION_INLINE_FOR_TEST.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the work is a static; it is never moved or freed.
+    let _ = unsafe {
+        workqueue::queue_work_on(
+            cpu,
+            workqueue::system_highpri_wq(),
+            &OUTPUT_QUEUES[cpu].work,
+        )
+    };
+}
+
+fn net_tx_action_work(r: WorkRef) {
+    if let Some(cpu) = OUTPUT_QUEUES
+        .iter()
+        .position(|o| core::ptr::eq(&o.work, r.as_ptr()))
+    {
+        net_tx_action(cpu);
+    }
+}
+
+/// `net_tx_action`'s output-queue half for `cpu`: every qdisc scheduled
+/// there is taken off the list, its `__QDISC_STATE_SCHED` cleared, and run
+/// (`qdisc_run`); a deactivated one is only unlisted. A qdisc that cannot
+/// finish schedules itself again (`qdisc_run_end`).
+pub fn net_tx_action(cpu: usize) {
+    let Some(out) = OUTPUT_QUEUES.get(cpu) else {
+        return;
+    };
+    let head = core::mem::take(&mut *out.list.lock());
+    for q in head {
+        q.qdisc_sched.store(false, Ordering::SeqCst);
+        if q.is_active() {
+            q.qdisc_run();
+        }
+    }
+}
+
+/// Tests: `on` keeps `__netif_schedule` from raising the softirq; the test
+/// runs [`__net_tx_action_for_test`] where the softirq would have run.
+#[cfg(any(test, feature = "kernel-test"))]
+pub fn __set_tx_action_inline_for_test(on: bool) {
+    TX_ACTION_INLINE_FOR_TEST.store(on, Ordering::Release);
+}
+
+/// Tests: run every CPU's output queue now; how many qdiscs ran.
+#[cfg(any(test, feature = "kernel-test"))]
+pub fn __net_tx_action_for_test() -> usize {
+    let mut ran = 0;
+    for (cpu, queue) in OUTPUT_QUEUES.iter().enumerate().take(MAX_CPUS) {
+        ran += queue.list.lock().len();
+        net_tx_action(cpu);
+    }
+    ran
+}
+
+// ── link watch (`net/core/link_watch.c`, `sch_generic.c` `dev_activate` /
+// `dev_deactivate`) for every device with a transmit-queue contract ──────
+
+/// `netif_carrier_ok` as the link watch reads it: the carrier the driver
+/// last reported, or on for a driver that never reported one (Linux's
+/// `__LINK_STATE_NOCARRIER` starts clear; `netif_carrier_off` sets it).
+fn carrier_ok(dev: &crate::iface::NetIfaceSnapshot) -> bool {
+    dev.carrier || !dev.carrier_known
+}
+
+fn for_each_tx_queue(dev: &crate::iface::NetIfaceSnapshot, f: impl Fn(&Arc<TxQueue>)) {
+    let Some(driver) = dev.tx_backpressure() else {
+        return;
+    };
+    for q in 0..driver.tx_queue_count() {
+        if let Some(txq) = driver.tx_queue(q) {
+            f(&txq);
+        }
+    }
+}
+
+/// `dev_activate`: with carrier, every queue gets its qdisc back
+/// (`transition_one_qdisc`); without, "Delay activation until next
+/// carrier-on event".
+pub fn dev_activate(dev: &crate::iface::NetIfaceSnapshot) {
+    if !carrier_ok(dev) {
+        return;
+    }
+    for_each_tx_queue(dev, |q| q.activate());
+}
+
+/// `dev_deactivate`: every queue's qdisc becomes `noop_qdisc`
+/// (`dev_deactivate_queue`) and what waited in it is dropped
+/// (`dev_reset_queue`), pool buffers back to their pools.
+pub fn dev_deactivate(dev: &crate::iface::NetIfaceSnapshot) {
+    for_each_tx_queue(dev, |q| {
+        q.active.store(false, Ordering::SeqCst);
+        q.qdisc_purge(Some(dev));
+    });
+}
+
+/// `linkwatch_do_dev` for a carrier change: an up device (`IFF_UP`) is
+/// activated with carrier and deactivated without. NARF runs it when the
+/// driver reports the change, as Linux's urgent events are; Linux defers
+/// a carrier loss to the next `linkwatch_event` (at most a second).
+pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
+    if !dev.link_up {
+        return;
+    }
+    if carrier_ok(dev) {
+        dev_activate(dev);
+    } else {
+        dev_deactivate(dev);
+    }
+}
+
+/// A driver installed or replaced its transmit-queue contract: an up
+/// device's new queues take the state the link watch gave the device.
+pub fn linkwatch_attach(dev: &crate::iface::NetIfaceSnapshot) {
+    linkwatch_do_dev(dev);
+}
+
+// ── the device's root qdisc (`dev->qdisc`) and `tc` handles ────────────
+
+/// What `dev->qdisc` is for a device with a transmit-queue contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootQdisc {
+    /// `mq` with this handle; each queue's qdisc is the leaf of class
+    /// `<handle>:<queue + 1>`.
+    Mq { handle: u32 },
+    /// The queues' own qdisc (`dev_graft_qdisc` on every queue): a
+    /// single-queue device's default, or one kind grafted at the root.
+    Queues,
+}
+
+struct RootEntry {
+    driver: Weak<dyn TxBackpressure>,
+    root: RootQdisc,
+}
+
+static ROOTS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
+/// gives a multi-queue device `mq` (handle 0) and a single-queue one its
+/// queue's qdisc.
+pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
+    ROOTS
+        .lock()
+        .iter()
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+        .map(|e| e.root)
+        .unwrap_or(if driver.tx_queue_count() > 1 {
+            RootQdisc::Mq { handle: 0 }
+        } else {
+            RootQdisc::Queues
+        })
+}
+
+/// Record `dev->qdisc` for `driver`'s device; entries of contracts that
+/// went away are dropped.
+pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) {
+    let mut roots = ROOTS.lock();
+    roots.retain(|e| e.driver.strong_count() != 0);
+    match roots
+        .iter_mut()
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+    {
+        Some(e) => e.root = root,
+        None => roots.push(RootEntry {
+            driver: Arc::downgrade(driver),
+            root,
+        }),
+    }
+}
+
+/// `dev->qdisc->ops->id` (`IFLA_QDISC`).
+pub fn root_qdisc_id(driver: &Arc<dyn TxBackpressure>) -> &'static str {
+    match root_qdisc(driver) {
+        RootQdisc::Mq { .. } => "mq",
+        RootQdisc::Queues => driver
+            .tx_queue(0)
+            .map_or("noqueue", |q| q.qdisc_kind().id()),
+    }
+}
+
+/// `dev_qdisc_change_tx_queue_len`: every `pfifo_fast` (the only kind with
+/// `change_tx_queue_len`) resizes its bands to the device's new
+/// `tx_queue_len`; frames past the new length are freed, the newest first
+/// (`ptr_ring_resize`).
+pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
+    for_each_tx_queue(dev, |q| {
+        if q.qdisc_kind() != QdiscKind::PfifoFast {
+            return;
+        }
+        let mut freed = Vec::new();
+        {
+            let mut state = q.qdisc.lock();
+            for band in &mut state.bands {
+                while band.len() > dev.tx_queue_len as usize {
+                    if let Some(skb) = band.pop_back() {
+                        freed.push(skb);
+                    }
+                }
+            }
+        }
+        let bytes: u64 = freed.iter().map(|s| u64::from(s.frame.len())).sum();
+        q.qlen.fetch_sub(freed.len() as u32, Ordering::SeqCst);
+        q.backlog.fetch_sub(bytes, Ordering::Relaxed);
+        for skb in freed {
+            dev.tx_return(skb.frame);
+        }
+    });
+}
+
+/// `qdisc_alloc_handle`'s cursor (`autohandle`), shared by every device.
+static AUTOHANDLE: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// `qdisc_alloc_handle`: the first auto-handle major (`8000:`..`fffe:`)
+/// after the last one handed out that `in_use` does not report, wrapping
+/// once; `None` (`-ENOSPC`) when all are taken.
+pub(crate) fn qdisc_alloc_handle(in_use: impl Fn(u32) -> bool) -> Option<u32> {
+    const BASE: u32 = 0x8000;
+    const END: u32 = 0xFFFE;
+    const COUNT: u32 = END - BASE + 1;
+    let auto = AUTOHANDLE.load(Ordering::SeqCst);
+    let start = ((auto >> 16).wrapping_sub(BASE).wrapping_add(1)) % COUNT;
+    for i in 0..COUNT {
+        let handle = (((start + i) % COUNT) + BASE) << 16;
+        if !in_use(handle) {
+            AUTOHANDLE.store(handle, Ordering::SeqCst);
+            return Some(handle);
+        }
+    }
+    None
 }
 
 /// What `dev_hard_start_xmit` did with a frame from the qdisc.
@@ -788,6 +1577,57 @@ pub mod stats {
     pub static LONG_STOPS: AtomicU64 = AtomicU64::new(0);
     /// A frame was copied because its queue's zero-copy pool was empty.
     pub static POOL_EMPTY: AtomicU64 = AtomicU64::new(0);
+    /// Buffers growth added to transmit pools that ran dry.
+    pub static POOL_GROWN: AtomicU64 = AtomicU64::new(0);
+}
+
+// ── transmit pool growth ────────────────────────────────────────────────
+
+/// Buffers one growth step adds to a transmit pool that ran dry, up to the
+/// pool's cap.
+pub const TX_POOL_GROW_STEP: usize = 8;
+
+/// Pools waiting to grow, and the work that grows them.
+static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
+    IrqSafeSpinLock::new(Vec::new());
+static POOL_GROW_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(tx_pool_grow_work));
+
+/// A zero-copy transmit pool had no buffer for a frame the stack wanted to
+/// build in it: grow it by [`TX_POOL_GROW_STEP`] buffers, up to its cap,
+/// from a `system_wq` work (allocation stays off the packet path; the
+/// frame that found the pool empty is built in memory). Linux allocates
+/// each skb as it is built; a pool that starts small and grows when the
+/// traffic needs it is NARF's equivalent, without the up-front reservation
+/// of a pool sized for the ring's worst case.
+pub fn tx_pool_grow(pool: &Arc<narf_io::pool::DmaPool>) {
+    {
+        let mut list = POOL_GROW.lock();
+        if list.iter().any(|p| Arc::ptr_eq(p, pool)) {
+            return;
+        }
+        list.push(pool.clone());
+    }
+    if TX_ACTION_INLINE_FOR_TEST.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the work is a static; it is never moved or freed.
+    let _ = unsafe { workqueue::queue_work(workqueue::system_wq(), &POOL_GROW_WORK) };
+}
+
+fn tx_pool_grow_work(_: WorkRef) {
+    tx_pool_grow_run();
+}
+
+/// Grow every pool waiting; the buffers added.
+pub fn tx_pool_grow_run() -> usize {
+    let pools = core::mem::take(&mut *POOL_GROW.lock());
+    let mut added = 0;
+    for pool in pools {
+        let n = pool.prefill(TX_POOL_GROW_STEP);
+        stats::POOL_GROWN.fetch_add(n as u64, Ordering::Relaxed);
+        added += n;
+    }
+    added
 }
 
 static LAST_REPORT: AtomicU64 = AtomicU64::new(0);

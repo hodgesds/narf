@@ -48,6 +48,7 @@ pub use crate::tcp::core::{
     TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK,
     TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
 };
+pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
 
 // ── ARP legacy cache (kept for compat with non-TCP callers) ─────
@@ -102,9 +103,26 @@ pub fn send_arp_request(target_ip: [u8; 4]) -> Result<(), ()> {
 
 pub fn send_arp_request_in(net_ns_id: u64, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::for_dst_in(net_ns_id, target_ip).ok_or(())?;
-    let mut frame = [0u8; 60];
-    let n = pkt::build_arp_request(&mut frame, iface.mac, iface.ipv4, target_ip).ok_or(())?;
-    iface.xmit(&frame[..n])
+    arp_xmit(&iface, |frame| {
+        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
+    })
+}
+
+/// `arp_xmit`: an ARP frame built straight in a buffer of the device's
+/// zero-copy pool when it has one (`NetIfaceSnapshot::tx_buf`; ARP has no
+/// flow, so the queue is the one its EtherType hashes to), else in memory.
+pub(crate) fn arp_xmit(
+    dev: &iface::NetIfaceSnapshot,
+    build: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> Result<(), ()> {
+    const ARP_PROBE: [u8; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x06];
+    let mut frame = dev.tx_buf(60, &ARP_PROBE, iface::TxSkbInfo::default());
+    let Some(n) = build(&mut frame) else {
+        frame.discard(dev);
+        return Err(());
+    };
+    frame.truncate(n);
+    frame.xmit(dev, crate::TxMeta::plain(), iface::TxSkbInfo::default())
 }
 
 /// `arp_solicit` on a given device: the neighbour table is per device, so
@@ -112,9 +130,9 @@ pub fn send_arp_request_in(net_ns_id: u64, target_ip: [u8; 4]) -> Result<(), ()>
 /// device's address.
 pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::lookup_in(net_ns_id, iface_name).ok_or(())?;
-    let mut frame = [0u8; 60];
-    let n = pkt::build_arp_request(&mut frame, iface.mac, iface.ipv4, target_ip).ok_or(())?;
-    iface.xmit(&frame[..n])
+    arp_xmit(&iface, |frame| {
+        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
+    })
 }
 
 /// Non-blocking neighbour lookup: the cached MAC for `ip`, or `None`.
@@ -622,7 +640,8 @@ fn rx_handler_with(
     // resizing program's `[data, data_end)` is `frame[..len]`.
     let frame = &mut frame[..len];
 
-    // `netif_receive_skb` → `__netif_receive_skb_core`: `eth_type_trans`,
+    // `napi_gro_receive` (software GRO), then `netif_receive_skb` for what
+    // it releases: RPS, then `__netif_receive_skb_core` — `eth_type_trans`,
     // `skb_vlan_untag`, the AF_PACKET taps (tagged with the device the frame
     // arrived on: `sll_ifindex = skb->dev->ifindex`), `check_vlan_id`, the
     // protocol-specific hooks, then `l3_receive` below.
@@ -634,23 +653,42 @@ fn rx_handler_with(
             looked_up.as_ref()
         }
     };
-    crate::rx_core::netif_receive_skb(tap_dev, _iface_name, net_ns_id, frame, meta, queue);
+    // `skb_defer_rx_timestamp` (Linux: in `netif_receive_skb_internal`,
+    // after GRO, which never merges the PTP frames it takes): a PHY
+    // timestamper may hold a PTP frame and hand it back stamped.
+    if crate::sock_tstamp::skb_defer_rx_timestamp(bypass_iface, frame, meta) {
+        return;
+    }
+    crate::gro::napi_gro_receive(tap_dev, _iface_name, net_ns_id, frame, meta, queue);
+}
+
+/// `netif_rx` for a frame a PHY timestamper deferred
+/// (`skb_complete_rx_timestamp`): it continues where
+/// `skb_defer_rx_timestamp` stopped it.
+pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
+    let dev = iface::lookup(name);
+    let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
+    crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
 }
 
 /// The protocol handlers' half of `__netif_receive_skb_core`
 /// (`deliver_ptype_list_skb` reaching `arp_rcv` / `ip_rcv` / `ipv6_rcv`)
-/// for a frame the receive core finished with. `dev` is the device the
-/// frame arrived on, `iface_name` the ingress the handlers see.
+/// for a frame the receive core finished with (software GRO ran before it,
+/// in [`crate::gro::napi_gro_receive`]). `iface_name` is the ingress the
+/// handlers see; `otherhost` that the frame is `PACKET_OTHERHOST` (by its
+/// destination MAC or `check_vlan_id`).
 pub(crate) fn l3_receive(
-    dev: Option<&iface::NetIfaceSnapshot>,
     iface_name: Option<&str>,
     net_ns_id: u64,
     skb: &crate::rx_core::RxSkb<'_>,
+    otherhost: bool,
 ) {
-    // `check_vlan_id` made it `PACKET_OTHERHOST`: `ip_rcv_core` and
-    // `ipv6_rcv` drop it and count `rx_otherhost_dropped`
-    // (`dev_core_stats_rx_otherhost_dropped_inc`); `arp_rcv` drops it.
-    if skb.vlan_otherhost {
+    // "When the interface is in promisc. mode, drop all the crap that it
+    // receives, do not try to analyse it": `ip_rcv_core` and `ipv6_rcv`
+    // drop a `PACKET_OTHERHOST` frame and count `rx_otherhost_dropped`
+    // (`dev_core_stats_rx_otherhost_dropped_inc`); `arp_rcv` drops it
+    // silently. The packet taps already saw it.
+    if otherhost {
         if matches!(skb.protocol, ETHERTYPE_IPV4 | ETHERTYPE_IPV6) {
             if let Some(name) = iface_name {
                 iface::note_rx_otherhost_dropped(name, 1);
@@ -662,31 +700,15 @@ pub(crate) fn l3_receive(
         rx_queue: skb.queue,
         ..RxCsum::from_meta(&skb.meta)
     };
-
-    // Software GRO coalesces in-order TCP segments into one large frame before
-    // L3 dispatch, cutting per-segment stack work on the receive side. It holds
-    // state across frames, so two paths bypass it and dispatch inline — a
-    // byte-for-byte match for the pre-GRO code:
-    //   * loopback, which has no poll loop to flush held flows; and
-    //   * interfaces that have not opted in (GRO stays disabled by default).
-    // GRO keys the flow by the tags the frame arrived with (`vlan_all` and
-    // the in-frame headers `vlan_gro_receive` compares), so tagged frames
-    // coalesce only with their own VLAN.
     // `skb->hash` while the handlers run: `sock_rps_save_rxhash`.
     let rfs = crate::rps::rfs_needed();
     if rfs {
         crate::rps::set_current_rx_hash(skb.meta.rx_hash);
     }
-    let name = iface_name.unwrap_or("");
-    if dev.is_some_and(|dev| dev.software_gro)
-        && !name.is_empty()
-        && name != "lo"
-        && skb.protocol == ETHERTYPE_IPV4
-    {
-        gro_rx::offer(skb, name, net_ns_id, csum);
-    } else {
-        dispatch_l3_proto(iface_name, net_ns_id, skb.protocol, skb.network(), csum);
-    }
+    // `skb_hwtstamps(skb)` while the handlers run, for the sockets that
+    // queue the frame (`sock_recv_timestamp`, `tcp_recv_timestamp`).
+    let _hwtstamp = crate::sock_tstamp::RxTstampScope::enter(skb.meta.timestamp_ns);
+    dispatch_l3_proto(iface_name, net_ns_id, skb.protocol, skb.network(), csum);
     if rfs {
         crate::rps::set_current_rx_hash(0);
     }
@@ -695,11 +717,9 @@ pub(crate) fn l3_receive(
 /// The checksum state a received frame reaches the protocol handlers with.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct RxCsum {
-    /// GRO already summed the IPv4 header (software GRO only: Linux
-    /// always re-verifies it in `ip_rcv_core`).
-    hdr: bool,
     /// `skb_csum_unnecessary`: the transport checksum need not be verified
-    /// (GRO validated it, or the driver set `CHECKSUM_UNNECESSARY`).
+    /// (GRO validated it, or the driver set `CHECKSUM_UNNECESSARY`). The
+    /// IPv4 header is always summed (`ip_rcv_core`).
     l4: bool,
     /// `skb_get_rx_queue`: the RX queue the driver recorded
     /// (`skb_record_rx_queue`), which a forwarded packet's transmit queue
@@ -708,18 +728,10 @@ struct RxCsum {
 }
 
 impl RxCsum {
-    /// GRO's verdict: header and TCP checksum both summed.
-    const GRO: Self = Self {
-        hdr: true,
-        l4: true,
-        rx_queue: None,
-    };
-
     /// The driver's verdict: `CHECKSUM_UNNECESSARY` covers the transport
     /// checksum, never the IPv4 header.
     fn from_meta(meta: &crate::RxMeta) -> Self {
         Self {
-            hdr: false,
             l4: meta.csum_unnecessary(),
             rx_queue: None,
         }
@@ -782,101 +794,11 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
         || crate::ipv6::addrs::is_local_in(net_ns_id, &dst)
 }
 
-/// Per-CPU software GRO (receive-side coalescing). Off by default; enabling
-/// changes what the protocol stack observes, so it is opt-in until exercised
-/// on real multi-queue hardware. One coalescer per CPU keeps the receive flow
-/// of data L1/L2-local and lock-free across cores; the per-CPU lock guards
-/// against a mid-poll task migration or a nested RX only.
-mod gro_rx {
-    use super::{dispatch_l3_proto, IrqSafeSpinLock, RxCsum};
-    use crate::gro::{Disposition, Gro, GroSkb, Released};
-    use crate::pkt::ETHERTYPE_IPV4;
-
-    const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
-    static TABLES: [IrqSafeSpinLock<Gro>; MAX_CPUS] =
-        [const { IrqSafeSpinLock::new(Gro::new()) }; MAX_CPUS];
-
-    fn cpu() -> usize {
-        narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)
-    }
-
-    /// Deliver a frame GRO released: every one passed its IPv4 header and
-    /// TCP checksum validation (or the driver's), and carries the interface
-    /// and namespace it was offered under.
-    fn deliver(r: &Released) {
-        dispatch_l3_proto(
-            Some(&r.iface),
-            r.net_ns_id,
-            ETHERTYPE_IPV4,
-            r.frame.get(r.net_off..).unwrap_or(&[]),
-            RxCsum {
-                rx_queue: r.queue,
-                ..RxCsum::GRO
-            },
-        );
-    }
-
-    /// Offer one received frame to this CPU's coalescer (`napi_gro_receive`
-    /// → `dev_gro_receive`) and dispatch whatever it releases now (0 when
-    /// the frame was merged/held, 1–2 on a flush). The lock is dropped before
-    /// dispatch so the protocol handlers never run under it. The flow's
-    /// identity is `gro_list_prepare`'s: the device, the tags the frame
-    /// arrived with (`vlan_all` and the in-frame headers), the hash and the
-    /// MAC header; the driver's `CHECKSUM_UNNECESSARY` spares the TCP sum.
-    pub fn offer(skb: &crate::rx_core::RxSkb<'_>, iface_name: &str, net_ns_id: u64, csum: RxCsum) {
-        let gro_skb = GroSkb {
-            iface: iface_name,
-            net_ns_id,
-            tags: skb.wire_tags,
-            hash: skb.meta.rx_hash,
-            queue: skb.queue,
-            net_off: skb.net_off,
-            csum_unnecessary: csum.l4,
-        };
-        // An empty Vec does not allocate: a frame GRO neither holds nor
-        // flushes for costs no copy and no allocation.
-        let mut released = alloc::vec::Vec::new();
-        let disposition = TABLES[cpu()]
-            .lock()
-            .offer_skb(&gro_skb, &skb.frame, &mut released);
-        for r in &released {
-            deliver(r);
-        }
-        if let Disposition::Deliver { verified } = disposition {
-            let csum = if verified {
-                RxCsum {
-                    rx_queue: csum.rx_queue,
-                    ..RxCsum::GRO
-                }
-            } else {
-                csum
-            };
-            dispatch_l3_proto(
-                Some(iface_name),
-                net_ns_id,
-                skb.protocol,
-                skb.network(),
-                csum,
-            );
-        }
-    }
-
-    /// Drain every held flow on this CPU (NAPI-complete / RX-pump park).
-    /// Each frame goes to the interface and namespace it was held for, since
-    /// a drain can span flows from several ifaces handled on this core.
-    pub fn flush() {
-        let drained = TABLES[cpu()].lock().flush();
-        for r in &drained {
-            deliver(r);
-        }
-    }
-}
-
 /// Flush this CPU's held GRO flows. Drivers call this at NAPI-complete / when
 /// the RX pump parks, so coalesced data is never stranded waiting for the next
 /// segment that may not arrive.
 pub fn gro_flush() {
-    gro_rx::flush();
+    crate::gro::gro_flush();
 }
 
 /// ARP handler with optional ingress-iface context. When `iface_name`
@@ -945,10 +867,9 @@ fn arp_reply_from_ingress(net_ns_id: u64, iface_name: Option<&str>, arp: &pkt::A
     let Some(dev) = dev else {
         return;
     };
-    let mut frame = [0u8; 60];
-    if let Some(n) = pkt::build_arp_reply(&mut frame, dev.mac, arp.tpa, arp) {
-        let _ = dev.xmit(&frame[..n]);
-    }
+    let _ = arp_xmit(&dev, |frame| {
+        pkt::build_arp_reply(frame, dev.mac, arp.tpa, arp)
+    });
 }
 
 /// True iff this is a UDP datagram to the DHCP client port.
@@ -1012,10 +933,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
     // `ip_rcv_core`: `if (unlikely(ip_fast_csum((u8 *)iph, iph->ihl)))
     // goto csum_error;` — before any hook sees the packet.
     let ihl = (body[0] & 0x0f) as usize * 4;
-    if ihl < pkt::IPV4_HDR_LEN
-        || body.len() < ihl
-        || (!csum.hdr && pkt::ip_checksum(&body[..ihl]) != 0)
-    {
+    if ihl < pkt::IPV4_HDR_LEN || body.len() < ihl || pkt::ip_checksum(&body[..ihl]) != 0 {
         rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
@@ -1179,6 +1097,7 @@ fn local_deliver_finish(net_ns_id: u64, iface_in: &str, body: &[u8], csum_verifi
                 tos,
                 ifindex: iface::ifindex_of(iface_in).unwrap_or(0),
                 dst: ip.dst_ip,
+                ..Default::default()
             },
             csum_verified,
         ),
@@ -1300,6 +1219,7 @@ pub fn init() {
     iface::install_native_rx_handler(rx_handler_native);
     iface::install_native_rx_resolved_handler(rx_handler_native_resolved);
     iface::install_rx_meta_handler(rx_handler_meta);
+    crate::sock_tstamp::install_rx_reinject(phy_rx_reinject);
     // Register default netfilter hooks: conntrack at PRE_ROUTING &
     // LOCAL_OUT, filter at all five points, NAT at PRE_ROUTING /
     // POST_ROUTING. Idempotent — calling twice double-registers, so

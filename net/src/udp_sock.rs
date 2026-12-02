@@ -104,6 +104,10 @@ pub struct UdpOptions {
     /// `__ip_make_skb`), copied to every fragment (`ip_copy_metadata`) and
     /// GSO segment.
     pub priority: u32,
+    /// The datagram's `SO_TIMESTAMPING` request (`ip_setup_cork` →
+    /// `cork->tx_flags`, the key `__ip_append_data` took). Linux puts it on
+    /// the datagram's first skb: the first fragment, the first GSO segment.
+    pub tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 impl Default for UdpOptions {
@@ -123,6 +127,7 @@ impl Default for UdpOptions {
             gso_size: 0,
             no_check_tx: false,
             priority: 0,
+            tstamp: None,
         }
     }
 }
@@ -268,6 +273,9 @@ pub struct UdpSocket {
     /// `inet->inet_id`: the IP ID counter a connected socket's datagrams
     /// take (`ip_select_ident_segs`), seeded randomly by `udp_connect`.
     pub inet_id: AtomicU16,
+    /// `sk->sk_rxhash`: the hash of the last datagram a connected socket
+    /// queued, which `recvmsg` records for RFS.
+    pub sk_rxhash: AtomicU32,
 }
 
 impl UdpSocket {
@@ -280,7 +288,16 @@ impl UdpSocket {
             err_queue: IrqSafeSpinLock::new(VecDeque::new()),
             options: IrqSafeSpinLock::new(options),
             inet_id: AtomicU16::new(0),
+            sk_rxhash: AtomicU32::new(0),
         }
+    }
+}
+
+/// `sock_rps_save_rxhash(sk, skb)` for `hash`: `__udp_queue_rcv_skb` saves
+/// it for a connected socket (`inet->inet_daddr` set) only.
+pub fn sock_rps_save_rxhash(slot: &AtomicU32, hash: u32) {
+    if slot.load(Ordering::Relaxed) != hash {
+        slot.store(hash, Ordering::Relaxed);
     }
 }
 
@@ -400,6 +417,8 @@ struct PendingUdp4 {
     frame: Vec<u8>,
     /// `skb->priority`.
     priority: u32,
+    /// The datagram's timestamp request, on its first frame.
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 const MAX_PENDING_UDP4_PACKETS: usize = 256;
@@ -449,7 +468,13 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
             priority: packet.priority,
             rx_queue: None,
         };
-        let _ = iface.xmit_meta_info(&packet.frame, crate::TxMeta::plain(), info);
+        let _ = crate::sock_tstamp::xmit_tstamped(
+            &iface,
+            &packet.frame,
+            crate::TxMeta::plain(),
+            info,
+            packet.tstamp.as_ref(),
+        );
     }
 }
 
@@ -868,8 +893,11 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
-    if let Some(f) = pooled {
+    if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
+            if let Some(req) = &options.tstamp {
+                crate::sock_tstamp::attach_tstamp(&iface, &mut f, req);
+            }
             return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
                 Ok(()) => Ok(payload.len()),
                 Err(()) => Err(UdpError::NoInterface),
@@ -913,12 +941,14 @@ fn udp_send_inner(
         queue_udp4(
             frames
                 .into_iter()
-                .map(|frame| PendingUdp4 {
+                .enumerate()
+                .map(|(i, frame)| PendingUdp4 {
                     net_ns_id,
                     iface: iface.name.clone(),
                     neighbor,
                     frame,
                     priority: options.priority,
+                    tstamp: options.tstamp.clone().filter(|_| i == 0),
                 })
                 .collect(),
         )?;
@@ -937,6 +967,8 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
+    // The timestamp request rides the datagram's first frame.
+    let mut tstamp = options.tstamp.as_ref();
     for frame in &out_frames {
         match crate::ip_output::ip_finish_output(
             net_ns_id,
@@ -944,7 +976,15 @@ fn udp_send_inner(
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
+            |f| {
+                crate::sock_tstamp::xmit_tstamped(
+                    &iface,
+                    f,
+                    crate::TxMeta::plain(),
+                    info,
+                    tstamp.take(),
+                )
+            },
         ) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),
@@ -958,6 +998,11 @@ fn udp_send_inner(
 /// `Err(WouldBlock)` if the queue is empty. Mirrors Linux
 /// `udp_recvmsg` (net/ipv4/udp.c:1638+).
 pub fn udp_recv(sock: &Arc<UdpSocket>, buf: &mut [u8]) -> Result<(usize, SocketAddrV4), UdpError> {
+    // `inet_recvmsg` → `sock_rps_record_flow(sk)`: a connected UDP socket is
+    // `TCP_ESTABLISHED`.
+    if sock.peer.lock().is_some() && crate::rps::rfs_needed() {
+        crate::rps::sock_rps_record_flow_hash(sock.sk_rxhash.load(Ordering::Relaxed));
+    }
     let dg = {
         let mut q = sock.rx_queue.lock();
         q.pop_front().ok_or(UdpError::WouldBlock)?
@@ -1171,6 +1216,9 @@ pub fn deliver_in(
         if peer.ip != src_ip || peer.port != src_port {
             return;
         }
+        // `__udp_queue_rcv_skb`: `if (inet_sk(sk)->inet_daddr)
+        // sock_rps_save_rxhash(sk, skb)`.
+        sock_rps_save_rxhash(&sock.sk_rxhash, crate::rps::current_rx_hash());
     }
 
     let opts = sock.options.lock().clone();
@@ -1991,6 +2039,24 @@ fn smoke_udp_close_frees_port() -> TestResult {
 }
 kernel_test_in!("net/udp", smoke_udp_close_frees_port);
 
+/// A smoke's interface, removed with its addresses when the smoke returns.
+/// A device left behind keeps its IPv4 address local to the namespace, so
+/// a later smoke whose peer uses that address sees it as a local sender:
+/// `arp_process` → `ip_route_input_noref` → `fib_validate_source` refuses
+/// it and the peer's ARP requests go unanswered.
+struct TestIface {
+    name: &'static str,
+    addrs: &'static [([u8; 4], u8)],
+}
+impl Drop for TestIface {
+    fn drop(&mut self) {
+        for &(addr, prefix_len) in self.addrs {
+            iface::del_addr(self.name, addr, prefix_len);
+        }
+        iface::unregister(self.name);
+    }
+}
+
 /// Broadcast classification (`RTCF_BROADCAST`): the limited broadcast and a
 /// local subnet's `prefix | ~mask` (`fib_add_ifaddr`,
 /// `net/ipv4/fib_frontend.c:1147`) — not a host address that merely ends in
@@ -1998,6 +2064,10 @@ kernel_test_in!("net/udp", smoke_udp_close_frees_port);
 fn smoke_udp_broadcast_classification() -> TestResult {
     const IFACE: &str = "udpbc0";
     iface::register(IFACE, [0x02, 0, 0, 0, 0xBC, 0], |_, _| Ok(()));
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[([10, 91, 0, 2], 16), ([10, 92, 0, 0], 31)],
+    };
     iface::add_addr(IFACE, [10, 91, 0, 2], 16);
     iface::add_addr(IFACE, [10, 92, 0, 0], 31);
     let checks = [
@@ -2047,6 +2117,10 @@ fn smoke_udp_send_wire_frame_is_well_formed() -> TestResult {
     const PEER: [u8; 4] = [10, 93, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x93, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x93, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
@@ -2110,6 +2184,10 @@ fn smoke_udp_pmtudisc_controls_df() -> TestResult {
     const PEER: [u8; 4] = [10, 94, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x94, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x94, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
@@ -2168,6 +2246,10 @@ fn smoke_udp_ip_src_override() -> TestResult {
     const PEER: [u8; 4] = [10, 95, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x95, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x95, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);

@@ -131,6 +131,7 @@ pub unsafe fn init(
         let devs = unsafe { crate::x86_64::enumerate(ecam_base) };
         let n = devs.len();
         install(devs);
+        pci_pm_init_all();
         n
     }
     #[cfg(target_arch = "aarch64")]
@@ -151,11 +152,32 @@ pub unsafe fn init(
         }
         let n = devs.len();
         install(devs);
+        pci_pm_init_all();
         n
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         0
+    }
+}
+
+/// `pci_init_capabilities` → `pci_pm_init` for every enumerated PCI
+/// function, as `pci_device_add` runs it: a PME-capable function becomes
+/// wakeup-capable at enumeration, with PME off (`pci::pme::pm_init`), not
+/// only once a driver probes.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+fn pci_pm_init_all() {
+    let authority = bootstrap_registry_authority();
+    for device in devices() {
+        if !matches!(device.kind, crate::BusKind::Pcie { .. }) {
+            continue;
+        }
+        if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
+            let _ = crate::pci::pme::pm_init(&cap, &device);
+        }
     }
 }
 

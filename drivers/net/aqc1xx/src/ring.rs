@@ -45,8 +45,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
-use narf_net::bypass::classifier::{XdpBuff, XdpFrame, XdpRedirectTarget};
+use narf_driver_runtime::{DmaBuffer, DomainId};
+use narf_net::bypass::classifier::{
+    XdpBuff, XdpFrame, XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType, XdpRedirectTarget,
+};
 use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 
 // The kernel services, through the OS facade (`crate::os`).
@@ -107,9 +109,20 @@ impl core::fmt::Debug for AqPage {
 }
 
 impl AqPage {
-    /// `dev_alloc_pages(order)` + `dma_map_page`.
+    /// `dev_alloc_pages(order)` + `dma_map_page` for the fixture device.
     pub fn alloc(order: u32) -> Option<Arc<Self>> {
-        let buf = alloc_coherent((PAGE_SIZE as usize) << order, DomainId::DRIVER_0).ok()?;
+        Self::alloc_for(&FIXTURE_DMA, order)
+    }
+
+    /// `dev_alloc_pages(order)` + `dma_map_page(aq_nic_get_dev(aq_nic),
+    /// ..)`: one coherent buffer from `dev` (`dma_alloc_coherent`: under its
+    /// coherent DMA mask, from its Devicetree pool when it is not coherent;
+    /// NARF keeps RX data pages coherent instead of mapping a streaming
+    /// page).
+    pub fn alloc_for(dev: &narf_io::DmaDevice, order: u32) -> Option<Arc<Self>> {
+        let buf =
+            narf_io::dma_alloc_coherent(dev, (PAGE_SIZE as usize) << order, DomainId::DRIVER_0)
+                .ok()?;
         Some(Arc::new(Self { buf }))
     }
 
@@ -144,6 +157,11 @@ impl AqPage {
             };
         }
         compiler_fence(Ordering::SeqCst);
+    }
+
+    /// The kernel address of byte `off` of the page.
+    pub fn cpu_addr(&self, off: u32) -> usize {
+        self.buf.cpu_mut_ptr_at::<u8>(u64::from(off)) as usize
     }
 
     /// The bytes `[off, off + len)` (clamped) as a mutable slice.
@@ -266,8 +284,12 @@ impl AqRingBuff {
 pub enum AqTxData {
     /// An skb's bytes, copied (`buff->skb`).
     Skb(DmaBuffer),
-    /// An `ndo_xdp_xmit` frame from another device, copied (`buff->xdpf`).
+    /// An `ndo_xdp_xmit` frame another device lent, copied (`buff->xdpf`).
     Xdpf(DmaBuffer),
+    /// An `ndo_xdp_xmit` frame handed over (`buff->xdpf`), mapped in place
+    /// at its DMA addresses; dropping it at the clean returns its memory
+    /// to the device it came from (`xdp_return_frame_rx_napi`).
+    XdpFrame(XdpFrameBuf),
     /// An `XDP_TX` frame on the RX pages it arrived in (`buff->xdpf` over
     /// the RX page, `aq_get_rxpages_xdp`'s page references): the hardware
     /// reads the pages, and the clean drops the references
@@ -292,14 +314,16 @@ impl AqTxBuf {
         match &self.data {
             AqTxData::Skb(b) | AqTxData::Xdpf(b) => Some(b),
             AqTxData::Frame(f) => Some(f.buf()),
-            AqTxData::XdpPage(_) => None,
+            AqTxData::XdpPage(_) | AqTxData::XdpFrame(_) => None,
         }
     }
 
     /// Where the packet starts in [`Self::buf`].
     fn data_offset(&self) -> usize {
         match &self.data {
-            AqTxData::Skb(_) | AqTxData::Xdpf(_) | AqTxData::XdpPage(_) => 0,
+            AqTxData::Skb(_) | AqTxData::Xdpf(_) | AqTxData::XdpPage(_) | AqTxData::XdpFrame(_) => {
+                0
+            }
             AqTxData::Frame(f) => f.offset() as usize,
         }
     }
@@ -418,6 +442,35 @@ impl AqRxFrame {
         out
     }
 
+    /// `xdp_convert_buff_to_frame` + `aq_get_rxpages_xdp`: the frame handed
+    /// over as an `xdp_frame` (`MEM_TYPE_PAGE_SHARED`) that keeps this
+    /// frame's page references until it is returned. `info` is the
+    /// `xdp_buff` the program left (`-ENOSPC` when its headroom cannot hold
+    /// the `xdp_frame`).
+    pub fn into_xdp_frame(self, info: XdpFrameInfo) -> Result<XdpFrameBuf, i32> {
+        let seg = |f: &AqRxFrag| XdpFrameSeg {
+            cpu: f.page.cpu_addr(f.off),
+            dma: f.page.daddr() + u64::from(f.off),
+            len: f.len,
+        };
+        let data = seg(&self.head);
+        let frags = self.frags.iter().map(seg).collect();
+        // SAFETY: each segment (and the head's headroom, inside the same
+        // `frame_sz` window) lies in a page this frame holds a reference
+        // on, which moves into the `xdp_frame`; the ring never reposts a
+        // referenced window (`aq_get_rxpages` flips past it), so nothing
+        // else touches the bytes until the frame is returned.
+        unsafe {
+            XdpFrameBuf::from_parts(
+                data,
+                frags,
+                info,
+                XdpMemType::PageShared,
+                alloc::boxed::Box::new(self),
+            )
+        }
+    }
+
     /// The frame as `ndo_xdp_xmit` reads an `xdp_frame`: the head and the
     /// frags, in place. The pages stay referenced by `self`.
     pub fn as_xdp_frame(&self) -> XdpFrame<'_> {
@@ -447,13 +500,14 @@ pub struct AqRxMirror {
     pub queue: u16,
 }
 
-/// A frame `xdp_do_redirect` queued (`bq_enqueue`) and the targets
-/// `xdp_do_flush` sends it to once the NIC lock is released. The frame
-/// keeps its page references until then (`aq_get_rxpages_xdp`).
+/// A frame `xdp_do_redirect` queued (`bq_enqueue`) for its target, which
+/// `xdp_do_flush` hands it to once the NIC lock is released. The frame
+/// owns its page references (`aq_get_rxpages_xdp`) until the target
+/// returns it.
 #[derive(Debug)]
 pub struct AqXdpRedirect {
-    pub frame: AqRxFrame,
-    pub targets: Vec<XdpRedirectTarget>,
+    pub target: XdpRedirectTarget,
+    pub frame: XdpFrameBuf,
 }
 
 /// What the XDP receive path hands past the NIC lock: queued redirects and
@@ -540,6 +594,9 @@ pub struct AqRing {
     /// [`Self::txq`]: a frame the stack built in a pool buffer returns it
     /// here when the clean frees the frame.
     pub(crate) tx_pool: Option<Arc<narf_io::pool::DmaPool>>,
+    /// `aq_nic_get_dev(aq_nic)` for this ring's page allocations, kept by
+    /// [`Self::alloc`] (`None`: the fixture device).
+    pub(crate) dma: Option<narf_io::DmaDevice>,
     /// This is the PTP TX/RX ring (`aq_ptp_ring`), set by lane ptp's
     /// `aq_ptp_ring_alloc`.
     pub is_ptp: bool,
@@ -598,6 +655,7 @@ impl AqRing {
             txq: None,
             xoff: false,
             tx_pool: None,
+            dma: None,
             is_ptp: false,
         }
     }
@@ -609,6 +667,7 @@ impl AqRing {
     /// coherent). On failure everything allocated so far is released
     /// (`aq_ring_free`).
     fn alloc(&mut self, dev: &narf_io::DmaDevice) -> AqResult {
+        self.dma = Some(dev.clone());
         let n = self.size as usize;
         let mut buff_ring = Vec::new();
         if buff_ring.try_reserve_exact(n).is_err() {
@@ -845,13 +904,17 @@ impl AqRing {
                 }
             }
             AtlRingType::Tx => {
-                if let Some(AqTxData::XdpPage(f)) = self
+                let held = self
                     .tx_bufs
                     .get(idx as usize)
                     .and_then(Option::as_ref)
-                    .map(|t| &t.data)
-                {
-                    let v = f.to_vec();
+                    .map(|t| &t.data);
+                let v = match held {
+                    Some(AqTxData::XdpPage(f)) => Some(f.to_vec()),
+                    Some(AqTxData::XdpFrame(f)) => Some(f.view().to_vec()),
+                    _ => None,
+                };
+                if let Some(v) = v {
                     let n = len.min(v.len());
                     out[..n].copy_from_slice(&v[..n]);
                     return out;
@@ -1351,7 +1414,7 @@ impl AqRing {
         let frame_sz = page_offset + u32::from(self.frame_max) + u32::from(self.tail_size);
         let hard_off = frame.head.off.saturating_sub(page_offset);
         let mut sizes = [0u32; XDP_MAX_FRAGS];
-        let (act, data, data_end, nr, converts) = {
+        let (act, data, data_end, nr, converts, info) = {
             // SAFETY: `frame` holds a reference on each page it spans, and
             // the window `[pg_off - page_offset, + frame_sz)` and each frag
             // window belong to this frame's slots only (`aq_get_rxpages`
@@ -1373,7 +1436,8 @@ impl AqRing {
                 *dst = f.size;
             }
             let converts = xb.check_convert_to_frame().is_ok();
-            (act, xb.data, xb.data_end, nr, converts)
+            let info = XdpFrameInfo::of(&xb, 0);
+            (act, xb.data, xb.data_end, nr, converts, info)
         };
         frame.head.off = hard_off + data as u32;
         frame.head.len = (data_end - data) as u32;
@@ -1381,6 +1445,14 @@ impl AqRing {
         for (f, &len) in frame.frags.iter_mut().zip(sizes.iter()) {
             f.len = len;
         }
+        // xdp_frame->dev_rx, for a frame that leaves as one.
+        let info = match act {
+            XdpAction::Redirect { .. } | XdpAction::Broadcast => XdpFrameInfo {
+                dev_rx: narf_net::iface::ifindex_of(ctx.iface).unwrap_or(0),
+                ..info
+            },
+            _ => info,
+        };
         match act {
             XdpAction::Pass => {
                 self.stats.rx.xdp_pass += 1;
@@ -1404,34 +1476,60 @@ impl AqRing {
                 None
             }
             XdpAction::Redirect { ifindex } => {
-                // xdp_convert_buff_to_frame failing is -EOVERFLOW.
+                // __xdp_do_redirect_frame: xdp_convert_buff_to_frame failing
+                // is -EOVERFLOW, then dev_xdp_enqueue's checks.
                 let r = if converts {
                     classifier::xdp_do_redirect(ifindex, frame.len(), !frame.is_linear())
                 } else {
                     Err(-75)
                 };
-                match r {
-                    Ok(t) => {
+                match r.and_then(|t| frame.into_xdp_frame(info).map(|f| (t, f))) {
+                    Ok((target, frame)) => {
                         // xdp_do_flush follows once the NIC lock drops.
                         self.stats.rx.xdp_redirect += 1;
-                        ctx.out.redirects.push(AqXdpRedirect {
-                            frame,
-                            targets: alloc::vec![t],
-                        });
+                        ctx.out.redirects.push(AqXdpRedirect { target, frame });
                     }
                     Err(_) => self.stats.rx.xdp_aborted += 1,
                 }
                 None
             }
-            XdpAction::RedirectCpu { .. } => {
-                if !converts {
-                    self.stats.rx.xdp_aborted += 1;
-                    return None;
+            XdpAction::RedirectXsk { id } => {
+                // __xdp_do_redirect_xsk → __xsk_map_redirect → xsk_rcv: copy
+                // mode (Atlantic's pages are MEM_TYPE_PAGE_SHARED), then
+                // xdp_return_buff — the frame's page references go here.
+                let q = u32::from(frame.queue);
+                let r = if frame.is_linear() {
+                    classifier::xsk_rcv(id, ctx.iface, q, frame.as_xdp_frame().data)
+                } else {
+                    classifier::xsk_rcv(id, ctx.iface, q, &frame.to_vec())
+                };
+                match r {
+                    Ok(()) => self.stats.rx.xdp_redirect += 1,
+                    Err(_) => self.stats.rx.xdp_aborted += 1,
                 }
-                // cpu_map_enqueue: the CPU's stack builds its own skb.
-                self.stats.rx.xdp_redirect += 1;
-                frame.meta = narf_net::RxMeta::default();
-                Some((frame, false))
+                None
+            }
+            XdpAction::RedirectCpu { cpu } => {
+                // __xdp_do_redirect_frame: xdp_convert_buff_to_frame
+                // (-EOVERFLOW), then cpu_map_enqueue — the frame and its
+                // pages go to CPU `cpu`, whose cpumap thread builds the skb
+                // (`__xdp_build_skb_from_frame`: no driver fields).
+                let info = XdpFrameInfo {
+                    dev_rx: narf_net::iface::ifindex_of(ctx.iface).unwrap_or(0),
+                    ..info
+                };
+                let r = if converts {
+                    frame
+                        .into_xdp_frame(info)
+                        .and_then(|f| classifier::cpu_map_enqueue(cpu, f))
+                } else {
+                    Err(-75)
+                };
+                match r {
+                    Ok(()) => self.stats.rx.xdp_redirect += 1,
+                    Err(_) => self.stats.rx.xdp_aborted += 1,
+                }
+                None
             }
             XdpAction::Broadcast => {
                 let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
@@ -1451,9 +1549,18 @@ impl AqRing {
                     frame.len(),
                     !frame.is_linear(),
                 );
-                self.stats.rx.xdp_redirect += 1;
-                if !targets.is_empty() {
-                    ctx.out.redirects.push(AqXdpRedirect { frame, targets });
+                let Ok(xdpf) = frame.into_xdp_frame(info) else {
+                    self.stats.rx.xdp_aborted += 1;
+                    return None;
+                };
+                // dev_map_enqueue_multi: n - 1 clones, the frame itself last.
+                let (queued, r) = classifier::xdp_enqueue_multi_frames(targets, xdpf);
+                for (target, frame) in queued {
+                    ctx.out.redirects.push(AqXdpRedirect { target, frame });
+                }
+                match r {
+                    Ok(()) => self.stats.rx.xdp_redirect += 1,
+                    Err(_) => self.stats.rx.xdp_aborted += 1,
                 }
                 None
             }
@@ -1499,8 +1606,13 @@ impl AqRing {
         }
         let rxdata = &mut self.rxdata[i as usize];
         if rxdata.page.is_none() {
-            // aq_alloc_rxpages.
-            match AqPage::alloc(order) {
+            // aq_alloc_rxpages (dev_alloc_pages + dma_map_page against
+            // the ring's device).
+            let page = match self.dma.as_ref() {
+                Some(dev) => AqPage::alloc_for(dev, order),
+                None => AqPage::alloc(order),
+            };
+            match page {
                 Some(page) => {
                     rxdata.daddr = page.daddr();
                     rxdata.page = Some(page);

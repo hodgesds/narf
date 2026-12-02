@@ -96,6 +96,8 @@ pub mod syscall;
 pub mod sysvipc;
 pub mod task;
 pub mod timer_slack;
+mod txq_files;
+mod vlan_files;
 
 /// `/proc/sys/kernel/{sem,msgmax,msgmnb,msgmni,shmmax,shmall,shmmni,
 /// shm_rmid_forced}` — read one key of the calling task's IPC namespace
@@ -205,6 +207,7 @@ mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;
 mod abi_truncate_unmap_tests;
+mod abi_tstamp_tests;
 mod abi_uaccess_tests;
 mod abi_udev_protocol_tests;
 mod abi_udp_gso_tests;
@@ -437,6 +440,18 @@ pub fn root_ns_last_pid() -> i64 {
 /// `ns_last_pid` write for the root namespace: `idr_set_cursor(last + 1)`.
 pub fn set_root_ns_last_pid(last: u64) {
     PID_IDR.lock().set_cursor(last + 1);
+}
+
+/// Test fixture: put the root namespace's cursor back to the value
+/// [`root_ns_last_pid`] reported, `-1` (a cursor that has never moved)
+/// included. The sysctl cannot express that one: `proc_dointvec_minmax`
+/// floors `ns_last_pid` at 0. On Linux it is never observable (init is pid 1
+/// before anything can read the file), but the kernel-test image runs no
+/// init, so its root cursor starts at 0.
+#[doc(hidden)]
+pub fn __test_restore_root_ns_last_pid(last: i64) {
+    let next = last.saturating_add(1).max(0) as u64;
+    PID_IDR.lock().set_cursor(next);
 }
 
 /// Diagnostic: number of root-namespace pids currently allocated.

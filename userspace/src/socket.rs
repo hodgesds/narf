@@ -39,6 +39,7 @@ mod inet_port;
 pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
+mod tstamp;
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use proc_sockets::{
@@ -46,6 +47,7 @@ pub use proc_sockets::{
 };
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
+pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
 
 // ── POSIX-numbered constants ────────────────────────────────────
 
@@ -496,6 +498,33 @@ pub const SO_PASSCRED: u32 = 16;
 pub const SO_PEERCRED: u32 = 17;
 pub const SO_BINDTODEVICE: u32 = 25;
 pub const SO_ATTACH_FILTER: u32 = 26;
+pub const SO_ATTACH_BPF: u32 = 50;
+
+/// `bpf_prog_get_type(fd, prog_type)`: the program behind `fd` in the
+/// calling task's table — `EBADF` for no such fd, `EINVAL` for an fd that is
+/// not a program or a program of another type (positive errno).
+pub(crate) fn bpf_prog_get_type(
+    fd: u32,
+    prog_type: u32,
+) -> Result<Arc<narf_bpf::prog::BpfProg>, i32> {
+    let ops = match crate::fd::with_table(crate::handlers::current_task_id(), |t| {
+        t.get(fd).map(|e| e.ops.clone())
+    }) {
+        Some(Some(o)) => o,
+        _ => return Err(errno::EBADF as i32),
+    };
+    let Some(file) = ops
+        .as_any()
+        .and_then(|a| a.downcast_ref::<narf_bpf::prog::ProgFile>())
+    else {
+        return Err(errno::EINVAL as i32);
+    };
+    let prog = file.prog();
+    if prog.linux_prog_type() != Some(prog_type) {
+        return Err(errno::EINVAL as i32);
+    }
+    Ok(prog)
+}
 pub const SO_TIMESTAMP_OLD: u32 = 29;
 pub const SO_ACCEPTCONN: u32 = 30;
 pub const SO_SNDBUFFORCE: u32 = 32;
@@ -1029,13 +1058,30 @@ pub struct SocketFile {
     /// getsockopt(SO_ERROR) consumes (returns + clears) it.
     pending_error: IrqSafeSpinLock<Option<SockError>>,
     /// `sk_error_queue`: ICMP errors queued for `recvmsg(MSG_ERRQUEUE)` when
-    /// IP_RECVERR is set. Filled by the net-layer ICMP hook; drained by the
-    /// errqueue recv path. QUIC reads these for PMTU discovery.
-    inet_err_queue: IrqSafeSpinLock<VecDeque<ExtSockError>>,
-    /// Per-recv handoff of the dequeued [`ExtSockError`] from the errqueue recv
-    /// to the `recvmsg` cmsg builder (keyed by task, like the RX ancillary
-    /// stash).
-    inet_err_ancillary: IrqSafeSpinLock<BTreeMap<u64, ExtSockError>>,
+    /// IP_RECVERR is set, filled by the net-layer ICMP hook, and the
+    /// `SO_TIMESTAMPING` reports (`sock_queue_err_skb`); drained by the
+    /// errqueue recv path. QUIC reads the ICMP errors for PMTU discovery.
+    inet_err_queue: IrqSafeSpinLock<VecDeque<ErrQueueEntry>>,
+    /// Per-recv handoff of the dequeued entry from the errqueue recv to the
+    /// `recvmsg` cmsg builder (keyed by task, like the RX ancillary stash).
+    inet_err_ancillary: IrqSafeSpinLock<BTreeMap<u64, ErrQueueEntry>>,
+    /// The bytes of the queued timestamp reports, charged against
+    /// `SO_RCVBUF` (`sock_queue_err_skb`'s `sk_rmem_alloc`).
+    err_rmem: core::sync::atomic::AtomicUsize,
+    /// `SO_TIMESTAMPING`: `sk_tsflags`, `sk_tskey`, `SOCK_TSTAMP_NEW`.
+    tstamp: Arc<narf_net::sock_tstamp::SockTstamp>,
+    /// Per-task `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` sendmsg control
+    /// messages (`__sock_cmsg_send`).
+    send_tscmsg: IrqSafeSpinLock<BTreeMap<u64, SendTsCmsg>>,
+    /// Bytes a loopback stream end has written: its `write_seq` for
+    /// `SOF_TIMESTAMPING_OPT_ID` (initial sequence 0).
+    loopback_tx_seq: AtomicU32,
+    /// Per-task `tcp_recv_timestamp` control messages of the read in flight.
+    tcp_rx_tstamp: IrqSafeSpinLock<BTreeMap<u64, Vec<narf_net::sock_tstamp::Cmsg>>>,
+    /// The socket asks for receive timestamps (`SO_TIMESTAMP*`, or
+    /// `SO_TIMESTAMPING` reporting / receive flags): a kernel TCP connection
+    /// keeps its segments' stamps only then.
+    rx_tstamp_wanted: AtomicBool,
     /// `inet->inet_id`: the IP ID counter a connected AF_INET datagram
     /// socket's packets take (`ip_select_ident_segs`); seeded randomly at
     /// connect (`__ip4_datagram_connect`).
@@ -1048,9 +1094,15 @@ pub struct SocketFile {
     send_udp_gso: IrqSafeSpinLock<BTreeMap<u64, Result<u16, i64>>>,
     /// Per-task `SCM_TXTIME` hardware launch time (`u64` nanoseconds).
     send_txtime: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    /// This task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
+    send_priority: IrqSafeSpinLock<BTreeMap<u64, u32>>,
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
     /// shutdown(2). Read by the AF_INET datagram path.
     sk_shutdown: AtomicU8,
+    /// `sk->sk_rxhash` of a connected AF_INET / AF_INET6 datagram socket:
+    /// the hash of the last datagram it queued (`sock_rps_save_rxhash`),
+    /// which `recvmsg` records for RFS (`sock_rps_record_flow`).
+    sk_rxhash: core::sync::atomic::AtomicU32,
     /// Network-namespace id this socket belongs to (0 = host/default
     /// netns). Stamped by `sys_socket` from the creator's net-ns at
     /// socket() time. Keys AF_INET bind tables and selects namespace-scoped
@@ -1283,19 +1335,21 @@ pub struct SockOptions {
     /// name, and resolves it back for getsockopt — an index survives a
     /// rename, which a stored string would not.
     pub bindtodevice_index: u32,
-    /// Linux's SOCK_RCVTSTAMP / SOCK_RCVTSTAMPNS / SOCK_TSTAMP_NEW state.
-    /// The four SO_TIMESTAMP{,NS}_{OLD,NEW} names select the same three Linux
-    /// state bits; disabling any variant clears receive timestamping.
+    /// Linux's SOCK_RCVTSTAMP / SOCK_RCVTSTAMPNS state. The four
+    /// SO_TIMESTAMP{,NS}_{OLD,NEW} names select the same Linux state bits;
+    /// disabling any variant clears receive timestamping. SOCK_TSTAMP_NEW,
+    /// which `SO_TIMESTAMPING_NEW` shares, is in the socket's
+    /// `narf_net::sock_tstamp::SockTstamp`.
     pub timestamp_enabled: bool,
     pub timestamp_ns: bool,
-    pub timestamp_new: bool,
-    pub timestamping_flags: u32,
-    pub timestamping_new: bool,
     /// Validated Linux classic-BPF image supplied through SO_ATTACH_FILTER.
     /// Synthetic uevent delivery is already kernel-source/group restricted;
     /// retaining the image preserves attachment lifetime and rejects malformed
     /// programs instead of silently accepting arbitrary data.
     pub classic_filter: Option<Vec<u8>>,
+    /// The `BPF_PROG_TYPE_SOCKET_FILTER` program `SO_ATTACH_BPF` attached.
+    /// `sk->sk_filter` is one slot: attaching either kind replaces the other.
+    pub bpf_filter: Option<Arc<narf_bpf::prog::BpfProg>>,
     // TCP
     pub tcp_nodelay: bool,
     pub tcp_keepidle: u32,
@@ -1353,10 +1407,8 @@ impl Default for SockOptions {
             bindtodevice_index: 0,
             timestamp_enabled: false,
             timestamp_ns: false,
-            timestamp_new: false,
-            timestamping_flags: 0,
-            timestamping_new: false,
             classic_filter: None,
+            bpf_filter: None,
             tcp_nodelay: false,
             tcp_keepidle: 7200,
             tcp_keepintvl: 75,
@@ -1866,6 +1918,10 @@ pub(crate) struct Inet4RxInfo {
     /// socket — `skb->tstamp`, which `__sock_recv_timestamp` reports as
     /// `SCM_TIMESTAMP{,NS}` to a socket with `SO_TIMESTAMP{,NS}` set.
     pub tstamp_ns: i64,
+    /// `skb_hwtstamps(skb)->hwtstamp`: the driver's receive timestamp.
+    pub hwtstamp_ns: Option<u64>,
+    /// `skb->len - skb_mac_offset(skb)` for `SCM_TIMESTAMPING_PKTINFO`.
+    pub pkt_len: u32,
 }
 
 /// `ktime_get_real()` for a datagram being queued to a socket: what Linux's
@@ -1923,6 +1979,19 @@ pub fn udp_snapshot_in(net_ns_id: u64) -> Vec<UdpSocketSnapshot> {
     inet_dgram::snapshot_in(net_ns_id)
 }
 
+/// `vlan_ioctl_handler`'s errno as the ioctl path carries it.
+fn vlan_ioctl_error(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        12 => FsError::OutOfMemory,
+        17 => FsError::AlreadyExists,
+        19 => FsError::NoDevice,
+        34 => FsError::OutOfRange,
+        95 => FsError::Unsupported,
+        _ => FsError::InvalidData,
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -1957,6 +2026,10 @@ struct DgramPacket6 {
     gso_size: u16,
     /// Arrival time (see [`Inet4RxInfo::tstamp_ns`]).
     tstamp_ns: i64,
+    /// [`Inet4RxInfo::hwtstamp_ns`].
+    hwtstamp_ns: Option<u64>,
+    /// [`Inet4RxInfo::pkt_len`].
+    pkt_len: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1969,6 +2042,10 @@ pub(crate) struct Inet6RecvAncillary {
     pub gso_size: u16,
     /// Arrival time, as [`Inet4RxInfo::tstamp_ns`].
     pub tstamp_ns: i64,
+    /// [`Inet4RxInfo::hwtstamp_ns`].
+    pub hwtstamp_ns: Option<u64>,
+    /// [`Inet4RxInfo::pkt_len`].
+    pub pkt_len: u32,
 }
 
 impl core::fmt::Debug for DgramPacket {
@@ -2023,6 +2100,7 @@ impl SocketFile {
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
+        narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
         let int_opts = [
             (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
@@ -2250,11 +2328,25 @@ impl SocketFile {
             pending_error: IrqSafeSpinLock::new(None),
             inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
             inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
+            err_rmem: core::sync::atomic::AtomicUsize::new(0),
+            // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
+            // CAP_NET_RAW.
+            tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
+                matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
+                crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
+            )),
+            send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
+            loopback_tx_seq: AtomicU32::new(0),
+            tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
+            rx_tstamp_wanted: AtomicBool::new(false),
             inet_id: core::sync::atomic::AtomicU16::new(0),
             send_pktinfo: IrqSafeSpinLock::new(BTreeMap::new()),
             send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
             send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
+            send_priority: IrqSafeSpinLock::new(BTreeMap::new()),
             sk_shutdown: AtomicU8::new(0),
+            sk_rxhash: core::sync::atomic::AtomicU32::new(0),
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
@@ -2520,8 +2612,24 @@ impl SocketFile {
                 // SAFETY: codec bounds every variable-length request to 64 KiB.
                 unsafe { crate::handlers::copy_from_user(&mut request, data) }
                     .map_err(|_| FsError::BadAddress)?;
-                let result = narf_net::ethtool::execute_with_result(name, &mut request)
-                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
+                let result = match narf_net::ethtool::dev_ethtool_ioctl(name, &mut request) {
+                    Ok(result) => result,
+                    Err((e, copied)) => {
+                        // `ethtool_get_rxfh` / `ethtool_get_rxfh_indir`
+                        // copy the sizes out before failing; a fault there
+                        // is their -EFAULT.
+                        if copied != 0 {
+                            // SAFETY: the prefix lies in the same bounded user
+                            // buffer the request was copied from.
+                            let wrote =
+                                unsafe { crate::handlers::copy_to_user(data, &request[..copied]) };
+                            if wrote.is_err() {
+                                return Err(FsError::BadAddress);
+                            }
+                        }
+                        return Err(map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)));
+                    }
+                };
                 // SAFETY: output occupies the same bounded user buffer.
                 unsafe { crate::handlers::copy_to_user(data, &request) }
                     .map_err(|_| FsError::BadAddress)?;
@@ -3381,7 +3489,7 @@ impl SocketFile {
         const MAX_ERRQ: usize = 64;
         let mut q = self.inet_err_queue.lock();
         if q.len() < MAX_ERRQ {
-            q.push_back(e);
+            q.push_back(ErrQueueEntry::Ext(e));
         }
     }
 
@@ -3409,26 +3517,14 @@ impl SocketFile {
         narf_net::readiness::notify(0);
     }
 
-    /// Dequeue the oldest extended error (the errqueue recv path).
-    pub(crate) fn pop_inet_err(&self) -> Option<ExtSockError> {
-        self.inet_err_queue.lock().pop_front()
-    }
-
     /// Whether an extended error is queued (`poll` reports `POLLERR`).
     pub(crate) fn has_inet_err(&self) -> bool {
         !self.inet_err_queue.lock().is_empty()
     }
 
-    /// Stash the dequeued extended error for this task's in-flight `recvmsg` so
-    /// its cmsg builder can emit the `IP_RECVERR` control message.
-    pub(crate) fn stash_inet_err_ancillary(&self, e: ExtSockError) {
-        self.inet_err_ancillary
-            .lock()
-            .insert(crate::handlers::current_task_id(), e);
-    }
-
-    /// Take this task's stashed extended error (the `recvmsg` cmsg builder).
-    pub(crate) fn take_inet_err_ancillary(&self) -> Option<ExtSockError> {
+    /// Take this task's stashed error-queue entry (the `recvmsg` cmsg
+    /// builder).
+    pub(crate) fn take_inet_err_ancillary(&self) -> Option<ErrQueueEntry> {
         self.inet_err_ancillary
             .lock()
             .remove(&crate::handlers::current_task_id())
@@ -3472,6 +3568,26 @@ impl SocketFile {
         self.send_txtime
             .lock()
             .insert(crate::handlers::current_task_id(), txtime);
+    }
+
+    /// Stash this task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
+    pub(crate) fn stash_send_priority(&self, priority: u32) {
+        self.send_priority
+            .lock()
+            .insert(crate::handlers::current_task_id(), priority);
+    }
+
+    /// `sockc.priority` for this send: the `SO_PRIORITY` cmsg, else
+    /// `sk_priority` (`sockcm_init` / `ipcm_init_sk`).
+    pub(crate) fn send_priority(&self) -> u32 {
+        self.take_send_priority()
+            .unwrap_or_else(|| self.options.lock().ext.priority)
+    }
+
+    pub(crate) fn take_send_priority(&self) -> Option<u32> {
+        self.send_priority
+            .lock()
+            .remove(&crate::handlers::current_task_id())
     }
 
     pub(crate) fn take_send_txtime(&self) -> Option<u64> {
@@ -4255,6 +4371,26 @@ impl FileOps for SocketFile {
     /// `$NOTIFY_SOCKET` AF_UNIX/SOCK_DGRAM socket; SIOCOUTQ must likewise
     /// succeed or dbus-broker treats the ENOTTY as fatal.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        // `sock_ioctl`: SIOCGIFVLAN / SIOCSIFVLAN go to `vlan_ioctl_hook`
+        // (8021q's `vlan_ioctl_handler`) whatever the socket's family.
+        const SIOCGIFVLAN: u32 = 0x8982;
+        const SIOCSIFVLAN: u32 = 0x8983;
+        if cmd == SIOCGIFVLAN || cmd == SIOCSIFVLAN {
+            let mut args = [0u8; narf_net::vlan::VLAN_IOCTL_ARGS_LEN];
+            // SAFETY: the fixed-size `struct vlan_ioctl_args` is copied in.
+            unsafe { crate::handlers::copy_from_user(&mut args, arg as u64) }
+                .map_err(|_| FsError::BadAddress)?;
+            let net_admin = self.task_net_admin(crate::handlers::current_task_id());
+            let copy_back =
+                narf_net::vlan::vlan_ioctl_handler(self.net_ns_id(), &mut args, net_admin)
+                    .map_err(vlan_ioctl_error)?;
+            if copy_back {
+                // SAFETY: the same validated fixed-size struct goes back.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &args) }
+                    .map_err(|_| FsError::BadAddress)?;
+            }
+            return Ok(0);
+        }
         if matches!(cmd, 0x89b0 | 0x89b1) {
             let mut req = [0u8; 40];
             // SAFETY: bounded Linux ifreq user copy.
@@ -5169,6 +5305,11 @@ impl SocketFile {
                 if rx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
                 }
+                // `tcp_poll`: a non-empty error queue (timestamps) is
+                // EPOLLERR.
+                if self.domain != AF_UNIX && self.has_inet_err() {
+                    bits |= narf_filesystem::POLL_ERR;
+                }
                 bits
             }
             SocketState::InetDgram { inbox, .. } | SocketState::UnixDgram { inbox, .. } => {
@@ -5212,7 +5353,8 @@ impl SocketFile {
                 // once TCP_CLOSE — how a failed non-blocking connect(2)
                 // reports (with IN|OUT, as `tcp_done` shut both ways).
                 let (err, hup) = narf_net::tcp_stack::poll_err_hup(*tcb_id);
-                if err {
+                // A non-empty error queue is EPOLLERR too.
+                if err || self.has_inet_err() {
                     bits |= narf_filesystem::POLL_ERR;
                 }
                 if hup {
@@ -7184,25 +7326,23 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
-                let mut msgs = match narf_net::netlink_route::build_replies_with_options_in(
-                    self.net_ns_id(),
-                    buf,
-                    admin.as_ref(),
-                    narf_net::netlink_route::ReplyOptions {
-                        ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                        cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                        strict_check: self.netlink_strict_check.load(Ordering::Acquire),
-                        net_admin: self.netlink_net_admin(),
-                    },
-                ) {
-                    Ok(msgs) => msgs,
-                    Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                let notifications = narf_net::netlink_route::successful_mutation_notifications_in(
-                    self.net_ns_id(),
-                    buf,
-                    &msgs,
-                );
+                // Replies and the multicasts of the mutations that succeeded,
+                // link messages built from the devices themselves.
+                let (mut msgs, notifications) =
+                    match narf_net::netlink_route::build_replies_and_notifications_in(
+                        self.net_ns_id(),
+                        buf,
+                        admin.as_ref(),
+                        narf_net::netlink_route::ReplyOptions {
+                            ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                            cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                            strict_check: self.netlink_strict_check.load(Ordering::Acquire),
+                            net_admin: self.netlink_net_admin(),
+                        },
+                    ) {
+                        Ok(out) => out,
+                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
+                    };
                 Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
                 let reply_count = msgs.len();
                 {
@@ -8106,6 +8246,29 @@ impl SocketFile {
                 return SocketOpResult::Err(SockError::PermDenied);
             }
             o.classic_filter = Some(program);
+            o.bpf_filter = None;
+            return SocketOpResult::Ok(0);
+        }
+        if level == SOL_SOCKET && name == SO_ATTACH_BPF {
+            // `sk_setsockopt`: an option value shorter than an int is
+            // -EINVAL, and `SO_ATTACH_BPF` takes exactly a u32 fd.
+            if value.len() != 4 {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            // `sk_attach_bpf` → `__get_bpf`: a locked filter is -EPERM
+            // before the fd is looked at.
+            if self.options.lock().ext.filter_locked {
+                return SocketOpResult::Err(SockError::PermDenied);
+            }
+            let fd = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+            let prog = match bpf_prog_get_type(fd, narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER) {
+                Ok(prog) => prog,
+                Err(e) => return SocketOpResult::Err(SockError::Stack(e)),
+            };
+            // `__sk_attach_prog`: the new filter replaces the old one.
+            let mut o = self.options.lock();
+            o.bpf_filter = Some(prog);
+            o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
         // `do_ipv6_setsockopt(IPV6_V6ONLY)` rejects a short integer and any
@@ -8161,29 +8324,18 @@ impl SocketFile {
             ) => match read_u32(value) {
                 Ok(v) => {
                     opts.timestamp_enabled = v != 0;
+                    self.note_rx_tstamp_interest(v != 0);
                     opts.timestamp_ns =
                         v != 0 && matches!(name, SO_TIMESTAMPNS_OLD | SO_TIMESTAMPNS_NEW);
                     if v != 0 {
-                        opts.timestamp_new = matches!(name, SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW);
+                        // `SOCK_TSTAMP_NEW`, which `SO_TIMESTAMPING_*` shares.
+                        self.tstamp
+                            .set_tstamp_new(matches!(name, SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW));
                     }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
             },
-            (SOL_SOCKET, name @ (sockopt::SO_TIMESTAMPING_OLD | sockopt::SO_TIMESTAMPING_NEW)) => {
-                let flags = match read_u32(value) {
-                    Ok(v) => v,
-                    Err(e) => return SocketOpResult::Err(e),
-                };
-                // TX_HARDWARE | TX_SOFTWARE | RX_HARDWARE | RX_SOFTWARE |
-                // SOFTWARE | RAW_HARDWARE | OPT_TX_SWHW.
-                if flags & !0x405f != 0 || self.domain != AF_PACKET {
-                    return SocketOpResult::Err(SockError::NotSupported);
-                }
-                opts.timestamping_flags = flags;
-                opts.timestamping_new = name == sockopt::SO_TIMESTAMPING_NEW;
-                SocketOpResult::Ok(0)
-            }
             (SOL_SOCKET, SO_LINGER) => {
                 if value.len() < 8 {
                     return SocketOpResult::Err(SockError::InvalidArg);
@@ -8717,18 +8869,18 @@ impl SocketFile {
             (SOL_SOCKET, SO_TYPE) => write_u32(buf, self.kind),
             (SOL_SOCKET, SO_TIMESTAMP_OLD) => write_bool(
                 buf,
-                opts.timestamp_enabled && !opts.timestamp_new && !opts.timestamp_ns,
+                opts.timestamp_enabled && !self.tstamp.tstamp_new() && !opts.timestamp_ns,
             ),
             (SOL_SOCKET, SO_TIMESTAMPNS_OLD) => write_bool(
                 buf,
-                opts.timestamp_enabled && !opts.timestamp_new && opts.timestamp_ns,
+                opts.timestamp_enabled && !self.tstamp.tstamp_new() && opts.timestamp_ns,
             ),
             (SOL_SOCKET, SO_TIMESTAMP_NEW) => {
-                write_bool(buf, opts.timestamp_enabled && opts.timestamp_new)
+                write_bool(buf, opts.timestamp_enabled && self.tstamp.tstamp_new())
             }
             (SOL_SOCKET, SO_TIMESTAMPNS_NEW) => write_bool(
                 buf,
-                opts.timestamp_enabled && opts.timestamp_new && opts.timestamp_ns,
+                opts.timestamp_enabled && self.tstamp.tstamp_new() && opts.timestamp_ns,
             ),
             // SO_PEERCRED → struct ucred { pid_t pid; uid_t uid; gid_t gid; }
             // (12 bytes). Reports the connected peer's real credentials,
@@ -9029,8 +9181,15 @@ impl SocketFile {
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
                 let connected = self.icmp_echo.lock().peer.is_some();
+                // `ping_v4_sendmsg`: `ipc.sockc.priority` (`sk_priority` or
+                // the `SO_PRIORITY` cmsg), taken before the options lock.
+                let priority = self.send_priority();
                 // `ping_v4_sendmsg`: `ipc.oif = sk_bound_dev_if`, else
                 // IP_UNICAST_IF; the source is the bound address.
+                // `ip_setup_cork` → `sock_tx_timestamp` with the send's
+                // `sockc`, and the key `__ip_append_data` takes.
+                let sockc = self.send_sockc();
+                let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
                 let opts = {
                     let o = self.options.lock();
                     let state = self.icmp_echo.lock();
@@ -9042,9 +9201,10 @@ impl SocketFile {
                         } else {
                             o.ext.ip_uc_index
                         },
+                        priority,
                     }
                 };
-                match narf_net::icmp_sock::icmp_echo_send_with(
+                let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
                     &echo,
                     target.to_be_bytes(),
                     sequence,
@@ -9052,7 +9212,14 @@ impl SocketFile {
                     pmtudisc,
                     connected.then_some(&self.inet_id),
                     opts,
-                ) {
+                    tstamp.clone(),
+                );
+                // A request refused before `__ip_append_data` queued it gives
+                // its key back.
+                if let (Err(_), Some(req)) = (&sent, tstamp) {
+                    req.abort(&sockc);
+                }
+                match sent {
                     Ok(()) => SocketOpResult::Ok(buf.len() as u64),
                     Err(narf_net::icmp_sock::IcmpError2::MsgTooLong)
                     | Err(narf_net::icmp_sock::IcmpError2::BufferTooSmall) => {
@@ -9076,15 +9243,7 @@ impl SocketFile {
                 // `ping_recvmsg` → `inet_recv_error` → `ip_recv_error`: pop
                 // the oldest queued extended error; EAGAIN when empty.
                 if flags & MSG_ERRQUEUE != 0 {
-                    let Some(ext) = self.pop_inet_err() else {
-                        return SocketOpResult::Err(SockError::WouldBlock);
-                    };
-                    self.stash_inet_err_ancillary(ext);
-                    let peer = Some(make_sockaddr_in(
-                        u32::from_be_bytes(ext.name_ip),
-                        ext.name_port,
-                    ));
-                    return SocketOpResult::Received { n: 0, peer };
+                    return self.inet_recv_error(buf);
                 }
                 let peek = flags & MSG_PEEK != 0;
                 if let Some(echo) = self.icmp_echo_socket() {
@@ -9102,7 +9261,15 @@ impl SocketFile {
                             ttl: rx.ttl,
                             tos: rx.tos,
                             gso_size: 0,
-                            tstamp_ns: rx_tstamp_now_ns(),
+                            // `sock_recv_cmsgs`: the reply's arrival stamps.
+                            tstamp_ns: if rx.tstamp_ns != 0 {
+                                rx.tstamp_ns
+                            } else {
+                                rx_tstamp_now_ns()
+                            },
+                            hwtstamp_ns: rx.hwtstamp_ns,
+                            // Ethernet + IPv4 + the ICMP message.
+                            pkt_len: (14 + 20 + 8 + payload.len()) as u32,
                         }));
                         let full_len = 8 + payload.len();
                         let mut reply = Vec::with_capacity(full_len);
@@ -9469,13 +9636,14 @@ impl SocketFile {
                     } else {
                         64
                     };
-                    match narf_net::ipv6_stack::send_icmp6_in(
+                    match narf_net::ipv6_stack::send_icmp6_prio_in(
                         net_ns_id,
                         &iface_name,
                         source,
                         dest.0,
                         buf,
                         hop_limit,
+                        self.send_priority(),
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
@@ -9531,6 +9699,8 @@ impl SocketFile {
                                 traffic_class: 0,
                                 gso_size: 0,
                                 tstamp_ns: rx_tstamp_now_ns(),
+                                hwtstamp_ns: None,
+                                pkt_len: 0,
                             });
                             return SocketOpResult::Received {
                                 n,
@@ -9569,6 +9739,8 @@ impl SocketFile {
                 payload: buf.to_vec(),
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
+                hwtstamp_ns: None,
+                pkt_len: 0,
             });
             return SocketOpResult::Ok(buf.len() as u64);
         }
@@ -10249,6 +10421,7 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
                         if let Some(namespace) = self.net_namespace.lock().clone() {
@@ -10470,6 +10643,9 @@ impl SocketFile {
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end =
                     SocketFile::with_protocol_in(AF_INET, SOCK_STREAM, 0, self.net_ns_id(), false);
+                // `sk_clone_lock`: the child starts with the listener's
+                // timestamping state.
+                server_end.inherit_tstamp(&listener);
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -10535,6 +10711,11 @@ impl SocketFile {
                 Err(e) => SocketOpResult::Err(e),
             },
             SocketOp::Recv { buf, flags } => {
+                // `tcp_recvmsg`: MSG_ERRQUEUE → `inet_recv_error`, before
+                // anything else.
+                if flags & MSG_ERRQUEUE != 0 {
+                    return self.inet_recv_error(buf);
+                }
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(self.inet_stream_oob_recv_error());
                 }
@@ -11544,6 +11725,7 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         let (_, _, peer_addr, peer_port) =
                             narf_net::tcp_stack::endpoints6(child_id)
@@ -11713,6 +11895,7 @@ impl SocketFile {
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end =
                     SocketFile::with_protocol_in(AF_INET6, SOCK_STREAM, 0, self.net_ns_id(), false);
+                server_end.inherit_tstamp(&listener);
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -11777,6 +11960,11 @@ impl SocketFile {
                 Err(e) => SocketOpResult::Err(e),
             },
             SocketOp::Recv { buf, flags } => {
+                // `tcp_recvmsg`: MSG_ERRQUEUE → `inet_recv_error`, before
+                // anything else.
+                if flags & MSG_ERRQUEUE != 0 {
+                    return self.inet_recv_error(buf);
+                }
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(self.inet_stream_oob_recv_error());
                 }
@@ -11947,8 +12135,12 @@ impl SocketFile {
             // EAGAIN when the send buffer is full (was Ok(0), which a
             // caller reads as "sent nothing, no error"); the pending
             // ECONNRESET/ETIMEDOUT/... once, then EPIPE, after the
-            // connection died (Linux `tcp_sendmsg_locked`).
-            return narf_net::tcp_stack::send_errno(id, buf).map_err(SockError::from_stack);
+            // connection died (Linux `tcp_sendmsg_locked`). The send's
+            // `sockc` keys its timestamp request (`tcp_tx_timestamp`).
+            let sockc = self.send_sockc();
+            let tstamp = (sockc.tsflags != 0).then_some((&self.tstamp, &sockc));
+            return narf_net::tcp_stack::send_errno_sockc(id, buf, tstamp)
+                .map_err(SockError::from_stack);
         }
         let tx = match &*state {
             SocketState::UnixConnected { tx, .. }
@@ -11971,6 +12163,33 @@ impl SocketFile {
         let automatic_cred = (self.domain == AF_UNIX
             && (self.passcred() || tx.captures_credentials()))
         .then(crate::handlers::current_scm_ucred);
+        let loopback = match &*state {
+            SocketState::InetConnected {
+                peer_addr,
+                peer_port,
+                local_addr,
+                local_port,
+                ..
+            } => Some(tstamp::LoopbackFlow::V4 {
+                src: *local_addr,
+                sport: *local_port,
+                dst: *peer_addr,
+                dport: *peer_port,
+            }),
+            SocketState::Inet6Connected {
+                peer_addr,
+                peer_port,
+                local_addr,
+                local_port,
+                ..
+            } => Some(tstamp::LoopbackFlow::V6 {
+                src: *local_addr,
+                sport: *local_port,
+                dst: *peer_addr,
+                dport: *peer_port,
+            }),
+            _ => None,
+        };
         let n = if self.kind == SOCK_SEQPACKET || self.kind == SOCK_DGRAM {
             tx.write_packet(buf, automatic_cred)
         } else if self.domain == AF_UNIX {
@@ -11980,6 +12199,13 @@ impl SocketFile {
             tx.write(buf)
         }?;
         drop(state);
+        // A loopback TCP stream's `tcp_tx_timestamp`, and the stamps `lo`
+        // gives it at once.
+        if let Some(flow) = loopback {
+            if n > 0 {
+                self.loopback_stream_tstamps(flow, &buf[..n]);
+            }
+        }
         // Wake any peer parked in poll/epoll/recv on the other end of this
         // ring. AF_UNIX (and loopback INET) sockets carry no kernel TCB, so
         // they use the untracked (key=0) wake-all fallback — without this a
@@ -12022,12 +12248,22 @@ impl SocketFile {
             // Previously every empty read was EAGAIN, so a reader never saw
             // EOF, and a reset read as ENOTCONN instead of ECONNRESET.
             // MSG_PEEK copies without consuming (Linux `tcp_recvmsg_locked`).
-            let n = if flags & MSG_PEEK != 0 {
-                narf_net::tcp_stack::recv_peek_errno(id, buf)
-            } else {
-                narf_net::tcp_stack::recv_errno(id, buf)
+            // The stamps of the last segment copied feed
+            // `tcp_recv_timestamp`.
+            if !self.rx_tstamp_wanted.load(Ordering::Acquire) {
+                let n = if flags & MSG_PEEK != 0 {
+                    narf_net::tcp_stack::recv_peek_errno(id, buf)
+                } else {
+                    narf_net::tcp_stack::recv_errno(id, buf)
+                }
+                .map_err(SockError::from_stack)?;
+                return Ok((n, None));
             }
-            .map_err(SockError::from_stack)?;
+            let (n, stamp) = narf_net::tcp_stack::recv_errno_tstamp(id, buf, flags & MSG_PEEK != 0)
+                .map_err(SockError::from_stack)?;
+            if let Some((sw, hw)) = stamp {
+                self.stash_tcp_recv_tstamp(sw, hw);
+            }
             return Ok((n, None));
         }
         let rx = match &*state {
@@ -12274,6 +12510,9 @@ fn unix_skb_truesize(unit: usize) -> usize {
 /// so it does not pin the refcount.)
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // Reports for frames still in flight would reach a socket nobody
+        // reads.
+        narf_net::sock_tstamp::forget_socket(&self.tstamp);
         if proc_sockets::tracked(self.domain, self.kind) {
             proc_sockets::forget(self.domain, self.inode.ino);
         }
@@ -15103,6 +15342,8 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         traffic_class: 0x2e,
         gso_size: 0,
         tstamp_ns: 0,
+        hwtstamp_ns: None,
+        pkt_len: 0,
     };
     socket.stash_inet6_recv_ancillary(ancillary);
     if pktinfo
@@ -15198,3 +15439,17 @@ kernel_test_in!(
     "userspace/socket",
     smoke_socket_inet6_raw_icmp6_filter_and_loopback
 );
+
+impl SocketFile {
+    /// The kernel AF_XDP socket behind an `AF_XDP` fd once its rings exist
+    /// (`xs->rx`): what `xsk_map_update_elem` stores. `Err(EOPNOTSUPP)` for
+    /// another family, `Err(ENOBUFS)` without the rings.
+    pub(crate) fn xsk_kernel_socket(&self) -> Result<Arc<narf_net::bypass::xdp::XdpSocket>, i64> {
+        let state = match &*self.state.lock() {
+            SocketState::Bypass { state } => state.clone(),
+            _ => return Err(-95),
+        };
+        let parts = state.kernel_parts.lock();
+        parts.as_ref().map(|p| p.socket.clone()).ok_or(-105)
+    }
+}

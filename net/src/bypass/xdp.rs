@@ -397,6 +397,11 @@ impl XdpSocket {
         }
     }
 
+    /// `xs->rx_dropped++` (`xsk_rcv_check`, `__xsk_rcv`).
+    pub fn count_rx_dropped(&self) {
+        self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Kernel-side: pop a free FILL slot the daemon posted. Used by
     /// the classifier to take a buffer before staging an RX frame
     /// into UMEM. Returns `None` if FILL is empty (driver should

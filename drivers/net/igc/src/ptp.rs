@@ -13,9 +13,9 @@ pub(crate) struct ClockState {
     pub timeouts: u64,
     /// Requested TX timestamps the driver could not take (Linux
     /// `tx_hwtstamp_skipped`): no free timestamp register, or the software
-    /// event queue full. A request that fails because TX timestamping is
-    /// disabled is not counted — the send itself fails, so no timestamp
-    /// was owed.
+    /// event queue full. A request while TX timestamping is disabled is not
+    /// counted (`IGC_RING_FLAG_TX_HWTSTAMP` is clear). Either way the frame
+    /// is sent, without a hardware timestamp.
     pub skipped: u64,
     pub quarantined: u8,
 }

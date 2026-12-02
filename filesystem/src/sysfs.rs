@@ -945,6 +945,14 @@ pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
     kobject_emit_uevent_synth(kobj, action, None);
 }
 
+/// Linux `kobject_uevent_env(kobj, action, envp_ext)`: [`kobject_emit_uevent`]
+/// with extra `KEY=VALUE` variables, added before the device's own (as
+/// `envp_ext` precedes `uevent_ops->uevent`), e.g. `hwmon_notify_event`'s
+/// `NAME=<attribute>` on a KOBJ_CHANGE.
+pub fn kobject_emit_uevent_env(kobj: &Kobject, action: UeventAction, env: &[(&str, &str)]) {
+    kobject_emit_uevent_extra(kobj, action, None, env);
+}
+
 /// Like [`kobject_emit_uevent`] but folds a synthetic-event `SYNTH_UUID` into
 /// the broadcast when the triggering write carried one (see
 /// [`uevent_synth_uuid_from_write`]).
@@ -952,6 +960,15 @@ pub(crate) fn kobject_emit_uevent_synth(
     kobj: &Kobject,
     action: UeventAction,
     synth_uuid: Option<&str>,
+) {
+    kobject_emit_uevent_extra(kobj, action, synth_uuid, &[]);
+}
+
+fn kobject_emit_uevent_extra(
+    kobj: &Kobject,
+    action: UeventAction,
+    synth_uuid: Option<&str>,
+    env: &[(&str, &str)],
 ) {
     // DEVPATH is relative to the sysfs mount: udev/udevd read `/sys$DEVPATH`,
     // so it must NOT carry the `/sys` prefix (else they look up
@@ -981,7 +998,10 @@ pub(crate) fn kobject_emit_uevent_synth(
     // the broadcast as extras, so udevd + the input_id builtin get the
     // full property set without re-reading sysfs. Drop the mandatory trio
     // (we set those from the env) to avoid duplicates.
-    let mut extras: alloc::vec::Vec<(String, String)> = alloc::vec::Vec::new();
+    let mut extras: alloc::vec::Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (String::from(*k), String::from(*v)))
+        .collect();
     if let Some(text) = kobj.attr_show("uevent") {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -1892,6 +1912,95 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
     pm_wakeup_attr_group(&kobj, *device, capable);
 }
 
+/// `/sys/class/wakeup/wakeup<id>` (`drivers/base/power/wakeup_stats.c`
+/// `wakeup_source_device_create` / `wakeup_source_sysfs_remove`): one node
+/// per attached wakeup source with `name`, `active_count`, `event_count`,
+/// `wakeup_count`, `expire_count`, `relax_count`, `active_time_ms`,
+/// `total_time_ms`, `max_time_ms`, `last_change_ms` and
+/// `prevent_suspend_time_ms` (0: no autosleep), plus `device` (the PCI
+/// function) and `subsystem` links. NARF keeps the node in the class
+/// directory instead of below the device.
+fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
+    let class = class_register("wakeup");
+    let name = format!("wakeup{id}");
+    if !add {
+        class.remove_child(&name);
+        return;
+    }
+    let node = class_device_register(class, &name);
+    let device = *device;
+    kobject_add_attr(&node, "name", move || {
+        narf_bus::wakeup::wakeup_source(&device).map_or_else(String::new, |(_, n)| format!("{n}\n"))
+    });
+    fn stat(
+        device: narf_bus::BusDevice,
+        f: fn(&narf_bus::wakeup::WakeupStats, u64) -> u64,
+    ) -> impl Fn() -> String + Send + Sync + 'static {
+        move || {
+            let now = narf_time::monotonic_ns();
+            narf_bus::wakeup::wakeup_stats(&device)
+                .map_or_else(String::new, |s| format!("{}\n", f(&s, now)))
+        }
+    }
+    kobject_add_attr(&node, "active_count", stat(device, |s, _| s.active_count));
+    kobject_add_attr(&node, "event_count", stat(device, |s, _| s.event_count));
+    kobject_add_attr(&node, "wakeup_count", stat(device, |s, _| s.wakeup_count));
+    kobject_add_attr(&node, "expire_count", stat(device, |s, _| s.expire_count));
+    kobject_add_attr(&node, "relax_count", stat(device, |s, _| s.relax_count));
+    kobject_add_attr(
+        &node,
+        "active_time_ms",
+        stat(device, |s, now| {
+            if s.active {
+                now.saturating_sub(s.last_time_ns) / 1_000_000
+            } else {
+                0
+            }
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "total_time_ms",
+        stat(device, |s, now| {
+            let active = if s.active {
+                now.saturating_sub(s.last_time_ns)
+            } else {
+                0
+            };
+            (s.total_time_ns + active) / 1_000_000
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "max_time_ms",
+        stat(device, |s, now| {
+            let active = if s.active {
+                now.saturating_sub(s.last_time_ns)
+            } else {
+                0
+            };
+            s.max_time_ns.max(active) / 1_000_000
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "last_change_ms",
+        stat(device, |s, _| s.last_time_ns / 1_000_000),
+    );
+    kobject_add_attr(&node, "prevent_suspend_time_ms", stat(device, |_, _| 0));
+    if let narf_bus::BusKind::Pcie { addr, .. } = device.kind {
+        node.add_symlink(
+            "device",
+            format!(
+                "../../../devices/{}/{}",
+                pci_host_name(addr),
+                pci_slot_name(addr)
+            ),
+        );
+    }
+    node.add_symlink("subsystem", "../../../class/wakeup");
+}
+
 /// Populate the canonical PCIe sysfs projection from the bus registry.
 ///
 /// Every discovered function gets one real kobject beneath
@@ -1902,6 +2011,12 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
 /// not create synthetic PCI identities or config data.
 pub fn populate_pci_devices() {
     narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
+    // wakeup_sources_sysfs_init: the class, and the sources attached so far.
+    let _ = class_register("wakeup");
+    narf_bus::wakeup::set_class_hook(wakeup_class_change);
+    for (device, id) in narf_bus::wakeup::wakeup_sources() {
+        wakeup_class_change(&device, id, true);
+    }
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let bus = get_or_create_child(&root, "bus");
@@ -2004,11 +2119,14 @@ static NET_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 /// `net-sysfs.c` `rx_queue_default_groups`: `rps_cpus`, `rps_flow_cnt`):
 /// the device's RX queue count (`real_num_rx_queues`) and show / store by
 /// `(device, queue, attribute)`; a store returns the positive Linux errno.
+/// `added(device, queue)` runs for each `rx-<n>` directory created
+/// (`rx_queue_add_kobject` → `rx_queue_default_mask`).
 #[derive(Clone, Copy, Debug)]
 pub struct NetRxQueueHooks {
     pub count: fn(&str) -> u16,
     pub show: fn(&str, u16, &str) -> String,
     pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
+    pub added: fn(&str, u16),
 }
 
 static NET_RX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetRxQueueHooks>> = IrqSafeSpinLock::new(None);
@@ -2022,14 +2140,49 @@ pub fn install_net_rx_queue_hooks(hooks: NetRxQueueHooks) {
     }
 }
 
-/// `rx_queue_add_kobject` for each RX queue of `name` under `kobj`.
+/// The `FsError` for the positive Linux errno a `queues/rx-<n>/` store
+/// returned, so `write(2)` reports it unchanged: `bitmap_parse`'s
+/// `-EOVERFLOW` for a mask wider than `nr_cpumask_bits` (`store_rps_map`),
+/// `kstrtoul`'s `-ERANGE` (`store_rps_dev_flow_table_cnt`), the `-EPERM`
+/// of `!capable(CAP_NET_ADMIN)`.
+pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        12 => FsError::OutOfMemory,
+        19 => FsError::NoDevice,
+        34 => FsError::OutOfRange,
+        75 => FsError::Overflow,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `net_rx_queue_update_kobjects(dev, old, real_num_rx_queues)` under
+/// `kobj`: `rx_queue_add_kobject` for each RX queue of `name` that has no
+/// directory yet (the stack then applies `rps_default_mask`), and the
+/// `rx-<n>` directories at or past the count are removed (a channel
+/// change lowered it). Other entries of `queues/` are left alone.
 fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
         return;
     };
     let queues = get_or_create_child(kobj, "queues");
-    for q in 0..(hooks.count)(name) {
-        let rx = get_or_create_child(&queues, &format!("rx-{q}"));
+    let count = (hooks.count)(name);
+    for child in queues.child_names() {
+        let stale = child
+            .strip_prefix("rx-")
+            .and_then(|n| n.parse::<u16>().ok())
+            .is_some_and(|n| n >= count);
+        if stale {
+            queues.remove_child(&child);
+        }
+    }
+    for q in 0..count {
+        let dir = format!("rx-{q}");
+        let created = queues.get_child(&dir).is_none();
+        let rx = get_or_create_child(&queues, &dir);
+        if created {
+            (hooks.added)(name, q);
+        }
         for attr in ["rps_cpus", "rps_flow_cnt"] {
             let (show_name, store_name) = (String::from(name), String::from(name));
             kobject_add_writable_attr(
@@ -2037,15 +2190,76 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
                 attr,
                 move || (hooks.show)(&show_name, q, attr),
                 move |data: &[u8]| {
-                    (hooks.store)(&store_name, q, attr, data).map_err(|errno| match errno {
-                        1 => FsError::OperationNotPermitted,
-                        12 => FsError::OutOfMemory,
-                        19 => FsError::NoDevice,
-                        // EINVAL, ERANGE, EOVERFLOW.
-                        _ => FsError::InvalidData,
-                    })
+                    (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
                 },
             );
+        }
+    }
+}
+
+/// The network stack's `queues/tx-<n>/byte_queue_limits/` attributes (Linux
+/// `net-sysfs.c` `dql_group`: `hold_time`, `inflight`, `limit`, `limit_max`,
+/// `limit_min`, `stall_cnt`, `stall_max`, `stall_thrs`): the device's TX queue
+/// count and show / store by `(device, queue, attribute)`; a store returns
+/// the positive Linux errno.
+#[derive(Clone, Copy, Debug)]
+pub struct NetTxQueueHooks {
+    pub count: fn(&str) -> u16,
+    pub show: fn(&str, u16, &str) -> String,
+    pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
+}
+
+static NET_TX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetTxQueueHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the `queues/tx-<n>/` hooks and add the directories to every
+/// network device already published.
+pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
+    *NET_TX_QUEUE_HOOKS.lock() = Some(hooks);
+    for info in net_snapshots() {
+        sync_net_iface(&info.name, false);
+    }
+}
+
+/// `netdev_queue_add_kobject` → `sysfs_create_group(kobj, &dql_group)` for
+/// each TX queue of `name` under `kobj`: `stall_cnt` and `inflight` are
+/// read-only (0444), the rest 0644.
+fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
+    let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
+        return;
+    };
+    let count = (hooks.count)(name);
+    if count == 0 {
+        return;
+    }
+    let queues = get_or_create_child(kobj, "queues");
+    for q in 0..count {
+        let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        let bql = get_or_create_child(&tx, "byte_queue_limits");
+        for (attr, writable) in [
+            ("hold_time", true),
+            ("inflight", false),
+            ("limit", true),
+            ("limit_max", true),
+            ("limit_min", true),
+            ("stall_cnt", false),
+            ("stall_max", true),
+            ("stall_thrs", true),
+        ] {
+            let show_name = String::from(name);
+            let show = move || (hooks.show)(&show_name, q, attr);
+            if !writable {
+                kobject_add_attr_mode(&bql, attr, 0o444, show);
+                continue;
+            }
+            let store_name = String::from(name);
+            kobject_add_writable_attr(&bql, attr, show, move |data: &[u8]| {
+                (hooks.store)(&store_name, q, attr, data).map_err(|errno| match errno {
+                    1 => FsError::OperationNotPermitted,
+                    19 => FsError::NoDevice,
+                    // EINVAL, ERANGE.
+                    _ => FsError::InvalidData,
+                })
+            });
         }
     }
 }
@@ -2579,6 +2793,7 @@ fn publish_net_iface_entry(
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
     add_net_rx_queues(&kobj, &name_owned);
+    add_net_tx_queues(&kobj, &name_owned);
 
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [

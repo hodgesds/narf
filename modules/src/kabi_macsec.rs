@@ -85,6 +85,7 @@ fn rx_sa_rec(sa: Option<&m::RxSa>) -> macsec_abi::CSa {
             active: u8::from(s.active()),
             key_id: s.key.id,
             salt: s.key.salt,
+            sa_id: s.object_id(),
             ..macsec_abi::CSa::default()
         },
         None => macsec_abi::CSa::default(),
@@ -100,6 +101,7 @@ fn tx_sa_rec(sa: Option<&m::TxSa>) -> macsec_abi::CSa {
             active: u8::from(s.active()),
             key_id: s.key.id,
             salt: s.key.salt,
+            sa_id: s.object_id(),
             ..macsec_abi::CSa::default()
         },
         None => macsec_abi::CSa::default(),
@@ -410,6 +412,7 @@ pub(crate) fn secy_state(owner: u64, dev: u64, id: u64) -> u32 {
 
 /// `sa->next_pn = pn` on the live SA `(id, rx, sci, an)` (the SA stats
 /// ops' write-back). `-ENOENT` for no such SA.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sa_set_next_pn(
     owner: u64,
     dev: u64,
@@ -418,6 +421,7 @@ pub(crate) fn sa_set_next_pn(
     sci: u64,
     an: u32,
     pn: u64,
+    sa_id: u64,
 ) -> i32 {
     let Some(h) = handle(owner, dev, id) else {
         return ENOENT;
@@ -426,17 +430,19 @@ pub(crate) fn sa_set_next_pn(
     if an >= m::MACSEC_NUM_AN {
         return EINVAL;
     }
+    // The SA object the view named (Linux writes through its `sa`
+    // pointer): another SA now at that AN is not it.
     if rx {
         let sa = h.with(|y| y.rx_sc(sci).and_then(|sc| sc.sa[an].clone()));
         match sa {
-            Some(sa) => sa.set_next_pn(pn),
-            None => return ENOENT,
+            Some(sa) if sa.object_id() == sa_id => sa.set_next_pn(pn),
+            _ => return ENOENT,
         }
     } else {
         let sa = h.with(|y| y.tx_sc.sa[an].clone());
         match sa {
-            Some(sa) => sa.set_next_pn(pn),
-            None => return ENOENT,
+            Some(sa) if sa.object_id() == sa_id => sa.set_next_pn(pn),
+            _ => return ENOENT,
         }
     }
     0
@@ -569,6 +575,9 @@ fn smoke_kabi_macsec_offload_through_channel() -> TestResult {
         )
         .is_ok();
     let stats = dev.tx_sa_stats(0);
+    let sa_id = dev.secy().tx_sc.sa[0]
+        .as_ref()
+        .map_or(0, |sa| sa.object_id());
     // Each `MACSEC_SEEN` read is its own statement: a guard taken inside the
     // `checks` initializer would live to the end of that `let` and the next
     // `MACSEC_SEEN.lock()` in it would spin forever.
@@ -594,17 +603,40 @@ fn smoke_kabi_macsec_offload_through_channel() -> TestResult {
             abi::read_pod::<macsec_abi::CSecYRec>(&b)
                 .is_some_and(|y| y.sci == sci && y.operational != 0)
         }),
-        sa_set_next_pn(OWNER, TOKEN, live, false, 0, 0, 77) == 0,
+        sa_id != 0,
+        sa_set_next_pn(OWNER, TOKEN, live, false, 0, 0, 77, sa_id + 1) == ENOENT,
+        sa_set_next_pn(OWNER, TOKEN, live, false, 0, 0, 77, sa_id) == 0,
         dev.secy().tx_sc.sa[0]
             .as_ref()
             .is_some_and(|sa| sa.next_pn() == 77),
-        sa_set_next_pn(OWNER, TOKEN, live, false, 0, 1, 77) == ENOENT,
-        sa_set_next_pn(OWNER, TOKEN, live, true, sci, 0, 77) == ENOENT,
+        sa_set_next_pn(OWNER, TOKEN, live, false, 0, 1, 77, sa_id) == ENOENT,
+        sa_set_next_pn(OWNER, TOKEN, live, true, sci, 0, 77, sa_id) == ENOENT,
         pn_wrapped(OWNER, TOKEN, live, 0) == 0,
         dev.secy().tx_sc.sa[0]
             .as_ref()
             .is_some_and(|sa| !sa.active()),
     ];
+    // A deleted and re-added SA at AN 0 is another object: the old
+    // identity's write-back finds nothing, the new one's lands.
+    let readded = dev
+        .del_txsa(0)
+        .and_then(|()| {
+            dev.add_txsa(
+                0,
+                &[0x22; 16],
+                m::SaParams {
+                    pn: Some(1),
+                    ..m::SaParams::default()
+                },
+            )
+        })
+        .ok()
+        .and_then(|()| dev.secy().tx_sc.sa[0].as_ref().map(|sa| sa.object_id()));
+    let reuse = readded.is_some_and(|n| {
+        n != sa_id
+            && sa_set_next_pn(OWNER, TOKEN, live, false, 0, 0, 9, sa_id) == ENOENT
+            && sa_set_next_pn(OWNER, TOKEN, live, false, 0, 0, 9, n) == 0
+    });
     drop(dev);
     let saw_del_secy = MACSEC_SEEN
         .lock()
@@ -621,6 +653,9 @@ fn smoke_kabi_macsec_offload_through_channel() -> TestResult {
     }
     if !dead || !cleared {
         return TestResult::Fail("MACsec SecY deletion or offload withdrawal misbehaved");
+    }
+    if !reuse {
+        return TestResult::Fail("a re-added SA kept the deleted SA's identity");
     }
     TestResult::Pass
 }

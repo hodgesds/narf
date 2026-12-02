@@ -539,8 +539,12 @@ fn suspend_transition(t: Transition) -> FanoutReport {
         resume_flagged(&snap, t.resume[1], LATE, &mut report);
         return report;
     }
+    // dpm_suspend_noirq: device_wakeup_arm_wake_irqs first; its unwind,
+    // dpm_resume_noirq, disarms them after the noirq resumes.
+    narf_bus::wakeup::device_wakeup_arm_wake_irqs();
     if !suspend_phase(&snap, t.suspend[2], NOIRQ, LATE, &mut report) {
         resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+        narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
         resume_flagged(&snap, t.resume[1], LATE, &mut report);
         return report;
     }
@@ -553,8 +557,10 @@ fn resume_transition(t: Transition) -> FanoutReport {
         outcomes: Vec::with_capacity(snap.len()),
         failure_count: 0,
     };
-    // dpm_resume_start: dpm_resume_noirq, then dpm_resume_early.
+    // dpm_resume_start: dpm_resume_noirq (then device_wakeup_disarm_wake_irqs),
+    // then dpm_resume_early.
     resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+    narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_flagged(&snap, t.resume[1], LATE, &mut report);
     // dpm_resume: every registered device, parents first.
     for entry in snap.iter() {

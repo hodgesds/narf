@@ -46,9 +46,11 @@ const TPACKET_V3: i32 = 2;
 
 /// `TP_STATUS_*` bits reported in `tpacket_auxdata.tp_status`.
 pub const TP_STATUS_USER: u32 = 1 << 0;
+pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
 pub const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
 pub const TP_STATUS_VLAN_TPID_VALID: u32 = 1 << 6;
 pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
+pub const TP_STATUS_GSO_TCP: u32 = 1 << 8;
 
 /// `sizeof(struct packet_mreq)` and `sizeof(struct packet_mreq_max)`.
 const PACKET_MREQ_LEN: usize = 16;
@@ -68,13 +70,18 @@ const MSG_CMSG_COMPAT: u32 = 0x8000_0000;
 pub(crate) struct PacketRecvAncillary {
     /// `struct tpacket_auxdata` (20 bytes) when `PACKET_AUXDATA` was set.
     pub auxdata: Option<[u8; 20]>,
-    /// `skb->tstamp` (CLOCK_REALTIME).
-    pub tstamp_secs: i64,
-    pub tstamp_nanos: u32,
+    /// `skb->tstamp` (CLOCK_REALTIME nanoseconds).
+    pub tstamp_ns: i64,
     pub hardware_ns: Option<u64>,
-    pub timestamp_error: Option<i32>,
-    pub timestamping_flags: u32,
-    pub timestamping_new: bool,
+    /// An error-queue read: the report's `struct sock_extended_err`
+    /// (`PACKET_TX_TIMESTAMP`).
+    pub errqueue: Option<[u8; 16]>,
+    /// `serr->opt_stats`.
+    pub opt_stats: bool,
+    /// The device and `skb->len - skb_mac_offset(skb)` for
+    /// `SCM_TIMESTAMPING_PKTINFO`.
+    pub ifindex: u32,
+    pub pkt_len: u32,
 }
 
 fn sock_err(e: i32) -> SocketOpResult {
@@ -104,7 +111,13 @@ impl SocketFile {
     /// `socket(2)` argument (`(__force __be16)protocol`).
     pub(crate) fn init_packet(&self, protocol: u32) {
         let rcvbuf = self.options.lock().rcvbuf as usize;
-        let sock = PacketSock::create(self.net_ns_id(), self.kind, protocol as u16, rcvbuf);
+        let sock = PacketSock::create_with_tstamp(
+            self.net_ns_id(),
+            self.kind,
+            protocol as u16,
+            rcvbuf,
+            Some(self.sock_tstamp().clone()),
+        );
         *self.state.lock() = SocketState::Packet { sock };
     }
 
@@ -119,12 +132,6 @@ impl SocketFile {
         self.packet_recv_ancillary
             .lock()
             .remove(&crate::handlers::current_task_id())
-    }
-
-    /// Whether `SO_TIMESTAMP*` is on, and which variant: `(enabled, ns, new)`.
-    pub(crate) fn rcv_timestamp_mode(&self) -> (bool, bool, bool) {
-        let o = self.options.lock();
-        (o.timestamp_enabled, o.timestamp_ns, o.timestamp_new)
     }
 
     /// `packet_ops` / `packet_ops_spkt`.
@@ -179,15 +186,16 @@ impl SocketFile {
                     raw.extend_from_slice(&a.body);
                     raw
                 });
-                let (tsflags, prio) = {
-                    let opts = self.options.lock();
-                    (opts.timestamping_flags, opts.ext.priority)
-                };
+                let prio = self.options.lock().ext.priority;
+                // `sockcm_init` + `sock_cmsg_send`: an `SO_PRIORITY` cmsg
+                // overrides `sk_priority` for this send.
+                let prio = self.take_send_priority().unwrap_or(prio);
                 let txtime = self.take_send_txtime();
-                // `packet_snd`: `sock_tx_timestamp` from the socket's
-                // `SO_TIMESTAMPING` flags, `skb->priority = sockc.priority`
+                // `packet_snd`: `sockcm_init` + `sock_cmsg_send`, then
+                // `skb_setup_tx_timestamp`; `skb->priority = sockc.priority`
                 // on every frame.
-                match sock.sendmsg_tsflags(buf, name.as_deref(), tsflags, txtime, prio) {
+                let sockc = self.send_sockc();
+                match sock.sendmsg_sockc(buf, name.as_deref(), sockc, txtime, prio) {
                     Ok(n) => SocketOpResult::Ok(n as u64),
                     Err(e) => sock_err(e),
                 }
@@ -222,8 +230,13 @@ impl SocketFile {
         buf[..copied].copy_from_slice(&record.data[..copied]);
         let auxdata = (flags & MSG_ERRQUEUE == 0 && sock.with_opts(|o| o.auxdata)).then(|| {
             let mut status = TP_STATUS_USER;
-            // `packet_recvmsg`: a received skb with `CHECKSUM_UNNECESSARY`.
-            if record.csum_valid {
+            // `packet_recvmsg`: `CHECKSUM_PARTIAL` (a segment GRO merged) is
+            // `TP_STATUS_CSUMNOTREADY`, else a received skb with
+            // `CHECKSUM_UNNECESSARY` is `TP_STATUS_CSUM_VALID`; a GSO TCP skb
+            // adds `TP_STATUS_GSO_TCP`.
+            if record.gso_tcp {
+                status |= TP_STATUS_CSUMNOTREADY | TP_STATUS_GSO_TCP;
+            } else if record.csum_valid {
                 status |= TP_STATUS_CSUM_VALID;
             }
             let (tci, tpid) = match record.vlan {
@@ -243,23 +256,39 @@ impl SocketFile {
             aux[18..20].copy_from_slice(&tpid.to_ne_bytes());
             aux
         });
-        let (timestamping_flags, timestamping_new) = {
-            let opts = self.options.lock();
-            (opts.timestamping_flags, opts.timestamping_new)
+        let errqueue = (flags & MSG_ERRQUEUE != 0).then(|| {
+            // `struct sock_extended_err` of the report.
+            let mut ee = [0u8; 16];
+            let errno = record.timestamp_error.unwrap_or(0) as u32;
+            ee[..4].copy_from_slice(&errno.to_ne_bytes());
+            ee[4] = narf_net::sock_tstamp::SO_EE_ORIGIN_TIMESTAMPING;
+            ee[8..12].copy_from_slice(&record.tstamp_info.to_ne_bytes());
+            ee[12..16].copy_from_slice(&record.tstamp_key.to_ne_bytes());
+            ee
+        });
+        let mac_off = if self.kind == SOCK_DGRAM {
+            u32::from(record.net_off) + 14
+        } else {
+            0
         };
         self.packet_recv_ancillary.lock().insert(
             crate::handlers::current_task_id(),
             PacketRecvAncillary {
                 auxdata,
-                tstamp_secs: record.tstamp_secs,
-                tstamp_nanos: record.tstamp_nanos,
+                tstamp_ns: record
+                    .tstamp_secs
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(i64::from(record.tstamp_nanos)),
                 hardware_ns: record.hardware_ns,
-                timestamp_error: record.timestamp_error,
-                timestamping_flags,
-                timestamping_new,
+                errqueue,
+                opt_stats: record.opt_stats,
+                ifindex: record.ifindex,
+                pkt_len: record.origlen + mac_off,
             },
         );
-        let peer = Some(packet_source_addr(&record, self.kind == SOCK_PACKET));
+        // `sock_recv_errqueue` reports no `msg_name`.
+        let peer = (flags & MSG_ERRQUEUE == 0)
+            .then(|| packet_source_addr(&record, self.kind == SOCK_PACKET));
         if copied < full_len {
             SocketOpResult::ReceivedTruncated {
                 copied,
@@ -393,15 +422,23 @@ impl SocketFile {
                     }
                 }
                 Some(packet::PACKET_FANOUT_EBPF) => {
-                    // `fanout_set_data_ebpf`. LINUX-GAP: NARF has no
-                    // BPF_PROG_TYPE_SOCKET_FILTER programs, so no fd can name
-                    // one and `bpf_prog_get_type` fails as for a program of
-                    // another type (-EINVAL; a closed fd's -EBADF is not told
-                    // apart).
+                    // `fanout_set_data_ebpf`: SOCK_FILTER_LOCKED, a u32 fd,
+                    // then `bpf_prog_get_type(fd, BPF_PROG_TYPE_SOCKET_FILTER)`.
                     if self.options.lock().ext.filter_locked {
                         return SocketOpResult::Err(SockError::Stack(1));
                     }
-                    SocketOpResult::Err(SockError::InvalidArg)
+                    if value.len() != 4 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    let fd = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+                    match super::bpf_prog_get_type(fd, narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER)
+                    {
+                        Ok(prog) => match sock.fanout_set_data_ebpf(prog) {
+                            Ok(()) => SocketOpResult::Ok(0),
+                            Err(e) => sock_err(e),
+                        },
+                        Err(e) => SocketOpResult::Err(SockError::Stack(e)),
+                    }
                 }
                 _ => SocketOpResult::Err(SockError::InvalidArg),
             },
@@ -565,16 +602,22 @@ impl SocketFile {
     /// Push the `SOL_SOCKET` state the delivery path reads (`sk_filter`,
     /// `sk_rcvbuf`) down into the kernel half after a successful setsockopt.
     fn sync_packet_socket_options(&self, sock: &PacketSock) {
-        let (filter, rcvbuf) = {
+        let (classic, bpf, rcvbuf) = {
             let o = self.options.lock();
-            (o.classic_filter.clone(), o.rcvbuf as usize)
+            (
+                o.classic_filter.clone(),
+                o.bpf_filter.clone(),
+                o.rcvbuf as usize,
+            )
         };
-        sock.set_filter(
-            filter
+        let filter = match bpf {
+            Some(prog) => Some(packet::SkFilter::Ebpf(prog)),
+            None => classic
                 .as_deref()
                 .and_then(narf_net::cbpf::Program::from_bytes)
-                .map(Arc::new),
-        );
+                .map(|p| packet::SkFilter::Classic(Arc::new(p))),
+        };
+        sock.set_sk_filter(filter);
         sock.set_rcvbuf(rcvbuf);
     }
 }

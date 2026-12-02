@@ -190,6 +190,8 @@ fn enqueue6_local(target: &SocketFile, pkt: DgramPacket6, gso: Option<u16>) {
                 payload: chunk.to_vec(),
                 gso_size: 0,
                 tstamp_ns: pkt.tstamp_ns,
+                hwtstamp_ns: pkt.hwtstamp_ns,
+                pkt_len: pkt.pkt_len,
             },
         );
     }
@@ -751,6 +753,10 @@ impl SocketFile {
         let hop_limit = options.ipv6_unicast_hops;
         let is_local =
             dest.0 == LOOPBACK || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
+        // `ip6_setup_cork` → `sock_tx_timestamp`, and the key
+        // `__ip6_append_data` takes.
+        let sockc = self.send_sockc();
+        let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
         if !is_local {
             let bound_ifindex = if cmsg_oif != 0 {
                 cmsg_oif
@@ -759,7 +765,7 @@ impl SocketFile {
             } else {
                 options.bindtodevice_index
             };
-            return match narf_net::ipv6_stack::send_udp(
+            let sent = narf_net::ipv6_stack::send_udp_tstamped(
                 self.net_ns_id(),
                 src_override.or((local != UNSPEC).then_some(local)),
                 local_port,
@@ -775,8 +781,23 @@ impl SocketFile {
                 narf_net::ipv6_stack::Udp6TxOpts {
                     gso_size,
                     no_check6_tx: options.ext.udp_no_check6_tx,
+                    // `ipc6.sockc.priority` (`ipcm6_init_sk`, the cmsg).
+                    priority: self.send_priority(),
                 },
-            ) {
+                tstamp.clone(),
+            );
+            // A send refused before `__ip6_append_data` queued it gives its
+            // key back.
+            if let (Err(e), Some(req)) = (&sent, tstamp) {
+                if !matches!(
+                    e,
+                    narf_net::ipv6_stack::Udp6SendError::QueueFull
+                        | narf_net::ipv6_stack::Udp6SendError::NeighborPending
+                ) {
+                    req.abort(&sockc);
+                }
+            }
+            return match sent {
                 Ok(n) => SocketOpResult::Ok(n as u64),
                 Err(narf_net::ipv6_stack::Udp6SendError::MessageTooLong) => {
                     SocketOpResult::Err(SockError::MsgSize)
@@ -844,11 +865,24 @@ impl SocketFile {
                     payload: buf.to_vec(),
                     gso_size: 0,
                     tstamp_ns: super::rx_tstamp_now_ns(),
+                    hwtstamp_ns: None,
+                    pkt_len: 0,
                 },
                 gso,
             );
         } else if connected == Some(dest) {
             self.set_pending_error(SockError::ConnectionRefused);
+        }
+        // Through `lo`, which stamps it at once.
+        if let Some(req) = tstamp {
+            let flow = super::tstamp::LoopbackFlow::V6 {
+                src: source,
+                sport: local_port,
+                dst: dest.0,
+                dport: dest.1,
+            };
+            let frame = super::tstamp::loopback_frame(flow, narf_net::pkt::IP_PROTO_UDP, 0, buf);
+            super::tstamp::loopback_xmit_tstamps(&req, &frame);
         }
         SocketOpResult::Ok(buf.len() as u64)
     }
@@ -933,6 +967,8 @@ impl SocketFile {
                         payload: buf.to_vec(),
                         gso_size: 0,
                         tstamp_ns: super::rx_tstamp_now_ns(),
+                        hwtstamp_ns: None,
+                        pkt_len: 0,
                     },
                     gso,
                 );
@@ -941,7 +977,9 @@ impl SocketFile {
         if hops == 0 {
             return SocketOpResult::Ok(buf.len() as u64);
         }
-        match narf_net::ipv6_stack::send_udp(
+        let sockc = self.send_sockc();
+        let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
+        match narf_net::ipv6_stack::send_udp_tstamped(
             ns,
             src_override.or((local != UNSPEC).then_some(local)),
             local_port,
@@ -957,7 +995,9 @@ impl SocketFile {
             narf_net::ipv6_stack::Udp6TxOpts {
                 gso_size,
                 no_check6_tx: options.ext.udp_no_check6_tx,
+                priority: self.send_priority(),
             },
+            tstamp,
         ) {
             Ok(n) => SocketOpResult::Ok(n as u64),
             Err(narf_net::ipv6_stack::Udp6SendError::MessageTooLong) => {
@@ -980,9 +1020,11 @@ impl SocketFile {
     }
 
     fn inet6_dgram_recv(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
+        // `ipv6_recv_error`.
         if flags & MSG_ERRQUEUE != 0 {
-            return SocketOpResult::Err(SockError::WouldBlock);
+            return self.inet_recv_error(buf);
         }
+        self.udp_record_flow();
         if let Some(e) = self.take_pending_error() {
             return SocketOpResult::Err(e);
         }
@@ -1005,6 +1047,8 @@ impl SocketFile {
                     traffic_class: packet.traffic_class,
                     gso_size: packet.gso_size,
                     tstamp_ns: packet.tstamp_ns,
+                    hwtstamp_ns: packet.hwtstamp_ns,
+                    pkt_len: packet.pkt_len,
                 });
                 if !peek {
                     inbox.pop_front();
@@ -1075,6 +1119,7 @@ pub(super) fn deliver_wire(
                 .unwrap_or_default()
         };
         for t in &targets {
+            t.udp_save_rxhash();
             enqueue6(
                 t,
                 DgramPacket6 {
@@ -1088,6 +1133,9 @@ pub(super) fn deliver_wire(
                     payload: payload.to_vec(),
                     gso_size: 0,
                     tstamp_ns: super::rx_tstamp_now_ns(),
+                    hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+                    // Ethernet + IPv6 + UDP headers and the payload.
+                    pkt_len: (14 + 40 + 8 + payload.len()) as u32,
                 },
             );
         }
@@ -1104,6 +1152,7 @@ pub(super) fn deliver_wire(
     let Some(target) = target else {
         return false;
     };
+    target.udp_save_rxhash();
     let mut state = target.state.lock();
     let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state else {
         return false;
@@ -1123,6 +1172,9 @@ pub(super) fn deliver_wire(
         payload: payload.to_vec(),
         gso_size: 0,
         tstamp_ns: super::rx_tstamp_now_ns(),
+        hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+        // Ethernet + IPv6 + UDP headers and the payload.
+        pkt_len: (14 + 40 + 8 + payload.len()) as u32,
     });
     *rmem += charge;
     target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);

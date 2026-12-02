@@ -160,7 +160,8 @@ pub mod macsec {
                 pub fn next_pn_halves(&self) -> (u32, u32) {
                     (self.next_pn as u32, (self.next_pn >> 32) as u32)
                 }
-                /// `sa->next_pn = next_pn` on the live SA
+                /// `sa->next_pn = next_pn` on the live SA, when it is still
+                /// the object this view was taken of
                 /// (`narf_macsec_sa_set_next_pn`).
                 pub fn set_next_pn(&self, next_pn: u64) {
                     if let Some(at) = self.at {
@@ -174,6 +175,7 @@ pub mod macsec {
                                 at.sci,
                                 u32::from(at.an),
                                 next_pn,
+                                self.sa_id,
                             )
                         };
                     }
@@ -182,9 +184,11 @@ pub mod macsec {
                 pub fn active(&self) -> bool {
                     self.active
                 }
-                /// Both name the same live SA.
+                /// Both are views of the same SA object (Linux pointer
+                /// equality): the kernel SA's identity, so an SA deleted and
+                /// re-added at the same AN is another SA.
                 pub fn same_sa(&self, other: &Self) -> bool {
-                    self.at.is_some() && self.at == other.at
+                    self.sa_id != 0 && self.sa_id == other.sa_id
                 }
             }
         };
@@ -198,6 +202,8 @@ pub mod macsec {
         next_pn: u64,
         active: bool,
         at: Option<SaAt>,
+        /// The kernel SA object's identity (`CSa::sa_id`).
+        sa_id: u64,
     }
     sa_common!(RxSa);
 
@@ -209,6 +215,8 @@ pub mod macsec {
         next_pn: u64,
         active: bool,
         at: Option<SaAt>,
+        /// The kernel SA object's identity (`CSa::sa_id`).
+        sa_id: u64,
     }
     sa_common!(TxSa);
 
@@ -515,6 +523,7 @@ pub mod macsec {
             next_pn: c.next_pn,
             active: c.active != 0,
             at,
+            sa_id: c.sa_id,
         })
     }
 
@@ -528,6 +537,7 @@ pub mod macsec {
             next_pn: c.next_pn,
             active: c.active != 0,
             at,
+            sa_id: c.sa_id,
         })
     }
 

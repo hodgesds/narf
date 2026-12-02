@@ -169,11 +169,15 @@ fn generations() -> Result<(), &'static str> {
     if !iface::set_net_ns(&fixture.name, NS) {
         return Err("monitor namespace move");
     }
+    // `__dev_change_net_namespace` closes a running device first
+    // (`netif_close`): it arrives down, so no capture starts in the new
+    // namespace until the device is opened there.
+    let moved = iface::lookup(&fixture.name).ok_or("monitor snapshot after namespace move")?;
+    if moved.link_up || iface::begin_monitor_rx(&moved).is_some() {
+        return Err("namespace move left the monitor device running");
+    }
+    let fifth = fixture.start().map_err(|_| "new namespace capture")?;
     let in_ns = fixture.bind(NS, raw_sock::SOCK_RAW, raw_sock::ETH_P_ALL)?;
-    let fifth = iface::begin_monitor_rx(
-        &iface::lookup(&fixture.name).ok_or("monitor snapshot at generation change")?,
-    )
-    .ok_or("new namespace capture")?;
     if iface::on_monitor_frame_from(fourth, &capture())
         || !iface::on_monitor_frame_from(fifth, &capture())
     {
