@@ -728,6 +728,21 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// The negotiated pairwise cipher suite type (00-0F-AC:n).
+    pub(super) fn pairwise_suite(&self) -> u8 {
+        self.ciphers.pairwise
+    }
+
+    /// The negotiated AKM suite type (00-0F-AC:n).
+    pub(super) fn akm_suite(&self) -> u8 {
+        match self.akm {
+            Akm::Wpa2Psk => 2,
+            Akm::Wpa2PskSha256 => 6,
+            Akm::Wpa3Sae => 8,
+            Akm::Wpa3SaeExtKey => 24,
+        }
+    }
+
     pub fn new(
         akm: Akm,
         pmk: [u8; 32],

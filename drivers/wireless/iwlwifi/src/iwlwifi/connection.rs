@@ -4263,10 +4263,29 @@ pub(super) async fn regulatory_channels_in_domain(
     put16(&mut body, 0, u16::from_be_bytes(domain.country_code));
     body[2] = 2; // MCC_SOURCE_BIOS
     let response = hw.command(1, 0xc8, &body).await?;
-    if version == 8 {
+    let mcc = if version == 8 {
         super::mld_regulatory::Mcc::parse(&response.payload)
     } else {
         super::mld_regulatory::Mcc::parse_version(version, &response.payload)
+    };
+    // iwl_mvm_update_mcc: iwl_mei_set_country_code (mvm firmware only).
+    #[cfg(feature = "builtin")]
+    if let (Ok(applied), true) = (&mcc, hw.is_mvm89()) {
+        super::mei::set_country(applied.country);
+    }
+    mcc
+}
+
+impl Connection {
+    /// `iwl_mvm_mei_host_associated`'s inputs: the negotiated pairwise
+    /// suite type and AKM suite type, 0/0 for an open network; `None` when
+    /// the AKM is not known here (an external supplicant's keys).
+    pub(super) fn mei_suites(&self) -> Option<(u8, u8)> {
+        match (&self.security, &self.pairwise_key) {
+            (Some(session), _) => Some((session.pairwise_suite(), session.akm_suite())),
+            (None, None) => Some((0, 0)),
+            (None, Some(_)) => None,
+        }
     }
 }
 

@@ -327,7 +327,21 @@ impl Hardware {
     /// for a hardware-kill change and the radio LED (led.rs).
     #[cfg(feature = "builtin")]
     pub(in crate::iwlwifi) fn platform_step(&mut self, wiphy: u64) {
-        if let Some(blocked) = self.radio_kill_changed() {
+        let switch = self.radio_kill_changed();
+        // mvm: CSME's "not owner" is a second hard-block reason
+        // (iwl_mvm_mei_rfkill, RFKILL_HARD_BLOCK_NOT_OWNER), and the switch
+        // state goes to CSME (iwl_mvm_mei_set_sw_rfkill_state).
+        let mvm = self.format != rx_rfh::CompletionFormat::Bz;
+        let csme = if mvm {
+            super::super::mei::take_rfkill_change()
+        } else {
+            None
+        };
+        if let (Some(killed), true) = (switch, mvm) {
+            super::super::mei::hw_rfkill_changed(self.device.addr, killed);
+        }
+        if switch.is_some() || csme.is_some() {
+            let blocked = self.radio_killed() || (mvm && super::super::mei::rfkill_blocked());
             narf_wireless::rfkill::set_hw_blocked(wiphy, blocked);
         }
         self.led_step(wiphy);

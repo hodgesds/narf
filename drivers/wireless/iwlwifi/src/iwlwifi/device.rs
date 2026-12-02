@@ -541,6 +541,7 @@ impl Device {
                 return Err("Intel publication owner replaced");
             }
             narf_net::iface::register(self.name(), self.mac, send_frame);
+            super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);
             narf_net::iface::set_offloads(self.name(), super::csum::OFFLOADS);
             narf_net::iface::set_link_state(self.name(), false);
@@ -632,6 +633,7 @@ impl Device {
     }
     fn set_link_locked(&self, up: bool) {
         if !up {
+            super::mei::disassociated(self.mac);
             if let Some(next) = self.generation.load(Ordering::Acquire).checked_add(1) {
                 self.generation.store(next, Ordering::Release);
             } else {
@@ -829,6 +831,18 @@ impl Device {
                 let _ = device.close_locked(&mut state).await;
             }
         }));
+    }
+
+    /// `iwl_mvm_mei_host_associated` once the station's carrier is up
+    /// (association and roam).
+    fn mei_associated(&self, state: &State) {
+        let Some(c) = state.connection.as_ref() else {
+            return;
+        };
+        if let Some((pairwise, akm)) = c.mei_suites() {
+            let b = &c.beacon;
+            super::mei::associated(self.mac, &b.ssid, b.bssid, b.channel, pairwise, akm);
+        }
     }
 
     fn publish_link(&self, bssid: [u8; 6], epoch: u64) -> Result<(), &'static str> {
@@ -1421,7 +1435,10 @@ impl Device {
     }
     fn dispatch(&self, deliveries: Vec<Delivery>) -> bool {
         self.dispatch_with(deliveries, |bytes| {
-            narf_net::iface::on_rx_frame_from(self.name(), bytes);
+            // iwl_mei_rx_handler: CSME's frames stop here.
+            if !super::mei::rx_consumed(self.mac, bytes) {
+                narf_net::iface::on_rx_frame_from(self.name(), bytes);
+            }
         })
     }
     fn dispatch_with(
@@ -1676,6 +1693,9 @@ impl Device {
                 let result = self
                     .publish_link(bssid, epoch)
                     .and_then(|()| self.refresh_receive_ipc(&mut state));
+                if result.is_ok() {
+                    self.mei_associated(&state);
+                }
                 if result.is_err() {
                     if self.healthy_close_pending(&state) {
                         // The terminal M4/key owner is still valid. Close
@@ -2963,6 +2983,9 @@ impl WirelessNetIface for Device {
                 let result = self
                     .publish_link(bssid, epoch)
                     .and_then(|()| self.refresh_receive_ipc(&mut state));
+                if result.is_ok() {
+                    self.mei_associated(&state);
+                }
                 if result.is_err() {
                     if self.healthy_close_pending(&state) {
                         // The terminal M4/key owner is still valid. Close
@@ -3020,6 +3043,7 @@ impl Device {
         if !super::csum::tx_admissible(bytes, meta) {
             return Err(());
         }
+        super::mei::tx_copy(self.mac, bytes);
         let epoch = self.generation.load(Ordering::Acquire);
         let result = self.source.invoke(|| {
             let _admission = self.admission.lock();

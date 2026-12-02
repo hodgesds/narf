@@ -1083,6 +1083,13 @@ impl Hardware {
         #[cfg(feature = "builtin")]
         self.p2p.metadata(&parsed.api)?;
         self.prepare_station_profile(parsed)?;
+        // iwl_mvm_mac_start: iwl_mvm_mei_get_ownership before the firmware
+        // loads (mvm families only; mld has no iwlmei). Heap-held so the
+        // boot futures that embed this one do not grow.
+        #[cfg(feature = "builtin")]
+        if self.format != rx_rfh::CompletionFormat::Bz {
+            alloc::boxed::Box::pin(super::mei::before_start(self.device.addr)).await?;
+        }
         use core::{
             future::{poll_fn, Future},
             pin::pin,
@@ -1103,6 +1110,10 @@ impl Hardware {
         };
         if result.is_err() {
             self.fail();
+        }
+        #[cfg(feature = "builtin")]
+        if let (Ok(mac), false) = (&result, self.format == rx_rfh::CompletionFormat::Bz) {
+            super::mei::started(self.device.addr, *mac, self.radio_killed());
         }
         result
     }
@@ -1139,12 +1150,27 @@ impl Hardware {
                     .prepare(&mut io, profile, hw_rev, parsed.api.phy_config)
                     .await
             }
-            .map_err(|_| "Gen2 APM/NIC preparation failed")?;
+            .map_err(|e| match e {
+                // iwl_pcie_prepare_card_hw: trans->csme_own, -EBUSY.
+                super::gen2_prepare::Error::CsmeOwned => "Wi-Fi device owned by CSME",
+                _ => "Gen2 APM/NIC preparation failed",
+            })?;
         } else {
             let control = self.mmio.read(CSR_HW_IF_CONFIG_REG);
             self.mmio.write(CSR_HW_IF_CONFIG_REG, control | (1 << 22));
-            self.poll_register(CSR_HW_IF_CONFIG_REG, 1 << 22, 1 << 22, 50)
-                .await?;
+            let ready = self
+                .poll_register(CSR_HW_IF_CONFIG_REG, 1 << 22, 1 << 22, 50)
+                .await;
+            // iwl_pcie_prepare_card_hw: a NIC that does not become ready
+            // while SAP is connected is CSME's (trans->csme_own).
+            #[cfg(feature = "builtin")]
+            if ready.is_err()
+                && self.format == rx_rfh::CompletionFormat::Ax210
+                && super::mei::is_connected()
+            {
+                return Err("Wi-Fi device owned by CSME");
+            }
+            ready?;
             self.mmio.write(0x88, 1 << 5); // OS_ALIVE mailbox
                                            // Reset before publishing DMA addresses, then retake ownership.
                                            // Bz reset lives in GP_CNTRL; older devices use CSR_RESET.
@@ -1794,6 +1820,11 @@ impl Hardware {
     }
 
     pub fn fail(&mut self) {
+        // __iwl_mvm_mac_stop: iwl_mvm_mei_device_state(false).
+        #[cfg(feature = "builtin")]
+        if self.format != rx_rfh::CompletionFormat::Bz {
+            super::mei::stopped(self.device.addr);
+        }
         self.failed = true;
         self.rx_epoch.deny();
         #[cfg(feature = "builtin")]

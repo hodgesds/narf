@@ -123,6 +123,9 @@ mod ibss_session;
 pub mod iwl_msix;
 mod low_latency;
 pub mod mac_ctx;
+/// CSME link sharing glue (Linux mvm's `iwl_mvm_mei_*`).
+#[cfg(feature = "builtin")]
+mod mei;
 #[cfg(feature = "builtin")]
 mod mld_platform;
 mod mld_policy;
@@ -1675,6 +1678,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// name is still recorded via `record_bound("iwlwifi", ...)`).
 #[cfg(feature = "builtin")]
 pub fn register() {
+    // Linux loads iwlmei as iwlwifi's dependency: its MEI client driver
+    // binds when the HECI interface carries the WLAN client.
+    narf_drivers_wireless_iwlmei::init();
     for &(did, name) in PCI_DIDS.iter() {
         narf_bus::register_pci_driver(narf_bus::PciMatch {
             name,

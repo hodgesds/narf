@@ -3010,6 +3010,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-leds",
  "narf-drivers-wireless-core",
+ "narf-drivers-wireless-iwlmei",
  "narf-efi",
  "narf-firmware",
  "narf-firmware-smbios",

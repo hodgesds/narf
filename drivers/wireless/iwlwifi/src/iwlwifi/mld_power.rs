@@ -182,6 +182,19 @@ impl Sar {
         }
         Ok(sar)
     }
+    /// `iwl_mei_set_power_limit(per_chain)`: the first ten `__le16` of the
+    /// `per_chain[chain][subband]` table the command carries for `version`.
+    pub fn mei_power_limit(&self, version: u8) -> Result<[u16; 10], &'static str> {
+        let bands = bands(version)?;
+        let mut out = [0u16; 10];
+        for (i, v) in out.iter_mut().enumerate() {
+            if i / bands < 2 {
+                *v = u16::from(self.chains[i / bands][i % bands]);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn command(&self, version: u8) -> Result<Option<Vec<u8>>, &'static str> {
         let bands = bands(version)?;
         if !self.enabled {

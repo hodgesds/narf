@@ -6936,6 +6936,47 @@ on the HECI interrupt or on work the RX filter queued.
 - **Not covered.** debugfs; tracepoints. Linux's `compare_ether_header`
   in the multicast Ethernet filter compares 14 bytes and is kept as is.
 
+### 3.132 CSME/AMT link sharing: iwlwifi hooks (B24, Gen2 and AX210)
+
+Linux mvm's `iwl_mvm_mei_*` call sites, in `iwlwifi/mei.rs` (built-in
+only). mvm families only: every transport hook is skipped for the Bz
+completion format (Linux mld has no iwlmei). One device registers
+(`iwl_mei_register` before its first start; `mvm->mei_registered`).
+
+- **Start / stop.** `Hardware::start` asks for ownership first
+  (`iwl_mvm_mei_get_ownership`, 500 ms; a refusal fails the start, as
+  `iwl_mvm_mac_start` does), then reports the device up with its MAC
+  (`iwl_mei_set_nic_info`, `iwl_mvm_mei_device_state(true)`, radio state);
+  `Hardware::fail` (every stop and suspend) reports it down, which confirms
+  a pending CSME takeover.
+- **Prepare card.** Gen2's WAKE_ME loop and AX210's NIC_READY wait fail
+  with "owned by CSME" while SAP is connected (`trans->csme_own`).
+- **RF-kill.** CSME's "not owner" block (`iwl_mvm_mei_rfkill`, also on
+  `nic_stolen`) is ORed into the wiphy hard block; switch changes go to
+  CSME (`iwl_mvm_mei_set_sw_rfkill_state`, software state reported clear).
+- **Netdev and data.** Station netdev registration sets CSME's netdev
+  (frames CSME sends enter the station TX path); each received Ethernet
+  frame passes `iwl_mei_rx_handler` before the stack (Consumed frames are
+  dropped); each transmitted frame is offered to the DHCP copy.
+- **Association.** Carrier up after association or roam (Gen3) and port
+  admission (Gen2) send `HOST_LINK_UP` with SSID, BSSID, channel, pairwise
+  cipher and AKM mapped as `iwl_mvm_mei_host_associated` maps them (no
+  message for unsupported suites or an external supplicant); carrier
+  loss / port retirement sends `HOST_LINK_DOWN`.
+- **Regulatory.** AX210 MCC_UPDATE results go to CSME
+  (`iwl_mei_set_country_code`); an enabled BIOS SAR profile's first ten
+  per-chain values go with `iwl_mei_set_power_limit` (mvm layout).
+- **Not covered.** Booting while CSME owns the NIC (Linux reads the NVM
+  from CSME, `iwl_parse_mei_nvm_data`, registers with RF-kill and finishes
+  on `sap_connected`): NARF fails that start and does not retry. The
+  CSME-limited scan (`iwl_mvm_mei_limited_scan`, scan-result filter), the
+  roaming-forbidden vendor event and `get_csme_conn_info` vendor command
+  (NARF has no vendor commands), product reset / PLDR (NARF has no
+  product-reset path, so `iwl_mei_pldr_req` / `alive_notif` are unused),
+  Gen2 MCC (the Gen2 station queries `ZZ` only), user SW RF-kill to CSME,
+  and the loadable `iwlwifi.ko` (no iwlmei, Linux `!CONFIG_IWLMEI`).
+  Untested on hardware with AMT.
+
 
 ## 4. References
 

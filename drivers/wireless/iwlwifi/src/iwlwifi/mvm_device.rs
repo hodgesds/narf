@@ -568,6 +568,7 @@ impl Device {
         }
     }
     fn down_locked(&self, terminal: bool) {
+        super::mei::disassociated(self.mac);
         self.external.end();
         self.retire_port_locked();
         if terminal {
@@ -792,9 +793,15 @@ impl Device {
             }
             let result = match result {
                 Ok(_) if !closing && device.stopping.load(Ordering::Acquire) => Ok(Outcome::Done),
-                Ok(Outcome::Joined(bssid)) => {
-                    device.admit_port(owner, bssid).map(|()| Outcome::Done)
-                }
+                Ok(Outcome::Joined(bssid)) => device.admit_port(owner, bssid).map(|()| {
+                    // iwl_mvm_mei_host_associated once the port is open.
+                    if let (Some((pairwise, akm)), Some(data)) =
+                        (owner.mei_suites(), owner.prepared_legacy_data())
+                    {
+                        super::mei::joined(device.mac, bssid, data.channel, pairwise, akm);
+                    }
+                    Outcome::Done
+                }),
                 Ok(Outcome::Wowlan(mut resumed)) => {
                     // iwl_mvm_d3_disconnect_iter: only a kept connection
                     // reopens its port; anything else is torn down and
@@ -1093,6 +1100,7 @@ impl Device {
                 Ok(Outcome::Scan(result))
             }
             Operation::Join(request) => {
+                super::mei::join_started(self.mac, &request.ssid);
                 if scan_time.is_none_or(|time| {
                     (self.environment.observation_clock)().wrapping_sub(time)
                         > narf_time::wall::ns_to_cycles(10_000_000_000)
@@ -1544,7 +1552,10 @@ impl Device {
                         return Err("MVM stack RX closed");
                     }
                     // No owner/ring/admission guard survives this callback.
-                    narf_net::iface::on_rx_frame_from(self.name(), &mut bytes);
+                    // iwl_mei_rx_handler: CSME's frames stop here.
+                    if !super::mei::rx_consumed(self.mac, &bytes) {
+                        narf_net::iface::on_rx_frame_from(self.name(), &mut bytes);
+                    }
                     Ok(())
                 })
             });
@@ -1572,6 +1583,7 @@ impl Device {
         if !valid {
             return Err(());
         }
+        super::mei::tx_copy(self.mac, bytes);
         let authority = self.fence.lock().clone().ok_or(())?;
         let result = (|| {
             let memory = super::runtime::dma_alloc(bytes.len())?;
@@ -1645,6 +1657,7 @@ impl Device {
             drop(state);
             drop(active);
             narf_net::iface::register(self.name(), self.mac, send_frame);
+            super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);
             narf_net::iface::set_offloads(self.name(), super::csum::OFFLOADS);
             narf_net::iface::set_driver_info(

@@ -67,6 +67,30 @@ impl core::fmt::Debug for Owner {
     }
 }
 impl Owner {
+    /// `iwl_mvm_mei_host_associated`'s suites: the pairwise and AKM suite
+    /// types of the plan that associated (0/0 open); `None` for an
+    /// external supplicant, whose AKM this owner does not negotiate.
+    #[cfg(feature = "builtin")]
+    pub(in crate::iwlwifi) fn mei_suites(&self) -> Option<(u8, u8)> {
+        use narf_wireless::association::SecurityMode;
+        use narf_wireless::eapol::KeyMgmt;
+        let plan = self.power.prepared.as_ref()?.mlme.plan.as_ref()?;
+        match plan.security() {
+            SecurityMode::Open => Some((0, 0)),
+            SecurityMode::External { .. } => None,
+            _ => {
+                let akm = match plan.akm()? {
+                    KeyMgmt::Psk => 2,
+                    KeyMgmt::PskSha256 => 6,
+                    KeyMgmt::Sae => 8,
+                    KeyMgmt::SaeExtKey => 24,
+                    #[allow(unreachable_patterns)]
+                    _ => u8::MAX,
+                };
+                Some((plan.ciphers().pairwise, akm))
+            }
+        }
+    }
     /// [`Self::new`] in a frame of its own, boxed: the several-KiB owner
     /// must not be returned by value into the async boot chain
     /// (build/frame-budget.txt).
