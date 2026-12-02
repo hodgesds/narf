@@ -159,10 +159,11 @@ impl Owner {
         self.hardware.set_user_power_save(enabled);
     }
 
-    /// `wiphy_rfkill_set_hw_state` for a hardware-kill change (thermal.rs).
+    /// The transport's per-step platform work: hardware-kill reporting and
+    /// the radio LED (runtime_thermal.rs).
     #[cfg(feature = "builtin")]
-    pub(in crate::iwlwifi) fn report_radio_kill(&mut self, wiphy: u64) {
-        self.hardware.report_radio_kill(wiphy);
+    pub(in crate::iwlwifi) fn platform_step(&mut self, wiphy: u64) {
+        self.hardware.platform_step(wiphy);
     }
     pub(in crate::iwlwifi) fn thermal_pending(&self) -> bool {
         self.hardware.thermal_pending()

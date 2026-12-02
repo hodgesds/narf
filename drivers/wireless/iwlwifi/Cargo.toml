@@ -43,6 +43,7 @@ default = ["builtin"]
 builtin = [
     "dep:narf-aml", "dep:narf-bus", "dep:narf-capabilities",
     "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers", "dep:narf-efi",
+    "dep:narf-drivers-leds",
     "dep:narf-drivers-wireless-core", "dep:narf-firmware",
     "dep:narf-firmware-smbios", "dep:narf-interrupts", "dep:narf-io",
     "dep:narf-ipc", "dep:narf-lib", "dep:narf-memory", "dep:narf-net",
@@ -86,6 +87,7 @@ narf-capabilities = { path = "../../../capabilities", optional = true }
 narf-console      = { path = "../../../console", optional = true }
 narf-crypto       = { path = "../../../crypto", optional = true, default-features = false }
 narf-drivers      = { path = "../..", optional = true }
+narf-drivers-leds = { path = "../../leds", optional = true }
 narf-drivers-wireless-core = { path = "../core", optional = true }
 narf-firmware     = { path = "../../../firmware", optional = true }
 narf-efi          = { path = "../../../efi", optional = true }

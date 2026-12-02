@@ -2997,6 +2997,7 @@ dependencies = [
  "narf-crypto",
  "narf-driver-macros",
  "narf-drivers",
+ "narf-drivers-leds",
  "narf-drivers-wireless-core",
  "narf-efi",
  "narf-firmware",

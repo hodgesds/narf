@@ -966,7 +966,7 @@ impl Device {
             return outcome;
         };
         // CT-kill / RF-kill reach cfg80211 even while the device is down.
-        state.hardware.report_radio_kill(self.wiphy_id());
+        state.hardware.platform_step(self.wiphy_id());
         if source_lost
             || ap_lost
             || policy_lost
@@ -1001,7 +1001,7 @@ impl Device {
         }
         let ap_data = state.ap.as_ref().map(|ap| ap.data_publication());
         if state.hardware.poll().is_err() {
-            state.hardware.report_radio_kill(self.wiphy_id());
+            state.hardware.platform_step(self.wiphy_id());
             self.start_repair(&mut state);
             return outcome;
         }

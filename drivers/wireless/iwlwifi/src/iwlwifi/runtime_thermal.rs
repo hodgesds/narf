@@ -23,6 +23,12 @@ pub(in crate::iwlwifi) struct Thermal {
     zone: Option<u32>,
     #[cfg(feature = "builtin")]
     cooling: Option<alloc::sync::Arc<dyn narf_power::thermal::CoolingDevice>>,
+    /// The radio LED (led.rs), registered once the wiphy has its name, and
+    /// the device-started state its default trigger last saw.
+    #[cfg(feature = "builtin")]
+    led: Option<alloc::sync::Arc<super::super::led::Led>>,
+    #[cfg(feature = "builtin")]
+    led_radio: Option<bool>,
 }
 
 impl core::fmt::Debug for Thermal {
@@ -40,6 +46,10 @@ impl Drop for Thermal {
     /// `iwl_m{vm,ld}_cooling_device_unregister`. NARF's thermal registry
     /// has no zone removal; the zone keeps its last temperature.
     fn drop(&mut self) {
+        // iwl_m{vm,ld}_leds_exit.
+        if let Some(led) = self.led.take() {
+            narf_drivers_leds::class::unregister_led(led.name());
+        }
         if let Some(cooling) = self.cooling.take() {
             let cap = narf_power::bootstrap_thermal_authority();
             let _ = narf_power::thermal::unregister_cooling_device(&cap, &cooling);
@@ -137,6 +147,15 @@ impl Hardware {
     pub(in crate::iwlwifi) async fn thermal_boot(&mut self) -> Result<(), &'static str> {
         if self.thermal_state().is_none() {
             self.thermal_initialize();
+        }
+        // iwl_mvm_leds_sync / iwl_mld_led_config_fw after a firmware start.
+        #[cfg(feature = "builtin")]
+        if let Some(led) = self
+            .thermal
+            .as_ref()
+            .and_then(|thermal| thermal.led.as_ref())
+        {
+            led.resync();
         }
         let commands = self
             .thermal_state_mut()
@@ -299,12 +318,85 @@ impl Hardware {
         Some(killed)
     }
 
-    /// `wiphy_rfkill_set_hw_state` for a hardware-kill change.
+    /// The per-step platform work of a device: `wiphy_rfkill_set_hw_state`
+    /// for a hardware-kill change and the radio LED (led.rs).
     #[cfg(feature = "builtin")]
-    pub(in crate::iwlwifi) fn report_radio_kill(&mut self, wiphy: u64) {
+    pub(in crate::iwlwifi) fn platform_step(&mut self, wiphy: u64) {
         if let Some(blocked) = self.radio_kill_changed() {
             narf_wireless::rfkill::set_hw_blocked(wiphy, blocked);
         }
+        self.led_step(wiphy);
+    }
+
+    /// The LED reaches the device by `LEDS_CMD` (mld; mvm with
+    /// `LED_CMD_SUPPORT`) or else the `CSR_LED_REG` register.
+    #[cfg(feature = "builtin")]
+    fn led_by_command(&self) -> bool {
+        self.thermal_op() == OpMode::Mld
+            || self.platform_facts.capa(super::super::led::LED_CMD_SUPPORT)
+    }
+
+    /// `iwl_m{vm,ld}_leds_init` once the wiphy is named, mac80211's
+    /// `ieee80211_led_radio` (on while the device is started), and the
+    /// register form of `brightness_set` (mvm writes it even with firmware
+    /// down). A command form waits for [`Self::service_thermal`]; without
+    /// running firmware it is dropped, as Linux returns.
+    #[cfg(feature = "builtin")]
+    fn led_step(&mut self, wiphy: u64) {
+        use super::super::led;
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) {
+            return;
+        }
+        let started = self.armed && !self.failed;
+        let by_command = self.led_by_command();
+        let owner = self.thermal_owner();
+        if owner.led.is_none() {
+            let Some(index) = narf_wireless::registry::wiphy_index(wiphy) else {
+                return;
+            };
+            let device = alloc::sync::Arc::new(led::Led::new(index));
+            narf_drivers_leds::class::register_led(device.clone());
+            owner.led = Some(device);
+        }
+        let Some(device) = owner.led.clone() else {
+            return;
+        };
+        if owner.led_radio != Some(started) {
+            owner.led_radio = Some(started);
+            device.radio(started);
+        }
+        if by_command {
+            if !started {
+                let _ = device.take_pending();
+            }
+            return;
+        }
+        if let Some(on) = device.take_pending() {
+            let value = if on {
+                led::CSR_LED_REG_TURN_ON
+            } else {
+                led::CSR_LED_REG_TURN_OFF
+            };
+            let _ = self.source_fence().and_then(|fence| {
+                fence.invoke(|| {
+                    self.mmio.write(led::CSR_LED_REG, value);
+                    Ok(())
+                })
+            });
+        }
+    }
+
+    /// A pending `LEDS_CMD` for running firmware.
+    #[cfg(feature = "builtin")]
+    fn led_command_pending(&self) -> bool {
+        self.led_by_command()
+            && self.armed
+            && self
+                .thermal
+                .as_ref()
+                .and_then(|thermal| thermal.led.as_ref())
+                .is_some_and(|led| led.pending())
     }
 
     /// The thermal SMPS requests (`IWL_MVM_SMPS_REQ_TT`, and whether
@@ -316,11 +408,18 @@ impl Hardware {
         )
     }
 
+    /// Runtime commands are pending: thermal (cTDP, host backoff) or, built
+    /// in, the LED's `LEDS_CMD`.
     pub(in crate::iwlwifi) fn thermal_pending(&self) -> bool {
+        #[cfg(feature = "builtin")]
+        let led = self.led_command_pending();
+        #[cfg(not(feature = "builtin"))]
+        let led = false;
         !self.failed
-            && self
-                .thermal_state()
-                .is_some_and(thermal::State::command_pending)
+            && (led
+                || self
+                    .thermal_state()
+                    .is_some_and(thermal::State::command_pending))
     }
 
     /// Send the pending runtime thermal commands: a cooling-state cTDP
@@ -328,6 +427,19 @@ impl Hardware {
     /// `REPLY_THERMAL_MNG_BACKOFF`. Without running firmware they are
     /// dropped, as Linux refuses them (`-EIO`).
     pub(in crate::iwlwifi) async fn service_thermal(&mut self) -> Result<(), &'static str> {
+        // iwl_m{vm,ld}_send_led_fw_cmd (CMD_ASYNC in Linux).
+        #[cfg(feature = "builtin")]
+        if self.led_command_pending() && !self.failed {
+            let led = self
+                .thermal
+                .as_ref()
+                .and_then(|thermal| thermal.led.clone());
+            if let Some(on) = led.and_then(|led| led.take_pending()) {
+                let (group, command) = super::super::led::LEDS_CMD;
+                self.command(group, command, &super::super::led::command(on))
+                    .await?;
+            }
+        }
         for _ in 0..4 {
             let stopped = self.failed || !self.armed;
             let Some(state) = self.thermal_state_mut() else {

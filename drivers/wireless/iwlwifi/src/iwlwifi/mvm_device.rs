@@ -1246,7 +1246,7 @@ impl Device {
         // CT-kill / RF-kill reach cfg80211 even while the station is down.
         if let Some(mut state) = self.state.try_lock() {
             if let Some(owner) = state.owner.as_mut() {
-                owner.report_radio_kill(self.wiphy_id());
+                owner.platform_step(self.wiphy_id());
             }
         }
         // Firmware owns the device in D3; the transport is not touched
@@ -1434,7 +1434,7 @@ impl Device {
                     return Vec::new();
                 }
                 let owner = state.owner.as_mut().unwrap();
-                owner.report_radio_kill(self.wiphy_id());
+                owner.platform_step(self.wiphy_id());
                 owner.station_fail();
                 drop(state);
                 self.down(true);

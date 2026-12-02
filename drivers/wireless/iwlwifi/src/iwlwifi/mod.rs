@@ -196,6 +196,8 @@ mod six_ghz_station;
 pub mod sta;
 pub mod station_api;
 mod thermal;
+#[cfg(feature = "builtin")]
+mod led;
 pub mod transport;
 pub mod tx;
 pub mod tx_gen2;

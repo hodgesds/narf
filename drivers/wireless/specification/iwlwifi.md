@@ -5889,6 +5889,36 @@ ported: a SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF` (0xFF, at least the 4-byte
 the debugfs RFI table read and the RFI configuration itself, which Linux
 also keeps disabled.
 
+### 3.105 Radio LED (B21)
+
+Linux mvm/led.c, mld/led.c and mac80211 led.c (`ieee80211_led_radio`); code
+in `led.rs` and `runtime_thermal.rs` (the transport's platform owner, shared
+with thermal and RF-kill, §§3.102–3.103). Linux registers the LED on every
+family (no device gating beyond `CONFIG_IWLWIFI_LEDS`); `led_mode`
+defaults to `IWL_LED_RF_STATE` and NARF has no `led_mode` parameter.
+
+- **Class device.** Built in, each radio registers one on/off LED
+  (`max_brightness` 1) named `phyN-led` with `narf_drivers_leds`, once the
+  wiphy has its index (`iwl_m{vm,ld}_leds_init`), and unregisters it when
+  the transport's owner drops (`iwl_m{vm,ld}_leds_exit`).
+- **Default trigger.** mac80211's `phyNradio` trigger lights the LED while
+  the device is started and clears it when it stops. NARF's LED class has
+  no mac80211 radio trigger, so the driver applies it from the device step
+  (armed and not failed) while it is still selected. A user trigger, or a
+  brightness write of 0 (`led_trigger_remove`), replaces it, as in Linux.
+- **Device path.** A brightness change reaches the device once per change.
+  mld always, and mvm with `IWL_UCODE_TLV_CAPA_LED_CMD_SUPPORT` (88), send
+  `LEDS_CMD` (`WIDE_ID(LONG_GROUP, 0x48)`, `struct iwl_led_cmd` v2: `__le32
+  status`) from the runtime command slot, only with running firmware;
+  without it the change is dropped, as Linux returns. mvm without the
+  capability writes `CSR_LED_REG` (0x094) with `CSR_LED_REG_TURN_ON` 0x60 /
+  `_TURN_OFF` 0x20, also with firmware down. After each firmware start the
+  current state is sent again (`iwl_mvm_leds_sync`, `iwl_mld_led_config_fw`).
+- **Not covered.** The resync after boot goes through the runtime command
+  slot rather than at its exact place in `iwl_mvm_up` / `iwl_mld_config_fw`.
+  `led_mode` (blink, disable) is not configurable. iwlwifi.ko registers no
+  LED (no LED class KABI).
+
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 
 Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with
