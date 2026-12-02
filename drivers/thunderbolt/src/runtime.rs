@@ -1,5 +1,9 @@
 //! One task and one control channel per PCI NHI function.
-use super::{control::Control, nhi::Nhi, ring::Ring};
+use super::{
+    control::Control,
+    nhi::{reset_host_router, HostReset, Nhi, OwnedRegs},
+    ring::{Error, IoOp, Ring},
+};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -114,56 +118,63 @@ pub(crate) fn start() -> narf_init::InitResult {
                     }
                 };
             ring.bind_authority(cap);
-            if !ring.stop() {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "usb4: domain {domain} did not stop its old rings"
-                );
-                return;
-            }
-            // Linux `nhi_probe` resets a USB4 v2 host router before MSI
-            // and bus-master setup (`nhi.c:1382`, `nhi_reset`); a v1 host
-            // interface (Pink Sardine) has no reset and is not written.
             // Native-CM controllers only: firmware-managed fabrics were
-            // stood down above and are never reset.
-            match super::nhi::reset_host_router(&super::nhi::OwnedRegs {
-                bar: nhi.bar0,
+            // stood down above and are never reset or started.
+            let started = bring_up(&mut Controller {
+                ring: &mut ring,
+                device: &device,
                 cap: &cap,
+                bar: nhi.bar0,
             })
-            .await
-            {
-                super::nhi::HostReset::NotSupported => {}
-                super::nhi::HostReset::Done => {
+            .await;
+            match started {
+                Ok(started) => {
+                    match started.reset {
+                        HostReset::Done => {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} host router reset successful"
+                            );
+                        }
+                        HostReset::Timeout => {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} timeout resetting host router"
+                            );
+                        }
+                        HostReset::NotSupported | HostReset::Failed(_) => {}
+                    }
+                    if let Err(e) = started.irq {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "usb4: domain {domain} MSI-X unavailable ({e:?}), using timed polling"
+                        );
+                    }
+                }
+                Err(StartError::OldRingsRunning) => {
                     let _ = writeln!(
                         narf_console::Writer,
-                        "usb4: domain {domain} host router reset successful"
+                        "usb4: domain {domain} did not stop its old rings"
                     );
+                    return;
                 }
-                super::nhi::HostReset::Timeout => {
+                Err(StartError::Quarantined) => {
+                    // Bus mastering could not be revoked: keep the DMA
+                    // memory (and the IRQ route) owned forever.
+                    core::mem::forget(ring);
                     let _ = writeln!(
                         narf_console::Writer,
-                        "usb4: domain {domain} timeout resetting host router"
+                        "usb4: domain {domain} bring-up failed; DMA quarantined"
                     );
+                    return;
                 }
-                super::nhi::HostReset::Failed(_) => return,
-            }
-            if let Ok(Err(e)) = cap.invoke(super::ring::IoOp(|| ring.install_irq(&device, &cap))) {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "usb4: domain {domain} MSI-X unavailable ({e:?}), using timed polling"
-                );
-            }
-            if cap.invoke(super::ring::IoOp(|| ring.start())).is_err() {
-                return;
-            }
-            if narf_bus::pci::set_command(
-                &cap,
-                &device,
-                narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::BUS_MASTER,
-            )
-            .is_err()
-            {
-                return;
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb4: domain {domain} bring-up failed: {e:?}"
+                    );
+                    return;
+                }
             }
             let mut ctl = Control::new(ring);
             let result = super::topology::run(domain as u32, control, &mut ctl).await;
@@ -183,4 +194,237 @@ pub(crate) fn start() -> narf_init::InitResult {
         });
     }
     narf_init::InitResult::Ok
+}
+
+/// The controller operations of a native-CM bring-up. Production drives
+/// the owned NHI ([`Controller`]); the tests record the order.
+#[allow(async_fn_in_trait)]
+pub(crate) trait Hardware {
+    /// Stop rings a previous owner left enabled; `false` if they would
+    /// not stop.
+    fn stop_rings(&mut self) -> bool;
+    /// Linux `nhi_reset` (USB4 v2 hosts only).
+    async fn reset_host(&mut self) -> HostReset;
+    /// MSI-X for ring zero. Not fatal: the CM polls without it.
+    fn install_irq(&mut self) -> Result<(), Error>;
+    /// Memory space + bus master (`pci_set_master`).
+    fn enable_bus_master(&mut self) -> Result<(), Error>;
+    /// Start ring zero (TX + RX), posting the RX descriptors.
+    fn start_rings(&mut self) -> Result<(), Error>;
+    /// Revoke bus mastering.
+    fn disable_bus_master(&mut self) -> Result<(), Error>;
+}
+
+/// A successful bring-up, with the outcomes the worker logs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Started {
+    pub reset: HostReset,
+    pub irq: Result<(), Error>,
+}
+
+/// Why a bring-up stopped short.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartError {
+    /// The rings a previous owner left enabled would not stop.
+    OldRingsRunning,
+    /// A host-router reset register access failed.
+    Reset(Error),
+    /// Bus mastering could not be enabled; no ring was started.
+    BusMaster(Error),
+    /// Ring zero could not be started; bus mastering was revoked.
+    Rings(Error),
+    /// Ring zero could not be started and bus mastering could not be
+    /// revoked: the DMA memory must stay owned (quarantined).
+    Quarantined,
+}
+
+/// Bring one natively managed NHI up to a running ring zero, in Linux's
+/// order: `nhi_probe` resets a v2 host router (`nhi.c:1377`), sets up
+/// MSI-X (`nhi_init_msi`, `nhi.c:1379`) and enables bus mastering
+/// (`pci_set_master`, `nhi.c:1389`) before `tb_domain_add` starts the
+/// control rings (`domain.c:448` -> `tb_ctl_start`, `ctl.c:730-740`). No
+/// ring runs before the function may master the bus: until then it can
+/// neither fetch the RX descriptors posted at start nor signal MSI-X.
+pub(crate) async fn bring_up(hw: &mut impl Hardware) -> Result<Started, StartError> {
+    if !hw.stop_rings() {
+        return Err(StartError::OldRingsRunning);
+    }
+    let reset = hw.reset_host().await;
+    if let HostReset::Failed(e) = reset {
+        return Err(StartError::Reset(e));
+    }
+    let irq = hw.install_irq();
+    if let Err(e) = hw.enable_bus_master() {
+        return Err(StartError::BusMaster(e));
+    }
+    if let Err(e) = hw.start_rings() {
+        return Err(match hw.disable_bus_master() {
+            Ok(()) => StartError::Rings(e),
+            Err(_) => StartError::Quarantined,
+        });
+    }
+    Ok(Started { reset, irq })
+}
+
+/// The owned NHI: ring zero, its PCI function and the bus capability.
+struct Controller<'a> {
+    ring: &'a mut Ring,
+    device: &'a BusDevice,
+    cap: &'a Cap<BusDeviceCap, Write>,
+    bar: narf_bus::MmioRegion,
+}
+
+impl Hardware for Controller<'_> {
+    fn stop_rings(&mut self) -> bool {
+        self.ring.stop()
+    }
+    async fn reset_host(&mut self) -> HostReset {
+        reset_host_router(&OwnedRegs {
+            bar: self.bar,
+            cap: self.cap,
+        })
+        .await
+    }
+    fn install_irq(&mut self) -> Result<(), Error> {
+        let (ring, device, cap) = (&mut *self.ring, self.device, self.cap);
+        cap.invoke(IoOp(|| ring.install_irq(device, cap)))
+            .unwrap_or(Err(Error::Failed))
+    }
+    fn enable_bus_master(&mut self) -> Result<(), Error> {
+        narf_bus::pci::set_command(
+            self.cap,
+            self.device,
+            narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::BUS_MASTER,
+        )
+        .map(|_| ())
+        .map_err(|_| Error::Failed)
+    }
+    fn start_rings(&mut self) -> Result<(), Error> {
+        let ring = &mut *self.ring;
+        self.cap
+            .invoke(IoOp(|| ring.start()))
+            .map_err(|_| Error::Failed)
+    }
+    fn disable_bus_master(&mut self) -> Result<(), Error> {
+        narf_bus::pci::clear_command(self.cap, self.device, narf_bus::pci::cmd::BUS_MASTER)
+            .map(|_| ())
+            .map_err(|_| Error::Failed)
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// Records every bring-up step; `fail` names the step that errors.
+    #[derive(Default)]
+    struct Recorder {
+        log: Vec<&'static str>,
+        fail: Vec<&'static str>,
+    }
+    impl Recorder {
+        fn step(&mut self, name: &'static str) -> Result<(), Error> {
+            self.log.push(name);
+            if self.fail.contains(&name) {
+                Err(Error::Failed)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Hardware for Recorder {
+        fn stop_rings(&mut self) -> bool {
+            self.step("stop").is_ok()
+        }
+        async fn reset_host(&mut self) -> HostReset {
+            match self.step("reset") {
+                Ok(()) => HostReset::NotSupported,
+                Err(e) => HostReset::Failed(e),
+            }
+        }
+        fn install_irq(&mut self) -> Result<(), Error> {
+            self.step("irq")
+        }
+        fn enable_bus_master(&mut self) -> Result<(), Error> {
+            self.step("bus-master")
+        }
+        fn start_rings(&mut self) -> Result<(), Error> {
+            self.step("start")
+        }
+        fn disable_bus_master(&mut self) -> Result<(), Error> {
+            self.step("bus-master-off")
+        }
+    }
+    fn run(fail: &[&'static str]) -> (Result<Started, StartError>, Vec<&'static str>) {
+        let mut hw = Recorder {
+            log: Vec::new(),
+            fail: fail.to_vec(),
+        };
+        let result = narf_scheduler::block_on_spin(bring_up(&mut hw));
+        (result, hw.log)
+    }
+
+    /// Linux order (`nhi.c:1377-1389`, then `domain.c:448` ->
+    /// `tb_ctl_start`): reset, MSI-X, bus master, and only then the
+    /// rings.
+    fn usb4_bring_up_masters_bus_before_rings() -> TestResult {
+        let (result, log) = run(&[]);
+        if log != ["stop", "reset", "irq", "bus-master", "start"] {
+            return TestResult::Fail("bring-up order differs from Linux nhi_probe");
+        }
+        if result
+            != Ok(Started {
+                reset: HostReset::NotSupported,
+                irq: Ok(()),
+            })
+        {
+            return TestResult::Fail("clean bring-up not reported as started");
+        }
+        // MSI-X is optional: the CM falls back to timed polling.
+        let (result, log) = run(&["irq"]);
+        if !matches!(result, Ok(Started { irq: Err(_), .. }))
+            || log != ["stop", "reset", "irq", "bus-master", "start"]
+        {
+            return TestResult::Fail("missing MSI-X stopped the bring-up");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/runtime",
+        usb4_bring_up_masters_bus_before_rings
+    );
+
+    /// Negative paths: no ring starts without bus mastering; a ring
+    /// that fails to start has bus mastering revoked, or the DMA is
+    /// quarantined when revocation fails; old rings that will not stop
+    /// and a failed reset access stop everything after them.
+    fn usb4_bring_up_failures_never_leave_rings_running() -> TestResult {
+        let (result, log) = run(&["bus-master"]);
+        if result != Err(StartError::BusMaster(Error::Failed)) || log.contains(&"start") {
+            return TestResult::Fail("ring started without bus mastering");
+        }
+        let (result, log) = run(&["start"]);
+        if result != Err(StartError::Rings(Error::Failed)) || log.last() != Some(&"bus-master-off")
+        {
+            return TestResult::Fail("failed ring start left bus mastering on");
+        }
+        let (result, _) = run(&["start", "bus-master-off"]);
+        if result != Err(StartError::Quarantined) {
+            return TestResult::Fail("unrevocable bus master not quarantined");
+        }
+        let (result, log) = run(&["stop"]);
+        if result != Err(StartError::OldRingsRunning) || log != ["stop"] {
+            return TestResult::Fail("running old rings did not stop the bring-up");
+        }
+        let (result, log) = run(&["reset"]);
+        if result != Err(StartError::Reset(Error::Failed)) || log != ["stop", "reset"] {
+            return TestResult::Fail("failed reset access did not stop the bring-up");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/runtime",
+        usb4_bring_up_failures_never_leave_rings_running
+    );
 }

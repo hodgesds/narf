@@ -351,7 +351,11 @@ interrupt and bus-master setup: 100 ms settle, then up to 500 ms for the
 hardware to clear HRR. A timeout is logged and bring-up continues, as in
 Linux. A USB4 v1 host interface — AMD Pink Sardine among them — defines
 no host-router reset and is never written. Only natively managed
-controllers are reset.
+controllers are reset. Then come ring-zero MSI-X, memory space plus bus
+mastering (`pci_set_master`, `nhi.c:1389`), and only then the rings
+(`tb_ctl_start`): no ring runs before the function may master the bus. A
+ring start that fails revokes bus mastering. If revocation also fails,
+the DMA memory stays owned (quarantined).
 
 ## 6. Dependencies and references
 

@@ -397,7 +397,7 @@ pub fn host_reset_supported(caps: u32) -> bool {
 
 /// Reset a USB4 v2 host router before its rings are used — Linux
 /// `nhi_reset` (`nhi.c:1234-1263`), which `nhi_probe` runs before
-/// `nhi_init_msi` and `pci_set_master` (`nhi.c:1380-1389`). A USB4 v1
+/// `nhi_init_msi` and `pci_set_master` (`nhi.c:1377-1389`). A USB4 v1
 /// host interface is left untouched: v1 defines no host-router reset,
 /// so nothing is written to it. On a v2 host: set `REG_RESET.HRR`,
 /// sleep 100 ms, then poll for HRR to clear for up to 500 ms.
