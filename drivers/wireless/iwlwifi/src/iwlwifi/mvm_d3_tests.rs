@@ -49,6 +49,14 @@ fn smoke_mvm_d3_admits_only_exact_api77_unified_versions() -> TestResult {
         if admitted.btm {
             return Err("BTM offload without capability 113");
         }
+        if admitted.nd_profiles != 11 {
+            return Err("profile count without SCAN_OFFLOAD_UPDATE_PROFILES v3");
+        }
+        let mut profiles = API77_D3.to_vec();
+        profiles.push([0x6e, 1, 3, 0]);
+        if D3Api::admit(&api(&flat(&profiles)))?.nd_profiles != 8 {
+            return Err("SCAN_OFFLOAD_UPDATE_PROFILES v3 profile count differs");
+        }
         if !admitted.rekey {
             return Err("WOWLAN_KEK_KCK_MATERIAL v4 not admitted for rekey offload");
         }
@@ -133,10 +141,12 @@ fn pattern(len: usize, offset: u32) -> narf_wireless::WowlanPattern {
 const NO_REKEY: D3Api = D3Api {
     btm: false,
     rekey: false,
+    nd_profiles: 8,
 };
 const REKEY: D3Api = D3Api {
     btm: false,
     rekey: true,
+    nd_profiles: 8,
 };
 
 fn smoke_mvm_d3_wake_limits_and_configuration_v6_layout() -> TestResult {
@@ -150,7 +160,8 @@ fn smoke_mvm_d3_wake_limits_and_configuration_v6_layout() -> TestResult {
             || support.min_pattern_len != 16
             || support.max_pattern_len != 128
             || support.max_packet_offset != 0
-            || support.net_detect_max_match_sets != 0
+            || support.net_detect_max_match_sets != 8
+            || !support.net_detect_random_mac
         {
             return Err("WoWLAN support differs from the admitted trigger set");
         }
@@ -270,6 +281,7 @@ fn smoke_mvm_d3_rsc_offload_and_d3_config_layouts() -> TestResult {
             &D3Api {
                 btm: true,
                 rekey: false,
+                nd_profiles: 8,
             },
             [2; 6],
             &HostAddresses::default(),
@@ -533,4 +545,99 @@ fn smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout
+);
+
+fn smoke_mvm_d3_net_detect_config_match_info_and_report() -> TestResult {
+    check(|| {
+        let detect = narf_wireless::NetDetectConfig {
+            probe_ssids: vec![],
+            frequencies_mhz: vec![],
+            probe_ies: vec![],
+            matches: vec![
+                narf_wireless::NetDetectMatch {
+                    ssid: b"first".to_vec(),
+                    rssi_threshold_dbm: None,
+                },
+                narf_wireless::NetDetectMatch {
+                    ssid: b"second".to_vec(),
+                    rssi_threshold_dbm: None,
+                },
+            ],
+            plans: vec![narf_wireless::NetDetectScanPlan {
+                interval_secs: 30,
+                iterations: None,
+            }],
+            delay_secs: 0,
+            random_mac: None,
+        };
+        let config = WowlanConfig {
+            net_detect: Some(detect.clone()),
+            ..WowlanConfig::default()
+        };
+        let wake = Wake::from_config(&config, &NO_REKEY)?;
+        if wake.net_detect.as_deref() != Some(&detect) {
+            return Err("net-detect configuration not retained");
+        }
+        let mut many = detect.clone();
+        many.matches = (0..9)
+            .map(|_| narf_wireless::NetDetectMatch {
+                ssid: b"x".to_vec(),
+                rssi_threshold_dbm: None,
+            })
+            .collect();
+        if Wake::from_config(
+            &WowlanConfig {
+                net_detect: Some(many),
+                ..WowlanConfig::default()
+            },
+            &NO_REKEY,
+        )
+        .is_ok()
+        {
+            return Err("more match sets than firmware profiles admitted");
+        }
+        // iwl_scan_offload_match_info: profile 0 matched on channels 0 and 2.
+        let mut info = vec![0; 24 + 8 * 18];
+        put32(&mut info, 0, 1);
+        info[24 + 11] = 0b101;
+        let parsed = parse_match_info(&info, 8)?;
+        if parsed.matched_profiles != 1 || parsed.channels[0][0] != 5 {
+            return Err("match info conversion differs");
+        }
+        if parse_match_info(&info[..24 + 7 * 18], 8).is_ok() {
+            return Err("short match info admitted");
+        }
+        let idle = parse_info_v1(&vec![0; INFO_V1_LEN])?;
+        // Profile 0 is the last match set (the request inverted them).
+        let report = report_net_detect(&idle, Some(&parsed), &detect.matches, &[2412, 2437, 2462]);
+        if report.non_wireless
+            || report.net_detect != Some(vec![(b"second".to_vec(), vec![2412, 2462])])
+        {
+            return Err("net-detect wake report differs");
+        }
+        // Too few scan channels: the SSID without frequencies.
+        let short = report_net_detect(&idle, Some(&parsed), &detect.matches, &[2412]);
+        if short.net_detect != Some(vec![(b"second".to_vec(), vec![])]) {
+            return Err("net-detect channel bound differs");
+        }
+        if !report_net_detect(&idle, None, &detect.matches, &[2412]).non_wireless {
+            return Err("missing match info not a non-wireless wake");
+        }
+        let mut rfkill = vec![0; INFO_V1_LEN];
+        put32(&mut rfkill, 596, reason::RFKILL_DEASSERTED);
+        let rfkill = report_net_detect(
+            &parse_info_v1(&rfkill)?,
+            Some(&parsed),
+            &detect.matches,
+            &[2412],
+        );
+        if !rfkill.rfkill_release || rfkill.non_wireless || rfkill.net_detect.is_some() {
+            return Err("RF-kill net-detect wake report differs");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_net_detect_config_match_info_and_report
 );

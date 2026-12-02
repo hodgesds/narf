@@ -99,6 +99,14 @@ fn invoke<T>(
         None => operation(),
     }
 }
+impl Scheduled {
+    /// `mvm->nd_channels` and `mvm->nd_match_sets` for net-detect reports.
+    pub(in crate::iwlwifi) fn net_detect_target(
+        &self,
+    ) -> (&[u8], &[narf_wireless::NetDetectMatch]) {
+        (&self.channels, &self.request.matches)
+    }
+}
 impl Owner {
     fn scheduled_mcc_current(&mut self) -> Result<(), &'static str> {
         self.hardware.poll()?;

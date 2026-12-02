@@ -5303,7 +5303,8 @@ in the shared contract and stay unadvertised; nl80211 refuses them and
 **Suspend (`__iwl_mvm_suspend`).** `mvm_device.rs::system_suspend` with a
 retained configuration and an open controlled port runs the retained
 `Operation::WowlanSuspend`; an idle station falls through to the ordinary
-§3.29 suspend exactly as `__iwl_mvm_suspend` returns 1 without net-detect.
+§3.29 suspend exactly as `__iwl_mvm_suspend` returns 1 without net-detect
+(with net-detect, §3.122).
 `mvm_wowlan.rs::Owner::wowlan_suspend` drains TX completions (mac80211
 `ieee80211_flush_queues`), then sends `WOWLAN_TSC_RSC_PARAM` v5 with the
 host's current PTK and up to two GTK per-TID replay floors (merged across
@@ -6779,6 +6780,55 @@ command only in D3); iwlwifi.ko (B29). Tests (unexecuted):
 `smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout`,
 `smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses`, and the
 updated `smoke_mvm_d3_rsc_offload_and_d3_config_layouts`.
+
+### 3.122 Gen2 WoWLAN net-detect (B25)
+
+**Linux source.** `mvm/d3.c::{__iwl_mvm_suspend, iwl_mvm_netdetect_config,
+iwl_mvm_nd_match_info_handler, iwl_mvm_query_netdetect_reasons,
+iwl_mvm_query_num_match_chans, iwl_mvm_query_set_freqs, __iwl_mvm_resume}`,
+`mvm/mac80211.c::iwl_mvm_mac_setup_register` (`WIPHY_WOWLAN_NET_DETECT`,
+`max_nd_match_sets = iwl_umac_scan_get_max_profiles`,
+`NL80211_FEATURE_ND_RANDOM_MAC_ADDR`), `mvm/scan.c` (NETDETECT uses the
+scheduled-scan command with the same flags), `fw/api/scan.h`
+(`iwl_scan_offload_match_info`, `iwl_scan_offload_profile_match` v2). Code:
+`mvm_net_detect.rs` (owner), `mvm_d3_device.rs` (interface glue),
+`mvm_d3.rs` (`parse_match_info`, `report_net_detect`), `mvm_wowlan.rs`.
+
+**Advertisement.** With the §3.80 D3 surface the Gen2 interface advertises
+net-detect with `D3Api::nd_profiles` match sets (8 with
+SCAN_OFFLOAD_UPDATE_PROFILES v3, else Linux's 11) and the ND random-address
+feature; `wowlan_net_detect_limits` returns the wiphy's scheduled-scan
+limits (20 SSIDs, 256-octet IEs, two plans, 65535 s / 254 iterations, NVM
+frequencies; cfg80211 parses `nd_config` with them) with that match count.
+
+**Suspend.** `system_suspend` with a retained configuration and no AP
+station: with `nd_config`, the station leaves any BSS state, a running
+scheduled scan is stopped (`iwl_mvm_scan_stop(SCHED)`), and the retained
+Work runs the §3.55 scheduled-scan owner with the request (channels from
+its frequencies, else every NVM channel the host policy permits; probes
+under the same qualification), then D3_CONFIG_CMD and the 22000 D3
+transport. No WOWLAN_CONFIGURATION, patterns or offload command is sent
+(Linux sends none for net-detect). Without `nd_config` the ordinary
+suspend runs (`__iwl_mvm_suspend` returns 1).
+
+**Resume.** D0I3_END, WOWLAN_INFO, D3_END as §3.80; an
+OFFLOAD_MATCH_INFO_NOTIF (SCAN_GROUP 0xfc) received by then gives the
+results (notification-based, WOWLAN_INFO v1). Unless a reset is required
+the scan is stopped (`iwl_mvm_scan_stop(NETDETECT)`); success leaves the
+idle station Configured without a restart, anything else runs the §3.29
+restart. The report follows `iwl_mvm_query_netdetect_reasons`: a firmware
+reason reports only itself (RF-kill release); no reason and no valid match
+is a non-wireless wake; otherwise each matched profile `i` reports match
+set `n - i - 1` (the request inverted the SSID order) with the
+frequencies its channel bits select from the scan's channel list (none
+when the bits outnumber the channels). The report is `WakeReport::
+net_detect` (no shared `cfg80211_wowlan_nd_info` event exists).
+
+**Not covered.** Query-based results (`SCAN_OFFLOAD_PROFILES_QUERY_CMD`,
+only without WOWLAN_INFO notifications), 6 GHz, iwlwifi.ko (B29). Tests
+(unexecuted): `smoke_mvm_d3_net_detect_config_match_info_and_report`,
+`smoke_mvm_gen2_wowlan_net_detect_runs_scheduled_scan_in_d3_and_reports_match`,
+and the updated `smoke_mvm_d3_*` admission/limits tests.
 
 
 ## 4. References

@@ -30,6 +30,7 @@ pub(super) const WOWLAN_PATTERNS: u8 = 0xe0;
 pub(super) const WOWLAN_CONFIGURATION: u8 = 0xe1;
 pub(super) const WOWLAN_TSC_RSC_PARAM: u8 = 0xe2;
 pub(super) const WOWLAN_KEK_KCK_MATERIAL: u8 = 0xe4;
+const SCAN_OFFLOAD_UPDATE_PROFILES_CMD: u8 = 0x6e;
 pub(super) const D0I3_END_CMD: u8 = 0xed;
 /// `PROT_OFFLOAD_GROUP` notifications (`fw/api/offload.h`).
 pub(super) const PROT_OFFLOAD_GROUP: u8 = 0xb;
@@ -96,6 +97,9 @@ pub(super) struct D3Api {
     /// version every installed API77 image advertises. Version >= 3 is
     /// Linux's `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK` condition.
     pub rekey: bool,
+    /// `iwl_umac_scan_get_max_profiles`: 8 with SCAN_OFFLOAD_UPDATE_PROFILES
+    /// v3+, else 11; also `wowlan.max_nd_match_sets` (net-detect).
+    pub nd_profiles: u8,
 }
 
 impl D3Api {
@@ -149,6 +153,10 @@ impl D3Api {
         Ok(Self {
             btm: api.has_capability(CAPA_OFFLOAD_BTM_SUPPORT),
             rekey: exact(WOWLAN_KEK_KCK_MATERIAL, 4),
+            nd_profiles: match api.command_version(0, SCAN_OFFLOAD_UPDATE_PROFILES_CMD) {
+                Some(version) if version != 99 && version >= 3 => 8,
+                _ => 11,
+            },
         })
     }
 }
@@ -157,8 +165,11 @@ impl D3Api {
 /// triggers whose complete NARF path exists: disconnect, magic packet,
 /// bitmask patterns and, with KEK/KCK v4, GTK rekey offload
 /// (`WIPHY_WOWLAN_SUPPORTS_GTK_REKEY`) and its failure trigger. Linux's
-/// `max_pkt_offset` stays zero. The EAP-identity, 4-way and RF-kill triggers
-/// have no field in the shared WoWLAN contract and stay unadvertised.
+/// `max_pkt_offset` stays zero. Net-detect advertises
+/// `max_nd_match_sets = iwl_umac_scan_get_max_profiles` and
+/// `NL80211_FEATURE_ND_RANDOM_MAC_ADDR` (set unconditionally by mvm). The
+/// EAP-identity, 4-way and RF-kill triggers have no field in the shared
+/// WoWLAN contract and stay unadvertised.
 pub(super) const fn support(api: &D3Api) -> WowlanSupport {
     WowlanSupport {
         disconnect: true,
@@ -169,8 +180,8 @@ pub(super) const fn support(api: &D3Api) -> WowlanSupport {
         min_pattern_len: MIN_PATTERN_LEN as u8,
         max_pattern_len: MAX_PATTERN_LEN as u16,
         max_packet_offset: 0,
-        net_detect_max_match_sets: 0,
-        net_detect_random_mac: false,
+        net_detect_max_match_sets: api.nd_profiles,
+        net_detect_random_mac: true,
     }
 }
 
@@ -193,6 +204,8 @@ pub(super) struct Wake {
     pub rekey: Option<alloc::boxed::Box<RekeyMaterial>>,
     /// The interface addresses for ARP/NS offload at suspend time.
     pub addresses: HostAddresses,
+    /// `wowlan->nd_config`, used only when no AP station exists.
+    pub net_detect: Option<alloc::boxed::Box<narf_wireless::NetDetectConfig>>,
 }
 
 /// The addresses mac80211 hands mvm for protocol offload:
@@ -248,8 +261,16 @@ impl Wake {
     /// Re-validate a shared configuration against [`support`]; nl80211
     /// already applied the same limits, but the driver never trusts them.
     pub(super) fn from_config(config: &WowlanConfig, api: &D3Api) -> Result<Self, &'static str> {
-        if config.gtk_rekey_failure && !api.rekey || config.net_detect.is_some() {
+        if config.gtk_rekey_failure && !api.rekey {
             return Err("MVM WoWLAN trigger not advertised");
+        }
+        if let Some(detect) = &config.net_detect {
+            if detect.matches.len() > usize::from(api.nd_profiles)
+                || detect.plans.is_empty()
+                || detect.plans.len() > 2
+            {
+                return Err("MVM WoWLAN net-detect outside firmware limits");
+            }
         }
         if config.patterns.len() > MAX_PATTERNS {
             return Err("MVM WoWLAN pattern count exceeds firmware limit");
@@ -271,6 +292,7 @@ impl Wake {
         if !config.disconnect
             && !config.magic_packet
             && !config.gtk_rekey_failure
+            && config.net_detect.is_none()
             && patterns.is_empty()
         {
             return Err("MVM WoWLAN configuration has no trigger");
@@ -282,6 +304,7 @@ impl Wake {
             patterns,
             rekey: None,
             addresses: HostAddresses::default(),
+            net_detect: config.net_detect.clone().map(alloc::boxed::Box::new),
         })
     }
 
@@ -739,6 +762,9 @@ pub struct WakeReport {
     pub four_way_handshake: bool,
     pub unprotected_deauth_disassoc: bool,
     pub packet: Vec<u8>,
+    /// `cfg80211_wowlan_nd_info`: the matched SSIDs and the frequencies
+    /// each was found on.
+    pub net_detect: Option<Vec<(Vec<u8>, Vec<u32>)>>,
 }
 
 /// `iwl_mvm_report_wakeup_reasons` mapping.
@@ -761,12 +787,86 @@ pub(super) fn report(status: &WakeStatus, packet: Vec<u8>) -> WakeReport {
         eap_identity_request: reasons & reason::EAPOL_REQUEST != 0,
         four_way_handshake: reasons & reason::FOUR_WAY_HANDSHAKE != 0,
         unprotected_deauth_disassoc: reasons & reason::UNPROTECTED_DEAUTH != 0,
+        net_detect: None,
         packet: if reasons & reason::HAS_WAKE_PACKET != 0 {
             packet
         } else {
             Vec::new()
         },
     }
+}
+
+/// `struct iwl_scan_offload_match_info` (SCAN_OFFLOAD_MATCH_INFO_NOTIFICATION
+/// v1): the matched-profile bitmap and, per profile, the 56-bit matching
+/// channel bitmap of `struct iwl_scan_offload_profile_match` (v2, 18 octets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MatchInfo {
+    pub matched_profiles: u32,
+    pub channels: Vec<[u8; 7]>,
+}
+
+/// `iwl_mvm_nd_match_info_handler`: a notification shorter than the header
+/// plus `max_profiles` matches is invalid.
+pub(super) fn parse_match_info(bytes: &[u8], profiles: usize) -> Result<MatchInfo, &'static str> {
+    if bytes.len() < 24 + profiles * 18 {
+        return Err("Invalid scan match info notification");
+    }
+    Ok(MatchInfo {
+        matched_profiles: get32(bytes, 0),
+        channels: (0..profiles)
+            .map(|index| {
+                let at = 24 + index * 18 + 11;
+                bytes[at..at + 7].try_into().unwrap()
+            })
+            .collect(),
+    })
+}
+
+/// `iwl_mvm_query_netdetect_reasons`: any firmware reason other than
+/// none reports only itself (RF-kill release); no reason and no valid match
+/// is a non-wireless wake. Profile `i` holds match set `n - i - 1` (the
+/// scan request inverted the SSID order); its channel bits index the scan's
+/// channel list, given here as `frequencies` (`nd_channels`).
+pub(super) fn report_net_detect(
+    status: &WakeStatus,
+    info: Option<&MatchInfo>,
+    matches: &[narf_wireless::NetDetectMatch],
+    frequencies: &[u32],
+) -> WakeReport {
+    let mut report = WakeReport {
+        rfkill_release: status.reasons & reason::RFKILL_DEASSERTED != 0,
+        ..WakeReport::default()
+    };
+    if status.reasons != 0 {
+        return report;
+    }
+    let Some(info) = info.filter(|info| info.matched_profiles != 0) else {
+        report.non_wireless = true;
+        return report;
+    };
+    let count = matches.len().min(info.channels.len());
+    let found = (0..count)
+        .filter(|index| info.matched_profiles & (1 << index) != 0)
+        .map(|index| {
+            let bits = &info.channels[index];
+            let channels = (0..56)
+                .filter(|bit| bits[bit / 8] & (1 << (bit % 8)) != 0)
+                .collect::<Vec<usize>>();
+            // "if (mvm->n_nd_channels < n_channels) continue": keep the SSID
+            // without frequencies.
+            let frequencies = if frequencies.len() < channels.len() {
+                Vec::new()
+            } else {
+                channels
+                    .into_iter()
+                    .filter_map(|bit| frequencies.get(bit).copied())
+                    .collect()
+            };
+            (matches[matches.len() - index - 1].ssid.clone(), frequencies)
+        })
+        .collect();
+    report.net_detect = Some(found);
+    report
 }
 
 fn put64(bytes: &mut [u8], offset: usize, value: u64) {

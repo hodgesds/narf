@@ -872,3 +872,90 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/scheduled",
     smoke_mvm_scheduled_cache_callback_is_linearized_with_native_uid_retirement
 );
+
+/// WoWLAN net-detect (`iwl_mvm_netdetect_config`): an idle station enters D3
+/// with the scheduled scan firmware runs while suspended, no association
+/// commands, and resume stops it and reports the matched SSID/channels.
+fn smoke_mvm_gen2_wowlan_net_detect_runs_scheduled_scan_in_d3_and_reports_match() -> TestResult {
+    check(|| {
+        let control = Control::new(
+            Profile {
+                command: Some(3),
+                short: false,
+            },
+            false,
+            false,
+        )?;
+        let h = control.h();
+        let support = h.device.wowlan_support().ok_or("WoWLAN unadvertised")?;
+        let limits = h
+            .device
+            .wowlan_net_detect_limits()
+            .ok_or("net-detect limits absent")?;
+        ensure(
+            support.net_detect_max_match_sets == 8
+                && support.net_detect_random_mac
+                && limits.max_match_sets == 8
+                && limits.max_ssids == 20
+                && limits.max_scan_plans == 2,
+            "net-detect advertisement differs from mvm",
+        )?;
+        let request = h.actor.lock().pno.as_ref().unwrap().request.clone();
+        h.device
+            .set_wowlan(Some(narf_wireless::WowlanConfig {
+                net_detect: Some(request),
+                ..narf_wireless::WowlanConfig::default()
+            }))
+            .map_err(|_| "net-detect configuration refused")?;
+        let start = h.actor.lock().commands.len();
+        run(h.device.system_suspend())??;
+        let sent: Vec<(u8, u8)> = h.actor.lock().commands[start..]
+            .iter()
+            .map(|(g, c, _)| (*g, *c))
+            .filter(|(g, c)| *g == 1 && matches!(c, 0x6e | 0xd | 0xd3 | 0xe1 | 0xd4))
+            .collect();
+        ensure(
+            sent == [(1, 0x6e), (1, 0xd), (1, 0xd3)]
+                && h.device.wowlan_d3.load(Ordering::Acquire)
+                && h.device.suspended.load(Ordering::Acquire),
+            "net-detect suspend did not run the scan into D3",
+        )?;
+        {
+            let mut a = h.actor.lock();
+            a.inject(
+                0xfd,
+                0xb,
+                0x8000,
+                &vec![0; crate::iwlwifi::mvm_d3::INFO_V1_LEN],
+            );
+            let mut info = vec![0; 24 + 8 * 18];
+            info[0] = 1;
+            info[24 + 11] = 1;
+            a.inject(0xfc, 6, 0x8000, &info);
+            a.inject(0xfe, 0xb, 0x8000, &[0; 4]);
+        }
+        let resumed_at = h.actor.lock().commands.len();
+        run(h.device.system_resume())??;
+        let report = h
+            .device
+            .wowlan_wakeup()
+            .ok_or("net-detect report missing")?;
+        ensure(
+            !report.non_wireless && report.net_detect == Some(vec![(b"net".to_vec(), vec![2412])]),
+            "net-detect report differs",
+        )?;
+        ensure(
+            h.actor.lock().commands[resumed_at..]
+                .iter()
+                .any(|(g, c, _)| *g == 1 && *c == 0xe)
+                && !h.device.suspended.load(Ordering::Acquire)
+                && !h.device.wowlan_d3.load(Ordering::Acquire)
+                && !h.device.terminal.load(Ordering::Acquire),
+            "net-detect resume did not stop the scan and keep the idle station",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_gen2_wowlan_net_detect_runs_scheduled_scan_in_d3_and_reports_match
+);

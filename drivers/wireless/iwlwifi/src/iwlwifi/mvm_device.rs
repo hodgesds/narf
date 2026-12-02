@@ -156,6 +156,8 @@ struct State {
     pending: Option<Frame>,
     scan_time: Option<u64>,
     scheduled: Option<scheduled::Control>,
+    /// The net-detect scan firmware runs in D3 (mvm_d3_device.rs).
+    d3_scan: Option<Box<super::mvm_boot::scheduled::Scheduled>>,
     ap: Option<Box<super::ap_session::Session>>,
     ap_probes: alloc::collections::VecDeque<Vec<u8>>,
     ap_pending: Option<super::progress::PendingTx<Frame>>,
@@ -175,6 +177,8 @@ enum Operation {
     Suspend,
     /// Associated WoWLAN entry into D3 (`__iwl_mvm_suspend`).
     WowlanSuspend(super::mvm_d3::Wake),
+    /// Unassociated WoWLAN net-detect entry into D3 (mvm_d3_device.rs).
+    NetDetectSuspend(Box<d3_device::NetDetect>),
     /// D3 exit and wake-reason query (`__iwl_mvm_resume`).
     WowlanResume,
     QuerySharedMemory,
@@ -466,6 +470,7 @@ impl Device {
                 pending: None,
                 scan_time: None,
                 scheduled: None,
+                d3_scan: None,
                 ap: None,
                 ap_probes: alloc::collections::VecDeque::new(),
                 ap_pending: None,
@@ -636,6 +641,7 @@ impl Device {
             return Err("MVM WoWLAN D3 ownership mismatch");
         }
         let wowlan_suspending = matches!(operation, Operation::WowlanSuspend(_));
+        let net_detecting = matches!(operation, Operation::NetDetectSuspend(_));
         let recovering = matches!(operation, Operation::Recover);
         let suspending = matches!(operation, Operation::Suspend);
         let terminal = self.terminal.load(Ordering::Acquire);
@@ -673,7 +679,9 @@ impl Device {
                     && !matches!(phase, Phase::Configured | Phase::DataPrepared))
                 || (recovering && !owner.station_failed())
                 || (suspending && phase != Phase::Configured && !owner.station_failed())
-                || ((wowlan_suspending || wowlan_resuming) && phase != Phase::DataPrepared)
+                || (wowlan_suspending && phase != Phase::DataPrepared)
+                || (net_detecting && phase != Phase::Configured)
+                || (wowlan_resuming && !matches!(phase, Phase::DataPrepared | Phase::Scanning))
             {
                 return Err("MVM control busy");
             }
@@ -703,6 +711,7 @@ impl Device {
         let channels = match &operation {
             Operation::Scan(channels, _, _) => channels.clone(),
             Operation::StartScheduled(start) => start.channels.clone(),
+            Operation::NetDetectSuspend(detect) => detect.channels.clone(),
             Operation::Join(request) => alloc::vec![request.channel],
             _ => Vec::new(),
         };
@@ -789,7 +798,7 @@ impl Device {
                     // iwl_mvm_d3_disconnect_iter: only a kept connection
                     // reopens its port; anything else is torn down and
                     // restarted by the caller.
-                    if resumed.keep {
+                    if resumed.keep && !resumed.idle {
                         let bssid = owner
                             .prepared_legacy_data()
                             .ok_or("MVM WoWLAN data identity missing")
@@ -832,7 +841,7 @@ impl Device {
             } else if closing {
                 let _publication = device.admission.lock();
                 device.stopping.store(false, Ordering::Release);
-            } else if wowlan_suspending {
+            } else if wowlan_suspending || net_detecting {
                 let _publication = device.admission.lock();
                 device.retire_port_locked();
                 *device.fence.lock() = None;
@@ -922,13 +931,33 @@ impl Device {
             wake.addresses = super::mvm_d3::HostAddresses::of_interface(self.name());
             Some(wake)
         });
-        if let Some(wake) = wake.filter(|_| self.link_up()) {
-            let reply = self.begin(Operation::WowlanSuspend(wake))?;
-            self.wait(reply).await?;
-            if !self.wowlan_d3.load(Ordering::Acquire) {
-                return Err("MVM WoWLAN suspend did not enter D3");
+        if let Some(wake) = wake {
+            if self.link_up() {
+                let reply = self.begin(Operation::WowlanSuspend(wake))?;
+                self.wait(reply).await?;
+                if !self.wowlan_d3.load(Ordering::Acquire) {
+                    return Err("MVM WoWLAN suspend did not enter D3");
+                }
+                return Ok(());
             }
-            return Ok(());
+            // No AP station: `iwl_mvm_netdetect_config` when nd_config is set.
+            if let Some(request) = wake
+                .net_detect
+                .as_ref()
+                .filter(|_| !self.terminal.load(Ordering::Acquire))
+            {
+                WirelessNetIface::disassociate(self)
+                    .await
+                    .map_err(|_| "MVM net-detect could not leave the BSS")?;
+                let channels = self.net_detect_channels(request)?;
+                let detect = d3_device::NetDetect { wake, channels };
+                let reply = self.begin(Operation::NetDetectSuspend(Box::new(detect)))?;
+                self.wait(reply).await?;
+                if !self.wowlan_d3.load(Ordering::Acquire) {
+                    return Err("MVM net-detect suspend did not enter D3");
+                }
+                return Ok(());
+            }
         }
         if !self.terminal.load(Ordering::Acquire) {
             WirelessNetIface::disassociate(self)
@@ -1018,6 +1047,7 @@ impl Device {
             scan_time,
             transmit,
             scheduled,
+            d3_scan,
             ..
         } = state;
         let owner = owner.as_mut().ok_or("MVM native owner absent")?;
@@ -1201,6 +1231,7 @@ impl Device {
             }
             Operation::Recover => {
                 *scheduled = None;
+                *d3_scan = None;
                 // Host frames queued for the failed station never reach the
                 // restarted instance (mac80211 drops them on restart).
                 *pending = None;
@@ -1237,7 +1268,17 @@ impl Device {
                 owner.wowlan_suspend(&wake).await?;
                 Ok(Outcome::Done)
             }
-            Operation::WowlanResume => owner.wowlan_resume().await.map(Outcome::Wowlan),
+            Operation::WowlanResume => match d3_scan.take() {
+                Some(scan) => owner.net_detect_resume(*scan).await,
+                None => owner.wowlan_resume().await,
+            }
+            .map(Outcome::Wowlan),
+            Operation::NetDetectSuspend(detect) => {
+                *pending = None;
+                *scan_time = None;
+                self.execute_net_detect(owner, scheduled, d3_scan, *detect)
+                    .await
+            }
         }
     }
     fn request_close(&self) {
@@ -2360,6 +2401,9 @@ impl WirelessNetIface for Device {
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
         self.wowlan_capable.as_ref().map(super::mvm_d3::support)
     }
+    fn wowlan_net_detect_limits(&self) -> Option<narf_wireless::SchedScanSupport> {
+        self.net_detect_limits()
+    }
     /// `.set_rekey_data`, once WOWLAN_KEK_KCK_MATERIAL v4 is admitted.
     fn supports_gtk_rekey_offload(&self) -> bool {
         self.wowlan_capable.is_some_and(|api| api.rekey)
@@ -2548,6 +2592,8 @@ fn drain_network() -> bool {
 #[path = "mvm_device_tests.rs"]
 mod tests;
 
+#[path = "mvm_d3_device.rs"]
+mod d3_device;
 #[path = "mvm_scheduled_device.rs"]
 mod scheduled;
 

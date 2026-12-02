@@ -252,6 +252,9 @@ mod active_scan;
 #[cfg(feature = "builtin")]
 #[path = "mvm_scheduled.rs"]
 pub(super) mod scheduled;
+#[cfg(feature = "builtin")]
+#[path = "mvm_net_detect.rs"]
+mod net_detect;
 #[path = "mvm_smem.rs"]
 mod smem;
 pub type SharedMemory = smem::SharedMemory;

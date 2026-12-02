@@ -48,6 +48,7 @@ fn d3_commands(h: &Harness, start: usize) -> Vec<u8> {
 const HARNESS_D3: mvm_d3::D3Api = mvm_d3::D3Api {
     btm: false,
     rekey: true,
+    nd_profiles: 8,
 };
 
 fn next_sequence(h: &Harness) -> u16 {

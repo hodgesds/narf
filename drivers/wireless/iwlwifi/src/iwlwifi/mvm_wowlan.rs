@@ -30,6 +30,9 @@ pub(in crate::iwlwifi) struct Resumed {
     /// Firmware completed GTK rekeys that the host adopted: the replay
     /// counter `ieee80211_gtk_rekey_notify` reports to userspace.
     pub rekey_replay: Option<u64>,
+    /// Net-detect: the station was idle, so no port reopens and `keep`
+    /// only means no restart is needed.
+    pub idle: bool,
 }
 
 impl Owner {
@@ -194,6 +197,29 @@ impl Owner {
     /// `D0I3_END_FIRST`). An `Err` means the transport did not come back and
     /// no report exists; the caller restarts exactly like `Ok(keep: false)`.
     pub(in crate::iwlwifi) async fn wowlan_resume(&mut self) -> Result<Resumed, &'static str> {
+        let (status, packet, reset) = self.wowlan_notifications().await?;
+        let report = d3::report(&status, packet);
+        let offloaded = self.security.take_d3_rekey();
+        let rekeyed = offloaded && status.gtk_rekeys != 0;
+        let keep = !reset
+            && d3::keeps_connection(&status, offloaded)
+            && status.station_id == super::data::STATION
+            && self.wowlan_restore(&status).is_ok()
+            && (!rekeyed || self.wowlan_adopt_rekeys(&status).is_ok());
+        Ok(Resumed {
+            report,
+            keep,
+            rekey_replay: (keep && rekeyed).then_some(status.replay_counter),
+            idle: false,
+        })
+    }
+
+    /// `iwl_mvm_resume_firmware` + `iwl_mvm_d3_notif_wait`: the converted
+    /// WOWLAN_INFO, the wake packet (when a packet reason is set) and the
+    /// D3_END reset flag, all within `IWL_MVM_D3_NOTIF_TIMEOUT`.
+    pub(in crate::iwlwifi) async fn wowlan_notifications(
+        &mut self,
+    ) -> Result<(d3::WakeStatus, Vec<u8>, bool), &'static str> {
         if !self.hardware.is_in_d3() {
             return Err("MVM WoWLAN resume without D3");
         }
@@ -231,20 +257,7 @@ impl Owner {
             .hardware
             .wait_notification(d3::PROT_OFFLOAD_GROUP, d3::D3_END_NOTIFICATION, remaining())
             .await?;
-        let reset = d3::parse_d3_end(&end.payload)?;
-        let report = d3::report(&status, packet);
-        let offloaded = self.security.take_d3_rekey();
-        let rekeyed = offloaded && status.gtk_rekeys != 0;
-        let keep = !reset
-            && d3::keeps_connection(&status, offloaded)
-            && status.station_id == super::data::STATION
-            && self.wowlan_restore(&status).is_ok()
-            && (!rekeyed || self.wowlan_adopt_rekeys(&status).is_ok());
-        Ok(Resumed {
-            report,
-            keep,
-            rekey_replay: (keep && rekeyed).then_some(status.replay_counter),
-        })
+        Ok((status, packet, d3::parse_d3_end(&end.payload)?))
     }
 
     /// `iwl_mvm_query_wakeup_reasons` + `iwl_mvm_d3_update_keys`: replay
