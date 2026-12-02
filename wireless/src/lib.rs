@@ -28,6 +28,7 @@ pub mod mgmt_defrag;
 pub mod mlme;
 #[cfg(feature = "kernel")]
 pub mod module_host;
+pub mod module_wire;
 pub mod monitor;
 #[cfg(feature = "kernel")]
 pub mod nl80211;

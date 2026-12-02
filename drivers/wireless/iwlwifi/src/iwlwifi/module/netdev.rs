@@ -31,11 +31,15 @@
 //!   and policy-loss detection (reported as `DISCONNECTED`), and a transport
 //!   stop with firmware restart before the next operation on any failure.
 //! - **disconnect** — `DISCONNECT` runs `Device::close_locked`.
+//! - **station extensions** (`module/station_ext.rs`) — CQM, channel
+//!   switch and Michael MIC failure events, station statistics and survey,
+//!   the user TX power, as the built-in service step raises and applies
+//!   them.
 //!
 //! Not carried (built-in only): AP, P2P, monitor and virtual interfaces;
 //! scheduled scan; MLO (the v2 `CONNECT` has no MLO request); roaming
-//! between BSSes of one ESS; WoWLAN and system PM; CQM beacon-loss events;
-//! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
+//! between BSSes of one ESS; WoWLAN and system PM; checksum offload (the
+//! bridge carries no frame metadata); BIOS SAR/PPAG
 //! (`module/platform_power.rs`).
 
 use alloc::boxed::Box;
@@ -61,6 +65,7 @@ use super::kernel::narf_lib::mutex::Mutex;
 use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
 use super::regulatory;
+use super::station_ext;
 
 /// KABI exports the netdev glue calls.
 pub(super) mod ffi {
@@ -220,6 +225,8 @@ struct Radio {
     power_save: AtomicBool,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::super::external_sme::Requests>,
+    /// The host's CQM and TX power requests (station_ext.rs).
+    ext: Box<station_ext::Settings>,
     /// Ethernet frames from the stack, for the TX publication.
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's results, for a `CONNECT` without a BSSID.
@@ -270,6 +277,8 @@ struct Step {
     lost: bool,
     /// More work is ready without waiting.
     progress: bool,
+    /// Station-extension reports (station_ext.rs), sent after the step.
+    reports: Vec<station_ext::Report>,
 }
 
 impl Radio {
@@ -326,6 +335,7 @@ impl Radio {
     fn link_down(&self) -> bool {
         self.bssid.store(0, Ordering::Release);
         self.external.end();
+        self.ext.link_down();
         self.up.swap(false, Ordering::AcqRel)
     }
 
@@ -876,6 +886,7 @@ impl Radio {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
         self.external.end();
         let control_port = match &request.auth {
             AuthMethod::External(join) => Some(join.security.control_port),
@@ -1005,10 +1016,42 @@ impl Radio {
                         step.output.push(rx.ethernet);
                     }
                 }
-                // The WIFI v2 host has no CQM event; the loss itself is
+                // link.c iwl_mld_handle_missed_beacon_notif ->
+                // ieee80211_cqm_beacon_loss_notify; the loss itself is
                 // reported below once the beacon bound expires.
-                let _ = connection.take_cqm_beacon_loss();
-                let _ = connection.take_cqm_rssi();
+                if connection.take_cqm_beacon_loss() {
+                    step.reports.push(station_ext::beacon_loss());
+                }
+                // wpa.c ieee80211_rx_h_michael_mic_verify (TKIP, §3.89).
+                if let Some((source, failure)) = connection.take_michael_failure() {
+                    step.reports
+                        .push(station_ext::michael_failure(source, &failure));
+                }
+                // mvm/rx.c iwl_mvm_update_link_sig, mld/stats.c
+                // iwl_mld_update_link_sig -> ieee80211_cqm_rssi_notify.
+                if let Some((high, level)) = connection.take_cqm_rssi() {
+                    step.reports.push(station_ext::cqm_rssi(high, level));
+                }
+                // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+                while let Some(event) = connection.take_channel_switch_event() {
+                    step.reports.push(station_ext::channel_switch(&event));
+                }
+                // The built-in `publish_statistics`, at the report period.
+                let now_ms = narf_time::wall::monotonic_ns() / 1_000_000;
+                if connection.authorized && self.ext.stats_due(now_ms) {
+                    if let Some(snapshot) = connection.station_snapshot(hardware) {
+                        step.reports.push(station_ext::station(&snapshot, now_ms));
+                    }
+                    if hardware.is_mvm89() {
+                        if let Some(survey) =
+                            hardware.station_radio().survey(hardware.firmware_capa(
+                                super::super::station_stats::CAPA_RADIO_BEACON_STATS,
+                            ))
+                        {
+                            step.reports.push(station_ext::survey(survey));
+                        }
+                    }
+                }
                 match connection.reorder_tick() {
                     Ok(frames) => {
                         for bytes in frames {
@@ -1040,8 +1083,21 @@ impl Radio {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
+        let user_power = state.hardware.take_user_tx_power_pending();
         if let Some(connection) = state.connection.as_mut() {
-            connection.set_station_power(self.power_save.load(Ordering::Acquire), None);
+            connection.set_station_power(self.power_save.load(Ordering::Acquire), self.ext.cqm());
+            if user_power {
+                // BSS_CHANGED_TXPOWER: re-send the link power.
+                connection.request_power_update();
+            }
+            // ieee80211_get_tx_power: the associated link's power.
+            let power = connection
+                .authorized
+                .then(|| i32::from(connection.link_power_dbm()));
+            if let Some(report) = self.ext.power_report(power) {
+                step.reports.push(report);
+            }
         }
         let maintenance = state.connection.as_ref().is_some_and(|connection| {
             connection.authorized
@@ -1135,6 +1191,10 @@ impl Radio {
             self.tx.lock().clear();
             return Ok(false);
         };
+        // iface.c ieee80211_vif_block_queues_csa: frames wait in the queue.
+        if connection.channel_switch_blocks_tx() {
+            return Ok(false);
+        }
         let mut sent = false;
         for _ in 0..64 {
             if pending.is_none() {
@@ -1202,10 +1262,14 @@ impl Radio {
                 control,
                 lost,
                 progress,
+                reports,
             } = step;
             self.deliver(output);
             for rx in control {
                 self.report_control_port(&rx);
+            }
+            for (opcode, record) in reports {
+                let _ = self.report(opcode, &record);
             }
             if lost {
                 self.report_loss();
@@ -1325,17 +1389,19 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
             0
         }
         wifi::EVENT_SET_POWER_SAVE => EINVAL,
+        // The built-in `add_key` list: WEP and TKIP keys through the
+        // external supplicant (§3.89).
         wifi::EVENT_ADD_KEY
         | wifi::EVENT_DEL_KEY
         | wifi::EVENT_SET_AUTHORIZED
         | wifi::EVENT_CONTROL_PORT_TX => external_event(
             &radio.external,
             radio.mac,
-            &super::super::sc_security::STATION_KEY_CIPHERS,
+            super::super::sc_security::station_key_ciphers(true),
             event,
             &bytes,
         ),
-        _ => EOPNOTSUPP,
+        _ => radio.ext.event(event, &bytes).unwrap_or(EOPNOTSUPP),
     }
 }
 
@@ -1495,7 +1561,7 @@ pub(super) fn decode_connect(b: &[u8]) -> Option<ConnectRequest> {
             super::super::external_sme::Join::new(
                 decode_external_security(secret)?,
                 &ie,
-                &super::super::sc_security::DATA_CIPHERS,
+                &super::super::sc_security::EXTERNAL_DATA_CIPHERS,
                 &super::super::sc_security::MGMT_CIPHERS,
             )
             .ok()?,
@@ -1613,8 +1679,8 @@ pub(super) fn external_event(
 }
 
 /// `REGISTER_WIPHY` from the NVM (the built-in `get_wireless_info`, station
-/// subset): station mode, the NVM's channels per band, HT/VHT/HE/EHT, CCMP
-/// (the built-in station's suite) and the in-driver SME.
+/// subset): station mode, the NVM's channels per band, HT/VHT/HE/EHT, the
+/// built-in cipher list, the in-driver SME and the station extensions.
 fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let (mut b2, mut b5, mut b6) = (Vec::new(), Vec::new(), Vec::new());
     for &ch in &radio.channels {
@@ -1631,8 +1697,9 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let phy = radio.phy;
     let hw =
         u8::from(phy.ht) | u8::from(phy.vht) << 1 | u8::from(phy.he) << 2 | u8::from(phy.eht) << 3;
-    // The built-in wiphy's list (mld/mac80211.c `mld_ciphers`).
-    let ciphers = super::super::sc_security::station_cipher_suites(true, false);
+    // The built-in wiphy's list (mld/mac80211.c `mld_ciphers`): WEP and
+    // TKIP need the Michael MIC failure report (station_ext.rs).
+    let ciphers = super::super::sc_security::station_cipher_suites(true, true);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5), (5955, &b6)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -1649,7 +1716,8 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
             | wifi::FLAG_SAE_OFFLOAD
             | wifi::FLAG_REPORTS_DISCONNECT
             | wifi::FLAG_POWER_SAVE
-            | wifi::FLAG_EXTERNAL_SME,
+            | wifi::FLAG_EXTERNAL_SME
+            | narf_wireless::module_wire::FLAG_EXTENDED,
     );
     out.push(wifi::MAX_SCAN_SSIDS);
     out.push(0);
@@ -1663,6 +1731,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.push(0);
         out.extend_from_slice(list);
     }
+    out.extend_from_slice(&station_ext::EXT.to_le_bytes());
     out
 }
 
@@ -1743,6 +1812,7 @@ pub(crate) fn publish(
             super::super::ps::POWER_SCHEME,
         )),
         external: Box::new(super::super::external_sme::Requests::new()),
+        ext: Box::new(station_ext::Settings::new()),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });

@@ -16,6 +16,9 @@
 //!   in-driver supplicant, the data path, link loss;
 //! - [`firmware_asset`] — firmware with its verified signer and digest;
 //! - [`regulatory`] — the kernel's regulatory domain (`narf_wireless_regdomain`);
+//! - [`station_ext`] — the host's station extensions both radios carry:
+//!   CQM, channel-switch and Michael MIC failure events, station
+//!   statistics and survey, the user TX power;
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
 //!
 //! Scope is every id of the built-in table. Built in only: AP/P2P/monitor,
@@ -28,6 +31,7 @@ pub(crate) mod mvm_netdev;
 pub(crate) mod netdev;
 pub(crate) mod pci;
 pub(crate) mod regulatory;
+pub(crate) mod station_ext;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_module_rt::exec::Executor;

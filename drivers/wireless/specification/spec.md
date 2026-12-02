@@ -1629,10 +1629,29 @@ copy-mode host services").
   `nl80211::rx_control_port`. This is the cfg80211 SME + mac80211 split
   for a connect-based driver: WPA2/WPA3-Enterprise, FT and OWE run in
   wpa_supplicant.
+- **Station extensions.** A module that sets `FLAG_EXTENDED` (0x80)
+  appends `ext_flags u32` after its band list; unknown bits are refused.
+  The records are `narf_wireless::module_wire`'s, compiled by the host and
+  by kernel-free modules alike (little-endian, exact-length, reserved and
+  absent-field bytes zero). Module → native opcodes, each refused with
+  `-ENOTCONN` without an association: `CQM` (0x07: an RSSI crossing,
+  `ext::CQM_RSSI` only, or beacon loss → `notify_cqm_rssi` /
+  `notify_cqm_beacon_loss`), `CHANNEL_SWITCH` (0x08: chandef, count,
+  block-TX, started → `notify_channel_switch`), `MICHAEL_MIC_FAILURE`
+  (0x09 → `notify_michael_mic_failure`), `STATION_INFO` (0x0a: the AP's
+  `StationInfo` with the association's age; the shell answers
+  GET_STATION from it while its BSSID is the association's, advancing the
+  connected and inactive times to the query) and `SURVEY` (0x0b), both
+  `ext::STATION_STATS`, and `TX_POWER` (0x0c: the link's dBm,
+  `ext::TX_POWER`, for `tx_power_dbm`). Native → module events:
+  `SET_CQM_RSSI` (0x0c: one threshold and hysteresis, or off; the shell
+  reports `supports_cqm_rssi` on a station iftype and refuses threshold
+  lists) and `SET_TX_POWER` (0x0d: the `user_power_level` in dBm, clamped
+  to 0..=127, or automatic). Link loss forgets the station record and the
+  power. `KNOWN_CIPHERS` also admits WEP-40 and WEP-104.
 - **Not carried (version 2).** The frame-level userspace MLME
-  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P/monitor roles and
-  station statistics. Those are a later
-  protocol version. Station power save is carried for a module that sets
+  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
+  interfaces. Those are a later protocol version. Station power save is carried for a module that sets
   `FLAG_POWER_SAVE` (0x10). For it, nl80211 `SET/GET_POWER_SAVE` work with
   the default on, and a change arrives as `SET_POWER_SAVE` (event 0x07,
   enabled u8, reserved u8[3]). Without the flag, the trait default stays:

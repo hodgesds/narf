@@ -5584,9 +5584,7 @@ Linux mvm/power.c `iwl_mvm_beacon_filter_set_cqm_params`, mvm/rx.c
   hysteresis exactly as the Linux iterators.
 - **Delivery.** `NL80211_CMD_NOTIFY_CQM` (`notify_cqm_rssi`) from the
   Gen2/Gen3 workers; CQM beacon loss (existing) is unchanged.
-- **Not covered.** The iwlwifi.ko WIFI v2 KABI has no CQM configuration or
-  event (events are dropped there; the host would need a CQM op and flag).
-  Pre-v15 legacy statistics layouts (not used by the claimed firmware).
+- **Not covered.** (iwlwifi.ko carries CQM since §3.170.) Pre-v15 legacy statistics layouts (not used by the claimed firmware).
   mvm's synchronous wait for the clear-statistics notifications. BT-coex
   RSSI events from the same iterator (lane plat, B20).
 
@@ -5682,9 +5680,8 @@ and `connection_csa.rs` (Gen3 owner).
   the old channel are not re-derived (the next beacon then fails the PHY
   confirmation as before), and broadcast CSA action frames are not
   consumed. AP-side `channel_switch`/`max_csa_counters`, CSA countdown in
-  beacon templates and BSS color change are not implemented. The
-  iwlwifi.ko KABI has no channel-switch event (the receive path is shared,
-  events are not delivered).
+  beacon templates and BSS color change are not implemented. iwlwifi.ko
+  reports the switch through the host since §3.170.
 
 ### 3.94 Traffic-driven low latency (B13)
 
@@ -6283,8 +6280,8 @@ the user level at preparation, and a change re-sends SET_LINK from
 22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
 link's committed power.
 
-**Not covered.** AP and P2P GO link power ignore the user level;
-iwlwifi.ko (no WIFI v2 host event); per-vif power (NL80211_FEATURE_VIF_TXPOWER
+**Not covered.** AP and P2P GO link power ignore the user level
+(iwlwifi.ko: §3.170); per-vif power (NL80211_FEATURE_VIF_TXPOWER
 is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
 antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
 not done. Tests (unexecuted): `smoke_iwl_user_tx_power_bounds_link`,
@@ -6332,8 +6329,8 @@ in `mvm_csa.rs`, owned by the prepared data owner.
   anything else is the existing profile-change drop.
 - **Not covered.** The HE operation, BSS color and MU EDCA stay as
   associated (a change drops the link as before); no ADD_STA width flag
-  update (Linux sends none either). The iwlwifi.ko KABI has no
-  channel-switch event (the switch itself runs there).
+  update (Linux sends none either). iwlwifi.ko reports the switch since
+  §3.170.
 
 ### 3.96 HE station TWT, MU EDCA, UL OFDMA and MU-MIMO (B12)
 
@@ -6492,8 +6489,8 @@ requests statistics synchronously per query); before the first one the
 average/beacon fields are absent. EHT and 320 MHz rates (not in
 `RateInfo`); HE RU allocation beyond the 106-tone flag on RX; per-TID
 stats, BSS_PARAM, STA_FLAGS, RX_DROP_MISC, management-frame TX bytes;
-the ACS channel survey (CHANNEL_SURVEY_NOTIF) of AP scans; iwlwifi.ko
-(the WIFI v2 host has no station/survey op). Tests (unexecuted):
+the ACS channel survey (CHANNEL_SURVEY_NOTIF) of AP scans (iwlwifi.ko:
+§3.170). Tests (unexecuted):
 `drivers/wireless/iwlwifi/stats` `smoke_iwl_station_rate_n_flags_to_rate_info`,
 `smoke_iwl_station_rx_tx_accounting`,
 `smoke_iwl_station_statistics_notifications`,
@@ -7004,8 +7001,7 @@ mlme.c `ieee80211_mgd_assoc` (legacy connection for TKIP/WEP), tkip.c
 **Advertised.** With the external-supplicant path (§3.82: Gen3; Gen2 with
 the `wpa2` key contract) the wiphy lists WEP-40, WEP-104 and TKIP ahead of
 CCMP in Linux order. The in-driver PSK/SAE owner still never negotiates
-them. iwlwifi.ko keeps its list without them (no Michael MIC failure
-event on the WIFI v2 host).
+them. iwlwifi.ko lists them the same way since §3.170.
 
 **Association.** The supplicant's RSNE may name TKIP (pairwise and/or
 group); a WPA vendor element (WPA1) or Privacy alone (WEP) also make an
@@ -7206,6 +7202,55 @@ frame; a value outside the TX ring restarts. Reset-required D3_END restarts
 `smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend`
 (`drivers/wireless/iwlwifi/gen3/wowlan`).
 
+
+### 3.170 iwlwifi.ko station extensions: CQM, CSA, MIC failure, statistics, TX power (B29, part)
+
+**Linux.** mac80211 raises these for every iwlwifi vif: `ieee80211_cqm_rssi_notify`
+(mvm/rx.c `iwl_mvm_update_link_sig`, mld/stats.c `iwl_mld_update_link_sig`),
+`ieee80211_cqm_beacon_loss_notify` (mld/link.c
+`iwl_mld_handle_missed_beacon_notif`), `cfg80211_ch_switch_started_notify` /
+`cfg80211_ch_switch_notify`, `cfg80211_michael_mic_failure` (wpa.c
+`ieee80211_rx_h_michael_mic_verify`), `sta_set_sinfo` with
+`iwl_mvm_mac_sta_statistics` / `iwl_mld_mac80211_sta_statistics`,
+`iwl_mvm_mac_get_survey`, and `ieee80211_set_tx_power` /
+`ieee80211_get_tx_power`.
+
+**Module.** The built-in devices raise and apply these from their service
+step (§3.85, §3.86, §3.89, §3.91, §3.93, §3.95). The loadable module now does
+the same over the `WIFI` host's version-2 station extensions
+(drivers/wireless/specification/spec.md §4.1, the shared records in
+`narf_wireless::module_wire`). Both radios (`module/netdev.rs` Gen3,
+`module/mvm_netdev.rs` Gen2, glue in `module/station_ext.rs`) register
+`FLAG_EXTENDED` with `CQM_RSSI | STATION_STATS | TX_POWER`:
+
+- `SET_CQM_RSSI` becomes the beacon-filter threshold
+  (`set_station_power` / `station_set_power`, as built in), and the
+  crossings and the Gen3 missed-beacon notification are reported as `CQM`.
+- The CSA owners' events go out as `CHANNEL_SWITCH`. Gen3 module TX now
+  also waits while the switch blocks the queues
+  (`ieee80211_vif_block_queues_csa`); Gen2 already did.
+- Michael MIC failures are reported, so the module lists WEP-40/104 and
+  TKIP and takes their keys and joins exactly as built in (Gen3: always;
+  Gen2: with the `wpa2` key path).
+- The station record (station_stats.rs `Snapshot`) is published at most
+  every 250 ms while authorized, with the association's age in
+  milliseconds; the host advances the connected and inactive times to the
+  query. The survey is published with it (Gen3 on API89 only, as built in).
+- `SET_TX_POWER` carries the user level. It is applied as built in
+  (Gen3 `set_user_tx_power` + `request_power_update`; Gen2
+  `station_set_tx_power_limit`), and the link power is reported as
+  `TX_POWER` when it changes.
+
+**Not covered.** The counters behind GET_STATION can be up to 250 ms
+stale, and the inactive time is advanced from the last report (built in,
+it is read at query time). The other B29 gaps (AP/P2P/IBSS/TDLS, monitor,
+scheduled scan, roaming, WoWLAN/D3, system PM, BIOS tables, thermal
+zone/rfkill/LED, MEI, MLO further links) are unchanged. Tests
+(unexecuted): `wireless/module-wire` `smoke_module_wire_station_record_round_trip`,
+`smoke_module_wire_station_record_rejects_malformed`,
+`smoke_module_wire_survey_round_trip`, `smoke_module_wire_event_records`;
+`wireless/module-host` `smoke_module_host_station_extensions_follow_ext_flags`
+and the extended `smoke_module_host_register_wiphy_decode_rejects_malformed`.
 
 ## 4. References
 

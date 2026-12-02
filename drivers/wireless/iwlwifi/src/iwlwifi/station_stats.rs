@@ -526,6 +526,12 @@ impl Snapshot {
         );
         info
     }
+
+    /// The association's age at `now_ms` (the module build carries it, not
+    /// whole seconds, so the host can advance it exactly).
+    pub(super) fn connected_age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.connected_ms)
+    }
 }
 
 /// A device's synchronous view for the nl80211 handlers: the AP

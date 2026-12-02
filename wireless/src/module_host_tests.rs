@@ -303,10 +303,24 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     {
         return TestResult::Fail("ath11k's nine cipher suites were refused or reordered");
     }
-    // The undefined bits are exactly 0x40 and 0x80 today, and every
-    // defined flag on its own is accepted.
-    if KNOWN_FLAGS != 0x3f {
+    // The undefined bit is exactly 0x40 today, and every defined flag on
+    // its own is accepted (FLAG_EXTENDED with its extension word).
+    if KNOWN_FLAGS != 0xbf {
         return TestResult::Fail("REGISTER_WIPHY flag set changed without this test");
+    }
+    let mut extended = r(0x1, 0x1, FLAG_EXTENDED, 0, &[], &[(2412, &[1])]);
+    if decode_register_wiphy(&extended) != Err(-22) {
+        return TestResult::Fail("FLAG_EXTENDED without its extension word accepted");
+    }
+    extended.extend_from_slice(&wire::ext::KNOWN.to_le_bytes());
+    if decode_register_wiphy(&extended).map(|d| d.ext) != Ok(wire::ext::KNOWN) {
+        return TestResult::Fail("FLAG_EXTENDED with known bits refused");
+    }
+    let unknown_ext = 1u32 << (32 - wire::ext::KNOWN.leading_zeros());
+    let len = extended.len();
+    extended[len - 4..].copy_from_slice(&unknown_ext.to_le_bytes());
+    if decode_register_wiphy(&extended) != Err(-22) {
+        return TestResult::Fail("unknown extension bit accepted");
     }
     for flag in [
         FLAG_PSK_OFFLOAD,
@@ -1426,4 +1440,195 @@ fn smoke_module_host_p2p_second_combination_and_noa_refused() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_p2p_second_combination_and_noa_refused
+);
+
+/// The station extensions (`FLAG_EXTENDED`): CQM, station statistics and
+/// TX power only with their `ext` bits; the reports need the association
+/// and reach nl80211, the requests reach the module as events.
+fn smoke_module_host_station_extensions_follow_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::KNOWN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if !shell.supports_cqm_rssi() || shell.supports_cqm_rssi_list() || !shell.supports_survey() {
+        return TestResult::Fail("extension capabilities not advertised");
+    }
+    let rssi = wire::encode_cqm(wire::Cqm::Rssi {
+        high: false,
+        level_dbm: -80,
+    });
+    let record = wire::StationRecord {
+        bssid: AP,
+        info: crate::StationInfo {
+            signal_dbm: Some(-55),
+            inactive_time_ms: Some(10),
+            ..crate::StationInfo::default()
+        },
+        connected_ms: Some(2_000),
+    };
+    // Before the association every report describing it is refused.
+    if report(f.id, wire::OP_CQM, &rssi) != -107
+        || report(
+            f.id,
+            wire::OP_STATION_INFO,
+            &wire::encode_station_record(&record),
+        ) != -107
+        || report(f.id, wire::OP_TX_POWER, &wire::encode_power(Some(15))) != -107
+    {
+        return TestResult::Fail("unassociated extension report accepted");
+    }
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err() {
+        return TestResult::Fail("associate failed");
+    }
+    let switch = wire::ChannelSwitch {
+        frequency_mhz: 2462,
+        width: 1,
+        center1_mhz: 2462,
+        center2_mhz: 0,
+        count: 3,
+        block_tx: false,
+        started: true,
+    };
+    let failure = wire::MichaelFailure {
+        source: AP,
+        group: false,
+        key_idx: Some(0),
+    };
+    if report(f.id, wire::OP_CQM, &rssi) != 0
+        || report(f.id, wire::OP_CQM, &wire::encode_cqm(wire::Cqm::BeaconLoss)) != 0
+        || report(
+            f.id,
+            wire::OP_CHANNEL_SWITCH,
+            &wire::encode_channel_switch(&switch),
+        ) != 0
+        || report(
+            f.id,
+            wire::OP_MICHAEL_MIC_FAILURE,
+            &wire::encode_michael_failure(&failure),
+        ) != 0
+    {
+        return TestResult::Fail("associated event report refused");
+    }
+    if report(
+        f.id,
+        wire::OP_STATION_INFO,
+        &wire::encode_station_record(&record),
+    ) != 0
+    {
+        return TestResult::Fail("station record refused");
+    }
+    let info = shell.station_info();
+    if info.and_then(|i| i.signal_dbm) != Some(-55)
+        || info.and_then(|i| i.connected_time_s).is_none_or(|s| s < 2)
+        || info
+            .and_then(|i| i.inactive_time_ms)
+            .is_none_or(|ms| ms < 10)
+    {
+        return TestResult::Fail("GET_STATION did not return the module's record");
+    }
+    let other = wire::StationRecord {
+        bssid: AP2,
+        ..record
+    };
+    if report(
+        f.id,
+        wire::OP_STATION_INFO,
+        &wire::encode_station_record(&other),
+    ) != -107
+    {
+        return TestResult::Fail("station record for another BSS accepted");
+    }
+    let survey = [crate::SurveyInfo {
+        frequency_mhz: 2437,
+        in_use: true,
+        ..crate::SurveyInfo::default()
+    }];
+    if report(f.id, wire::OP_SURVEY, &wire::encode_survey(&survey)) != 0
+        || shell.survey_info() != survey
+    {
+        return TestResult::Fail("survey not published");
+    }
+    if report(f.id, wire::OP_TX_POWER, &wire::encode_power(Some(15))) != 0
+        || shell.tx_power_dbm() != Some(15)
+    {
+        return TestResult::Fail("TX power not published");
+    }
+    SCRIPT_MODE.store(3, Ordering::Release);
+    let config = crate::CqmRssiConfig {
+        thresholds_dbm: alloc::vec![-70],
+        hysteresis_db: 4,
+    };
+    if shell.set_cqm_rssi(Some(config)).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_CQM_RSSI)
+        || LAST_LEN.load(Ordering::Acquire) != 12
+        || LAST_U32.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("SET_CQM_RSSI did not reach the module");
+    }
+    let list = crate::CqmRssiConfig {
+        thresholds_dbm: alloc::vec![-80, -70],
+        hysteresis_db: 0,
+    };
+    if shell.set_cqm_rssi(Some(list)) != Err(crate::EOPNOTSUPP) {
+        return TestResult::Fail("CQM threshold list accepted");
+    }
+    if shell.set_tx_power(2, 1500).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_TX_POWER)
+        || LAST_U32.load(Ordering::Acquire) != 15
+        || shell.set_tx_power(1, 1550) != Err(crate::EOPNOTSUPP)
+    {
+        return TestResult::Fail("SET_TX_POWER wrong");
+    }
+    // Link loss forgets the station record and the link power.
+    if report(f.id, OP_DISCONNECTED, &disconnected(4, false)) != 0
+        || shell.station_info().is_some()
+        || shell.tx_power_dbm().is_some()
+    {
+        return TestResult::Fail("link loss kept the station record");
+    }
+    // A plain module offers none of it, and its reports are refused.
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.supports_cqm_rssi()
+        || plain.supports_survey()
+        || plain.set_tx_power(0, 0) != Err(crate::EOPNOTSUPP)
+        || plain.set_cqm_rssi(None) != Err(crate::EOPNOTSUPP)
+        || report(g.id, wire::OP_SURVEY, &wire::encode_survey(&survey)) != -95
+    {
+        return TestResult::Fail("extensions offered without FLAG_EXTENDED");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_station_extensions_follow_ext_flags
 );

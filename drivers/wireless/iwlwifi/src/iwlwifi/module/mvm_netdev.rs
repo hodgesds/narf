@@ -25,7 +25,10 @@
 //!   CONTROL_PORT_RX;
 //! - **disconnect** — `Operation::Close`;
 //! - **recovery** — a failed owner is restarted (`Operation::Recover`)
-//!   before the next scan.
+//!   before the next scan;
+//! - **station extensions** (`module/station_ext.rs`) — CQM, channel
+//!   switch and Michael MIC failure events, station statistics and survey,
+//!   the user TX power, as `step_native` raises and applies them.
 //!
 //! Every operation runs under `begin`'s fence: the executable/PCI source,
 //! the current regulatory domain's channel policy and, for maintenance and
@@ -61,6 +64,7 @@ use super::kernel::narf_lib::mutex::Mutex;
 use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
 use super::netdev::{self, ffi, wifi, ConnectRequest};
+use super::station_ext;
 
 const ENOBUFS: i32 = -105;
 const EBUSY: i32 = -16;
@@ -207,6 +211,8 @@ struct Radio {
     fence: IrqSafeSpinLock<Option<Publication>>,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::super::external_sme::Requests>,
+    /// The host's CQM and TX power requests (station_ext.rs).
+    ext: Box<station_ext::Settings>,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
@@ -286,14 +292,18 @@ impl Radio {
     }
 
     /// The RSN suite types an external supplicant's keys may use (the
-    /// built-in `add_key` list: AEAD suites under the new RX API).
+    /// built-in `add_key` list: WEP and TKIP (§3.89), AEAD suites under the
+    /// new RX API).
     fn key_ciphers(&self) -> &'static [u8] {
-        const LEGACY: [u8; 2] = [
+        const LEGACY: [u8; 5] = [
+            narf_wireless::rsn::CIPHER_WEP40,
+            narf_wireless::rsn::CIPHER_WEP104,
+            narf_wireless::rsn::CIPHER_TKIP,
             narf_wireless::rsn::CIPHER_CCMP_128,
             narf_wireless::rsn::CIPHER_BIP_CMAC_128,
         ];
         if self.aead {
-            &super::super::sc_security::STATION_KEY_CIPHERS
+            &super::super::sc_security::EXTERNAL_KEY_CIPHERS
         } else {
             &LEGACY
         }
@@ -311,6 +321,7 @@ impl Radio {
     /// `down_locked`: carrier off. `true` when carrier was up.
     fn down(&self, terminal: bool) -> bool {
         self.external.end();
+        self.ext.link_down();
         self.retire_port();
         if terminal {
             self.terminal.store(true, Ordering::Release);
@@ -661,8 +672,9 @@ impl Radio {
         result.map_err(|_| WirelessError::HardwareError)
     }
 
-    /// One `step_native` station pass with its follow-up operation.
-    async fn step(&self, state: &mut State) -> Step {
+    /// One `step_native` station pass with its follow-up operation; the
+    /// station-extension reports go to `reports`.
+    async fn step(&self, state: &mut State, reports: &mut Vec<station_ext::Report>) -> Step {
         if self.terminal.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return (Vec::new(), Vec::new(), false, false);
         }
@@ -671,6 +683,9 @@ impl Radio {
             state
                 .owner
                 .set_user_power_save(self.power_save.load(Ordering::Acquire));
+            state
+                .owner
+                .station_set_tx_power_limit(self.ext.user_tx_limit());
             // BT coex sees the station link, or its absence (mvm_ps.rs).
             state.owner.station_coex();
             if state.owner.phase() != Phase::DataPrepared {
@@ -698,10 +713,33 @@ impl Radio {
             }
             state
                 .owner
-                .station_set_power(self.power_save.load(Ordering::Acquire), None);
-            // The WIFI v2 host has no CQM or channel-switch event.
-            let _ = state.owner.station_take_cqm_rssi();
-            while state.owner.station_take_channel_switch_event().is_some() {}
+                .station_set_power(self.power_save.load(Ordering::Acquire), self.ext.cqm());
+            // mvm/rx.c iwl_mvm_update_link_sig -> ieee80211_cqm_rssi_notify.
+            if let Some((high, level)) = state.owner.station_take_cqm_rssi() {
+                reports.push(station_ext::cqm_rssi(high, level));
+            }
+            // wpa.c ieee80211_rx_h_michael_mic_verify (TKIP, §3.89).
+            if let Some((source, failure)) = state.owner.station_take_michael_failure() {
+                reports.push(station_ext::michael_failure(source, &failure));
+            }
+            // The built-in statistics publication, at the report period.
+            let now_ms = narf_time::wall::monotonic_ns() / 1_000_000;
+            if self.ext.stats_due(now_ms) {
+                if let Some(snapshot) = state.owner.station_snapshot() {
+                    reports.push(station_ext::station(&snapshot, now_ms));
+                }
+                if let Some(survey) = state.owner.station_survey() {
+                    reports.push(station_ext::survey(survey));
+                }
+            }
+            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+            while let Some(event) = state.owner.station_take_channel_switch_event() {
+                reports.push(station_ext::channel_switch(&event));
+            }
+            // ieee80211_get_tx_power: the associated link's power.
+            if let Some(report) = self.ext.power_report(state.owner.station_tx_power_dbm()) {
+                reports.push(report);
+            }
             // mac80211 ieee80211_vif_block_queues_csa: frames wait queued.
             let tx_blocked = state.owner.station_tx_blocked();
             if state.owner.station_needs_security()
@@ -913,11 +951,18 @@ impl Radio {
                 refreshed = now;
             }
             let activity = super::super::iwl_msix::Activity::new(self.irq, 20);
+            let mut reports = Vec::new();
             let (output, control, lost, progress) = match self.state.try_lock() {
-                Some(mut state) => self.step(&mut state).await,
+                Some(mut state) => self.step(&mut state, &mut reports).await,
                 None => (Vec::new(), Vec::new(), false, false),
             };
             self.deliver(output);
+            // Reported while the station is current (`notify_*` built in).
+            if self.link_up() {
+                for (opcode, record) in reports {
+                    let _ = self.report(opcode, &record);
+                }
+            }
             for rx in control {
                 // cfg80211_rx_control_port while the station is current.
                 if let Some(record) = netdev::encode_control_port_rx(&rx).filter(|_| self.link_up())
@@ -1072,7 +1117,7 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
                 &bytes,
             )
         }
-        _ => EOPNOTSUPP,
+        _ => radio.ext.event(event, &bytes).unwrap_or(EOPNOTSUPP),
     }
 }
 
@@ -1111,15 +1156,18 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         }
     }
     let hw = u8::from(radio.ht20) | u8::from(radio.vht) << 1 | u8::from(radio.he) << 2;
-    let mut flags = wifi::FLAG_REPORTS_DISCONNECT | wifi::FLAG_POWER_SAVE;
+    let mut flags = wifi::FLAG_REPORTS_DISCONNECT
+        | wifi::FLAG_POWER_SAVE
+        | narf_wireless::module_wire::FLAG_EXTENDED;
     if radio.wpa2 {
         flags |= wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_EXTERNAL_SME;
     }
     if radio.sae {
         flags |= wifi::FLAG_SAE_OFFLOAD;
     }
-    // The built-in wiphy's list (mvm/mac80211.c, new-RX-API gated).
-    let ciphers = super::super::sc_security::station_cipher_suites(radio.aead, false);
+    // The built-in wiphy's list (mvm/mac80211.c, new-RX-API gated; WEP and
+    // TKIP with the external key path, §3.89).
+    let ciphers = super::super::sc_security::station_cipher_suites(radio.aead, radio.wpa2);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -1145,6 +1193,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.push(0);
         out.extend_from_slice(list);
     }
+    out.extend_from_slice(&station_ext::EXT.to_le_bytes());
     out
 }
 
@@ -1238,6 +1287,7 @@ pub(crate) async fn start(
         generation: Arc::new(AtomicU64::new(0)),
         fence: IrqSafeSpinLock::new(None),
         external: Box::new(super::super::external_sme::Requests::new()),
+        ext: Box::new(station_ext::Settings::new()),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });

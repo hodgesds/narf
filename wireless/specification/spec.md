@@ -767,6 +767,15 @@ facts still pass through `JoinPlan` security and association negotiation.
 and registers nl80211 during boot initialization, ensuring network interface registration authority
 is available before any device driver probes.
 
+`module_wire` (kernel-free) holds the `WIFI` family host's version-2
+extension records that loadable drivers and `module_host` share:
+`FLAG_EXTENDED` and the `ext` capability bits, the `CQM` /
+`CHANNEL_SWITCH` / `MICHAEL_MIC_FAILURE` / `STATION_INFO` / `SURVEY` /
+`TX_POWER` reports and the `SET_CQM_RSSI` / `SET_TX_POWER` events, each
+with its encoder and its strict decoder (`StationRecord::at` advances a
+reported record's connected and inactive times). The wire contract is
+`drivers/wireless/specification/spec.md` §4.1.
+
 ### 3.1 Interface Specialization
 
 ```rust

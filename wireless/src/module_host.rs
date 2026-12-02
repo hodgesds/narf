@@ -24,6 +24,11 @@
 //! | `CONNECT_RESULT` | 802.11 status, BSSID, frequency ([`decode_connect_result`]) | empty |
 //! | `DISCONNECTED` | reason u16, locally-generated u8, reserved u8 | empty |
 //! | `CONTROL_PORT_RX` | src, proto, unencrypted, PDU (`FLAG_EXTERNAL_SME` only) | empty |
+//! | `CQM` | RSSI crossing (`ext::CQM_RSSI`) or beacon loss ([`crate::module_wire`]) | empty |
+//! | `CHANNEL_SWITCH` | the associated station's channel switch (announced / done) | empty |
+//! | `MICHAEL_MIC_FAILURE` | source, group, key index | empty |
+//! | `STATION_INFO` / `SURVEY` | the AP station record / survey (`ext::STATION_STATS`) | empty |
+//! | `TX_POWER` | the link's TX power in dBm (`ext::TX_POWER`) | empty |
 //!
 //! Native → module, through the session's event callback (registered by
 //! `narf_wireless_open_with_event`; the callback's return is the module's
@@ -39,6 +44,12 @@
 //! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
 //! | `SET_POWER_SAVE` | enabled u8, reserved u8[3]; only with `FLAG_POWER_SAVE` |
 //! | `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED` / `CONTROL_PORT_TX` | key, key id, port and EAPOL records; only with `FLAG_EXTERNAL_SME` |
+//! | `SET_CQM_RSSI` | one RSSI threshold and its hysteresis, or disabled; only with `ext::CQM_RSSI` |
+//! | `SET_TX_POWER` | the user TX power limit in dBm, or automatic; only with `ext::TX_POWER` |
+//!
+//! The records from `CQM` on are [`crate::module_wire`]'s, which the
+//! kernel-free module build compiles too. Their capability bits ride the
+//! `REGISTER_WIPHY` extension word (`module_wire::FLAG_EXTENDED`).
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
 //! CONNECT hands a PSK (`NL80211_ATTR_PMK`) or SAE password straight to
@@ -83,7 +94,7 @@
 
 use crate::{
     iface::{HwCaps, WirelessBand, WirelessIfaceInfo, WirelessModes},
-    registry,
+    module_wire as wire, registry,
     scan::{BssInfo, BssSecurity, ScanRequest},
     AssociateRequest, InterfaceCombination, InterfaceTypeLimit, SecurityConfig, WirelessConfig,
     WirelessError, WirelessNetIface,
@@ -93,7 +104,7 @@ use async_trait::async_trait;
 use core::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 use narf_bus::{BusDevice, BusDeviceCap, ModuleWirelessEventFn};
@@ -184,12 +195,15 @@ pub const FLAG_POWER_SAVE: u8 = 0x10;
 /// connect-based driver; the frame-level userspace MLME
 /// (AUTHENTICATE/ASSOCIATE) is still not carried.
 pub const FLAG_EXTERNAL_SME: u8 = 0x20;
+/// An `ext_flags u32` ([`crate::module_wire::ext`]) follows the band list.
+pub const FLAG_EXTENDED: u8 = crate::module_wire::FLAG_EXTENDED;
 const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD
     | FLAG_SAE_OFFLOAD
     | FLAG_REPORTS_DISCONNECT
     | FLAG_SCAN_RANDOM_MAC
     | FLAG_POWER_SAVE
-    | FLAG_EXTERNAL_SME;
+    | FLAG_EXTERNAL_SME
+    | FLAG_EXTENDED;
 
 /// `SCAN_REQUEST` flag bits.
 /// Active scan (probe requests).
@@ -252,6 +266,9 @@ static REGISTER_GUARD: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Cipher suites a module may advertise.
 const KNOWN_CIPHERS: &[u32] = &[
+    // `WLAN_CIPHER_SUITE_WEP40` / `_WEP104` (iwlwifi lists both).
+    0x000f_ac01,
+    0x000f_ac05,
     crate::CIPHER_SUITE_TKIP,
     crate::CIPHER_SUITE_CCMP,
     crate::CIPHER_SUITE_AES_CMAC,
@@ -309,6 +326,8 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | EVENT_DEL_KEY
             | EVENT_SET_AUTHORIZED
             | EVENT_CONTROL_PORT_TX
+            | wire::EVENT_SET_CQM_RSSI
+            | wire::EVENT_SET_TX_POWER
     ) {
         return -95;
     }
@@ -459,6 +478,15 @@ pub struct ModuleWiphy {
     /// (one small slice per probe device for the process lifetime).
     ciphers: &'static [u32],
     connected: AtomicBool,
+    /// `REGISTER_WIPHY`'s extension word ([`wire::ext`]); 0 without
+    /// `FLAG_EXTENDED`.
+    ext: u32,
+    /// The module's last `STATION_INFO` and when it arrived (monotonic ms).
+    station: IrqSafeSpinLock<Option<(wire::StationRecord, u64)>>,
+    /// The module's last `SURVEY`.
+    survey: IrqSafeSpinLock<Vec<crate::SurveyInfo>>,
+    /// The module's last `TX_POWER` (dBm; `i32::MIN` none).
+    tx_power: AtomicI32,
     state: IrqSafeSpinLock<ShellState>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
@@ -535,6 +563,8 @@ impl ModuleWiphy {
             let was = state.bssid.take().is_some();
             (was, requested)
         };
+        *self.station.lock() = None;
+        self.tx_power.store(i32::MIN, Ordering::Release);
         self.set_carrier(false);
         // A link loss the SME did not ask for is reported to nl80211 the way
         // cfg80211_disconnected does; a requested one completes the SME's own
@@ -542,6 +572,101 @@ impl ModuleWiphy {
         if was_connected && !requested {
             crate::nl80211::notify_disconnect(&self.name, reason, !local);
         }
+    }
+
+    /// The extension reports describe the current association: refused
+    /// (`-ENOTCONN`) without one.
+    fn associated(&self) -> Result<(), i32> {
+        if self.state.lock().bssid.is_some() {
+            Ok(())
+        } else {
+            Err(-107)
+        }
+    }
+
+    /// `ieee80211_cqm_rssi_notify` / `ieee80211_cqm_beacon_loss_notify`.
+    fn report_cqm(&self, cqm: wire::Cqm) -> Result<(), i32> {
+        self.associated()?;
+        match cqm {
+            wire::Cqm::Rssi { high, level_dbm } => {
+                if self.ext & wire::ext::CQM_RSSI == 0 {
+                    return Err(-95);
+                }
+                crate::nl80211::notify_cqm_rssi(&self.name, high, level_dbm);
+            }
+            wire::Cqm::BeaconLoss => crate::nl80211::notify_cqm_beacon_loss(&self.name),
+        }
+        Ok(())
+    }
+
+    /// `cfg80211_ch_switch_started_notify` / `cfg80211_ch_switch_notify`.
+    fn report_channel_switch(&self, event: wire::ChannelSwitch) -> Result<(), i32> {
+        self.associated()?;
+        if band_id_for(event.frequency_mhz).is_none() {
+            return Err(-22);
+        }
+        crate::nl80211::notify_channel_switch(
+            &self.name,
+            event.frequency_mhz,
+            event.width,
+            event.center1_mhz,
+            event.center2_mhz,
+            event.count,
+            event.block_tx,
+            event.started,
+        );
+        Ok(())
+    }
+
+    /// `cfg80211_michael_mic_failure`.
+    fn report_michael_failure(&self, failure: wire::MichaelFailure) -> Result<(), i32> {
+        self.associated()?;
+        crate::nl80211::notify_michael_mic_failure(
+            &self.name,
+            failure.source,
+            failure.group,
+            failure.key_idx,
+        );
+        Ok(())
+    }
+
+    /// The AP station's record, kept for GET_STATION while its BSSID is
+    /// the association's.
+    fn report_station(&self, record: wire::StationRecord) -> Result<(), i32> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return Err(-95);
+        }
+        if self.state.lock().bssid != Some(record.bssid) {
+            return Err(-107);
+        }
+        *self.station.lock() = Some((record, narf_time::wall::monotonic_ns() / 1_000_000));
+        Ok(())
+    }
+
+    fn report_survey(&self, survey: Vec<crate::SurveyInfo>) -> Result<(), i32> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return Err(-95);
+        }
+        if survey
+            .iter()
+            .any(|entry| band_id_for(entry.frequency_mhz).is_none())
+        {
+            return Err(-22);
+        }
+        *self.survey.lock() = survey;
+        Ok(())
+    }
+
+    fn report_tx_power(&self, dbm: Option<i32>) -> Result<(), i32> {
+        if self.ext & wire::ext::TX_POWER == 0 {
+            return Err(-95);
+        }
+        if dbm.is_some() {
+            self.associated()?;
+        }
+        self.tx_power
+            .store(dbm.unwrap_or(i32::MIN), Ordering::Release);
+        Ok(())
     }
 
     fn event(&self, event: u32, payload: &[u8]) -> Result<(), WirelessError> {
@@ -709,6 +834,72 @@ impl WirelessNetIface for ModuleWiphy {
         ) {
             0 => Ok(()),
             rc => Err(rc),
+        }
+    }
+    /// `IEEE80211_VIF_SUPPORTS_CQM_RSSI` on the station vif
+    /// (`ext::CQM_RSSI`); one threshold only, as mac80211 takes it for a
+    /// `VIF_BEACON_FILTER` driver (no `NL80211_EXT_FEATURE_CQM_RSSI_LIST`).
+    fn supports_cqm_rssi(&self) -> bool {
+        self.ext & wire::ext::CQM_RSSI != 0 && self.current_iftype() == 2
+    }
+    fn set_cqm_rssi(&self, config: Option<crate::CqmRssiConfig>) -> Result<(), i32> {
+        if !self.supports_cqm_rssi() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let config = match config {
+            None => None,
+            Some(config) if config.thresholds_dbm.len() == 1 => {
+                Some((config.thresholds_dbm[0], config.hysteresis_db))
+            }
+            Some(_) => return Err(crate::EOPNOTSUPP),
+        };
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_CQM_RSSI,
+            &wire::encode_set_cqm_rssi(config),
+        ))
+    }
+    /// GET_STATION for the AP: the module's last record, its connected and
+    /// inactive times advanced to now (`sta_set_sinfo`).
+    fn station_info(&self) -> Option<crate::StationInfo> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return None;
+        }
+        let bssid = self.state.lock().bssid?;
+        let (record, at_ms) = (*self.station.lock())?;
+        if record.bssid != bssid {
+            return None;
+        }
+        let now_ms = narf_time::wall::monotonic_ns() / 1_000_000;
+        Some(record.at(now_ms.saturating_sub(at_ms)))
+    }
+    fn supports_survey(&self) -> bool {
+        self.ext & wire::ext::STATION_STATS != 0
+    }
+    fn survey_info(&self) -> Vec<crate::SurveyInfo> {
+        self.survey.lock().clone()
+    }
+    /// `ieee80211_set_tx_power`: the user level (whole dBm, the i8 range
+    /// the radio takes) goes to the module, which bounds its links by it.
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        if self.ext & wire::ext::TX_POWER == 0 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let level = crate::user_power_level(setting, mbm)?;
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_TX_POWER,
+            &wire::encode_power(level.map(|dbm| dbm.clamp(0, i32::from(i8::MAX)))),
+        ))
+    }
+    /// `ieee80211_get_tx_power`: the associated link's power.
+    fn tx_power_dbm(&self) -> Option<i32> {
+        if self.ext & wire::ext::TX_POWER == 0 || self.state.lock().bssid.is_none() {
+            return None;
+        }
+        match self.tx_power.load(Ordering::Acquire) {
+            i32::MIN => None,
+            dbm => Some(dbm),
         }
     }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
@@ -916,6 +1107,8 @@ struct RegisterWiphy {
     max_scan_ssids: u8,
     max_scan_ie_len: u16,
     ciphers: Vec<u32>,
+    /// [`wire::ext`] bits (0 without [`FLAG_EXTENDED`]).
+    ext: u32,
 }
 
 fn take_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, i32> {
@@ -973,7 +1166,9 @@ fn band_id_for(freq_mhz: u32) -> Option<u32> {
 /// are HT=1, VHT=2, HE=4, EHT=8; `flags` are the `FLAG_*` SME offloads.
 /// Reserved bytes must be zero, lengths must match exactly, every cipher must
 /// be a known suite, band frequencies must map to distinct wiphy bands, and
-/// channel numbers must be 1..=233, unique within their band.
+/// channel numbers must be 1..=233, unique within their band. With
+/// [`FLAG_EXTENDED`] an `ext_flags u32` of known [`wire::ext`] bits ends
+/// the record.
 fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
     let mut cursor = 0;
     let ifindex = take_u32(request, &mut cursor)?;
@@ -1035,7 +1230,12 @@ fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
         }
         bands.push(WirelessBand { freq_mhz, channels });
     }
-    if cursor != request.len() {
+    let ext = if flags & FLAG_EXTENDED != 0 {
+        take_u32(request, &mut cursor)?
+    } else {
+        0
+    };
+    if ext & !wire::ext::KNOWN != 0 || cursor != request.len() {
         return Err(-22);
     }
     Ok(RegisterWiphy {
@@ -1053,6 +1253,7 @@ fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
         max_scan_ssids,
         max_scan_ie_len,
         ciphers,
+        ext,
     })
 }
 
@@ -1333,6 +1534,12 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         OP_CONNECT_RESULT => decode_connect_result(request).map(|_| ()),
         OP_DISCONNECTED => decode_disconnected(request).map(|_| ()),
         OP_CONTROL_PORT_RX => decode_control_port_rx(request).map(|_| ()),
+        wire::OP_CQM => wire::decode_cqm(request).map(|_| ()),
+        wire::OP_CHANNEL_SWITCH => wire::decode_channel_switch(request).map(|_| ()),
+        wire::OP_MICHAEL_MIC_FAILURE => wire::decode_michael_failure(request).map(|_| ()),
+        wire::OP_STATION_INFO => wire::decode_station_record(request).map(|_| ()),
+        wire::OP_SURVEY => wire::decode_survey(request).map(|_| ()),
+        wire::OP_TX_POWER => wire::decode_power(request, false).map(|_| ()),
         _ => Err(-95),
     }
 }
@@ -1385,6 +1592,16 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
                 return Err(-19);
             }
         }
+        wire::OP_CQM => shell.report_cqm(wire::decode_cqm(request)?)?,
+        wire::OP_CHANNEL_SWITCH => {
+            shell.report_channel_switch(wire::decode_channel_switch(request)?)?
+        }
+        wire::OP_MICHAEL_MIC_FAILURE => {
+            shell.report_michael_failure(wire::decode_michael_failure(request)?)?
+        }
+        wire::OP_STATION_INFO => shell.report_station(wire::decode_station_record(request)?)?,
+        wire::OP_SURVEY => shell.report_survey(wire::decode_survey(request)?)?,
+        wire::OP_TX_POWER => shell.report_tx_power(wire::decode_power(request, false)?)?,
         _ => return Err(-95),
     }
     Ok(Vec::new())
@@ -1427,6 +1644,10 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
         }),
         ciphers,
         connected: AtomicBool::new(false),
+        ext: decoded.ext,
+        station: IrqSafeSpinLock::new(None),
+        survey: IrqSafeSpinLock::new(Vec::new()),
+        tx_power: AtomicI32::new(i32::MIN),
         state: IrqSafeSpinLock::new(ShellState {
             bssid: None,
             scan: None,
