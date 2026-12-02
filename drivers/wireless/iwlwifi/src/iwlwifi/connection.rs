@@ -4524,6 +4524,8 @@ mod ml_reconf;
 mod mlo_coex;
 #[path = "connection_mlo_csa.rs"]
 mod mlo_csa;
+#[path = "connection_mlo_wowlan.rs"]
+mod mlo_wowlan;
 #[path = "connection_ttlm.rs"]
 pub(super) mod negotiated_ttlm;
 #[path = "connection_ps.rs"]

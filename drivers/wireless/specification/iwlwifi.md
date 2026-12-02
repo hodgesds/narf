@@ -7130,8 +7130,8 @@ net-detect; SET_WOWLAN re-validates (net-detect refused) and a change of
 enablement calls `device_set_wakeup_enable` (§3.123).
 
 **Suspend.** `Device::system_suspend` with a configuration and an authorized
-single-link station (no MLD links, no P2P client, at most two GTKs, no
-scheduled scan) drains TX, then sends (mvm) RSC/TSC v5, KEK/KCK v4,
+station (an MLD association only on its association link, §3.166; no P2P
+client, at most two GTKs, no scheduled scan) drains TX, then sends (mvm) RSC/TSC v5, KEK/KCK v4,
 WOWLAN_CONFIGURATION v6 with the host QoS sequence for every TID, or (mld)
 WOWLAN_CONFIGURATION v7 first, RSC/TSC, KEK/KCK; then patterns, protocol
 offload (ARP/NS as §3.121; mld always sets BTM) and D3_CONFIG (mvm: 10 s
@@ -7162,9 +7162,7 @@ and reopened receive epoch; the supplicant replay counter rises and
 `notify_gtk_rekey` reports it. A kept station restarts its beacon monitor;
 anything else runs the full restart and reports the disconnection.
 
-**Not covered.** Net-detect is §3.181; MLO WoWLAN (EMLSR block, MLO GTKs:
-an MLD association takes the ordinary suspend, reported MLO keys fail
-closed), BIGTK (beacon protection is not supported; a reported BIGTK rekey
+**Not covered.** Net-detect is §3.181; MLO WoWLAN is §3.166, BIGTK (beacon protection is not supported; a reported BIGTK rekey
 restarts), mld fast resume without WoWLAN (`iwl_mld_no_wowlan_suspend`),
 the D3 power/beacon-filter updates (as §3.80), RF-kill/EAP/4-way triggers,
 `device_can_wakeup` gating (§3.123), iwlwifi.ko (no D3: B29). The mld TID 0
@@ -8269,6 +8267,36 @@ its links (`mlo_connection`).
 disassociate-then-reassociate (no FT over the MLD). Tests (unexecuted):
 `smoke_nl80211_connect_mlo_roam_uses_roam_mlo` (`wireless/nl80211`); the
 request and admission paths are the association's (§3.163).
+
+### 3.166 MLO WoWLAN (B27/B26, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `d3.c` `iwl_mld_wowlan_config`
+(`iwl_mld_block_emlsr_sync(IWL_MLD_EMLSR_BLOCKED_WOWLAN)` keeping the
+primary link, one AP link STA), `iwl_mld_convert_mlo_keys`,
+`iwl_mld_mlo_rekey`, `iwl_mld_update_sec_keys`, `iwl_mld_wowlan_resume`
+(`iwl_mld_unblock_emlsr`); fw/api `d3.h` `struct iwl_wowlan_mlo_gtk`,
+`enum iwl_wowlan_mlo_gtk_flag`/`_type`, `WOWLAN_MAX_MLO_KEYS`. Code:
+`connection_mlo_wowlan.rs`, `connection_wowlan.rs`, `mld_d3.rs`
+(`mlo_gtks`), `mvm_d3.rs` (`MloGtk`).
+
+**Behaviour.** An MLD association is WoWLAN-eligible while its association
+link is active and is the primary (or only) link. Suspend blocks EMLSR
+(WOWLAN) keeping the primary, applies the single-link set before
+WOWLAN_CONFIGURATION, and requires the association link alone (STA 0)
+afterwards. WOWLAN_INFO v5/v6 `mlo_gtks` (at most 18) are decoded
+(key id bits 1-3, link id 4-7, type 8-9, little-endian PN). When the GTK was
+rekeyed, after the active link's ordinary GTK/IGTK adoption, each MLO key of
+a valid inactive link replaces that link's GTK (id 1..3) or IGTK (4/5) with
+the cipher and length of the key it rekeys and its PN as the RX floor (no
+firmware command: the link has no STA); out-of-range entries, active or
+unknown links are skipped. A kept connection unblocks EMLSR (a fully
+unblocked EMLSR rescans).
+
+**Not covered.** A primary-link switch (a further link serving alone) takes
+the ordinary suspend: the native WoWLAN owner holds only the association
+link's counters and keys. BIGTK (single-link or MLO) has no host owner and
+fails closed / is skipped. Tests (unexecuted): `smoke_mld_d3_info_v3_v5_v6_layouts`
+extended with the MLO GTK decode (`drivers/wireless/iwlwifi/d3`).
 
 ## 4. References
 

@@ -633,6 +633,31 @@ pub(super) struct WakeStatus {
     pub new_bigtk: bool,
     /// `num_mlo_link_keys` (v5+).
     pub mlo_keys: u8,
+    /// The `mlo_gtks` entries (mld `iwl_mld_convert_mlo_keys`, at most
+    /// `WOWLAN_MAX_MLO_KEYS`).
+    pub mlo_gtks: Vec<MloGtk>,
+}
+
+/// One `struct iwl_wowlan_mlo_gtk`: a further link's rekeyed group key
+/// (`enum iwl_wowlan_mlo_gtk_flag`: key id, spec link id, key type).
+pub(super) struct MloGtk {
+    pub link_id: u8,
+    /// `enum iwl_wowlan_mlo_gtk_type`: GTK 0, IGTK 1, BIGTK 2.
+    pub kind: u8,
+    pub id: u8,
+    pub key: Zeroizing<[u8; 32]>,
+    /// The little-endian six-octet PN.
+    pub pn: u64,
+}
+
+impl core::fmt::Debug for MloGtk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MloGtk")
+            .field("link_id", &self.link_id)
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The IGTK firmware reports (`struct iwl_multicast_key_data`): key index

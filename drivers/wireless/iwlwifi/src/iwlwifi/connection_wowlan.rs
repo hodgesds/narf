@@ -58,13 +58,14 @@ impl Connection {
     }
 
     /// `iwl_mvm_get_bss_vif` with `ap_sta_id` / `bss_vif->cfg.assoc`: an
-    /// authorized single-link station whose counters fit
-    /// `iwl_wowlan_all_rsc_tsc_v5` (at most two GTKs). An MLD association
-    /// (mld blocks EMLSR and hands MLO keys) or a P2P client is not
-    /// covered and takes the ordinary suspend instead.
+    /// authorized station whose counters fit `iwl_wowlan_all_rsc_tsc_v5`
+    /// (at most two GTKs). An MLD association qualifies while its
+    /// association link serves alone once EMLSR is blocked
+    /// (connection_mlo_wowlan.rs); a P2P client is not covered and takes
+    /// the ordinary suspend instead.
     pub(in crate::iwlwifi) fn wowlan_eligible(&self) -> bool {
         self.port_authorized()
-            && self.mld.is_none()
+            && self.wowlan_mld_ready()
             && self.client.is_none()
             && self.data_queues[OFFLOAD_AC].is_some()
             && self.group_keys.iter().flatten().count() <= 2
@@ -163,6 +164,8 @@ impl Connection {
         if !self.wowlan_eligible() {
             return Err("Gen3 WoWLAN requires an authorized single-link station");
         }
+        // mld iwl_mld_wowlan_config: EMLSR blocked first (one link STA).
+        crate::future_heap::build(|| self.wowlan_block_emlsr(hw)).await?;
         hw.drain_transmits().await?;
         let station = self.wowlan_station();
         let rsc = d3::rsc_tsc_v5(station.sta_id, &self.wowlan_counters())?;
@@ -243,7 +246,15 @@ impl Connection {
             && d3::keeps_connection(&status, handoff.rekey)
             && status.station_id == 0
             && self.wowlan_restore(hw, api, &status, &rsc, handoff).is_ok()
-            && (!rekeyed || self.wowlan_adopt(hw, api, &status, &rsc).await.is_ok());
+            && (!rekeyed || self.wowlan_adopt(hw, api, &status, &rsc).await.is_ok())
+            && (!rekeyed
+                || crate::future_heap::build(|| self.wowlan_mlo_rekey(hw, &status.mlo_gtks))
+                    .await
+                    .is_ok());
+        // iwl_mld_wowlan_resume: EMLSR unblocked when the connection is kept.
+        if keep {
+            self.wowlan_unblock_emlsr();
+        }
         Ok(Resumed {
             report,
             keep,
@@ -400,7 +411,8 @@ impl Connection {
     /// else zero, as `iwl_mld_update_mcast_rx_seq` leaves it), the IGTK from
     /// its IPN. No SEC_KEY_CMD is sent: firmware installed the keys itself,
     /// and a later host rekey removes them through the ordinary key path.
-    /// BIGTK and MLO link keys have no host owner here and fail closed.
+    /// A BIGTK has no host owner here and fails closed, as do MLO link keys
+    /// outside an MLD association (connection_mlo_wowlan.rs adopts them).
     async fn wowlan_adopt(
         &mut self,
         hw: &mut Hardware,
@@ -408,7 +420,7 @@ impl Connection {
         status: &WakeStatus,
         rsc: &[(usize, mld_d3::Rsc)],
     ) -> Result<(), &'static str> {
-        if status.new_bigtk || status.mlo_keys != 0 {
+        if status.new_bigtk || (status.mlo_keys != 0 && self.mld.is_none()) {
             return Err("Gen3 WoWLAN rekey of keys this station does not own");
         }
         let mut gtks: Vec<(usize, security::Key, u64, [u64; 8])> = Vec::new();

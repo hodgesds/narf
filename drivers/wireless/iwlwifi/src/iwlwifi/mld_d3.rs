@@ -209,6 +209,32 @@ fn layout(version: u8) -> Layout {
 const KEY_STATUS_NEW: u8 = 2;
 /// `sizeof(struct iwl_wowlan_mlo_gtk)`.
 const MLO_GTK: usize = 40;
+/// fw/api/d3.h `WOWLAN_MAX_MLO_KEYS`.
+const MAX_MLO_KEYS: usize = 18;
+
+/// `iwl_mld_convert_mlo_keys`: the reported `mlo_gtks` (at most
+/// `WOWLAN_MAX_MLO_KEYS`, as Linux truncates), flags decoded as
+/// `WOWLAN_MLO_GTK_FLAG_{KEY_ID,LINK_ID,KEY_TYPE}_MSK`.
+fn mlo_gtks(entries: &[u8]) -> Vec<super::mvm_d3::MloGtk> {
+    entries
+        .chunks_exact(MLO_GTK)
+        .take(MAX_MLO_KEYS)
+        .map(|entry| {
+            let flags = get16(entry, 32);
+            let mut key = Zeroizing::new([0; 32]);
+            key.copy_from_slice(&entry[..32]);
+            let mut pn = [0; 8];
+            pn[..6].copy_from_slice(&entry[34..40]);
+            super::mvm_d3::MloGtk {
+                link_id: ((flags >> 4) & 0xf) as u8,
+                kind: ((flags >> 8) & 3) as u8,
+                id: ((flags >> 1) & 7) as u8,
+                key,
+                pn: u64::from_le_bytes(pn),
+            }
+        })
+        .collect()
+}
 
 /// `iwl_mvm_parse_wowlan_info_notif_v3` (`version` 3) or
 /// `iwl_mld_handle_wowlan_info_notif` (5, 6, the v5 notification converted
@@ -303,9 +329,11 @@ pub(super) fn parse_info(version: u8, bytes: &[u8]) -> Result<WakeStatus, &'stat
         if status.tid_offloaded_tx != OFFLOAD_TID {
             return Err("Gen3 WoWLAN invalid tid_offloaded_tx");
         }
-        if bytes.len() < l.len + usize::from(status.mlo_keys) * MLO_GTK {
+        let mlo_end = l.len + usize::from(status.mlo_keys) * MLO_GTK;
+        if bytes.len() < mlo_end {
             return Err("Gen3 WoWLAN info notification MLO keys truncated");
         }
+        status.mlo_gtks = mlo_gtks(&bytes[l.len..mlo_end]);
         status.qos_seq[usize::from(status.tid_offloaded_tx)] = get16(tail, 10);
     }
     Ok(status)

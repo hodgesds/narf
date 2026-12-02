@@ -236,6 +236,23 @@ fn smoke_mld_d3_info_v3_v5_v6_layouts() -> TestResult {
         if parse_info(5, &body)?.mlo_keys != 1 {
             return Err("MLO GTK count lost");
         }
+        // iwl_mld_convert_mlo_keys: link 3, IGTK, id 5, PN 0x0102030405.
+        let at = body.len() - MLO_GTK;
+        body[at] = 0xaa;
+        let flags: u16 = (5 << 1) | (3 << 4) | (1 << 8);
+        body[at + 32..at + 34].copy_from_slice(&flags.to_le_bytes());
+        body[at + 34..at + 40].copy_from_slice(&[5, 4, 3, 2, 1, 0]);
+        let status = parse_info(5, &body)?;
+        let key = status.mlo_gtks.first().ok_or("MLO GTK entry lost")?;
+        if status.mlo_gtks.len() != 1
+            || key.link_id != 3
+            || key.kind != 1
+            || key.id != 5
+            || key.key[0] != 0xaa
+            || key.pn != 0x01_0203_0405
+        {
+            return Err("MLO GTK flags/PN decode differs");
+        }
         // A BIGTK with material is reported.
         let mut body = info(6, 0, 0, 0);
         let bigtk = layout(6).bigtk;
