@@ -7963,7 +7963,21 @@ fn smoke_irq_set_waker_dedupes_by_will_wake() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use core::task::{Context, Poll};
 
-    const VECTOR: u8 = 90;
+    // Allocate a vector instead of assuming fixed vector 90 is free:
+    // a boot-time prober may legitimately own 90 (see #2248), and the
+    // test's "at most one entry" assertion only holds for a vector the
+    // test owns exclusively.
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        return TestResult::Fail("no free vector for irq waker test");
+    };
+    // A freshly allocated vector must have no parked wakers; if it does,
+    // the vector was recycled with a stale owner — fail distinctly so
+    // the two hypotheses in #2248 stay separable.
+    let before = narf_interrupts::dispatch::wakers_len(vector);
+    if before > 0 {
+        let _ = narf_interrupts::vector::free(vector);
+        return TestResult::Fail("allocated vector already had parked wakers");
+    }
     static POLLS: AtomicU32 = AtomicU32::new(0);
     POLLS.store(0, Ordering::Release);
 
@@ -7993,7 +8007,7 @@ fn smoke_irq_set_waker_dedupes_by_will_wake() -> TestResult {
 
     let task = PollMany {
         remaining: 64,
-        inner: narf_interrupts::wait::wait_for_irq(VECTOR),
+        inner: narf_interrupts::wait::wait_for_irq(vector),
     };
     narf_scheduler::spawn_stackful(task);
     for _ in 0..256 {
@@ -8002,17 +8016,20 @@ fn smoke_irq_set_waker_dedupes_by_will_wake() -> TestResult {
             break;
         }
     }
-    // The wakers list for VECTOR should hold at most ONE entry
+    // The wakers list for `vector` should hold at most ONE entry
     // for this future's waker — the dedup keeps repeated polls
     // from accumulating.
-    let len = narf_interrupts::dispatch::wakers_len(VECTOR);
+    let len = narf_interrupts::dispatch::wakers_len(vector);
     if len > 1 {
+        narf_interrupts::dispatch::clear_all_wakers(vector);
+        let _ = narf_interrupts::vector::free(vector);
         return TestResult::Fail("set_waker didn't dedupe — wakers list grew unbounded");
     }
     // Cleanup: clear every registered waker so subsequent tests
     // start clean. The future is still alive in the scheduler
-    // (we never fire VECTOR), but its slot will GC eventually.
-    narf_interrupts::dispatch::clear_all_wakers(VECTOR);
+    // (we never fire `vector`), but its slot will GC eventually.
+    narf_interrupts::dispatch::clear_all_wakers(vector);
+    let _ = narf_interrupts::vector::free(vector);
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
