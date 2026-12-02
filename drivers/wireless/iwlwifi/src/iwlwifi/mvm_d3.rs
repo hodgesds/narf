@@ -5,6 +5,8 @@
 //! `iwl_mvm_wowlan_config`, `iwl_mvm_wowlan_config_rsc_tsc`,
 //! `iwl_mvm_send_patterns`, `iwl_mvm_wait_d3_notif`,
 //! `iwl_mvm_parse_wowlan_info_notif_v1`, `iwl_mvm_query_wakeup_reasons`),
+//! `iwl_mvm_wowlan_config_key_params` (KEK/KCK material),
+//! `iwl_mvm_setup_connection_keep` (firmware GTK rekeys),
 //! `mvm/offloading.c::iwl_mvm_send_proto_offload`, `fw/api/d3.h` and
 //! `fw/api/offload.h`. Only the exact command/notification versions that the
 //! installed 22000/API77 images advertise are admitted; every other version
@@ -27,6 +29,7 @@ pub(super) const PROT_OFFLOAD_CONFIG_CMD: u8 = 0xd4;
 pub(super) const WOWLAN_PATTERNS: u8 = 0xe0;
 pub(super) const WOWLAN_CONFIGURATION: u8 = 0xe1;
 pub(super) const WOWLAN_TSC_RSC_PARAM: u8 = 0xe2;
+pub(super) const WOWLAN_KEK_KCK_MATERIAL: u8 = 0xe4;
 pub(super) const D0I3_END_CMD: u8 = 0xed;
 /// `PROT_OFFLOAD_GROUP` notifications (`fw/api/offload.h`).
 pub(super) const PROT_OFFLOAD_GROUP: u8 = 0xb;
@@ -52,6 +55,7 @@ pub(super) mod filter {
     pub const PATTERN_MATCH: u32 = 1 << 1;
     pub const BEACON_MISS: u32 = 1 << 2;
     pub const LINK_CHANGE: u32 = 1 << 3;
+    pub const GTK_REKEY_FAIL: u32 = 1 << 4;
 }
 /// `enum iwl_wowlan_flags`.
 mod flags {
@@ -87,6 +91,11 @@ pub(super) struct D3Api {
     /// `IWL_UCODE_TLV_CAPA_OFFLOAD_BTM_SUPPORT`: Linux sets
     /// `IWL_D3_PROTO_OFFLOAD_BTM` whenever firmware advertises it.
     pub btm: bool,
+    /// WOWLAN_KEK_KCK_MATERIAL v4 (`iwl_wowlan_kek_kck_material_cmd_v4`):
+    /// GTK rekey offload. Linux also sends v2/v3; NARF admits only the
+    /// version every installed API77 image advertises. Version >= 3 is
+    /// Linux's `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK` condition.
+    pub rekey: bool,
 }
 
 impl D3Api {
@@ -139,21 +148,23 @@ impl D3Api {
         }
         Ok(Self {
             btm: api.has_capability(CAPA_OFFLOAD_BTM_SUPPORT),
+            rekey: exact(WOWLAN_KEK_KCK_MATERIAL, 4),
         })
     }
 }
 
 /// `mvm/mac80211.c::iwl_mvm_mac_setup_register` limits, narrowed to the
-/// triggers whose complete NARF path exists: disconnect, magic packet and
-/// bitmask patterns. Linux's `max_pkt_offset` stays zero. GTK rekey offload
-/// (`WOWLAN_KEK_KCK_MATERIAL`), EAP/4-way/RF-kill triggers and NET_DETECT are
-/// not advertised.
-pub(super) const fn support() -> WowlanSupport {
+/// triggers whose complete NARF path exists: disconnect, magic packet,
+/// bitmask patterns and, with KEK/KCK v4, GTK rekey offload
+/// (`WIPHY_WOWLAN_SUPPORTS_GTK_REKEY`) and its failure trigger. Linux's
+/// `max_pkt_offset` stays zero. The EAP-identity, 4-way and RF-kill triggers
+/// have no field in the shared WoWLAN contract and stay unadvertised.
+pub(super) const fn support(api: &D3Api) -> WowlanSupport {
     WowlanSupport {
         disconnect: true,
         magic_packet: true,
-        gtk_rekey: false,
-        gtk_rekey_failure: false,
+        gtk_rekey: api.rekey,
+        gtk_rekey_failure: api.rekey,
         max_patterns: MAX_PATTERNS as u8,
         min_pattern_len: MIN_PATTERN_LEN as u8,
         max_pattern_len: MAX_PATTERN_LEN as u16,
@@ -175,14 +186,18 @@ pub(super) struct Pattern {
 pub(super) struct Wake {
     pub disconnect: bool,
     pub magic_packet: bool,
+    pub gtk_rekey_failure: bool,
     pub patterns: Vec<Pattern>,
+    /// An external supplicant's `set_rekey_data` material for the current
+    /// BSS; the in-driver supplicant supplies its own PTK instead.
+    pub rekey: Option<alloc::boxed::Box<RekeyMaterial>>,
 }
 
 impl Wake {
     /// Re-validate a shared configuration against [`support`]; nl80211
     /// already applied the same limits, but the driver never trusts them.
-    pub(super) fn from_config(config: &WowlanConfig) -> Result<Self, &'static str> {
-        if config.gtk_rekey_failure || config.net_detect.is_some() {
+    pub(super) fn from_config(config: &WowlanConfig, api: &D3Api) -> Result<Self, &'static str> {
+        if config.gtk_rekey_failure && !api.rekey || config.net_detect.is_some() {
             return Err("MVM WoWLAN trigger not advertised");
         }
         if config.patterns.len() > MAX_PATTERNS {
@@ -202,13 +217,19 @@ impl Wake {
                 bytes: pattern.pattern.clone(),
             });
         }
-        if !config.disconnect && !config.magic_packet && patterns.is_empty() {
+        if !config.disconnect
+            && !config.magic_packet
+            && !config.gtk_rekey_failure
+            && patterns.is_empty()
+        {
             return Err("MVM WoWLAN configuration has no trigger");
         }
         Ok(Self {
             disconnect: config.disconnect,
             magic_packet: config.magic_packet,
+            gtk_rekey_failure: config.gtk_rekey_failure,
             patterns,
+            rekey: None,
         })
     }
 
@@ -220,6 +241,9 @@ impl Wake {
         }
         if self.magic_packet {
             value |= filter::MAGIC_PACKET;
+        }
+        if self.gtk_rekey_failure {
+            value |= filter::GTK_REKEY_FAIL;
         }
         if !self.patterns.is_empty() {
             value |= filter::PATTERN_MATCH;
@@ -337,6 +361,95 @@ pub(super) fn proto_offload_v4(sta_id: u8, api: &D3Api) -> Vec<u8> {
     bytes
 }
 
+/// `mvmvif->rekey_data` (`iwl_mvm_set_rekey_data`) plus the installed key
+/// ciphers `iwl_mvm_wowlan_gtk_type_iter` reports: everything
+/// WOWLAN_KEK_KCK_MATERIAL carries. Never printed; zeroized on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RekeyMaterial {
+    kck: Zeroizing<[u8; 32]>,
+    kck_len: u8,
+    kek: Zeroizing<[u8; 32]>,
+    kek_len: u8,
+    /// Last accepted EAPOL-Key replay counter (host order; firmware LE64).
+    pub replay: u64,
+    /// `data->akm & 0xff` (AKM suite type, 0 when unknown).
+    pub akm: u8,
+    /// `STA_KEY_FLG_*` cipher of the installed GTK, IGTK (0: none).
+    pub gtk_cipher: u32,
+    pub igtk_cipher: u32,
+}
+
+impl core::fmt::Debug for RekeyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RekeyMaterial")
+            .field("kck_len", &self.kck_len)
+            .field("kek_len", &self.kek_len)
+            .field("akm", &self.akm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RekeyMaterial {
+    /// KEK 16/32 and KCK 16/24/32 octets (`IWL_K{C,E}K_MAX_SIZE` = 32).
+    pub(super) fn new(kck: &[u8], kek: &[u8], replay: u64, akm: u8) -> Option<Self> {
+        if !matches!(kck.len(), 16 | 24 | 32) || !matches!(kek.len(), 16 | 32) {
+            return None;
+        }
+        let mut material = Self {
+            kck: Zeroizing::new([0; 32]),
+            kck_len: kck.len() as u8,
+            kek: Zeroizing::new([0; 32]),
+            kek_len: kek.len() as u8,
+            replay,
+            akm,
+            gtk_cipher: 0,
+            igtk_cipher: 0,
+        };
+        material.kck[..kck.len()].copy_from_slice(kck);
+        material.kek[..kek.len()].copy_from_slice(kek);
+        Some(material)
+    }
+    /// An external supplicant's `cfg80211_gtk_rekey_data`: the replay
+    /// counter arrives big-endian (`be64_to_cpup`), the AKM as a suite.
+    pub(super) fn from_nl80211(data: &narf_wireless::GtkRekeyMaterial) -> Option<Self> {
+        Self::new(
+            data.kck(),
+            data.kek(),
+            u64::from_be_bytes(data.replay_counter),
+            data.akm.map_or(0, |akm| akm as u8),
+        )
+    }
+}
+
+/// `STA_KEY_FLG_*` for `iwl_mvm_wowlan_gtk_type_iter`: CCMP and AES-CMAC are
+/// CCM (2), GCMP/GCMP-256 and BIP-GMAC-128/256 GCMP (5); others none.
+pub(super) fn key_type_cipher(suite: u8) -> u32 {
+    use narf_wireless::rsn::*;
+    match suite {
+        CIPHER_CCMP_128 | CIPHER_BIP_CMAC_128 | CIPHER_BIP_CMAC_256 => 2,
+        CIPHER_GCMP_128 | CIPHER_GCMP_256 | CIPHER_BIP_GMAC_128 | CIPHER_BIP_GMAC_256 => 5,
+        CIPHER_TKIP => 3,
+        _ => 0,
+    }
+}
+
+/// `struct iwl_wowlan_kek_kck_material_cmd_v4` (KEK_KCK_MATERIAL_API_S_VER_4,
+/// 96 octets): sta_id, kck[32], kek[32], kck_len, kek_len, replay_ctr (LE64),
+/// akm, gtk_cipher, igtk_cipher, bigtk_cipher (no BIGTK: zero).
+pub(super) fn kek_kck_material_v4(sta_id: u8, material: &RekeyMaterial) -> Zeroizing<[u8; 96]> {
+    let mut bytes = Zeroizing::new([0; 96]);
+    put32(&mut bytes[..], 0, u32::from(sta_id));
+    bytes[4..36].copy_from_slice(&material.kck[..]);
+    bytes[36..68].copy_from_slice(&material.kek[..]);
+    put16(&mut bytes[..], 68, u16::from(material.kck_len));
+    put16(&mut bytes[..], 70, u16::from(material.kek_len));
+    put64(&mut bytes[..], 72, material.replay);
+    put32(&mut bytes[..], 80, u32::from(material.akm));
+    put32(&mut bytes[..], 84, material.gtk_cipher);
+    put32(&mut bytes[..], 88, material.igtk_cipher);
+    bytes
+}
+
 /// `struct iwl_d3_manager_config` (D3_MANAGER_CONFIG_CMD_S_VER_4): Linux's
 /// ten-second minimum sleep, no debug wake flags, no host timer.
 pub(super) fn d3_config() -> [u8; 12] {
@@ -381,6 +494,27 @@ pub(super) struct WakeStatus {
     /// GTK RX PN per TID, keyed by AP key index (`mcast_key_id_map`).
     pub gtk_rx: Vec<(u8, [u64; 8])>,
     pub gtks: Vec<ReportedGtk>,
+    /// `iwl_mvm_convert_igtk` of `igtk[0]`.
+    pub igtk: Option<ReportedIgtk>,
+}
+
+/// The IGTK firmware reports (`struct iwl_multicast_key_data`): key index
+/// 4/5 and the IPN converted from its little-endian six octets.
+pub(super) struct ReportedIgtk {
+    pub id: u16,
+    pub len: u8,
+    pub ipn: u64,
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+impl core::fmt::Debug for ReportedIgtk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReportedIgtk")
+            .field("id", &self.id)
+            .field("len", &self.len)
+            .field("key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// `sizeof(struct iwl_wowlan_info_notif_v1)`.
@@ -425,6 +559,24 @@ pub(super) fn parse_info_v1(bytes: &[u8]) -> Result<WakeStatus, &'static str> {
             key,
         });
     }
+    // igtk[0] (`struct iwl_wowlan_igtk_status_v1`): key[32] ipn[6] len flags.
+    let igtk = &bytes[2 * GTK_STATUS_V3..2 * GTK_STATUS_V3 + 40];
+    if igtk[38] != 0 {
+        if usize::from(igtk[38]) > 32 {
+            return Err("MVM WoWLAN reported IGTK length invalid");
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&igtk[..32]);
+        let mut ipn = [0; 8];
+        ipn[..6].copy_from_slice(&igtk[32..38]);
+        status.igtk = Some(ReportedIgtk {
+            // IWL_WOWLAN_IGTK_BIGTK_IDX_MASK + WOWLAN_IGTK_MIN_INDEX.
+            id: u16::from(igtk[39] & 1) + 4,
+            len: igtk[38],
+            ipn: u64::from_le_bytes(ipn),
+            key,
+        });
+    }
     status.replay_counter = get64(bytes, 568);
     status.pattern_number = get16(bytes, 576);
     for (tid, seq) in status.qos_seq.iter_mut().enumerate() {
@@ -459,11 +611,13 @@ pub(super) fn parse_d3_end(bytes: &[u8]) -> Result<bool, &'static str> {
 }
 
 /// `iwl_mvm_setup_connection_keep`: a disconnection wake ends the session.
-/// NARF does not offload GTK rekeying, so a reported rekey is also a reason
-/// to drop the connection instead of installing unseen material.
-pub(super) fn keeps_connection(status: &WakeStatus) -> bool {
+/// A reported GTK rekey is installed only when this suspend handed firmware
+/// KEK/KCK material (`rekey_offloaded`); otherwise firmware could not have
+/// rekeyed and the report fails closed. A firmware error (Linux
+/// `iwl_mvm_check_rt_status`) also restarts.
+pub(super) fn keeps_connection(status: &WakeStatus, rekey_offloaded: bool) -> bool {
     status.reasons & (reason::MISSED_BEACON | reason::DEAUTH | reason::UCODE_ERROR) == 0
-        && status.gtk_rekeys == 0
+        && (status.gtk_rekeys == 0 || rekey_offloaded)
 }
 
 /// cfg80211 `struct cfg80211_wowlan_wakeup` subset this driver reports
@@ -495,7 +649,8 @@ pub(super) fn report(status: &WakeStatus, packet: Vec<u8>) -> WakeReport {
         non_wireless: false,
         magic_packet: reasons & reason::MAGIC_PACKET != 0,
         pattern_index: (reasons & reason::PATTERN != 0).then_some(status.pattern_number),
-        disconnect: reasons & (reason::MISSED_BEACON | reason::DEAUTH) != 0,
+        disconnect: reasons & (reason::MISSED_BEACON | reason::DEAUTH | reason::GTK_REKEY_FAILURE)
+            != 0,
         gtk_rekey_failure: reasons & reason::GTK_REKEY_FAILURE != 0,
         rfkill_release: reasons & reason::RFKILL_DEASSERTED != 0,
         eap_identity_request: reasons & reason::EAPOL_REQUEST != 0,

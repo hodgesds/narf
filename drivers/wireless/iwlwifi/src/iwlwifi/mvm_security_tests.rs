@@ -286,6 +286,10 @@ impl Device {
     pub(in crate::iwlwifi) fn holding(&self) -> bool {
         !self.held.is_empty()
     }
+    /// The authenticator's KCK and KEK of the current PTK.
+    pub(in crate::iwlwifi) fn kck_kek(&self) -> Option<(&[u8], &[u8])> {
+        self.ptk.as_ref().map(|ptk| (&ptk.kck[..], &ptk.kek[..]))
+    }
     pub(in crate::iwlwifi) fn new(api: u8) -> Result<Self, &'static str> {
         let plan = NetworkPlan {
             station: OWN,

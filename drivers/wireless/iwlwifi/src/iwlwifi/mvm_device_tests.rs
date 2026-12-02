@@ -910,6 +910,7 @@ impl Actor {
                 }
                 // WoWLAN/D3 (`mvm_d3`): exact API77 extents only.
                 (1, 0xe2) if b.len() == 200 => vec![],
+                (1, 0xe4) if b.len() == 96 => vec![],
                 (1, 0xe1) if b.len() == 28 => vec![],
                 (1, 0xe0) if b.len() >= 4 && b.len() == 4 + usize::from(b[0]) * 152 => vec![],
                 (1, 0xd4) if b.len() == 428 => vec![],

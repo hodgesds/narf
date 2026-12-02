@@ -122,6 +122,7 @@ enum Call {
     Tx([u8; 6], u16, Vec<u8>, bool),
     Ps(bool),
     Rekey([u8; 8], Option<u32>),
+    RekeyExt(usize, usize),
     Disassociate,
 }
 
@@ -131,6 +132,7 @@ struct ExtStub {
     connected: AtomicBool,
     disconnect_ready: AtomicBool,
     calls: IrqSafeSpinLock<Vec<Call>>,
+    ext_kek_kck: AtomicBool,
 }
 
 impl Interface for ExtStub {
@@ -177,6 +179,23 @@ impl crate::WirelessNetIface for ExtStub {
         self.calls
             .lock()
             .push(Call::Rekey(data.replay_counter, data.akm));
+        Ok(())
+    }
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.ext_kek_kck.load(Ordering::SeqCst)
+    }
+    fn set_gtk_rekey_material(&self, data: crate::GtkRekeyMaterial) -> Result<(), i32> {
+        if data.kek().len() == 16 && data.kck().len() == 16 {
+            return self.set_gtk_rekey_data(crate::GtkRekeyData {
+                kek: data.kek().try_into().unwrap(),
+                kck: data.kck().try_into().unwrap(),
+                replay_counter: data.replay_counter,
+                akm: data.akm,
+            });
+        }
+        self.calls
+            .lock()
+            .push(Call::RekeyExt(data.kek().len(), data.kck().len()));
         Ok(())
     }
     fn get_wireless_info(&self) -> crate::WirelessIfaceInfo {
@@ -345,6 +364,7 @@ fn ext_stub() -> Arc<ExtStub> {
         connected: AtomicBool::new(false),
         disconnect_ready: AtomicBool::new(true),
         calls: IrqSafeSpinLock::new(Vec::new()),
+        ext_kek_kck: AtomicBool::new(false),
     })
 }
 
@@ -436,6 +456,28 @@ fn smoke_nl80211_gtk_rekey_offload() -> TestResult {
         || run(&request(true, &[0; 7])) != Err(station::ERANGE)
     {
         return TestResult::Fail("SET_REKEY_OFFLOAD nested validation");
+    }
+    // WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK: 32-octet KEK / 24-octet KCK only when
+    // the driver advertises it; a 32-octet KCK needs EXT_KCK_32 (never set).
+    let ext = |kek_len: usize, kck_len: usize| {
+        let mut nested = Vec::new();
+        push_attr(&mut nested, 1, &alloc::vec![0x11; kek_len]);
+        push_attr(&mut nested, 2, &alloc::vec![0x22; kck_len]);
+        push_attr(&mut nested, 3, &replay);
+        let mut outer = base(&r);
+        push_attr(&mut outer, 122 | NLA_F_NESTED, &nested);
+        outer
+    };
+    r.stub.calls.lock().clear();
+    if run(&ext(32, 24)) != Err(station::ERANGE) || run(&ext(16, 24)) != Err(station::ERANGE) {
+        return TestResult::Fail("SET_REKEY_OFFLOAD admitted extended material unadvertised");
+    }
+    r.stub.ext_kek_kck.store(true, Ordering::SeqCst);
+    if run(&ext(32, 24)).is_err()
+        || run(&ext(16, 32)) != Err(station::ERANGE)
+        || *r.stub.calls.lock() != [Call::RekeyExt(32, 24)]
+    {
+        return TestResult::Fail("SET_REKEY_OFFLOAD extended KEK/KCK not passed through");
     }
     TestResult::Pass
 }

@@ -5295,10 +5295,10 @@ only for non-unified images. API89 (WOWLAN_INFO v3), Sc/Bz (Linux
 **Advertisement and configuration.** `WirelessNetIface::wowlan_support`
 returns `mvm_d3::support()` only for that admitted owner: disconnect, magic
 packet and up to 20 bitmask patterns of 16..128 bytes at offset 0
-(`mvm/mac80211.c`, `IWL_WOWLAN_*`). GTK-rekey offload
-(`WOWLAN_KEK_KCK_MATERIAL`), the GTK-failure/EAP/4-way/RF-kill triggers and
-net-detect are not advertised; nl80211 refuses them and `set_wowlan`
-re-validates every configuration before retaining it.
+(`mvm/mac80211.c`, `IWL_WOWLAN_*`), plus GTK-rekey offload and the
+GTK-failure trigger (§3.120). The EAP/4-way/RF-kill triggers have no field
+in the shared contract and stay unadvertised; nl80211 refuses them and
+`set_wowlan` re-validates every configuration before retaining it.
 
 **Suspend (`__iwl_mvm_suspend`).** `mvm_device.rs::system_suspend` with a
 retained configuration and an open controlled port runs the retained
@@ -5331,8 +5331,8 @@ for `WOWLAN_INFO`, the wake packet when a packet reason is set, and
 `D3_END`. The report follows `iwl_mvm_report_wakeup_reasons` and is
 retained as `Device::wowlan_wakeup` (`mvm_d3::WakeReport`). The connection
 is kept only without `IWL_D0I3_RESET_REQUIRE`, missed-beacon/deauth/ucode
-error reasons or a reported GTK rekey (NARF does not offload rekeying), for
-the expected station id. Keeping raises host PTK/GTK replay floors to the
+error reasons or a GTK rekey firmware could not have performed (no KEK/KCK
+handed, §3.120), for the expected station id. Keeping raises host PTK/GTK replay floors to the
 firmware's counters (never lowers them), continues QoS sequence numbers
 after firmware's last-used values and advances the drained TID0 queue by
 the frames firmware sent (`iwl_trans_set_q_ptrs`, relative because the host
@@ -6579,6 +6579,65 @@ chains and PHY capabilities at registration); TX power insertion
 TX_CMD_FLG_WRITE_TX_POWER for TPC action frames); the user TX power level on
 the AP/GO link power (§3.85 gap). Test (unexecuted):
 `drivers/wireless/iwlwifi/rts` `smoke_iwl_device_rts_threshold_retained`.
+
+### 3.120 Gen2 GTK rekey offload in D3 (B25)
+
+**Linux source.** `mvm/d3.c::{iwl_mvm_set_rekey_data,
+iwl_mvm_wowlan_config_key_params, iwl_mvm_wowlan_gtk_type_iter,
+iwl_mvm_setup_connection_keep, iwl_mvm_gtk_rekey,
+iwl_mvm_d3_igtk_bigtk_rekey_add, iwl_mvm_convert_igtk,
+iwl_mvm_report_wakeup_reasons}`, `mvm/mac80211.c::iwl_mvm_mac_setup_register`
+(`WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`, `WIPHY_WOWLAN_SUPPORTS_GTK_REKEY |
+GTK_REKEY_FAILURE`), mac80211 `key.c::ieee80211_gtk_rekey_add`, nl80211
+`nl80211_set_rekey_data`. Code: `mvm_d3.rs` (wire), `mvm_d3_keys.rs`
+(RSNA handoff/adoption), `mvm_wowlan.rs`, `mvm_device.rs`; shared
+`narf_wireless::GtkRekeyMaterial`, `supports_ext_kek_kck`,
+`set_gtk_rekey_material`.
+
+**Gating and advertisement.** `D3Api::rekey` requires LONG_GROUP
+`WOWLAN_KEK_KCK_MATERIAL` version 4 (every installed API77 image; v2/v3 are
+not implemented). With it the Gen2 device advertises
+`supports_gtk_rekey_offload` (`SET_REKEY_OFFLOAD`), `supports_ext_kek_kck`
+(Linux: version >= 3; nl80211 then admits a 32-octet KEK / 24-octet KCK),
+and WoWLAN `gtk_rekey` + `gtk_rekey_failure`.
+
+**Suspend.** After `WOWLAN_TSC_RSC_PARAM` and before `WOWLAN_CONFIGURATION`
+(Linux order) the owner sends `iwl_wowlan_kek_kck_material_cmd_v4`
+(96 octets: sta_id, KCK/KEK in 32-octet fields with their lengths, replay
+counter LE64, AKM suite type, `STA_KEY_FLG_*` GTK and IGTK ciphers, no
+BIGTK) when material exists (`rekey_data.valid`): the in-driver
+supplicant's own PTK KCK/KEK and last accepted replay counter (what
+wpa_supplicant hands to `SET_REKEY_OFFLOAD`), or for an external
+supplicant the `set_gtk_rekey_material` data, used only for the BSS it was
+set on. An open BSS sends none. `gtk_rekey_failure` sets
+`IWL_WOWLAN_WAKEUP_GTK_REKEY_FAIL`.
+
+**Resume.** `WOWLAN_INFO` v1 GTKs and `igtk[0]` are parsed
+(`iwl_mvm_convert_gtk_v3`/`convert_igtk`, IPN from its LE six octets). When
+KEK/KCK was handed and firmware reports rekeys, the kept connection adopts
+each reported key exactly as `ieee80211_gtk_rekey_add`: cipher and length
+from the key at that index (else any GTK; for an IGTK the other index),
+identical material skipped (-EALREADY), the GTK's host RX floors from
+firmware's per-TID counters for that index, the IGTK into host BIP at its
+IPN. No key command is sent (firmware holds the keys; `iwl_mvm_mac_set_key`
+returns early in D3). The replaced key's ledger entry stays unretired; new
+material already in the retired-key ledger, a missing previous key or
+missing counters fail closed into the §3.29 restart. The in-driver
+session's replay counter rises to firmware's and
+`notify_gtk_rekey` (`cfg80211_gtk_rekey_notify`) reports it. A rekey report
+without handed material restarts. A GTK-failure wake reports
+`disconnect` + `gtk_rekey_failure` and, as in Linux, keeps the association.
+
+**Not covered.** BIGTK (no beacon protection on Gen2), TKIP
+(`WOWLAN_TKIP_PARAM`), KCK_32 (`WIPHY_FLAG_SUPPORTS_EXT_KCK_32` is not set by
+Linux either), the EAP-identity/4-way/RF-kill triggers (no shared-contract
+fields), iwlwifi.ko (no D3, B29). Tests (unexecuted):
+`smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts`,
+`smoke_mvm_gen2_wowlan_rekey_offload_hands_ptk_and_adopts_firmware_gtk`,
+`smoke_mvm_gen2_wowlan_rekey_report_fails_closed_without_offload_or_on_reuse`,
+the updated `smoke_mvm_d3_*` admission/limits/info tests, and in
+narf-wireless `smoke_nl80211_gtk_rekey_offload` (extended lengths).
+
 
 ## 4. References
 

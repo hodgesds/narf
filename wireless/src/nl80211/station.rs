@@ -401,7 +401,13 @@ pub(super) fn set_rekey_offload(
     else {
         return Err(EINVAL);
     };
-    if kek.len() != 16 || kck.len() != 16 || replay_counter.len() != 8 {
+    // NL80211_KEK_LEN / NL80211_KCK_LEN, or the extended lengths with
+    // WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK (no driver sets EXT_KCK_32).
+    let ext = iface.supports_ext_kek_kck();
+    if !(kek.len() == 16 || ext && kek.len() == 32)
+        || !(kck.len() == 16 || ext && kck.len() == 24)
+        || replay_counter.len() != 8
+    {
         return Err(ERANGE);
     }
     let akm = attr(&data, AKM)
@@ -416,12 +422,9 @@ pub(super) fn set_rekey_offload(
     if !iface.supports_gtk_rekey_offload() {
         return Err(EOPNOTSUPP);
     }
-    iface.set_gtk_rekey_data(crate::GtkRekeyData {
-        kek: kek.try_into().unwrap(),
-        kck: kck.try_into().unwrap(),
-        replay_counter: replay_counter.try_into().unwrap(),
-        akm,
-    })?;
+    let material = crate::GtkRekeyMaterial::new(kek, kck, replay_counter.try_into().unwrap(), akm)
+        .ok_or(ERANGE)?;
+    iface.set_gtk_rekey_material(material)?;
     Ok(Vec::new())
 }
 

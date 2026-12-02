@@ -763,6 +763,25 @@ impl Session {
     pub fn complete(&self) -> bool {
         self.complete
     }
+    /// KCK, KEK, last accepted replay counter and AKM suite type of the
+    /// current PTK: the `cfg80211_gtk_rekey_data` wpa_supplicant hands to
+    /// `NL80211_CMD_SET_REKEY_OFFLOAD` after each completed handshake.
+    pub(super) fn rekey_offload(&self) -> Option<(&[u8], &[u8], u64, u8)> {
+        let ptk = self.ptk.as_ref().filter(|_| self.complete)?;
+        let akm = match self.akm {
+            Akm::Wpa2Psk => 2,
+            Akm::Wpa2PskSha256 => 6,
+            Akm::Wpa3Sae => 8,
+            Akm::Wpa3SaeExtKey => 24,
+        };
+        Some((&ptk.kck, &ptk.kek, self.replay, akm))
+    }
+    /// Firmware completed Group Key Handshakes in D3 up to replay counter
+    /// `counter` (`ieee80211_gtk_rekey_notify`): later EAPOL-Key frames must
+    /// exceed it. The counter never moves backwards.
+    pub(super) fn advance_replay(&mut self, counter: u64) {
+        self.replay = self.replay.max(counter);
+    }
     /// PMF is negotiated by the RSNE, independently of the PSK/SAE AKM.
     pub(super) fn with_pmf(mut self, pmf: bool) -> Self {
         self.pmf = pmf;

@@ -27,6 +27,9 @@ pub(in crate::iwlwifi) struct Resumed {
     /// The association and every restored counter remain valid. False
     /// requires the full firmware restart and a disconnected station.
     pub keep: bool,
+    /// Firmware completed GTK rekeys that the host adopted: the replay
+    /// counter `ieee80211_gtk_rekey_notify` reports to userspace.
+    pub rekey_replay: Option<u64>,
 }
 
 impl Owner {
@@ -39,8 +42,10 @@ impl Owner {
 
     /// `wiphy->wowlan` registration: the exact D3 surface plus the 22000
     /// D3 transport this driver implements.
-    pub(in crate::iwlwifi) fn wowlan_capable(&self) -> bool {
-        self.hardware.d3_transport_supported() && self.wowlan_api().is_ok()
+    pub(in crate::iwlwifi) fn wowlan_capable(&self) -> Option<D3Api> {
+        self.wowlan_api()
+            .ok()
+            .filter(|_| self.hardware.d3_transport_supported())
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -142,6 +147,18 @@ impl Owner {
                 .command(0, d3::WOWLAN_TSC_RSC_PARAM, &rsc)
                 .await?;
         }
+        // "configure rekey data only if offloaded rekey is supported".
+        self.security.take_d3_rekey();
+        if let Some(material) = api
+            .rekey
+            .then(|| self.wowlan_rekey_command(wake.rekey.as_deref(), station.sta_id))
+            .flatten()
+        {
+            self.hardware
+                .command(0, d3::WOWLAN_KEK_KCK_MATERIAL, &material[..])
+                .await?;
+            self.set_wowlan_rekey_offloaded();
+        }
         self.hardware
             .command(
                 0,
@@ -211,11 +228,18 @@ impl Owner {
             .await?;
         let reset = d3::parse_d3_end(&end.payload)?;
         let report = d3::report(&status, packet);
+        let offloaded = self.security.take_d3_rekey();
+        let rekeyed = offloaded && status.gtk_rekeys != 0;
         let keep = !reset
-            && d3::keeps_connection(&status)
+            && d3::keeps_connection(&status, offloaded)
             && status.station_id == super::data::STATION
-            && self.wowlan_restore(&status).is_ok();
-        Ok(Resumed { report, keep })
+            && self.wowlan_restore(&status).is_ok()
+            && (!rekeyed || self.wowlan_adopt_rekeys(&status).is_ok());
+        Ok(Resumed {
+            report,
+            keep,
+            rekey_replay: (keep && rekeyed).then_some(status.replay_counter),
+        })
     }
 
     /// `iwl_mvm_query_wakeup_reasons` + `iwl_mvm_d3_update_keys`: replay

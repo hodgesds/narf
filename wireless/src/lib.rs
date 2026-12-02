@@ -1504,6 +1504,29 @@ pub trait WirelessNetIface: Interface {
     fn set_gtk_rekey_data(&self, _data: GtkRekeyData) -> Result<(), i32> {
         Err(EOPNOTSUPP)
     }
+
+    /// `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: `SET_REKEY_OFFLOAD` also admits a
+    /// 32-octet KEK (`NL80211_KEK_EXT_LEN`) and a 24-octet KCK
+    /// (`NL80211_KCK_EXT_LEN`); such material reaches
+    /// `set_gtk_rekey_material` only.
+    fn supports_ext_kek_kck(&self) -> bool {
+        false
+    }
+
+    /// `rdev_set_rekey_data` with the request's own KEK/KCK lengths (the
+    /// nl80211 entry point). The default keeps the 16-octet
+    /// `set_gtk_rekey_data` contract and refuses longer material.
+    fn set_gtk_rekey_material(&self, data: GtkRekeyMaterial) -> Result<(), i32> {
+        let (Ok(kek), Ok(kck)) = (data.kek().try_into(), data.kck().try_into()) else {
+            return Err(34); // ERANGE
+        };
+        self.set_gtk_rekey_data(GtkRekeyData {
+            kek,
+            kck,
+            replay_counter: data.replay_counter,
+            akm: data.akm,
+        })
+    }
     /// `cfg80211_ops.set_pmksa` (NL80211_CMD_SET_PMKSA): add or replace a
     /// cached PMKSA in a FullMAC firmware's PMKID list. mac80211 drivers
     /// keep the default -EOPNOTSUPP; the supplicant owns their cache.
@@ -1853,6 +1876,67 @@ pub struct GtkRekeyData {
     /// ath11k GTK-offload wire command does not carry it, but preserving it
     /// retains the nl80211 contract for drivers with AKM-specific engines.
     pub akm: Option<u32>,
+}
+
+/// `struct cfg80211_gtk_rekey_data` with its KEK/KCK lengths: 16 octets,
+/// or with `supports_ext_kek_kck` a 32-octet KEK and/or a 24-octet KCK
+/// (Suite B / FILS / SHA-384 AKMs). The material is zeroized on drop and
+/// never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GtkRekeyMaterial {
+    kek: [u8; 32],
+    kek_len: u8,
+    kck: [u8; 32],
+    kck_len: u8,
+    /// Big-endian nl80211 replay counter.
+    pub replay_counter: [u8; 8],
+    pub akm: Option<u32>,
+}
+
+impl GtkRekeyMaterial {
+    /// `None` unless the lengths are ones nl80211 can admit (KEK 16/32,
+    /// KCK 16/24).
+    pub fn new(kek: &[u8], kck: &[u8], replay_counter: [u8; 8], akm: Option<u32>) -> Option<Self> {
+        if !matches!(kek.len(), 16 | 32) || !matches!(kck.len(), 16 | 24) {
+            return None;
+        }
+        let mut data = Self {
+            kek: [0; 32],
+            kek_len: kek.len() as u8,
+            kck: [0; 32],
+            kck_len: kck.len() as u8,
+            replay_counter,
+            akm,
+        };
+        data.kek[..kek.len()].copy_from_slice(kek);
+        data.kck[..kck.len()].copy_from_slice(kck);
+        Some(data)
+    }
+    pub fn kek(&self) -> &[u8] {
+        &self.kek[..usize::from(self.kek_len)]
+    }
+    pub fn kck(&self) -> &[u8] {
+        &self.kck[..usize::from(self.kck_len)]
+    }
+}
+
+impl Drop for GtkRekeyMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.kek.zeroize();
+        self.kck.zeroize();
+    }
+}
+
+impl core::fmt::Debug for GtkRekeyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GtkRekeyMaterial")
+            .field("kek_len", &self.kek_len)
+            .field("kck_len", &self.kck_len)
+            .field("replay_counter", &self.replay_counter)
+            .field("akm", &self.akm)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One `struct cfg80211_pmksa` request (NL80211_ATTR_MAC / _PMKID / _SSID).

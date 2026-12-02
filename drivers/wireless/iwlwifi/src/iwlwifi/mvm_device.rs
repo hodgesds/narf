@@ -239,7 +239,10 @@ pub(super) struct Device {
     suspended: AtomicBool,
     /// The retained executable admits the exact API77 D3 surface on a
     /// 22000 transport (`wiphy->wowlan` registration).
-    wowlan_capable: bool,
+    wowlan_capable: Option<super::mvm_d3::D3Api>,
+    /// `iwl_mvm_set_rekey_data` from an external supplicant, bound to the
+    /// BSS it was set for.
+    rekey_data: IrqSafeSpinLock<Option<([u8; 6], Box<super::mvm_d3::RekeyMaterial>)>>,
     /// cfg80211's retained `SET_WOWLAN` configuration.
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
     /// Firmware owns the association in D3 until the resume conversation.
@@ -498,6 +501,7 @@ impl Device {
             terminal: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             wowlan_capable,
+            rekey_data: IrqSafeSpinLock::new(None),
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
@@ -906,12 +910,18 @@ impl Device {
         // configuration: an associated station enters D3; an idle one makes
         // `__iwl_mvm_suspend` return 1 (no net-detect) and falls through to
         // the ordinary quiesce/stop below. A D3 entry failure aborts suspend.
-        let wake = self
-            .wowlan
-            .lock()
-            .as_ref()
-            .and_then(|config| super::mvm_d3::Wake::from_config(config).ok());
-        if let Some(wake) = wake.filter(|_| self.wowlan_capable && self.link_up()) {
+        let wake = self.wowlan_capable.as_ref().and_then(|api| {
+            let config = self.wowlan.lock();
+            let mut wake = super::mvm_d3::Wake::from_config(config.as_ref()?, api).ok()?;
+            wake.rekey = self
+                .rekey_data
+                .lock()
+                .as_ref()
+                .filter(|(bssid, _)| Some(*bssid) == self.connected_bssid())
+                .map(|(_, material)| material.clone());
+            Some(wake)
+        });
+        if let Some(wake) = wake.filter(|_| self.link_up()) {
             let reply = self.begin(Operation::WowlanSuspend(wake))?;
             self.wait(reply).await?;
             if !self.wowlan_d3.load(Ordering::Acquire) {
@@ -947,6 +957,15 @@ impl Device {
                 Ok(Outcome::Wowlan(resumed)) => {
                     let keep = resumed.keep;
                     *self.wowlan_wakeup.lock() = Some(resumed.report);
+                    // ieee80211_gtk_rekey_notify -> cfg80211_gtk_rekey_notify.
+                    if let Some((replay, bssid)) = resumed.rekey_replay.zip(self.connected_bssid())
+                    {
+                        narf_wireless::nl80211::notify_gtk_rekey(
+                            self.name(),
+                            bssid,
+                            replay.to_be_bytes(),
+                        );
+                    }
                     keep
                 }
                 _ => {
@@ -2321,7 +2340,26 @@ impl WirelessNetIface for Device {
         .await
     }
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
-        self.wowlan_capable.then(super::mvm_d3::support)
+        self.wowlan_capable.as_ref().map(super::mvm_d3::support)
+    }
+    /// `.set_rekey_data`, once WOWLAN_KEK_KCK_MATERIAL v4 is admitted.
+    fn supports_gtk_rekey_offload(&self) -> bool {
+        self.wowlan_capable.is_some_and(|api| api.rekey)
+    }
+    /// `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: KEK/KCK command version >= 3.
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.supports_gtk_rekey_offload()
+    }
+    fn set_gtk_rekey_material(&self, data: narf_wireless::GtkRekeyMaterial) -> Result<(), i32> {
+        let bssid = self
+            .connected_bssid()
+            .filter(|_| self.supports_gtk_rekey_offload());
+        let material = super::mvm_d3::RekeyMaterial::from_nl80211(&data);
+        let (Some(bssid), Some(material)) = (bssid, material) else {
+            return Err(narf_wireless::EOPNOTSUPP);
+        };
+        *self.rekey_data.lock() = Some((bssid, Box::new(material)));
+        Ok(())
     }
     /// mvm sets `SUPPORTS_PS` + `SUPPORTS_DYNAMIC_PS` and
     /// `WIPHY_FLAG_PS_ON_BY_DEFAULT` outside the CAM power scheme.
@@ -2365,11 +2403,11 @@ impl WirelessNetIface for Device {
         Ok(())
     }
     fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
-        if !self.wowlan_capable {
+        let Some(api) = self.wowlan_capable else {
             return Err(narf_wireless::EOPNOTSUPP);
-        }
+        };
         if let Some(config) = &config {
-            super::mvm_d3::Wake::from_config(config).map_err(|_| 22)?; // EINVAL, like nl80211 parse_wowlan
+            super::mvm_d3::Wake::from_config(config, &api).map_err(|_| 22)?; // EINVAL, like nl80211 parse_wowlan
         }
         *self.wowlan.lock() = config;
         Ok(())

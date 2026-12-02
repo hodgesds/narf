@@ -812,6 +812,11 @@ only on an associated, administratively-up interface; the driver retains it
 until its low-power lifecycle enables firmware offload. After firmware
 rekeying, `notify_gtk_rekey` multicasts the same command with only the AP MAC
 and nested `REKEY_DATA_REPLAY_CTR`, matching `cfg80211_gtk_rekey_notify`.
+`supports_ext_kek_kck()` is `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: nl80211 then
+also admits a 32-octet KEK and a 24-octet KCK. nl80211 always calls
+`set_gtk_rekey_material(GtkRekeyMaterial)` (KEK 16/32, KCK 16/24, zeroized on
+drop, never printed); its default converts 16-octet material to
+`set_gtk_rekey_data` and refuses longer material with -ERANGE.
 
 `ScanRequest::frequencies_mhz`, `BssInfo::frequency_mhz`,
 `AssociateRequest::frequency_mhz` and the userspace-SME
@@ -1863,8 +1868,9 @@ userspace over AUTHENTICATE as on Linux. The external mode is:
   a default-management IGTK additionally calls
   `WirelessNetIface::set_default_mgmt_key` so an AP selects the BIP transmit
   key. `KEY_MODE = SET_TX` is -EINVAL (no Extended Key ID).
-- **GTK low-power rekey.** `SET_REKEY_OFFLOAD` takes nested KEK (16 bytes),
-  KCK (16 bytes), replay counter (8 bytes) and optional AKM exactly as
+- **GTK low-power rekey.** `SET_REKEY_OFFLOAD` takes nested KEK (16 bytes,
+  or 32 with `supports_ext_kek_kck`), KCK (16 bytes, or 24 with
+  `supports_ext_kek_kck`), replay counter (8 bytes) and optional AKM exactly as
   `nl80211_set_rekey_data` does; missing required material is -EINVAL and a
   wrong fixed length is -ERANGE. It requires an up, connected station and a
   driver that advertises the command, otherwise -ENETDOWN, -ENOTCONN or

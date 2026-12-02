@@ -141,6 +141,8 @@ pub(super) struct Context {
     new_rx_api: bool,
     /// Station identity whose radio-scoped ledger this owner adopted.
     ledger: Option<[u8; 6]>,
+    /// WOWLAN_KEK_KCK_MATERIAL was sent for the current D3 (mvm_d3_keys.rs).
+    d3_rekey: bool,
 }
 
 /// Radio-scoped retired-key ledgers, keyed by station MAC. A native owner
@@ -207,6 +209,7 @@ impl Context {
             mic_keys: api.api_changes[0] & (1 << 29) != 0,
             new_rx_api: api.has_capability(68),
             ledger: None,
+            d3_rekey: false,
         }
     }
     pub(super) fn ready(&self) -> bool {
@@ -1370,6 +1373,8 @@ fn key_digest(key: &[u8]) -> [u8; 32] {
     hash.finalize()
 }
 
+#[path = "mvm_d3_keys.rs"]
+mod d3_keys;
 #[path = "mvm_external.rs"]
 mod external;
 #[cfg(any(test, feature = "kernel-test"))]
