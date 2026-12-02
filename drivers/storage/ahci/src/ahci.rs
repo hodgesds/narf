@@ -4591,22 +4591,34 @@ fn try_setup_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, mmio_base: 
 // and forward order on resume; AHCI registers once under the name
 // "ahci" (registration is idempotent on the name).
 
-/// Suspend every installed controller. A controller whose disks
-/// cannot be flushed + idled reports `Busy`, which aborts the
-/// system suspend — the machine stays awake rather than powering
-/// down over an unflushed write cache (PR #966's NVMe contract).
+/// Suspend every installed controller. A disk whose write cache
+/// cannot be flushed reports `Busy`, which aborts the system suspend:
+/// the machine stays awake rather than powering down over an
+/// unflushed write cache (PR #966's NVMe contract).
+///
+/// Linux suspends each disk (`sd_suspend_system` ->
+/// `sd_suspend_common`) before its host, children first, and
+/// `dpm_suspend` stops at the first failure. `sd_suspend_common`
+/// returns `sd_sync_cache`'s error before `sd_start_stop_device`, so
+/// the failing disk is left running, and `dpm_resume` then resumes the
+/// devices that did suspend (`power.is_suspended`), never the failed
+/// one. One registration covers every controller here, so the
+/// handler does that resume itself: controllers are suspended in
+/// reverse probe order, and on a failure the controller it stopped in
+/// (whose earlier disks were idled) and every controller it suspended
+/// before it are re-initialised in probe order, through the resume
+/// path, before it reports `Busy`.
 fn ahci_suspend_all() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    let mut failed = false;
-    for ctrl in controllers() {
-        if ahci_suspend_controller(ctrl).is_err() {
-            failed = true;
+    let ctrls = controllers();
+    for (i, ctrl) in ctrls.iter().enumerate().rev() {
+        if let Err(error) = ahci_suspend_controller(ctrl) {
+            for done in &ctrls[i..] {
+                let _ = ahci_resume_controller(done);
+            }
+            return Err(error);
         }
     }
-    if failed {
-        Err(narf_power::device_pm::DeviceSuspendError::Busy)
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 fn ahci_suspend_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
@@ -4617,20 +4629,22 @@ fn ahci_suspend_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Dev
     // proceed); everything later fails fast with DeviceRemoved.
     ctrl.suspended.store(true, Ordering::Release);
     let _gate = ReqGate::acquire(&ctrl.req_gate);
-    let mut result = Ok(());
     for disk in ctrl.disks() {
-        // Drain the volatile write cache BEFORE idling the port.
+        // Drain the volatile write cache BEFORE idling the port
+        // (`sd_sync_cache`, then `sd_start_stop_device`). A failed
+        // flush fails the disk's suspend with the port left running,
+        // and `dpm_suspend` goes no further.
         if let Some(ext) = flush_ext_choice(&disk.features) {
             // SAFETY: the request gate is held; the port carries a
             // published disk.
             if unsafe { ctrl.flush_cache(disk.port, ext) }.is_err() {
-                result = Err(DeviceSuspendError::Busy);
+                return Err(DeviceSuspendError::Busy);
             }
         }
         // SAFETY: same ownership.
         let _ = unsafe { ctrl.port_idle(disk.port) };
     }
-    result
+    Ok(())
 }
 
 /// Resume every installed controller. A controller whose disks do
