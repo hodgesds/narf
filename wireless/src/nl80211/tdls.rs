@@ -190,7 +190,9 @@ pub(super) fn new_station(
     let _admin = authority(&context, iface.as_ref())?;
     station::netdev_up(iface.as_ref())?;
     let mac = mac_attr(&attrs, 6)?.ok_or(EINVAL)?;
-    if attr(&attrs, 18).is_none() || attr(&attrs, 19).is_none_or(|rates| rates.is_empty()) {
+    // SUPPORTED_RATES may be empty (NLA_BINARY with only a maximum):
+    // wpa_supplicant's dummy TDLS entry carries none yet.
+    if attr(&attrs, 18).is_none() || attr(&attrs, 19).is_none() {
         return Err(EINVAL);
     }
     let aid = match (u16_attr(&attrs, 181)?, u16_attr(&attrs, 16)?) {
