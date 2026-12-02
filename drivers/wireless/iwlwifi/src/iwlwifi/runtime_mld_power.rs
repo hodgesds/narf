@@ -162,4 +162,82 @@ impl Hardware {
         self.platform_power.phase = Phase::Ready;
         Ok(())
     }
+
+    /// Gen2 (AX200/AX201) `mvm/` reads: `iwl_mvm_get_bios_tables` at
+    /// op-mode start. Returns the POWER_TABLE flags Linux derives from them
+    /// (`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` for a valid ECKV clock).
+    pub(in crate::iwlwifi) fn gen2_bios_acquire(&mut self) -> u16 {
+        let profile = super::super::bios::Profile {
+            ax210: false,
+            mld: false,
+            bz: false,
+            ..self.bios_profile()
+        };
+        #[cfg(any(test, feature = "kernel-test"))]
+        let input = if model::is_model(self) {
+            Inputs::unavailable(super::super::mld_power::InputStatus::Unavailable)
+        } else {
+            super::super::mld_platform::read_for(self.device, &self.cap, profile)
+        };
+        #[cfg(not(any(test, feature = "kernel-test")))]
+        let input = super::super::mld_platform::read_for(self.device, &self.cap, profile);
+        let flags = if input.extra.eckv.is_some_and(|value| value != 0) {
+            1 << 12
+        } else {
+            0
+        };
+        self.platform_power.inputs = Some(input);
+        flags
+    }
+    /// Publish one `iwl_mvm_up` BIOS stage from the tables read by
+    /// [`Self::gen2_bios_acquire`]: LARI after SoC configuration, then
+    /// PPAG, SAR, geographic SAR, SGOM and TAS after device power. Linux
+    /// sends these without examining the response payload.
+    pub(in crate::iwlwifi) async fn gen2_bios_publish(
+        &mut self,
+        stage: Gen2Bios,
+    ) -> Result<(), &'static str> {
+        let input = self
+            .platform_power
+            .inputs
+            .take()
+            .ok_or("Gen2 BIOS tables were not acquired")?;
+        let rf_type = self.rf_type();
+        let commands = {
+            let version = |id: (u8, u8)| self.command_version(id.0, id.1);
+            let bios_revision = |source: u8, id: (u8, u8), default: u8| {
+                self.bios_revision(source, id.0, id.1, default)
+            };
+            let cx = super::super::bios_cmd::Context {
+                facts: self.platform_facts,
+                version: &version,
+                bios_revision: &bios_revision,
+                rf_type,
+                ax210: false,
+            };
+            match stage {
+                Gen2Bios::Lari => Ok(super::super::bios_cmd::lari(&input, &cx, false)),
+                Gen2Bios::Power => super::super::bios_cmd::power(&input, &cx, false),
+            }
+        };
+        self.platform_power.inputs = Some(input);
+        for command in commands? {
+            let receipt = self
+                .command(command.id.0, command.id.1, &command.body)
+                .await?;
+            self.platform_power.receipts.push((
+                command.id.0,
+                command.id.1,
+                receipt.header.sequence,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The two `iwl_mvm_up` points where Linux publishes BIOS commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::iwlwifi) enum Gen2Bios {
+    Lari,
+    Power,
 }

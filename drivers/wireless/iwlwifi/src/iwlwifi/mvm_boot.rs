@@ -146,6 +146,8 @@ impl Owner {
         let nvm = Nvm::parse(4, &packet.payload)?;
         self.scan.nvm_lar = u32::from_le_bytes(packet.payload[20..24].try_into().unwrap()) != 0;
         let defaults = configuration(self.profile);
+        // mvm/ops.c reads the BIOS tables before iwl_mvm_up publishes them.
+        let power_flags = self.hardware.gen2_bios_acquire();
         self.hardware
             .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
             .await?;
@@ -153,10 +155,15 @@ impl Owner {
             .command(1, 0x9b, &defaults.coexistence)
             .await?;
         self.hardware.command(2, 1, &defaults.soc).await?;
+        // mvm/fw.c::iwl_mvm_lari_cfg follows SoC latency configuration.
+        self.hardware
+            .gen2_bios_publish(super::runtime::Gen2Bios::Lari)
+            .await?;
         // Context-v1 owns fallback0. Additional physical RFH rings/RSS
         // require their exact reported v1 contracts and retained receipts.
         self.hardware.prepare_receive_queues().await?;
-        // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT).
+        // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT), with
+        // ECKV's DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK from the BIOS read.
         self.hardware
             .command(
                 1,
@@ -167,9 +174,15 @@ impl Owner {
                     false,
                     false,
                     6,
-                    false,
+                    power_flags & (1 << 12) != 0,
                 ),
             )
+            .await?;
+        // iwl_mvm_up: PPAG, SAR, geographic SAR, SGOM and TAS from BIOS.
+        // The signed §3.11 qualification still governs transmit admission
+        // and its later SET_CHAINS replaces this BIOS SAR table.
+        self.hardware
+            .gen2_bios_publish(super::runtime::Gen2Bios::Power)
             .await?;
         // DQA/LAR and the idle station MAC are owned by the scan preparation
         // transaction. SCAN_CFG is sent there after those prerequisites.

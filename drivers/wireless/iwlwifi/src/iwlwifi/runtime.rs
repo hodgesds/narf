@@ -2426,6 +2426,7 @@ mod platform_power;
 #[cfg(feature = "module")]
 #[path = "module/platform_power.rs"]
 mod platform_power;
+pub(in crate::iwlwifi) use platform_power::Gen2Bios;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "runtime_stop_tests.rs"]

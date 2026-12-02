@@ -45,4 +45,23 @@ impl Hardware {
         self.platform_power.phase = Phase::Ready;
         Ok(())
     }
+
+    /// No KABI reaches the platform's ACPI/UEFI tables: no POWER_TABLE
+    /// flag is derived and no BIOS command is published (`bios.rs` built in).
+    pub(in crate::iwlwifi) fn gen2_bios_acquire(&mut self) -> u16 {
+        0
+    }
+    pub(in crate::iwlwifi) async fn gen2_bios_publish(
+        &mut self,
+        _stage: Gen2Bios,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+/// The two `iwl_mvm_up` points where Linux publishes BIOS commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::iwlwifi) enum Gen2Bios {
+    Lari,
+    Power,
 }

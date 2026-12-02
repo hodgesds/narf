@@ -5517,6 +5517,25 @@ puncturing applied to channel admission; profile selection beyond 1/1; the
 module build, which has no KABI for ACPI objects, `_DSM` or GetVariable.
 Tests are RAM BIOS scripts only (`drivers/wireless/iwlwifi/bios`).
 
+### 3.101 Gen2 BIOS command publication (user review)
+
+Linux `mvm/ops.c` (`iwl_mvm_get_bios_tables`) and `mvm/fw.c::iwl_mvm_up`.
+The AX200/AX201 boot owner (`mvm_boot::Owner::configure`) acquires the
+§3.100 tables with `mvm/` semantics before its first command, publishes
+LARI_CONFIG_EXTENSION/LARI_CONFIG_CHANGE after SOC_CONFIGURATION, sets
+`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` in POWER_TABLE when ECKV reports a
+valid external clock, and publishes PPAG, REDUCE_TX_POWER profile 1/1,
+PER_CHAIN_LIMIT_OFFSET, SAR_OFFSET_MAPPING_TABLE and TAS_CONFIG after
+device power. Linux sends these without reading a response payload; any
+transport failure fails boot. Without BIOS data nothing extra is sent.
+
+The §3.11 signed qualification is unchanged: Gen2 transmit admission still
+requires it, and its later SET_CHAINS replaces the BIOS SAR table Linux
+would keep in force. Making BIOS tables authoritative on Gen2 (Linux
+behaviour) requires retiring that gate for every Gen2 emission program and
+is flagged for user review. LED sync, UATS (AX210+ only) and RFI from
+`iwl_mvm_up` are outside this step.
+
 
 ## 4. References
 
