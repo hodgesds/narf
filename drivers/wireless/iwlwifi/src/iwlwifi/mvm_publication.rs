@@ -40,6 +40,35 @@ pub(super) enum Power {
     Station(PowerFence),
     #[cfg(feature = "builtin")]
     Ap(Ap),
+    /// An IBSS publication (mvm_ibss_device.rs): no station power owner.
+    #[cfg(feature = "builtin")]
+    Ibss(Ibss),
+}
+/// The API77 IBSS owner's data authority: the device source, the IBSS
+/// receive generation and the bound emission program (its signed host
+/// policy, firmware MCC and acknowledged role power).
+#[cfg(feature = "builtin")]
+pub(super) struct Ibss {
+    source: super::runtime::source::Fence,
+    receive: super::runtime::rx_epoch::Publication,
+    policy: super::mld_policy::Fence,
+}
+#[cfg(feature = "builtin")]
+impl Ibss {
+    pub(super) fn new(
+        source: super::runtime::source::Fence,
+        receive: super::runtime::rx_epoch::Publication,
+        policy: super::mld_policy::Fence,
+    ) -> Self {
+        Self {
+            source,
+            receive,
+            policy,
+        }
+    }
+    pub(super) fn same_epoch(&self, receive: &super::runtime::rx_epoch::Publication) -> bool {
+        self.receive.same_epoch(receive)
+    }
 }
 #[cfg(feature = "builtin")]
 pub(super) struct Ap(alloc::vec::Vec<ApProof>);
@@ -95,6 +124,13 @@ impl Power {
                 }
                 operation()
             }),
+            #[cfg(feature = "builtin")]
+            Self::Ibss(ibss) => ibss.source.invoke(|| {
+                if !ibss.receive.current() {
+                    return Err("MVM IBSS receive epoch retired");
+                }
+                ibss.policy.invoke(operation)
+            }),
         }
     }
 }
@@ -105,6 +141,8 @@ impl Publication {
                 Power::Station(_) => true,
                 #[cfg(feature = "builtin")]
                 Power::Ap(ap) => ap.current(),
+                #[cfg(feature = "builtin")]
+                Power::Ibss(ibss) => ibss.receive.current(),
             }
     }
     pub(super) fn invoke<T>(

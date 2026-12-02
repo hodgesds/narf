@@ -14,6 +14,8 @@ pub enum Phase {
     ApActive,
     PreparingMonitor,
     MonitorActive,
+    PreparingIbss,
+    IbssActive,
     Scanning,
     ReadingSharedMemory,
     PreparingChannel,
@@ -279,11 +281,11 @@ mod tests;
 #[path = "mvm_active_scan.rs"]
 mod active_scan;
 #[cfg(feature = "builtin")]
-#[path = "mvm_scheduled.rs"]
-pub(super) mod scheduled;
-#[cfg(feature = "builtin")]
 #[path = "mvm_net_detect.rs"]
 mod net_detect;
+#[cfg(feature = "builtin")]
+#[path = "mvm_scheduled.rs"]
+pub(super) mod scheduled;
 #[path = "mvm_smem.rs"]
 mod smem;
 pub type SharedMemory = smem::SharedMemory;
@@ -340,6 +342,9 @@ pub(super) use power::Emission as PowerEmission;
 pub(in crate::iwlwifi) use power::TxPowerSource;
 
 #[cfg(feature = "builtin")]
+#[path = "mvm_ibss.rs"]
+mod ibss;
+#[cfg(feature = "builtin")]
 #[path = "mvm_monitor.rs"]
 pub(super) mod monitor;
 
@@ -378,12 +383,12 @@ mod csa_station;
 #[cfg(feature = "builtin")]
 #[path = "mvm_ftm.rs"]
 mod ftm;
+#[path = "mvm_mlme.rs"]
+mod mlme;
 #[path = "mvm_ps.rs"]
 mod ps_station;
 #[path = "mvm_station.rs"]
 mod station;
-#[path = "mvm_mlme.rs"]
-mod mlme;
 #[path = "mvm_stats.rs"]
 mod station_statistics;
 #[path = "mvm_wowlan.rs"]

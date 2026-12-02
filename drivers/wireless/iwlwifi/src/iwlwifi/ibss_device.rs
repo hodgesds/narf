@@ -7,7 +7,7 @@
 //! after inactivity, and a heard IBSS with a later TSF is merged into
 //! (`ieee80211_rx_bss_info`). Open IBSS only: IBSS_RSN, static WEP and
 //! HT/VHT IBSS stay unadvertised.
-use super::super::ibss_session::{Event, Session};
+use super::super::ibss_session::{cached_frame, Event, Session};
 use super::*;
 use narf_wireless::ibss::{self, Bss, Frame as IbssFrame, IbssParams};
 
@@ -20,35 +20,6 @@ enum IbssWork {
 
 fn now_ms() -> u64 {
     narf_time::wall::monotonic_ns() / 1_000_000
-}
-
-/// A scan-cache record as the IBSS selection rules read it.
-fn cached_frame(beacon: &Beacon) -> IbssFrame {
-    let mut rates = Vec::new();
-    let mut wmm = false;
-    let mut ds_channel = None;
-    let mut ies = beacon.information_elements.as_slice();
-    while ies.len() >= 2 && ies.len() >= 2 + usize::from(ies[1]) {
-        let body = &ies[2..2 + usize::from(ies[1])];
-        match ies[0] {
-            1 | 50 => rates.extend_from_slice(body),
-            3 if body.len() == 1 => ds_channel = Some(body[0]),
-            221 if body.len() >= 5 && body[..4] == [0, 0x50, 0xf2, 2] && body[4] <= 1 => wmm = true,
-            _ => {}
-        }
-        ies = &ies[2 + usize::from(ies[1])..];
-    }
-    IbssFrame {
-        source: beacon.bssid,
-        bssid: beacon.bssid,
-        timestamp: 0,
-        beacon_interval: beacon.interval,
-        capability: beacon.capabilities,
-        ssid: beacon.ssid.clone(),
-        rates,
-        wmm,
-        ds_channel,
-    }
 }
 
 impl Device {

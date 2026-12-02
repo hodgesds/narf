@@ -105,6 +105,11 @@ pub(in crate::iwlwifi) enum Emission {
     /// queue (mvm/tx.c `iwl_mvm_tx_skb_non_sta`): host-rate legacy/HT/VHT
     /// frames on the monitor chandef, with the monitor MAC's link power.
     MonitorInject,
+    /// NL80211_IFTYPE_ADHOC legacy20 IBSS (mvm/mld-mac.c
+    /// `iwl_mvm_mld_mac_ctxt_cmd_ibss`): autonomous beacons without TIM,
+    /// multicast and BSSID broadcast stations, up to eight peers on four
+    /// ACs. No AP/GO/monitor program qualifies it, nor it them.
+    Ibss,
 }
 
 /// Emitting-feature bits of a tag5 program.
@@ -168,6 +173,7 @@ impl Emission {
             Emission::P2pGo => 9,
             Emission::P2pClient => 10,
             Emission::MonitorInject => 11,
+            Emission::Ibss => 12,
         }
     }
     /// Feature bits granted by this program (tag3/4 imply their BA bits).
@@ -180,7 +186,8 @@ impl Emission {
             | Emission::P2pDevice
             | Emission::P2pGo
             | Emission::P2pClient
-            | Emission::MonitorInject => 0,
+            | Emission::MonitorInject
+            | Emission::Ibss => 0,
             Emission::Ht20Ba => feature::BA,
             Emission::Ht20NestedBa => feature::BA | feature::NESTED_BA,
             Emission::Features(bits) => bits,
@@ -403,6 +410,7 @@ fn request(binding: [u8; 32], mac: [u8; 6], emission: Emission) -> PowerRequest 
         Emission::P2pGo => "mvm-api77-p2p-go-power-v9",
         Emission::P2pClient => "mvm-api77-p2p-client-power-v10",
         Emission::MonitorInject => "mvm-api77-monitor-inject-power-v11",
+        Emission::Ibss => "mvm-api77-legacy20-ibss-power-v12",
         Emission::Features(bits) => {
             features = format!("mvm-api77-ht20-siso-wmm-features-{bits:04x}-power-v5");
             &features
@@ -896,6 +904,9 @@ impl Owner {
             }
             Emission::MonitorInject => {
                 &b"NARF Intel MVM API77 qualified monitor LISTENER MAC0 snif-station TID8 host-rate injection legacy/HT/VHT program power v11"[..]
+            }
+            Emission::Ibss => {
+                &b"NARF Intel MVM API77 qualified legacy20 IBSS MAC0 beacon no-TIM mcast+BSSID-bcast eight-peer four-AC open program power v12"[..]
             }
         });
         if let Emission::Features(bits) = emission {

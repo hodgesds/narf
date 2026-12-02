@@ -61,6 +61,7 @@ impl Device {
             || !entering
                 && !(mode == 2
                     || mode == 3 && self.ap_capable
+                    || mode == super::ibss::IFTYPE && self.ibss.capable
                     || matches!(mode, 8 | 9) && self.go_capable)
         {
             return Err(WirelessError::NotSupported);
@@ -75,6 +76,7 @@ impl Device {
         let state = self.state.try_lock().ok_or(WirelessError::Busy)?;
         let owner = state.owner.as_ref().ok_or(WirelessError::HardwareError)?;
         if state.ap.is_some()
+            || state.ibss.is_some()
             || state.scheduled.is_some()
             || state.monitor.is_some()
             || !self.ap_stopped.load(Ordering::Acquire)

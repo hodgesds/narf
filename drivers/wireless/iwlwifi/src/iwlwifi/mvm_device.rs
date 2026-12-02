@@ -162,6 +162,8 @@ struct State {
     ap_probes: alloc::collections::VecDeque<Vec<u8>>,
     ap_pending: Option<super::progress::PendingTx<Frame>>,
     monitor: Option<Box<super::monitor_session::Session>>,
+    /// The IBSS owner (mvm_ibss_device.rs).
+    ibss: Option<Box<super::ibss_session::Session>>,
 }
 enum Operation {
     StartScheduled(Box<scheduled::Start>),
@@ -236,6 +238,7 @@ pub(super) struct Device {
     p2p: super::device::p2p::Host,
     ap_host: super::ap_host::Host,
     monitor: Box<super::monitor_session::Host>,
+    ibss: Box<ibss::Host>,
     ap_stopped: AtomicBool,
     ap_cleanup: AtomicBool,
     scan_generation: Arc<super::scheduled_epoch::Epoch>,
@@ -477,6 +480,7 @@ impl Device {
                 None | Some(1 | 99)
             );
         let monitor = Self::monitor_host(&owner);
+        let ibss = Self::ibss_host(&owner);
         let ftm = ftm::Ftm::boxed(&owner, environment.signed_power);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
@@ -494,6 +498,7 @@ impl Device {
                 ap_probes: alloc::collections::VecDeque::new(),
                 ap_pending: None,
                 monitor: None,
+                ibss: None,
             }),
             control: Mutex::new(None),
             radio_control: Arc::new(narf_wireless::ap_control::ExclusiveControl::new()),
@@ -507,6 +512,7 @@ impl Device {
             p2p: super::device::p2p::Host::new(),
             ap_host: super::ap_host::Host::new(),
             monitor,
+            ibss,
             ap_stopped: AtomicBool::new(true),
             ap_cleanup: AtomicBool::new(false),
             scan_generation: Arc::new(super::scheduled_epoch::Epoch::new()),
@@ -560,12 +566,14 @@ impl Device {
             let _publication = self.admission.lock();
             if authority.current() && !self.stopping.load(Ordering::Acquire) {
                 self.down_locked(true);
-                matches!(self.current_iftype(), 3 | 9)
+                matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9)
             } else {
                 false
             }
         };
-        if stop_ap {
+        if stop_ap && self.current_iftype() == ibss::IFTYPE {
+            self.ibss_request_leave();
+        } else if stop_ap {
             self.ap_request_stop();
         }
     }
@@ -600,7 +608,7 @@ impl Device {
         *self.fence.lock() = None;
         let was_up = self.up.swap(false, Ordering::AcqRel);
         narf_net::iface::set_link_metadata(self.name(), false, None, None);
-        if was_up && !matches!(self.current_iftype(), 3 | 9) {
+        if was_up && !matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9) {
             self.report_link_down(bssid);
         }
     }
@@ -649,7 +657,7 @@ impl Device {
         if self.p2p.active() && !matches!(operation, Operation::Recover) {
             return Err("MVM control busy");
         }
-        if matches!(self.current_iftype(), 3 | 6 | 9)
+        if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 6 | 9)
             && !matches!(
                 operation,
                 Operation::Recover | Operation::Suspend | Operation::Close
@@ -967,6 +975,7 @@ impl Device {
             return Ok(());
         }
         self.monitor_hold().await;
+        self.ibss_hold().await?;
         self.p2p
             .stop_retained()
             .await
@@ -1363,6 +1372,10 @@ impl Device {
             self.ap_request_stop();
             return;
         }
+        if self.current_iftype() == ibss::IFTYPE {
+            self.ibss_request_leave();
+            return;
+        }
         {
             let _publication = self.admission.lock();
             self.stopping.store(true, Ordering::Release);
@@ -1383,6 +1396,9 @@ impl Device {
         if self.current_iftype() == super::monitor_wire::IFTYPE {
             self.monitor_step(cx);
             return Vec::new();
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_step(cx);
         }
         if matches!(self.current_iftype(), 3 | 9) {
             return self.ap_step(cx);
@@ -1648,7 +1664,7 @@ impl Device {
         progressed
     }
     fn enqueue(&self, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-        let valid = if matches!(self.current_iftype(), 3 | 9) {
+        let valid = if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9) {
             (14..=1514).contains(&bytes.len())
                 && bytes[6] & 1 == 0
                 && bytes[6..12] != [0; 6]
@@ -1768,7 +1784,7 @@ impl Device {
         loop {
             let mut activity = super::iwl_msix::Activity::new(
                 self.irq,
-                if matches!(self.current_iftype(), 3 | 6 | 9) || self.p2p.active() {
+                if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 6 | 9) || self.p2p.active() {
                     1
                 } else {
                     20
@@ -1864,7 +1880,31 @@ impl WirelessNetIface for Device {
                 return Ok(());
             }
         }
+        if mode == ibss::IFTYPE || self.current_iftype() == ibss::IFTYPE {
+            self.ibss_set_mode(mode)?;
+            if matches!(mode, ibss::IFTYPE | 2) {
+                return Ok(());
+            }
+        }
         self.ap_set_mode(mode)
+    }
+    fn supports_ibss(&self) -> bool {
+        self.ibss.capable
+    }
+    async fn join_ibss(
+        &self,
+        params: narf_wireless::ibss::IbssParams,
+    ) -> Result<(), WirelessError> {
+        self.ibss_join(params).await
+    }
+    async fn leave_ibss(&self) -> Result<(), WirelessError> {
+        self.ibss_leave().await
+    }
+    fn ap_station_macs(&self) -> Vec<[u8; 6]> {
+        self.ibss_station_macs()
+    }
+    fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        self.ibss_station_info(peer)
     }
     fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
         self.monitor_validate_flags(flags)
@@ -2399,11 +2439,15 @@ impl WirelessNetIface for Device {
                 WirelessModes::MONITOR
             } else {
                 WirelessModes::empty()
+            } | if self.ibss.capable {
+                WirelessModes::ADHOC
+            } else {
+                WirelessModes::empty()
             },
             hw_caps: HwCaps {
-                ht_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.ht20,
-                vht_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.vht,
-                he_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.he,
+                ht_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.ht20,
+                vht_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.vht,
+                he_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.he,
                 eht_supported: false,
             },
         }
@@ -2543,6 +2587,9 @@ impl WirelessNetIface for Device {
                 .stop_ap_retained()
                 .await
                 .map_err(|_| WirelessError::HardwareError);
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_leave().await;
         }
         self.request_close();
         poll_fn(|cx| {
@@ -2769,6 +2816,8 @@ mod scheduled;
 mod ap;
 #[path = "mvm_ftm_device.rs"]
 mod ftm;
+#[path = "mvm_ibss_device.rs"]
+mod ibss;
 #[path = "mvm_monitor_device.rs"]
 mod monitor;
 #[path = "mvm_p2p_device.rs"]

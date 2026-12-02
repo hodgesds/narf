@@ -256,8 +256,8 @@ impl Owner {
 
     /// The current firmware MCC for an initiating program, as the AP owner
     /// queries it: the LAR MCC_UPDATE reply, or the non-LAR NVM map (whose
-    /// channels then also need NVM_CHANNEL_IBSS).
-    async fn monitor_mcc(
+    /// channels then also need NVM_CHANNEL_IBSS). The IBSS owner shares it.
+    pub(super) async fn monitor_mcc(
         &mut self,
     ) -> Result<(super::super::mld_regulatory::Mcc, bool), &'static str> {
         if let Some((version, query)) = self.mcc_request()? {

@@ -203,12 +203,9 @@ pub(super) struct Session {
 }
 
 impl Session {
-    /// The `__ieee80211_sta_join_ibss` -> `drv_join_ibss` conversation:
-    /// emission program (`cfg80211_reg_can_beacon` plus the firmware MCC),
-    /// MAC (IBSS) -> link -> PHY -> link activation -> TX power -> beacon
-    /// template -> multicast and broadcast stations with their queues, each
-    /// with its firmware receipt. A failure leaves the caller's transport
-    /// stop to retire partial contexts.
+    /// The `__ieee80211_sta_join_ibss` -> `drv_join_ibss` conversation on
+    /// the MLD-API owners: the emission program (`cfg80211_reg_can_beacon`
+    /// plus the firmware MCC), then [`Self::start_native`].
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         hw: &mut Hardware,
@@ -225,9 +222,53 @@ impl Session {
         }
         let number =
             ibss::channel_number(bss.frequency_mhz).ok_or("IBSS frequency has no channel")?;
+        let program = emission(hw, number, policy).await?;
+        Self::start_native(
+            hw,
+            params,
+            bss,
+            own,
+            chains,
+            program,
+            None,
+            short_beacon_notif,
+            now_ms,
+        )
+        .await
+    }
+
+    /// MAC (IBSS) -> link -> PHY -> [API77 role power] -> link activation
+    /// -> TX power -> beacon template -> multicast and broadcast stations
+    /// with their queues, each with its firmware receipt, under an
+    /// installed emission `program`. The API77 owner passes its
+    /// role-qualified `power` plan (§3.11), applied before the link
+    /// activates as `iwl_mvm_set_tx_power` does at chanctx assignment; the
+    /// MLD-API owners pass none and send the program's TX power after it.
+    /// A failure leaves the caller's transport stop to retire partial
+    /// contexts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_native(
+        hw: &mut Hardware,
+        params: IbssParams,
+        bss: Bss,
+        own: [u8; 6],
+        chains: u32,
+        program: super::mld_policy::Program,
+        power: Option<alloc::boxed::Box<super::mvm_boot::ApPowerPlan>>,
+        short_beacon_notif: bool,
+        now_ms: u64,
+    ) -> Result<Self, &'static str> {
+        if hw.ap_legacy_selected() != power.is_some() || !supported(hw) && power.is_none() {
+            return Err("IBSS native adapter lacks its exact role power owner");
+        }
+        let number =
+            ibss::channel_number(bss.frequency_mhz).ok_or("IBSS frequency has no channel")?;
         let channel = Channel::legacy(number)
             .filter(|c| c.frequency() == bss.frequency_mhz && c.band != Band::Six)
             .ok_or("IBSS channel is not a native legacy channel")?;
+        if program.primary != number {
+            return Err("IBSS emission program names another channel");
+        }
         let presp =
             ibss::build_presp(own, &params.ssid, &bss, &params.ie).ok_or("IBSS presp invalid")?;
         let mut ies = alloc::vec![1u8, 0];
@@ -238,7 +279,6 @@ impl Session {
         }
         ies[1] = (ies.len() - 2) as u8;
         let rates = Rates::parse(&ies, number)?;
-        let program = emission(hw, number, policy).await?;
         hw.source_fence()?.invoke(|| Ok(()))?;
         let epoch = hw.close_receive_epoch()?;
         hw.prepare_receive_queues().await?;
@@ -248,15 +288,23 @@ impl Session {
         command(hw, 3, 8, &mac(1, own)).await?;
         command(hw, 3, 9, &link(1, own, false, channel, &bss, &rates)).await?;
         hw.ap_phy(&station_api::phy_channel(1, channel)).await?;
+        let qualified = power.is_some();
+        if let Some(power) = power {
+            // The acknowledged power owner's cap and ceiling live in the
+            // fence the program retains (as for the API77 monitor program).
+            let _ = power.apply(hw).await?;
+        }
         program.emission_ready()?;
         command(hw, 3, 9, &link(2, own, true, channel, &bss, &rates)).await?;
-        hw.ensure_platform_power().await?;
-        let power = station_api::tx_power(
-            hw.command_version(1, 0x9f)
-                .ok_or("IBSS native TX power ABI absent")?,
-            program.power(),
-        )?;
-        command(hw, 1, 0x9f, &power).await?;
+        if !qualified {
+            hw.ensure_platform_power().await?;
+            let power = station_api::tx_power(
+                hw.command_version(1, 0x9f)
+                    .ok_or("IBSS native TX power ABI absent")?,
+                program.power(),
+            )?;
+            command(hw, 1, 0x9f, &power).await?;
+        }
         let template = beacon_command(
             hw.command_version(1, 0x91)
                 .ok_or("IBSS beacon template ABI absent")?,
@@ -264,15 +312,20 @@ impl Session {
             &rates,
         )?;
         command(hw, 1, 0x91, &template).await?;
-        hw.ap_peer(&internal(MCAST, 2, bss.bssid)).await?;
+        hw.ibss_peer(&internal(MCAST, 2, bss.bssid)).await?;
         let mcast = hw.allocate_tx(MCAST, 0).await?;
-        hw.ap_peer(&internal(BCAST, 1, bss.bssid)).await?;
+        hw.ibss_peer(&internal(BCAST, 1, bss.bssid)).await?;
         let bcast = hw.allocate_tx(BCAST, 15).await?;
         // Open the receive generation only after the all-owned prefix.
         let _ = hw.synchronize_receive_epoch().await?;
         hw.commit_receive_epoch(epoch)?;
         hw.source_fence()?.invoke(|| Ok(()))?;
-        let rates_version = super::sc_he::rates_version(hw);
+        // The API77 TX_CMD v9 tables carry mvm's `fw_rates_ver`.
+        let rates_version = if hw.ap_legacy_selected() {
+            super::sc_he::mvm_rates_version(hw)
+        } else {
+            super::sc_he::rates_version(hw)
+        };
         let mut events = VecDeque::new();
         events.push_back(Event::Joined(bss.bssid));
         Ok(Self {
@@ -548,7 +601,8 @@ impl Session {
         }
         let mut tlc = rates.tlc(6, self.chains)?;
         put32(&mut tlc, 0, 1u32 << id);
-        hw.ap_peer(&peer(id, candidate.mac, candidate.wme)).await?;
+        hw.ibss_peer(&peer(id, candidate.mac, candidate.wme))
+            .await?;
         let mut queues = [0; 4];
         for (i, &tid) in super::qos::TIDS.iter().enumerate() {
             queues[i] = hw.allocate_tx(id, tid).await?;
@@ -679,6 +733,35 @@ impl Session {
         hw.enqueue_transmit_ap(queue, &frame, header, rate, false, assist)?;
         self.sequence = self.sequence.wrapping_add(1);
         Ok(true)
+    }
+}
+
+/// A scan-cache record as the IBSS selection rules read it.
+pub(super) fn cached_frame(beacon: &super::connection::Beacon) -> Frame {
+    let mut rates = Vec::new();
+    let mut wmm = false;
+    let mut ds_channel = None;
+    let mut ies = beacon.information_elements.as_slice();
+    while ies.len() >= 2 && ies.len() >= 2 + usize::from(ies[1]) {
+        let body = &ies[2..2 + usize::from(ies[1])];
+        match ies[0] {
+            1 | 50 => rates.extend_from_slice(body),
+            3 if body.len() == 1 => ds_channel = Some(body[0]),
+            221 if body.len() >= 5 && body[..4] == [0, 0x50, 0xf2, 2] && body[4] <= 1 => wmm = true,
+            _ => {}
+        }
+        ies = &ies[2 + usize::from(ies[1])..];
+    }
+    Frame {
+        source: beacon.bssid,
+        bssid: beacon.bssid,
+        timestamp: 0,
+        beacon_interval: beacon.interval,
+        capability: beacon.capabilities,
+        ssid: beacon.ssid.clone(),
+        rates,
+        wmm,
+        ds_channel,
     }
 }
 

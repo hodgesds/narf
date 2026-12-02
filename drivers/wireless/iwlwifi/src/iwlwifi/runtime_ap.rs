@@ -30,6 +30,19 @@ impl Hardware {
             super::super::scan_api::mpdu(bytes)
         }
     }
+    /// An IBSS owner's station: ADD_STA v12 through the API77 adapter's
+    /// IBSS shapes, otherwise the MLD-API STA_CONFIG of `ap_peer`.
+    pub(in crate::iwlwifi) async fn ibss_peer(
+        &mut self,
+        peer: &[u8; 104],
+    ) -> Result<(), &'static str> {
+        let Some(adapter) = &self.ap_gen2 else {
+            return self.ap_peer(peer).await;
+        };
+        let (id, body) = adapter.ibss_peer(peer)?;
+        let receipt = self.command(1, 0x18, &body).await?;
+        self.ap_gen2.as_mut().unwrap().added(id, &receipt.payload)
+    }
     pub(in crate::iwlwifi) async fn ap_remove_peer(&mut self, id: u8) -> Result<(), &'static str> {
         if let Some(adapter) = &self.ap_gen2 {
             let body = adapter.remove(id)?;

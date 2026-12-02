@@ -1,8 +1,8 @@
 //! AP/GO/monitor transmit power: a planned ceiling is not an installed
 //! receipt. Only the native REDUCE_TX_POWER transaction marks this power
 //! owner ready. A Linux source sends SET_LINK alone (iwl_mvm_set_tx_power at
-//! start_ap, or BSS_CHANGED_TXPOWER on a monitor vif's chanctx); a signed
-//! tag7/tag9/tag11 program also sends its SET_CHAINS table.
+//! start_ap, or BSS_CHANGED_TXPOWER on a monitor/IBSS vif's chanctx); a
+//! signed tag7/tag9/tag11/tag12 program also sends its SET_CHAINS table.
 use super::power;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
@@ -83,6 +83,13 @@ impl Fence {
         }
         Ok(())
     }
+    /// An IBSS program; no AP/GO/monitor program qualifies an IBSS.
+    pub(in crate::iwlwifi) fn check_ibss(&self) -> Result<(), &'static str> {
+        if self.emission != power::Emission::Ibss {
+            return Err("MVM IBSS emission purpose differs from actual role");
+        }
+        Ok(())
+    }
     pub(in crate::iwlwifi) fn ready(&self) -> Result<(), &'static str> {
         self.ready
             .load(Ordering::Acquire)
@@ -140,6 +147,17 @@ impl Plan {
             domain,
             power::Emission::MonitorInject,
         )
+    }
+    /// A legacy20 IBSS on `channel`: the IBSS MAC's link power is the host
+    /// ceiling capped at the NVM default, as mac80211 sets the vif txpower
+    /// on chanctx assignment and mvm sends it (`iwl_mvm_set_tx_power`).
+    pub(super) fn new_ibss(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        domain: &RegulatoryDomain,
+    ) -> Result<Self, &'static str> {
+        Self::new_emission(source, own, channel, None, domain, power::Emission::Ibss)
     }
     fn new_role(
         source: power::TxPowerSource,

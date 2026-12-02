@@ -6665,9 +6665,8 @@ GET_STATION lists peers; NEW/DEL_STATION events follow peer add/remove.
 
 Not covered: IBSS_RSN (privacy/control port refused), static WEP,
 HT/VHT IBSS (`NL80211_FEATURE_HT_IBSS`/`VHT_IBSS` unadvertised), merge
-scans off the joined channel, IBSS CSA/DFS, more than 8 peers, Gen2/API77
-(the API77 adapter needs a role-qualified power plan, §3.11), and
-`iwlwifi.ko` (built-in only, like AP). Tests (unexecuted):
+scans off the joined channel, IBSS CSA/DFS, more than 8 peers, and
+`iwlwifi.ko` (built-in only, like AP). Gen2/API77 is §3.151. Tests (unexecuted):
 `drivers/wireless/iwlwifi/ibss` layouts, `wireless/ibss` protocol and
 JOIN_IBSS contract.
 
@@ -7596,6 +7595,50 @@ Tests (unexecuted): `smoke_iwl_mld_ap_link_removal_timer_and_cancel`
 (`drivers/wireless/iwlwifi/mlo`), `smoke_mld_basic_mle_beside_reconfiguration_mle`
 (narf-wireless association).
 
+### 3.151 Gen2 (API77) IBSS / ad-hoc (B2; implementation, validation pending)
+
+Linux: mvm/mld-mac80211.c (`iwl_mvm_mld_start_ibss` ->
+`iwl_mvm_mld_start_ap_ibss`, `iwl_mvm_start_ap_ibss_common`), mvm/mld-mac.c
+(`iwl_mvm_mld_mac_ctxt_cmd_ibss`), mvm/link.c (`ibss_bssid_addr`),
+mvm/mld-sta.c (`iwl_mvm_mld_add_mcast_sta`, `iwl_mvm_mld_add_bcast_sta` with
+`baddr = link_conf->bssid` for ADHOC), mvm/sta.c (`iwl_mvm_sta_send_to_fw`,
+`iwl_mvm_add_int_sta_common`), mvm/tx.c (`iwl_mvm_get_ctrl_vif_queue`),
+mvm/mac-ctxt.c (`iwl_mvm_rx_beacon_notif` `ibss_manager`); mac80211 ibss.c.
+
+The AX200/AX201 netdev advertises ADHOC when the retained API77 AP consumers
+are present (`Owner::ap_capable`; mvm sets ADHOC unconditionally). It is a
+role switched while down, as for AP and monitor (`mvm_ibss_device.rs`).
+JOIN_IBSS runs as retained control work: the owner's scan cache selects a
+matching IBSS, else one is created (random or fixed BSSID). The owner
+(`mvm_ibss.rs` `ibss_prepare`) builds a new emission class,
+`Emission::Ibss` (NIPW tag 12), in both §3.11 modes: Linux power (default)
+is SET_LINK with the host ceiling capped at the 22 dBm NVM default; with
+`signed-tx-qualification` the netdev loads
+`iwlwifi/mvm-api77-legacy20-ibss-power-v12-<mac>.bin` and its SAR goes
+first. The program needs host initiation without DFS and the firmware MCC
+VALID/ACTIVE without RADAR (LAR MCC_UPDATE reply, or the non-LAR NVM map
+with NVM_CHANNEL_IBSS); `MvmPower::Ibss`, `Transaction::with_mvm_ibss` and
+`Program::new_mvm_ibss` refuse AP/GO/monitor fences and vice versa. The
+shared `ibss_session` owner (§3.115) then runs over the API77 adapter
+(`Session::start_native` with the plan): MAC_CONFIG IBSS, LINK_CONFIG with
+the BSSID, legacy PHY (+RLC), role power before link activation, the beacon
+template (v13), and ADD_STA v12 stations through `Adapter::ibss_peer`: the
+multicast station, the broadcast station at the BSSID and peers with
+`IWL_STA_LINK`, AID 0 and, for a WMM peer only, `STA_MODIFY_UAPSD_ACS` with SP
+128. RX uses the API77 v1 descriptor TSF and mvm `fw_rates_ver` for merge
+decisions; BEACON_NOTIFICATION v6 with `IWL_UCODE_TLV_API_SHORT_BEACON_NOTIF`,
+else v5. Data runs under `mvm_publication::Power::Ibss` (device source,
+receive generation, bound emission program). A merge is a transport stop, a
+firmware restart (`Operation::Recover`) and a rejoin of the heard IBSS
+driven by the pump. Leave, DOWN, close, source/policy loss, firmware failure
+and system suspend use the bounded transport stop; the next join restarts
+the firmware.
+
+Not covered: as §3.115 (IBSS_RSN, WEP, HT/VHT IBSS, IBSS CSA/DFS, more than 8
+peers), scanning while in ADHOC mode, rejoin after resume, and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/ibss`
+`smoke_iwl_mvm_ibss_station_layouts`, `smoke_iwl_mvm_ibss_power_role`.
+
 ### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
 
 **Linux.** cfg80211 `cfg80211_connect` on a connected station with another
@@ -7620,6 +7663,7 @@ the new link as on a connect.
 either, so `supports_roam` stays false. MLO roaming (B27). Tests
 (unexecuted): `wireless/module-host`
 `smoke_module_host_roam_follows_ext_flags`.
+
 
 ## 4. References
 
