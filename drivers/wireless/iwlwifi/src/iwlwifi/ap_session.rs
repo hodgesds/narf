@@ -613,6 +613,12 @@ impl Session {
         });
         let pmf = peer.is_some_and(|i| self.peers[i].config.mfp.unwrap_or(false));
         let material: &[u8; 16] = p.key.as_slice().try_into().unwrap();
+        // The AP owner installs CCMP-128 data keys and AES-CMAC IGTKs only.
+        let native = zeroize::Zeroizing::new(if igtk {
+            super::security::Key::cmac(*material)
+        } else {
+            super::security::Key::ccmp(*material)
+        });
         let mut hash = narf_crypto::sha256::Sha256::new();
         hash.update(material);
         let digest = hash.finalize();
@@ -644,7 +650,7 @@ impl Session {
             return Ok(());
         }
         let authorized = peer.is_some_and(|i| self.peers[i].authorized);
-        self.history.lock().reserve([Some(material), None, None])?;
+        self.history.lock().reserve([Some(&native), None, None])?;
         self.epoch = hw.close_receive_epoch()?;
         if let Some(i) = peer {
             self.peers[i].authorized = false;
@@ -658,7 +664,7 @@ impl Session {
             remove_key(hw, old).await?;
         }
         let mut body =
-            super::sc_security::key_command(p.idx, !p.pairwise, pmf, Some(material), floor)?;
+            super::sc_security::key_command(p.idx, !p.pairwise, pmf, &native, true, floor)?;
         put32(&mut body[..], 4, 1u32 << station);
         let flags = u32::from_le_bytes(body[12..16].try_into().unwrap()) & !8; // AP group is TX, never station NO_TX.
         put32(&mut body[..], 12, flags);

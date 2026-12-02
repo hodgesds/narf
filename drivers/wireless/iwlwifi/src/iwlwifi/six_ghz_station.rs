@@ -189,17 +189,17 @@ fn join_plan(
     physical: &SixGhzLocal,
     mld: Option<association::mlo::Local>,
 ) -> Result<JoinPlan, association::Error> {
+    // 6GHz requires PMF; the data and BIP suites follow the AP's offer
+    // (`sc_security::select_ciphers`).
+    let options = match super::sc_security::rsn_element(&bss.information_elements)
+        .and_then(|rsn| super::sc_security::select_ciphers(rsn, true))
+    {
+        Some((ciphers, true)) => JoinOptions::default().with_ciphers(ciphers),
+        _ => JoinOptions::default(),
+    };
     match mld {
-        Some(mld) => JoinPlan::prepare_mld_6ghz(
-            bss,
-            own,
-            &bss.ssid,
-            mode,
-            physical,
-            JoinOptions::default(),
-            mld,
-        ),
-        None => JoinPlan::prepare_6ghz(bss, own, &bss.ssid, mode, physical, JoinOptions::default()),
+        Some(mld) => JoinPlan::prepare_mld_6ghz(bss, own, &bss.ssid, mode, physical, options, mld),
+        None => JoinPlan::prepare_6ghz(bss, own, &bss.ssid, mode, physical, options),
     }
 }
 #[inline(never)]

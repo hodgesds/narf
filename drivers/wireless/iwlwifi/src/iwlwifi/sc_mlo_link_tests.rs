@@ -124,7 +124,16 @@ kernel_test_in!(
 
 fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
     // Pairwise MODIFY: old/new mask, key 0, CCMP|MFP for an MFP station.
-    let key = pairwise_key_modify(1, 3, true);
+    let Ok(key) = pairwise_key_modify(1, 3, (narf_wireless::rsn::CIPHER_CCMP_128, true)) else {
+        return TestResult::Fail("SEC_KEY MODIFY refused CCMP");
+    };
+    // GCMP-256 adds CIPHER_GCMP | KEY_SIZE (iwl_mld_get_key_flags).
+    if pairwise_key_modify(1, 3, (narf_wireless::rsn::CIPHER_GCMP_256, true))
+        .map(|body| get32(&body, 16))
+        != Ok(0x35)
+    {
+        return TestResult::Fail("SEC_KEY MODIFY GCMP-256 flags differ from Linux");
+    }
     if get32(&key, 0) != 2
         || get32(&key, 4) != 1
         || get32(&key, 8) != 3
@@ -140,10 +149,12 @@ fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
     }
     // Per-link group keys name only that link STA: GTK MCAST|NO_TX,
     // IGTK adds MFP, BIGTK does not.
-    let material = [7; 16];
+    let data = super::super::security::Key::ccmp([7; 16]);
+    let mgmt = super::super::security::Key::cmac([7; 16]);
     for (id, flags) in [(1u8, 0x4a), (4, 0x6a), (6, 0x4a)] {
+        let key = if id >= 4 { &mgmt } else { &data };
         let Ok(body) =
-            super::super::sc_security::key_command_for(1 << 1, id, true, false, Some(&material), 9)
+            super::super::sc_security::key_command_for(1 << 1, id, true, false, key, true, 9)
         else {
             return TestResult::Fail("per-link group key refused");
         };
@@ -154,7 +165,7 @@ fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
             return TestResult::Fail("per-link group key mask/flags differ from Linux");
         }
     }
-    if super::super::sc_security::key_command(6, true, false, Some(&material), 0).is_ok() {
+    if super::super::sc_security::key_command(6, true, false, &mgmt, true, 0).is_ok() {
         return TestResult::Fail("association-link key path widened to BIGTK");
     }
     let mut ids = PhyIds::station();

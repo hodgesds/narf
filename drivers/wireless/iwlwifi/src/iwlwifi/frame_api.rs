@@ -157,9 +157,9 @@ pub fn receive(
     let mut update = None;
     let mut key_context = 0;
     let body = if encrypted {
-        // Hardware authenticates CCM; the host maintains replay state
+        // Hardware authenticates CCM/GCM; the host maintains replay state
         // per key and TID. Never advance PN before MIC validation.
-        if !secure || mpdu.status & 0x740 != 0x240 {
+        if !secure || !super::sc_security::rx_decrypted(mpdu.status & 0x740) {
             return None;
         }
         let iv: &[u8; 8] = frame.get(header_len..header_len + 8)?.try_into().ok()?;

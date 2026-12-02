@@ -1925,7 +1925,7 @@ kernel_test_in!(
 
 fn history_key(group: bool, id: u8, peer: [u8; 6]) -> NativeKey {
     NativeKey {
-        material: Zeroizing::new([7; 16]),
+        material: Zeroizing::new(super::super::super::security::Key::ccmp([7; 16])),
         id,
         group,
         slot: if group { id + 1 } else { 0 },
@@ -2096,4 +2096,42 @@ fn smoke_gen2_key_history_ledger_crosses_native_owners_of_one_radio() -> TestRes
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/reconnect",
     smoke_gen2_key_history_ledger_crosses_native_owners_of_one_radio
+);
+
+/// Linux `iwl_mvm_send_sta_key`: GCMP is STA_KEY_FLG_GCMP (5), GCMP-256
+/// adds STA_KEY_FLG_KEY_32BYTES (bit 12); the key fills the 32-octet field
+/// and the REMOVE form keeps NOT_VALID with no cipher.
+fn smoke_gen2_sta_key_gcmp_flags_and_32_octet_key() -> TestResult {
+    use super::super::super::security::Key;
+    use narf_wireless::rsn::{CIPHER_CCMP_256, CIPHER_GCMP_128, CIPHER_GCMP_256, CIPHER_TKIP};
+    let mut ptk = history_key(false, 0, AP);
+    ptk.material = Zeroizing::new(Key::new(CIPHER_GCMP_256, &[0x5a; 32]).unwrap());
+    let body = key_command(&ptk, false, true);
+    let flags = u16::from_le_bytes([body[2], body[3]]);
+    if flags != 8 | 5 | 1 << 12 | 1 << 15 || body[4..36] != [0x5a; 32] {
+        return TestResult::Fail("ADD_STA_KEY GCMP-256 body differs from Linux");
+    }
+    let mut gtk = history_key(true, 2, AP);
+    gtk.material = Zeroizing::new(Key::new(CIPHER_GCMP_128, &[0x6b; 16]).unwrap());
+    let body = key_command(&gtk, false, false);
+    let flags = u16::from_le_bytes([body[2], body[3]]);
+    if flags != 8 | 5 | 2 << 8 | 1 << 14 || body[4..20] != [0x6b; 16] || body[20..36] != [0; 16] {
+        return TestResult::Fail("ADD_STA_KEY GCMP GTK body differs from Linux");
+    }
+    let removed = key_command(&gtk, true, false);
+    if u16::from_le_bytes([removed[2], removed[3]]) != 8 | 2 << 8 | 1 << 14 | 1 << 11
+        || removed[4..] != [0; 72]
+    {
+        return TestResult::Fail("ADD_STA_KEY GCMP REMOVE body differs from Linux");
+    }
+    if sta_key_cipher_flags(CIPHER_CCMP_256).is_some()
+        || sta_key_cipher_flags(CIPHER_TKIP).is_some()
+    {
+        return TestResult::Fail("ADD_STA_KEY admitted a suite without a native AEAD form");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/security",
+    smoke_gen2_sta_key_gcmp_flags_and_32_octet_key
 );

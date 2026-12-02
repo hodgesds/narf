@@ -985,11 +985,11 @@ impl Owner {
             let encrypted = f[1] & 0x40 != 0;
             if encrypted {
                 // Native API4 must name station0 and report source/key-found,
-                // CCM, MIC-OK and DECRYPTED. The IV remains in the MPDU;
-                // firmware MIC stripping is described by its envelope.
+                // CCM or GCM, MIC-OK and DECRYPTED. The IV remains in the
+                // MPDU; firmware MIC stripping is described by its envelope.
                 if !status.protected
                     || !self.security.has_pairwise()
-                    || mpdu.status & (0x1f000000 | 0xf4c) != 0xa4c
+                    || !super::pmf::decrypted_station0(mpdu.status)
                 {
                     self.clear_data_queue(receive_queue, true);
                     continue;

@@ -50,6 +50,11 @@ impl BipKey {
     pub fn cipher(&self) -> u8 {
         self.cipher
     }
+    /// The IGTK/BIGTK material, for a driver that also installs it in
+    /// firmware (mac80211 keeps `key->conf.key` beside the hardware copy).
+    pub fn material(&self) -> &[u8] {
+        &self.key
+    }
     /// The MIC length: 8 for BIP-CMAC-128, else 16.
     pub fn mic_len(&self) -> usize {
         if self.cipher == rsn::CIPHER_BIP_CMAC_128 {
@@ -116,6 +121,13 @@ impl BipKeyStore {
             }
         }
         self.active = Some(key);
+    }
+    /// The stored key with this key ID (active or previous).
+    pub fn find(&self, key_id: u16) -> Option<&BipKey> {
+        [self.active.as_ref(), self.next.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|key| key.key_id == key_id)
     }
     fn find_mut(&mut self, key_id: u16) -> Option<&mut BipKey> {
         [self.active.as_mut(), self.next.as_mut()]

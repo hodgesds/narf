@@ -5341,6 +5341,57 @@ reset-required restart. The `wow` row in
 x86_64; aarch64 execution and physical D3 entry/exit on silicon remain
 unvalidated.
 
+### 3.81 Station cipher suites: GCMP-128/256 and BIP-GMAC-128/256
+
+**Linux source.** `mld/mac80211.c::iwl_mld_hw_set_security` (`mld_ciphers`),
+`mld/key.c::{iwl_mld_get_key_flags,iwl_mld_add_key_to_fw}`,
+`mvm/mac80211.c::{iwl_mvm_mac_setup_register,__iwl_mvm_mac_set_key}`,
+`mvm/sta.c::{iwl_mvm_send_sta_key,iwl_mvm_send_sta_igtk}`,
+`mvm/rxmq.c::iwl_mvm_rx_crypto`, `mld/rx.c::iwl_mld_rx_crypto`.
+
+**Advertised.** Both families list CCMP, GCMP, GCMP-256, AES-CMAC,
+BIP-GMAC-128 and BIP-GMAC-256 (Linux's list without WEP40/104 and TKIP,
+which this path does not install; neither op-mode lists CCMP-256 or
+BIP-CMAC-256). Gen2 lists GCMP/GMAC only with
+`IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT` (68, `iwl_mvm_has_new_rx_api`),
+else CCMP and AES-CMAC. The module wiphys report the same lists.
+
+**Selection.** The in-driver supplicant picks from the AP RSNE
+(`rsn::Ciphers::select`): CCMP-128 when offered, else GCMP-256 or GCMP-128;
+the AP's group cipher; under PMF the AP's group management cipher. An
+optional-PMF AP with an unsupported BIP suite is joined without PMF; a
+PMF-required one is refused. Gen3 (`sc_security::Profile`, 6 GHz plan, MLO
+further links) and Gen2 (`station_plan`) pass the choice to the shared
+JoinPlan; `security::Session::with_ciphers` then expects the pairwise Key
+Length in M1/M3, derives a TK of that length and requires GTK/IGTK KDEs of
+the group and management ciphers' lengths (16 or 32 octets).
+
+**Firmware keys.** `security::Key` is the zero-padded 32-octet key field of
+both ABIs with its cipher. SEC_KEY_CMD v1 flags: CCMP/AES-CMAC CIPHER_CCMP
+(2), GCMP/BIP-GMAC-128 CIPHER_GCMP (5), GCMP-256/BIP-GMAC-256 also KEY_SIZE
+(0x10); REMOVE and the MLO pairwise MODIFY carry the installed key's flags.
+A data key at an IGTK/BIGTK index (or the reverse) is refused. Gen2
+ADD_STA_KEY: CCM (2), GCMP (5), GCMP-256 adds KEY_32BYTES (bit 12); the
+MGMT_MCAST_KEY IGTK uses CCM for AES-CMAC and GCMP (+KEY_32BYTES) for
+BIP-GMAC. Firmware inserts the 8-octet IV on TX (new TX API, no
+PUT_IV_SPACE).
+
+**Receive.** Data and robust unicast management frames accept SEC_CCM or
+SEC_GCM with MIC_OK like Linux; the PN header and per-key/TID replay
+checks are shared (GCMP and CCMP headers are identical). Group-addressed
+robust management frames are verified on the host with
+`mfp::BipKeyStore` for the negotiated BIP suite (18- or 26-octet MMIE).
+
+**Not covered.** AP and P2P GO key installation stays CCMP/AES-CMAC.
+The CONNECT RSNE's cipher choice is not followed; the driver picks from
+the AP offer. WEP and TKIP are separate. Tests (unexecuted):
+`smoke_iwl_sec_gcmp256_session_installs_32_octet_keys`,
+`smoke_iwl_sec_key_cmd_gcmp_flags_match_linux`,
+`smoke_iwl_sec_cipher_selection_follows_ap_offer`,
+`smoke_gen2_sta_key_gcmp_flags_and_32_octet_key`, and extended
+`smoke_iwlwifi_rekey_igtk_kde_parse`, MGMT_MCAST_KEY and SEC_KEY MODIFY
+layout checks.
+
 ### 3.90 Station power save (B8)
 
 Linux mvm/power.c (AX200/AX201/AX210), mld/power.c (Bz/Sc),

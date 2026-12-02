@@ -12,7 +12,7 @@ use alloc::{boxed::Box, vec::Vec};
 use narf_wireless::{
     association::{Bss, JoinPlan, SaeJoin, SaePwe, SaeStep, SecurityMode},
     eapol::KeyMgmt,
-    mfp::MfpKeyStore,
+    mfp::BipKeyStore,
     reg::RegulatoryDomain,
     sae::SaeSession,
 };
@@ -22,6 +22,10 @@ use zeroize::Zeroizing;
 pub(super) const MGMT_MCAST_KEY: u8 = 0x1f;
 /// `STA_KEY_FLG_CCM`: Linux uses it for an AES-CMAC (BIP-CMAC-128) IGTK.
 const STA_KEY_FLG_CCM: u32 = 2;
+/// `STA_KEY_FLG_GCMP`: a BIP-GMAC-128/256 IGTK.
+const STA_KEY_FLG_GCMP: u32 = 5;
+/// `STA_KEY_FLG_KEY_32BYTES`: BIP-GMAC-256.
+const STA_KEY_FLG_KEY_32BYTES: u32 = 1 << 12;
 /// `STA_KEY_NOT_VALID`.
 const STA_KEY_NOT_VALID: u32 = 1 << 11;
 /// `STA_KEY_MFP`: set on every pairwise/group key of an MFP station.
@@ -46,7 +50,7 @@ pub(super) struct SaeAuthenticated {
 /// frames on their own CCMP RX PN, `IEEE80211_NUM_TIDS`).
 #[derive(Default)]
 pub(super) struct PmfRx {
-    pub mfp: MfpKeyStore,
+    pub mfp: BipKeyStore,
     pub mgmt_pn: u64,
 }
 
@@ -54,18 +58,31 @@ pub(super) struct PmfRx {
 /// ctrl_flags, igtk[32], key_id, sta_id (station 0), receive_seq_cnt.
 /// Pre-AX210 22000 devices use the new RX API, hence v2 (Linux
 /// `iwl_mvm_has_new_rx_api`). `None` removes the key (`STA_KEY_NOT_VALID`).
-pub(super) fn igtk_command(key: Option<&[u8; 16]>, key_id: u16, ipn: u64) -> Zeroizing<[u8; 52]> {
+/// Linux `iwl_mvm_send_sta_igtk`: AES-CMAC uses CCM, BIP-GMAC-128/256 use
+/// GCMP (and KEY_32BYTES for BIP-GMAC-256); other suites are -EINVAL.
+pub(super) fn igtk_command(
+    key: Option<&super::super::security::Key>,
+    key_id: u16,
+    ipn: u64,
+) -> Result<Zeroizing<[u8; 52]>, &'static str> {
+    use narf_wireless::rsn::*;
     let mut bytes = Zeroizing::new([0; 52]);
     match key {
         Some(material) => {
-            put32(&mut bytes[..], 0, STA_KEY_FLG_CCM);
-            bytes[4..20].copy_from_slice(material);
+            let flags = match material.cipher() {
+                CIPHER_BIP_CMAC_128 => STA_KEY_FLG_CCM,
+                CIPHER_BIP_GMAC_128 => STA_KEY_FLG_GCMP,
+                CIPHER_BIP_GMAC_256 => STA_KEY_FLG_GCMP | STA_KEY_FLG_KEY_32BYTES,
+                _ => return Err("unsupported MVM IGTK cipher"),
+            };
+            put32(&mut bytes[..], 0, flags);
+            bytes[4..36].copy_from_slice(material.field());
             bytes[44..52].copy_from_slice(&ipn.to_le_bytes());
         }
         None => put32(&mut bytes[..], 0, STA_KEY_NOT_VALID),
     }
     put32(&mut bytes[..], 36, u32::from(key_id));
-    bytes
+    Ok(bytes)
 }
 
 /// Whether a received Deauthentication/Disassociation from the bound AP
@@ -74,8 +91,8 @@ pub(super) fn igtk_command(key: Option<&[u8; 16]>, key_id: u16, ipn: u64) -> Zer
 /// at association): an unprotected unicast frame is dropped; a protected
 /// one counts only when firmware reports station0 CCM decryption with a
 /// valid MIC and its PN advances the management replay counter; a
-/// group-addressed one needs a valid BIP-CMAC-128 MMIE under an installed
-/// IGTK with an advancing IPN. Dropped frames change no state.
+/// group-addressed one needs a valid MMIE of the installed IGTK's BIP suite
+/// with an advancing IPN. Dropped frames change no state.
 pub(super) fn ap_disconnected(
     mpdu: &scan_api::Mpdu<'_>,
     local: [u8; 6],
@@ -100,7 +117,7 @@ pub(super) fn ap_disconnected(
         return !protected && f[4..10] == local && mpdu.body(24, 0).is_some_and(|b| b.len() == 2);
     };
     if f[4..10] == local {
-        if !protected || mpdu.status & (0x1f000000 | 0xf4c) != 0xa4c {
+        if !protected || !decrypted_station0(mpdu.status) {
             return false;
         }
         // CCMP header: PN0 PN1 rsvd (ExtIV|KeyID0) PN2..PN5.
@@ -117,12 +134,20 @@ pub(super) fn ap_disconnected(
     if f[4..10] != [0xff; 6] || protected || mpdu.status & 0xf40 != 0 {
         return false;
     }
+    // Reason code plus an 18-octet (BIP-CMAC-128) or 26-octet MMIE.
     mpdu.body(24, 0)
-        .filter(|b| b.len() == 20)
+        .filter(|b| matches!(b.len(), 20 | 28))
         .is_some_and(|body| {
-            narf_wireless::mfp::verify_inbound(&mut pmf.mfp, &f[..24], body)
+            narf_wireless::mfp::bip_verify(&mut pmf.mfp, &f[..24], body)
                 .is_ok_and(|reason| reason.len() == 2)
         })
+}
+
+/// API4 RX status of an MPDU firmware decrypted for station0: SRC_STA_FOUND,
+/// KEY_VALID, MIC_OK and DECRYPTED with SEC_CCM or SEC_GCM (Linux
+/// `iwl_mvm_rx_crypto` treats CCMP and GCMP alike), station id 0.
+pub(super) fn decrypted_station0(status: u32) -> bool {
+    matches!(status & (0x1f000000 | 0xf4c), 0xa4c | 0xd4c)
 }
 
 /// The SAE session of a JoinPlan, built from the driver's own entropy
@@ -154,6 +179,10 @@ pub(super) fn fresh_session(
 impl Owner {
     /// The PMF association contract this Gen2 owner implements: the native
     /// key API (CCMP station keys) plus the MGMT_MCAST_KEY IGTK command.
+    /// The data and BIP suites the firmware key paths install.
+    pub(in crate::iwlwifi) fn security_ciphers(&self) -> (&'static [u8], &'static [u8]) {
+        self.security.ciphers()
+    }
     pub(in crate::iwlwifi) fn station_sae_supported(&self) -> bool {
         self.security_api().is_ok()
     }

@@ -177,6 +177,8 @@ pub(super) struct Device {
     mode: AtomicU32,
     mode_generation: AtomicU64,
     ap_capable: bool,
+    /// The firmware installs GCMP/GCMP-256/BIP-GMAC (new RX API).
+    aead_ciphers: bool,
     go_capable: bool,
     p2p_capable: bool,
     p2p: super::device::p2p::Host,
@@ -387,6 +389,7 @@ impl Device {
         let he = owner.supports_native_he_contract();
         let schedule_profiles = owner.scheduled_profile()?.0 as u8;
         let ap_capable = owner.ap_capable();
+        let aead_ciphers = owner.security_ciphers().0.len() > 1;
         let wowlan_capable = owner.wowlan_capable();
         let p2p_capable = owner.p2p_capable();
         let go_capable = ap_capable
@@ -417,6 +420,7 @@ impl Device {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            aead_ciphers,
             go_capable,
             p2p_capable,
             p2p: super::device::p2p::Host::new(),
@@ -1564,15 +1568,11 @@ impl WirelessNetIface for Device {
     fn supports_control_port_no_preauth(&self) -> bool {
         self.ap_capable
     }
+    /// mvm/mac80211.c `iwl_mvm_mac_setup_register`: CCMP and AES-CMAC,
+    /// with GCMP/GCMP-256/BIP-GMAC-128/256 under the new RX API (WEP and
+    /// TKIP are not installed by this path, so not listed).
     fn cipher_suites(&self) -> &'static [u32] {
-        if self.ap_capable {
-            &[
-                narf_wireless::CIPHER_SUITE_CCMP,
-                narf_wireless::CIPHER_SUITE_AES_CMAC,
-            ]
-        } else {
-            &[narf_wireless::CIPHER_SUITE_CCMP]
-        }
+        super::sc_security::station_cipher_suites(self.aead_ciphers)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_capable

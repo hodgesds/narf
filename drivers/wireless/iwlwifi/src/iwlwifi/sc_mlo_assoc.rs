@@ -134,7 +134,7 @@ pub(super) struct ValidLink {
     pub group_replay: super::frame_api::GroupReplay,
     /// This link's own IGTK and BIP replay floor (`rx->link` IGTK in
     /// mac80211 rx.c `ieee80211_rx_h_decrypt` for group management).
-    pub mfp: narf_wireless::mfp::MfpKeyStore,
+    pub mfp: narf_wireless::mfp::BipKeyStore,
     /// Firmware ownership (link/STA ids and PHY id) while active.
     pub active: Option<(LinkOwner, u8)>,
 }
@@ -286,7 +286,7 @@ impl Admission<'_> {
             max_power,
             keys: None,
             group_replay: Default::default(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             active: None,
         })
     }
@@ -397,18 +397,18 @@ impl ValidLink {
         Ok(tlc)
     }
     /// This link's group keys for its link STA only.
-    pub fn group_keys(&self) -> alloc::vec::Vec<LinkKey<'_>> {
+    pub fn group_keys(&self) -> alloc::vec::Vec<LinkKey> {
         let mut keys = alloc::vec::Vec::new();
         if let Some(group) = &self.keys {
             keys.push(LinkKey {
                 id: group.group_id,
-                key: &group.group,
+                key: group.group,
                 rx_pn: group.group_rx_pn,
             });
             if let Some((igtk, id, ipn)) = &group.igtk {
                 keys.push(LinkKey {
                     id: *id as u8,
-                    key: igtk,
+                    key: *igtk,
                     rx_pn: *ipn,
                 });
             }

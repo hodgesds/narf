@@ -1556,15 +1556,11 @@ impl WirelessNetIface for Device {
     fn supports_control_port_no_preauth(&self) -> bool {
         self.ap_capable
     }
+    /// mld/mac80211.c `iwl_mld_hw_set_security` (`mld_ciphers`) and the
+    /// API89 mvm path's new-RX-API list: CCMP, GCMP, GCMP-256, AES-CMAC,
+    /// BIP-GMAC-128/256 (WEP and TKIP are not installed by this path).
     fn cipher_suites(&self) -> &'static [u32] {
-        if self.ap_capable {
-            &[
-                narf_wireless::CIPHER_SUITE_CCMP,
-                narf_wireless::CIPHER_SUITE_AES_CMAC,
-            ]
-        } else {
-            &[narf_wireless::CIPHER_SUITE_CCMP]
-        }
+        super::sc_security::station_cipher_suites(true)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_capable

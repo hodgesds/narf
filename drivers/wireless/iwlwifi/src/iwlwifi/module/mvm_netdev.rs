@@ -163,6 +163,8 @@ struct Radio {
     channels: Vec<u8>,
     wpa2: bool,
     sae: bool,
+    /// The firmware installs GCMP/GCMP-256/BIP-GMAC (new RX API).
+    aead: bool,
     ht20: bool,
     vht: bool,
     he: bool,
@@ -991,7 +993,8 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     if radio.sae {
         flags |= wifi::FLAG_SAE_OFFLOAD;
     }
-    let ciphers = [narf_wireless::CIPHER_SUITE_CCMP];
+    // The built-in wiphy's list (mvm/mac80211.c, new-RX-API gated).
+    let ciphers = super::super::sc_security::station_cipher_suites(radio.aead);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -1049,6 +1052,7 @@ pub(crate) async fn start(
     let irq = owner.station_irq();
     let wpa2 = owner.station_wpa2_supported();
     let sae = owner.station_sae_supported();
+    let aead = owner.security_ciphers().0.len() > 1;
     let ht20 = owner.supports_native_ht20();
     let vht = ht20 && vht_nvm;
     let he = owner.supports_native_he_contract();
@@ -1086,6 +1090,7 @@ pub(crate) async fn start(
         channels,
         wpa2,
         sae,
+        aead,
         ht20,
         vht,
         he,

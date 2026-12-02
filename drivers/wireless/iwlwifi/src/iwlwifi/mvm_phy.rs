@@ -754,13 +754,34 @@ impl super::Owner {
             ies = &ies[end..];
         }
         use narf_wireless::association::{AkmSet, JoinOptions, Pmf};
+        let pmf = security.is_wpa2() && peer_mfp && self.station_sae_supported();
+        // The data and BIP suites this firmware installs, chosen from the
+        // AP's offer as the in-driver supplicant (`Ciphers::select`); an
+        // optional PMF offer with an unusable BIP suite drops PMF.
+        let (data, mgmt) = self.security.ciphers();
+        let rsn = super::super::sc_security::rsn_element(&bss.information_elements)
+            .and_then(narf_wireless::rsn::RsnIe::decode_body);
+        let chosen = rsn.as_ref().filter(|_| security.is_wpa2()).and_then(|rsn| {
+            narf_wireless::rsn::Ciphers::select(rsn, data, mgmt, pmf)
+                .map(|ciphers| (ciphers, pmf))
+                .or_else(|| {
+                    (pmf && rsn.rsn_capabilities & narf_wireless::rsn::RSN_CAP_MFP_REQUIRED == 0)
+                        .then(|| narf_wireless::rsn::Ciphers::select(rsn, data, mgmt, false))
+                        .flatten()
+                        .map(|ciphers| (ciphers, false))
+                })
+        });
         let options = JoinOptions::default().with_akms(AkmSet::ALL).with_pmf(
-            if security.is_wpa2() && peer_mfp && self.station_sae_supported() {
+            if chosen.map_or(pmf, |(_, pmf)| pmf) {
                 Pmf::Optional
             } else {
                 Pmf::Disabled
             },
         );
+        let options = match chosen {
+            Some((ciphers, _)) => options.with_ciphers(ciphers),
+            None => options,
+        };
         let mut plan = JoinPlan::prepare_with_options(
             bss,
             local,

@@ -225,6 +225,42 @@ impl Ciphers {
                     .unwrap_or(Suite::standard(CIPHER_BIP_CMAC_128))
                     == Suite::standard(self.group_mgmt))
     }
+    /// The suites a station selects from an AP RSNE when its hardware
+    /// installs the `data` ciphers (pairwise and group) and the `mgmt`
+    /// BIP ciphers (hostap `wpa_supplicant_set_suites`): CCMP-128 when the
+    /// AP offers it (wpa_supplicant's default `pairwise=CCMP`, so existing
+    /// CCMP networks keep CCMP), else the first offered supported suite in
+    /// `wpa_pick_pairwise_cipher` order (CCMP-256, GCMP-256, GCMP-128);
+    /// the AP's group cipher; and the AP's group management cipher
+    /// (BIP-CMAC-128 when the RSNE omits it). Under `pmf` an unsupported
+    /// management cipher is no selection; without PMF the management
+    /// cipher is unused and stays the default.
+    pub fn select(ap: &RsnIe, data: &[u8], mgmt: &[u8], pmf: bool) -> Option<Self> {
+        let standard = |suite: Suite| (suite.oui == RSN_OUI).then_some(suite.suite_type);
+        let offered = |cipher: u8| ap.pairwise_ciphers.contains(&Suite::standard(cipher));
+        let pairwise = [
+            CIPHER_CCMP_128,
+            CIPHER_CCMP_256,
+            CIPHER_GCMP_256,
+            CIPHER_GCMP_128,
+        ]
+        .into_iter()
+        .find(|cipher| data.contains(cipher) && offered(*cipher))?;
+        let group = standard(ap.group_cipher).filter(|cipher| data.contains(cipher))?;
+        let group_mgmt = match ap.group_management_cipher {
+            Some(suite) if pmf => standard(suite)?,
+            _ => CIPHER_BIP_CMAC_128,
+        };
+        if pmf && !mgmt.contains(&group_mgmt) {
+            return None;
+        }
+        let ciphers = Self {
+            pairwise,
+            group,
+            group_mgmt,
+        };
+        ciphers.valid().then_some(ciphers)
+    }
 }
 
 /// Decoded RSN IE body (the 2-byte ID/length prefix is the caller's

@@ -54,8 +54,8 @@ pub struct Connection {
     receive_epoch: u64,
     pub authorized: bool,
     pub last_beacon: u64,
-    group_keys: [Option<[u8; 16]>; 4],
-    pairwise_key: Option<[u8; 16]>,
+    group_keys: [Option<security::Key>; 4],
+    pairwise_key: Option<security::Key>,
     tx_antenna: u32,
     rates: super::rates::Rates,
     phy: super::ht_vht::Negotiated,
@@ -66,9 +66,10 @@ pub struct Connection {
     power_inflight: bool,
     rx_ba: [Option<super::aggregation::Window>; super::aggregation::MAX_TIDS],
     actions: VecDeque<Vec<u8>>,
-    /// 802.11w IGTK store (BIP-CMAC-128), populated from message 3 on
-    /// negotiated PSK/SAE PMF. `mfp_active` records actual IGTK adoption.
-    mfp: narf_wireless::mfp::MfpKeyStore,
+    /// 802.11w IGTK store (the negotiated BIP suite), populated from
+    /// message 3 on negotiated PSK/SAE PMF. `mfp_active` records actual
+    /// IGTK adoption.
+    mfp: narf_wireless::mfp::BipKeyStore,
     mfp_active: bool,
     pmf_negotiated: bool,
     management_pn: u64,
@@ -132,12 +133,7 @@ impl Drop for Connection {
         for key in self.group_keys.iter_mut().flatten() {
             key.zeroize();
         }
-        for key in [&mut self.mfp.active, &mut self.mfp.next]
-            .into_iter()
-            .flatten()
-        {
-            key.key.zeroize();
-        }
+        // BipKey material is Zeroizing and is cleared when the store drops.
     }
 }
 
@@ -227,7 +223,7 @@ impl Connection {
             power_inflight: false,
             rx_ba: core::array::from_fn(|_| None),
             actions: VecDeque::new(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             mfp_active: false,
             pmf_negotiated: false,
             management_pn: 0,
@@ -833,7 +829,7 @@ impl Connection {
             power_inflight: false,
             rx_ba: core::array::from_fn(|_| None),
             actions: VecDeque::new(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             mfp_active: false,
             pmf_negotiated: profile.pmf,
             management_pn: 0,
@@ -898,6 +894,7 @@ impl Connection {
                 this.beacon.rsn.clone().ok_or("AP has no RSN IE")?,
             )
             .with_pmf(profile.pmf)
+            .with_ciphers(profile.ciphers)?
             .with_station_rsn(profile.rsne.clone().ok_or("MLD station RSNE missing")?)
             .with_rsn_extensions(station_rsnxe, ap_rsnxe)?;
             this.security = Some(match &this.mld {
@@ -2485,7 +2482,12 @@ impl Connection {
                         if frame[1] & 0xc7 != 0 || frame[22] & 15 != 0 || mpdu.amsdu {
                             return Ok(None);
                         }
-                        let Some(body) = mpdu.body(24, 0).filter(|body| body.len() == 20) else {
+                        // Reason code plus the MMIE: 18 octets for an
+                        // 8-octet BIP-CMAC-128 MIC, 26 for a 16-octet one.
+                        let Some(body) = mpdu
+                            .body(24, 0)
+                            .filter(|body| matches!(body.len(), 20 | 28))
+                        else {
                             return Ok(None);
                         };
                         // A further link's group management uses that
@@ -2494,7 +2496,9 @@ impl Connection {
                             Some(index) => &mut self.mld_links[index].mfp,
                             None => &mut self.mfp,
                         };
-                        if narf_wireless::mfp::verify_inbound(store, &frame[..24], body).is_err() {
+                        if !narf_wireless::mfp::bip_verify(store, &frame[..24], body)
+                            .is_ok_and(|reason| reason.len() == 2)
+                        {
                             return Ok(None);
                         }
                     } else if super::sc_security::robust_unicast_body(
@@ -2566,6 +2570,14 @@ impl Connection {
         self.mld_links
             .iter()
             .position(|valid| valid.link_id() == link && valid.active.is_some())
+    }
+
+    /// The installed pairwise key's cipher and MFP flag, for the SEC_KEY
+    /// MODIFY that moves it to a new STA mask.
+    fn pairwise_pmf(&self) -> Option<(u8, bool)> {
+        self.pairwise_key
+            .as_ref()
+            .map(|key| (key.cipher(), self.pmf_negotiated))
     }
 
     /// Pairwise SEC_KEY STA mask: every active link STA.
@@ -3135,24 +3147,26 @@ impl Connection {
     /// The association link's group keys (GTK 1..3 at their current RX PN
     /// floor, IGTKs at their BIP floor) for its link STA only
     /// (`iwl_mld_get_key_sta_mask`, installed by `ieee80211_key_switch_links`).
-    fn association_group_keys(&self) -> Vec<super::sc_mlo::LinkKey<'_>> {
+    fn association_group_keys(&self) -> Vec<super::sc_mlo::LinkKey> {
         let mut keys = Vec::new();
         for (id, key) in self.group_keys.iter().enumerate().skip(1) {
             if let Some(key) = key {
                 keys.push(super::sc_mlo::LinkKey {
                     id: id as u8,
-                    key,
+                    key: *key,
                     rx_pn: self.replay.group[id].iter().copied().max().unwrap_or(0),
                 });
             }
         }
         if self.mfp_active {
             for igtk in [&self.mfp.active, &self.mfp.next].into_iter().flatten() {
-                keys.push(super::sc_mlo::LinkKey {
-                    id: igtk.key_id as u8,
-                    key: &igtk.key,
-                    rx_pn: igtk.rx_pn,
-                });
+                if let Some(key) = security::Key::new(igtk.cipher(), igtk.material()) {
+                    keys.push(super::sc_mlo::LinkKey {
+                        id: igtk.key_id as u8,
+                        key,
+                        rx_pn: igtk.rx_ipn,
+                    });
+                }
             }
         }
         keys
@@ -3185,9 +3199,9 @@ impl Connection {
             return Err("native MLD association link cannot be deactivated now");
         }
         let (further, _) = self.association_further(hw)?;
-        let group_ids: Vec<u8> = self.association_group_keys().iter().map(|k| k.id).collect();
+        let group_ids = self.association_group_keys();
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
             hw, &binding, &further, pairwise, &baid_tids, &group_ids,
@@ -3224,7 +3238,7 @@ impl Connection {
             return Err("native MLD association PHY0 is owned by another link");
         }
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::activate_further_link(
             hw,
@@ -3299,7 +3313,8 @@ impl Connection {
                     id,
                     true,
                     false,
-                    Some(key),
+                    key,
+                    true,
                     pn,
                 )?;
                 if !hw.command(5, 0x18, &body[..]).await?.payload.is_empty() {
@@ -3329,12 +3344,10 @@ impl Connection {
                 .and_then(|old| old.igtk.as_ref())
                 .is_none_or(|(old, old_id, _)| old != igtk || old_id != id)
             {
-                link.mfp
-                    .install_active(*igtk, *id)
-                    .map_err(|_| "invalid MLD further-link IGTK")?;
-                if let Some(active) = link.mfp.active.as_mut() {
-                    active.rx_pn = *ipn;
-                }
+                let key =
+                    narf_wireless::mfp::BipKey::new(igtk.cipher(), igtk.material(), *id, *ipn)
+                        .map_err(|_| "invalid MLD further-link IGTK")?;
+                link.mfp.install_active(key);
             }
         }
         self.mld_links[index].keys = Some(keys);
@@ -3392,7 +3405,7 @@ impl Connection {
         let further = valid.further_link(hw, owner, phy_id)?;
         let tlc = valid.tlc(hw, station)?;
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::activate_further_link(
             hw,
@@ -3433,9 +3446,9 @@ impl Connection {
         let valid = &self.mld_links[index];
         let (owner, phy_id) = valid.active.ok_or("native MLD link is not active")?;
         let further = valid.further_link(hw, owner, phy_id)?;
-        let group_ids: Vec<u8> = valid.group_keys().iter().map(|key| key.id).collect();
+        let group_ids = valid.group_keys();
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
             hw, &binding, &further, pairwise, &baid_tids, &group_ids,
@@ -3499,9 +3512,9 @@ impl Connection {
             .as_ref()
             .and_then(|keys| keys.igtk.as_ref())
             .is_some_and(|(material, id, _)| {
-                self.mfp
-                    .find_by_key_id(*id)
-                    .is_none_or(|old| old.key != *material)
+                self.mfp.find(*id).is_none_or(|old| {
+                    old.cipher() != material.cipher() || old.material() != material.material()
+                })
             });
         if let Some(keys) = &response.keys {
             let validated = (|| {
@@ -3596,8 +3609,16 @@ impl Connection {
             if let Some(pairwise) = keys.pairwise.as_ref() {
                 if self.pairwise_key.as_ref() != Some(pairwise) {
                     hw.drain_transmits().await?;
-                    if self.pairwise_key.is_some() {
-                        remove_key(hw, self.pairwise_mask(), 0, false, self.pmf_negotiated).await?;
+                    if let Some(old) = self.pairwise_key {
+                        remove_key(
+                            hw,
+                            self.pairwise_mask(),
+                            0,
+                            false,
+                            self.pmf_negotiated,
+                            &old,
+                        )
+                        .await?;
                     }
                     install_key(
                         hw,
@@ -3629,8 +3650,9 @@ impl Connection {
                 // An association link a primary-link switch deactivated
                 // keeps its new GTK for its restoration.
                 if let Some(mask) = self.association_key_mask() {
-                    if self.group_keys[id].is_some() {
-                        remove_key(hw, mask, keys.group_id, true, self.pmf_negotiated).await?;
+                    if let Some(old) = self.group_keys[id] {
+                        remove_key(hw, mask, keys.group_id, true, self.pmf_negotiated, &old)
+                            .await?;
                     }
                     install_key(
                         hw,
@@ -3665,8 +3687,12 @@ impl Connection {
                     return Err("invalid IGTK key index");
                 }
                 if let Some(mask) = self.association_key_mask() {
-                    if self.mfp.find_by_key_id(key_id).is_some() {
-                        remove_key(hw, mask, key_id as u8, true, true).await?;
+                    if let Some(old) = self
+                        .mfp
+                        .find(key_id)
+                        .and_then(|old| security::Key::new(old.cipher(), old.material()))
+                    {
+                        remove_key(hw, mask, key_id as u8, true, true, &old).await?;
                     }
                     install_key(hw, mask, key_id as u8, true, true, &material, ipn).await?;
                 }
@@ -3677,16 +3703,16 @@ impl Connection {
             self.open_receive_epoch(hw).await?;
         }
         if let Some((material, key_id, ipn)) = pending_igtk {
-            // This slot is about to be replaced by the previous active key.
-            // The shared BIP store has plain arrays, so retire its old bytes
-            // explicitly before rotating the two native station slots.
-            if let Some(old) = &mut self.mfp.next {
-                old.key.zeroize();
-            }
-            self.mfp
-                .install_active(*material, key_id)
-                .map_err(|_| "invalid IGTK key index")?;
-            self.mfp.active.as_mut().unwrap().rx_pn = ipn;
+            // The shared BIP store keeps Zeroizing material; the rotated-out
+            // key is cleared when it drops.
+            let key = narf_wireless::mfp::BipKey::new(
+                material.cipher(),
+                material.material(),
+                key_id,
+                ipn,
+            )
+            .map_err(|_| "invalid IGTK key index")?;
+            self.mfp.install_active(key);
             self.mfp_active = true;
             // Key adoption and controlled-port publication are separate
             // boundaries. Close capture again before held M4 TX so ordinary
@@ -3716,7 +3742,7 @@ impl Connection {
         hw.commit_receive_epoch(self.receive_epoch)
     }
 
-    /// Append a BIP-CMAC-128 MMIE to a group-addressed robust management
+    /// Append the negotiated BIP suite's MMIE to a group-addressed robust management
     /// frame body and stamp its MIC/IPN under the active IGTK (802.11w TX,
     /// §12.5.4). This is the transmit counterpart to the inbound MMIE
     /// verification in `receive_frame`. A station never emits group-addressed
@@ -3732,7 +3758,7 @@ impl Connection {
             return Err("management-frame protection is not active");
         }
         let igtk = self.mfp.active.as_mut().ok_or("no active IGTK installed")?;
-        narf_wireless::mfp::protect_outbound(igtk, hdr_24, body).map_err(|_| "BIP protect failed")
+        narf_wireless::mfp::bip_protect(igtk, hdr_24, body).map_err(|_| "BIP protect failed")
     }
 
     #[cfg(feature = "builtin")]
@@ -3890,9 +3916,10 @@ async fn remove_key(
     id: u8,
     group: bool,
     pmf: bool,
+    key: &security::Key,
 ) -> Result<(), &'static str> {
-    super::sc_security::key_command(id, group, pmf, None, 0)?;
-    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, None, 0)?;
+    super::sc_security::key_command(id, group, pmf, key, false, 0)?;
+    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, key, false, 0)?;
     let receipt = hw.command(5, 0x18, &body[..]).await?;
     if !receipt.payload.is_empty() {
         return Err("unexpected native key-removal receipt");
@@ -3906,14 +3933,14 @@ async fn install_key(
     id: u8,
     group: bool,
     pmf: bool,
-    key: &[u8; 16],
+    key: &security::Key,
     rx_pn: u64,
 ) -> Result<(), &'static str> {
     if hw.version(5, 0x18).map(|v| v.0) != Some(1) {
         return Err("unsupported security key command");
     }
-    super::sc_security::key_command(id, group, pmf, None, 0)?;
-    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, Some(key), rx_pn)?;
+    super::sc_security::key_command(id, group, pmf, key, true, rx_pn)?;
+    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, key, true, rx_pn)?;
     let receipt = hw.command(5, 0x18, &body[..]).await?;
     if !receipt.payload.is_empty() {
         return Err("unexpected native key-install receipt");

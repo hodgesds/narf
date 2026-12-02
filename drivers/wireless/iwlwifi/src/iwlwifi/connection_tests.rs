@@ -52,7 +52,7 @@ fn connection() -> Connection {
             (tid == 0).then(|| Window::new(3, 0, 1, 100, 64, 0, 0).unwrap())
         }),
         actions: VecDeque::new(),
-        mfp: narf_wireless::mfp::MfpKeyStore::new(),
+        mfp: narf_wireless::mfp::BipKeyStore::new(),
         mfp_active: false,
         pmf_negotiated: false,
         management_pn: 0,
@@ -280,7 +280,8 @@ fn smoke_connection_mfp_drops_forged_deauth() -> TestResult {
 
     // Valid MMIE → honored (link torn down).
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     let payload = mgmt_mpdu_payload(&signed);
     let mpdu = scan_api::mpdu(&payload).unwrap();
@@ -291,7 +292,8 @@ fn smoke_connection_mfp_drops_forged_deauth() -> TestResult {
 
     // Tampered MIC → dropped, link preserved.
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     let mut forged = signed.clone();
     let last = forged.len() - 1;
@@ -366,7 +368,8 @@ kernel_test_in!(
 fn smoke_connection_protect_group_mgmt_roundtrips() -> TestResult {
     let key = [0x3c; 16];
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     // Group-addressed deauth we (as an AP) would emit: A1 broadcast.
     let mut hdr = [0u8; 24];
