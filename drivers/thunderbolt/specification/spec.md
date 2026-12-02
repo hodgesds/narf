@@ -201,9 +201,15 @@ bus-master revocation quarantines the controller's DMA/IRQ ownership. Config
 submission and receive/repost operations run through the PCI capability's
 `invoke` epoch check; revocation stops new work while teardown still quiesces
 the owned hardware. A malformed terminal reply poisons the channel. Config
-replies must match route, port, space, offset, length and sequence; a timeout
-or cancelled transaction poisons the channel so a late reply cannot satisfy a
-new command. Wire packets carry big-endian DWORDs and CRC32C. A received
+replies must match route, port, space, offset, length and sequence. Each
+configuration read or write is sent up to four times (Linux
+`TB_CTL_RETRIES`), each attempt with a fresh sequence number and a 100 ms
+wait (Linux `TB_TIMEOUT`), and only a timeout is retried. A late reply
+to an earlier attempt cannot satisfy a later one, because the sequence
+number differs. A transaction that times out on every attempt returns
+`Timeout` and leaves the channel usable, as in Linux. A transaction
+cancelled mid-wait poisons the channel, because its reply may still be
+in flight. Wire packets carry big-endian DWORDs and CRC32C. A received
 control frame is accepted on its length (at least the CRC, a DWORD
 multiple, within the 256-byte frame) and its software CRC32C alone, as in
 Linux `tb_ctl_rx_callback`; the packet type is the descriptor's EOF PDF.
