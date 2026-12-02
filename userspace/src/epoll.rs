@@ -3654,7 +3654,7 @@ mod tests {
         if !ep.ctl_del(FD, &file_ops) {
             return TestResult::Fail("CTL_DEL failed");
         }
-        if ep.ctl_mod(FD, &file_ops, EPOLLOUT, 0x22, &ep_ops) {
+        if ep.ctl_mod(FD, &file_ops, EPOLLOUT, 0x22, &ep_ops) == CtlModOutcome::Applied {
             return TestResult::Fail("CTL_MOD after DEL must fail (ENOENT)");
         }
         if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x33, &ep_ops) {
