@@ -36,6 +36,9 @@ struct Firmware {
     resets: usize,
     stall_reset: bool,
     reject_vsi: bool,
+    /// Fail every `mac_address_write` (0x0108) with an AQ error.
+    reject_mac_write: bool,
+    mac_writes: usize,
     key_commands: usize,
     lut_commands: usize,
     mapping_commands: usize,
@@ -97,6 +100,12 @@ impl Firmware {
                     buf[2] = 1;
                     buf[16] = vsi::ELEMENT_TYPE_VSI;
                     buf[18] = 7;
+                }
+                0x0108 => {
+                    self.mac_writes += 1;
+                    if self.reject_mac_write {
+                        d.retval = 5;
+                    }
                 }
                 0x0212 => {
                     if self.reject_vsi {
@@ -227,6 +236,8 @@ impl Fixture {
             resets: 0,
             stall_reset: false,
             reject_vsi: false,
+            reject_mac_write: false,
+            mac_writes: 0,
             key_commands: 0,
             lut_commands: 0,
             mapping_commands: 0,
@@ -284,6 +295,7 @@ impl Drop for Fixture {
         self.edit(|fw| {
             fw.stall_reset = false;
             fw.reject_vsi = false;
+            fw.reject_mac_write = false;
         });
         self.hardware.take();
         *MODEL.lock() = 0;
@@ -544,6 +556,69 @@ fn smoke_i40e_all_queues_deliver_and_rearm() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/i40e", smoke_i40e_all_queues_deliver_and_rearm);
+
+/// Linux `i40e_suspend` -> `i40e_io_suspend` returns 0 when firmware
+/// rejects `i40e_enable_mc_magic_wake`'s `mac_address_write` (that
+/// function is `void`: it logs, and a failed first write skips the
+/// second). The PF still quiesces and arms PFPM, so the PM core, which
+/// resumes only devices whose suspend succeeded, brings it back.
+fn smoke_i40e_suspend_survives_magic_wake_rejection() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    let mut fixture = Fixture::new(4, I40E_DEV_SFP_XL710);
+    if fixture
+        .hardware
+        .as_mut()
+        .unwrap()
+        .initialize(false)
+        .is_err()
+    {
+        return TestResult::Fail("model PF initialization failed");
+    }
+    let csr = fixture.hardware.as_ref().unwrap().csr;
+    let (rx_prod, rx_cons) = channel();
+    let (tx_prod, _tx_cons) = channel();
+    let device = Arc::new(I40eNic::new(
+        fixture.hardware.take().unwrap(),
+        rx_cons,
+        tx_prod,
+    ));
+    device.set_wol_board(wol::WolBoard {
+        partition_id_one: true,
+        nvm_word: 0,
+        mc_magic_wake: true,
+    });
+    if device.set_wol(wol::WAKE_MAGIC).is_err() {
+        return TestResult::Fail("the board record must admit magic-packet WoL");
+    }
+    fixture.edit(|fw| {
+        fw.reject_mac_write = true;
+        fw.mac_writes = 0;
+    });
+    let suspended = DevicePmOps::suspend(&*device);
+    let writes = fixture.edit(|fw| fw.mac_writes);
+    // SAFETY: fixture-owned CSR bank covers the PFPM words.
+    let pfpm = unsafe { (csr.read32(REG_PFPM_APM), csr.read32(REG_PFPM_WUFC)) };
+    let gated = device.suspended.load(Ordering::Acquire);
+    let resumed = DevicePmOps::resume(&*device);
+    drop(rx_prod);
+    if suspended.is_err() {
+        return TestResult::Fail("a rejected magic-wake write must not fail i40e_suspend");
+    }
+    if writes != 1 {
+        return TestResult::Fail("a failed LAA_WOL write must skip the MC_MAG_EN write");
+    }
+    if pfpm != wol::suspend_pfpm(true) || !gated {
+        return TestResult::Fail("the PF must still quiesce and arm PFPM");
+    }
+    if resumed.is_err() || device.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("the suspended PF must resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/i40e",
+    smoke_i40e_suspend_survives_magic_wake_rejection
+);
 
 /// Link-sample media fixture (issue #791 / #867). The params array
 /// is the same spec-shaped `struct i40e_aqc_get_link_status` frame

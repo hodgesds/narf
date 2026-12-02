@@ -9,10 +9,12 @@
 //!   request gate, drain the controller (`wait_idle`), then cut the
 //!   SD clock and card power (SDHCI 3.00 §2.2.14 / §2.2.10). A
 //!   controller whose DAT line stays busy reports `Busy`, which
-//!   aborts the system suspend; the suspended flag stays set and the
-//!   orchestrator's abort path runs the resume handlers
-//!   (`power/src/suspend.rs` resumes every device after a failed
-//!   fan-out), exactly like AHCI.
+//!   aborts the system suspend, and leaves the card as it was:
+//!   powered, not suspended, I/O accepted again. That is Linux
+//!   `_mmc_sd_suspend` (`drivers/mmc/core/sd.c`), whose failing
+//!   deselect skips `mmc_power_off` and `mmc_card_set_suspended`; the
+//!   PM core resumes only devices whose suspend succeeded
+//!   (`device_resume` checks `power.is_suspended`).
 //! - **Resume**: re-run the bring-up hardware sequence against the
 //!   SAME mapped BAR0 (reset, 3.3 V power-on, 400 kHz init clock,
 //!   timeout, interrupt enables) and re-identify the card, then
@@ -300,9 +302,11 @@ fn suspend_all() -> Result<(), DeviceSuspendError> {
     // Drain the controller before cutting power: DAT_INHIBIT clears
     // once the in-flight data phase is done. A line that stays busy
     // past the 1 s budget aborts the suspend (Busy) instead of
-    // powering off mid-transfer; the flag stays set and the
-    // orchestrator's abort path runs the resume handlers.
+    // powering off mid-transfer. Nothing was powered off, so the card
+    // is left as it was, as `_mmc_sd_suspend` leaves it when its
+    // deselect fails: I/O is accepted again and no resume is owed.
     if ctrl.wait_idle(true).is_err() {
+        SYSTEM_SUSPENDED.store(false, Ordering::Release);
         return Err(DeviceSuspendError::Busy);
     }
     power_off(ctrl);
@@ -527,32 +531,45 @@ mod tests {
         fixture_pm_suspend_powers_off_and_resume_reidentifies
     );
 
-    fn fixture_pm_suspend_busy_aborts_and_resume_recovers() -> TestResult {
+    fn fixture_pm_suspend_busy_abort_leaves_card_as_it_was() -> TestResult {
         let (transport, saved) = install(partitioned_image());
         let result = (|| {
             identify_and_publish()?;
             // Hold DAT_INHIBIT: the controller looks mid-transfer, so
             // the suspend drain must time out and abort the suspend.
             transport.write32(REG_PRESENT_STATE, PSTATE_DAT_INHIBIT);
+            let powered = (
+                transport.read16(REG_CLOCK_CONTROL),
+                transport.read8(REG_POWER_CONTROL),
+            );
             match suspend_all() {
                 Err(DeviceSuspendError::Busy) => {}
                 Ok(()) => return Err("suspend must report Busy with DAT_INHIBIT held"),
                 Err(_) => return Err("suspend must report Busy (not DriverError)"),
             }
-            // The flag stays set (AHCI contract) so I/O still refuses
-            // while the abort is unwound by the resume handlers.
-            if !is_system_suspended() {
-                return Err("suspended flag must stay set after a Busy abort");
+            // `_mmc_sd_suspend`: a failed suspend leaves the card as it
+            // was. Nothing is powered off and the flag is clear, so the
+            // PM core, which does not resume a failed device, owes it
+            // nothing.
+            if is_system_suspended() || is_powered_down() {
+                return Err("a Busy abort must leave the controller as it was");
             }
-            if read_sdhci0_block(2048).is_ok() {
-                return Err("block I/O must fail after a Busy abort");
+            if (
+                transport.read16(REG_CLOCK_CONTROL),
+                transport.read8(REG_POWER_CONTROL),
+            ) != powered
+            {
+                return Err("a Busy abort must not cut the SD clock or card power");
             }
-            // The transfer finishes; the orchestrator's abort path runs
-            // resume, which re-inits and restores service.
+            // The transfer finishes: I/O flows with no resume at all.
             transport.write32(REG_PRESENT_STATE, 0);
-            resume_all().map_err(|_| "resume after Busy abort failed")?;
             if read_sdhci0_block(2048).is_err() {
-                return Err("I/O must work after the abort-path resume");
+                return Err("I/O must work after a Busy abort, with no resume");
+            }
+            // A resume of the never-suspended controller is a no-op.
+            resume_all().map_err(|_| "resume of a live controller failed")?;
+            if read_sdhci0_block(2048).is_err() {
+                return Err("I/O must still work after the no-op resume");
             }
             Ok(())
         })();
@@ -564,7 +581,7 @@ mod tests {
     }
     kernel_test_in!(
         "drivers/storage/sdhci/pm",
-        fixture_pm_suspend_busy_aborts_and_resume_recovers
+        fixture_pm_suspend_busy_abort_leaves_card_as_it_was
     );
 
     /// Transport that delegates to the fixture except for the card-

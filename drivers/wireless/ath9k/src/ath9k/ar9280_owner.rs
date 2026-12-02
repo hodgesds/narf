@@ -681,7 +681,19 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
     o.radio = calibration::ar9280::Calibration::default();
     o.attempted = true;
     o.suspended = true;
-    identity::sleep_ar9280(o.mmio, o.cap, o.aspm).map_err(|_| DeviceSuspendError::DriverError)
+    // `ath_pci_suspend` returns 0: `ath9k_hw_disable` is void and
+    // `ath9k_hw_setpower(FULL_SLEEP)`'s result is ignored. The owner is
+    // marked suspended, so a chip that does not reach FULL_SLEEP is
+    // logged, not failed; the PM core resumes only devices whose suspend
+    // succeeded, and resume's generation reset re-proves the chip.
+    if let Err(error) = identity::sleep_ar9280(o.mmio, o.cap, o.aspm) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "ath9k: AR9280 chip sleep for suspend failed: {:?}; resume resets it",
+            error
+        );
+    }
+    Ok(())
 }
 
 /// `pci.c::ath_pci_resume`: re-disable PCI RETRY_TIMEOUT (config 0x41) that

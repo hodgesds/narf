@@ -434,8 +434,13 @@ kernel_test_in!(
     smoke_btintel_pcie_pm_suspend_resume
 );
 
+/// Linux `btintel_pcie_suspend_late`: a D3 entry the firmware never
+/// acknowledges fails the suspend with -EBUSY and leaves the D3 request
+/// written; `hci_suspend_notifier`'s PM_POST_SUSPEND (`hci_resume_dev`)
+/// brings the HCI back. So the failed suspend reports Busy, the pump is
+/// unparked, and exactly one D3_HOT was written.
 #[cfg(target_arch = "x86_64")]
-fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_rolls_back() -> TestResult {
+fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_unparks() -> TestResult {
     use crate::btintel_pcie as bt;
     use narf_power::device_pm;
 
@@ -455,30 +460,27 @@ fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_rolls_back() -> TestResult {
         Arc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
     );
 
-    // The firmware never acks D3: the suspend fan-out must report
-    // the failure (so the orchestrator aborts the cycle) and the
-    // pump must stay parked for the rollback resume.
-    if device_pm::suspend_all_devices().ok() {
+    // The firmware never acks D3: the suspend fan-out reports the
+    // failure (so the orchestrator aborts the cycle) as Busy.
+    let report = device_pm::suspend_all_devices();
+    let outcome = report
+        .outcomes
+        .iter()
+        .find(|o| o.name == "btintel-pcie")
+        .map(|o| o.result);
+    if report.ok() || outcome != Some(Err(device_pm::DeviceSuspendError::Busy)) {
         btintel_pcie_pm_reset();
-        return TestResult::Fail("suspend fan-out hid the D3 timeout");
+        return TestResult::Fail("suspend fan-out did not report the D3 timeout as Busy");
     }
-    if !narf_bluetooth::pm::is_parked(index) {
-        btintel_pcie_pm_reset();
-        return TestResult::Fail("failed suspend left the pump unparked");
-    }
-    // Rollback resume: D0 is a no-op against a device that never
-    // entered D3, and the pump comes back.
-    if !device_pm::resume_all_devices().ok() {
-        btintel_pcie_pm_reset();
-        return TestResult::Fail("rollback resume failed after the D3 timeout");
-    }
+    // hci_resume_dev: the pump is back without any device resume.
     if narf_bluetooth::pm::is_parked(index) {
         btintel_pcie_pm_reset();
-        return TestResult::Fail("rollback resume did not unpark the controller");
+        return TestResult::Fail("failed suspend left the pump parked");
     }
-    if regs.writes() != vec![bt::POWER_STATE_D3_HOT, bt::POWER_STATE_D0] {
+    // btintel_pcie_set_dxstate undoes nothing: one D3 request, no D0.
+    if regs.writes() != vec![bt::POWER_STATE_D3_HOT] || regs.rearms() != 0 {
         btintel_pcie_pm_reset();
-        return TestResult::Fail("rollback resume did not write D0 after the failed D3");
+        return TestResult::Fail("failed suspend must leave exactly the one D3_HOT request");
     }
     btintel_pcie_pm_reset();
     TestResult::Pass
@@ -486,7 +488,7 @@ fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_rolls_back() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "bluetooth/btintel_pcie",
-    smoke_btintel_pcie_pm_d3_timeout_aborts_and_rolls_back
+    smoke_btintel_pcie_pm_d3_timeout_aborts_and_unparks
 );
 
 #[cfg(target_arch = "x86_64")]

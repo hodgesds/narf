@@ -858,12 +858,23 @@ fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     controller.packet_attempted = true;
     controller.suspended = true;
     let aspm = controller.pcie_aspm;
-    identity::sleep(
+    // `ath_pci_suspend` returns 0: `ath9k_hw_disable` is void and
+    // `ath9k_hw_setpower(FULL_SLEEP)`'s result is ignored. The owner is
+    // marked suspended, so a chip that does not reach FULL_SLEEP is
+    // logged, not failed; the PM core resumes only devices whose suspend
+    // succeeded, and resume's generation reset re-proves the chip.
+    if let Err(error) = identity::sleep(
         controller._mmio,
         controller._cap,
         aspm.then_some(controller.baseband.xe2_gain && controller.identity.revision >= 2),
-    )
-    .map_err(|_| DeviceSuspendError::DriverError)
+    ) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "ath9k: chip sleep for suspend failed: {:?}; resume resets it",
+            error
+        );
+    }
+    Ok(())
 }
 
 /// `pci.c::ath_pci_resume`: re-disable PCI RETRY_TIMEOUT (config 0x41) that

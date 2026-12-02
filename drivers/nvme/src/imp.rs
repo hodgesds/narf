@@ -6386,16 +6386,18 @@ impl narf_power::device_pm::DevicePmOps for NvmePm {
                 Ok(())
             }
             SlotSuspend::Suspended(shutdown::ShutdownOutcome::TimedOut) => {
-                // `DeviceSuspendError::DriverError` is documented for
-                // exactly this: the controller didn't acknowledge the
-                // shutdown notification. The queues are still torn
-                // down, so the orchestrator's rollback resume rebuilds
-                // the controller.
+                // Linux `nvme_suspend` -> `nvme_disable_prepare_reset` ->
+                // `nvme_dev_disable(shutdown = true)` ignores
+                // `nvme_disable_ctrl`'s CC.SHN timeout ("shutdown"
+                // `nvme_wait_ready`) and returns 0: the queues are torn
+                // down and the controller is marked suspended, so the
+                // suspend succeeded and `nvme_resume` rebuilds it. The
+                // PM core resumes only devices whose suspend succeeded.
                 let _ = writeln!(
                     narf_console::Writer,
-                    "nvme: {name}: CC.SHN not acknowledged within the RTD3E budget; torn down anyway, reporting DriverError"
+                    "nvme: {name}: CC.SHN not acknowledged within the RTD3E budget; torn down anyway, resume rebuilds the controller"
                 );
-                Err(PmErr::DriverError)
+                Ok(())
             }
             SlotSuspend::Busy => {
                 let _ = writeln!(

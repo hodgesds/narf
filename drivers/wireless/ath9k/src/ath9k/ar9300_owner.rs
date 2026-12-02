@@ -1693,17 +1693,35 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
     o.fullsleep = true;
     // `ath9k_hw_setpower(FULL_SLEEP)` halts the BT GPM exchange when
     // MCI is enabled (`hw.c`); resume's generation reset re-runs
-    // `mci::reset`, which re-arms the engine.
+    // `mci::reset`, which re-arms the engine. `ar9003_mci_set_full_sleep`
+    // is void, so a failed halt does not stop the sleep below.
     {
         let mut link = o.mci_link.lock();
         if link.mci_enabled() {
             let mut io = ar9003::antenna::manual::Registers::new(o.mmio, o.cap, o.manual.clone());
-            ar9003::mci::set_full_sleep(&mut io, &mut link.btcoex.mci)
-                .map_err(|_| DeviceSuspendError::DriverError)?;
+            if let Err(error) = ar9003::mci::set_full_sleep(&mut io, &mut link.btcoex.mci) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "ath9k: AR9003 MCI full sleep for suspend failed: {:?}",
+                    error
+                );
+            }
         }
     }
+    // `ath_pci_suspend` returns 0: `ath9k_hw_disable` is void and
+    // `ath9k_hw_setpower(FULL_SLEEP)`'s result is ignored. The owner is
+    // marked suspended, so a chip that does not reach FULL_SLEEP is
+    // logged, not failed; the PM core resumes only devices whose suspend
+    // succeeded, and resume's generation reset re-proves the chip.
     let mut io = ar9003::antenna::manual::Registers::new(o.mmio, o.cap, o.manual.clone());
-    ar9003::disable_and_sleep(&mut io, o.wa).map_err(|_| DeviceSuspendError::DriverError)
+    if let Err(error) = ar9003::disable_and_sleep(&mut io, o.wa) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "ath9k: AR9003 chip sleep for suspend failed: {:?}; resume resets it",
+            error
+        );
+    }
+    Ok(())
 }
 
 /// `wow.c::ath9k_suspend` for an armed WoW configuration on an associated

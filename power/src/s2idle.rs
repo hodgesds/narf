@@ -459,9 +459,10 @@ fn s2idle_after_claim(
     }
     STAT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     suspend::set_phase(SuspendPhase::QuiescingDrivers);
-    // Same abort contract as S3: finish the fan-out, but never park
-    // with an outstanding DMA/mailbox transaction — roll back
-    // partial progress and let the caller retry later.
+    // Same abort contract as S3: dpm_suspend_start stops at the first
+    // device that fails, so nothing parks with an outstanding DMA/mailbox
+    // transaction; dpm_resume_end resumes the devices that did suspend and
+    // the caller can retry later.
     if !crate::device_pm::suspend_all_devices().ok() {
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();

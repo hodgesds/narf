@@ -18,7 +18,10 @@
 //! retry-later meaning in this protocol: the first suspend attempt
 //! with live tunnels latches the quiesce and is refused, the CM
 //! drains the paths in the background, and the orchestrator's
-//! retry proceeds once every domain is quiesced.
+//! retry proceeds once every domain is quiesced. The aborted
+//! transition still ends with `complete` (below), which cancels a
+//! latch the CM has not serviced by then and replays what it did
+//! drain, so a refusal that is never retried strands nothing.
 //!
 //! Suspend contract, by CM state:
 //!
@@ -60,14 +63,24 @@
 //! Resume contract:
 //!
 //! - Latches a replay request for every domain holding quiesced
-//!   tunnels (and cancels a suspend latch that never reached a
-//!   quiesce, e.g. the orchestrator's abort rollback). The CM task
-//!   re-scans, then replays each record through the original
-//!   activation path; a peer that vanished across the sleep is
-//!   torn down, not replayed.
+//!   tunnels. The CM task re-scans, then replays each record through
+//!   the original activation path; a peer that vanished across the
+//!   sleep is torn down, not replayed.
 //! - Returns `DriverError` when replay failures are outstanding at
 //!   call time, so a failed replay is named in the fan-out report;
 //!   the same call re-queues the failed tunnels for one retry.
+//!
+//! Complete contract (`dev_pm_ops.complete`; Linux `nhi_complete` ->
+//! `tb_domain_complete` -> `tb_complete`, run by `dpm_complete` at the
+//! end of every transition, whatever its outcome):
+//!
+//! - The PM core resumes only devices whose suspend succeeded
+//!   (`device_resume` checks `power.is_suspended`), so a refused
+//!   suspend gets no resume. Its latch is unwound here instead: a
+//!   suspend request that never reached a quiesce is cancelled, a
+//!   domain the CM already drained is latched for replay, and failed
+//!   replays are re-queued, exactly as the resume above does. After a
+//!   resume it finds nothing left to do.
 
 use narf_power::device_pm::DeviceSuspendError;
 
@@ -84,7 +97,24 @@ pub(crate) const PM_NAME: &str = "usb4-native-cm";
 /// harmless — it reports `Ok` for as long as no paths are live,
 /// orphaned, or awaiting replay.
 pub(crate) fn register() {
-    narf_power::device_pm::register_device_pm(PM_NAME, suspend, resume);
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, alloc::sync::Arc::new(CmPm));
+}
+
+/// The CM's `dev_pm_ops` (`nhi_pm_ops` over `tb_cm_ops`).
+#[derive(Debug)]
+struct CmPm;
+
+impl narf_power::device_pm::DevicePmOps for CmPm {
+    fn suspend(&self) -> Result<(), DeviceSuspendError> {
+        suspend()
+    }
+    fn resume(&self) -> Result<(), DeviceSuspendError> {
+        resume()
+    }
+    /// `nhi_complete` -> `tb_complete`: see the module docs.
+    fn complete(&self) {
+        let _ = super::tunnel::pm_on_resume();
+    }
 }
 
 fn suspend() -> Result<(), DeviceSuspendError> {

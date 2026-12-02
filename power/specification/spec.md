@@ -331,6 +331,7 @@ pub trait DevicePmOps: Send + Sync {
     fn freeze_noirq / poweroff_noirq { self.suspend_noirq() }
     fn thaw_noirq / restore_noirq { self.resume_noirq() }
     fn thaw_early / restore_early { self.resume_early() }
+    fn complete(&self) {}                // dpm_complete, every transition's end
 }
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
@@ -355,14 +356,21 @@ one, resumes only while recovering.
 Each fan-out is Linux's three phases over every registered device: suspend
 side `dpm_suspend` (normal callback, reverse registration order), then
 `dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
-`dpm_resume_early`, then `dpm_resume` (forward). A failing normal callback
-does not stop its pass (the report lists every device) but skips the late
-and noirq passes; a failing late or noirq callback stops that pass and
-resumes the devices it already did (`dpm_resume_early` / `dpm_resume_noirq`).
-A device's late / noirq resume runs only after its late / noirq suspend
-succeeded (`is_late_suspended` / `is_noirq_suspended`); the normal resume
-runs for every registered device. A report has one outcome per device: the
-first error of any of its phases.
+`dpm_resume_early`, then `dpm_resume` (forward), then `dpm_complete`: every
+registered device's `complete`, in reverse order, whatever its suspend did
+(no `prepare` phase exists, so every registered device counts as prepared).
+As in `drivers/base/power/main.c`, a failing normal callback stops its pass
+at that device (`dpm_suspend`): the devices after it are not called, the
+late and noirq passes are skipped, and the failing device is the report's
+last outcome (`dpm_save_failed_dev`). A failing late or noirq callback stops
+that pass and resumes the devices it already did (`dpm_resume_early` /
+`dpm_resume_noirq`, as `PMSG_RECOVER` for a freeze). Each resume phase runs
+only for devices whose matching suspend phase ran and succeeded
+(`is_suspended` / `is_late_suspended` / `is_noirq_suspended`), so a device
+whose suspend failed is never resumed: its driver undoes its own failed
+suspend. A report has one outcome per device whose callbacks ran: the first
+error of any of its phases. `device_suspend`'s `pm_wakeup_pending()` abort
+is not modelled.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -1628,7 +1636,8 @@ exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
 (Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
 the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
 defaults to ready. Not modelled: direct-complete / smart-suspend (no
-prepare / complete phase in `device_pm`), PTM, RRS Software Visibility and
+prepare phase in `device_pm`; `complete` forwards to the driver's alone),
+PTM, RRS Software Visibility and
 link retraining in `pci_dev_wait`, the poll list's bridge check,
 `pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
@@ -1942,8 +1951,15 @@ pub unsafe fn jump(temp_cr3, loop_phys, first_pb_phys, entry_virt, image_pml4_ph
    fresh epoch whose only slot the TPM wraps.
 6. `poweroff_all_devices`; `hibernation_power_down`.
 
-A failure on the way thaws everything, recovering (every device resumes),
-and returns the error. The restored image returns from step 4 with
+A failure up to the snapshot thaws, recovering (`PMSG_RECOVER`: the
+devices whose freeze succeeded resume), and returns the error. A failed
+image write is Linux `hibernate()`'s `swsusp_write` error: no device
+callback runs, so the devices stay as the step 5 thaw left them. A failed
+`poweroff_all_devices` restores the devices that powered off
+(`hibernation_platform_enter`'s `dpm_resume_end(PMSG_RESTORE)`); a Busy
+device then rolls the hibernation back with the image header zeroed
+(`power_down`'s `swsusp_unmark`), any other failure powers off as
+`HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
 thaws, zeroes the image header and returns `Ok(())`.
 
@@ -2190,6 +2206,11 @@ drain cadence.
   transition carries a sticky error until the driver re-establishes the
   state. A parent is never runtime-suspended while a child that does not
   have it ignore children is active.
+- A `DevicePmOps` system-sleep suspend callback that fails leaves its
+  device as its Linux driver leaves it: the fan-out stops at it and never
+  resumes it (`dpm_suspend` / `device_resume`'s `power.is_suspended`); only
+  its `complete` follows. A registration standing for several devices
+  resumes the ones it already suspended before failing.
 - An `AsyncSystemPm` implementation must never retain an IRQ-safe lock across
   an await. Every hook whose prepare completed receives exactly one paired
   resume attempt, including when a later prepare or the synchronous fan-out

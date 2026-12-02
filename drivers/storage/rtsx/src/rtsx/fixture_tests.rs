@@ -38,7 +38,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::card::{r2_frame_to_shifted_words, SlotState};
 use super::regs::*;
-use super::{poll_card_slot, with_controller, RtsxTransport, __install_for_test, __reset_for_test};
+use super::{__install_for_test, __reset_for_test, poll_card_slot, with_controller, RtsxTransport};
 
 /// Internal register addresses are 14-bit on the wire (HAIMR and the
 /// command-entry encoding both mask with 0x3FFF).
@@ -202,6 +202,8 @@ struct FixtureState {
     card: Option<FixtureCard>,
     /// Every SD command the engine ran: (index, SD_CMD0..SD_CMD4).
     cmd_log: Vec<(u8, [u8; 5])>,
+    /// Fail every dispatched command batch without running it.
+    fail_batches: bool,
 }
 
 impl FixtureState {
@@ -232,6 +234,10 @@ impl FixtureState {
 
     /// Execute a dispatched command batch of `n` entries.
     fn run_cmd_batch(&mut self, n: usize) {
+        if self.fail_batches {
+            self.set_bipr(BIPR_TRANS_FAIL);
+            return;
+        }
         let mut resp: Vec<u8> = Vec::new();
         let mut failed = false;
         for i in 0..n {
@@ -469,8 +475,15 @@ impl FixtureTransport {
                 cmd_page: [0; 4096],
                 card,
                 cmd_log: Vec::new(),
+                fail_batches: false,
             }),
         }
+    }
+
+    /// Fail (`TRANS_FAIL`, nothing executed) every command batch
+    /// dispatched while `on` is set.
+    pub fn fail_cmd_batches(&self, on: bool) {
+        self.state.lock().fail_batches = on;
     }
 
     /// Remove the card from the modelled slot.
