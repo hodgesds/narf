@@ -196,13 +196,14 @@ impl Device {
         let policy = &self.environment.ap_policy;
         let started = crate::future_heap::build(|| owner.monitor_start(plan, source, policy)).await;
         let rates = owner.monitor_rates();
+        let hw = owner.ap_hardware();
+        let (band_in_rx, no_data) = (
+            hw.band_in_rx_supported(),
+            hw.version(5, 0xf5).map_or(0, |v| v.1),
+        );
         let capture = rates.and_then(|rates| {
-            Capture::new(
-                Decoder::Mvm,
-                Layout::V1,
-                rates,
-                owner.ap_hardware().band_in_rx_supported(),
-            )
+            Capture::new(Decoder::Mvm, Layout::V1, rates, band_in_rx)
+                .map(|capture| capture.with_no_data_version(no_data))
         });
         let tx_chains = owner.identity().map(|(_, nvm)| nvm.tx_chains);
         let (Ok((queue, injecting)), Some(capture)) = (started, capture) else {
@@ -370,14 +371,15 @@ impl Device {
             let Some(packet) = hw.notifications.pop_front() else {
                 break;
             };
-            if packet.header.group_id == 0 && packet.header.cmd == 0xc1 {
-                if let Some(frame) = session
+            let frame = match (packet.header.group_id, packet.header.cmd) {
+                (0, 0xc1) => session
                     .capture
-                    .capture(&packet.payload, packet.receive_queue)
-                {
-                    frames.push(frame);
-                }
-            }
+                    .capture(&packet.payload, packet.receive_queue),
+                // RX_NO_DATA_NOTIF, default queue only (iwl_mvm_rx_mq).
+                (5, 0xf5) if packet.receive_queue == 0 => session.capture.no_data(&packet.payload),
+                _ => None,
+            };
+            frames.extend(frame);
         }
         let injected = super::super::monitor_session::drain_injection(&self.monitor, hw, session);
         drop(state);

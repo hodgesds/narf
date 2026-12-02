@@ -261,14 +261,16 @@ impl Device {
             let Some(packet) = hardware.notifications.pop_front() else {
                 break;
             };
-            if packet.header.group_id == 0 && packet.header.cmd == 0xc1 {
-                if let Some(frame) = session
+            let frame = match (packet.header.group_id, packet.header.cmd) {
+                (0, 0xc1) => session
                     .capture
-                    .capture(&packet.payload, packet.receive_queue)
-                {
-                    frames.push(frame);
-                }
-            }
+                    .capture(&packet.payload, packet.receive_queue),
+                // mvm RX_NO_DATA_NOTIF, default queue only (iwl_mvm_rx_mq);
+                // the MLD decoder refuses it.
+                (5, 0xf5) if packet.receive_queue == 0 => session.capture.no_data(&packet.payload),
+                _ => None,
+            };
+            frames.extend(frame);
         }
         let injected =
             super::super::monitor_session::drain_injection(&self.monitor, hardware, session);

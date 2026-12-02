@@ -272,3 +272,71 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/monitor",
     smoke_iwl_monitor_rx_mld_eht_tlv_and_pad
 );
+
+/// `struct iwl_rx_no_data` (40 octets): info@0, rssi@4 (chain A, chain B,
+/// channel), on_air_rise_time@8, fr_time@12, rate@16, phy_info[2]@20,
+/// rx_vec[2]@28.
+fn no_data(info: u32, rate: u32, rx_vec0: u32) -> Vec<u8> {
+    let mut d = vec![0u8; 40];
+    d[0..4].copy_from_slice(&info.to_le_bytes());
+    d[4..8].copy_from_slice(&(40u32 | (42 << 8) | (36 << 16)).to_le_bytes());
+    d[8..12].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    d[16..20].copy_from_slice(&rate.to_le_bytes());
+    d[28..32].copy_from_slice(&rx_vec0.to_le_bytes());
+    d
+}
+
+/// mvm/rxmq.c `iwl_mvm_rx_monitor_no_data`: a VHT NDP becomes a
+/// radiotap-only SOUNDING capture with the RX-vector NSS; a PHY error is
+/// BADPLCP/VENDOR; MLD and a short version-3 notification are refused.
+fn smoke_iwl_monitor_no_data_capture() -> TestResult {
+    // VHT 80MHz MCS0 on chain A, rate format v2; NSTS 1 -> two streams.
+    let rate = (3u32 << 8) | (2 << 11) | (1 << 14);
+    let Some(capture) = Capture::new(Decoder::Mvm, Layout::V1, 2, false) else {
+        return TestResult::Fail("rates v2 MVM capture refused");
+    };
+    let mut capture = capture.with_no_data_version(0);
+    let Some(bytes) = capture.no_data(&no_data(2, rate, 1 << 27)) else {
+        return TestResult::Fail("VHT NDP notification produced no capture");
+    };
+    let mut status = RxStatus::new(5180, Encoding::Vht { mcs: 0, nss: 2 });
+    status.mcs_details |= monitor::MCS_HAVE_FEC | monitor::MCS_HAVE_STBC;
+    status.vht_details |= monitor::VHT_KNOWN_STBC | monitor::VHT_KNOWN_BEAMFORMED;
+    status.width_mhz = 80;
+    status.signal_dbm = Some(-40);
+    status.chain_signal_dbm = [Some(-40), None, None, None];
+    status.timestamp = Some(Timestamp {
+        value: 0x0102_0304,
+        sixty_four_bit: false,
+        units_pos: 0x11,
+        accuracy: Some(22),
+    });
+    status.zero_length_psdu = Some(monitor::ZERO_LEN_PSDU_SOUNDING);
+    if monitor::encode_rx(&[], &status).ok() != Some(bytes) {
+        return TestResult::Fail("VHT NDP capture differs from iwl_mvm_rx_monitor_no_data");
+    }
+    // RX_ERR with BAD_PLCP: vendor type and RX_FLAG_FAILED_PLCP_CRC.
+    let Some(bytes) = capture.no_data(&no_data(1 | (1 << 8), rate, 1 << 27)) else {
+        return TestResult::Fail("PHY-error notification produced no capture");
+    };
+    status.zero_length_psdu = Some(monitor::ZERO_LEN_PSDU_VENDOR);
+    status.failed_plcp = true;
+    if monitor::encode_rx(&[], &status).ok() != Some(bytes) {
+        return TestResult::Fail("PHY-error capture lacks BADPLCP/VENDOR");
+    }
+    let mut v3 = Capture::new(Decoder::Mvm, Layout::V3, 2, false)
+        .unwrap()
+        .with_no_data_version(3);
+    if v3.no_data(&no_data(2, rate, 0)).is_some() {
+        return TestResult::Fail("a 40-octet version-3 notification was decoded");
+    }
+    let mut mld = Capture::new(Decoder::Mld, Layout::V3, 3, true).unwrap();
+    if mld.no_data(&no_data(2, rate, 0)).is_some() {
+        return TestResult::Fail("the MLD decoder accepted RX_NO_DATA");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/monitor",
+    smoke_iwl_monitor_no_data_capture
+);

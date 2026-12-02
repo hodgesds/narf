@@ -248,6 +248,38 @@ kernel_test_in!(
     smoke_monitor_rx_status_he_vht_fill_and_tlv_tail
 );
 
+/// RX_FLAG_NO_PSDU and RX_FLAG_FAILED_PLCP_CRC as
+/// `ieee80211_add_rx_radiotap_header` writes them: RX_FLAGS BADPLCP and the
+/// one-octet ZERO_LEN_PSDU (bit 26) after HE-MU, with no MPDU or FCS.
+fn smoke_monitor_rx_zero_length_psdu() -> TestResult {
+    let mut status = RxStatus::new(5180, Encoding::Vht { mcs: 0, nss: 1 });
+    status.zero_length_psdu = Some(ZERO_LEN_PSDU_NOT_CAPTURED);
+    status.failed_plcp = true;
+    if encode_rx(&[0x80, 0, 0, 0], &status).is_ok() {
+        return TestResult::Fail("a no-PSDU capture accepted an MPDU");
+    }
+    let Ok(bytes) = encode_rx(&[], &status) else {
+        return TestResult::Fail("a no-PSDU capture was refused");
+    };
+    let present = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    // header 8, FLAGS 8, RATE 9, CHANNEL 10..14, ANTENNA 14, pad,
+    // RX_FLAGS 16..18, VHT 18..30, ZERO_LEN_PSDU 30.
+    if bytes.len() != 31
+        || u16::from_le_bytes([bytes[2], bytes[3]]) != 31
+        || present != (1 << 1) | (1 << 3) | (1 << 11) | (1 << 14) | (1 << 21) | (1 << 26)
+        || bytes[16..18] != [2, 0]
+        || bytes[30] != ZERO_LEN_PSDU_NOT_CAPTURED
+    {
+        return TestResult::Fail("ZERO_LEN_PSDU or BADPLCP differs from mac80211");
+    }
+    status.fcs = true;
+    if encode_rx(&[], &status).is_ok() {
+        return TestResult::Fail("a no-PSDU capture claimed an FCS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/monitor", smoke_monitor_rx_zero_length_psdu);
+
 fn injected(radiotap: &[u8], mpdu: &[u8]) -> alloc::vec::Vec<u8> {
     let mut frame = radiotap.to_vec();
     frame.extend_from_slice(mpdu);

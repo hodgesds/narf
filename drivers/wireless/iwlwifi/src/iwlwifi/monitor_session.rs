@@ -144,7 +144,8 @@ impl Session {
             rates,
             hw.band_in_rx_supported(),
         )
-        .ok_or("monitor rate format unsupported")?;
+        .ok_or("monitor rate format unsupported")?
+        .with_no_data_version(hw.version(5, 0xf5).map_or(0, |v| v.1));
         // A receive-only owner holds no emission program.
         hw.clear_rf_policy();
         hw.source_fence()?.invoke(|| Ok(()))?;

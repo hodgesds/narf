@@ -5935,10 +5935,9 @@ end). CRC/overrun failures are dropped (no FCSFAIL); a high-band CCK rate
 or an unknown TSFT rate leaves RATE/TSFT absent instead of Linux's index-0
 or zero value.
 
-**Not covered.** Frame injection (narf_net refuses transmit on a radiotap
-link layer, so the allocated monitor queue carries nothing),
-`PHY_AIR_SNIFFER_NOTIF` (MLD U-SIG/EHT/VHT/HE-MU details),
-`RX_NO_DATA_NOTIF` no-PSDU captures, `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`
+**Not covered.** Frame injection (now §3.112/§3.113),
+`PHY_AIR_SNIFFER_NOTIF` (MLD U-SIG/EHT/VHT/HE-MU details), `RX_NO_DATA_NOTIF`
+no-PSDU captures (now §3.114 for mvm), `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`
 and the debugfs sniffer AID/PTP timestamps, transmit-status monitor copies,
 the Gen2 (API77) listener (now §3.111) and the `iwlwifi.ko` module. Kernel tests
 (`drivers/wireless/iwlwifi/monitor`, `wireless/monitor`) cover the radiotap
@@ -6244,6 +6243,37 @@ drains up to 32 buffered frames per step onto the sniffer queue with the
 retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
 firmware MCC flags of the primary only after start. Test (unexecuted):
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
+
+### 3.114 Monitor no-PSDU captures: RX_NO_DATA_NOTIF (mvm; implementation, validation pending)
+
+Linux: mvm/ops.c dispatches `RX_NO_DATA_NOTIF` (DATA_PATH_GROUP 0xf5) from
+the default RX queue to mvm/rxmq.c `iwl_mvm_rx_monitor_no_data`: the
+notification (`iwl_rx_no_data`, 40 octets; `_ver_3`, 48 octets, from
+notification version 3) is decoded as a TSF_OVERLOAD descriptor (PHY words
+d0/d1, on-air-rise GP2, chain energies and channel from `rssi`, band from
+channel > 14) through `iwl_mvm_rx_fill_status`, with `RX_FLAG_NO_PSDU` and
+`zero_length_psdu_type` SOUNDING (NDP), NOT_CAPTURED (unmatched HE-MU/TB)
+or VENDOR, `RX_FLAG_FAILED_PLCP_CRC` for any RX error, and the VHT/HE NSS
+from the RX vector's NSTS. mac80211 writes `IEEE80211_RADIOTAP_ZERO_LEN_PSDU`
+and RX_FLAGS `BADPLCP` and delivers the radiotap-only frame to monitors.
+
+**NARF.** `narf_wireless::monitor::RxStatus` gains `zero_length_psdu` and
+`failed_plcp`; `encode_rx` then requires an empty frame without FCS and
+writes the one-octet field (bit 26, after HE-MU) and BADPLCP. The mvm
+decoder (`monitor_rx.rs` `Capture::no_data`, version from the firmware's
+notification table) feeds the same fill as REPLY_RX_MPDU_CMD, and both the
+Gen2 (§3.111) and the API89 Gen3 listener pumps publish these captures from
+RX queue 0. Linux mld registers no RX_NO_DATA handler: the MLD decoder
+refuses it. Deviations: Linux decodes HE-MU d2..d4 from uninitialized stack
+words for a no-data PPDU; NARF uses zero (no MU-EXT RU/SIG-B data); EHT
+no-data notifications are dropped (no mvm EHT part is driven).
+
+**Not covered.** The debugfs HE sniffer AID filter
+(`HE_AIR_SNIFFER_CONFIG_CMD`, `iwl_mvm_add_rtap_sniffer_config`), mac80211's
+per-monitor chandef frequency filter and rate validation, MLD
+`PHY_AIR_SNIFFER_NOTIF`, and `iwlwifi.ko`. Tests (unexecuted):
+`wireless/monitor` `smoke_monitor_rx_zero_length_psdu`;
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_no_data_capture`.
 
 
 ## 4. References

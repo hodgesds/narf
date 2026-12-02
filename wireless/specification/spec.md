@@ -1361,7 +1361,11 @@ always present; per-chain antenna namespaces, TSFT (computed as
 `ieee80211_calculate_rx_timestamp` with the `rate` module; absent when that
 rate is not computable), RATE, MCS, A-MPDU, VHT/HE fills, TIMESTAMP and the
 TLV tail follow mac80211's order and alignment. `fcs` marks an MPDU that
-keeps its trailing FCS (`RX_INCLUDES_FCS`). `monitor::tlv(type, data)`
+keeps its trailing FCS (`RX_INCLUDES_FCS`). `zero_length_psdu` is
+`RX_FLAG_NO_PSDU` with its `zero_length_psdu_type` (`ZERO_LEN_PSDU_SOUNDING`/
+`_NOT_CAPTURED`/`_VENDOR`): the frame must then be empty without FCS and the
+one-octet ZERO_LEN_PSDU field follows HE-MU; `failed_plcp`
+(`RX_FLAG_FAILED_PLCP_CRC`) sets RX_FLAGS `BADPLCP`. `monitor::tlv(type, data)`
 builds one padded `ieee80211_radiotap_tlv`. `encode` is unchanged.
 
 `monitor::parse_tx(frame, chandef_width_mhz) -> Result<TxInjection, Error>`

@@ -5,7 +5,9 @@
 //! `iwl_mvm_rx_he`, `iwl_mvm_decode_he_phy_data`, `iwl_mvm_decode_lsig`)
 //! drives Gen2 and API89; mld/rx.c (`iwl_mld_rx_mpdu`,
 //! `iwl_mld_rx_fill_status`, `iwl_mld_rx_he`, `iwl_mld_rx_eht`) drives
-//! Bz/Sc. Layouts: fw/api/rx.h, fw/api/rs.h. Decoding grants no capture.
+//! Bz/Sc. mvm's RX_NO_DATA_NOTIF (`iwl_mvm_rx_monitor_no_data`) becomes a
+//! radiotap-only capture. Layouts: fw/api/rx.h, fw/api/rs.h. Decoding
+//! grants no capture.
 use alloc::vec::Vec;
 use narf_wireless::monitor::{self, Ampdu, Encoding, RxStatus, Timestamp};
 
@@ -51,7 +53,13 @@ pub(super) struct Capture {
     band_in_rx: bool,
     ampdu_reference: u32,
     ampdu_toggle: bool,
+    /// RX_NO_DATA_NOTIF notification version >= 3 (`iwl_rx_no_data_ver_3`).
+    no_data_v3: bool,
 }
+
+/// `struct iwl_rx_no_data` (versions 1/2) and `_ver_3` (versions 3/4).
+const NO_DATA_LEN: usize = 40;
+const NO_DATA_V3_LEN: usize = 48;
 
 /// The fields of one descriptor that monitor metadata consumes.
 struct Phy {
@@ -88,7 +96,86 @@ impl Capture {
             band_in_rx: band_in_rx || decoder == Decoder::Mld,
             ampdu_reference: 0,
             ampdu_toggle: false,
+            no_data_v3: false,
         })
+    }
+
+    /// The firmware's RX_NO_DATA_NOTIF version (DATA_PATH_GROUP 0xf5;
+    /// `iwl_fw_lookup_notif_ver(.., 0)`).
+    pub(super) fn with_no_data_version(mut self, version: u8) -> Self {
+        self.no_data_v3 = version >= 3;
+        self
+    }
+
+    /// `iwl_mvm_rx_monitor_no_data` for one RX_NO_DATA_NOTIF from the
+    /// default RX queue: a PPDU without an MPDU (NDP sounding, an unmatched
+    /// HE-MU/TB PPDU, or a PHY error) as a radiotap-only capture with
+    /// RX_FLAG_NO_PSDU. The PHY words are decoded as a TSF_OVERLOAD
+    /// descriptor's, with the NSS taken from the RX vector. Linux MLD
+    /// registers no such handler, so the MLD decoder refuses it.
+    pub(super) fn no_data(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        if self.decoder != Decoder::Mvm || payload.len() < NO_DATA_LEN {
+            return None;
+        }
+        let word = |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
+        let (info, rssi) = (word(0), word(4));
+        let rate = self.rate_v3(word(16));
+        let format = (rate >> 8) & 7;
+        // EHT needs the version-3 RX vectors (Linux drops it earlier);
+        // NARF has no EHT no-data decoder (mvm drives no EHT part here).
+        if self.no_data_v3 && payload.len() < NO_DATA_V3_LEN || format == 5 {
+            return None;
+        }
+        let phy = Phy {
+            phy_info: PHY_TSF_OVERLOAD,
+            rate,
+            energy: (rssi as u8, (rssi >> 8) as u8),
+            channel: (rssi >> 16) as u8,
+            gp2: word(8),
+            tsf: 0,
+            d0: word(20),
+            d1: word(24),
+            // Linux leaves these uninitialized for a no-data PPDU; NARF
+            // decodes them as zero (no HE-MU-EXT RU/SIG-B data).
+            d2: 0,
+            d3: 0,
+            d4: 0,
+            first_subframe: false,
+        };
+        let band = if phy.channel > 14 {
+            narf_wireless::association::channel::Band::Ghz5
+        } else {
+            narf_wireless::association::channel::Band::Ghz2
+        };
+        let mut out = self.fill(phy, band, 0)?;
+        out.zero_length_psdu = Some(match info & 0xff {
+            // RX_NO_DATA_INFO_TYPE_NDP
+            2 => monitor::ZERO_LEN_PSDU_SOUNDING,
+            // _MU_UNMATCHED, _TB_UNMATCHED
+            3 | 4 => monitor::ZERO_LEN_PSDU_NOT_CAPTURED,
+            _ => monitor::ZERO_LEN_PSDU_VENDOR,
+        });
+        // RX_NO_DATA_INFO_ERR_MSK != RX_NO_DATA_INFO_ERR_NONE.
+        out.failed_plcp = (info >> 8) & 0xff != 0;
+        // rate_n_flags carries two NSS bits; the RX vector carries NSTS.
+        let rx_vec0 = word(28);
+        out.encoding = match out.encoding {
+            Encoding::Vht { mcs, .. } => Encoding::Vht {
+                mcs,
+                nss: ((rx_vec0 >> 27) & 7) as u8 + 1,
+            },
+            Encoding::He {
+                mcs, dcm, gi, ru, ..
+            } => Encoding::He {
+                mcs,
+                nss: ((rx_vec0 >> 23) & 7) as u8 + 1,
+                dcm,
+                gi,
+                ru,
+            },
+            other => other,
+        };
+        monitor::encode_rx(&[], &out).ok()
     }
 
     /// `iwl_v3_rate_from_v2_v3`: move the v2 NSS bit4 to v3's bit5.
@@ -124,7 +211,7 @@ impl Capture {
         if status & 3 != 3 {
             return None;
         }
-        let mut phy = match self.layout {
+        let phy = match self.layout {
             Layout::V1 => Phy {
                 phy_info: u16::from_le_bytes([payload[5], payload[6]]),
                 rate: self.rate_v3(word(28)),
@@ -166,6 +253,17 @@ impl Capture {
         } else {
             narf_wireless::association::channel::Band::Ghz2
         };
+        Some((prefix, self.fill(phy, band, queue)?))
+    }
+
+    /// `iwl_mvm_rx_fill_status` / `iwl_mld_rx_fill_status` for the PHY
+    /// fields of one descriptor or no-data notification.
+    fn fill(
+        &mut self,
+        mut phy: Phy,
+        band: narf_wireless::association::channel::Band,
+        queue: u8,
+    ) -> Option<RxStatus> {
         let frequency = narf_wireless::association::channel::frequency_in(band, phy.channel)?;
         let two = band == narf_wireless::association::channel::Band::Ghz2;
         let format = (phy.rate >> 8) & 7;
@@ -246,7 +344,7 @@ impl Capture {
         if format == 5 {
             out.tlvs = eht_tlv(phy.rate).ok()?;
         }
-        Some((prefix, out))
+        Some(out)
     }
 
     /// `iwl_mvm_rx_mpdu_mq`: A-MPDU details on the default queue only.

@@ -202,7 +202,20 @@ pub struct RxStatus {
     /// Complete radiotap TLVs (`RX_FLAG_RADIOTAP_TLV_AT_END`), each already
     /// padded to four octets.
     pub tlvs: Vec<u8>,
+    /// `RX_FLAG_NO_PSDU` and its `zero_length_psdu_type`
+    /// (`IEEE80211_RADIOTAP_ZERO_LEN_PSDU_*`): a PPDU without a captured
+    /// MPDU, encoded with an empty frame.
+    pub zero_length_psdu: Option<u8>,
+    /// `RX_FLAG_FAILED_PLCP_CRC` (radiotap RX_FLAGS `BADPLCP`).
+    pub failed_plcp: bool,
 }
+
+/// `IEEE80211_RADIOTAP_ZERO_LEN_PSDU_SOUNDING`.
+pub const ZERO_LEN_PSDU_SOUNDING: u8 = 0;
+/// `IEEE80211_RADIOTAP_ZERO_LEN_PSDU_NOT_CAPTURED`.
+pub const ZERO_LEN_PSDU_NOT_CAPTURED: u8 = 1;
+/// `IEEE80211_RADIOTAP_ZERO_LEN_PSDU_VENDOR`.
+pub const ZERO_LEN_PSDU_VENDOR: u8 = 0xff;
 
 impl RxStatus {
     /// mac80211's defaults: no signal, 20MHz, no optional fields.
@@ -229,6 +242,8 @@ impl RxStatus {
             he_mu: None,
             lsig: None,
             tlvs: Vec::new(),
+            zero_length_psdu: None,
+            failed_plcp: false,
         }
     }
 
@@ -325,10 +340,17 @@ impl Writer {
 /// CHANNEL and RX_FLAGS are always present, the RATE byte is padding when
 /// absent, and per-chain antenna fields close the fixed area.
 pub fn encode_rx(frame: &[u8], status: &RxStatus) -> Result<Vec<u8>, Error> {
-    let header = header_len(frame).ok_or(Error::Frame)?;
-    let need = header + if status.fcs { 4 } else { 0 };
-    if frame.len() < need {
-        return Err(Error::Frame);
+    if status.zero_length_psdu.is_some() {
+        // RX_FLAG_NO_PSDU: radiotap only, no MPDU and no FCS.
+        if !frame.is_empty() || status.fcs {
+            return Err(Error::Frame);
+        }
+    } else {
+        let header = header_len(frame).ok_or(Error::Frame)?;
+        let need = header + if status.fcs { 4 } else { 0 };
+        if frame.len() < need {
+            return Err(Error::Frame);
+        }
     }
     let (band, channel) = crate::association::channel::from_frequency_band(status.frequency_mhz)
         .ok_or(Error::Frequency)?;
@@ -426,8 +448,9 @@ pub fn encode_rx(frame: &[u8], status: &RxStatus) -> Result<Vec<u8>, Error> {
     if chains.is_empty() {
         w.put(&[status.antenna]);
     }
+    // RX_FLAGS: IEEE80211_RADIOTAP_F_RX_BADPLCP for RX_FLAG_FAILED_PLCP_CRC.
     w.align(2);
-    w.put(&[0, 0]);
+    w.put(&(if status.failed_plcp { 0x0002u16 } else { 0 }).to_le_bytes());
     if let Encoding::Ht { mcs, greenfield } = status.encoding {
         present |= 1 << 19;
         let mut known = status.mcs_details;
@@ -561,6 +584,10 @@ pub fn encode_rx(frame: &[u8], status: &RxStatus) -> Result<Vec<u8>, Error> {
         w.align(2);
         present |= 1 << 24;
         w.put(&he_mu);
+    }
+    if let Some(kind) = status.zero_length_psdu {
+        present |= 1 << 26;
+        w.put(&[kind]);
     }
     if let Some(lsig) = status.lsig {
         w.align(2);
