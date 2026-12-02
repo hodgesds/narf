@@ -277,10 +277,12 @@ fn smoke_iwl_mld_link_grade_tables_chan_load_and_puncturing() -> TestResult {
     {
         return TestResult::Fail("80MHz grade or puncturing penalty wrong");
     }
-    if link_grade(Band::Six, 20, -60, idle, 0).is_some()
+    // 6 GHz grades on the 5/6 GHz column (the caller adds its RSSI term).
+    if link_grade(Band::Six, 20, -60, idle, 0) != link_grade(Band::Five, 20, -60, idle, 0)
+        || link_grade(Band::Six, 320, -60, idle, 0).is_none()
         || link_grade(Band::Five, 60, -60, idle, 0).is_some()
     {
-        return TestResult::Fail("ungraded band or width produced a grade");
+        return TestResult::Fail("6 GHz column or ungraded width wrong");
     }
     if chan_load(Band::Five, Some(100), 10) != 75 || chan_load(Band::Five, Some(10), 10) != 10 {
         return TestResult::Fail("channel load by others wrong");
@@ -604,4 +606,38 @@ fn smoke_iwl_mld_emlsr_bt_exit_and_retry() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_emlsr_bt_exit_and_retry
+);
+
+/// mld/scan.c iwl_mld_int_mlo_scan_start / iwl_mld_scan_cmd_set_chan_params:
+/// one internal MLO scan over a 5 GHz and a 6 GHz link, the 6 GHz channel
+/// FORCE_PASSIVE (bit 26) even on a PSC, without 6 GHz general flags.
+fn smoke_iwl_mld_mlo_scan_mixes_6ghz_passive() -> TestResult {
+    let channels = [
+        super::super::native_band::Channel {
+            band: Band::Five,
+            number: 36,
+        },
+        super::super::native_band::Channel {
+            band: Band::Six,
+            number: 37,
+        },
+    ];
+    let body = match Selector::scan_body(17, &channels, 1) {
+        Ok(body) => body,
+        Err(_) => return TestResult::Fail("mixed 5/6 GHz MLO scan refused"),
+    };
+    let flags = |i: usize| u32::from_le_bytes(body[48 + i * 8..52 + i * 8].try_into().unwrap());
+    if body[45] != 2
+        || body[44] != 0
+        || flags(0) != 0
+        || flags(1) != (u32::from(Band::Six as u8) << 30 | 1 << 26)
+        || body[48 + 8 + 4] != 37
+    {
+        return TestResult::Fail("6 GHz MLO scan channel not passive or mis-encoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_mlo_scan_mixes_6ghz_passive
 );

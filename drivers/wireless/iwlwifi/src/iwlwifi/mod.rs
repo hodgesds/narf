@@ -205,6 +205,7 @@ mod scheduled_epoch;
 #[cfg(feature = "builtin")]
 mod scheduled_wire;
 pub mod security;
+mod six_ghz_grade;
 mod six_ghz_power;
 mod six_ghz_scan;
 mod six_ghz_span;

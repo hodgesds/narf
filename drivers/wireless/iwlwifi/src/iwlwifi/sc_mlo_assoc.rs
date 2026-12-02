@@ -17,6 +17,10 @@ use super::{
 use alloc::sync::Arc;
 use narf_wireless::association::{mlo::Context, MldLink};
 
+#[path = "sc_mlo_six.rs"]
+mod six;
+pub(super) use six::FurtherPhy;
+
 /// One further link the caller asks to request: another affiliated AP of
 /// the same AP MLD, by its actual received beacon, and the local link
 /// address this station uses on it.
@@ -137,6 +141,8 @@ pub(super) struct ValidLink {
     pub mfp: narf_wireless::mfp::BipKeyStore,
     /// Firmware ownership (link/STA ids and PHY id) while active.
     pub active: Option<(LinkOwner, u8)>,
+    /// A 6 GHz link's span, power type and TPE (`sc_mlo_six.rs`).
+    six: Option<Arc<super::six_ghz_station::Profile>>,
 }
 
 /// The native per-link facts a further-link candidate must have before it
@@ -150,7 +156,7 @@ pub(super) struct Admission<'a> {
 impl Admission<'_> {
     /// The native local PHY for `beacon`'s channel: 160MHz only where this
     /// channel has a permitted 160MHz span, as for the association link.
-    /// 6GHz further links are not admitted by this native path.
+    /// 6GHz further links are admitted by `further_phy` (`sc_mlo_six.rs`).
     pub fn local_for(&self, beacon: &Beacon) -> Option<super::ht_vht::Local> {
         if beacon.band == super::native_band::Band::Six || beacon.channel == 0 {
             return None;
@@ -190,6 +196,9 @@ impl Admission<'_> {
         tx_chains: u32,
         pmf: bool,
     ) -> Result<ValidLink, &'static str> {
+        if beacon.band == super::native_band::Band::Six {
+            return self.accept_six(hw, beacon, link, h2e, aid, tx_chains, pmf);
+        }
         let local = self
             .local_for(beacon)
             .ok_or("native MLD further link band not admitted")?;
@@ -288,6 +297,7 @@ impl Admission<'_> {
             group_replay: Default::default(),
             mfp: narf_wireless::mfp::BipKeyStore::new(),
             active: None,
+            six: None,
         })
     }
 }
@@ -378,6 +388,10 @@ impl ValidLink {
             link,
             peer,
             power,
+            six_power: self
+                .six
+                .as_ref()
+                .map(|six| six.link_constraints(owner.fw_link)),
         })
     }
     /// Linux mld/tlc.c `iwl_mld_config_tlc_link`: TLC_MNG_CONFIG for the

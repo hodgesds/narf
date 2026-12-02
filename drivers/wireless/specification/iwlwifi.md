@@ -4193,9 +4193,8 @@ RSSI taking the lowest line, scaled by the available channel load and
 `iwl_mld_apply_puncturing_penalty` (punctured EHT operation is refused at
 admission, so accepted links pass 0). Channel load is
 `iwl_mld_get_chan_load`: the beacon's five-byte BSS Load utilisation minus
-our own PHY load, else the 30/15/0 percent band default. 6GHz links are not
-graded (duplicated-beacon and TPE PSD/EIRP RSSI adjustments not kept; no
-6GHz further link is requested).
+our own PHY load, else the 30/15/0 percent band default. A 6GHz link
+grades on the 5GHz column after its RSSI adjustment (§3.163).
 
 A multiple-link station, once authorized, sends SYSTEM_STATISTICS_CMD
 (group 2, 0xf) clear and periodic-5s bodies (mac80211.c
@@ -4435,8 +4434,8 @@ Primary source pin: Linux7.3-rc7 `iwl-nvm-parse.{c,h}`,
 `net/wireless/{util,scan}.c` and `net/mac80211/{mlme,util}.c`; exact hashes
 and contracts are retained in the immutable implementation evidence.
 The admitted single-link6GHz source contract is complete independently of
-the multiple-active-link `mlo` scope (§3.66), which requests no 6GHz further
-link.
+the multiple-active-link `mlo` scope (§3.66); a 6GHz further link is
+§3.163.
 
 ### 3.68 Native AP common owner and Sc/Bz/API89 adapters (software-validated)
 
@@ -7913,6 +7912,54 @@ hook, so the listener holds no emission program. The MU-MIMO air sniffer
 (unexecuted): `wireless/module-host`
 `smoke_module_host_monitor_flags_follow_ext_flags`; the module listener
 itself is reached only through the module loader.
+
+### 3.163 6 GHz further links (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 mlme.c `ieee80211_mgd_assoc` (every affiliated
+link, `ieee80211_determine_our_sta_mode` per link) and
+`ieee80211_assoc_config_link`; mld mac80211.c `iwl_mld_assign_vif_chanctx`
+and power.c `iwl_mld_send_ap_tx_power_constraint_cmd`; link.c
+`iwl_mld_get_link_grade`, `iwl_mld_get_dup_beacon_rssi_adjust` and
+`iwl_mld_get_psd_eirp_rssi_adjust` over mac80211's `link_conf->tpe`
+(parse.c `ieee80211_parse_tpe`, mlme.c `ieee80211_rearrange_tpe_psd`);
+scan.c `iwl_mld_int_mlo_scan_start`. Code: `sc_mlo_six.rs`,
+`six_ghz_grade.rs`, `six_ghz_station::prepare_link`, `scan_api::mlo_channels`.
+
+**Request and admission.** A 2.4/5 GHz MLD association now also requests
+an affiliated 6 GHz link (`Admission::further_phy`). The link is admitted
+from its own beacon as a 6 GHz association link is (§3.67:
+HE/EHT span, host/NVM/MCC rule, AP power type, TPE). It needs the same
+firmware contract: band in RX, native HE and AP_TX_POWER_CONSTRAINTS_CMD
+v1. It is requested with its selected 6 GHz PHY (`MldLinkPhy::SixGhz`).
+An accepted link's per-STA view refines the span
+(`six_ghz_station::Profile::refine`), then the HE/EHT profiles, the HE
+6 GHz PHY (bounded by the beacon's), MCC-limited QoS and the span's power
+follow. NARF requests 6 GHz only when the association's SAE uses
+hash-to-element.
+
+**Activation.** The ordinary further-link order (§3.66). After LINK
+MODIFY active, a 6 GHz link sends AP_TX_POWER_CONSTRAINTS_CMD (4:0xc v1)
+with `link_id` set to its FW link id, before its group keys; firmware
+takes a station's constraints only after activation.
+
+**Selection.** `iwl_mld_get_link_grade` raises a nonzero 6 GHz beacon
+RSSI before grading on the 5/6 GHz column. The increase is the
+duplicated-beacon bonus (3 dB per bandwidth doubling), else the PSD/EIRP
+gain of the used width over the primary 20 MHz (AP ceiling: 14 dBm for
+VLP, else 23 dBm), else 4 dB. Widths up to 320 MHz are graded. The
+internal MLO scan carries every usable link's channel in one request, a
+6 GHz channel FORCE_PASSIVE with no 6 GHz general flags.
+
+**Not covered.** Live TPE updates for an active 6 GHz further link
+(mld BSS_CHANGED_TPE resends the constraints): the link keeps its
+admission-time TPE, and its grade uses those elements. Further links when
+the association link is on 6 GHz, on roaming, or for a P2P client.
+Hunting-and-pecking SAE with a 6 GHz link. Tests (unexecuted):
+`smoke_iwl_mld_6ghz_dup_beacon_rssi_adjust`,
+`smoke_iwl_mld_6ghz_psd_eirp_rssi_adjust`,
+`smoke_iwl_mld_6ghz_tpe_psd_rearrange`,
+`smoke_iwl_mld_mlo_scan_mixes_6ghz_passive`
+(`drivers/wireless/iwlwifi/mlo`).
 
 ## 4. References
 

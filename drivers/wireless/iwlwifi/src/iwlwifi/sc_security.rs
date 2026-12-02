@@ -289,13 +289,15 @@ impl Profile {
     /// resulting multiple-link plan must reproduce this profile's
     /// association-link security and MLD context exactly. Candidates that
     /// cannot be prepared are not requested; if none remain the profile
-    /// stays single-link. Returns the requested candidates' indices.
+    /// stays single-link. A 6 GHz candidate carries its own selected
+    /// 6 GHz PHY (`sc_mlo_six.rs`). Returns the requested candidates'
+    /// indices.
     pub fn negotiate_links(
         &mut self,
         beacon: &Beacon,
         own: [u8; 6],
         local: Local,
-        further: &[(&Beacon, [u8; 6], Local)],
+        further: &[(&Beacon, [u8; 6], super::sc_mlo_assoc::FurtherPhy)],
     ) -> Result<Vec<usize>, &'static str> {
         use narf_wireless::association::{MldLinkPhy, MldLinkRequest};
         let Some(context) = self.mld.as_deref().copied() else {
@@ -336,14 +338,23 @@ impl Profile {
         let mut bsses = Vec::new();
         let mut phys = Vec::new();
         for (index, (candidate, own_link, local)) in further.iter().enumerate() {
-            let link_bss = bss(candidate);
-            let Ok(Some(phy)) = local_phy(*local, candidate.channel) else {
-                continue;
+            let mut link_bss = bss(candidate);
+            let phy = match local {
+                super::sc_mlo_assoc::FurtherPhy::Phy(local) => {
+                    let Ok(Some(phy)) = local_phy(*local, candidate.channel) else {
+                        continue;
+                    };
+                    MldLinkPhy::Phy(phy)
+                }
+                super::sc_mlo_assoc::FurtherPhy::Six(six) => {
+                    link_bss.band = Some(narf_wireless::association::channel::Band::Ghz6);
+                    MldLinkPhy::SixGhz(six)
+                }
             };
             let request = MldLinkRequest {
                 bss: &link_bss,
                 own_link: *own_link,
-                phy: MldLinkPhy::Phy(phy),
+                phy,
             };
             // Each candidate alone must form a valid request with the
             // association link before it joins the combined request.
@@ -364,7 +375,7 @@ impl Profile {
             .map(|((bss, own_link), phy)| MldLinkRequest {
                 bss,
                 own_link: *own_link,
-                phy: MldLinkPhy::Phy(*phy),
+                phy: *phy,
             })
             .collect();
         let plan = JoinPlan::prepare_mld_links(assoc, &requests, &beacon.ssid, mode, options, mld)

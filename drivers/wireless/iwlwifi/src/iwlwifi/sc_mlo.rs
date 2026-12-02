@@ -440,6 +440,9 @@ pub(super) struct FurtherLink {
     /// REDUCE_TX_POWER (SET_LINK) body for this link's FW id, from its own
     /// host/AP power limit (Linux mld/power.c `iwl_mld_set_tx_power`).
     pub power: Vec<u8>,
+    /// AP_TX_POWER_CONSTRAINTS_CMD (4:0xc v1) for a 6 GHz link, naming its
+    /// FW link id (power.c `iwl_mld_send_ap_tx_power_constraint_cmd`).
+    pub six_power: Option<[u8; 28]>,
 }
 
 /// A per-link group key delivered for that link by the MLO 4-way/group
@@ -563,6 +566,16 @@ async fn further_link_commands(
     put32(&mut link, 24, LINK_MODIFY_ACTIVE);
     put32(&mut link, 28, 1);
     hw.command(3, 9, &link).await?;
+    // mac80211.c iwl_mld_assign_vif_chanctx: firmware takes a station's
+    // AP_TX_POWER_CONSTRAINTS_CMD only after the link is active.
+    if let Some(power) = &further.six_power {
+        if power[..2] != u16::from(owner.fw_link).to_le_bytes() {
+            return Err("native MLD 6GHz constraints name another link");
+        }
+        if !hw.command(4, 0xc, power).await?.payload.is_empty() {
+            return Err("invalid 6GHz further link AP power receipt");
+        }
+    }
     for key in group {
         let body = super::sc_security::key_command_for(
             1 << owner.station,

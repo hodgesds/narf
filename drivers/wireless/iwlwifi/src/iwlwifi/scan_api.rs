@@ -37,6 +37,18 @@ pub(super) fn passive_channels(
 ) -> Result<Vec<u8>, &'static str> {
     base_channels(version, uid, channels, false)
 }
+/// mld/scan.c `iwl_mld_int_mlo_scan_start`: one request over every usable
+/// link's channel. A 6 GHz channel outside a 6 GHz scan is allowed only
+/// here and is always FORCE_PASSIVE (`iwl_mld_scan_cmd_set_chan_params`:
+/// "The only exception is MLO scan, which has to be passive"), with no
+/// 6 GHz general flags: the periodic channel encoding.
+pub(super) fn mlo_channels(
+    version: u8,
+    uid: u32,
+    channels: &[super::native_band::Channel],
+) -> Result<Vec<u8>, &'static str> {
+    base_channels(version, uid, channels, true)
+}
 fn base_channels(
     version: u8,
     uid: u32,

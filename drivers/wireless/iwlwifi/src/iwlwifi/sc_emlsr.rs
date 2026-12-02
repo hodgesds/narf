@@ -735,12 +735,12 @@ pub(super) fn chan_load(band: Band, element: Option<u8>, by_us_percent: u32) -> 
     })
 }
 
-/// link.c `iwl_mld_get_link_grade` for a 2.4/5GHz link: the bandwidth
-/// table grade for the beacon RSSI (a zero RSSI takes the table's lowest
-/// line), scaled by the available channel load and the puncturing
-/// penalty. 6GHz links are not graded: their duplicated-beacon and
-/// TPE PSD/EIRP RSSI adjustments are not kept, and no 6GHz further link is
-/// requested. Unknown widths grade nothing, as Linux returns 0.
+/// link.c `iwl_mld_get_link_grade`: the bandwidth table grade for the
+/// beacon RSSI (a zero RSSI takes the table's lowest line; 5 and 6 GHz
+/// share the high-band column), scaled by the available channel load and
+/// the puncturing penalty. A 6 GHz caller passes the RSSI already raised
+/// by `six_ghz_grade::rssi_adjust`. Unknown widths grade nothing, as Linux
+/// returns 0.
 pub(super) fn link_grade(
     band: Band,
     width_mhz: u32,
@@ -748,9 +748,6 @@ pub(super) fn link_grade(
     chan_load: u32,
     punctured: u16,
 ) -> Option<u16> {
-    if band == Band::Six {
-        return None;
-    }
     let index = usize::from(band != Band::Two);
     let table: Vec<(i32, u16)> = match width_mhz {
         20 => GRADE_20
@@ -1065,7 +1062,7 @@ impl Selector {
         channels: &[super::native_band::Channel],
         serving_fw_link: u8,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut body = super::scan_api::passive_channels(version, MLO_SCAN_UID, channels)?;
+        let mut body = super::scan_api::mlo_channels(version, MLO_SCAN_UID, channels)?;
         let flags = u16::from_le_bytes([body[8], body[9]]) | (1 << 9);
         body[8..10].copy_from_slice(&flags.to_le_bytes());
         body[11] = serving_fw_link;

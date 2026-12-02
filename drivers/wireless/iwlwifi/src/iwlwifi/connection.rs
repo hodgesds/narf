@@ -785,7 +785,8 @@ impl Connection {
             local: local_phy,
         };
         // Further links only for a 2.4/5GHz MLD station owner on the Sc/Bz
-        // MLD ABI with a fresh (non-roaming, non-P2P) association.
+        // MLD ABI with a fresh (non-roaming, non-P2P) association. A 6GHz
+        // further link needs SAE hash-to-element (sc_mlo_six.rs).
         if mld.is_some()
             && six.is_none()
             && client.is_none()
@@ -793,11 +794,12 @@ impl Connection {
             && !hw.is_mvm89()
             && !further.is_empty()
         {
+            let h2e = profile.sae.as_ref().is_some_and(|join| join.h2e());
             let candidates: Vec<_> = further
                 .iter()
                 .filter_map(|candidate| {
                     admission
-                        .local_for(&candidate.beacon)
+                        .further_phy(hw, &candidate.beacon, candidate.own_link, h2e)
                         .map(|phy| (&candidate.beacon, candidate.own_link, phy))
                 })
                 .collect();
@@ -3173,8 +3175,8 @@ impl Connection {
             if self.ttlm.dormant & (1 << seen.spec_link) != 0 {
                 continue;
             }
-            let (channel, phy, phy_id) = if seen.spec_link == association.spec_link {
-                (association.channel, &self.phy, association_phy)
+            let (channel, phy, phy_id, adjust) = if seen.spec_link == association.spec_link {
+                (association.channel, &self.phy, association_phy, 0)
             } else if let Some(valid) = self
                 .mld_links
                 .iter()
@@ -3184,11 +3186,12 @@ impl Connection {
                     valid.channel(),
                     valid.negotiated_phy(),
                     valid.active.map(|(_, phy)| phy),
+                    valid.grade_adjust(),
                 )
             } else {
                 continue;
             };
-            let width_mhz = 20u32 << phy.width.min(3);
+            let width_mhz = 20u32 << phy.width.min(4);
             let center = if phy.center == 0 {
                 channel
             } else {
@@ -3202,13 +3205,12 @@ impl Connection {
             let chan_load = sc_emlsr::chan_load(channel.band, seen.util, by_us);
             // Punctured EHT operation is refused at admission (shared
             // association/eht.rs), so no accepted link is punctured.
-            let Some(grade) = sc_emlsr::link_grade(
-                channel.band,
-                width_mhz,
-                i32::from(seen.signal_dbm),
-                chan_load,
-                0,
-            ) else {
+            // link.c iwl_mld_get_link_grade: a 6GHz beacon RSSI is raised
+            // before grading (six_ghz_grade.rs); zero stays "no RSSI".
+            let signal = i32::from(seen.signal_dbm);
+            let graded = if signal == 0 { 0 } else { signal + adjust };
+            let Some(grade) = sc_emlsr::link_grade(channel.band, width_mhz, graded, chan_load, 0)
+            else {
                 continue;
             };
             candidates.push(Candidate {
@@ -3459,6 +3461,7 @@ impl Connection {
                 link: bodies.link,
                 peer: bodies.peer,
                 power,
+                six_power: None,
             },
             tlc,
         ))

@@ -211,6 +211,44 @@ pub(super) fn prepare(
     domain: &RegulatoryDomain,
     firmware: Option<&super::mld_regulatory::Mcc>,
 ) -> Result<(super::sc_security::Profile, Arc<Profile>), &'static str> {
+    let mode = match auth {
+        AuthMethod::Wpa3Sae { .. } => Ok(SecurityMode::Wpa3Sae {
+            pwe: association::SaePwe::HashToElement,
+        }),
+        _ => Err("6GHz requires WPA3 SAE-H2E and PMF"),
+    };
+    let (plan, profile, mode) = select(beacon, own, mode, local, domain, firmware)?;
+    Ok((
+        super::sc_security::Profile::from_plan(&plan, mode)?,
+        profile,
+    ))
+}
+
+/// A 6 GHz further link of an SAE hash-to-element MLD association
+/// (`sc_mlo_six.rs`): the same admission from that link's own beacon,
+/// keeping only its native 6 GHz owner.
+pub(super) fn prepare_link(
+    beacon: &Beacon,
+    own: [u8; 6],
+    local: Local,
+    domain: &RegulatoryDomain,
+    firmware: &super::mld_regulatory::Mcc,
+) -> Result<Arc<Profile>, &'static str> {
+    let mode = Ok(SecurityMode::Wpa3Sae {
+        pwe: association::SaePwe::HashToElement,
+    });
+    select(beacon, own, mode, local, domain, Some(firmware)).map(|(_, profile, _)| profile)
+}
+
+#[inline(never)]
+fn select(
+    beacon: &Beacon,
+    own: [u8; 6],
+    mode: Result<SecurityMode, &'static str>,
+    local: Local,
+    domain: &RegulatoryDomain,
+    firmware: Option<&super::mld_regulatory::Mcc>,
+) -> Result<(JoinPlan, Arc<Profile>, SecurityMode), &'static str> {
     forbid_legacy(&beacon.information_elements)?;
     let channel = Channel::six(beacon.channel)
         .filter(|ch| ch.band == beacon.band)
@@ -225,12 +263,7 @@ pub(super) fn prepare(
     let primary_rule = primary
         .rule(domain, primary_flags, firmware)
         .ok_or("6GHz primary host/NVM/MCC prohibited")?;
-    let mode = match auth {
-        AuthMethod::Wpa3Sae { .. } => SecurityMode::Wpa3Sae {
-            pwe: association::SaePwe::HashToElement,
-        },
-        _ => return Err("6GHz requires WPA3 SAE-H2E and PMF"),
-    };
+    let mode = mode?;
     let bss = Bss {
         bssid: beacon.bssid,
         ssid: beacon.ssid.clone(),
@@ -309,7 +342,7 @@ pub(super) fn prepare(
             span,
         )?;
         return Ok((
-            super::sc_security::Profile::from_plan(&plan, mode)?,
+            plan,
             Arc::new(Profile {
                 plan: selected,
                 nvm_flags,
@@ -328,12 +361,46 @@ pub(super) fn prepare(
                 }),
                 peer: beacon.bssid,
             }),
+            mode,
         ));
     }
     Err("native6GHz has no complete source-qualified HE/EHT channel span")
 }
 
 impl Profile {
+    /// The local 6 GHz PHY this owner's span was selected with, rebuilt
+    /// from its source facts and the span's current rule (as `refine`
+    /// rebuilds it): the offer a further link requests (`sc_mlo_six.rs`).
+    pub fn request_local(
+        &self,
+        domain: &RegulatoryDomain,
+        firmware: &super::mld_regulatory::Mcc,
+    ) -> Result<SixGhzLocal, &'static str> {
+        let rule = self
+            .rule(domain, Some(firmware))
+            .filter(|rule| rule.allows_6ghz_client(self.power_type()))
+            .ok_or("6GHz further link span prohibited")?;
+        local_for_width(self.announcement.source, self.span.width, rule)
+    }
+    /// AP_TX_POWER_CONSTRAINTS_CMD v1 for FW link `fw_link` (power.c
+    /// `iwl_mld_send_ap_tx_power_constraint_cmd`: `link_id` is the link's
+    /// firmware id) from the latest requested constraints.
+    pub fn link_constraints(&self, fw_link: u8) -> [u8; 28] {
+        let mut body = *self.live.lock().requested.command();
+        body[..2].copy_from_slice(&u16::from(fw_link).to_le_bytes());
+        body
+    }
+    /// link.c `iwl_mld_get_link_grade`'s 6 GHz RSSI term for this owner's
+    /// latest beacon elements, AP channel, used span and AP power type.
+    pub fn grade_adjust(&self) -> i32 {
+        let live = self.live.lock();
+        super::six_ghz_grade::rssi_adjust(
+            &live.ies,
+            self.announcement.span,
+            self.span,
+            self.power_type() == PowerType6Ghz::Vlp,
+        )
+    }
     pub fn channel(&self) -> Channel {
         self.span.primary
     }
