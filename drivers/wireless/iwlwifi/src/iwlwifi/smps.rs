@@ -307,6 +307,15 @@ impl Smps {
         self.action = Some(self.resolve(req, self.tdls));
     }
 
+    /// mac80211 `ieee80211_recalc_smps` (cfg.c): an AUTOMATIC request
+    /// resolves to OFF while a TDLS peer exists.
+    pub(in crate::iwlwifi) fn set_tdls(&mut self, tdls: bool) {
+        if self.tdls != tdls {
+            self.tdls = tdls;
+            self.request_mgd(self.req);
+        }
+    }
+
     /// `ieee80211_set_power_mgmt`: re-request the current mode so AUTOMATIC
     /// follows power save.
     pub(in crate::iwlwifi) fn set_powersave(&mut self, enabled: bool) {

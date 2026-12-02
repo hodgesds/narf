@@ -105,6 +105,8 @@ impl Fixture {
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
             wowlan: super::wowlan::Host::boxed(None),
+            tdls: alloc::boxed::Box::new(super::super::tdls::Control::new()),
+            tdls_capable: false,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });

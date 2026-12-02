@@ -7060,6 +7060,69 @@ Gen2 copy's RADA bit (assumed set), iwlwifi.ko. Tests (unexecuted):
 `smoke_gen2_sta_key_tkip_wep_layout_matches_linux`, narf-wireless
 `smoke_shared_join_external_wep_and_wpa`.
 
+### 3.118 TDLS (B3; Gen3 MLD-API station owner, implementation, validation pending)
+
+Linux: mac80211 tdls.c (`ieee80211_tdls_mgmt`, `ieee80211_tdls_oper`,
+`ieee80211_tdls_build_mgmt_packet_data` and its IE helpers,
+`ieee80211_tdls_peer_del_work`), cfg.c (`ieee80211_add_station` /
+`ieee80211_change_station` for `WLAN_STA_TDLS_PEER`), tx.c
+(`ieee80211_lookup_ra_sta`, `ieee80211_build_hdr`), rx.c (no-DS data of
+a TDLS peer); cfg80211 nl80211.c (`nl80211_tdls_mgmt`,
+`nl80211_tdls_oper`, `nl80211_new_station` / `nl80211_set_station_tdls`,
+`cfg80211_check_station_change`, `cfg80211_tdls_oper_request`);
+mld/mac80211.c (`iwl_mld_move_sta_state_up/_down` with `sta->tdls`,
+`IWL_TDLS_STA_COUNT`, `iwl_mld_mac80211_mgd_protect_tdls_discover`),
+mld/sta.c (`iwl_mld_add_modify_sta_cmd`), mvm/mac80211.c
+(`IWL_UCODE_TLV_CAPA_TDLS_SUPPORT`), mvm/tdls.c
+(`iwl_mvm_recalc_tdls_state`, `iwl_mvm_mac_mgd_protect_tdls_discover`).
+
+`narf_wireless::tdls` holds the mac80211 rules: the peer table (add:
+associated, unicast, not our address, -EEXIST, the driver bound; change:
+only AUTHORIZED/WME while in setup, rates required to authorize, an
+authorized peer refuses changes), the single concurrent setup peer with
+the 15 s `TDLS_PEER_SETUP_TIMEOUT`, ENABLE/DISABLE_LINK, the initiator
+inference, and the frame builder: setup request/response/confirm,
+teardown and discovery request as ETH_P_TDLS Ethernet frames (setup at
+AC_BK, others AC_VI; the direct path only to an enabled link), the
+discovery response as a public action frame. Elements follow mac80211's
+order with wpa_supplicant's IEs split in (`ieee80211_ie_split`): rates,
+extended rates, Supported Channels (regulatory active 20 MHz channels plus
+the BSS channel), Extended Capabilities (TDLS support only), WMM info,
+Supported Operating Classes, Link Identifier; the confirm carries the BSS
+EDCA as a WMM Parameter element for a WMM peer. nl80211 advertises
+`NL80211_ATTR_TDLS_SUPPORT` + `TDLS_EXTERNAL_SETUP` and TDLS_MGMT/TDLS_OPER
+(plus NEW/SET_STATION) when the driver's `supports_tdls()` is true, routes
+TDLS-peer NEW_STATION/SET_STATION of a station interface and a NEW_KEY /
+DEL_KEY naming a non-AP peer (the TPK) to `WirelessNetIface::tdls`.
+
+The Gen3 netdev (Sc/Bz unconditionally, AX210 API89 with TDLS_SUPPORT)
+answers requests synchronously (`tdls.rs` `Control`) and its worker
+applies the ordered actions on the connection (`connection_tdls.rs`):
+NEW_STATION adds STA_CONFIG STATION_TYPE_PEER on link 0 (MFP until
+authorized, ids 1..4) with four AC queues; authorization re-sends
+STA_CONFIG with the AID and TLC with the peer's legacy rates; the TPK is
+SEC_KEY_CMD for that station's mask; DISABLE_LINK, the setup timeout and
+disassociation flush and remove queues, key and station. A discovery
+request first sends SESSION_PROTECTION_CMD for 2 x DTIM x beacon interval
+TU. Data to an enabled peer is sent directly (DA SA BSSID, QoS for a WMM
+peer, protected once keyed); non-setup frames to a peer in setup are
+dropped. No-DS data from an authorized peer to us is delivered with a
+per-TID, per-RX-queue PN check. While a peer exists, MAC power drops PM
+and SMPS resolves to off.
+
+Not covered: HT/VHT/HE/EHT TDLS links (no PHY capability elements are
+built, links run legacy rates; `TDLS_WIDER_BW` is not claimed), BA
+sessions with a peer, TDLS channel switch (`NL80211_FEATURE_TDLS_CHANNEL_SWITCH`
+unadvertised), buffer STA / peer PSM, U-APSD toward a peer, TDLS beside MLO
+links or on a P2P client, a teardown re-sent through the AP after a missing
+ACK, discovery responses to non-peers (dropped, as mvm/mld have no queue
+for them), waiting for the session-protection start notification,
+Gen2/API77 (not advertised: the API77 owner has no TDLS station,
+queue or TDLS_CONFIG_CMD path yet) and `iwlwifi.ko`. Tests (unexecuted):
+`wireless/tdls` (frame layouts, peer state machine, IE split / operating
+class, SET_STATION contract), `drivers/wireless/iwlwifi/tdls` (STA_CONFIG and
+session protection, admission/action order, direct data path).
+
 ### 3.125 Gen3 WoWLAN: AX210 API89 (mvm) and Bz/Sc (mld) (B26)
 
 **Linux source.** `mvm/d3.c` (shared with AX200, §3.80) for AX210/AX211/AX411

@@ -148,6 +148,8 @@ pub struct Connection {
     leave: Option<(u8, u16)>,
     /// The AP station's statistics (connection_stats.rs).
     stats: Option<Box<super::station_stats::Counters>>,
+    /// TDLS firmware peers (connection_tdls.rs).
+    tdls: Option<Box<super::tdls::Links>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -314,6 +316,7 @@ impl Connection {
             csa: None,
             leave: Some((0xa0, 3)),
             stats: None,
+            tdls: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -979,6 +982,7 @@ impl Connection {
             csa: None,
             leave: Some((0xa0, 3)),
             stats,
+            tdls: None,
         });
         Ok(boxed_in_own_frame(|| Prepared {
             this,
@@ -1957,6 +1961,10 @@ impl Connection {
         if self.power_pending {
             return Ok(false);
         }
+        // tx.c ieee80211_lookup_ra_sta: a TDLS peer's frame (connection_tdls.rs).
+        if let Some(sent) = self.tdls_enqueue(hw, ethernet, ac, assist)? {
+            return Ok(sent);
+        }
         // tx.c ieee80211_build_hdr: a closed external port drops the frame.
         let Some(protected) = self.tx_protection(ethernet, false) else {
             return Ok(true);
@@ -2207,6 +2215,11 @@ impl Connection {
                     self.observe_mlo_beacon(&mpdu);
                 }
                 if !self.admits_channel(&mpdu) {
+                    return Ok(output);
+                }
+                // rx.c: no-DS data from a TDLS peer (connection_tdls.rs).
+                if let Some(frame) = self.tdls_receive(&mpdu, queue) {
+                    output.extend(frame.map(|frame| (frame, narf_net::RxMeta::default())));
                     return Ok(output);
                 }
                 let Some((local, peer)) = self.data_addresses(&mpdu) else {
@@ -4111,6 +4124,8 @@ impl Connection {
             self.stop_rx_ba(hw, tid as u8).await?;
         }
         hw.drain_transmits().await?;
+        #[cfg(feature = "builtin")]
+        self.remove_tdls_peers(hw).await?;
         self.service_power(hw).await?;
         let mfp_active = self.mfp_active;
         if let Some((subtype, reason)) = self.leave {
@@ -4485,6 +4500,8 @@ mod external;
 mod power_save;
 #[path = "connection_stats.rs"]
 mod station_statistics;
+#[path = "connection_tdls.rs"]
+mod tdls_peers;
 #[path = "connection_tx_amsdu.rs"]
 pub(super) mod tx_amsdu;
 #[path = "connection_mlme.rs"]

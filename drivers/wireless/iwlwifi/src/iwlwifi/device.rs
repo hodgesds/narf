@@ -89,6 +89,11 @@ pub struct Device {
     statistics: Box<super::station_stats::Published>,
     /// WoWLAN registration and D3 state (mld_wowlan_device.rs).
     wowlan: Box<wowlan::Host>,
+    /// TDLS admission and the actions the worker applies (tdls.rs).
+    tdls: Box<super::tdls::Control>,
+    /// `WIPHY_FLAG_SUPPORTS_TDLS`: mld unconditionally; mvm (API89) with
+    /// IWL_UCODE_TLV_CAPA_TDLS_SUPPORT.
+    tdls_capable: bool,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -324,6 +329,8 @@ impl Device {
             super::scan_features::Caps::new(&hardware, &nvm.phy, !nvm.six_channels.is_empty());
         let monitor_capable = Self::monitor_capable(&hardware);
         let wowlan = wowlan::Host::boxed(Self::wowlan_admit(&hardware, parsed));
+        // mvm/mac80211.c: IWL_UCODE_TLV_CAPA_TDLS_SUPPORT (6); mld always.
+        let tdls_capable = !hardware.is_mvm89() || parsed.api.has_capability(6);
         let go_capable = ap_capable
             && matches!(
                 hardware.version(3, 0xfc).map(|version| version.1),
@@ -397,6 +404,8 @@ impl Device {
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: Box::new(super::station_stats::Published::new()),
             wowlan,
+            tdls: Box::new(super::tdls::Control::new()),
+            tdls_capable,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -1237,6 +1246,20 @@ impl Device {
             state.hardware.coex_station(coex_link),
             state.hardware.bt_active(),
         );
+        // The TDLS view of the association and the setup timeout (tdls.rs).
+        let tdls_bssid = state
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.tdls_bssid());
+        self.tdls.sync(tdls_bssid, || {
+            state
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.tdls_local())
+                .unwrap()
+        });
+        self.tdls
+            .expire(narf_time::wall::monotonic_ns() / 1_000_000);
         if let Some(connection) = state.connection.as_mut() {
             connection.set_bt_coex(bt_coex);
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
@@ -1252,6 +1275,7 @@ impl Device {
                 connection.authorized
                     && (!state.eapol.is_empty()
                         || connection.maintenance_pending()
+                        || self.tdls.pending()
                         || connection.external() && self.external.pending())
             });
         if !maintenance && state.hardware.thermal_pending() {
@@ -1387,6 +1411,14 @@ impl Device {
                         for request in device.external.take(16) {
                             statuses.extend(connection.apply_external(hardware, request).await?);
                         }
+                    }
+                    if device.tdls.pending() {
+                        let actions = device.tdls.take(16);
+                        let chains = device.tx_chains;
+                        crate::future_heap::build(|| {
+                            connection.service_tdls(hardware, actions, chains)
+                        })
+                        .await?;
                     }
                     connection.service_aggregation(hardware).await?;
                 } else {
@@ -2272,6 +2304,19 @@ impl WirelessNetIface for Device {
             return Ok(());
         }
         self.external.default_key(idx, unicast, multicast)
+    }
+    fn supports_tdls(&self) -> bool {
+        self.tdls_capable
+    }
+    /// mac80211 tdls.c / cfg.c through tdls.rs; the worker applies the
+    /// firmware side (connection_tdls.rs).
+    fn tdls(&self, request: narf_wireless::tdls::Request) -> Result<(), i32> {
+        super::tdls::admit(self.tdls_capable, self.current_iftype(), &request)?;
+        self.tdls.request(
+            request,
+            narf_time::wall::monotonic_ns() / 1_000_000,
+            &super::sc_security::STATION_KEY_CIPHERS,
+        )
     }
     fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
         if self.current_iftype() != 2 {

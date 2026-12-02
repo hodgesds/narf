@@ -744,6 +744,12 @@ impl Station {
         self.user_ps = enabled;
     }
 
+    /// A TDLS peer exists on this vif (mvm `iwl_mvm_tdls_sta_count`, mld
+    /// `iwl_mld_tdls_sta_count`): no PM while it does.
+    pub(in crate::iwlwifi) fn set_tdls(&mut self, tdls: bool) {
+        self.tdls = tdls;
+    }
+
     /// `iwl_mvm_vif_low_latency` / `iwl_mld_vif_low_latency` (traffic).
     pub(in crate::iwlwifi) fn set_low_latency(&mut self, low_latency: bool) {
         self.low_latency = low_latency;

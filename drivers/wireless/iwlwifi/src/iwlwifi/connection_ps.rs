@@ -174,6 +174,17 @@ impl Connection {
         }
     }
 
+    /// TDLS peers present (connection_tdls.rs): the MAC power update of
+    /// the first/last peer and SMPS off.
+    pub(super) fn set_power_tdls(&mut self, tdls: bool) {
+        if let Some(ps) = self.ps.as_mut() {
+            ps.station.set_tdls(tdls);
+            if let Some(smps) = ps.smps.as_mut() {
+                smps.set_tdls(tdls);
+            }
+        }
+    }
+
     /// mvm `ps_disabled` across a channel switch (csa.rs) and, when the
     /// switch reassigned the channel context, the MAC power resend of
     /// `iwl_mvm_power_update_mac` plus the RLC the PHY ADD needs again

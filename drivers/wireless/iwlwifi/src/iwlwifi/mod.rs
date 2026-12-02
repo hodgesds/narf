@@ -210,6 +210,7 @@ mod six_ghz_station;
 pub mod sta;
 pub mod station_api;
 mod station_stats;
+mod tdls;
 mod thermal;
 #[cfg(feature = "builtin")]
 mod led;
