@@ -1124,8 +1124,7 @@ impl Selector {
 mod tests;
 
 /// Linux ieee80211-eht.h IEEE80211_TTLM_* and mlme.c IEEE80211_ADV_TTLM_*.
-/// Shared with the negotiated-TTLM engine (`sc_ttlm_neg`), which reuses
-/// this element framing with per-TID maps.
+/// Shared with the negotiated-TTLM engine (`sc_ttlm_neg`).
 pub(super) const TTLM_EXT_ID: u8 = 109;
 const TTLM_MAX_CNT: usize = 2;
 pub(super) const TTLM_DIRECTION_BOTH: u8 = 2;
@@ -1270,12 +1269,9 @@ pub(super) struct TtlmState {
     pub info: AdvTtlm,
     pub active: bool,
     pub switch_at_ms: Option<u64>,
+    /// `vif->dormant_links`: advertised-dormant links plus the links a
+    /// negotiated mapping suspended (`sc_ttlm_neg`).
     pub dormant: u16,
-    /// A negotiated mapping (see `sc_ttlm_neg`) is currently published
-    /// here. While set, the advertised beacon path must not touch this
-    /// state: only teardown or reconfiguration withdraws a negotiated
-    /// mapping, never beacon element absence.
-    pub negotiated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1295,18 +1291,12 @@ impl TtlmState {
             active: info.is_some(),
             switch_at_ms: None,
             dormant,
-            negotiated: false,
         };
     }
 
     /// mlme.c `ieee80211_process_adv_ttlm` for one beacon of an MLD
     /// association with its TSF `beacon_ts`.
     pub fn process(&mut self, ies: &[u8], beacon_ts: u64, now_ms: u64) -> TtlmAction {
-        if self.negotiated {
-            // Negotiated state belongs to `sc_ttlm_neg`; beacon element
-            // absence must not withdraw it (see the field docs).
-            return TtlmAction::None;
-        }
         let elements = ttlm_elements(ies);
         if elements.is_empty() {
             let mut action = TtlmAction::None;

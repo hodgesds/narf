@@ -4154,11 +4154,8 @@ requested. Extended MLD capabilities are not compared (not parsed).
 
 A multiple-link request carries Intel's `IWL_MLD_EMLSR_CAPA`
 (`EmlCapabilities::INTEL_MLD_LOCAL`) as mac80211 copies the station
-`wiphy_iftype_ext_capab`; MLD Capabilities/Operations stay 0 because
-TID-to-link mapping negotiation and link reconfiguration (Linux
-`IWL_MLD_CAPA_OPS`) have a frame engine in `sc_ttlm_neg` (wire values
-verified #1553) but no action-frame transport or request path (see the
-negotiated TTLM paragraph below), so no negotiation bit is claimed. A
+`wiphy_iftype_ext_capab`, and MLD Capabilities/Operations 0x0020 (TTLM
+negotiation SAME, §3.160); link reconfiguration is not claimed. A
 single-link MLD request is
 unchanged. The AP MLD's response Basic MLE EML capabilities and medium
 sync delay (mlme.c `vif->cfg.eml_cap`/`eml_med_sync_delay`, default
@@ -4299,21 +4296,8 @@ switch the primary link); no mapped valid link disconnects
 default (no dormant link); a withdrawn planned one is cancelled; an invalid
 advertised element disconnects. Dormant links are not usable: they are
 never activated, graded or scanned (`ieee80211_vif_usable_links`).
-Negotiated TTLM is implemented in `sc_ttlm_neg` (Protected EHT Action
-frames: TTLM Request/Response/Teardown and ML Reconfiguration
-Request/Response; per-TID maps, dialog-token matching, switch-time
-staging through the same safety-buffered TSF rule as the advertised
-path, teardown back to default; a staged mapping's switch is applied by
-`Connection::service_ttlm`, and an accepted mapping cancels any planned
-advertised switch). The Protected EHT Action values (TTLM 0..2, ML
-reconfiguration 11/12, category 37) and the MLD Capabilities bits (TTLM
-negotiation SAME 0x0020, LINK_RECONF_SUPPORT 0x2000) are verified against
-Linux (#1553), but no negotiation or reconfiguration support is advertised
-(MLD Capabilities stay 0, `smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf`):
-the MLME action-frame receive/transmit transport (Linux
-`ieee80211_process_neg_ttlm_req`/`ieee80211_process_ml_reconf_resp`) and a
-`set_ttlm`/`assoc_ml_reconf` request path in `narf_wireless` are still
-missing. The expected-duration field is parsed only, as in Linux.
+Negotiated TTLM is §3.160; ML reconfiguration is §3.161.
+The expected-duration field is parsed only, as in Linux.
 Case: `smoke_iwl_mld_advertised_ttlm_dormant_links_and_switch`.
 The single-link MLD FakeAp fixture (`sc_mlo_native_tests.rs`) requires
 the associated MAC_CONFIG to carry esr_transition_timeout 0 and the
@@ -4327,11 +4311,10 @@ native EHT PHY already requires the NVM/TLV 11be facts). Its station
 `IftypeExtendedCapability` record then advertises IWL_MLD_EMLSR_CAPA
 (`EmlCapabilities::INTEL_MLD_LOCAL`, 0x0033: EMLSR, 32us padding, 64us
 transition delay) — exactly the EML Capabilities its multiple-link request
-carries. Linux's IWL_MLD_CAPA_OPS (TTLM negotiation, link reconfiguration)
-and the UHR ML power-management EXT_MLD bit are advertised as 0: TTLM
-negotiation and link reconfiguration have a frame engine in `sc_ttlm_neg`
-but no action-frame transport or request path (see above), and UHR
-ML power management is not implemented, and no `ext_capa_base` Extended Capabilities bit is
+carries, and from IWL_MLD_CAPA_OPS the TTLM negotiation field (SAME,
+0x0020, §3.160). Link reconfiguration support and the UHR ML
+power-management EXT_MLD bit are not advertised (§3.161; UHR ML power
+management is not implemented), and no `ext_capa_base` Extended Capabilities bit is
 claimed (the native request carries no Extended Capabilities element), so
 the record's EXT_CAPA/mask are empty. Further links are requested only
 through `associate_mlo` (CONNECT with `NL80211_ATTR_MLO_SUPPORT`,
@@ -4350,7 +4333,7 @@ Cases: `smoke_nl80211_mlo_wiphy_connect_and_link_reporting`
 `smoke_iwl_mld_mlo_report_and_link_chandef` (connection_tests.rs).
 
 Documented gaps (not part of the `mlo` row's public surface): 6GHz further
-links, BT-coex, low-latency classification, CSA on links, negotiated TTLM,
+links, BT-coex, low-latency classification, CSA on links,
 per-link station statistics (STA_DUMP_LINK_STATS), MLO roaming and
 userspace-MLME `ASSOCIATE` with `NL80211_ATTR_MLO_LINKS` (this device is
 SME-offload only, so it has no ASSOCIATE path; Linux's CONNECT likewise never
@@ -7203,6 +7186,66 @@ frame; a value outside the TX ring restarts. Reset-required D3_END restarts
 (`drivers/wireless/iwlwifi/gen3/wowlan`).
 
 
+### 3.160 Negotiated TID-to-link mapping (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_req_neg_ttlm`,
+`ieee80211_send_neg_ttlm_req`/`_res`, `ieee80211_neg_ttlm_add_suggested_map`,
+`ieee80211_parse_neg_ttlm`, `ieee80211_process_neg_ttlm_req`/`_res`,
+`ieee80211_process_ttlm_teardown`, `ieee80211_apply_neg_ttlm`,
+`ieee80211_ttlm_set_links`, `ieee80211_neg_ttlm_timeout_work`; `rx.c`
+`ieee80211_rx_h_action` (Protected EHT sizes); cfg80211 `nl80211_set_ttlm`;
+mld `mac80211.c` `iwl_mld_can_neg_ttlm` and `IWL_MLD_CAPA_OPS`. Code:
+`sc_ttlm_neg.rs` (engine), `connection_ttlm.rs` (transport),
+`mlo_requests.rs` (nl80211 request), narf-wireless `nl80211/mlo.rs`.
+
+**Transport.** Protected EHT Action frames (category 37) from the AP MLD
+pass the existing robust unicast admission (CCMP under PMF, advancing PN)
+and, on an MLD association, TTLM request (>= 3 octets), response (>= 5)
+and teardown (>= 2) bodies are queued; other Protected EHT actions are
+dropped. Replies go out as protected unicast action frames on the
+management queue, as SA Query and Block Ack responses do. No firmware
+command exists for TTLM: iwl mld ignores BSS_CHANGED_MLD_TTLM and the
+mapping acts through the active and dormant links.
+
+**Rules.** A negotiated element has no switch time or expected duration;
+a default-map element maps every TID to the valid links; DOWN, UP and BOTH
+elements fill their directions. An AP request is answered SUCCESS when it
+has one BOTH element (or a DOWN and an UP), maps only valid links and
+`iwl_mld_can_neg_ttlm` accepts (one link set for every TID and direction),
+else DENIED_TID_TO_LINK_MAPPING (133). An accepted mapping is applied
+(`ieee80211_apply_neg_ttlm`): valid, non-dormant links outside it are
+suspended (dormant), the active set keeps its mapped links or the lowest
+usable one, applied by maintenance; no usable link disconnects (after the
+response). An AP teardown releases the suspended links. A later
+negotiated or advertised switch discards the mapping in effect
+(`ieee80211_ttlm_set_links`; the former advertised-path guard that kept a
+negotiated map was removed). The station request
+(SET_TID_TO_LINK_MAPPING) is -EINVAL unless the AP MLD's response Basic
+MLE advertised TTLM negotiation, the maps are inside the valid links and
+`iwl_mld_can_neg_ttlm` accepts; it is applied first, sent with the next
+dialog token, and a 200 ms timeout disconnects; a response with that token
+cancels it and any status but SUCCESS disconnects.
+
+**Advertised.** The station `IftypeExtendedCapability` and the
+multiple-link request's Basic MLE carry MLD Capabilities and Operations
+0x0020 (TTLM negotiation SAME, from IWL_MLD_CAPA_OPS);
+LINK_RECONF_SUPPORT (0x2000) stays clear (§3.161). narf-wireless adds
+NL80211_CMD_SET_TID_TO_LINK_MAPPING and `set_ttlm` (spec §3).
+
+**Not covered.** Linux never sends a station teardown
+(`ieee80211_send_teardown_neg_ttlm` has no caller). The single-link MLD
+request still carries no MLD capabilities (mac80211 copies them into every
+MLD request). `dialog_token_alloc` restarts per association (Linux keeps it
+per interface). The sc_ttlm_neg staged-switch engine (switch times in
+negotiated TTLM, map clipping on reconfiguration) was removed: Linux has
+neither. Tests (unexecuted): `smoke_iwl_mld_neg_ttlm_parse_and_suggested_map`,
+`smoke_iwl_mld_neg_ttlm_ap_request_apply_and_teardown`,
+`smoke_iwl_mld_neg_ttlm_station_request_response_and_timeout`,
+`smoke_iwl_mld_ml_reconfiguration_response` (moved to sc_ml_reconf.rs),
+`smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_nl80211_set_ttlm_contract`
+(`wireless/mlo`).
+
 ### 3.170 iwlwifi.ko station extensions: CQM, CSA, MIC failure, statistics, TX power (B29, part)
 
 **Linux.** mac80211 raises these for every iwlwifi vif: `ieee80211_cqm_rssi_notify`
@@ -7287,6 +7330,7 @@ optional: if it is refused, probe continues and logs it.
 is not covered either; the built-in driver has none. Tests: none new (the
 module callback is reached only through the module loader; the
 `modules/e2e` iwlwifi fixture does not suspend).
+
 
 ## 4. References
 

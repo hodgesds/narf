@@ -196,6 +196,9 @@ mod fw_dump;
 pub use sc_mlo_assoc::MldLinkCandidate;
 mod sc_security;
 mod sc_ttlm_neg;
+mod sc_ml_reconf;
+#[cfg(feature = "builtin")]
+mod mlo_requests;
 mod sc_tx_amsdu;
 pub mod scan_api;
 mod scan_features;

@@ -312,13 +312,13 @@ impl Profile {
         }
         // mac80211 copies the station `wiphy_iftype_ext_capab` into every
         // MLD request; iwl mld publishes IWL_MLD_EMLSR_CAPA for an 11be NVM
-        // (admitted here: this path requires the native EHT PHY). Its
-        // TID-to-link negotiation and link reconfiguration capability bits
-        // are not advertised: neither negotiation is implemented.
+        // (admitted here: this path requires the native EHT PHY) and the
+        // TID-to-link mapping negotiation field of IWL_MLD_CAPA_OPS
+        // (connection_ttlm.rs). Link reconfiguration is not claimed.
         let mld = narf_wireless::association::mlo::Local::single_link(context.own_mld())
             .map_err(|_| "native MLD local address invalid")?
             .with_capabilities(
-                0,
+                super::sc_ttlm_neg::MLD_CAP_OP_TTLM_NEG_SAME,
                 narf_wireless::association::mlo::EmlCapabilities::INTEL_MLD_LOCAL,
             );
         let options = JoinOptions::default()

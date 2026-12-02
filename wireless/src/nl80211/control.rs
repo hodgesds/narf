@@ -31,6 +31,9 @@ mod sched_async;
 #[path = "virtual_async.rs"]
 mod virtual_async;
 
+#[path = "mlo.rs"]
+mod mlo;
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "control_tests.rs"]
 mod tests;
@@ -1483,6 +1486,9 @@ fn route(
     ) || command == SET_STATION && station_iface(bytes, context.net_ns_id)
     {
         return station_handle(command, bytes, context, deferred);
+    }
+    if command == mlo::SET_TID_TO_LINK_MAPPING && !dump {
+        return mlo::set_ttlm(bytes, context);
     }
     if matches!(command, tdls::TDLS_MGMT | tdls::TDLS_OPER) && !dump {
         return tdls::handle(command, bytes, context);

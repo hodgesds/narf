@@ -94,6 +94,8 @@ pub struct Device {
     /// `WIPHY_FLAG_SUPPORTS_TDLS`: mld unconditionally; mvm (API89) with
     /// IWL_UCODE_TLV_CAPA_TDLS_SUPPORT.
     tdls_capable: bool,
+    /// nl80211 MLD link-control requests (mlo_requests.rs).
+    mlo_requests: Box<super::mlo_requests::Requests>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -406,6 +408,7 @@ impl Device {
             wowlan,
             tdls: Box::new(super::tdls::Control::new()),
             tdls_capable,
+            mlo_requests: Box::new(super::mlo_requests::Requests::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -1260,6 +1263,13 @@ impl Device {
         });
         self.tdls
             .expire(narf_time::wall::monotonic_ns() / 1_000_000);
+        // ieee80211_req_neg_ttlm's synchronous facts (mlo_requests.rs).
+        self.mlo_requests.publish(
+            state
+                .connection
+                .as_ref()
+                .map_or(0, |connection| connection.ttlm_view()),
+        );
         if let Some(connection) = state.connection.as_mut() {
             connection.set_bt_coex(bt_coex);
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
@@ -1276,6 +1286,7 @@ impl Device {
                     && (!state.eapol.is_empty()
                         || connection.maintenance_pending()
                         || self.tdls.pending()
+                        || self.mlo_requests.pending()
                         || connection.external() && self.external.pending())
             });
         if !maintenance && state.hardware.thermal_pending() {
@@ -1419,6 +1430,10 @@ impl Device {
                             connection.service_tdls(hardware, actions, chains)
                         })
                         .await?;
+                    }
+                    if let Some(params) = device.mlo_requests.take_ttlm() {
+                        crate::future_heap::build(|| connection.request_neg_ttlm(hardware, params))
+                            .await?;
                     }
                     connection.service_aggregation(hardware).await?;
                 } else {
@@ -2361,17 +2376,15 @@ impl WirelessNetIface for Device {
     }
     /// mld/mac80211.c `iwl_mac_hw_set_wiphy` station `ext_capab[0]` on an
     /// 11be NVM: IWL_MLD_EMLSR_CAPA as EML capabilities, exactly what the
-    /// native multiple-link request carries. `mld_capa_and_ops` stays 0:
-    /// `sc_ttlm_neg` holds the negotiated TID-to-link mapping and link
-    /// reconfiguration frame engine (wire values verified #1553), but no
-    /// Protected EHT Action RX/TX transport and no `set_ttlm` /
-    /// `assoc_ml_reconf` request path reach it yet, so neither the
-    /// TTLM-negotiation bits nor `LINK_RECONF_SUPPORT` are claimed (Linux
-    /// mac80211 only advertises what `ieee80211_process_neg_ttlm_req` /
-    /// `ieee80211_process_ml_reconf_resp` actually service). There is no
-    /// UHR ML power management, so `ext_mld_capa_and_ops` stays 0, and no
-    /// Extended Capabilities bit (ext_capa_base) is claimed because the
-    /// native request carries no Extended Capabilities element.
+    /// native multiple-link request carries, and from IWL_MLD_CAPA_OPS the
+    /// TID-to-link mapping negotiation field (SAME), which mac80211
+    /// services through `ieee80211_process_neg_ttlm_req`/`_res`,
+    /// `ieee80211_req_neg_ttlm` and `iwl_mld_can_neg_ttlm`
+    /// (connection_ttlm.rs). `LINK_RECONF_SUPPORT` is not claimed: no
+    /// station link reconfiguration path exists. There is no UHR ML power
+    /// management, so `ext_mld_capa_and_ops` stays 0, and no Extended
+    /// Capabilities bit (ext_capa_base) is claimed because the native
+    /// request carries no Extended Capabilities element.
     fn iftype_extended_capabilities(&self) -> Vec<narf_wireless::IftypeExtendedCapability> {
         if !self.supports_mlo() {
             return Vec::new();
@@ -2381,12 +2394,18 @@ impl WirelessNetIface for Device {
             capabilities: Vec::new(),
             mask: Vec::new(),
             eml_capabilities: narf_wireless::association::mlo::EmlCapabilities::INTEL_MLD_LOCAL.0,
-            mld_capa_and_ops: 0,
+            mld_capa_and_ops: super::sc_ttlm_neg::MLD_CAP_OP_TTLM_NEG_SAME,
             ext_mld_capa_and_ops: 0,
         }]
     }
     fn reports_disconnect_events(&self) -> bool {
         true
+    }
+
+    /// mac80211 `ieee80211_set_ttlm` -> `ieee80211_req_neg_ttlm`
+    /// (connection_ttlm.rs, mlo_requests.rs).
+    fn set_ttlm(&self, params: narf_wireless::TtlmParams) -> Result<(), i32> {
+        self.mlo_requests.set_ttlm(params)
     }
 
     /// mvm/mld set `SUPPORTS_PS` + `SUPPORTS_DYNAMIC_PS` and

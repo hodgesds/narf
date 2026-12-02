@@ -122,10 +122,10 @@ pub struct Connection {
     mld_association: Option<super::sc_mlo_assoc::AssociationBodies>,
     /// Advertised TID-to-link mapping and dormant links (mlme.c).
     ttlm: super::sc_emlsr::TtlmState,
-    /// Negotiated TID-to-link mapping and link reconfiguration
-    /// (`sc_ttlm_neg`): the pending/staged/active negotiated maps. The
-    /// advertised `ttlm` above still publishes the active/dormant masks
-    /// (the negotiated engine writes them there at apply time).
+    /// Negotiated TID-to-link mapping (`sc_ttlm_neg`, connection_ttlm.rs):
+    /// the mapping in effect, its suspended links (also dormant in `ttlm`),
+    /// the dialog token, the response timeout and the AP MLD's MLD
+    /// Capabilities and Operations.
     neg_ttlm: super::sc_ttlm_neg::NegotiatedTtlm,
     client: Option<alloc::sync::Arc<super::p2p_client::Native>>,
     mld_eapol: VecDeque<(u64, [u8; 32])>,
@@ -1220,6 +1220,8 @@ impl Connection {
             let mle = narf_wireless::association::mlo::BasicMultiLink::from_ies(&reply[6..]).ok();
             this.ap_eml = mle.and_then(|mle| mle.eml_capabilities());
             this.ap_med_sync = mle.and_then(|mle| mle.medium_sync_delay());
+            this.neg_ttlm
+                .associated(mle.and_then(|mle| mle.mld_capabilities()).unwrap_or(0));
         }
         let mut valid_links = Vec::new();
         let mut rejected = Vec::new();
@@ -2043,6 +2045,7 @@ impl Connection {
             || self.client.as_ref().is_some_and(|client| client.pending())
             || self.amsdu_memory_pending()
             || self.active_request.is_some()
+            || self.ttlm_maintenance_due()
             || !self.actions.is_empty()
             || (0..super::aggregation::MAX_TIDS)
                 .any(|tid| self.ba_expired(tid, narf_time::now_cycles()))
@@ -2279,6 +2282,10 @@ impl Connection {
                         if self.channel_switch_action(body, frame[1] & 0x40 != 0)? {
                             return Ok(output);
                         }
+                        // rx.c WLAN_CATEGORY_PROTECTED_EHT (connection_ttlm.rs).
+                        if self.queue_prot_eht(body) {
+                            return Ok(output);
+                        }
                         let block_ack =
                             self.phy.mode != 0 && super::aggregation::action(body).is_some();
                         let sa_query =
@@ -2487,6 +2494,10 @@ impl Connection {
         self.service_active_links(hw).await?;
         self.prepare_amsdu_memory(hw).await?;
         while let Some(body) = self.actions.pop_front() {
+            if body.first() == Some(&super::sc_ttlm_neg::PROT_EHT_CATEGORY) {
+                crate::future_heap::build(|| self.service_prot_eht(hw, &body)).await?;
+                continue;
+            }
             // 802.11w SA Query Request: echo the authenticated transaction
             // identifier in a protected response under the live pairwise key
             // (mac80211 rx.c ieee80211_process_sa_query_req).
@@ -3370,49 +3381,33 @@ impl Connection {
     /// mlme.c `ieee80211_tid_to_link_map_work`/`ieee80211_ttlm_set_links`
     /// when an advertised mapping's switch time arrives: links outside the
     /// map become dormant; active links keep only mapped ones, else the
-    /// lowest usable link serves. No mapped valid link disconnects.
+    /// lowest usable link serves, and a negotiated mapping in effect is
+    /// discarded. No mapped valid link disconnects. Also the negotiated
+    /// TTLM response timeout (connection_ttlm.rs).
     fn service_ttlm(&mut self) -> Result<(), &'static str> {
         let Some(mld) = &self.mld else {
             return Ok(());
         };
         let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
+        self.check_neg_ttlm_timeout()?;
         if let Some((active, dormant)) = self.ttlm.due(now_ms(), valid) {
-            if active == 0 {
-                self.authorized = false;
-                return Err("advertised TID-to-link mapping maps no valid link");
+            let current = self.mld_active_links();
+            match self
+                .neg_ttlm
+                .ttlm_set_links(&mut self.ttlm, active, dormant, 0, valid, current)
+            {
+                Ok(request) => {
+                    if request.is_some() {
+                        self.active_request = request;
+                    }
+                }
+                Err(()) => {
+                    self.authorized = false;
+                    return Err("advertised TID-to-link mapping maps no valid link");
+                }
             }
-            self.apply_ttlm_switch(active, dormant, valid);
-        }
-        // A negotiated staged map whose switch time arrived: publish the
-        // per-TID map's union mask and dormant set, then drive the same
-        // link-activation request as an advertised switch.
-        if let Some((_, active, dormant)) = self.neg_ttlm.due(now_ms(), valid) {
-            if active == 0 {
-                self.authorized = false;
-                return Err("negotiated TID-to-link mapping maps no valid link");
-            }
-            self.ttlm.info.map = active;
-            self.ttlm.info.switch_time = 0;
-            self.ttlm.active = true;
-            self.ttlm.negotiated = true;
-            self.ttlm.dormant = dormant;
-            self.apply_ttlm_switch(active, dormant, valid);
         }
         Ok(())
-    }
-
-    /// Drive the link-activation request for a TTLM switch's
-    /// (active, dormant) masks: keep the mapped current links, else the
-    /// lowest usable link serves.
-    fn apply_ttlm_switch(&mut self, active: u16, dormant: u16, valid: u16) {
-        let current = self.mld_active_links();
-        if current != active {
-            let mut keep = active & current;
-            if keep == 0 {
-                keep = 1 << (valid & !dormant).trailing_zeros();
-            }
-            self.active_request = Some(keep);
-        }
     }
 
     async fn remove_links(&mut self, hw: &mut Hardware, remove: u16) -> Result<(), &'static str> {
@@ -4496,6 +4491,8 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
 pub(super) mod channel_switch;
 #[path = "connection_external.rs"]
 mod external;
+#[path = "connection_ttlm.rs"]
+pub(super) mod negotiated_ttlm;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_stats.rs"]

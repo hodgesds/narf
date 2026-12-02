@@ -2299,6 +2299,14 @@ and appends `MLO_LINK_ID` (association link) and `MLD_ADDR`
 (`NL80211_ATTR_STA_DUMP_LINK_STATS`), per-link TX power and MLO ROAM events
 are not provided.
 
+`NL80211_CMD_SET_TID_TO_LINK_MAPPING` (155, `nl80211_set_ttlm`) takes
+`NL80211_ATTR_MLO_TTLM_DLINK`/`_ULINK` (328/329, exactly 16 bytes each:
+eight host-order u16 link masks, else -ERANGE) on an up station or
+P2P-client netdev (-EOPNOTSUPP otherwise), connected (-ENOLINK), both
+required (-EINVAL), and calls `set_ttlm(TtlmParams { dlink, ulink })`
+(default -EOPNOTSUPP, `rdev_set_ttlm`). The command is not listed in the
+wiphy command set (nl80211.c does not list it either).
+
 `wiphy_mac_addresses()` supplies a multi-vdev radio's preallocated address
 pool; a pool with more than one member is emitted as nested
 `NL80211_ATTR_MAC_ADDRS`, alongside the physical base `MAC`. A nonzero

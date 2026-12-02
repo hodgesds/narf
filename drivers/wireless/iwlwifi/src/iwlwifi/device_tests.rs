@@ -107,6 +107,7 @@ impl Fixture {
             wowlan: super::wowlan::Host::boxed(None),
             tdls: alloc::boxed::Box::new(super::super::tdls::Control::new()),
             tdls_capable: false,
+            mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });
@@ -463,11 +464,10 @@ kernel_test_in!(
     smoke_iwl_device_current_policy_closes_queued_tx_copied_rx_and_retains_stop
 );
 
-fn smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf() -> TestResult {
-    // The station MLD Capabilities and Operations field claims neither
-    // negotiated TTLM nor link reconfiguration: `sc_ttlm_neg` has no
-    // Protected EHT Action transport or request path yet, and Linux
-    // mac80211 only advertises what it services. `supports_mlo` keys off
+fn smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only() -> TestResult {
+    // iwl mld's IWL_MLD_CAPA_OPS: the TID-to-link mapping negotiation
+    // field (SAME), serviced by connection_ttlm.rs. Link reconfiguration
+    // has no station path and stays unclaimed. `supports_mlo` keys off
     // `phy.eht`, so build the fixture device with an EHT PHY.
     let fixture = Fixture::new_with_eht(false);
     let device = fixture.device.as_ref().unwrap();
@@ -478,16 +478,22 @@ fn smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf() -> TestRes
         );
     }
     let cap = &caps[0];
-    if cap.iftype != 2 || cap.mld_capa_and_ops != 0 || cap.ext_mld_capa_and_ops != 0 {
-        return TestResult::Fail(
-            "station MLD capabilities claim TTLM negotiation or link reconfiguration",
-        );
+    if cap.iftype != 2 || cap.mld_capa_and_ops != 0x0020 || cap.ext_mld_capa_and_ops != 0 {
+        return TestResult::Fail("station MLD capabilities are not TTLM negotiation (SAME) only");
+    }
+    // ieee80211_req_neg_ttlm: -EINVAL without an MLD association.
+    let params = narf_wireless::TtlmParams {
+        dlink: [1; 8],
+        ulink: [1; 8],
+    };
+    if narf_wireless::WirelessNetIface::set_ttlm(&**device, params) != Err(22) {
+        return TestResult::Fail("SET_TID_TO_LINK_MAPPING accepted without an MLD association");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
-    smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf
+    smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only
 );
 
 /// SET_WIPHY RTS_THRESHOLD is retained as mac80211 keeps

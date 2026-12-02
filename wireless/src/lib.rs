@@ -145,6 +145,15 @@ pub struct MloConnection {
     pub links: Vec<MloLink>,
 }
 
+/// `struct cfg80211_ttlm_params`: the per-TID downlink and uplink link
+/// masks of NL80211_CMD_SET_TID_TO_LINK_MAPPING
+/// (`NL80211_ATTR_MLO_TTLM_DLINK` / `_ULINK`, eight host-order u16 each).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TtlmParams {
+    pub dlink: [u16; 8],
+    pub ulink: [u16; 8],
+}
+
 /// Wiphy-wide Extended Capabilities (`NL80211_ATTR_EXT_CAPA` and its mask).
 /// These are the capabilities cfg80211 exposes independently of the more
 /// specific [`IftypeExtendedCapability`] records.
@@ -735,6 +744,14 @@ pub trait WirelessNetIface: Interface {
     /// non-MLO association, whose peer is [`connected_bssid`](Self::connected_bssid).
     fn mlo_connection(&self) -> Option<MloConnection> {
         None
+    }
+
+    /// `rdev_set_ttlm` (NL80211_CMD_SET_TID_TO_LINK_MAPPING) on a connected
+    /// station or P2P-client netdev: request a negotiated TID-to-link
+    /// mapping from the AP MLD (mac80211 `ieee80211_req_neg_ttlm`). The
+    /// default is cfg80211's -EOPNOTSUPP for a driver without `set_ttlm`.
+    fn set_ttlm(&self, _params: TtlmParams) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
     }
 
     /// Driver emits nl80211 link-loss notifications, including local teardown.

@@ -2027,6 +2027,7 @@ impl Guard {
             wowlan: super::wowlan::Host::boxed(None),
             tdls: alloc::boxed::Box::new(super::super::tdls::Control::new()),
             tdls_capable: false,
+            mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });
