@@ -38,6 +38,7 @@
 //! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
 //! (`module/platform_power.rs`).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -106,19 +107,29 @@ pub(super) mod wifi {
     pub const OP_SCAN_DONE: u32 = 0x03;
     pub const OP_CONNECT_RESULT: u32 = 0x04;
     pub const OP_DISCONNECTED: u32 = 0x05;
+    /// Received control-port frame (`FLAG_EXTERNAL_SME` only).
+    pub const OP_CONTROL_PORT_RX: u32 = 0x06;
     pub const EVENT_SCAN_REQUEST: u32 = 0x01;
     pub const EVENT_CONNECT: u32 = 0x02;
     pub const EVENT_DISCONNECT: u32 = 0x03;
     pub const EVENT_SCAN_ABORT: u32 = 0x04;
     pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
+    pub const EVENT_ADD_KEY: u32 = 0x08;
+    pub const EVENT_DEL_KEY: u32 = 0x09;
+    pub const EVENT_SET_AUTHORIZED: u32 = 0x0a;
+    pub const EVENT_CONTROL_PORT_TX: u32 = 0x0b;
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
     /// `SUPPORTS_PS`: the host serves SET/GET_POWER_SAVE (default on).
     pub const FLAG_POWER_SAVE: u8 = 0x10;
+    /// A `CONNECT` without a module handshake (external supplicant): keys,
+    /// authorization and control-port frames arrive as events.
+    pub const FLAG_EXTERNAL_SME: u8 = 0x20;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
+    pub const SECURITY_EXTERNAL: u8 = 3;
     /// `WirelessModes::STATION`.
     pub const MODE_STATION: u32 = 1;
     /// IEEE 802.11 status: unspecified failure.
@@ -207,6 +218,8 @@ struct Radio {
     abort: AtomicBool,
     /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
     power_save: AtomicBool,
+    /// External-supplicant key/port/control-port requests (external_sme.rs).
+    external: Box<super::super::external_sme::Requests>,
     /// Ethernet frames from the stack, for the TX publication.
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's results, for a `CONNECT` without a BSSID.
@@ -251,6 +264,8 @@ pub(super) struct ConnectRequest {
 struct Step {
     /// Ethernet frames for the stack.
     output: Vec<Vec<u8>>,
+    /// Control-port frames for the owner (`CONTROL_PORT_RX`).
+    control: Vec<super::super::external_sme::ControlRx>,
     /// Carrier went down: report `DISCONNECTED`.
     lost: bool,
     /// More work is ready without waiting.
@@ -310,6 +325,7 @@ impl Radio {
     /// when carrier was up (the caller reports the loss).
     fn link_down(&self) -> bool {
         self.bssid.store(0, Ordering::Release);
+        self.external.end();
         self.up.swap(false, Ordering::AcqRel)
     }
 
@@ -852,6 +868,11 @@ impl Radio {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        self.external.end();
+        let control_port = match &request.auth {
+            AuthMethod::External(join) => Some(join.security.control_port),
+            _ => None,
+        };
         match Connection::associate_links_in_domain(
             &mut state.hardware,
             self.mac,
@@ -867,6 +888,9 @@ impl Radio {
         .await
         {
             Ok(connection) => {
+                if let Some(port) = &control_port {
+                    self.external.begin(bssid, port);
+                }
                 state.connection = Some(*connection);
                 if self.install_station_policy(&mut state).is_err() {
                     let _ = self.stop_locked(&mut state).await;
@@ -966,6 +990,13 @@ impl Radio {
                         }
                     }
                 }
+                for rx in connection.take_control_port_rx() {
+                    if rx.to_owner {
+                        step.control.push(rx);
+                    } else {
+                        step.output.push(rx.ethernet);
+                    }
+                }
                 // The WIFI v2 host has no CQM event; the loss itself is
                 // reported below once the beacon bound expires.
                 let _ = connection.take_cqm_beacon_loss();
@@ -1005,7 +1036,10 @@ impl Radio {
             connection.set_station_power(self.power_save.load(Ordering::Acquire), None);
         }
         let maintenance = state.connection.as_ref().is_some_and(|connection| {
-            connection.authorized && (!state.eapol.is_empty() || connection.maintenance_pending())
+            connection.authorized
+                && (!state.eapol.is_empty()
+                    || connection.maintenance_pending()
+                    || connection.external() && self.external.pending())
         });
         if maintenance {
             // `Device::start_control`'s work, inline: this task owns State.
@@ -1023,6 +1057,13 @@ impl Radio {
                             break;
                         };
                         connection.handle_eapol(hardware, &frame).await?;
+                    }
+                    if connection.external() {
+                        // The WIFI v2 host carries no control-port TX
+                        // status (no cookie reaches the module).
+                        for request in self.external.take(16) {
+                            let _ = connection.apply_external(hardware, request).await?;
+                        }
                     }
                     connection.service_aggregation(hardware).await?;
                 } else {
@@ -1064,6 +1105,7 @@ impl Radio {
             && self.policy_current().is_ok();
         if !current {
             step.output.clear();
+            step.control.clear();
         }
         step.progress |=
             state.hardware.has_pending_rx() || !state.hardware.notifications.is_empty();
@@ -1149,10 +1191,14 @@ impl Radio {
             };
             let Step {
                 output,
+                control,
                 lost,
                 progress,
             } = step;
             self.deliver(output);
+            for rx in control {
+                self.report_control_port(&rx);
+            }
             if lost {
                 self.report_loss();
             }
@@ -1165,6 +1211,20 @@ impl Radio {
                 None => narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await,
             }
         }
+    }
+
+    /// `CONTROL_PORT_RX`: `src[6] | proto u16 (BE) | unencrypted u8 |
+    /// reserved u8 | pdu` (`cfg80211_rx_control_port`).
+    fn report_control_port(&self, rx: &super::super::external_sme::ControlRx) {
+        if rx.ethernet.len() < 14 {
+            return;
+        }
+        let mut record = Vec::with_capacity(rx.ethernet.len() - 4);
+        record.extend_from_slice(&rx.ethernet[6..14]);
+        record.push(u8::from(rx.unencrypted));
+        record.push(0);
+        record.extend_from_slice(&rx.ethernet[14..]);
+        let _ = self.report(wifi::OP_CONTROL_PORT_RX, &record);
     }
 
     /// Unsolicited carrier loss (`notify_disconnect(name, 1, false)` built in).
@@ -1263,6 +1323,10 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
             0
         }
         wifi::EVENT_SET_POWER_SAVE => EINVAL,
+        wifi::EVENT_ADD_KEY
+        | wifi::EVENT_DEL_KEY
+        | wifi::EVENT_SET_AUTHORIZED
+        | wifi::EVENT_CONTROL_PORT_TX => external_event(&radio, event, &bytes),
         _ => EOPNOTSUPP,
     }
 }
@@ -1419,6 +1483,15 @@ pub(super) fn decode_connect(b: &[u8]) -> Option<ConnectRequest> {
         wifi::SECURITY_SAE if !secret.is_empty() => AuthMethod::Wpa3Sae {
             password: secret.to_vec(),
         },
+        wifi::SECURITY_EXTERNAL => AuthMethod::External(Box::new(
+            super::super::external_sme::Join::new(
+                decode_external_security(secret)?,
+                &ie,
+                &super::super::sc_security::DATA_CIPHERS,
+                &super::super::sc_security::MGMT_CIPHERS,
+            )
+            .ok()?,
+        )),
         _ => return None,
     };
     Some(ConnectRequest {
@@ -1428,6 +1501,84 @@ pub(super) fn decode_connect(b: &[u8]) -> Option<ConnectRequest> {
         ie,
         auth,
     })
+}
+
+/// `SECURITY_EXTERNAL`'s secret (`module_host::encode_external_security`):
+/// `use_mfp | privacy | control_port | no_encrypt | over_nl80211 |
+/// no_preauth | ethertype u16 (LE)`, each flag 0 or 1.
+pub(super) fn decode_external_security(b: &[u8]) -> Option<narf_wireless::ExternalSecurity> {
+    let b: &[u8; 8] = b.try_into().ok()?;
+    if b[..6].iter().any(|&flag| flag > 1) {
+        return None;
+    }
+    Some(narf_wireless::ExternalSecurity {
+        use_mfp: b[0] == 1,
+        privacy: b[1] == 1,
+        control_port: narf_wireless::ControlPort {
+            enabled: b[2] == 1,
+            no_encrypt: b[3] == 1,
+            over_nl80211: b[4] == 1,
+            no_preauth: b[5] == 1,
+            ethertype: u16::from_le_bytes([b[6], b[7]]),
+        },
+    })
+}
+
+/// `ADD_KEY` (`module_host::encode_add_key`): `idx | pairwise | has_peer |
+/// default_mgmt | cipher u32 | peer[6] | key_len | seq_len | key | seq`.
+pub(super) fn decode_add_key(b: &[u8]) -> Option<narf_wireless::KeyParams> {
+    if b.len() < 16 || b[1] > 1 || b[2] > 1 || b[3] > 1 {
+        return None;
+    }
+    let (key_len, seq_len) = (usize::from(b[14]), usize::from(b[15]));
+    if key_len > 32 || seq_len > 16 || b.len() != 16 + key_len + seq_len {
+        return None;
+    }
+    let mut peer = [0u8; 6];
+    peer.copy_from_slice(&b[8..14]);
+    Some(narf_wireless::KeyParams {
+        idx: b[0],
+        pairwise: b[1] == 1,
+        peer: (b[2] == 1).then_some(peer),
+        cipher: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        key: b[16..16 + key_len].to_vec(),
+        seq: b[16 + key_len..].to_vec(),
+        default_mgmt: b[3] == 1,
+    })
+}
+
+/// External-supplicant events (`FLAG_EXTERNAL_SME`): the same synchronous
+/// admission as the built-in device, applied by the service in order.
+/// Returns 0 or a negative errno.
+fn external_event(radio: &Radio, event: u32, b: &[u8]) -> i32 {
+    let requests = &radio.external;
+    let result = match event {
+        wifi::EVENT_ADD_KEY => match decode_add_key(b) {
+            Some(key) => requests.add_key(key, &super::super::sc_security::STATION_KEY_CIPHERS),
+            None => return EINVAL,
+        },
+        wifi::EVENT_DEL_KEY if b.len() == 10 && b[1] <= 1 && b[2] <= 1 && b[3] == 0 => {
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&b[4..10]);
+            requests.del_key(b[0], b[1] == 1, (b[2] == 1).then_some(peer))
+        }
+        wifi::EVENT_SET_AUTHORIZED if b.len() == 8 && b[6] <= 1 && b[7] == 0 => {
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&b[..6]);
+            requests.authorize(peer, b[6] == 1)
+        }
+        wifi::EVENT_CONTROL_PORT_TX if b.len() >= 10 && b[8] <= 1 && b[9] == 0 => {
+            let mut dest = [0u8; 6];
+            dest.copy_from_slice(&b[..6]);
+            let proto = u16::from_be_bytes([b[6], b[7]]);
+            requests.transmit(radio.mac, dest, proto, b[10..].to_vec(), b[8] == 1, None)
+        }
+        _ => return EINVAL,
+    };
+    match result {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
 }
 
 /// `REGISTER_WIPHY` from the NVM (the built-in `get_wireless_info`, station
@@ -1466,7 +1617,8 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         wifi::FLAG_PSK_OFFLOAD
             | wifi::FLAG_SAE_OFFLOAD
             | wifi::FLAG_REPORTS_DISCONNECT
-            | wifi::FLAG_POWER_SAVE,
+            | wifi::FLAG_POWER_SAVE
+            | wifi::FLAG_EXTERNAL_SME,
     );
     out.push(wifi::MAX_SCAN_SSIDS);
     out.push(0);
@@ -1559,6 +1711,7 @@ pub(crate) fn publish(
         power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
             super::super::ps::POWER_SCHEME,
         )),
+        external: Box::new(super::super::external_sme::Requests::new()),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
