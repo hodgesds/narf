@@ -1969,7 +1969,7 @@ impl Guard {
             ap_capable,
             go_capable,
             ap_host: ap::Host::new(),
-            monitor: super::monitor::Host::new(false),
+            monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
             state: Mutex::new(state),
             control: Mutex::new(None),

@@ -48,7 +48,7 @@ impl Fixture {
             ap_capable: false,
             go_capable: false,
             ap_host: ap::Host::new(),
-            monitor: super::monitor::Host::new(false),
+            monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
             state: Mutex::new(State {
                 hardware,

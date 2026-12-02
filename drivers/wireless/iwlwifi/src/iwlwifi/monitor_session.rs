@@ -12,7 +12,8 @@ use super::{
     runtime::Hardware,
     station_api,
 };
-use core::sync::atomic::AtomicBool;
+use alloc::{collections::VecDeque, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_wireless::monitor::Channel;
 
@@ -27,7 +28,15 @@ pub(super) struct Host {
     pub refused: AtomicBool,
     /// System suspend holds the listener down until resume.
     pub held: AtomicBool,
+    /// Frames from the `narf_net` injection hook of the current capture
+    /// generation (`inject_generation`), drained by the pump.
+    inject: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    inject_generation: AtomicU64,
 }
+
+/// Injected frames buffered between the netdev hook and the pump (the
+/// mac80211 TXQ depth is not modelled; a full buffer drops, NET_XMIT_DROP).
+const INJECT_DEPTH: usize = 32;
 
 impl Host {
     pub fn new(capable: bool) -> Self {
@@ -37,7 +46,50 @@ impl Host {
             token: IrqSafeSpinLock::new(None),
             refused: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            inject: IrqSafeSpinLock::new(VecDeque::new()),
+            inject_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Open a new injection generation for a listener whose emission
+    /// program is installed; returns the hook cookie.
+    pub fn open_injection(&self) -> Option<u64> {
+        self.inject.lock().clear();
+        let next = self
+            .inject_generation
+            .load(Ordering::Acquire)
+            .checked_add(1)?;
+        self.inject_generation.store(next, Ordering::Release);
+        Some(next)
+    }
+
+    /// Retire the current injection generation and its buffered frames.
+    pub fn close_injection(&self) {
+        if let Some(next) = self
+            .inject_generation
+            .load(Ordering::Acquire)
+            .checked_add(1)
+        {
+            self.inject_generation.store(next, Ordering::Release);
+        }
+        self.inject.lock().clear();
+    }
+
+    /// The netdev hook: buffer a radiotap frame for the current generation.
+    pub fn inject(&self, cookie: u64, frame: &[u8]) -> Result<(), ()> {
+        let mut queue = self.inject.lock();
+        if cookie == 0
+            || cookie != self.inject_generation.load(Ordering::Acquire)
+            || queue.len() >= INJECT_DEPTH
+        {
+            return Err(());
+        }
+        queue.push_back(frame.to_vec());
+        Ok(())
+    }
+
+    pub fn next_injected(&self) -> Option<Vec<u8>> {
+        self.inject.lock().pop_front()
     }
 }
 
@@ -66,13 +118,22 @@ pub(super) struct Session {
     pub capture: Capture,
     /// The monitor station's TID-8 queue.
     pub queue: u16,
+    /// Present when the emission program for the monitor chandef is
+    /// installed (`cfg80211_reg_can_beacon` and the firmware MCC).
+    pub injector: Option<super::monitor_inject::Injector>,
 }
 
 impl Session {
     /// MAC (LISTENER) → link → PHY → link activation → monitor station →
     /// its queue, each with its firmware receipt. A failure leaves the
     /// caller's ordinary transport stop to retire partial contexts.
-    pub async fn start(hw: &mut Hardware, plan: Plan, own: [u8; 6]) -> Result<Self, &'static str> {
+    pub async fn start(
+        hw: &mut Hardware,
+        plan: Plan,
+        own: [u8; 6],
+        policy: &super::mld_policy::Source,
+        tx_chains: u32,
+    ) -> Result<Self, &'static str> {
         if !supported(hw) {
             return Err("native monitor command consumer unsupported");
         }
@@ -117,9 +178,121 @@ impl Session {
         .await?;
         hw.ap_peer(&monitor_wire::station(0)).await?;
         let queue = hw.allocate_tx(0, monitor_wire::TID).await?;
+        let injector = if emission(hw, &plan, policy).await? {
+            Some(super::monitor_inject::Injector {
+                width_mhz: plan.width_mhz(),
+                two_ghz: plan.primary.band == super::native_band::Band::Two,
+                tx_chains,
+                rates_version: rates,
+            })
+        } else {
+            None
+        };
         hw.source_fence()?.invoke(|| Ok(()))?;
-        Ok(Self { capture, queue })
+        Ok(Self {
+            capture,
+            queue,
+            injector,
+        })
     }
+}
+
+/// Publish buffered injected frames while the monitor queue has room.
+/// A frame mac80211 would drop (radiotap, extent, rate width) or one the
+/// emission program refuses is dropped; only a failed transport is an
+/// error, which stops the listener.
+pub(super) fn drain_injection(
+    host: &Host,
+    hw: &mut Hardware,
+    session: &Session,
+) -> Result<(), &'static str> {
+    let Some(injector) = session.injector else {
+        return Ok(());
+    };
+    for _ in 0..16 {
+        if !hw.transmit_space(session.queue)? {
+            break;
+        }
+        let Some(frame) = host.next_injected() else {
+            break;
+        };
+        if let Some((mpdu, header, rate)) = injector.prepare(&frame) {
+            if hw
+                .enqueue_injected(session.queue, &frame[mpdu], header, rate)
+                .is_err()
+                && hw.is_failed()
+            {
+                return Err("monitor injection transport failed");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Injection's emission program. mac80211 `ieee80211_monitor_start_xmit`
+/// transmits only where `cfg80211_reg_can_beacon` holds for the monitor
+/// chandef; NARF requires the same host ACTIVE/non-radar permission and
+/// the firmware MCC ACTIVE/non-radar flags on every subchannel, then
+/// installs an initiating (AP-class) program on the primary at the lowest
+/// subchannel ceiling and programs that TX power, as the AP owner does.
+/// `Ok(false)` leaves the listener receive-only.
+async fn emission(
+    hw: &mut Hardware,
+    plan: &Plan,
+    policy: &super::mld_policy::Source,
+) -> Result<bool, &'static str> {
+    if plan.primary.band == super::native_band::Band::Six {
+        return Ok(false);
+    }
+    let Ok(domain) = policy.snapshot() else {
+        return Ok(false);
+    };
+    let channels = plan.subchannels();
+    if channels
+        .iter()
+        .any(|&c| super::connection::host_channel_power(&domain, c, true).is_none())
+    {
+        return Ok(false);
+    }
+    hw.install_rf_policy(super::mld_policy::Authority::Transaction(
+        policy.transaction(&domain)?,
+    ))?;
+    let mcc =
+        crate::future_heap::build(|| super::connection::regulatory_channels_in_domain(hw, &domain))
+            .await?;
+    let mut power = i8::MAX;
+    for &channel in &channels {
+        match super::connection::channel_power(&domain, channel, &mcc.channels, true) {
+            Some(ceiling) => power = power.min(ceiling),
+            None => {
+                hw.clear_rf_policy();
+                return Ok(false);
+            }
+        }
+    }
+    let primary = plan.primary.number;
+    let program = super::mld_policy::Program::new(
+        &domain,
+        mcc,
+        primary,
+        0,
+        primary,
+        power,
+        None,
+        hw.rf_policy_validity()?,
+    )?
+    .with_ap()?;
+    hw.install_rf_policy(super::mld_policy::Authority::Station(
+        policy.bind(program.clone())?,
+    ))?;
+    hw.ensure_platform_power().await?;
+    let body = station_api::tx_power(
+        hw.command_version(1, 0x9f)
+            .ok_or("monitor injection TX power ABI absent")?,
+        program.power(),
+    )?;
+    command(hw, 1, 0x9f, &body).await?;
+    Ok(true)
 }
 
 async fn command(hw: &mut Hardware, group: u8, id: u8, body: &[u8]) -> Result<(), &'static str> {

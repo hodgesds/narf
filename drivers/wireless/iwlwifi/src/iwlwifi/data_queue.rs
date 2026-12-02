@@ -281,7 +281,7 @@ impl DataQueue {
         rate: Option<u32>,
         assist: u32,
     ) -> Result<u16, &'static str> {
-        self.send_inner(mmio, frame, header_len, rate, assist, None)
+        self.send_inner(mmio, frame, header_len, rate, assist, None, false)
     }
     /// AP key authority chooses encryption independently of Protected FC:
     /// native BIP group management can have that bit clear. Existing station
@@ -312,7 +312,7 @@ impl DataQueue {
         if !encrypt && frame.get(1).is_some_and(|fc| fc & 0x40 != 0) {
             return Err("AP protected frame lacks native key owner");
         }
-        self.send_inner(mmio, frame, header_len, rate, assist, Some(encrypt))
+        self.send_inner(mmio, frame, header_len, rate, assist, Some(encrypt), false)
     }
     /// Linux mvm/tx.c and mld/tx.c set ENCRYPT_DIS when mac80211 supplies
     /// actual host crypto (`control.hw_key == NULL`). Retain that distinction:
@@ -333,7 +333,23 @@ impl DataQueue {
             return Err("GO host group requires its exact multicast queue");
         }
         session.protect_go_group(frame, header)?;
-        self.send_inner(mmio, frame, header, rate, 0, Some(false))
+        self.send_inner(mmio, frame, header, rate, 0, Some(false), false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    /// A monitor-injected MPDU on the monitor station queue
+    /// (`iwl_mvm_tx_skb_non_sta`, `iwl_mld_tx_skb`): ENCRYPT_DIS (mac80211
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`, so a Protected body is sent as
+    /// injected), the host rate, and the frame's own MAC header, including
+    /// the 10/16-octet control headers `ieee80211_hdrlen` allows.
+    #[cfg(feature = "builtin")]
+    pub(super) fn send_injected(
+        &mut self,
+        mmio: &mut impl IwlMmio,
+        frame: &[u8],
+        header_len: usize,
+        rate: u32,
+    ) -> Result<u16, &'static str> {
+        self.send_inner(mmio, frame, header_len, Some(rate), 0, Some(false), true)
     }
     #[allow(clippy::too_many_arguments)]
     fn send_inner(
@@ -344,6 +360,7 @@ impl DataQueue {
         rate: Option<u32>,
         assist: u32,
         encrypt: Option<bool>,
+        injected: bool,
     ) -> Result<u16, &'static str> {
         use super::csum::{OFFLD_IP_HDR, OFFLD_L4_EN};
         let amsdu = assist & (1 << 14) != 0;
@@ -365,7 +382,7 @@ impl DataQueue {
         let id = self.id.ok_or("TX queue not activated")?;
         if frame.len() < header_len
             || frame.len() > 4095
-            || !(24..=36).contains(&header_len)
+            || !((24..=36).contains(&header_len) || injected && matches!(header_len, 10 | 16))
             || header_len % 2 != 0
         {
             return Err("invalid TX frame geometry");

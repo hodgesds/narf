@@ -174,6 +174,30 @@ impl Plan {
         })
     }
 
+    /// The chandef width in MHz.
+    pub fn width_mhz(&self) -> u32 {
+        20 << self.width
+    }
+
+    /// Every 20MHz subchannel number, ascending (2.4/5GHz only).
+    pub fn subchannels(&self) -> alloc::vec::Vec<u8> {
+        let primary = i32::from(self.primary.number);
+        let pos = self.ctrl_pos;
+        // iwl_mvm_get_ctrl_pos inverse (see ctrl_pos).
+        let magnitude = i32::from((pos & 3) | ((pos >> 1) & 4)) * 20 + 10;
+        let center = if self.width == 0 {
+            primary
+        } else if pos & 4 != 0 {
+            primary - magnitude / 5
+        } else {
+            primary + magnitude / 5
+        };
+        let half = (self.width_mhz() as i32 / 2 - 10) / 5;
+        (0..(1i32 << self.width))
+            .filter_map(|i| u8::try_from(center - half + 4 * i).ok())
+            .collect()
+    }
+
     /// PHY_CONTEXT_CMD in the canonical MLD layout `station_api::phy`
     /// uses; runtime adapters convert it for API89 and API77.
     pub fn phy(&self, action: u32) -> [u8; 32] {

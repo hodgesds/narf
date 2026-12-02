@@ -129,6 +129,8 @@ mod mld_regulatory;
 mod mld_start;
 pub mod mlme;
 #[cfg(feature = "builtin")]
+mod monitor_inject;
+#[cfg(feature = "builtin")]
 mod monitor_rx;
 #[cfg(feature = "builtin")]
 mod monitor_session;

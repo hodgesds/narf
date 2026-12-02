@@ -194,7 +194,11 @@ impl Device {
             self.monitor_stop_locked(state).await;
             return;
         };
-        state.monitor = Some(Box::new(Session { capture, queue }));
+        state.monitor = Some(Box::new(Session {
+            capture,
+            queue,
+            injector: None,
+        }));
         *self.monitor.token.lock() = Some(token);
     }
 

@@ -135,6 +135,7 @@ impl Device {
     /// Drop the AF_PACKET generation and the native owner. The caller's
     /// transport stop or restart retires the firmware contexts.
     pub(super) fn retire_monitor(&self, state: &mut State) {
+        self.monitor.close_injection();
         let token = self.monitor.token.lock().take();
         if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
@@ -155,8 +156,16 @@ impl Device {
             self.monitor.refused.store(true, Ordering::Release);
             return;
         }
-        let result =
-            crate::future_heap::build(|| Session::start(&mut state.hardware, plan, self.mac)).await;
+        let result = crate::future_heap::build(|| {
+            Session::start(
+                &mut state.hardware,
+                plan,
+                self.mac,
+                &self.policy,
+                self.tx_chains,
+            )
+        })
+        .await;
         let Ok(session) = result else {
             self.monitor.refused.store(true, Ordering::Release);
             self.stop_locked(state).await;
@@ -170,8 +179,14 @@ impl Device {
             self.stop_locked(state).await;
             return;
         };
-        state.monitor = Some(session);
+        let injecting = session.injector.is_some();
+        state.monitor = Some(Box::new(session));
         *self.monitor.token.lock() = Some(token);
+        if injecting {
+            if let Some(cookie) = self.monitor.open_injection() {
+                narf_net::iface::enable_monitor_tx(token, cookie, monitor_inject);
+            }
+        }
     }
 
     fn start_monitor_control(self: &Arc<Self>, start: bool) {
@@ -255,7 +270,14 @@ impl Device {
                 }
             }
         }
+        let injected =
+            super::super::monitor_session::drain_injection(&self.monitor, hardware, session);
         drop(state);
+        if injected.is_err() {
+            self.monitor.refused.store(true, Ordering::Release);
+            self.start_monitor_control(false);
+            return;
+        }
         let token = *self.monitor.token.lock();
         if let Some(token) = token {
             for frame in frames {
@@ -265,4 +287,10 @@ impl Device {
             }
         }
     }
+}
+
+/// The `narf_net` radiotap injection hook (`ieee80211_monitor_start_xmit`).
+fn monitor_inject(cookie: u64, frame: &[u8]) -> Result<(), ()> {
+    let device = ACTIVE.lock().clone().ok_or(())?;
+    device.monitor.inject(cookie, frame)
 }

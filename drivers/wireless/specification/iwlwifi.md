@@ -5971,6 +5971,60 @@ Tests (unexecuted): `smoke_iwl_mlme_auth_frame_matches_mac80211`,
 `smoke_iwl_mlme_auth_response_states`, `smoke_iwl_mlme_assoc_security_choice`,
 `smoke_iwl_mlme_frame_layouts`.
 
+### 3.112 Monitor frame injection (Gen3; implementation, validation pending)
+
+Linux: a packet socket on the monitor netdev reaches mac80211
+`ieee80211_monitor_start_xmit`, which validates the radiotap/802.11 extents,
+refuses the frame unless `cfg80211_reg_can_beacon` holds for the monitor
+chandef, parses `ieee80211_parse_tx_radiotap` and transmits through the
+monitor vif. iwlwifi sends it on the monitor station queue
+(`iwl_mvm_tx_skb_non_sta` → `snif_queue`; mld `mon_sta`) with
+`IWL_TX_FLAGS_ENCRYPT_DIS` (no hardware key) and `IWL_TX_FLAGS_CMD_RATE`
+(no station): `iwl_mvm_get_inject_tx_rate` / `iwl_mld_get_inject_tx_rate`
+for an injected rate, otherwise the lowest rate of a vif without basic rates
+(1 Mbps CCK on 2.4 GHz, 6 Mbps OFDM elsewhere) on the management antenna
+(`iwl_mvm_next_antenna(valid, 0)`), converted to rate format v2 on mvm
+(`iwl_mvm_v3_rate_to_fw`).
+
+**NARF.** `narf_net` routes every transmit on a radiotap netdev to the hook
+the driver binds to its capture generation (`enable_monitor_tx`, net spec
+§3.1a); `narf_wireless::monitor::parse_tx` is mac80211's parser. When the
+Gen3 listener starts (`monitor_session::Session::start`), it installs an
+emission program only if the host policy and the firmware MCC permit
+ACTIVE, non-radar operation on every subchannel of the monitor chandef
+(`host_channel_power`/`channel_power` with `probe`); the program is the AP
+owner's initiating `Program::new(..).with_ap()` on the primary at the lowest
+subchannel ceiling, followed by the platform power and `TX_POWER` command at
+that ceiling. Otherwise the listener stays receive-only and no hook is
+bound (transmits fail, as mac80211's refusal drops them). The hook buffers
+up to 32 frames (`monitor_session::Host`); the pump parses each frame,
+computes `rate_n_flags` (`monitor_inject.rs`) and publishes it without
+waiting (`Hardware::enqueue_injected` → `DataQueue::send_injected`), each
+publication re-checking the program, device source and 6 GHz TPE state.
+Control frames with 10/16-octet headers are accepted on this path only; a
+Protected body is sent as injected. A frame mac80211 would drop, or one the
+program refuses, is dropped; a failed transport stops the listener.
+
+Deliberate differences: a legacy radiotap rate is mapped onto the IWL rate
+table by bitrate (Linux passes the band-relative mac80211 index unconverted,
+which on 5 GHz selects a CCK index); a VHT NSS is encoded as the 0-based
+field (Linux passes the 1-based count to `u32_encode_bits`, swapping one and
+two streams); the management antenna is not toggled on failed TX status.
+
+**Not covered.** Gen2 (API77) injection: Gen2 emission requires a
+role-qualified signed power program (§3.11) and no monitor/injection
+emission class exists, so the API77 listener binds no hook. 6 GHz
+injection, injected-frame TX status and its antenna toggle, A-MSDU
+injection (`OFFLD_AMSDU`), the per-frame retry count, mac80211's
+local-address vif selection, the `iwlwifi.ko` module, and per-subchannel
+re-validation after start (the program re-checks the primary). Tests
+(unexecuted): `net/monitor` `monitor_injection_needs_the_current_generation_hook`;
+`wireless/monitor` `smoke_monitor_parse_tx_legacy_flags`,
+`smoke_monitor_parse_tx_ht_vht`, `smoke_monitor_parse_tx_iterator_namespaces`;
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_inject_legacy_rates`,
+`smoke_iwl_monitor_inject_ht_vht_rates`.
+
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
