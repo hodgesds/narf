@@ -317,6 +317,33 @@ pub const RING_LEN: usize = 256;
 /// Total bytes for one descriptor ring.
 pub const RING_BYTES: usize = RING_LEN * 16;
 
+/// TX watchdog timeout (Linux `dev->watchdog_timeo` is 5 s by
+/// default — see the `transmit_irq_async` note in r8169; igc's
+/// supervisor uses the same 5 s): a TX descriptor posted longer
+/// ago than this with OWN still set is a wedged ring, not
+/// congestion.
+const TX_TIMEOUT_NS: u64 = 5_000_000_000;
+
+/// True when any posted TX descriptor has waited longer than
+/// `timeout` cycles with OWN still set — the ring is wedged (igc
+/// `Queue::stalled` shape, per-slot so a later post cannot mask
+/// an older stuck one). Factored pure so the fixture pins the
+/// decision the watchdog uses.
+fn tx_stalled(posted_at: &[u64; RING_LEN], now: u64, timeout: u64) -> bool {
+    posted_at
+        .iter()
+        .any(|&posted| posted != 0 && now.saturating_sub(posted) > timeout)
+}
+
+/// Clear a slot's post time only if it still holds the stamp this
+/// post recorded: a later post to the same slot (after wraparound)
+/// must not have its stamp wiped by the earlier post's completion.
+fn tx_note_completed(posted_at: &mut [u64; RING_LEN], slot: usize, stamped: u64) {
+    if posted_at[slot] == stamped {
+        posted_at[slot] = 0;
+    }
+}
+
 // TX descriptor word0 flags.
 pub(crate) const TXD_OWN: u32 = 1 << 31;
 pub(crate) const TXD_EOR: u32 = 1 << 30;
@@ -1601,7 +1628,7 @@ pub const fn cr_reset_value() -> u8 {
 
 // ── Live driver state ────────────────────────────────────────────────
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
@@ -1618,6 +1645,8 @@ pub enum NicError {
     FrameTooLong,
     TxRingFull,
     TxTimeout,
+    /// `recover` polled too long for CR.RST to self-clear.
+    ResetTimeout,
     MsixSetup,
     /// The device is suspended for system suspend (issue #793):
     /// the datapath gates refuse TX and RX while suspended.
@@ -1635,6 +1664,25 @@ pub struct Rtl8127Nic {
     tx_ring: DmaBuffer,
     tx_pool: alloc::vec::Vec<DmaBuffer>,
     tx_head: IrqSafeSpinLock<u32>,
+    /// `narf_time::now_cycles()` of each slot's last post, or 0
+    /// when the slot is free — the `tx_stalled` decision input.
+    /// Stamped when `transmit` posts a descriptor and cleared
+    /// when the post's completion is observed.
+    tx_posted_at: IrqSafeSpinLock<[u64; RING_LEN]>,
+    /// Watchdog timeouts observed — reported to the netdev layer
+    /// via the `tx_timeout` counter path.
+    tx_timeouts: AtomicU64,
+    /// Controller resets `recover` ran for a TX stall.
+    tx_resets: AtomicU64,
+    /// True while `recover` holds the datapath stopped. `transmit`
+    /// fails fast with `TxRingFull` while set — queueing more
+    /// frames into a ring about to be zeroed would corrupt it.
+    recovering: AtomicBool,
+    /// Bumped by `recover` before the ring is zeroed: `transmit`
+    /// captures it before posting and, on completion, reports
+    /// `TxTimeout` if it changed — the OWN clear it observed
+    /// belonged to the post-reset ring, not to its frame.
+    tx_epoch: AtomicU64,
     /// RX queues: one descriptor ring + buffer pool + head per
     /// queue. Length 1 in the single-queue case; N in RSS mode.
     rx_queues: alloc::vec::Vec<RxQueue>,
@@ -1867,54 +1915,8 @@ impl Rtl8127Nic {
         //     only queue 0's base is programmed. Queue 0's base
         //     is programmed first to shrink it.
         for (q, rxq) in rx_queues.iter().enumerate() {
+            Self::prime_rx_queue(rxq, queues >= 2);
             let ring_phys = rxq.ring.dma_addr().raw();
-            for (i, buf) in rxq.pool.iter().enumerate() {
-                let buf_phys = buf.dma_addr().raw();
-                let desc_addr = ring_phys + (i * 16) as u64;
-                if queues >= 2 {
-                    // RSS format: rss_addr (words 0–1),
-                    // rss_opts2 = 0 (word 2), rss_opts1 (word 3).
-                    // The address words + rss_opts2 land before
-                    // OWN is published in word 3.
-                    // SAFETY: identity-mapped DMA ring page;
-                    // i < RING_LEN so the 16-byte slot lies
-                    // inside the RING_BYTES alloc.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
-                            buf_phys as u32,
-                        );
-                        core::ptr::write_volatile(
-                            narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
-                            (buf_phys >> 32) as u32,
-                        );
-                        core::ptr::write_volatile(
-                            narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
-                            0,
-                        );
-                    }
-                    compiler_fence(Ordering::SeqCst);
-                    // SAFETY: same.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
-                            rss_fill_opts1(i),
-                        );
-                    }
-                    compiler_fence(Ordering::SeqCst);
-                } else {
-                    let d = build_rx_desc(i, buf_phys, RX_BUF_LEN as u32);
-                    // SAFETY: identity-mapped DMA ring page; i <
-                    // RING_LEN so the 16-byte descriptor slot lies
-                    // inside the RING_BYTES alloc.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<TxDesc>(),
-                            d,
-                        );
-                    }
-                }
-            }
             // SAFETY: identity-mapped MMIO.
             let base_reg = rx_queue_base_reg(q);
             // SAFETY: identity-mapped MMIO; q indexes rx_queues, so
@@ -1996,6 +1998,11 @@ impl Rtl8127Nic {
             tx_ring,
             tx_pool,
             tx_head: IrqSafeSpinLock::new(0),
+            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+            tx_timeouts: AtomicU64::new(0),
+            tx_resets: AtomicU64::new(0),
+            recovering: AtomicBool::new(false),
+            tx_epoch: AtomicU64::new(0),
             rx_queues,
             rss_config,
             mac,
@@ -2078,9 +2085,19 @@ impl Rtl8127Nic {
         if self.suspended.load(Ordering::Acquire) {
             return Err(NicError::Suspended);
         }
+        // While `recover` holds the datapath stopped, fail fast
+        // with `TxRingFull` (the r8169 shape): queueing more
+        // frames into a ring about to be zeroed would corrupt it.
+        if self.recovering.load(Ordering::Acquire) {
+            return Err(NicError::TxRingFull);
+        }
         if frame.is_empty() || frame.len() > TX_BUF_LEN {
             return Err(NicError::FrameTooLong);
         }
+        // Captured before posting: if `recover` runs while this
+        // post's OWN poll is in flight, the completion below
+        // belongs to the post-reset ring, not to this frame.
+        let epoch = self.tx_epoch.load(Ordering::Acquire);
         let mut head_g = self.tx_head.lock();
         let slot = (*head_g) as usize % RING_LEN;
         let phys = self.tx_pool[slot].dma_addr().raw();
@@ -2167,12 +2184,24 @@ impl Rtl8127Nic {
         *head_g = (*head_g + 1) % (RING_LEN as u32);
         drop(head_g);
 
+        // Stamp the post before polling: the watchdog's decision
+        // input. Left in place on `TxTimeout` so the watchdog
+        // fires on it; cleared by `tx_note_completed` below.
+        let stamped = narf_time::now_cycles();
+        self.tx_posted_at.lock()[slot] = stamped;
+
         let owned = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA ring.
             || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>()) } & TXD_OWN == 0,
             narf_time::Deadline::after_ms(250),
         );
         if !owned {
+            return Err(NicError::TxTimeout);
+        }
+        tx_note_completed(&mut self.tx_posted_at.lock(), slot, stamped);
+        if self.tx_epoch.load(Ordering::Acquire) != epoch {
+            // The ring was reset under this poll: the OWN clear
+            // belonged to the post-reset ring, not this frame.
             return Err(NicError::TxTimeout);
         }
         Ok(())
@@ -2522,6 +2551,267 @@ impl Rtl8127Nic {
         self.suspended.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), rtl8127_link_sample(self.phy_status()));
         Ok(())
+    }
+}
+
+/// TX watchdog recovery (issue #796): the r8169 #1627 shape,
+/// adapted for this driver's synchronous transmit and multi-queue
+/// RX. A stuck TX descriptor is detected by `tx_stalled`; the
+/// watchdog fires `recover`, which resets the controller and
+/// replays bring_up steps 5–8 — re-priming every RX queue and
+/// re-applying the RSS steering — so the ring comes back without
+/// a reboot.
+///
+/// NOT re-run: the late PHY config (`configure_phy_late`, which
+/// runs from Stage::Late, not from bring_up) — silicon
+/// validation must confirm the PHY survives the reset without
+/// it, or the reset must grow that step.
+impl Rtl8127Nic {
+    /// Fill one RX queue's descriptors from its pool. In RSS
+    /// mode (`rss == true`) every queue — queue 0 included —
+    /// takes the RSS format (address words + rss_opts2 = 0,
+    /// then rss_opts1 published last); otherwise the legacy
+    /// `build_rx_desc` format. Shared by bring_up step 6b and
+    /// `reset_work`.
+    fn prime_rx_queue(rxq: &RxQueue, rss: bool) {
+        let ring_phys = rxq.ring.dma_addr().raw();
+        for (i, buf) in rxq.pool.iter().enumerate().take(RING_LEN) {
+            let buf_phys = buf.dma_addr().raw();
+            let desc_addr = ring_phys + (i * 16) as u64;
+            if rss {
+                // RSS format: rss_addr (words 0–1),
+                // rss_opts2 = 0 (word 2), rss_opts1 (word 3).
+                // The address words + rss_opts2 land before
+                // OWN is published in word 3.
+                // SAFETY: identity-mapped DMA ring page; i <
+                // RING_LEN so the 16-byte slot lies inside the
+                // RING_BYTES alloc.
+                unsafe {
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                        buf_phys as u32,
+                    );
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                        (buf_phys >> 32) as u32,
+                    );
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                        0,
+                    );
+                }
+                compiler_fence(Ordering::SeqCst);
+                // SAFETY: same.
+                unsafe {
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                        rss_fill_opts1(i),
+                    );
+                }
+                compiler_fence(Ordering::SeqCst);
+            } else {
+                let d = build_rx_desc(i, buf_phys, RX_BUF_LEN as u32);
+                // SAFETY: identity-mapped DMA ring page; i <
+                // RING_LEN so the 16-byte descriptor slot lies
+                // inside the RING_BYTES alloc.
+                unsafe {
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<TxDesc>(),
+                        d,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Watchdog counters, for the netdev layer's `tx_timeout`
+    /// reporting path.
+    pub fn tx_timeouts(&self) -> u64 {
+        self.tx_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// Controller resets `recover` ran for a TX stall.
+    pub fn tx_resets(&self) -> u64 {
+        self.tx_resets.load(Ordering::Relaxed)
+    }
+
+    /// Evaluate the watchdog at `now` (cycle counter): true
+    /// when a posted TX descriptor has waited past the 5 s
+    /// timeout — the ring is wedged and `recover` must run.
+    /// Testable without the timer: the fixture drives it
+    /// directly. Fires the recovery (counts the timeout, runs
+    /// `recover`) exactly like the timer path's `tx_timeout`.
+    pub fn check_tx_watchdog_at(&self, now: u64) -> bool {
+        use narf_net::watchdog::NetdevWatchdog;
+        if !self.tx_timed_out(now) {
+            return false;
+        }
+        self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.recover().is_ok()
+    }
+
+    /// Reset the controller and replay bring_up steps 5–8.
+    /// Synchronous (runs on the timer callback's task): the
+    /// datapath is stopped for the duration, `transmit` fails
+    /// fast with `TxRingFull` while `recovering` is set, and
+    /// the `tx_epoch` bump makes in-flight OWN polls report
+    /// `TxTimeout` instead of mistaking the zeroed ring for a
+    /// completion. A concurrent recovery reports `TxRingFull`
+    /// without touching the device.
+    pub fn recover(&self) -> Result<(), NicError> {
+        if self.recovering.swap(true, Ordering::AcqRel) {
+            // Already recovering (concurrent watchdog tick):
+            // the in-flight reset covers this one.
+            return Err(NicError::TxRingFull);
+        }
+        // Advance the TX epoch before the reset: any `transmit`
+        // whose OWN poll straddles the reset sees OWN clear because
+        // the reset zeroed the ring, not because its frame went out
+        // — the epoch lets it report `TxTimeout` instead of a
+        // success it did not earn.
+        self.tx_epoch.fetch_add(1, Ordering::Release);
+        let result = self.reset_work();
+        self.recovering.store(false, Ordering::Release);
+        if result.is_ok() {
+            self.tx_resets.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn reset_work(&self) -> Result<(), NicError> {
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write8(REG_CR, CR_RST);
+        }
+        if !narf_scheduler::responsive_spin_until(
+            // SAFETY: identity-mapped MMIO.
+            || unsafe { self.mmio.read8(REG_CR) } & CR_RST == 0,
+            narf_time::Deadline::after_ms(100),
+        ) {
+            return Err(NicError::ResetTimeout);
+        }
+        // SAFETY: coherent DMA ring via the kernel direct map.
+        unsafe {
+            for i in 0..RING_BYTES {
+                core::ptr::write_volatile(self.tx_ring.cpu_mut_ptr_at::<u8>(i as u64), 0);
+            }
+        }
+        *self.tx_head.lock() = 0;
+        for rxq in &self.rx_queues {
+            *rxq.head.lock() = 0;
+        }
+        self.tx_posted_at.lock().fill(0);
+        // Bring-up steps 5–8, in bring_up's own order, with the
+        // RSS state re-applied before the datapath is re-enabled.
+        // (No EEM unlock: bring_up never unlocks it for steps
+        // 5–8 either — only set_mac/set_mtu touch EEM.)
+        // SAFETY: this controller owns BAR2; `recovering` gates the
+        // datapath while the reset runs.
+        unsafe {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            crate::features::apply_cplus(&mut regs, false, true);
+            crate::features::apply_eee_txidle(&mut regs, 1500);
+        }
+        if self.rx_queues.len() >= 2 {
+            let Some(config) = &self.rss_config else {
+                return Err(NicError::UnsupportedOffload);
+            };
+            let ok = unsafe {
+                let mut regs = crate::features::MmioRegs(&self.mmio);
+                crate::features::apply_rss(
+                    &mut regs,
+                    self.rx_queues.len(),
+                    &config.key,
+                    &config.indirection,
+                )
+            };
+            if !ok {
+                return Err(NicError::UnsupportedOffload);
+            }
+        } else {
+            // SAFETY: this controller owns BAR2.
+            unsafe {
+                let mut regs = crate::features::MmioRegs(&self.mmio);
+                crate::features::apply_rss_single_queue(&mut regs);
+            }
+        }
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write8(REG_CR, CR_TE | CR_RE);
+        }
+        let tx_phys = self.tx_ring.dma_addr().raw();
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write32(REG_TNPDS, tx_phys as u32);
+            self.mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
+            self.mmio
+                .write32(REG_TCR, TCR_MXDMA_UNLIMITED | TCR_IFG_STD);
+            self.mmio
+                .write8(REG_MTPS, crate::features::mtps_for_frame(TX_BUF_LEN as u32));
+        }
+        let rss = self.rx_queues.len() >= 2;
+        for (q, rxq) in self.rx_queues.iter().enumerate() {
+            Self::prime_rx_queue(rxq, rss);
+            let ring_phys = rxq.ring.dma_addr().raw();
+            let base_reg = rx_queue_base_reg(q);
+            // SAFETY: identity-mapped MMIO; q indexes rx_queues,
+            // so base_reg is a valid per-queue RX base register,
+            // and ring_phys is that queue's DMA ring base address.
+            unsafe {
+                self.mmio.write32(base_reg, ring_phys as u32);
+                self.mmio.write32(base_reg + 4, (ring_phys >> 32) as u32);
+            }
+        }
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write16(REG_RMS, RX_BUF_LEN as u16);
+            self.mmio.write32(
+                REG_RCR,
+                RX_FETCH_DFLT_8125
+                    | RCR_APM
+                    | RCR_AM
+                    | RCR_AB
+                    | RCR_MXDMA_UNLIMITED
+                    | RX_PAUSE_SLOT_ON,
+            );
+            self.mmio.write8(REG_INT_CFG0_8125, 0);
+            let mut off = COALESCE_BLOCK_START;
+            while off < COALESCE_BLOCK_END_8127 {
+                self.mmio.write32(off, 0);
+                off += 4;
+            }
+            self.mmio.write16(REG_INT_CFG1_8125, 0);
+            self.mmio.write32(REG_IMR_8125, 0);
+            self.mmio.write32(REG_ISR_8125, 0xFFFF_FFFF);
+            self.mmio.write8(REG_9346CR, EEM_NORMAL);
+        }
+        Ok(())
+    }
+}
+
+impl narf_net::watchdog::NetdevWatchdog for Rtl8127Nic {
+    fn tx_timed_out(&self, now: u64) -> bool {
+        if self.recovering.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+            return false;
+        }
+        // Pure PHYStatus decode — no PHY read, so this is safe
+        // from the timer callback.
+        if !rtl8127_link_sample(self.phy_status()).carrier {
+            return false;
+        }
+        tx_stalled(
+            &self.tx_posted_at.lock(),
+            now,
+            narf_time::ns_to_cycles(TX_TIMEOUT_NS),
+        )
+    }
+
+    fn tx_timeout(&self) {
+        self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        // Synchronous, like r8169's `tx_timeout`: the reset runs
+        // on the timer callback's task, so the ring comes back
+        // before the next watchdog tick.
+        let _ = self.recover();
     }
 }
 
@@ -2973,6 +3263,12 @@ fn spawn_pumps(device: Arc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
             rtl8127_rx_pump(d, q).await;
         });
     }
+    // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that
+    // queues the reset when a transmit is stuck; it stops with
+    // the device.
+    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
+        Arc::downgrade(&device) as _;
+    narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
     let d2 = device;
     narf_scheduler::spawn(async move {
         rtl8127_tx_pump(d2, tx_cons).await;
