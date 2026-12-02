@@ -16,8 +16,13 @@ fn rsne(akm: u8, mfpc: bool) -> Vec<u8> {
 }
 
 fn protected_bss() -> Bss {
+    protected_bss_with(1)
+}
+
+/// A protected BSS whose RSNE offers `akm` (1 802.1X, 2 PSK).
+fn protected_bss_with(akm: u8) -> Bss {
     let mut ies = vec![0, 4, b'n', b'a', b'r', b'f', 1, 4, 0x82, 0x84, 0x8b, 0x96];
-    let body = rsne(1, true);
+    let body = rsne(akm, true);
     ies.extend_from_slice(&[48, body.len() as u8]);
     ies.extend_from_slice(&body);
     Bss {
@@ -198,7 +203,9 @@ fn smoke_shared_join_external_authentication() -> TestResult {
         return TestResult::Fail("external authentication refused");
     };
     if assoc.first() != Some(&0x00)
-        || !assoc.windows(elements.len()).any(|w| w == elements.as_slice())
+        || !assoc
+            .windows(elements.len())
+            .any(|w| w == elements.as_slice())
         || plan.phase() != Phase::AwaitAssociation
     {
         return TestResult::Fail("association request after external authentication");
@@ -206,7 +213,9 @@ fn smoke_shared_join_external_authentication() -> TestResult {
     if plan.authenticated_externally().is_ok() || plan.start_authentication().is_ok() {
         return TestResult::Fail("external authentication outside the prepared phase");
     }
-    let Ok(mut psk) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", SecurityMode::Wpa2Psk)
+    // A WPA2-PSK plan needs a BSS offering AKM 2 (protected_bss is 802.1X).
+    let Ok(mut psk) =
+        JoinPlan::prepare(&protected_bss_with(2), OWN, b"narf", SecurityMode::Wpa2Psk)
     else {
         return TestResult::Fail("PSK plan refused");
     };
