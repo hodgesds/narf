@@ -481,3 +481,41 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses
 );
+
+/// `iwl_mvm_set_wakeup`: a SET_WOWLAN that enables or clears the
+/// configuration enables or disables device wakeup, which the PCI PM layer
+/// turns into PME arming (`device_may_wakeup`).
+fn smoke_mvm_gen2_wowlan_set_wakeup_follows_configuration() -> TestResult {
+    check(|| {
+        let h = Harness::new(false)?;
+        let pci = &h.device.source.pci;
+        pci.model_wakeup_capable(true);
+        let result = (|| {
+            if pci.may_wakeup() {
+                return Err("device wakeup enabled before SET_WOWLAN");
+            }
+            for _ in 0..2 {
+                h.device
+                    .set_wowlan(Some(wake_config()))
+                    .map_err(|_| "WoWLAN configuration refused")?;
+                if !pci.may_wakeup() {
+                    return Err("SET_WOWLAN did not enable device wakeup");
+                }
+            }
+            h.device
+                .set_wowlan(None)
+                .map_err(|_| "WoWLAN clear refused")?;
+            if pci.may_wakeup() {
+                return Err("clearing WoWLAN left device wakeup enabled");
+            }
+            Ok(())
+        })();
+        let _ = h.device.set_wowlan(None);
+        pci.model_wakeup_capable(false);
+        result
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_gen2_wowlan_set_wakeup_follows_configuration
+);

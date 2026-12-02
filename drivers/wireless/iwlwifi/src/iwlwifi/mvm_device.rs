@@ -2471,7 +2471,12 @@ impl WirelessNetIface for Device {
         if let Some(config) = &config {
             super::mvm_d3::Wake::from_config(config, &api).map_err(|_| 22)?; // EINVAL, like nl80211 parse_wowlan
         }
-        *self.wowlan.lock() = config;
+        let enabled = config.is_some();
+        let previous = core::mem::replace(&mut *self.wowlan.lock(), config).is_some();
+        // nl80211_set_wowlan -> rdev_set_wakeup on a change -> drv_set_wakeup.
+        if previous != enabled {
+            self.source.pci.set_wakeup(enabled);
+        }
         Ok(())
     }
     fn wowlan_config(&self) -> Option<narf_wireless::WowlanConfig> {

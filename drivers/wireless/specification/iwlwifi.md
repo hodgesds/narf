@@ -6830,6 +6830,29 @@ only without WOWLAN_INFO notifications), 6 GHz, iwlwifi.ko (B29). Tests
 `smoke_mvm_gen2_wowlan_net_detect_runs_scheduled_scan_in_d3_and_reports_match`,
 and the updated `smoke_mvm_d3_*` admission/limits tests.
 
+### 3.123 Gen2 WoWLAN device wakeup / PME (B25)
+
+**Linux source.** `mvm/d3.c::iwl_mvm_set_wakeup` (`.set_wakeup`, mld the
+same in `mld/mac80211.c`), cfg80211 `nl80211_set_wowlan` (`rdev_set_wakeup`
+when the configuration turns on or off), `drivers/base/power/wakeup.c`
+and the PCI PM layer (`pci_prepare_to_sleep` -> `pci_enable_wake` from
+`device_may_wakeup`). Code: `mvm_device.rs::set_wowlan`,
+`runtime.rs::Authority::set_wakeup`.
+
+**Behaviour.** A SET_WOWLAN that enables or clears the retained
+configuration calls `narf_bus::wakeup::device_set_wakeup_enable` on the
+function's current PCI authority, ignoring the result as Linux does
+(-EINVAL without the PM capability's wake support). The PCI core then arms
+PME for the D3 the WoWLAN suspend enters; the driver itself writes no PM
+register.
+
+**Deliberate difference.** Linux registers `wiphy->wowlan` only when
+`device_can_wakeup(trans->dev)`; NARF keeps the §3.80 firmware/transport
+gate alone, so a function without PM wake capability still advertises
+WoWLAN (the wake is then not armed by the PCI layer). Linux's
+`iwl_pcie_set_pwr` VAUX selection for D3cold PME is not ported. Test
+(unexecuted): `smoke_mvm_gen2_wowlan_set_wakeup_follows_configuration`.
+
 
 ## 4. References
 

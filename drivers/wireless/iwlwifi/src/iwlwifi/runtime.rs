@@ -2442,6 +2442,24 @@ impl Authority {
         })
         .map_err(|_| "MVM PCI authority revoked")?
     }
+    /// `iwl_mvm_set_wakeup` -> `device_set_wakeup_enable(trans->dev, ..)`:
+    /// the PCI PM layer arms PME in D3 from `device_may_wakeup`. Linux
+    /// ignores the result (-EINVAL on a device without PM wake capability).
+    #[cfg(feature = "builtin")]
+    pub(super) fn set_wakeup(&self, enabled: bool) {
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(&self.cap, &self.device, enabled);
+    }
+    /// `device_may_wakeup(trans->dev)`.
+    #[cfg(feature = "builtin")]
+    pub(super) fn may_wakeup(&self) -> bool {
+        narf_bus::wakeup::device_may_wakeup(&self.device)
+    }
+    /// The PCI core's `device_set_wakeup_capable` from the PM capability
+    /// (fixtures have no PM capability scan).
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn model_wakeup_capable(&self, capable: bool) {
+        let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, capable);
+    }
 }
 
 impl Drop for Hardware {
