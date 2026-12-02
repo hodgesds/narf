@@ -67,11 +67,16 @@ impl core::fmt::Debug for Owner {
     }
 }
 impl Owner {
-    pub fn new(hardware: Hardware, firmware: &[u8]) -> Result<Self, &'static str> {
-        // Box the transport up front: the by-value `hardware` parameter
-        // and the returned `Owner` would otherwise both carry it on the
-        // stack, over the frame budget.
-        let mut hardware = Box::new(hardware);
+    /// [`Self::new`] in a frame of its own, boxed: the several-KiB owner
+    /// must not be returned by value into the async boot chain
+    /// (build/frame-budget.txt).
+    #[inline(never)]
+    pub fn new_boxed(hardware: Box<Hardware>, firmware: &[u8]) -> Result<Box<Self>, &'static str> {
+        Self::new(hardware, firmware).map(Box::new)
+    }
+    /// The transport arrives boxed: a by-value parameter and the returned
+    /// `Owner` would otherwise both carry it on the stack.
+    pub fn new(mut hardware: Box<Hardware>, firmware: &[u8]) -> Result<Self, &'static str> {
         let parsed = super::parse_ucode(firmware).map_err(|_| "invalid MVM firmware image")?;
         if super::gen2_profile::firmware_api(&parsed) != 77 || !hardware.matches_firmware(&parsed) {
             return Err("MVM boot image/API differs from retained transport");

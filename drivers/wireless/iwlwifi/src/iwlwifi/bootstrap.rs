@@ -254,7 +254,7 @@ impl Owner {
             Some(region) => region,
             None => super::mmio::map(&self.device, &self.cap)?,
         };
-        let mut hardware = super::runtime::Hardware::new(
+        let mut hardware = super::runtime::Hardware::new_boxed(
             self.device,
             self.cap,
             region,
@@ -306,7 +306,7 @@ impl Owner {
         self.phase
             .store(ProvisionState::Starting as u8, Ordering::Release);
         let _attempt = Attempt(self);
-        let mut hardware = super::runtime::Hardware::new(
+        let mut hardware = super::runtime::Hardware::new_boxed(
             self.device,
             self.cap,
             region,

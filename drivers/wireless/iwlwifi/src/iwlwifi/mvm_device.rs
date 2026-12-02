@@ -409,10 +409,11 @@ impl Device {
         })
     }
     pub(super) async fn initialize(
-        hardware: Hardware,
+        // Boxed: never carried by value through the boot chain.
+        hardware: Box<Hardware>,
         firmware: Asset,
     ) -> Result<Arc<Self>, &'static str> {
-        let mut owner = Box::new(Owner::new(hardware, &firmware.bytes)?);
+        let mut owner = Owner::new_boxed(hardware, &firmware.bytes)?;
         let boot = owner.station_source(firmware.cap, false);
         {
             let mut future = pin!(owner.initialize());

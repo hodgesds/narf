@@ -738,6 +738,21 @@ impl Hardware {
             native,
         }
     }
+    /// [`Self::new`] in a frame of its own, boxed: the several-KiB transport
+    /// must not pass through the async boot chain by value
+    /// (build/frame-budget.txt).
+    #[cfg(feature = "builtin")]
+    #[inline(never)]
+    pub(super) fn new_boxed(
+        device: narf_bus::BusDevice,
+        cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+        region: narf_bus::MmioRegion,
+        parsed: &ParsedUcode<'_>,
+        format: rx_rfh::CompletionFormat,
+        sc_identity: Option<super::firmware_identity::Sc>,
+    ) -> Result<alloc::boxed::Box<Self>, &'static str> {
+        Self::new(device, cap, region, parsed, format, sc_identity).map(alloc::boxed::Box::new)
+    }
     pub(super) fn new(
         device: narf_bus::BusDevice,
         cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,

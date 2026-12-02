@@ -1156,7 +1156,7 @@ pub(crate) async fn start(
     hardware: Hardware,
     firmware: Asset,
 ) -> Result<(), &'static str> {
-    let mut owner = Box::new(Owner::new(hardware, &firmware.bytes)?);
+    let mut owner = Owner::new_boxed(Box::new(hardware), &firmware.bytes)?;
     let boot = owner.station_source(firmware.cap, false);
     {
         let mut future = pin!(owner.initialize());

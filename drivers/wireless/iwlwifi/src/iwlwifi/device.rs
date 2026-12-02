@@ -305,7 +305,8 @@ impl Device {
     }
 
     pub async fn initialize(
-        mut hardware: Hardware,
+        // Boxed: never carried by value through the boot chain.
+        mut hardware: Box<Hardware>,
         parsed: &super::ParsedUcode<'_>,
         firmware: &[u8],
     ) -> Result<Arc<Self>, &'static str> {
@@ -340,7 +341,7 @@ impl Device {
             p2p: p2p::Host::new(),
             monitor: Box::new(monitor::Host::new(monitor_capable)),
             state: Mutex::new(State {
-                hardware,
+                hardware: *hardware,
                 scan_uid: 0,
                 scheduled: None,
                 beacons: Vec::new(),
