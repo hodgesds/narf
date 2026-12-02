@@ -1783,14 +1783,21 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-ARP input (`tcp_stack::handle_arp_on_in`) follows Linux `arp_process` with
-`arp_ignore=0`, `arp_filter=0` and `accept_local=0`. It drops requests
-for multicast or loopback targets. It also drops requests with a local
-sender address. This prevents one NIC from answering a DHCP address
-announcement sent by another NIC in the same namespace. For a remote
-sender requesting any local address, the ingress device replies with its
-own MAC. An RFC 2131 duplicate-address probe (sender 0.0.0.0) for a local
-address also receives a reply on ingress and creates no neighbour entry.
+ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
+defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
+loopback target is dropped; a request for any address local to the
+namespace is answered from the device it arrived on, with that device's MAC
+(so two NICs on one subnet each answer for both addresses, as Linux does);
+an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
+same way and teaches no neighbour. With the default `arp_accept=0`, an
+overheard request for another host and an unsolicited reply can update
+an existing entry only. A request for a local address can create a STALE
+neighbour. Only a unicast reply to the receiving MAC confirms REACHABLE.
+Competing replies retain the first address during the one-second locktime.
+A gratuitous announcement can replace an existing mapping immediately.
+First use of a STALE mapping enters DELAY and returns its MAC. After five
+seconds the neighbour timer starts three unicast probes; a directed reply
+confirms the mapping. Packet taps can observe frames for other devices.
 No IPv4 output path waits for ARP (Linux `neigh_output` /
 `__neigh_event_send`). `tcp_stack::neigh_output_in(ns, nexthop, len, cont)`
 runs the send continuation `cont` with the MAC at once on a cache hit; on a

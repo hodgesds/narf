@@ -1509,6 +1509,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 ArpState::Incomplete => (NUD_INCOMPLETE, false),
                 ArpState::Reachable => (NUD_REACHABLE, true),
                 ArpState::Stale => (NUD_STALE, true),
+                ArpState::Delay => (NUD_DELAY, true),
                 ArpState::Probe => (NUD_PROBE, true),
                 ArpState::Failed => (super::NUD_FAILED, false),
             };

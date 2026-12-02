@@ -3052,6 +3052,114 @@ fn smoke_arp_reply_leaves_the_ingress_device() -> TestResult {
 }
 kernel_test_in!("net/arp-ingress", smoke_arp_reply_leaves_the_ingress_device);
 
+/// Two NICs share a broadcast domain. Observing the other NIC's request
+/// for the gateway does not make it a reachable neighbour on this link.
+fn smoke_arp_input_learns_only_local_requests_and_existing_neighbours() -> TestResult {
+    use crate::arp_cache::{entry_state, ArpState};
+    use crate::pkt::{
+        write_arp, write_eth_header, ArpPacket, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP,
+    };
+    const IFACE: &str = "e2e-arp-learn";
+    const LOCAL: [u8; 4] = [10, 35, 3, 12];
+    const OTHER: [u8; 4] = [10, 35, 1, 69];
+    const GATEWAY: [u8; 4] = [10, 35, 1, 1];
+    const LOCAL_MAC: [u8; 6] = [2, 0, 0, 0, 0, 5];
+    const OTHER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 6];
+    const GW_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    fn receive(dst: [u8; 6], op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) {
+        let mut frame = [0; 60];
+        let body = write_eth_header(&mut frame, dst, sha, ETHERTYPE_ARP).unwrap();
+        write_arp(
+            body,
+            &ArpPacket {
+                op,
+                sha,
+                spa,
+                tha: LOCAL_MAC,
+                tpa,
+            },
+        );
+        crate::tcp_stack::rx_handler(IFACE, &mut frame);
+    }
+
+    full_reset(IFACE, LOCAL, GATEWAY);
+    arp_cache::remove(IFACE, GATEWAY);
+    receive([0xff; 6], ARP_OP_REQUEST, OTHER_MAC, OTHER, GATEWAY);
+    receive(LOCAL_MAC, ARP_OP_REPLY, GW_MAC, GATEWAY, LOCAL);
+    if entry_state(IFACE, OTHER).is_some() || entry_state(IFACE, GATEWAY).is_some() {
+        return TestResult::Fail("unrelated broadcast or unsolicited reply created a neighbour");
+    }
+    arp_cache::mark_incomplete(IFACE, OTHER);
+    drain_captured();
+    receive([0xff; 6], ARP_OP_REQUEST, OTHER_MAC, OTHER, LOCAL);
+    let frames = drain_captured();
+    let Some(reply) = frames
+        .iter()
+        .find(|frame| frame.get(20..22) == Some(&ARP_OP_REPLY.to_be_bytes()))
+    else {
+        return TestResult::Fail("request for local address got no ARP reply");
+    };
+    if reply[..6] != OTHER_MAC || reply[22..28] != LOCAL_MAC || reply[28..32] != LOCAL {
+        return TestResult::Fail("ARP reply used the wrong sender or destination");
+    }
+    if entry_state(IFACE, OTHER) != Some(ArpState::Stale) {
+        return TestResult::Fail(
+            "a local request must learn the sender without confirming reachability",
+        );
+    }
+    arp_cache::mark_incomplete(IFACE, GATEWAY);
+    receive(OTHER_MAC, ARP_OP_REPLY, GW_MAC, GATEWAY, LOCAL);
+    if entry_state(IFACE, GATEWAY) != Some(ArpState::Incomplete) {
+        return TestResult::Fail("a reply for another device resolved the local gateway");
+    }
+    receive([0xff; 6], ARP_OP_REPLY, GW_MAC, GATEWAY, LOCAL);
+    if entry_state(IFACE, GATEWAY) != Some(ArpState::Stale) {
+        return TestResult::Fail("a broadcast reply cannot confirm gateway reachability");
+    }
+    if arp_cache::lookup(IFACE, GATEWAY) != Some(GW_MAC)
+        || entry_state(IFACE, GATEWAY) != Some(ArpState::Delay)
+        || crate::tcp_stack::__neigh_timer_pending(IFACE, GATEWAY) != Some(true)
+    {
+        return TestResult::Fail("first use of a stale gateway failed to arm delayed revalidation");
+    }
+    drain_captured();
+    arp_cache::__force_retrans_due(IFACE, GATEWAY);
+    crate::tcp_stack::neigh_tick();
+    if entry_state(IFACE, GATEWAY) != Some(ArpState::Probe)
+        || !drain_captured()
+            .iter()
+            .any(|frame| frame.get(..6) == Some(&GW_MAC) && frame.get(38..42) == Some(&GATEWAY))
+    {
+        return TestResult::Fail("revalidation did not send a unicast probe to the gateway");
+    }
+    receive(LOCAL_MAC, ARP_OP_REPLY, GW_MAC, GATEWAY, LOCAL);
+    if crate::tcp_stack::__neigh_timer_pending(IFACE, GATEWAY).is_some() {
+        return TestResult::Fail("a solicited unicast reply did not stop the probe timer");
+    }
+    receive([0xff; 6], ARP_OP_REQUEST, GW_MAC, GATEWAY, OTHER);
+    // A different responder cannot displace the first within LOCKTIME.
+    receive(LOCAL_MAC, ARP_OP_REPLY, OTHER_MAC, GATEWAY, LOCAL);
+    if arp_cache::lookup(IFACE, GATEWAY) != Some(GW_MAC) {
+        return TestResult::Fail("competing reply displaced the confirmed MAC within locktime");
+    }
+    if entry_state(IFACE, GATEWAY) != Some(ArpState::Reachable) {
+        return TestResult::Fail(
+            "a directed reply confirms the gateway and overheard requests preserve that state",
+        );
+    }
+    receive([0xff; 6], ARP_OP_REQUEST, OTHER_MAC, GATEWAY, GATEWAY);
+    if arp_cache::get_entry(IFACE, GATEWAY)
+        .is_none_or(|e| e.state != ArpState::Stale || e.mac != OTHER_MAC)
+    {
+        return TestResult::Fail("a gratuitous announcement did not update the existing binding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/arp-ingress",
+    smoke_arp_input_learns_only_local_requests_and_existing_neighbours
+);
+
 // ── SO_BINDTODEVICE: route, source and neighbour on the bound device ────────
 //
 // Linux `udp_sendmsg` → `ip_route_output_flow` with `flowi4_oif =

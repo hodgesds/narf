@@ -138,7 +138,16 @@ fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Resu
     } else {
         src.0
     };
-    arp_xmit(iface, |frame| pkt::build_arp_request(frame, iface.mac, src, target_ip))
+    arp_xmit(iface, |frame| {
+        let n = pkt::build_arp_request(frame, iface.mac, src, target_ip)?;
+        // Probe a known neighbour by unicast. Initial resolution uses broadcast.
+        if let Some(entry) = arp_cache::get_entry(&iface.name, target_ip) {
+            if entry.state == arp_cache::ArpState::Probe {
+                frame[..6].copy_from_slice(&entry.mac);
+            }
+        }
+        Some(n)
+    })
 }
 
 /// `neigh_output` / `neigh_resolve_output` for an IPv4 next hop: run `cont`
@@ -252,12 +261,14 @@ static NEIGH_TIMERS: IrqSafeSpinLock<BTreeMap<NeighKey, alloc::sync::Arc<NeighTi
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {
     use narf_scheduler::narf_time::timer;
     let j = timer::ns_to_jiffies(at_ns).max(timer::jiffies() + 1);
-    // SAFETY: the timer lives in the `Arc` allocation, which a pending timer
-    // keeps alive through the reference taken below.
-    if unsafe { timer::mod_timer_checked(&nt.timer, j, false) } == 0 {
-        // SAFETY: `nt` is a live `Arc` (the caller holds it), so the count
-        // is non-zero; the callback or a delete gives this one back.
-        unsafe { alloc::sync::Arc::increment_strong_count(alloc::sync::Arc::as_ptr(nt)) };
+    // The callback or a concurrent shutdown can take the new pending
+    // reference as soon as mod_timer_checked publishes the timer.
+    let pending = alloc::sync::Arc::into_raw(nt.clone());
+    // SAFETY: nt and the prospective pending reference keep the timer alive.
+    if unsafe { timer::mod_timer_checked(&nt.timer, j, false) } != 0 {
+        // SAFETY: a re-arm already had its reference, and a shut-down timer
+        // took none. Reclaim the reference acquired by this invocation.
+        drop(unsafe { alloc::sync::Arc::from_raw(pending) });
     }
 }
 
@@ -274,7 +285,7 @@ fn neigh_timer_stop(nt: alloc::sync::Arc<NeighTimer>) {
 
 /// Start (or restart) the resolution timer of `(name, ip)` for the
 /// retransmit deadline `mark_incomplete` just set.
-fn neigh_add_timer(net_ns_id: u64, name: &str, ip: [u8; 4]) {
+pub(super) fn neigh_add_timer(net_ns_id: u64, name: &str, ip: [u8; 4]) {
     let Some(at) = arp_cache::retrans_deadline(name, ip) else {
         return;
     };
@@ -296,9 +307,12 @@ fn neigh_add_timer(net_ns_id: u64, name: &str, ip: [u8; 4]) {
 
 /// The neighbour resolved or went away: its timer stops.
 fn neigh_del_timer(name: &str, ip: [u8; 4]) {
-    let nt = NEIGH_TIMERS
-        .lock()
-        .remove(&(alloc::string::String::from(name), ip));
+    let mut timers = NEIGH_TIMERS.lock();
+    if arp_cache::retrans_deadline(name, ip).is_some() {
+        return; // A new resolution or use of the learned STALE mapping raced the update.
+    }
+    let nt = timers.remove(&(alloc::string::String::from(name), ip));
+    drop(timers);
     if let Some(nt) = nt {
         neigh_timer_stop(nt);
     }
@@ -344,8 +358,13 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
         }
         arp_cache::ResolutionStep::GaveUp => {}
         arp_cache::ResolutionStep::Wait => {
-            if let Some(mac) = arp_cache::lookup(name, ip) {
-                neigh_resolved(net_ns_id, name, ip, mac);
+            if let Some(entry) = arp_cache::get_entry(name, ip) {
+                if matches!(
+                    entry.state,
+                    arp_cache::ArpState::Reachable | arp_cache::ArpState::Stale
+                ) {
+                    neigh_resolved(net_ns_id, name, ip, entry.mac);
+                }
             }
         }
     }
@@ -696,7 +715,7 @@ fn dispatch_l3_proto(
     csum: RxCsum,
 ) {
     match protocol {
-        ETHERTYPE_ARP => handle_arp_on_in(body, net_ns_id, iface_name),
+        ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, None),
         ETHERTYPE_IPV4 => {
             handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), csum);
         }
@@ -754,64 +773,64 @@ pub fn handle_arp_on(body: &[u8], iface_name: Option<&str>) {
 }
 
 pub fn handle_arp_on_in(body: &[u8], net_ns_id: u64, iface_name: Option<&str>) {
-    let arp = match parse_arp(body) {
-        Some(a) => a,
-        None => return,
-    };
-    // `arp_process`: a request for a multicast or loopback target is
-    // dropped before anything is learned or answered.
-    if arp.tpa[0] & 0xf0 == 0xe0 || arp.tpa[0] == 127 {
-        return;
-    }
-    // RFC 2131 duplicate address detection (sender 0.0.0.0): a probe for
-    // one of our addresses is answered so the prober sees the conflict, and
-    // nothing is learned from it (`if (sip == 0) { ... goto out_consume_skb; }`).
-    if arp.spa == [0; 4] {
-        if arp.op == ARP_OP_REQUEST {
-            arp_reply_from_ingress(net_ns_id, iface_name, &arp);
-        }
-        return;
-    }
-    // arp_process routes a request through ip_route_input_noref. With
-    // accept_local off, fib_validate_source rejects a sender owned by this
-    // namespace. A new DHCP address can announce itself on one NIC and have
-    // the broadcast loop back through another NIC on the same LAN.
-    if arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.spa) {
-        return;
-    }
-    arp_insert_local(net_ns_id, arp.spa, arp.sha);
-    // Per-iface cache: record on the ingress interface if known.
-    if let Some(name) = iface_name {
-        arp_cache::insert(name, arp.spa, arp.sha);
-        neigh_resolved(net_ns_id, name, arp.spa, arp.sha);
-    }
-    if arp.op == ARP_OP_REQUEST {
-        arp_reply_from_ingress(net_ns_id, iface_name, &arp);
-    }
-    let _ = ARP_OP_REPLY;
+    handle_arp_input(body, net_ns_id, iface_name, None);
 }
 
-/// `arp_process` with the defaults arp_ignore=0 and arp_filter=0: a request
-/// for any address local to the namespace (`ip_route_input_noref` →
-/// RTN_LOCAL) is answered from the device it arrived on, with that device's
-/// own address — `arp_send_dst(ARPOP_REPLY, ETH_P_ARP, sip, dev, tip, sha,
-/// dev->dev_addr, sha)` — never from the device that owns the address. Two
-/// NICs on one subnet therefore both answer for each other's addresses (ARP
-/// flux), as Linux does. A legacy caller with no ingress device answers from
-/// the owner of the address.
-fn arp_reply_from_ingress(net_ns_id: u64, iface_name: Option<&str>, arp: &pkt::ArpPacket) {
-    if !iface::is_local_addr_in(net_ns_id, arp.tpa) {
+fn handle_arp_input(
+    body: &[u8],
+    net_ns_id: u64,
+    iface_name: Option<&str>,
+    ethernet_dst: Option<[u8; 6]>,
+) {
+    let Some(arp) = parse_arp(body) else { return };
+    if !matches!(arp.op, ARP_OP_REQUEST | ARP_OP_REPLY)
+        || arp.tpa[0] & 0xf0 == 0xe0
+        || arp.tpa[0] == 127
+    {
         return;
     }
     let dev = match iface_name {
         Some(name) => iface::lookup_in(net_ns_id, name),
-        None => iface::for_local_addr_in(net_ns_id, arp.tpa),
+        None => {
+            iface::for_local_addr_in(net_ns_id, arp.tpa).or_else(|| iface::primary_in(net_ns_id))
+        }
     };
-    let Some(dev) = dev else {
+    let Some(dev) = dev else { return };
+    if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {
+        return; // arp_rcv ignores PACKET_OTHERHOST (including promiscuous taps).
+    }
+    let local_request = arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    if arp.spa != [0; 4] {
+        let confirmed = arp.op == ARP_OP_REPLY && ethernet_dst.unwrap_or(arp.tha) == dev.mac;
+        let state = if confirmed {
+            arp_cache::ArpState::Reachable
+        } else {
+            arp_cache::ArpState::Stale
+        };
+        let mode = if local_request {
+            arp_cache::MappingUpdate::CreateOrReplace
+        } else if arp.spa == arp.tpa
+            && (arp.op == ARP_OP_REQUEST || arp.tha == arp.sha)
+            && !iface::is_local_addr_in(net_ns_id, arp.spa)
+            && !iface::is_broadcast_in(net_ns_id, arp.spa)
+        {
+            arp_cache::MappingUpdate::AnnounceExisting
+        } else {
+            arp_cache::MappingUpdate::RefreshExisting
+        };
+        if arp_cache::update_mapping(&dev.name, arp.spa, arp.sha, state, mode) {
+            arp_insert_local(net_ns_id, arp.spa, arp.sha);
+            neigh_resolved(net_ns_id, &dev.name, arp.spa, arp.sha);
+        }
+    }
+    // RFC 2131 probes (sender 0.0.0.0) also reach this reply path, without
+    // creating a neighbour. With arp_ignore=0 the receiving interface can
+    // answer for any local address, using its own MAC.
+    if !local_request {
         return;
-    };
+    }
     let _ = arp_xmit(&dev, |frame| {
-        pkt::build_arp_reply(frame, dev.mac, arp.tpa, arp)
+        pkt::build_arp_reply(frame, dev.mac, arp.tpa, &arp)
     });
 }
 

@@ -6703,8 +6703,8 @@ fn smoke_arp_cache_reachable_to_stale() -> TestResult {
         return TestResult::Fail("stale entry should return MAC");
     }
     match entry_state("eth0", ip) {
-        Some(ArpState::Probe) => TestResult::Pass,
-        _ => TestResult::Fail("expected Probe after lookup on expired entry"),
+        Some(ArpState::Delay) => TestResult::Pass,
+        _ => TestResult::Fail("expected Delay after lookup on expired entry"),
     }
 }
 kernel_test_in!("net/arp_cache", smoke_arp_cache_reachable_to_stale);
