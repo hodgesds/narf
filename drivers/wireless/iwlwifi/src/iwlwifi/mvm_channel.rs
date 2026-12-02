@@ -40,9 +40,19 @@ impl ChannelContext {
             // chains in PHY; v3+ explicitly offloads RLC to firmware.
             return None;
         }
-        let mut body = [0; 32];
-        put32(&mut body, 4, receive_chains(nvm));
-        Some(body)
+        // A new station channel context has 1/1 RX chains; RX diversity
+        // only applies under CAM (smps.rs). Association updates them.
+        let info = super::super::smps::rx_chain_info(
+            nvm.rx_chains,
+            1,
+            1,
+            super::super::smps::diversity_allowed(
+                super::super::ps::POWER_SCHEME,
+                nvm.rx_chains,
+                false,
+            ),
+        );
+        Some(super::super::smps::rlc_command(0, info))
     }
     fn command(
         &self,

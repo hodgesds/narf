@@ -19,6 +19,10 @@ pub(in crate::iwlwifi) struct PowerSave {
     statistics: bool,
     /// An `ieee80211_cqm_rssi_notify` event awaiting delivery.
     cqm_event: Option<(bool, i32)>,
+    /// mac80211 SMPS toward the AP (mvm without RLC offload) and the RLC
+    /// chain info firmware last accepted for the station PHY.
+    smps: Option<super::super::smps::Smps>,
+    rlc: u32,
 }
 
 /// mac80211 `IEEE80211_AC_VO..BK` from the WMM parameter order
@@ -36,6 +40,24 @@ fn queues(qos: Option<&super::super::qos::Parameters>) -> [ps::Queue; 4] {
 }
 
 impl Connection {
+    /// The SMPS owner for an association on this firmware (smps.rs): AX210
+    /// mvm with RLC v2; `None` for mld, where firmware does SMPS.
+    pub(super) fn station_smps(&self, hw: &Hardware) -> Option<super::super::smps::Smps> {
+        if !hw.is_mvm89()
+            || self.client.is_some()
+            || !super::super::smps::mvm_feature(hw.version(5, 8).map(|v| v.0))
+            || hw.station_rx_chains() == 0
+        {
+            return None;
+        }
+        Some(super::super::smps::Smps::new(
+            true,
+            hw.station_rx_chains(),
+            ps::POWER_SCHEME,
+            hw.user_power_save(),
+        ))
+    }
+
     /// Install the vif's power-save owner once the association is complete
     /// and the port authorized (mac80211 BSS_CHANGED_ASSOC then
     /// `ieee80211_recalc_ps_vif`). A P2P client keeps its separate owner;
@@ -78,6 +100,28 @@ impl Connection {
             false,
         );
         station.set_authorized(self.authorized);
+        let mut smps = self.station_smps(hw);
+        let rlc = smps
+            .as_ref()
+            .map_or(0, super::super::smps::Smps::rx_chain_info);
+        if let Some(smps) = smps.as_mut() {
+            use super::super::smps::ConnMode;
+            let mode = if self.he.is_some() {
+                ConnMode::He
+            } else {
+                match self.phy.mode {
+                    1 => ConnMode::Ht,
+                    2 => ConnMode::Vht,
+                    _ => ConnMode::Legacy,
+                }
+            };
+            let needed = super::super::smps::needed_rx_chains(
+                &self.beacon.information_elements,
+                mode,
+                hw.station_rx_chains().count_ones() as u8,
+            );
+            smps.associate(mode >= ConnMode::Ht, needed);
+        }
         self.ps = Some(alloc::boxed::Box::new(PowerSave {
             station,
             op,
@@ -85,6 +129,8 @@ impl Connection {
             oper_stats_version: hw.version(0x10, 0).map(|v| v.1),
             statistics: false,
             cqm_event: None,
+            smps,
+            rlc,
         }));
     }
 
@@ -95,6 +141,9 @@ impl Connection {
         if let Some(ps) = self.ps.as_mut() {
             ps.station.set_user_ps(enabled);
             ps.station.set_cqm(cqm);
+            if let Some(smps) = ps.smps.as_mut() {
+                smps.set_powersave(enabled);
+            }
         }
     }
 
@@ -132,9 +181,14 @@ impl Connection {
     }
 
     pub(super) fn power_save_pending(&self) -> bool {
-        self.ps
-            .as_ref()
-            .is_some_and(|ps| !ps.statistics || ps.station.pending())
+        self.ps.as_ref().is_some_and(|ps| {
+            !ps.statistics
+                || ps.station.pending()
+                || ps
+                    .smps
+                    .as_ref()
+                    .is_some_and(|smps| smps.action().is_some() || smps.rx_chain_info() != ps.rlc)
+        })
     }
 
     /// One beacon of the association link: the first one is mac80211's
@@ -178,6 +232,24 @@ impl Connection {
                 self.mlo_select.authorized_setup = true;
             }
         }
+        // ht.c ieee80211_send_smps_action; status.c applies the mode on ACK.
+        if let Some(body) = self
+            .ps
+            .as_ref()
+            .and_then(|ps| ps.smps.as_ref())
+            .and_then(super::super::smps::Smps::action)
+        {
+            let frame = self.management(0xd0, &body);
+            let sent = hw
+                .transmit(self.management_queue, &frame, 24, self.rate())
+                .await;
+            if sent.is_err() && hw.is_failed() {
+                return sent;
+            }
+            if let Some(smps) = self.ps.as_mut().and_then(|ps| ps.smps.as_mut()) {
+                smps.action_complete(sent.is_ok());
+            }
+        }
         let Some(ps) = self.ps.as_mut() else {
             return Ok(());
         };
@@ -187,6 +259,21 @@ impl Connection {
                 .await;
             ps.station.complete(receipt.is_ok());
             receipt?;
+        }
+        // chan.c ieee80211_recalc_smps_chanctx -> iwl_mvm_phy_send_rlc.
+        if let Some(info) = ps
+            .smps
+            .as_ref()
+            .map(super::super::smps::Smps::rx_chain_info)
+        {
+            if info != ps.rlc {
+                let body = super::super::smps::rlc_command(0, info);
+                let receipt = hw.command_with_header_version(5, 8, &body, 2).await?;
+                if !receipt.payload.is_empty() {
+                    return Err("station RLC receipt payload unexpected");
+                }
+                ps.rlc = info;
+            }
         }
         Ok(())
     }

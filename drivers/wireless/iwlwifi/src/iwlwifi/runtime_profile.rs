@@ -278,13 +278,20 @@ impl Hardware {
             if rx_chains == 0 || rx_chains & !3 != 0 {
                 return Err("API89 invalid native RX chains");
             }
-            let count = rx_chains.count_ones();
-            let mut body = [0; 32];
-            boot_context::put32(
-                &mut body,
-                4,
-                (rx_chains << 1) | (count << 10) | (count << 12),
+            // A new channel context has 1/1 RX chains (chan.c); RX
+            // diversity only applies under CAM (iwl_mvm_rx_diversity_allowed).
+            let info = super::super::smps::rx_chain_info(
+                rx_chains,
+                1,
+                1,
+                super::super::smps::diversity_allowed(
+                    super::super::ps::POWER_SCHEME,
+                    rx_chains,
+                    false,
+                ),
             );
+            let body = super::super::smps::rlc_command(0, info);
+            self.station_rx_chains = rx_chains;
             let receipt = self.command_with_header_version(5, 8, &body, 2).await?;
             if !receipt.payload.is_empty() {
                 return Err("API89 RLC native receipt extent");

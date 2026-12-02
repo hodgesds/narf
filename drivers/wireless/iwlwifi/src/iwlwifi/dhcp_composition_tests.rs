@@ -778,12 +778,13 @@ impl Wire {
             (5, 8) if self.api89.is_some() => require(
                 body.len() == 32
                     && body[..4] == [0; 4]
-                    && word(body, 4)
-                        == if self.phy.map_or(1, PhyModel::chains) == 3 {
-                            0x2806
-                        } else {
-                            0x1402
-                        }
+                    // smps.rs: 1/1 before association (no RX diversity under
+                    // BPS), then dynamic-SMPS 1/2 or SMPS-off 2/2 chains.
+                    && if self.phy.map_or(1, PhyModel::chains) == 3 {
+                        matches!(word(body, 4), 0x1406 | 0x2406 | 0x2806)
+                    } else {
+                        word(body, 4) == 0x1402
+                    }
                     && body[8..].iter().all(|b| *b == 0),
                 "API89 literal RLC2 profile",
             )?,

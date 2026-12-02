@@ -600,6 +600,9 @@ impl Radio {
         }
         let result: Result<(Vec<Vec<u8>>, bool, bool), &'static str> = (|| {
             self.source.invoke(|| Ok(()))?;
+            state
+                .owner
+                .set_user_power_save(self.power_save.load(Ordering::Acquire));
             if state.owner.phase() != Phase::DataPrepared {
                 state.owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false));

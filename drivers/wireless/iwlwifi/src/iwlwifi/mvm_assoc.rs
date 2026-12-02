@@ -199,6 +199,14 @@ impl Owner {
             frame.extend_from_slice(&narf_wireless::wmm::INFORMATION);
         }
         frame[22..24].copy_from_slice(&16u16.to_le_bytes()); // next management sequence1
+                                                             // mlme.c ieee80211_add_ht_ie with the link's SMPS mode (smps.rs):
+                                                             // mvm without RLC offload resolves AUTOMATIC from power save.
+        if let Some(smps) = self.association_smps() {
+            let elements = if frame[0] == 0x20 { 34 } else { 28 };
+            if let Some(ies) = frame.get_mut(elements..) {
+                super::super::smps::set_ht_sm_power_save(ies, smps.association_mode());
+            }
+        }
         let rate = self.authentication_rate(&bss.information_elements, bss.channel)?;
         self.check_link_power(&policy()?)?;
         let (interval, dtim) = beacon_timing(beacon)?;

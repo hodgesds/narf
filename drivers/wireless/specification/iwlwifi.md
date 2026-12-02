@@ -5470,6 +5470,43 @@ Linux mvm/power.c `iwl_mvm_beacon_filter_set_cqm_params`, mvm/rx.c
   mvm's synchronous wait for the clear-statistics notifications. BT-coex
   RSSI events from the same iterator (lane plat, B20).
 
+### 3.92 SMPS toward the AP (B10)
+
+Linux mvm/mac80211.c (`NL80211_FEATURE_STATIC_SMPS | DYNAMIC_SMPS` unless
+`iwl_mvm_has_rlc_offload`), mvm/utils.c `iwl_mvm_update_smps` /
+`iwl_mvm_rx_diversity_allowed`, mvm/phy-ctxt.c `iwl_mvm_phy_send_rlc`, and
+mac80211 cfg.c `__ieee80211_request_smps_mgd`, mlme.c association and
+`ieee80211_max_rx_chains`, chan.c `ieee80211_recalc_smps_chanctx`, ht.c
+`ieee80211_send_smps_action`, status.c `ieee80211_handle_smps_status`; code
+in `smps.rs`, hooks in `connection_ps.rs` and `mvm_ps.rs`.
+
+- **Who.** Every claimed AX200/AX201/AX210 image has `RLC_CONFIG_CMD` v2,
+  so mvm leaves SMPS to mac80211: `req_smps` AUTOMATIC resolves to DYNAMIC
+  under power save, OFF otherwise. Bz/Sc (mld) have no driver SMPS; firmware
+  does it under `POWER_FLAGS_ENABLE_SMPS` (§3.90) and the HT field stays
+  "disabled". Wiphy HT capabilities keep SM PS disabled in both.
+- **Association.** The (re)association request's HT SM Power Save field is
+  rewritten from the resolved mode (Gen2 frame, Gen3 API89 element list).
+- **Changes.** `set_power_save` re-requests AUTOMATIC; on an HT association
+  an HT SM Power Save action (category 7, action 1, control 0/1/3) is sent
+  on the management queue and the mode changes only once it was
+  transmitted successfully (Gen3 TX status; Gen2 through the ordered PHY
+  action transmitter, whose failure fails the station).
+- **RX chains.** A new station channel context is 1/1; associated chains
+  are needed/needed (OFF), 1/needed (DYNAMIC) or 1/1 (STATIC), with needed
+  from the AP's HT/VHT/HE TX capabilities limited to the local chains. RX
+  diversity (2/2) only in CAM, so under the default scheme the init RLC is
+  now 1/1 (`0x1406` on two chains) and the post-association RLC v2 is sent
+  from maintenance when the chain info changes.
+- **Requesters.** BT coex / thermal / P2P-protection / firmware-dual-chain
+  requests aggregate STATIC > DYNAMIC > AUTOMATIC and are ignored with one
+  RX antenna; no requester is wired yet (BT coex B20 and thermal are lane
+  plat; the firmware `THERMAL_DUAL_CHAIN_REQUEST` notification and the P2P
+  client DYNAMIC request are not consumed).
+- **Not covered.** The Gen2 PHY command's own rxchain field is unchanged
+  (Linux leaves it zero with RLC v2); P2P DEVICE/GO PHY RLC still uses the
+  CAM diversity value (AP/GO keep full chains as Linux).
+
 ### 3.100 BIOS platform tables: ACPI/UEFI acquisition and commands
 
 Linux `fw/regulatory.c`, `fw/acpi.c`, `fw/uefi.c`, `mvm/fw.c` and

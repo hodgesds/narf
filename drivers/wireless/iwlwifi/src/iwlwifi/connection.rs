@@ -928,7 +928,13 @@ impl Connection {
         if this.qos.is_some() {
             request.extend_from_slice(&super::qos::INFORMATION_IE);
         }
+        let ht_at = request.len();
         request.extend_from_slice(&this.phy.association_ies(local_phy, this.beacon.channel));
+        // mvm without RLC offload: mac80211 carries the link's SMPS mode in
+        // the HT SM Power Save field (smps.rs); mld keeps it disabled.
+        if let Some(smps) = this.station_smps(hw) {
+            super::smps::set_ht_sm_power_save(&mut request[ht_at..], smps.association_mode());
+        }
         if let Some(six) = &this.six {
             six.append_capabilities(&mut request);
         }

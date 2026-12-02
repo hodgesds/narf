@@ -1052,6 +1052,9 @@ impl Device {
             // to the new host authorization generation at final publication.
             output.clear();
         }
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
         if let Some(connection) = state.connection.as_mut() {
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
         }
@@ -1453,6 +1456,9 @@ impl Device {
             Vec::new()
         };
         let bssid = request.bssid;
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
         match Connection::associate_links_in_domain(
             &mut state.hardware,
             self.mac,

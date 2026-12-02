@@ -642,6 +642,10 @@ pub struct Hardware {
     /// flag UAPSD_SUPPORT, API BEACON_FILTER_V4, CAPA P2P_SCM_UAPSD and
     /// SHORT_PM_TIMEOUTS, as `iwl_fw_has_{api,capa}` reads them.
     power_save_firmware: super::ps::Firmware,
+    /// `sdata->u.mgd.powersave` for the next association (smps.rs) and the
+    /// station PHY's valid RX antennas as last programmed through RLC.
+    user_power_save: bool,
+    station_rx_chains: u32,
     /// The actual installed6GHz AP power/HE snapshot. This constraint
     /// gate is checked after native credit waits at every TX publication.
     six_tx_profile: Option<alloc::sync::Arc<super::six_ghz_station::Profile>>,
@@ -790,6 +794,8 @@ impl Hardware {
             scan_six_capabilities: u8::from(parsed.api.has_capability(59))
                 | (u8::from(parsed.api.has_capability(10)) << 1),
             power_save_firmware: super::ps::Firmware::from_api(&parsed.api),
+            user_power_save: super::ps::ps_on_by_default(super::ps::POWER_SCHEME),
+            station_rx_chains: 0,
             six_tx_profile: None,
             #[cfg(feature = "builtin")]
             ap_owner: None,
@@ -917,6 +923,19 @@ impl Hardware {
             device_power_version: self.version(1, 0x77).map_or(0, |v| v.0),
             ..self.power_save_firmware
         }
+    }
+
+    /// `ieee80211_set_power_mgmt` state the next association's SMPS mode
+    /// resolves from (smps.rs).
+    pub(in crate::iwlwifi) fn set_user_power_save(&mut self, enabled: bool) {
+        self.user_power_save = enabled;
+    }
+    pub(in crate::iwlwifi) fn user_power_save(&self) -> bool {
+        self.user_power_save
+    }
+    /// The NVM RX antenna mask the station RLC was programmed with.
+    pub(in crate::iwlwifi) fn station_rx_chains(&self) -> u32 {
+        self.station_rx_chains
     }
 
     pub(super) fn command_version(&self, group: u8, command: u8) -> Option<u8> {

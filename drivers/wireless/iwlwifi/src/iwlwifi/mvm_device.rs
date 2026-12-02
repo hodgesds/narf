@@ -1193,6 +1193,7 @@ impl Device {
         let result = (|| {
             let owner = state.owner.as_mut().ok_or("MVM retained owner missing")?;
             self.source.invoke(|| Ok(()))?;
+            owner.set_user_power_save(self.power_save.load(Ordering::Acquire));
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false));

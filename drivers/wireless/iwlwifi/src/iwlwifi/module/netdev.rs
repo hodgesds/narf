@@ -848,6 +848,9 @@ impl Radio {
             ))
             .map_err(|_| WirelessError::HardwareError)?;
         let bssid = request.bssid;
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
         match Connection::associate_links_in_domain(
             &mut state.hardware,
             self.mac,
@@ -994,6 +997,9 @@ impl Radio {
             step.lost = self.stop_locked(state).await;
             return step;
         }
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
         if let Some(connection) = state.connection.as_mut() {
             connection.set_station_power(self.power_save.load(Ordering::Acquire), None);
         }

@@ -253,6 +253,20 @@ impl Owner {
         body: &[u8],
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<Vec<u8>, &'static str> {
+        self.qualified_versioned_command(group, id, body, 0, policy)
+            .await
+    }
+
+    /// As [`Self::qualified_link_command`] with an explicit command-ID
+    /// version (`iwl_cmd_id(RLC_CONFIG_CMD, DATA_PATH_GROUP, 2)`).
+    pub(super) async fn qualified_versioned_command(
+        &mut self,
+        group: u8,
+        id: u8,
+        body: &[u8],
+        version: u8,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<Vec<u8>, &'static str> {
         let power = self
             .power
             .prepared
@@ -260,7 +274,7 @@ impl Owner {
             .ok_or("missing retained MVM link qualification")?;
         let mut future = pin!(self
             .hardware
-            .command_with_header_version(group, id, body, 0));
+            .command_with_header_version(group, id, body, version));
         poll_fn(|cx| {
             let result = policy().and_then(|domain| power.check_applied(&domain));
             if let Err(error) = result {

@@ -20,6 +20,12 @@ pub(super) struct PowerSave {
     legacy_stats_version: Option<u8>,
     /// An `ieee80211_cqm_rssi_notify` event awaiting delivery.
     cqm_event: Option<(bool, i32)>,
+    /// mac80211 SMPS toward the AP (smps.rs), the RLC chain info firmware
+    /// last accepted, and an SM Power Save action already queued on the
+    /// ordered action transmitter.
+    smps: Option<super::super::smps::Smps>,
+    rlc: u32,
+    action_queued: bool,
 }
 
 impl Owner {
@@ -68,12 +74,59 @@ impl Owner {
                 .version(0, ps::STATISTICS_NOTIFICATION)
                 .map(|v| v.1)
         };
+        let mut smps = self.association_smps();
+        let rlc = smps
+            .as_ref()
+            .map_or(0, super::super::smps::Smps::rx_chain_info);
+        if let Some(smps) = smps.as_mut() {
+            use super::super::smps::ConnMode;
+            let negotiated = self.power.phy.negotiated.as_ref();
+            let mode = match negotiated {
+                Some(profile) if profile.he.is_some() => ConnMode::He,
+                Some(profile) if profile.vht => ConnMode::Vht,
+                Some(_) => ConnMode::Ht,
+                None => ConnMode::Legacy,
+            };
+            let rx = self
+                .nvm
+                .as_ref()
+                .map_or(1, |nvm| nvm.rx_chains.count_ones() as u8);
+            smps.associate(
+                mode >= ConnMode::Ht,
+                super::super::smps::needed_rx_chains(&beacon.information_elements, mode, rx),
+            );
+        }
         Some(Box::new(PowerSave {
             station,
             rate_version: ps::rx_rate_version(&self.hardware),
             legacy_stats_version,
             cqm_event: None,
+            smps,
+            rlc,
+            action_queued: false,
         }))
+    }
+
+    /// The SMPS owner for the next association (smps.rs): mvm with RLC v2
+    /// and the current `sdata->u.mgd.powersave`.
+    pub(super) fn association_smps(&self) -> Option<super::super::smps::Smps> {
+        let rx_chains = self.nvm.as_ref()?.rx_chains;
+        if !super::super::smps::mvm_feature(self.hardware.version(5, 8).map(|v| v.0))
+            || rx_chains == 0
+        {
+            return None;
+        }
+        Some(super::super::smps::Smps::new(
+            true,
+            rx_chains,
+            ps::POWER_SCHEME,
+            self.hardware.user_power_save(),
+        ))
+    }
+
+    /// `ieee80211_set_power_mgmt` before any association exists.
+    pub(in crate::iwlwifi) fn set_user_power_save(&mut self, enabled: bool) {
+        self.hardware.set_user_power_save(enabled);
     }
 
     fn power_save_owner(&mut self) -> Option<(&mut PowerSave, bool)> {
@@ -90,7 +143,11 @@ impl Owner {
             ps.station.set_user_ps(enabled);
             ps.station.set_authorized(port);
             ps.station.set_cqm(cqm);
+            if let Some(smps) = ps.smps.as_mut() {
+                smps.set_powersave(enabled);
+            }
         }
+        self.hardware.set_user_power_save(enabled);
     }
 
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
@@ -139,7 +196,13 @@ impl Owner {
             .as_ref()
             .and_then(|p| p.mlme.data.as_ref())
             .and_then(|data| data.ps.as_ref())
-            .is_some_and(|ps| ps.station.pending())
+            .is_some_and(|ps| {
+                ps.station.pending()
+                    || ps.action_queued
+                    || ps.smps.as_ref().is_some_and(|smps| {
+                        smps.action().is_some() || smps.rx_chain_info() != ps.rlc
+                    })
+            })
     }
 
     /// One beacon from the current AP: the first is BSS_CHANGED_BEACON_INFO.
@@ -161,12 +224,13 @@ impl Owner {
         &mut self,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
+        self.service_smps_action()?;
         loop {
             let Some(command) = self
                 .power_save_owner()
                 .and_then(|(owner, _)| owner.station.next())
             else {
-                return Ok(());
+                return self.service_smps_rlc(policy).await;
             };
             self.check_link_power(&policy()?)?;
             let receipt = self
@@ -177,5 +241,77 @@ impl Owner {
             }
             receipt?;
         }
+    }
+
+    /// ht.c `ieee80211_send_smps_action` through the ordered PHY action
+    /// transmitter; status.c applies the mode once that transmission
+    /// completed (a failed transmission fails the station).
+    fn service_smps_action(&mut self) -> Result<(), &'static str> {
+        let actions_empty = self.power.phy.actions.is_empty();
+        let local = self.mac.ok_or("MVM SMPS station MAC absent")?;
+        let Some(data) = self
+            .power
+            .prepared
+            .as_mut()
+            .and_then(|p| p.mlme.data.as_mut())
+        else {
+            return Ok(());
+        };
+        let peer = data.status.bssid;
+        let Some(owner) = data.ps.as_deref_mut() else {
+            return Ok(());
+        };
+        let Some(smps) = owner.smps.as_mut() else {
+            return Ok(());
+        };
+        if owner.action_queued {
+            if actions_empty {
+                owner.action_queued = false;
+                smps.action_complete(true);
+            }
+            return Ok(());
+        }
+        let Some(body) = smps.action() else {
+            return Ok(());
+        };
+        let frame = super::super::frame_api::management(0xd0, local, peer, data.sequence, &body);
+        data.sequence = data.sequence.wrapping_add(1) & 4095;
+        owner.action_queued = true;
+        self.power.phy.actions.push_back(frame);
+        Ok(())
+    }
+
+    /// chan.c `ieee80211_recalc_smps_chanctx` -> phy-ctxt.c
+    /// `iwl_mvm_phy_send_rlc` for the station PHY.
+    async fn service_smps_rlc(
+        &mut self,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<(), &'static str> {
+        let Some((owner, _)) = self.power_save_owner() else {
+            return Ok(());
+        };
+        if owner.action_queued {
+            return Ok(());
+        }
+        let Some(info) = owner
+            .smps
+            .as_ref()
+            .map(super::super::smps::Smps::rx_chain_info)
+            .filter(|info| *info != owner.rlc)
+        else {
+            return Ok(());
+        };
+        self.check_link_power(&policy()?)?;
+        let body = super::super::smps::rlc_command(0, info);
+        let receipt = self
+            .qualified_versioned_command(5, 8, &body, 2, policy)
+            .await?;
+        if !receipt.is_empty() {
+            return Err("MVM station RLC receipt payload unexpected");
+        }
+        if let Some((owner, _)) = self.power_save_owner() {
+            owner.rlc = info;
+        }
+        Ok(())
     }
 }
