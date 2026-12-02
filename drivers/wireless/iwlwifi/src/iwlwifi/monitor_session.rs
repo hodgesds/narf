@@ -32,6 +32,8 @@ pub(super) struct Host {
     /// generation (`inject_generation`), drained by the pump.
     inject: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     inject_generation: AtomicU64,
+    /// MU-MIMO air-sniffer groups (monitor_mu.rs).
+    pub mu: IrqSafeSpinLock<super::monitor_mu::Follow>,
 }
 
 /// Injected frames buffered between the netdev hook and the pump (the
@@ -52,6 +54,7 @@ impl Host {
             held: AtomicBool::new(false),
             inject: IrqSafeSpinLock::new(VecDeque::new()),
             inject_generation: AtomicU64::new(0),
+            mu: IrqSafeSpinLock::new(super::monitor_mu::Follow::default()),
         }
     }
 

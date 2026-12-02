@@ -2967,8 +2967,33 @@ fn interface_handle(
                 }
                 iface.validate_monitor_flags(flags).map_err(mlme_errno)?;
             }
+            // nl80211_parse_mon_options: NL80211_ATTR_MU_MIMO_GROUP_DATA
+            // (NLA_EXACT_LEN 24) and _FOLLOW_MAC_ADDR (NLA_EXACT_LEN 6).
+            let groups = attr(&attrs, 231)
+                .map(|raw| <[u8; 24]>::try_from(raw).map_err(|_| EINVAL))
+                .transpose()?;
+            let follow = attr(&attrs, 232)
+                .map(|raw| <[u8; 6]>::try_from(raw).map_err(|_| EINVAL))
+                .transpose()?;
+            if groups.is_some() || follow.is_some() {
+                if new != MONITOR {
+                    return Err(EINVAL);
+                }
+                if !iface.supports_mu_mimo_air_sniffer() {
+                    return Err(EOPNOTSUPP);
+                }
+            }
+            // Bits 0 and 63 are reserved (cfg80211 tests byte 23 bit 7).
+            if groups.is_some_and(|g| g[0] & 1 != 0 || g[23] & 0x80 != 0) {
+                return Err(EINVAL);
+            }
             if new != current {
                 iface.set_iftype(new).map_err(mlme_errno)?;
+            }
+            if groups.is_some() || follow.is_some() {
+                iface
+                    .set_monitor_mu_mimo(groups, follow)
+                    .map_err(mlme_errno)?;
             }
             if let Some(enabled) = four_addr {
                 // A supported station owns the retained state. A clear on a

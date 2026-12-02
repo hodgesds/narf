@@ -1019,6 +1019,24 @@ pub trait WirelessNetIface: Interface {
         Err(WirelessError::NotSupported)
     }
 
+    /// `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`: a monitor netdev follows
+    /// VHT MU-MIMO groups (`NL80211_ATTR_MU_MIMO_GROUP_DATA` /
+    /// `NL80211_ATTR_MU_MIMO_FOLLOW_MAC_ADDR`).
+    fn supports_mu_mimo_air_sniffer(&self) -> bool {
+        false
+    }
+
+    /// Apply MU-MIMO monitor options already validated as cfg80211
+    /// `nl80211_parse_mon_options` does (`ieee80211_set_mu_mimo_follow`):
+    /// 8 membership + 16 user-position octets, and/or a follow address.
+    fn set_monitor_mu_mimo(
+        &self,
+        _groups: Option<[u8; 24]>,
+        _follow: Option<[u8; 6]>,
+    ) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
     /// Configure a receive-only monitor channel while administratively down.
     /// Existing interface-control authority gates the caller. The driver
     /// retains the selection; admin-UP starts native capture asynchronously.

@@ -6715,6 +6715,36 @@ TIME_SYNC_CONFIG_CMD and the 802.11v TM/FTM timestamp notifications
 module (`iwlwifi.ko`) registers no clock. Tests (unexecuted):
 `drivers/wireless/iwlwifi/ptp`.
 
+### 3.117 MU-MIMO air sniffer (B1; Gen2 and Gen3 monitor, implementation, validation pending)
+
+Linux: mvm/mac80211.c and mld/mac80211.c set
+`NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`. mvm does so for every
+`vht_mu_mimo_supported` RF, which in 7.3 includes hr (AX200/AX201) and gf
+(AX210/AX211/AX411); mld does so unconditionally (Bz/Sc). On
+BSS_CHANGED_MU_GROUPS for a monitor vif the drivers send
+UPDATE_MU_GROUPS_CMD (DATA_PATH_GROUP 0x1, `iwl_mu_group_mgmt_cmd`, VER_1:
+reserved, membership_status[2], user_position[4]) via
+`iwl_mvm_update_mu_groups` / `iwl_mld_update_mu_groups`. mac80211's rules
+come from cfg.c `ieee80211_set_mu_mimo_follow`, rx.c
+`ieee80211_handle_mu_mimo_mon` and vht.c `ieee80211_process_mu_groups`.
+
+Every monitor-capable netdev advertises the ext feature. SET_INTERFACE
+MU_MIMO_GROUP_DATA programs explicit groups and clears following; a group
+set with empty membership leaves the vif no longer the MU-MIMO owner.
+MU_MIMO_FOLLOW_MAC_ADDR clears membership until a VHT Group ID Management
+action frame (category 21, action 1) to that address is captured, then
+adopts its membership/position (`monitor_mu.rs`). A changed owned set is
+sent on the ordered control slot while the listener runs, and again for
+each new listener. Validation is `nl80211_parse_mon_options`: exact
+24/6-octet lengths, MONITOR type, ext feature, and reserved bits (byte 0
+bit 0, byte 23 bit 7).
+
+Not covered: MU-MIMO group notifications from firmware in station mode
+(`iwl_mvm_mu_mimo_grp_notif`; NARF advertises no VHT MU beamformee, B32).
+Tests (unexecuted): `drivers/wireless/iwlwifi/monitor`
+smoke_iwl_monitor_mu_groups_configure / _follow_frame; `wireless/nl80211`
+monitor control case extended.
+
 ### 3.121 Gen2 ARP and IPv6 NS offload in D3 (B25)
 
 **Linux source.** `mvm/offloading.c::iwl_mvm_send_proto_offload`

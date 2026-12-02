@@ -1556,6 +1556,9 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
     if iface.supports_scan_dwell() {
         bits.push(5); // SET_SCAN_DWELL
     }
+    if iface.supports_mu_mimo_air_sniffer() {
+        bits.push(2); // MU_MIMO_AIR_SNIFFER
+    }
     if iface.supports_scan_random_sn() {
         bits.push(29); // SCAN_RANDOM_SN
     }

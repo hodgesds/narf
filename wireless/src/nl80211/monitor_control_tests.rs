@@ -141,6 +141,34 @@ fn check() -> Result<(), &'static str> {
     if send(2, &with_ifindex(index, &[(159, &3u32.to_ne_bytes())])) != EINVAL {
         return Err("monitor center/width without primary frequency accepted");
     }
+    // nl80211_parse_mon_options: MU-MIMO options need the ext feature,
+    // exact lengths and a monitor type.
+    let groups = [0u8; 24];
+    if send(
+        6,
+        &with_ifindex(index, &[(5, &6u32.to_ne_bytes()), (231, &groups)]),
+    ) != EOPNOTSUPP
+    {
+        return Err("MU-MIMO groups accepted without MU_MIMO_AIR_SNIFFER");
+    }
+    if send(
+        6,
+        &with_ifindex(index, &[(5, &6u32.to_ne_bytes()), (231, &groups[..23])]),
+    ) != EINVAL
+    {
+        return Err("short MU-MIMO group data accepted");
+    }
+    if send(
+        6,
+        &with_ifindex(
+            index,
+            &[(5, &2u32.to_ne_bytes()), (232, &[2, 0, 0, 0, 0, 1])],
+        ),
+    ) != EINVAL
+        || monitor.current_iftype() != 6
+    {
+        return Err("MU-MIMO follow address accepted for a station");
+    }
     monitor.mode.store(2, Ordering::Release);
     if send(2, &channel) != EOPNOTSUPP {
         return Err("station accepted monitor channel control");

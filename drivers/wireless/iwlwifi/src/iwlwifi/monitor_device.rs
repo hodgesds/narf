@@ -182,11 +182,35 @@ impl Device {
         let injecting = session.injector.is_some();
         state.monitor = Some(Box::new(session));
         *self.monitor.token.lock() = Some(token);
+        // BSS_CHANGED_MU_GROUPS for the new listener.
+        self.monitor.mu.lock().resend();
         if injecting {
             if let Some(cookie) = self.monitor.open_injection() {
                 narf_net::iface::enable_monitor_tx(token, cookie, monitor_inject);
             }
         }
+    }
+
+    /// `iwl_mld_update_mu_groups` / `iwl_mvm_update_mu_groups` on the
+    /// ordered control slot.
+    fn send_mu_groups(self: &Arc<Self>) {
+        let Some(mut slot) = self.control.try_lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let Some(body) = self.monitor.mu.lock().take() else {
+            return;
+        };
+        let device = self.clone();
+        *slot = Some(Work::new(async move {
+            let mut state = device.state.lock().await;
+            if state.monitor.is_some() {
+                use super::super::monitor_mu::{COMMAND, GROUP};
+                let _ = state.hardware.command(GROUP, COMMAND, &body).await;
+            }
+        }));
     }
 
     fn start_monitor_control(self: &Arc<Self>, start: bool) {
@@ -261,6 +285,11 @@ impl Device {
             let Some(packet) = hardware.notifications.pop_front() else {
                 break;
             };
+            if (packet.header.group_id, packet.header.cmd) == (0, 0xc1) {
+                if let Some(mpdu) = hardware.ap_mpdu(&packet.payload) {
+                    self.monitor.mu.lock().on_frame(mpdu.frame);
+                }
+            }
             let frame = match (packet.header.group_id, packet.header.cmd) {
                 (0, 0xc1) => session
                     .capture
@@ -279,6 +308,9 @@ impl Device {
             self.monitor.refused.store(true, Ordering::Release);
             self.start_monitor_control(false);
             return;
+        }
+        if self.monitor.mu.lock().pending() {
+            self.send_mu_groups();
         }
         let token = *self.monitor.token.lock();
         if let Some(token) = token {

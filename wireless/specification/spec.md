@@ -1391,6 +1391,14 @@ Mapping a legacy rate onto the band's bitrates, the retry cap and every
 emission/regulatory decision stay with the driver; parsing grants no RF
 authority.
 
+**MU-MIMO air sniffer.** `supports_mu_mimo_air_sniffer()` advertises
+`NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER` (bit 2). SET_INTERFACE validates
+`NL80211_ATTR_MU_MIMO_GROUP_DATA` (exactly 24 octets, reserved bits 0 and
+63 clear as cfg80211 tests them) and `_FOLLOW_MAC_ADDR` (6 octets) as
+`nl80211_parse_mon_options` does. Both need the MONITOR type (-EINVAL) and
+the feature (-EOPNOTSUPP); they are applied after the type change through
+`set_monitor_mu_mimo(groups, follow)`.
+
 **IBSS (ad-hoc).** `WirelessModes::ADHOC` advertises
 `NL80211_IFTYPE_ADHOC`; `supports_ibss()` adds `JOIN_IBSS`/`LEAVE_IBSS`
 (43/44) to the supported commands, and `SET_INTERFACE` reaches

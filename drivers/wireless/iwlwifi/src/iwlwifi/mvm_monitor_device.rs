@@ -236,6 +236,8 @@ impl Device {
             injector,
         }));
         *self.monitor.token.lock() = Some(token);
+        // BSS_CHANGED_MU_GROUPS for the new listener.
+        self.monitor.mu.lock().resend();
         if injector.is_some() {
             if let Some(cookie) = self.monitor.open_injection() {
                 INJECTING.lock().push((cookie, self.me.clone()));
@@ -254,6 +256,31 @@ impl Device {
         let request = owner.monitor_power_request().ok()?;
         let asset = (self.environment.ap_power)(&request).ok()?;
         Some(TxPowerSource::Signed(asset, request.binding))
+    }
+
+    /// `iwl_mvm_update_mu_groups` on the ordered control slot.
+    fn send_mu_groups(&self) {
+        let Some(mut slot) = self.control.try_lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let Some(device) = self.me.upgrade() else {
+            return;
+        };
+        let Some(body) = self.monitor.mu.lock().take() else {
+            return;
+        };
+        *slot = Some(Work::new(async move {
+            let mut state = device.state.lock().await;
+            if state.monitor.is_some() {
+                if let Some(owner) = state.owner.as_mut() {
+                    use super::super::monitor_mu::{COMMAND, GROUP};
+                    let _ = owner.ap_hardware().command(GROUP, COMMAND, &body).await;
+                }
+            }
+        }));
     }
 
     fn start_monitor_control(&self, start: bool) {
@@ -371,6 +398,11 @@ impl Device {
             let Some(packet) = hw.notifications.pop_front() else {
                 break;
             };
+            if (packet.header.group_id, packet.header.cmd) == (0, 0xc1) {
+                if let Some(mpdu) = hw.ap_mpdu(&packet.payload) {
+                    self.monitor.mu.lock().on_frame(mpdu.frame);
+                }
+            }
             let frame = match (packet.header.group_id, packet.header.cmd) {
                 (0, 0xc1) => session
                     .capture
@@ -387,6 +419,9 @@ impl Device {
             self.monitor.refused.store(true, Ordering::Release);
             self.start_monitor_control(false);
             return;
+        }
+        if self.monitor.mu.lock().pending() {
+            self.send_mu_groups();
         }
         let token = *self.monitor.token.lock();
         if let Some(token) = token {

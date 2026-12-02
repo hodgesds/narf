@@ -1730,6 +1730,22 @@ impl WirelessNetIface for Device {
     fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
         self.monitor_validate_flags(flags)
     }
+    fn supports_mu_mimo_air_sniffer(&self) -> bool {
+        // mld sets MU_MIMO_AIR_SNIFFER unconditionally; mvm for every
+        // vht_mu_mimo_supported RF (hr, gf), i.e. each NARF family.
+        self.monitor.capable
+    }
+    fn set_monitor_mu_mimo(
+        &self,
+        groups: Option<[u8; 24]>,
+        follow: Option<[u8; 6]>,
+    ) -> Result<(), WirelessError> {
+        if !self.monitor.capable || self.current_iftype() != super::monitor_wire::IFTYPE {
+            return Err(WirelessError::NotSupported);
+        }
+        self.monitor.mu.lock().configure(groups, follow);
+        Ok(())
+    }
     fn set_monitor_channel(
         &self,
         channel: narf_wireless::monitor::Channel,
