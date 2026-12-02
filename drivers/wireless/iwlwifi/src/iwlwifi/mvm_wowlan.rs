@@ -190,7 +190,7 @@ impl Owner {
         self.hardware
             .command(0, d3::D3_CONFIG_CMD, &d3::d3_config())
             .await?;
-        self.hardware.d3_suspend().await
+        crate::future_heap::build(|| self.hardware.d3_suspend()).await
     }
 
     /// `__iwl_mvm_resume` (notification-based, unified image, 22000 with
@@ -223,7 +223,7 @@ impl Owner {
         if !self.hardware.is_in_d3() {
             return Err("MVM WoWLAN resume without D3");
         }
-        self.hardware.d3_resume().await?;
+        crate::future_heap::build(|| self.hardware.d3_resume()).await?;
         // `iwl_mvm_resume_firmware`: 22000 with D0I3_END_FIRST triggers the
         // resume flow with D0I3_END_CMD before the D3 notifications.
         self.hardware.command(0, d3::D0I3_END_CMD, &[]).await?;

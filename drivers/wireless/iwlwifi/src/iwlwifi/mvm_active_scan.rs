@@ -91,7 +91,8 @@ impl Owner {
         }
         let version = self.validate_scan_profile()?;
         let local = self.mac.ok_or("MVM active scan lacks MAC")?;
-        let prepared = power::prepare_for(source, local, channels[0], Emission::ActiveScan)?;
+        // Boxed out of line: a 3.9 KiB power owner (build/frame-budget.txt).
+        let prepared = power::parse_retained(source, local, channels[0], Emission::ActiveScan)?;
         let initial = self.active_scan_mask(channels, &domain)?;
         let fence = prepared.scan_fence(channels, &initial, &domain)?;
         // Validate caller SSIDs before any native preparation command.

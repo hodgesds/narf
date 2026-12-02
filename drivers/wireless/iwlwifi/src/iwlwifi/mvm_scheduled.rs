@@ -183,8 +183,10 @@ impl Owner {
             phy,
             &request,
         )?;
+        // Boxed out of line: the 3.9 KiB power owner would otherwise sit
+        // in every scheduled/net-detect poll frame (build/frame-budget.txt).
         let prepared = match source {
-            Some(source) => Some(power::prepare_for(
+            Some(source) => Some(power::parse_retained(
                 source,
                 local,
                 channels[0],
