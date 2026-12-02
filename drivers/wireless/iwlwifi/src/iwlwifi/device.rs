@@ -698,6 +698,23 @@ impl Device {
         }));
     }
 
+    /// Runtime thermal commands (cooling-state cTDP, host TX backoff) on
+    /// the ordered control slot (thermal.rs).
+    fn start_thermal(self: &Arc<Self>) {
+        let Some(mut slot) = self.control.try_lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let device = self.clone();
+        *slot = Some(Work::new(async move {
+            let mut state = device.state.lock().await;
+            if state.hardware.service_thermal().await.is_err() {
+                state.hardware.fail();
+            }
+        }));
+    }
     fn healthy_close_pending(&self, state: &State) -> bool {
         self.closing.load(Ordering::Acquire)
             && !self.quarantined.load(Ordering::Acquire)
@@ -938,6 +955,8 @@ impl Device {
         let Some(mut state) = self.state.try_lock() else {
             return outcome;
         };
+        // CT-kill / RF-kill reach cfg80211 even while the device is down.
+        state.hardware.report_radio_kill(self.wiphy_id());
         if source_lost
             || ap_lost
             || policy_lost
@@ -972,6 +991,7 @@ impl Device {
         }
         let ap_data = state.ap.as_ref().map(|ap| ap.data_publication());
         if state.hardware.poll().is_err() {
+            state.hardware.report_radio_kill(self.wiphy_id());
             self.start_repair(&mut state);
             return outcome;
         }
@@ -1117,8 +1137,10 @@ impl Device {
         state
             .hardware
             .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        let thermal_smps = state.hardware.thermal_smps();
         if let Some(connection) = state.connection.as_mut() {
             connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
+            connection.set_thermal_smps(thermal_smps);
         }
         let maintenance = !state.needs_reset
             && !state.hardware.is_failed()
@@ -1128,6 +1150,9 @@ impl Device {
                         || connection.maintenance_pending()
                         || connection.external() && self.external.pending())
             });
+        if !maintenance && state.hardware.thermal_pending() {
+            self.start_thermal();
+        }
         if maintenance {
             self.start_control(&mut state);
         } else if !self.link_up() {

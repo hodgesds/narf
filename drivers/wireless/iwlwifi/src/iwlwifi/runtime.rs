@@ -677,6 +677,8 @@ pub struct Hardware {
     /// Capability/API maps and ucode version for BIOS platform commands.
     platform_facts: super::firmware_api::PlatformFacts,
     platform_power: platform_power::State,
+    /// Thermal management and hardware-kill reporting (thermal.rs).
+    thermal: Option<alloc::boxed::Box<thermal_owner::Thermal>>,
     shared_memory: smem::State,
     armed: bool,
     failed: bool,
@@ -827,6 +829,7 @@ impl Hardware {
                 parsed.header.version,
             ),
             platform_power: platform_power::State::default(),
+            thermal: None,
             shared_memory: smem::State::new(parsed),
             armed: false,
             failed: false,
@@ -1413,6 +1416,9 @@ impl Hardware {
                 }
                 self.responses.push_back(packet);
             } else {
+                if self.thermal_notification(&packet)? {
+                    continue;
+                }
                 if self.notifications.len() == 256 {
                     return Err("native Intel notification ownership overflow");
                 }
@@ -2436,6 +2442,9 @@ pub(super) mod source;
 #[cfg(feature = "module")]
 #[path = "module/source.rs"]
 pub(super) mod source;
+
+#[path = "runtime_thermal.rs"]
+mod thermal_owner;
 
 #[cfg(feature = "builtin")]
 #[path = "runtime_mld_power.rs"]

@@ -164,6 +164,9 @@ impl Owner {
         // Context-v1 owns fallback0. Additional physical RFH rings/RSS
         // require their exact reported v1 contracts and retained receipts.
         self.hardware.prepare_receive_queues().await?;
+        // mvm/fw.c iwl_mvm_up: temperature thresholds (or the minimal TX
+        // backoff) and cTDP START before device power (thermal.rs).
+        self.hardware.thermal_boot().await?;
         // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT), with
         // ECKV's DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK from the BIOS read.
         self.hardware

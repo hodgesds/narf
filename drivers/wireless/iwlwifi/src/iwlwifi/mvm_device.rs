@@ -148,6 +148,8 @@ enum Operation {
     /// D3 exit and wake-reason query (`__iwl_mvm_resume`).
     WowlanResume,
     QuerySharedMemory,
+    /// Runtime thermal commands: cooling-state cTDP, host TX backoff.
+    Thermal,
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -615,6 +617,8 @@ impl Device {
             ) && phase != Phase::Configured)
                 || (matches!(operation, Operation::Maintain | Operation::Transmit)
                     && phase != Phase::DataPrepared)
+                || (matches!(operation, Operation::Thermal)
+                    && !matches!(phase, Phase::Configured | Phase::DataPrepared))
                 || (recovering && !owner.station_failed())
                 || (suspending && phase != Phase::Configured && !owner.station_failed())
                 || ((wowlan_suspending || wowlan_resuming) && phase != Phase::DataPrepared)
@@ -639,7 +643,10 @@ impl Device {
             }
             _ => None,
         };
-        let reading_geometry = matches!(operation, Operation::QuerySharedMemory);
+        // Neither reads emission policy: geometry and thermal commands
+        // radiate nothing.
+        let reading_geometry =
+            matches!(operation, Operation::QuerySharedMemory | Operation::Thermal);
         let port_commit = matches!(operation, Operation::Join(_) | Operation::Maintain);
         let channels = match &operation {
             Operation::Scan(channels, _, _) => channels.clone(),
@@ -1028,6 +1035,10 @@ impl Device {
                 .await?;
                 Ok(Outcome::Joined(request.bssid))
             }
+            Operation::Thermal => {
+                owner.service_thermal().await?;
+                Ok(Outcome::Done)
+            }
             Operation::Maintain => {
                 crate::future_heap::build(|| {
                     owner.station_security(
@@ -1200,6 +1211,12 @@ impl Device {
         if root_pending || p2p_busy {
             return Vec::new();
         }
+        // CT-kill / RF-kill reach cfg80211 even while the station is down.
+        if let Some(mut state) = self.state.try_lock() {
+            if let Some(owner) = state.owner.as_mut() {
+                owner.report_radio_kill(self.wiphy_id());
+            }
+        }
         // Firmware owns the device in D3; the transport is not touched
         // until the resume conversation (`IWL_MVM_STATUS_IN_D3`).
         if self.terminal.load(Ordering::Acquire) || self.wowlan_d3.load(Ordering::Acquire) {
@@ -1253,6 +1270,7 @@ impl Device {
                 }
             }
             owner.station_set_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
+            owner.station_thermal_smps();
             // mvm/rx.c iwl_mvm_update_link_sig -> ieee80211_cqm_rssi_notify.
             if let Some((high, level)) = owner.station_take_cqm_rssi() {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
@@ -1324,6 +1342,10 @@ impl Device {
                 control,
             ))
         })();
+        let thermal = state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.thermal_pending());
         match result {
             Ok((output, maintenance, transmit, control)) => {
                 drop(state);
@@ -1346,6 +1368,8 @@ impl Device {
                     let _ = self.begin(Operation::Maintain);
                 } else if transmit {
                     let _ = self.begin(Operation::Transmit);
+                } else if thermal {
+                    let _ = self.begin(Operation::Thermal);
                 }
                 output
             }
@@ -1357,7 +1381,9 @@ impl Device {
                     let _ = self.begin(Operation::Close);
                     return Vec::new();
                 }
-                state.owner.as_mut().unwrap().station_fail();
+                let owner = state.owner.as_mut().unwrap();
+                owner.report_radio_kill(self.wiphy_id());
+                owner.station_fail();
                 drop(state);
                 self.down(true);
                 Vec::new()

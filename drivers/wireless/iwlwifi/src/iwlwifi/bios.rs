@@ -577,6 +577,14 @@ pub(super) fn geo_support(ucode_version: u32) -> bool {
     matches!(ucode_version & 0xff, 17 | 29 | 38..=0xff)
 }
 
+/// `iwl_bios_get_pwr_limit` alone, as the thermal owner reads it for the
+/// cTDP budget (`iwl_m{vm,ld}_ctdp_get_max_budget`).
+pub(super) fn pwr_limit(platform: &mut impl Platform) -> u64 {
+    let mut reader = Reader { platform, lock: 0 };
+    reader.glai();
+    reader.splc()
+}
+
 /// Read every table in the op-mode's Linux order.
 pub(super) fn acquire(platform: &mut impl Platform, profile: Profile) -> Inputs {
     let mut reader = Reader { platform, lock: 0 };

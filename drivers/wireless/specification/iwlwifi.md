@@ -70,7 +70,8 @@ validation. Reference: Linux
 After `INIT_COMPLETE` and NVM/antenna discovery, the live station runtime
 sends Linux's BT coexistence defaults (`BT_CONFIG` v6: network coexistence,
 MPLUT and high-band retention), the PCI-profile-specific
-`SOC_CONFIGURATION` v2, and `POWER_TABLE` v7 with device power save
+`SOC_CONFIGURATION` v2, the thermal init commands (§3.102), and
+`POWER_TABLE` v7 with device power save
 enabled under the default balanced power scheme (§3.90).
 Sc uses integrated-device flags, low-latency XTAL, a 12,000 µs stabilization
 latency and 2,500 µs LTR delay; the discrete BE200 configuration keeps the
@@ -5593,9 +5594,8 @@ in `smps.rs`, hooks in `connection_ps.rs` and `mvm_ps.rs`.
   from maintenance when the chain info changes.
 - **Requesters.** BT coex / thermal / P2P-protection / firmware-dual-chain
   requests aggregate STATIC > DYNAMIC > AUTOMATIC and are ignored with one
-  RX antenna; no requester is wired yet (BT coex B20 and thermal are lane
-  plat; the firmware `THERMAL_DUAL_CHAIN_REQUEST` notification and the P2P
-  client DYNAMIC request are not consumed).
+  RX antenna. Thermal and firmware dual-chain are wired (§3.102); BT coex
+  (B20) and the P2P client DYNAMIC request are not.
 - **Not covered.** The Gen2 PHY command's own rxchain field is unchanged
   (Linux leaves it zero with RLC v2); P2P DEVICE/GO PHY RLC still uses the
   CAM diversity value (AP/GO keep full chains as Linux).
@@ -5726,6 +5726,71 @@ would keep in force. Making BIOS tables authoritative on Gen2 (Linux
 behaviour) requires retiring that gate for every Gen2 emission program and
 is flagged for user review. LED sync, UATS (AX210+ only) and RFI from
 `iwl_mvm_up` are outside this step.
+
+### 3.102 Thermal management: CT-kill, throttling, zone and cooling (B19)
+
+Linux mvm/tt.c (AX200/AX201/AX210), mld/thermal.c (Bz/Sc), fw/api/phy.h;
+code in `thermal.rs` (logic, layouts) and `runtime_thermal.rs` (transport
+owner), hooks in `mvm_boot.rs`, `mld_start.rs`, `device.rs` and
+`mvm_device.rs`.
+
+- **Gating.** Firmware thermal management is `iwl_mvm_is_tt_in_fw`
+  (capabilities 74 `CT_KILL_BY_FW` and 75 `TEMP_THS_REPORT_SUPPORT`) on mvm
+  and always on mld. cTDP is capability 76 on mvm, always on mld. The phy
+  commands are sent only at version 1 or unversioned; Linux sends any
+  version.
+- **Init.** After SoC configuration (Gen2: after the receive queues,
+  before device power, as `iwl_mvm_up` orders it): the empty 20-byte
+  `TEMP_REPORTING_THRESHOLDS_CMD` (4,0x04), which hands CT-kill and TX
+  backoff to firmware. Without firmware thermal management, mvm instead
+  sends the minimal `REPLY_THERMAL_MNG_BACKOFF` (0x7e, value 0: these
+  families have no `pwr_tx_backoffs`). Then `CTDP_CONFIG_CMD` (4,0x03)
+  START with the current cooling state's budget.
+- **Budget.** The maximum depends on the RF type (`CSR_HW_RF_ID`): mvm
+  JF 2000 and HR 2400 mW; GF 2880 (CDB 5200); FM 3450; otherwise 5550 (mld
+  has no JF/HR case). The BIOS SPLC limit replaces it when it lies in
+  [150, default] and is not 0xffff/0xffffffff. Gen2 takes it from the
+  §3.101 acquisition and Gen3 from a direct SPLC read. Twenty states scale
+  linearly down to 150 mW.
+- **Notifications** are consumed on the receive path. `CT_KILL_NOTIFICATION`
+  (4,0xFE) enters CT-kill. The transport stops as a failure would, and the
+  device step reports the hardware block
+  (`narf_wireless::rfkill::set_hw_blocked`, `iwl_m{vm,ld}_set_ctkill`), so
+  cfg80211 shuts the interfaces down and refuses UP/scan/connect. After
+  5 s the block clears and nothing restarts until the next operation.
+  `DTS_MEASUREMENT_NOTIF_WIDE` (4,0xFF; mvm also the legacy 0xDD) is
+  ignored by mvm during CT-kill. With firmware thermal management it only
+  records the temperature. Without it, mvm runs `iwl_mvm_tt_handler` with
+  the default parameters on each changed temperature: host CT-kill at
+  118 °C (exit at 96 °C ends further handling), dynamic SMPS at 114/110 °C,
+  and TX backoff steps 112..117 °C (200..10000), sent as
+  `REPLY_THERMAL_MNG_BACKOFF` on the ordered worker. TX protection is a
+  no-op under firmware rate scaling, as in Linux. mvm's
+  `THERMAL_DUAL_CHAIN_REQUEST` (5,0xF6) is ignored with RLC offload.
+- **SMPS.** The §3.92 owner gets `Requester::Thermal` (DYNAMIC while the
+  host handler throttles) and `Requester::Firmware` (STATIC while firmware
+  disables dual-chain on a 160 MHz HE link) on every worker step, Gen2 and
+  AX210.
+- **Zone and cooling device** (built in). The cooling device `iwlwifi`
+  (mvm only with cTDP) maps NARF's 0..255 level to the nearest of the 20
+  states. The ordered control slot sends the change as cTDP START (Gen3
+  `start_thermal`, Gen2 `Operation::Thermal`). Without running firmware the
+  change is dropped (Linux `-EIO`). The zone `iwlwifi_<n>` (mvm only with
+  firmware thermal management) has no trips, matching Linux's
+  `THERMAL_TEMP_INVALID` trips: it never crosses a band. It records every
+  firmware-reported temperature (DTS, CT-kill); Linux reads
+  `CMD_DTS_MEASUREMENT_TRIGGER_WIDE` on demand. The cooling device is
+  unregistered when the transport is dropped.
+- **Not covered.** NARF zones have no writable trips, so
+  TEMP_REPORTING_THRESHOLDS stays empty, and they cannot be unregistered.
+  NARF's governor drives every registered cooling device on any zone's band
+  crossing; Linux binds the iwlwifi device only to zones that list it.
+  Without firmware thermal management, Linux restarts firmware to measure
+  before leaving CT-kill (`check_exit_ctkill`); NARF leaves after the
+  duration, and the next boot's DTS notifications re-enter it if still hot.
+  No on-demand DTS measurement or debugfs temperature test mode. In the
+  iwlwifi.ko module: init commands and notification intake only, with no
+  rfkill report (no KABI), zone, cooling device or runtime commands.
 
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 

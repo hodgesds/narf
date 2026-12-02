@@ -570,6 +570,14 @@ impl Actor {
                     }
                     vec![]
                 }
+                (1, 0x7e) => {
+                    // thermal.rs: host thermal management's minimal TX
+                    // backoff (no CT_KILL_BY_FW/TEMP_THS_REPORT capability).
+                    if b != [0; 4] {
+                        return Err("MVM configure thermal TX backoff");
+                    }
+                    vec![]
+                }
                 (1, 0x77) => {
                     // mvm/power.c iwl_mvm_power_update_device under BPS.
                     if b != [1, 0, 0, 0] {

@@ -868,6 +868,15 @@ impl Wire {
                 "Sc scan chain defaults",
             )?,
             (1, 0x77) => require(body == [1, 0, 0, 0], "Sc device power-save defaults")?,
+            // thermal.rs: mld (and API89 mvm with firmware thermal
+            // management) sends the empty temperature thresholds and cTDP
+            // START; API89 without it the minimal TX backoff.
+            (4, 4) => require(body == [0; 20], "thermal report thresholds")?,
+            (4, 3) => require(
+                body.len() == 12 && word(body, 0) == 1 && word(body, 8) == 0,
+                "thermal cTDP start",
+            )?,
+            (1, 0x7e) => require(body == [0; 4], "thermal minimal TX backoff")?,
             // ps.rs: station MAC power and beacon filter once the port opens.
             (1, 0xa9) => require(
                 matches!(body.len(), 20 | 40) && body[4] & 1 == 1,

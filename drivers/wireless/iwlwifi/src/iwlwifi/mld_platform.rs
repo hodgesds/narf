@@ -110,6 +110,15 @@ pub(super) fn read_for(
     input
 }
 
+/// `iwl_bios_get_pwr_limit` at the exact endpoint (0 when unavailable,
+/// as Linux initializes `dflt_pwr_limit`).
+pub(super) fn pwr_limit_for(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -> u64 {
+    let mut platform = Native {
+        metadata: PciMetadata::discover(pci, device).map_err(error),
+    };
+    bios::pwr_limit(&mut platform)
+}
+
 /// The MLD (Bz/Sc) profile with Linux's WGDS read (the existing fixture
 /// entry point).
 pub(super) fn read(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -> Inputs {

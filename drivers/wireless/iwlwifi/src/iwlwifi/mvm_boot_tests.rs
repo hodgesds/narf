@@ -89,6 +89,9 @@ fn smoke_iwl_mvm_boot_defaults_native_command_receipts() -> TestResult {
             (0x98, 1, vec![]),
             (0x9b, 1, vec![]),
             (1, 2, vec![]),
+            // thermal.rs: no CT_KILL_BY_FW/TEMP_THS_REPORT capability, so
+            // iwl_mvm_up sends the minimal REPLY_THERMAL_MNG_BACKOFF.
+            (0x7e, 1, vec![]),
             (0x77, 1, vec![]),
         ]
         .into_iter()

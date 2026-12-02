@@ -366,6 +366,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         bios_versions: Vec::new(),
         platform_facts: Default::default(),
         platform_power: platform_power::State::default(),
+        thermal: None,
         shared_memory: smem::State::default(),
         armed: false,
         failed: false,
@@ -405,6 +406,7 @@ pub(in crate::iwlwifi) unsafe fn destroy(hardware: Hardware) {
         core::ptr::drop_in_place(&mut hardware.versions);
         core::ptr::drop_in_place(&mut hardware.bios_versions);
         core::ptr::drop_in_place(&mut hardware.platform_power);
+        core::ptr::drop_in_place(&mut hardware.thermal);
         core::ptr::drop_in_place(&mut hardware.shared_memory);
         core::ptr::drop_in_place(&mut hardware.receive_queues);
         core::ptr::drop_in_place(&mut hardware.ap_owner);

@@ -150,6 +150,41 @@ impl Owner {
         self.hardware.set_user_power_save(enabled);
     }
 
+    /// `wiphy_rfkill_set_hw_state` for a hardware-kill change (thermal.rs).
+    #[cfg(feature = "builtin")]
+    pub(in crate::iwlwifi) fn report_radio_kill(&mut self, wiphy: u64) {
+        self.hardware.report_radio_kill(wiphy);
+    }
+    pub(in crate::iwlwifi) fn thermal_pending(&self) -> bool {
+        self.hardware.thermal_pending()
+    }
+    pub(in crate::iwlwifi) async fn service_thermal(&mut self) -> Result<(), &'static str> {
+        self.hardware.service_thermal().await
+    }
+
+    /// The thermal SMPS requesters for the station link (thermal.rs):
+    /// mvm/tt.c `iwl_mvm_tt_smps_iterator` (`IWL_MVM_SMPS_REQ_TT`) and
+    /// mvm/ops.c `iwl_mvm_update_link_smps` (`IWL_MVM_SMPS_REQ_FW`, STATIC
+    /// only on a 160MHz HE link).
+    pub(in crate::iwlwifi) fn station_thermal_smps(&mut self) {
+        use super::super::smps::{Mode, Requester};
+        let (thermal, fw_static) = self.hardware.thermal_smps();
+        let features = self.power.phy.features;
+        let wide_he = features & super::power::feature::HE != 0
+            && features & super::power::feature::WIDTH_160 != 0;
+        if let Some(smps) = self.power_save_owner().and_then(|(ps, _)| ps.smps.as_mut()) {
+            smps.request(Requester::Thermal, thermal);
+            smps.request(
+                Requester::Firmware,
+                if fw_static && wide_he {
+                    Mode::Static
+                } else {
+                    Mode::Automatic
+                },
+            );
+        }
+    }
+
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
     pub(in crate::iwlwifi) fn station_take_cqm_rssi(&mut self) -> Option<(bool, i32)> {
         self.power_save_owner()?.0.cqm_event.take()

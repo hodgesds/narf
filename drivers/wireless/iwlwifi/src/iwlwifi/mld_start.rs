@@ -52,6 +52,9 @@ pub(super) async fn configure(
         .await?;
     hardware.command(1, 0x9b, &runtime.coexistence).await?;
     hardware.command(2, 1, &runtime.soc).await?;
+    // mld/fw.c iwl_mld_config_fw (temperature thresholds, cTDP) after SoC
+    // latency; mvm/fw.c iwl_mvm_up sends them before device power.
+    hardware.thermal_boot().await?;
     hardware.station_receive_chains(nvm.rx_chains).await?;
     hardware
         .command(1, 0xc, &station_api::scan_config(&nvm))

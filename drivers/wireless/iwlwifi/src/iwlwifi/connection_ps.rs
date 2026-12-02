@@ -164,6 +164,29 @@ impl Connection {
         }
     }
 
+    /// The thermal SMPS requesters (thermal.rs): mvm/tt.c
+    /// `iwl_mvm_tt_smps_iterator` (`IWL_MVM_SMPS_REQ_TT`) and mvm/ops.c
+    /// `iwl_mvm_update_link_smps` (`IWL_MVM_SMPS_REQ_FW`, STATIC only on a
+    /// 160MHz HE link). mld has no driver SMPS owner.
+    pub(in crate::iwlwifi) fn set_thermal_smps(
+        &mut self,
+        (thermal, fw_static): (super::super::smps::Mode, bool),
+    ) {
+        use super::super::smps::{Mode, Requester};
+        let wide_he = self.he.is_some() && self.phy.width == 3;
+        if let Some(smps) = self.ps.as_mut().and_then(|ps| ps.smps.as_mut()) {
+            smps.request(Requester::Thermal, thermal);
+            smps.request(
+                Requester::Firmware,
+                if fw_static && wide_he {
+                    Mode::Static
+                } else {
+                    Mode::Automatic
+                },
+            );
+        }
+    }
+
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
     /// The AP station moved to/from `IEEE80211_STA_AUTHORIZED` after
     /// association (external-supplicant SET_STATION, connection_external.rs).
