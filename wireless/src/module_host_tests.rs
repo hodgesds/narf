@@ -1632,3 +1632,100 @@ kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_station_extensions_follow_ext_flags
 );
+
+/// `ext::WOWLAN`: `wiphy->wowlan` comes from the module's report, SET_WOWLAN
+/// and SET_REKEY_OFFLOAD reach it as events, and a D3 rekey's replay
+/// counter needs the association.
+fn smoke_module_host_wowlan_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::WOWLAN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if shell.wowlan_support().is_some() || shell.set_wowlan(None) != Err(crate::EOPNOTSUPP) {
+        return TestResult::Fail("WoWLAN offered before the module's report");
+    }
+    let capability = wire::WowlanCapability {
+        support: crate::WowlanSupport {
+            disconnect: true,
+            magic_packet: true,
+            gtk_rekey: true,
+            max_patterns: 20,
+            min_pattern_len: 16,
+            max_pattern_len: 128,
+            ..crate::WowlanSupport::default()
+        },
+        ext_kek_kck: true,
+    };
+    let support = wire::encode_wowlan_support(&capability);
+    if report(f.id, wire::OP_WOWLAN_SUPPORT, &support) != 0
+        || report(f.id, wire::OP_WOWLAN_SUPPORT, &support) != -16
+        || shell.wowlan_support() != Some(capability.support)
+        || !shell.supports_gtk_rekey_offload()
+        || !shell.supports_ext_kek_kck()
+        || shell.wowlan_net_detect_limits().is_some()
+    {
+        return TestResult::Fail("WOWLAN_SUPPORT not published once");
+    }
+    SCRIPT_MODE.store(3, Ordering::Release);
+    let config = crate::WowlanConfig {
+        magic_packet: true,
+        ..crate::WowlanConfig::default()
+    };
+    if shell.set_wowlan(Some(config.clone())).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_WOWLAN)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != u32::from_le_bytes([1, 2, 0, 0])
+        || shell.wowlan_config() != Some(config)
+    {
+        return TestResult::Fail("SET_WOWLAN did not reach the module");
+    }
+    let Some(material) = crate::GtkRekeyMaterial::new(&[1; 16], &[2; 16], [0; 8], None) else {
+        return TestResult::Fail("rekey material refused");
+    };
+    if shell.set_gtk_rekey_material(material).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_REKEY_DATA)
+        || LAST_LEN.load(Ordering::Acquire) != 48
+    {
+        return TestResult::Fail("SET_REKEY_DATA did not reach the module");
+    }
+    let rekey = wire::encode_gtk_rekey(AP, [0, 0, 0, 0, 0, 0, 0, 5]);
+    if report(f.id, wire::OP_GTK_REKEY, &rekey) != -107 {
+        return TestResult::Fail("GTK rekey without the association accepted");
+    }
+    SCRIPT_MODE.store(1, Ordering::Release);
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err()
+        || report(f.id, wire::OP_GTK_REKEY, &rekey) != 0
+    {
+        return TestResult::Fail("GTK rekey for the association refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_wowlan_follows_ext_flags
+);

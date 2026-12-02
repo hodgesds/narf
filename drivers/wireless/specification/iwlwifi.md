@@ -7326,7 +7326,7 @@ scan or connect. Built in, a failed resume leaves the device suspended.
 SHUTDOWN returns 0, as Linux has no shutdown hook. The registration is
 optional: if it is refused, probe continues and logs it.
 
-**Not covered.** WoWLAN/D3 and net-detect in the module (B29). Runtime PM
+**Not covered.** Net-detect in the module (§3.172 has WoWLAN). Runtime PM
 is not covered either; the built-in driver has none. Tests: none new (the
 module callback is reached only through the module loader; the
 `modules/e2e` iwlwifi fixture does not suspend).
@@ -7406,6 +7406,50 @@ them under its MCC, as in Linux), MLO, and `iwlwifi.ko`. Tests
 nests, release/complete/wdev-down list), `drivers/wireless/iwlwifi/ftm`
 (TOF_RANGE_REQ_CMD layouts v7..v15, firmware gating and status, range
 response / LC notification reports, GP2 wrap).
+
+### 3.172 iwlwifi.ko WoWLAN (B29, part)
+
+**Linux.** `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN
+configuration take an associated station into D3, and
+`iwl_mvm_resume` / `iwl_mld_resume` bring it back
+(`ieee80211_report_wowlan_wakeup`, `ieee80211_gtk_rekey_notify`, or
+`ieee80211_resume_disconnect` and a restart). `.set_wakeup` calls
+`device_set_wakeup_enable` and `.set_rekey_data` keeps the supplicant's
+KEK/KCK (§3.80, §3.120, §3.125).
+
+**Module.** `module/wowlan.rs` holds the built-in WoWLAN host state for
+both radios over the `WIFI` host's `ext::WOWLAN` records
+(drivers/wireless/specification/spec.md §4.1). The admitted surface
+(Gen2 `Owner::wowlan_capable`, Gen3 `wowlan_admit` as
+`Device::wowlan_admit`) is reported as `WOWLAN_SUPPORT` after
+`REGISTER_WIPHY`, with the net-detect fields zeroed.
+
+- `SET_WOWLAN` is checked again with `Wake::from_config`, as built in. A
+  change of enablement runs `.set_wakeup` through `narf_pci_pm_op`'s
+  `device_set_wakeup_enable`. That op now works on any bound function,
+  without a `narf_pci_pm_register` (modules/src/kabi_net.rs,
+  MODULE_AUTHORING.md).
+- `SET_REKEY_DATA` keeps `RekeyMaterial::from_nl80211` for the current BSS.
+- Suspend (`module/system_pm.rs`, §3.171): an associated station with a
+  configuration enters D3 first. Gen2 runs `Owner::wowlan_suspend`: the port
+  closes and carrier stays. Gen3 runs `Connection::wowlan_suspend` and keeps
+  the hand-off. A failed D3 entry aborts the suspend and loses the station,
+  as built in. Without a configuration or an association, the ordinary
+  §3.171 path runs.
+- Resume: `wowlan_resume` records the wake report. On a kept connection
+  a firmware rekey is reported as `GTK_REKEY` (both radios), and Gen2 also
+  reopens the port (`admit_port`). Otherwise the station is lost: `DISCONNECTED` is reported
+  and the restart of §3.171 runs.
+
+While suspended, neither service step touches the transport.
+
+**Not covered.** Net-detect (the module has no scheduled-scan owner; nothing
+is advertised). The ARP/NS protocol offload is sent with no addresses,
+because a module cannot read the interface's IPv4/IPv6 addresses (built in:
+`HostAddresses::of_interface`). The wake report is kept but not delivered
+(neither is it built in). Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_wowlan_records`; `wireless/module-host`
+`smoke_module_host_wowlan_follows_ext_flags`.
 
 
 ## 4. References

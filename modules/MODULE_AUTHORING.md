@@ -251,7 +251,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_cpu_count` | `() -> u32` | `num_online_cpus()` |
 | `narf_current_cpu` | `() -> u32` | `smp_processor_id()` of the calling upcall |
 | `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
-| `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4 `device_set_wakeup_enable(arg)`, 5 `pci_save_state`; requires `BusDevice` |
+| `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 5 `pci_save_state`; on any bound function, registered or not: 4 `device_set_wakeup_enable(arg)` (`-22` without PM wake capability); requires `BusDevice` |
 | `narf_pci_pm_unregister` | `(u64) -> i32` | withdraw `narf_pci_pm_register`; requires `BusDevice` |
 | `narf_mmio_read64` | `(u64, u64, u64, *mut u64) -> i32` | one 8-byte-aligned 64-bit register read (`readq`); `-22` for a bad handle, offset or alignment |
 | `narf_mmio_write64` | `(u64, u64, u64, u64) -> i32` | one 8-byte-aligned 64-bit register write (`writeq`) |

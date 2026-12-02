@@ -1648,7 +1648,18 @@ copy-mode host services").
   reports `supports_cqm_rssi` on a station iftype and refuses threshold
   lists) and `SET_TX_POWER` (0x0d: the `user_power_level` in dBm, clamped
   to 0..=127, or automatic). Link loss forgets the station record and the
-  power. `KNOWN_CIPHERS` also admits WEP-40 and WEP-104.
+  power. `KNOWN_CIPHERS` also admits WEP-40 and WEP-104. With
+  `ext::WOWLAN` (bit 3) the module reports `wiphy->wowlan` once as
+  `WOWLAN_SUPPORT` (0x0d: triggers, pattern limits, GTK rekey and
+  extended KEK/KCK; no net-detect), and the shell answers
+  `wowlan_support`, `supports_gtk_rekey_offload` and
+  `supports_ext_kek_kck` from it. `set_wowlan` becomes `SET_WOWLAN`
+  (0x0e: triggers and patterns, mask `(len + 7) / 8` bytes; net-detect is
+  refused with `-EINVAL`). The module's acceptance is the nl80211 result,
+  and the shell keeps the accepted configuration for `wowlan_config`.
+  `set_gtk_rekey_material` becomes `SET_REKEY_DATA` (0x0f), and a D3 rekey
+  comes back as `GTK_REKEY` (0x0e: BSSID and big-endian replay counter →
+  `notify_gtk_rekey`, the association's BSSID only).
 - **Not carried (version 2).** The frame-level userspace MLME
   (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
   interfaces. Those are a later protocol version. Station power save is carried for a module that sets

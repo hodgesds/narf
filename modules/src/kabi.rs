@@ -1838,8 +1838,9 @@ kernel_abi! {
 
     /// One PCI PM operation on the registered function: `op` 1
     /// `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2
-    /// `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4
-    /// `device_set_wakeup_enable(arg)`, 5 `pci_save_state`.
+    /// `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 5 `pci_save_state`;
+    /// and on any function the module is bound to, registered or not, 4
+    /// `device_set_wakeup_enable(arg)`.
     ///
     /// # Safety
     /// The caller must use its module execution context.

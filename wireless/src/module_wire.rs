@@ -18,7 +18,9 @@
 //! All records are little-endian and exact-length; reserved bytes and the
 //! fields of absent optionals must be zero.
 
-use crate::{RateInfo, StationInfo, SurveyInfo};
+use crate::{
+    GtkRekeyMaterial, RateInfo, StationInfo, SurveyInfo, WowlanConfig, WowlanPattern, WowlanSupport,
+};
 use alloc::vec::Vec;
 
 /// `REGISTER_WIPHY` flag: an `ext_flags u32` follows the band list.
@@ -40,8 +42,13 @@ pub mod ext {
     /// [`super::EVENT_SET_TX_POWER`]; the link power comes back as
     /// [`super::OP_TX_POWER`] (`ieee80211_get_tx_power`).
     pub const TX_POWER: u32 = 1 << 2;
+    /// `wiphy->wowlan` from [`super::OP_WOWLAN_SUPPORT`]: SET_WOWLAN
+    /// becomes [`super::EVENT_SET_WOWLAN`] and SET_REKEY_OFFLOAD
+    /// [`super::EVENT_SET_REKEY_DATA`]; a firmware rekey in D3 comes back as
+    /// [`super::OP_GTK_REKEY`]. Net-detect is not carried.
+    pub const WOWLAN: u32 = 1 << 3;
     /// Every bit this host knows.
-    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER;
+    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN;
 }
 
 /// CQM report: `kind u8 | high u8 | reserved u16 | level_dbm i32`. Kind
@@ -64,6 +71,11 @@ pub const OP_SURVEY: u32 = 0x0b;
 /// The associated link's TX power: `dbm i32`, `i32::MIN` for none (only
 /// with [`ext::TX_POWER`]).
 pub const OP_TX_POWER: u32 = 0x0c;
+/// `wiphy->wowlan` ([`WowlanCapability`], only with [`ext::WOWLAN`]).
+pub const OP_WOWLAN_SUPPORT: u32 = 0x0d;
+/// `cfg80211_gtk_rekey_notify` after a resume: `bssid[6] | reserved u16 |
+/// replay_counter[8]` (big-endian, as nl80211 carries it).
+pub const OP_GTK_REKEY: u32 = 0x0e;
 
 /// `ieee80211_set_cqm_rssi_config`: `enabled u8 | reserved u8[3] |
 /// threshold_dbm i32 | hysteresis_db u32` (disabled: both zero).
@@ -72,6 +84,11 @@ pub const EVENT_SET_CQM_RSSI: u32 = 0x0c;
 /// `NL80211_TX_POWER_AUTOMATIC` (the host has already applied
 /// [`crate::user_power_level`]).
 pub const EVENT_SET_TX_POWER: u32 = 0x0d;
+/// `nl80211_set_wowlan`: [`encode_set_wowlan`]. The callback's return is the
+/// driver's validation (`-EINVAL` for a configuration it cannot program).
+pub const EVENT_SET_WOWLAN: u32 = 0x0e;
+/// `rdev_set_rekey_data`: [`encode_rekey_data`].
+pub const EVENT_SET_REKEY_DATA: u32 = 0x0f;
 
 /// [`OP_CQM`] kinds.
 pub const CQM_RSSI: u8 = 0;
@@ -621,6 +638,203 @@ pub fn decode_survey(b: &[u8]) -> Result<Vec<SurveyInfo>, i32> {
         });
     }
     Ok(survey)
+}
+
+/// A module's `wiphy->wowlan` and `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WowlanCapability {
+    pub support: WowlanSupport,
+    pub ext_kek_kck: bool,
+}
+
+/// Encode [`OP_WOWLAN_SUPPORT`]: `flags u8 | max_patterns u8 |
+/// min_pattern_len u8 | reserved u8 | max_pattern_len u16 |
+/// max_packet_offset u16`; flags: disconnect 0x01, magic packet 0x02, GTK
+/// rekey 0x04, GTK rekey failure 0x08, extended KEK/KCK 0x10. The
+/// net-detect fields are not carried.
+pub fn encode_wowlan_support(capability: &WowlanCapability) -> [u8; 8] {
+    let s = &capability.support;
+    let flags = u8::from(s.disconnect)
+        | u8::from(s.magic_packet) << 1
+        | u8::from(s.gtk_rekey) << 2
+        | u8::from(s.gtk_rekey_failure) << 3
+        | u8::from(capability.ext_kek_kck) << 4;
+    let max = s.max_pattern_len.to_le_bytes();
+    let offset = s.max_packet_offset.to_le_bytes();
+    [
+        flags,
+        s.max_patterns,
+        s.min_pattern_len,
+        0,
+        max[0],
+        max[1],
+        offset[0],
+        offset[1],
+    ]
+}
+
+/// Patterns need `1 <= min <= max` when any is offered; extended KEK/KCK
+/// needs GTK rekeying.
+pub fn decode_wowlan_support(b: &[u8]) -> Result<WowlanCapability, i32> {
+    if b.len() != 8 || b[0] & !0x1f != 0 || b[3] != 0 {
+        return Err(EINVAL);
+    }
+    let support = WowlanSupport {
+        disconnect: b[0] & 0x01 != 0,
+        magic_packet: b[0] & 0x02 != 0,
+        gtk_rekey: b[0] & 0x04 != 0,
+        gtk_rekey_failure: b[0] & 0x08 != 0,
+        max_patterns: b[1],
+        min_pattern_len: b[2],
+        max_pattern_len: u16_at(b, 4),
+        max_packet_offset: u16_at(b, 6),
+        net_detect_max_match_sets: 0,
+        net_detect_random_mac: false,
+    };
+    let ext_kek_kck = b[0] & 0x10 != 0;
+    let patterns_ok = if support.max_patterns == 0 {
+        support.min_pattern_len == 0 && support.max_pattern_len == 0
+    } else {
+        support.min_pattern_len >= 1
+            && u16::from(support.min_pattern_len) <= support.max_pattern_len
+    };
+    if !patterns_ok || (ext_kek_kck && !support.gtk_rekey) {
+        return Err(EINVAL);
+    }
+    Ok(WowlanCapability {
+        support,
+        ext_kek_kck,
+    })
+}
+
+/// Encode [`EVENT_SET_WOWLAN`]: `enabled u8 | triggers u8 (disconnect 0x01,
+/// magic packet 0x02, GTK rekey failure 0x04) | pattern_count u8 | reserved
+/// u8`, then per pattern `offset u32 | len u16 | reserved u16 |
+/// mask[(len + 7) / 8] | pattern[len]`. `None` (cleared) is four zero bytes.
+/// `None` back for a configuration the record cannot carry: net-detect,
+/// more than 255 patterns, or a pattern whose mask length is not
+/// `(len + 7) / 8`.
+pub fn encode_set_wowlan(config: Option<&WowlanConfig>) -> Option<Vec<u8>> {
+    let Some(config) = config else {
+        return Some(alloc::vec![0; 4]);
+    };
+    if config.net_detect.is_some() || config.patterns.len() > 255 {
+        return None;
+    }
+    let triggers = u8::from(config.disconnect)
+        | u8::from(config.magic_packet) << 1
+        | u8::from(config.gtk_rekey_failure) << 2;
+    let mut out = alloc::vec![1, triggers, config.patterns.len() as u8, 0];
+    for pattern in &config.patterns {
+        let len = u16::try_from(pattern.pattern.len()).ok()?;
+        if pattern.mask.len() != pattern.pattern.len().div_ceil(8) {
+            return None;
+        }
+        out.extend_from_slice(&pattern.offset.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&pattern.mask);
+        out.extend_from_slice(&pattern.pattern);
+    }
+    Some(out)
+}
+
+pub fn decode_set_wowlan(b: &[u8]) -> Result<Option<WowlanConfig>, i32> {
+    if b.len() < 4 || b[0] > 1 || b[1] & !0x07 != 0 || b[3] != 0 {
+        return Err(EINVAL);
+    }
+    if b[0] == 0 {
+        return if b == [0, 0, 0, 0] {
+            Ok(None)
+        } else {
+            Err(EINVAL)
+        };
+    }
+    let mut at = 4;
+    let mut patterns = Vec::with_capacity(usize::from(b[2]));
+    for _ in 0..b[2] {
+        let header = b.get(at..at + 8).ok_or(EINVAL)?;
+        let len = usize::from(u16_at(header, 4));
+        if header[6..8] != [0, 0] || len == 0 {
+            return Err(EINVAL);
+        }
+        let mask_len = len.div_ceil(8);
+        let mask = b.get(at + 8..at + 8 + mask_len).ok_or(EINVAL)?;
+        let pattern = b
+            .get(at + 8 + mask_len..at + 8 + mask_len + len)
+            .ok_or(EINVAL)?;
+        patterns.push(WowlanPattern {
+            mask: mask.to_vec(),
+            pattern: pattern.to_vec(),
+            offset: u32_at(header, 0),
+        });
+        at += 8 + mask_len + len;
+    }
+    if at != b.len() {
+        return Err(EINVAL);
+    }
+    Ok(Some(WowlanConfig {
+        disconnect: b[1] & 0x01 != 0,
+        magic_packet: b[1] & 0x02 != 0,
+        gtk_rekey_failure: b[1] & 0x04 != 0,
+        patterns,
+        net_detect: None,
+    }))
+}
+
+/// Encode [`EVENT_SET_REKEY_DATA`]: `kek_len u8 | kck_len u8 | has_akm u8 |
+/// reserved u8 | akm u32 | replay_counter[8] | kek | kck` (the material's
+/// own lengths: KEK 16/32, KCK 16/24).
+pub fn encode_rekey_data(data: &GtkRekeyMaterial) -> Vec<u8> {
+    let (kek, kck) = (data.kek(), data.kck());
+    let mut out = Vec::with_capacity(16 + kek.len() + kck.len());
+    out.push(kek.len() as u8);
+    out.push(kck.len() as u8);
+    out.push(u8::from(data.akm.is_some()));
+    out.push(0);
+    out.extend_from_slice(&data.akm.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&data.replay_counter);
+    out.extend_from_slice(kek);
+    out.extend_from_slice(kck);
+    out
+}
+
+pub fn decode_rekey_data(b: &[u8]) -> Result<GtkRekeyMaterial, i32> {
+    if b.len() < 16 || b[2] > 1 || b[3] != 0 {
+        return Err(EINVAL);
+    }
+    let (kek_len, kck_len) = (usize::from(b[0]), usize::from(b[1]));
+    if b.len() != 16 + kek_len + kck_len || (b[2] == 0 && u32_at(b, 4) != 0) {
+        return Err(EINVAL);
+    }
+    let mut replay = [0u8; 8];
+    replay.copy_from_slice(&b[8..16]);
+    GtkRekeyMaterial::new(
+        &b[16..16 + kek_len],
+        &b[16 + kek_len..],
+        replay,
+        (b[2] == 1).then(|| u32_at(b, 4)),
+    )
+    .ok_or(EINVAL)
+}
+
+/// Encode [`OP_GTK_REKEY`].
+pub fn encode_gtk_rekey(bssid: [u8; 6], replay_counter: [u8; 8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..6].copy_from_slice(&bssid);
+    out[8..].copy_from_slice(&replay_counter);
+    out
+}
+
+pub fn decode_gtk_rekey(b: &[u8]) -> Result<([u8; 6], [u8; 8]), i32> {
+    if b.len() != 16 || b[6..8] != [0, 0] {
+        return Err(EINVAL);
+    }
+    let mut bssid = [0u8; 6];
+    bssid.copy_from_slice(&b[..6]);
+    let mut replay = [0u8; 8];
+    replay.copy_from_slice(&b[8..]);
+    Ok((bssid, replay))
 }
 
 #[cfg(feature = "kernel-test")]

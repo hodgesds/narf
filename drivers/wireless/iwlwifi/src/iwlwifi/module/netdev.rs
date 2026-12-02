@@ -32,8 +32,10 @@
 //!   stop with firmware restart before the next operation on any failure.
 //! - **disconnect** — `DISCONNECT` runs `Device::close_locked`.
 //! - **system sleep** (`module/system_pm.rs`) — `Device::system_suspend` /
-//!   `system_resume` without WoWLAN: leave the BSS, stop the transport,
-//!   restart the firmware on resume.
+//!   `system_resume`: an associated station with a WoWLAN configuration
+//!   enters D3 (`mld_wowlan_device.rs`'s branches, module `wowlan.rs`);
+//!   otherwise leave the BSS, stop the transport, restart the firmware on
+//!   resume.
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
 //!   switch and Michael MIC failure events, station statistics and survey,
 //!   the user TX power, as the built-in service step raises and applies
@@ -55,7 +57,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_wireless::scan::{BssSecurity, ColocatedAp};
 use narf_wireless::{BssInfo, ScanRequest, WirelessError};
 
+use super::super::connection::wowlan::Handoff;
 use super::super::connection::{AuthMethod, Beacon, Connection};
+use super::super::mld_d3;
 use super::super::mld_policy::{self, Fence};
 use super::super::native_band::{Band, Channel};
 use super::super::progress::{PendingTx, Transmit};
@@ -69,6 +73,7 @@ use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
 use super::regulatory;
 use super::station_ext;
+use super::wowlan;
 
 /// KABI exports the netdev glue calls.
 pub(super) mod ffi {
@@ -233,6 +238,11 @@ struct Radio {
     external: Box<super::super::external_sme::Requests>,
     /// The host's CQM and TX power requests (station_ext.rs).
     ext: Box<station_ext::Settings>,
+    /// `wiphy->wowlan` (`Device::wowlan_admit`) and the WoWLAN host state.
+    wowlan_api: Option<mld_d3::Api>,
+    wowlan: Box<wowlan::Host>,
+    /// What the last D3 entry handed firmware (`Host::handoff` built in).
+    handoff: IrqSafeSpinLock<Option<Handoff>>,
     /// Ethernet frames from the stack, for the TX publication.
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's results, for a `CONNECT` without a BSSID.
@@ -973,6 +983,15 @@ impl Radio {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        // WoWLAN: an associated station enters D3.
+        match self.wowlan_system_suspend().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                self.suspended.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
         self.abort.store(true, Ordering::Release);
         let associated = self.connected().is_some();
         let left = self.disassociate().await;
@@ -1002,16 +1021,125 @@ impl Radio {
             return Ok(());
         }
         let mut state = self.state.lock().await;
+        if self.wowlan.in_d3() {
+            if self.wowlan_system_resume(&mut state).await {
+                self.suspended.store(false, Ordering::Release);
+                return Ok(());
+            }
+            // ieee80211_resume_disconnect, then the restart below.
+            if self.link_down() {
+                self.report_loss();
+            }
+        }
         let result = self.recover(&mut state).await;
         self.suspended.store(false, Ordering::Release);
         result
+    }
+
+    /// `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN configuration
+    /// (`Device::wowlan_system_suspend`). `Ok(false)`: no associated
+    /// eligible station, so the ordinary suspend runs. `Err`: D3 entry
+    /// failed; the suspend aborts and the station is lost.
+    async fn wowlan_system_suspend(&self) -> Result<bool, WirelessError> {
+        let Some(api) = self.wowlan_api else {
+            return Ok(false);
+        };
+        let Some(mut wake) = self.wowlan.wake(self.connected()) else {
+            return Ok(false);
+        };
+        if !self.link_up() {
+            return Ok(false);
+        }
+        let external = wake.rekey.take();
+        let mut state = self.state.lock().await;
+        if state.needs_reset
+            || state.hardware.is_failed()
+            || !state
+                .connection
+                .as_ref()
+                .is_some_and(Connection::wowlan_eligible)
+        {
+            return Ok(false);
+        }
+        let entered = {
+            let State {
+                hardware,
+                connection,
+                ..
+            } = &mut *state;
+            match connection.as_mut() {
+                Some(connection) => {
+                    connection
+                        .wowlan_suspend(hardware, &wake, &api, external.as_deref(), self.mac)
+                        .await
+                }
+                None => Err("Gen3 WoWLAN without its association"),
+            }
+        };
+        match entered {
+            Ok(handoff) => {
+                *self.handoff.lock() = Some(handoff);
+                self.wowlan.set_in_d3(true);
+                Ok(true)
+            }
+            Err(_) => {
+                state.hardware.fail();
+                if self.stop_locked(&mut state).await {
+                    self.report_loss();
+                }
+                Err(WirelessError::HardwareError)
+            }
+        }
+    }
+
+    /// `iwl_mvm_resume` / `iwl_mld_resume` (`Device::wowlan_system_resume`).
+    /// `true`: the connection was kept; `false`: the caller restarts and
+    /// reports the disconnection.
+    async fn wowlan_system_resume(&self, state: &mut State) -> bool {
+        let handoff = self.handoff.lock().take();
+        let resumed = {
+            let State {
+                hardware,
+                connection,
+                ..
+            } = &mut *state;
+            match (self.wowlan_api, handoff, connection.as_mut()) {
+                (Some(api), Some(handoff), Some(connection)) => {
+                    connection.wowlan_resume(hardware, &api, handoff).await
+                }
+                _ => Err("Gen3 WoWLAN resume without its suspend"),
+            }
+        };
+        self.wowlan.set_in_d3(false);
+        let resumed = match resumed {
+            Ok(resumed) => resumed,
+            Err(_) => {
+                self.wowlan.set_wakeup_report(None);
+                state.hardware.fail();
+                return false;
+            }
+        };
+        let replay = resumed.rekey_replay;
+        self.wowlan.set_wakeup_report(Some(resumed.report));
+        if !resumed.keep {
+            state.hardware.fail();
+            return false;
+        }
+        // ieee80211_gtk_rekey_notify -> cfg80211_gtk_rekey_notify.
+        if let Some((replay, bssid)) = replay.zip(self.connected()) {
+            let (opcode, record) = wowlan::gtk_rekey(bssid, replay);
+            let _ = self.report(opcode, &record);
+        }
+        true
     }
 
     // ── Service (`Device::step_owned`, station branch) ───────────────
 
     async fn step(&self, state: &mut State) -> Step {
         let mut step = Step::default();
-        if self.dead.load(Ordering::Acquire) {
+        // Nothing touches the transport while suspended (in D3 firmware
+        // owns the device).
+        if self.dead.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return step;
         }
         if self.link_up() && self.policy_current().is_err() {
@@ -1456,7 +1584,11 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
             event,
             &bytes,
         ),
-        _ => radio.ext.event(event, &bytes).unwrap_or(EOPNOTSUPP),
+        _ => radio
+            .ext
+            .event(event, &bytes)
+            .or_else(|| radio.wowlan.event(event, &bytes, radio.connected()))
+            .unwrap_or(EOPNOTSUPP),
     }
 }
 
@@ -1786,8 +1918,28 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.push(0);
         out.extend_from_slice(list);
     }
-    out.extend_from_slice(&station_ext::EXT.to_le_bytes());
+    let mut ext = station_ext::EXT;
+    if radio.wowlan_api.is_some() {
+        ext |= narf_wireless::module_wire::ext::WOWLAN;
+    }
+    out.extend_from_slice(&ext.to_le_bytes());
     out
+}
+
+/// `wiphy->wowlan` registration (`Device::wowlan_admit`): the exact D3
+/// surface of the image on an AX210+ D3 transport, with the op-mode Linux
+/// drives it with.
+fn wowlan_admit(hardware: &Hardware, executable: &[u8]) -> Option<mld_d3::Api> {
+    if !hardware.gen3_d3_transport() {
+        return None;
+    }
+    let parsed = parse_ucode(executable).ok()?;
+    let op = if hardware.is_mvm89() {
+        mld_d3::OpMode::Mvm
+    } else {
+        mld_d3::OpMode::Mld
+    };
+    mld_d3::Api::admit(&parsed.api, op).ok()
 }
 
 /// Open the device's `WIFI` session (before the netdev, so the bridge names
@@ -1838,6 +1990,7 @@ pub(crate) fn publish(
         log(format_args!("netdev registration refused ({rc})"));
         return;
     }
+    let wowlan_api = wowlan_admit(&hardware, &firmware.executable);
     let radio = Arc::new(Radio {
         mac,
         ifindex,
@@ -1869,10 +2022,20 @@ pub(crate) fn publish(
         )),
         external: Box::new(super::super::external_sme::Requests::new()),
         ext: Box::new(station_ext::Settings::new()),
+        wowlan_api,
+        wowlan: wowlan::Host::boxed(wowlan_api.map(|api| api.base)),
+        handoff: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
     let rc = radio.report(wifi::OP_REGISTER_WIPHY, &encode_register_wiphy(&radio));
+    if let Some((opcode, record)) = radio
+        .wowlan
+        .support_report(wowlan_api.map(|api| api.support()))
+        .filter(|_| rc == 0)
+    {
+        let _ = radio.report(opcode, &record);
+    }
     if rc != 0 {
         log(format_args!("wiphy registration refused ({rc})"));
     } else {

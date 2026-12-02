@@ -29,6 +29,7 @@
 //! | `MICHAEL_MIC_FAILURE` | source, group, key index | empty |
 //! | `STATION_INFO` / `SURVEY` | the AP station record / survey (`ext::STATION_STATS`) | empty |
 //! | `TX_POWER` | the link's TX power in dBm (`ext::TX_POWER`) | empty |
+//! | `WOWLAN_SUPPORT` / `GTK_REKEY` | `wiphy->wowlan`; a D3 rekey's replay counter (`ext::WOWLAN`) | empty |
 //!
 //! Native → module, through the session's event callback (registered by
 //! `narf_wireless_open_with_event`; the callback's return is the module's
@@ -46,6 +47,7 @@
 //! | `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED` / `CONTROL_PORT_TX` | key, key id, port and EAPOL records; only with `FLAG_EXTERNAL_SME` |
 //! | `SET_CQM_RSSI` | one RSSI threshold and its hysteresis, or disabled; only with `ext::CQM_RSSI` |
 //! | `SET_TX_POWER` | the user TX power limit in dBm, or automatic; only with `ext::TX_POWER` |
+//! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers and patterns; the GTK rekey material; only with `ext::WOWLAN` |
 //!
 //! The records from `CQM` on are [`crate::module_wire`]'s, which the
 //! kernel-free module build compiles too. Their capability bits ride the
@@ -328,6 +330,8 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | EVENT_CONTROL_PORT_TX
             | wire::EVENT_SET_CQM_RSSI
             | wire::EVENT_SET_TX_POWER
+            | wire::EVENT_SET_WOWLAN
+            | wire::EVENT_SET_REKEY_DATA
     ) {
         return -95;
     }
@@ -487,6 +491,10 @@ pub struct ModuleWiphy {
     survey: IrqSafeSpinLock<Vec<crate::SurveyInfo>>,
     /// The module's last `TX_POWER` (dBm; `i32::MIN` none).
     tx_power: AtomicI32,
+    /// The module's `WOWLAN_SUPPORT`, once reported.
+    wowlan: IrqSafeSpinLock<Option<wire::WowlanCapability>>,
+    /// The configuration the module accepted (`wiphy->wowlan_config`).
+    wowlan_config: IrqSafeSpinLock<Option<crate::WowlanConfig>>,
     state: IrqSafeSpinLock<ShellState>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
@@ -667,6 +675,38 @@ impl ModuleWiphy {
         self.tx_power
             .store(dbm.unwrap_or(i32::MIN), Ordering::Release);
         Ok(())
+    }
+
+    /// `wiphy->wowlan`, reported once (it is part of the wiphy).
+    fn report_wowlan_support(&self, capability: wire::WowlanCapability) -> Result<(), i32> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return Err(-95);
+        }
+        let mut wowlan = self.wowlan.lock();
+        if wowlan.is_some() {
+            return Err(-16);
+        }
+        *wowlan = Some(capability);
+        Ok(())
+    }
+
+    /// `cfg80211_gtk_rekey_notify` for the association.
+    fn report_gtk_rekey(&self, bssid: [u8; 6], replay: [u8; 8]) -> Result<(), i32> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return Err(-95);
+        }
+        if self.state.lock().bssid != Some(bssid) {
+            return Err(-107);
+        }
+        crate::nl80211::notify_gtk_rekey(&self.name, bssid, replay);
+        Ok(())
+    }
+
+    fn wowlan_capability(&self) -> Option<wire::WowlanCapability> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return None;
+        }
+        *self.wowlan.lock()
     }
 
     fn event(&self, event: u32, payload: &[u8]) -> Result<(), WirelessError> {
@@ -901,6 +941,56 @@ impl WirelessNetIface for ModuleWiphy {
             i32::MIN => None,
             dbm => Some(dbm),
         }
+    }
+    /// `wiphy->wowlan` as the module reported it (no net-detect).
+    fn wowlan_support(&self) -> Option<crate::WowlanSupport> {
+        self.wowlan_capability()
+            .map(|capability| capability.support)
+    }
+    fn wowlan_net_detect_limits(&self) -> Option<crate::SchedScanSupport> {
+        None
+    }
+    /// `nl80211_set_wowlan`: the module validates and keeps it (its
+    /// `.set_wakeup`); the shell keeps what the module accepted.
+    fn set_wowlan(&self, config: Option<crate::WowlanConfig>) -> Result<(), i32> {
+        if self.wowlan_capability().is_none() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let payload = wire::encode_set_wowlan(config.as_ref()).ok_or(22)?;
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_WOWLAN,
+            &payload,
+        ))?;
+        *self.wowlan_config.lock() = config;
+        Ok(())
+    }
+    fn wowlan_config(&self) -> Option<crate::WowlanConfig> {
+        self.wowlan_config.lock().clone()
+    }
+    fn supports_gtk_rekey_offload(&self) -> bool {
+        self.wowlan_capability()
+            .is_some_and(|capability| capability.support.gtk_rekey)
+    }
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.wowlan_capability()
+            .is_some_and(|capability| capability.ext_kek_kck)
+    }
+    fn set_gtk_rekey_data(&self, data: crate::GtkRekeyData) -> Result<(), i32> {
+        let material =
+            crate::GtkRekeyMaterial::new(&data.kek, &data.kck, data.replay_counter, data.akm)
+                .ok_or(22)?;
+        self.set_gtk_rekey_material(material)
+    }
+    fn set_gtk_rekey_material(&self, data: crate::GtkRekeyMaterial) -> Result<(), i32> {
+        if !self.supports_gtk_rekey_offload() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_REKEY_DATA,
+            &wire::encode_rekey_data(&data),
+        ))
     }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.state.lock().bssid
@@ -1540,6 +1630,8 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         wire::OP_STATION_INFO => wire::decode_station_record(request).map(|_| ()),
         wire::OP_SURVEY => wire::decode_survey(request).map(|_| ()),
         wire::OP_TX_POWER => wire::decode_power(request, false).map(|_| ()),
+        wire::OP_WOWLAN_SUPPORT => wire::decode_wowlan_support(request).map(|_| ()),
+        wire::OP_GTK_REKEY => wire::decode_gtk_rekey(request).map(|_| ()),
         _ => Err(-95),
     }
 }
@@ -1602,6 +1694,13 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
         wire::OP_STATION_INFO => shell.report_station(wire::decode_station_record(request)?)?,
         wire::OP_SURVEY => shell.report_survey(wire::decode_survey(request)?)?,
         wire::OP_TX_POWER => shell.report_tx_power(wire::decode_power(request, false)?)?,
+        wire::OP_WOWLAN_SUPPORT => {
+            shell.report_wowlan_support(wire::decode_wowlan_support(request)?)?
+        }
+        wire::OP_GTK_REKEY => {
+            let (bssid, replay) = wire::decode_gtk_rekey(request)?;
+            shell.report_gtk_rekey(bssid, replay)?
+        }
         _ => return Err(-95),
     }
     Ok(Vec::new())
@@ -1648,6 +1747,8 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
         station: IrqSafeSpinLock::new(None),
         survey: IrqSafeSpinLock::new(Vec::new()),
         tx_power: AtomicI32::new(i32::MIN),
+        wowlan: IrqSafeSpinLock::new(None),
+        wowlan_config: IrqSafeSpinLock::new(None),
         state: IrqSafeSpinLock::new(ShellState {
             bssid: None,
             scan: None,

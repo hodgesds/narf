@@ -226,3 +226,87 @@ fn smoke_module_wire_event_records() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_event_records);
+
+/// WoWLAN support, configuration, rekey material and rekey report records.
+fn smoke_module_wire_wowlan_records() -> TestResult {
+    let capability = WowlanCapability {
+        support: WowlanSupport {
+            disconnect: true,
+            magic_packet: true,
+            gtk_rekey: true,
+            gtk_rekey_failure: true,
+            max_patterns: 20,
+            min_pattern_len: 16,
+            max_pattern_len: 128,
+            max_packet_offset: 0,
+            net_detect_max_match_sets: 0,
+            net_detect_random_mac: false,
+        },
+        ext_kek_kck: true,
+    };
+    if decode_wowlan_support(&encode_wowlan_support(&capability)) != Ok(capability) {
+        return TestResult::Fail("WoWLAN support did not round-trip");
+    }
+    let mut bad = encode_wowlan_support(&capability);
+    bad[2] = 200; // min above max
+    let mut ext = encode_wowlan_support(&WowlanCapability::default());
+    ext[0] = 0x10; // extended KEK/KCK without rekey
+    if decode_wowlan_support(&bad).is_ok() || decode_wowlan_support(&ext).is_ok() {
+        return TestResult::Fail("invalid WoWLAN support accepted");
+    }
+    let config = WowlanConfig {
+        disconnect: true,
+        magic_packet: false,
+        gtk_rekey_failure: true,
+        patterns: alloc::vec![WowlanPattern {
+            mask: alloc::vec![0xff, 0x01],
+            pattern: (0u8..9).collect(),
+            offset: 14,
+        }],
+        net_detect: None,
+    };
+    let Some(wire) = encode_set_wowlan(Some(&config)) else {
+        return TestResult::Fail("WoWLAN configuration not encoded");
+    };
+    if wire.len() != 4 + 8 + 2 + 9 || decode_set_wowlan(&wire) != Ok(Some(config.clone())) {
+        return TestResult::Fail("WoWLAN configuration did not round-trip");
+    }
+    if encode_set_wowlan(None).as_deref() != Some(&[0u8; 4][..])
+        || decode_set_wowlan(&[0; 4]) != Ok(None)
+    {
+        return TestResult::Fail("cleared WoWLAN configuration wrong");
+    }
+    let mut short_mask = config.clone();
+    short_mask.patterns[0].mask.pop();
+    let mut truncated = wire.clone();
+    truncated.pop();
+    if encode_set_wowlan(Some(&short_mask)).is_some()
+        || decode_set_wowlan(&truncated).is_ok()
+        || decode_set_wowlan(&[0, 1, 0, 0]).is_ok()
+    {
+        return TestResult::Fail("malformed WoWLAN configuration accepted");
+    }
+    let Some(material) = GtkRekeyMaterial::new(
+        &[1; 32],
+        &[2; 24],
+        [0, 0, 0, 0, 0, 0, 0, 7],
+        Some(0x000f_ac12),
+    ) else {
+        return TestResult::Fail("rekey material refused");
+    };
+    let wire = encode_rekey_data(&material);
+    if wire.len() != 16 + 32 + 24 || decode_rekey_data(&wire).as_ref() != Ok(&material) {
+        return TestResult::Fail("rekey material did not round-trip");
+    }
+    let mut odd = wire.clone();
+    odd[0] = 20;
+    if decode_rekey_data(&odd).is_ok() {
+        return TestResult::Fail("odd KEK length accepted");
+    }
+    let rekey = encode_gtk_rekey([2, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 9]);
+    if decode_gtk_rekey(&rekey) != Ok(([2, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 9])) {
+        return TestResult::Fail("GTK rekey report did not round-trip");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/module-wire", smoke_module_wire_wowlan_records);
