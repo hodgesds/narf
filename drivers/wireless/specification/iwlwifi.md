@@ -7252,6 +7252,42 @@ zone/rfkill/LED, MEI, MLO further links) are unchanged. Tests
 `wireless/module-host` `smoke_module_host_station_extensions_follow_ext_flags`
 and the extended `smoke_module_host_register_wiphy_decode_rejects_malformed`.
 
+### 3.171 iwlwifi.ko system sleep without WoWLAN (B29, part)
+
+**Linux.** With no WoWLAN configuration, cfg80211 `wiphy_suspend` leaves
+every interface (`cfg80211_leave_all`: the station's disconnect is
+reported as locally generated), mac80211 `__ieee80211_suspend` stops the
+device (`iwl_mld_mac80211_stop` / `iwl_mvm_mac_stop`), and resume runs
+`ieee80211_reconfig` (`iwl_mld_mac80211_start` / `iwl_mvm_up`).
+`iwl_pci_driver` has no `.shutdown`.
+
+**Module.** `module/system_pm.rs` registers one polled device-PM callback
+per probed device (`narf_register_device_pm`, modules/src/module_pm.rs)
+after the poller. SUSPEND/RESUME start the bound radio's work on the module
+executor and return `IN_PROGRESS` until it finishes. The work is the
+built-in non-WoWLAN path (§3.80 / §3.125 describe the WoWLAN one):
+
+- Gen3 (`module/netdev.rs`): abort a running scan, disconnect
+  (`Device::close_locked`), report `DISCONNECTED` (reason 3, locally
+  generated) when associated, then the bounded transport stop. Resume is
+  the recovery restart (`Device::recover`: the MAC, chains, channels and
+  PHY must come back unchanged).
+- Gen2 (`module/mvm_netdev.rs`): `Operation::Close`, the same report, then
+  `Operation::Suspend` (`suspend_transport`); the stopped owner is restarted
+  by `Operation::Recover` on resume.
+
+While suspended, `SCAN_REQUEST` and `CONNECT` are refused with `-EBUSY`. A
+failed suspend leaves the radio usable, because the kernel does not resume
+it. After a failed resume the radio retries the restart before the next
+scan or connect. Built in, a failed resume leaves the device suspended.
+SHUTDOWN returns 0, as Linux has no shutdown hook. The registration is
+optional: if it is refused, probe continues and logs it.
+
+**Not covered.** WoWLAN/D3 and net-detect in the module (B29). Runtime PM
+is not covered either; the built-in driver has none. Tests: none new (the
+module callback is reached only through the module loader; the
+`modules/e2e` iwlwifi fixture does not suspend).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

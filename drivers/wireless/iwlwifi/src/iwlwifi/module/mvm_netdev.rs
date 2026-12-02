@@ -26,6 +26,9 @@
 //! - **disconnect** — `Operation::Close`;
 //! - **recovery** — a failed owner is restarted (`Operation::Recover`)
 //!   before the next scan;
+//! - **system sleep** (`module/system_pm.rs`) — `system_suspend` /
+//!   `system_resume` without WoWLAN: leave the BSS, `Operation::Suspend`,
+//!   the retained restart on resume;
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
 //!   switch and Michael MIC failure events, station statistics and survey,
 //!   the user TX power, as `step_native` raises and applies them.
@@ -195,10 +198,12 @@ struct Radio {
     firmware: Cap<FirmwareBlob, Read>,
     source: Source,
     state: Mutex<State>,
-    /// The owner failed: restart before the next scan.
     /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
     power_save: AtomicBool,
+    /// The owner failed: restart before the next scan.
     terminal: AtomicBool,
+    /// System sleep stopped the transport (system_pm.rs).
+    suspended: AtomicBool,
     /// A close is in progress (`Owner::bind_station_stop`).
     stopping: Arc<AtomicBool>,
     /// Carrier and the controlled port.
@@ -672,6 +677,62 @@ impl Radio {
         result.map_err(|_| WirelessError::HardwareError)
     }
 
+    /// Linux non-WoWLAN system suspend (`mvm_device::system_suspend`):
+    /// mac80211 `ieee80211_mgd_quiesce` leaves the BSS with the ordinary
+    /// close owner (cfg80211 reports a locally generated disconnect), then
+    /// `iwl_mvm_mac_stop` stops the transport (`Operation::Suspend`).
+    async fn system_suspend(&self) -> Result<(), &'static str> {
+        if self.suspended.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let associated = self.link_up();
+        if !self.terminal.load(Ordering::Acquire) {
+            if self.disassociate().await.is_err() {
+                self.suspended.store(false, Ordering::Release);
+                return Err("MVM suspend could not leave the BSS");
+            }
+        }
+        if associated {
+            let _ = self.report(
+                wifi::OP_DISCONNECTED,
+                &netdev::encode_disconnected(wifi::REASON_DEAUTH_LEAVING, true),
+            );
+        }
+        let mut state = self.state.lock().await;
+        state.pending = None;
+        state.scan_time = None;
+        self.tx.lock().clear();
+        if self.terminal.load(Ordering::Acquire) {
+            // Already stopped by a failure; resume restarts it.
+            return Ok(());
+        }
+        let result = {
+            let State { owner, .. } = &mut *state;
+            self.fenced(Fence::Source, None, owner.suspend_transport())
+                .await
+        };
+        // The stopped owner is restarted on resume (`recover_failed`).
+        state.owner.station_fail();
+        let _ = self.down(true);
+        if result.is_err() {
+            self.suspended.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    /// Resume: `ieee80211_reconfig` -> `iwl_mvm_up` through the retained
+    /// restart; the station starts unassociated. A failed restart is
+    /// retried before the next scan.
+    async fn system_resume(&self) -> Result<(), WirelessError> {
+        if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut state = self.state.lock().await;
+        let result = self.recover(&mut state).await;
+        self.suspended.store(false, Ordering::Release);
+        result
+    }
+
     /// One `step_native` station pass with its follow-up operation; the
     /// station-extension reports go to `reports`.
     async fn step(&self, state: &mut State, reports: &mut Vec<station_ext::Report>) -> Step {
@@ -1015,6 +1076,11 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         // SAFETY: the gate lends `len` readable bytes for the call.
         unsafe { core::slice::from_raw_parts(payload, len) }.to_vec()
     };
+    if radio.suspended.load(Ordering::Acquire)
+        && matches!(event, wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT)
+    {
+        return EBUSY;
+    }
     match event {
         wifi::EVENT_SCAN_REQUEST => {
             let Some(request) = netdev::decode_scan_request(&bytes) else {
@@ -1119,6 +1185,27 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         }
         _ => radio.ext.event(event, &bytes).unwrap_or(EOPNOTSUPP),
     }
+}
+
+/// System suspend of a Gen2 radio: `None` when none is bound.
+pub(super) async fn system_suspend() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_suspend().await {
+        Ok(()) => 0,
+        Err(error) => {
+            netdev::log(format_args!("suspend failed: {error}"));
+            EIO
+        }
+    })
+}
+
+/// System resume of a Gen2 radio: `None` when none is bound.
+pub(super) async fn system_resume() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_resume().await {
+        Ok(()) => 0,
+        Err(_) => EIO,
+    })
 }
 
 /// A `CONNECT` without a BSSID: the strongest matching network of the last
@@ -1277,6 +1364,7 @@ pub(crate) async fn start(
             scan_time: None,
         }),
         terminal: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
         power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
             super::super::ps::POWER_SCHEME,
         )),

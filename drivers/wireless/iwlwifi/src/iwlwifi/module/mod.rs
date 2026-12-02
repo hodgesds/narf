@@ -19,11 +19,12 @@
 //! - [`station_ext`] — the host's station extensions both radios carry:
 //!   CQM, channel-switch and Michael MIC failure events, station
 //!   statistics and survey, the user TX power;
+//! - [`system_pm`] — system sleep without WoWLAN (`narf_register_device_pm`);
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
 //!
 //! Scope is every id of the built-in table. Built in only: AP/P2P/monitor,
-//! scheduled scan, MLO further links, roaming, WoWLAN/D3 and system PM, and
-//! BIOS SAR/PPAG.
+//! scheduled scan, MLO further links, roaming, WoWLAN/D3, and BIOS
+//! SAR/PPAG.
 
 pub(crate) mod absent;
 pub mod kernel;
@@ -32,6 +33,7 @@ pub(crate) mod netdev;
 pub(crate) mod pci;
 pub(crate) mod regulatory;
 pub(crate) mod station_ext;
+pub(crate) mod system_pm;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_module_rt::exec::Executor;

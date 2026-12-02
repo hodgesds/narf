@@ -31,6 +31,9 @@
 //!   and policy-loss detection (reported as `DISCONNECTED`), and a transport
 //!   stop with firmware restart before the next operation on any failure.
 //! - **disconnect** — `DISCONNECT` runs `Device::close_locked`.
+//! - **system sleep** (`module/system_pm.rs`) — `Device::system_suspend` /
+//!   `system_resume` without WoWLAN: leave the BSS, stop the transport,
+//!   restart the firmware on resume.
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
 //!   switch and Michael MIC failure events, station statistics and survey,
 //!   the user TX power, as the built-in service step raises and applies
@@ -221,6 +224,9 @@ struct Radio {
     dead: AtomicBool,
     /// The host aborted the running scan.
     abort: AtomicBool,
+    /// System sleep stopped the transport (system_pm.rs); scan and connect
+    /// wait for resume.
+    suspended: AtomicBool,
     /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
     power_save: AtomicBool,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
@@ -957,6 +963,50 @@ impl Radio {
         Ok(())
     }
 
+    // ── System sleep (`Device::system_suspend` / `system_resume`) ─────
+
+    /// Linux non-WoWLAN suspend (`iwl_mld_suspend` without WoWLAN):
+    /// mac80211 quiesces the station with the ordinary disconnect (cfg80211
+    /// reports it as locally generated), then `iwl_mld_mac80211_stop`
+    /// stops the transport.
+    async fn system_suspend(&self) -> Result<(), WirelessError> {
+        if self.suspended.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.abort.store(true, Ordering::Release);
+        let associated = self.connected().is_some();
+        let left = self.disassociate().await;
+        if associated {
+            let _ = self.report(
+                wifi::OP_DISCONNECTED,
+                &encode_disconnected(wifi::REASON_DEAUTH_LEAVING, true),
+            );
+        }
+        let mut state = self.state.lock().await;
+        state.beacons.clear();
+        let _ = self.stop_locked(&mut state).await;
+        if left.is_err() || self.dead.load(Ordering::Acquire) {
+            // A failed suspend is not resumed: leave the radio usable.
+            self.suspended.store(false, Ordering::Release);
+            return Err(WirelessError::HardwareError);
+        }
+        Ok(())
+    }
+
+    /// Resume: `iwl_mld_mac80211_start` -> firmware restart and the runtime
+    /// configuration through the recovery owner. The station starts
+    /// unassociated. A failed restart is retried by the next scan or
+    /// connect (`ready`).
+    async fn system_resume(&self) -> Result<(), WirelessError> {
+        if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut state = self.state.lock().await;
+        let result = self.recover(&mut state).await;
+        self.suspended.store(false, Ordering::Release);
+        result
+    }
+
     // ── Service (`Device::step_owned`, station branch) ───────────────
 
     async fn step(&self, state: &mut State) -> Step {
@@ -1350,6 +1400,11 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
         // SAFETY: the gate lends `len` readable bytes for the call.
         unsafe { core::slice::from_raw_parts(payload, len) }.to_vec()
     };
+    if radio.suspended.load(Ordering::Acquire)
+        && matches!(event, wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT)
+    {
+        return EBUSY;
+    }
     match event {
         wifi::EVENT_SCAN_REQUEST => {
             let Some(request) = decode_scan_request(&bytes) else {
@@ -1808,6 +1863,7 @@ pub(crate) fn publish(
         bssid: AtomicU64::new(0),
         dead: AtomicBool::new(false),
         abort: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
         power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
             super::super::ps::POWER_SCHEME,
         )),
@@ -1824,6 +1880,25 @@ pub(crate) fn publish(
     }
     *RADIO.lock() = Some(radio.clone());
     let _ = super::EXEC.spawn(radio.service());
+}
+
+/// System suspend of a Gen3 radio: `None` when none is bound.
+pub(super) async fn system_suspend() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_suspend().await {
+        Ok(()) => 0,
+        Err(WirelessError::Busy) => EBUSY,
+        Err(_) => EIO,
+    })
+}
+
+/// System resume of a Gen3 radio: `None` when none is bound.
+pub(super) async fn system_resume() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_resume().await {
+        Ok(()) => 0,
+        Err(_) => EIO,
+    })
 }
 
 /// The associated BSSID, for diagnostics.
