@@ -47,6 +47,8 @@ pub mod pks;
 pub mod pku;
 pub mod pmi;
 pub mod pmu;
+pub mod pmu_events;
+pub mod pmu_hybrid;
 pub mod probe;
 pub mod pt;
 pub mod rar;

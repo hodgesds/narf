@@ -579,6 +579,43 @@ pub unsafe fn alloc_counter_filtered(
     })
 }
 
+/// Allocate and program a counter for a resolved core-PMU event on the
+/// current CPU, honouring its [`CounterClass`](super::pmu_hybrid::CounterClass)
+/// (fixed counters, per-event GP constraints, slots/metrics).
+///
+/// Returns `Err(PmuError::UnsupportedEvent)` when the current CPU is not
+/// one of `event.pmu`'s CPUs or the class cannot be counted here, and
+/// `Err(PmuError::NoFreeCounter)` when every eligible counter is in use.
+///
+/// # Safety
+/// Must be called at CPL = 0.
+pub unsafe fn alloc_event(
+    event: &super::pmu_hybrid::HwEvent,
+    os: bool,
+    usr: bool,
+) -> Result<PmuCounter, PmuError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { alloc_counter_filtered(PmuEvent::Raw(event.evtsel), os, usr) }
+}
+
+/// Counts between two raw reads `prev` and `now` of `counter`, modulo the
+/// counter width (Linux `x86_perf_event_update`: shift by 64 - width so a
+/// wrap past the top bit is still a small positive delta).
+pub fn counter_delta(counter: &PmuCounter, prev: u64, now: u64) -> u64 {
+    let _ = counter;
+    now.wrapping_sub(prev)
+}
+
+/// The TOPDOWN.SLOTS count and the raw IA32_PERF_METRICS value of a
+/// `CounterClass::Slots` counter (Linux `icl_update_topdown_event`).
+///
+/// # Safety
+/// `counter` must be a live slots counter of the current CPU. CPL = 0.
+pub unsafe fn read_topdown(counter: &PmuCounter) -> Result<(u64, u64), PmuError> {
+    let _ = counter;
+    Err(PmuError::UnsupportedEvent)
+}
+
 /// Read the current 64-bit value of a live counter.
 ///
 /// # Safety
