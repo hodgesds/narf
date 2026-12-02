@@ -22,6 +22,8 @@ pub struct FirmwareApi<'a> {
     pub num_links: Option<u8>,
     /// SRAM error-table addresses named by the file (fw_dump.rs).
     pub(in crate::iwlwifi) error_tables: super::fw_dump::ErrorTables,
+    /// The ini debug TLVs in file order (debug_ini.rs).
+    pub(in crate::iwlwifi) debug_tlvs: alloc::vec::Vec<(u32, &'a [u8])>,
 }
 
 impl<'a> FirmwareApi<'a> {
@@ -84,10 +86,13 @@ impl<'a> FirmwareApi<'a> {
             super::fw_dump::TLV_UMAC_DEBUG_ADDRS | super::fw_dump::TLV_LMAC_DEBUG_ADDRS => {
                 self.error_tables.debug_addrs_tlv(tag, data)?;
             }
-            super::fw_dump::TLV_TYPE_REGIONS => {
-                // The ini region is also the debug TLV parser's.
-                self.error_tables.region_tlv(data);
-                return Ok(false);
+            super::debug_ini::TLV_DEBUG_BASE..=super::debug_ini::TLV_CONF_SET => {
+                // iwl-drv.c: a REGIONS TLV names error tables first, then
+                // every debug TLV goes to iwl_dbg_tlv_alloc.
+                if tag == super::fw_dump::TLV_TYPE_REGIONS {
+                    self.error_tables.region_tlv(data);
+                }
+                self.debug_tlvs.push((tag, data));
             }
             18 | 22 | 23 | 29 | 30 | 48 | 52 | 73 | 74 | 0x100 | 0x101 => {
                 return Err("malformed firmware API TLV")

@@ -192,6 +192,7 @@ mod smps;
 mod twt;
 mod coex;
 mod fw_dump;
+mod debug_ini;
 pub use sc_mlo_assoc::MldLinkCandidate;
 mod sc_security;
 mod sc_ttlm_neg;

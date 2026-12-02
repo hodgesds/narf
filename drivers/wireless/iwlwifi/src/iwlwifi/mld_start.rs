@@ -71,5 +71,7 @@ pub(super) async fn configure(
     hardware
         .command(3, 9, &station_api::link(1, mac, false, 1, 0, 1))
         .await?;
+    // iwl_m{vm,ld} after the init sequence: POST_INIT, PERIODIC.
+    hardware.debug_post_init().await;
     Ok(nvm)
 }

@@ -8003,6 +8003,56 @@ Tests (unexecuted): `wireless/module-wire`
 `smoke_module_host_sched_scan_follows_ext_flags`.
 
 
+### 3.185 Firmware debug ini TLVs and the DRAM monitor (B28, part 2)
+
+**Linux source.** iwl-dbg-tlv.c (`iwl_dbg_tlv_alloc` and its per-type
+allocators, `iwl_dbg_tlv_init_cfg`, `iwl_dbg_tlv_alloc_fragments`,
+`iwl_dbg_tlv_update_drams`, `iwl_dbg_tlv_apply_buffers`,
+`iwl_dbg_tlv_send_hcmds`, `iwl_dbg_tlv_apply_config`,
+`iwl_dbg_tlv_gen_active_trig_list`, `_iwl_dbg_tlv_time_point`), iwl-drv.c
+(`enable_ini`, `domains_bitmap`), pcie/ctxt-info-v2.c
+(`iwl_pcie_ctxt_info_dbg_enable`), pcie/gen1_2/trans.c
+(`iwl_pcie_apply_destination_ini`). Code: `debug_ini.rs` (state, layouts),
+`runtime_debug_ini.rs` (DMA fragments, device writes).
+
+**Behaviour.** The firmware file's TLVs 0x1000005..0x100000a are kept
+with Linux's default `enable_ini` (`ENABLE_INI`: always-on domain only),
+version table and per-type checks; a rejected TLV marks the config
+corrupted, which still counts as ini-valid. Time points: `EARLY` (before
+the boot context is published, every start) builds the active trigger
+lists once, allocates the DRAM monitor fragments of the first configured
+location (Gen2 one DBGC1 fragment, AX210 up to DBGC3, Bz/Sc all; halving
+retry, `min_size`), clears them on later starts, writes `iwl_dram_info`
+into DBGC1's first fragment with capability 104, applies `EARLY` config
+sets and gives DBGC1 to the firmware: Gen3 through the context-info
+scratch (`EARLY_DEBUG_EN` plus the DRAM/SMEM/NPK destination bit,
+`hwm_cfg` base/size/`ucode_preset`), Gen2 through
+`MON_BUFF_BASE/END_ADDR_VER2` or `CSR_HW_IF_CONFIG_REG` bit 7 (SMEM).
+`AFTER_ALIVE` (after ALIVE and the PNVM) sends `BUFFER_ALLOCATION`
+(DEBUG_GROUP 0x8, capability 93 without 104) for the other fragments, the
+TLV host commands and config sets; `POST_INIT` and `PERIODIC` follow the
+op mode's init sequence (host commands; config at `POST_INIT`).
+`FW_ASSERT` / `FW_HW_ERROR` (MSI-X `HW_ERR`) apply their config sets after
+the error logs (§3.107); their host commands are not sent (the firmware is
+dead). Config sets: periphery MAC (prph under NIC access), device memory,
+CSR, `DBGC_DRAM_ADDR` (`iwl_dbgc1_info` into SMEM) and
+`PERIPH_SCRATCH_HWM`. The fragments live with the transport's DMA
+resources and survive restarts. Both builds. The always-on TLVs of the
+shipped AX200/AX210/Bz/Sc images are regions and triggers (plus Bz/Sc
+assert config sets); their buffer allocations and host commands sit in
+preset domains, so by default no DRAM monitor is allocated, as in Linux.
+
+**Not covered.** The external `iwl-debug-yoyo.bin` and the `enable_ini`
+presets (no module parameter; `debug_ini::ini_domains` mirrors their
+domain selection), the legacy (non-ini) monitor Linux allocates on Gen3
+when no ini TLV is valid, the time points NARF has no hook for (TX/assoc
+failures, missed beacons, D3, scan, EMLSR, user trigger), periodic
+trigger timers. Trigger collection is §3.186. Tests (unexecuted):
+`smoke_iwl_debug_ini_tlv_alloc_follows_linux`,
+`smoke_iwl_debug_ini_active_triggers_and_init_cfg`,
+`smoke_iwl_debug_ini_dram_monitor`, `smoke_iwl_debug_ini_config_sets`
+(`drivers/wireless/iwlwifi/fw_dump`).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

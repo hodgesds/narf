@@ -245,6 +245,8 @@ impl Owner {
         if adopt {
             self.security.adopt_ledger(mac);
         }
+        // iwl_mvm_mac_start after iwl_mvm_up: POST_INIT, PERIODIC.
+        self.hardware.debug_post_init().await;
         self.phase = Phase::Configured;
         Ok(())
     }

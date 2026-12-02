@@ -60,12 +60,15 @@ pub fn context(
     Ok(out)
 }
 
+/// `control_flags`: 4K RX buffers, legacy responses, 256-byte TFH
+/// descriptors (the debug destination bits are added at start).
+pub const SCRATCH_CONTROL_FLAGS: u32 = (1 << 16) | (1 << 17) | (3 << 18);
+
 pub fn scratch(hw_rev: u16, free: u64) -> [u8; SCRATCH_BYTES] {
     let mut out = [0; SCRATCH_BYTES];
     put16(&mut out, 0, hw_rev);
     put16(&mut out, 4, (SCRATCH_BYTES / 4) as u16);
-    // 4K RX buffers, legacy responses, 256-byte TFH descriptors.
-    put32(&mut out, 8, (1 << 16) | (1 << 17) | (3 << 18));
+    put32(&mut out, 8, SCRATCH_CONTROL_FLAGS);
     put64(&mut out, 48, free);
     out
 }

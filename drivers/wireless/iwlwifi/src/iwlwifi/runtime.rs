@@ -586,6 +586,8 @@ struct Resources {
     commands: CommandQueue,
     boot: BootImage,
     data: Vec<super::data_queue::DataQueue>,
+    /// The ini debug TLVs and DRAM monitor (runtime_debug_ini.rs).
+    debug: Option<alloc::boxed::Box<debug_owner::DebugIni>>,
 }
 
 /// Serialized by an async mutex in the interface. Command waits drive
@@ -810,6 +812,7 @@ impl Hardware {
                 commands,
                 boot,
                 data: Vec::new(),
+                debug: None,
             }),
             device,
             cap,
@@ -1263,6 +1266,7 @@ impl Hardware {
         self.armed = true;
         self.resources.rx.publish(&mut self.mmio)?;
         dma_barrier();
+        self.debug_early(parsed);
         let boot = &self.resources.boot;
         if self.format == rx_rfh::CompletionFormat::Qu {
             super::context_v1::publish(&mut self.mmio, boot.context.dma_addr().raw())
@@ -1340,6 +1344,12 @@ impl Hardware {
             }
         }
         self.retain_eht_boot(parsed, &alive.payload)?;
+        // iwl_m{vm,ld}: IWL_FW_INI_TIME_POINT_AFTER_ALIVE after ALIVE and
+        // the PNVM, before the init sequence.
+        let after_alive = super::debug_ini::tp::AFTER_ALIVE;
+        if self.debug_time_point_due(after_alive) {
+            crate::future_heap::build(|| self.debug_time_point(after_alive)).await;
+        }
         if self.format == rx_rfh::CompletionFormat::Qu || self.is_mvm89() {
             // MVM unified image: allow firmware to populate NVM, then signal
             // completion. Do not send MLD's separate PHY configuration flow.
@@ -1405,6 +1415,9 @@ impl Hardware {
                 // unless the device is gone (iwl_trans_is_dead).
                 if causes.fh != u32::MAX && causes.hw != u32::MAX {
                     self.dump_error_logs();
+                    // iwl_fw_error_collect: MSIX_HW_INT_CAUSES_REG_HW_ERR
+                    // selects the HW-error time point.
+                    self.debug_error_time_point(causes.hw & (1 << 29) != 0);
                 }
                 return Err("Wi-Fi firmware/device error");
             }
@@ -2001,12 +2014,15 @@ impl Hardware {
             &rx,
             &commands,
         )?;
+        // The DRAM monitor outlives restarts (iwl_dbg_tlv_init_cfg clears it).
+        let debug = self.resources.debug.take();
         let resources = Resources {
             rx,
             extra_rx: Vec::new(),
             commands,
             boot,
             data: Vec::new(),
+            debug,
         };
         // SAFETY: DMA stop was acknowledged and PCI BME is clear.
         // All fallible allocations precede this replacement.
@@ -2528,6 +2544,9 @@ mod coex_owner;
 
 #[path = "runtime_fw_dump.rs"]
 mod fw_dump_owner;
+
+#[path = "runtime_debug_ini.rs"]
+mod debug_owner;
 
 #[cfg(feature = "builtin")]
 #[path = "runtime_mld_power.rs"]

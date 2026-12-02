@@ -38,7 +38,7 @@ impl Hardware {
     }
 
     /// `_iwl_trans_pcie_grab_nic_access`; `Some(previous request bit)`.
-    fn grab_nic_access(&mut self) -> Option<bool> {
+    pub(super) fn grab_nic_access(&mut self) -> Option<bool> {
         let bz = self.format == rx_rfh::CompletionFormat::Bz;
         let (write, mask, poll) = if bz {
             (BZ_MAC_ACCESS_REQ, BZ_MAC_STATUS, BZ_MAC_STATUS)
@@ -66,7 +66,7 @@ impl Hardware {
         None
     }
 
-    fn release_nic_access(&mut self, held: bool) {
+    pub(super) fn release_nic_access(&mut self, held: bool) {
         if held {
             return;
         }

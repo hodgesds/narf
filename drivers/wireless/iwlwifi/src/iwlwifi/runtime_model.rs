@@ -321,6 +321,7 @@ pub(in crate::iwlwifi) fn create_for_format(
                 _sections: Vec::new(),
             },
             data: vec![queue],
+            debug: None,
         }),
         device: BusDevice {
             addr: BusAddr::Pcie(address),
