@@ -724,6 +724,11 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
         // Either arm failing means we cannot wake — refuse to
         // sleep.
         install_real_mode_wake_stub(cr3, entry_virt)?;
+        // SAFETY: `REAL_MODE_WAKE_STUB_PHYS` (0x8000) is below 1 MiB
+        // and the stub was just installed there by
+        // `install_real_mode_wake_stub` above; the arm validates the
+        // parsed FACS and refuses with `FacsNotParsed` before writing.
+        // SAFETY: Valid memory or trusted environment
         if unsafe {
             narf_acpi::arm_s3_waking_vector_real_mode(
                 narf_arch::x86_64::s3_resume::REAL_MODE_WAKE_STUB_PHYS,
