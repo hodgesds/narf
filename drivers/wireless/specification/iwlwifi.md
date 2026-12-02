@@ -7961,6 +7961,48 @@ Hunting-and-pecking SAE with a 6 GHz link. Tests (unexecuted):
 `smoke_iwl_mld_mlo_scan_mixes_6ghz_passive`
 (`drivers/wireless/iwlwifi/mlo`).
 
+### 3.176 iwlwifi.ko scheduled scan (B29, part; Gen3 idle station)
+
+**Linux.** `iwl_mvm_mac_sched_scan_start` / `iwl_mld_mac80211_sched_scan_start`
+(`iwl_*_sched_scan_start`: SCAN_OFFLOAD_UPDATE_PROFILES, SCAN_REQ_UMAC on
+the scheduled UID), the MATCH_FOUND / iteration / SCAN_COMPLETE_UMAC
+notifications (`ieee80211_sched_scan_results`,
+`ieee80211_sched_scan_stopped`) and `iwl_*_scan_stop(SCHED)`.
+
+**Host.** The `WIFI` host gains `ext::SCHED_SCAN`
+(drivers/wireless/specification/spec.md §4.1, `narf_wireless::module_wire`):
+the module reports its limits once (`SCHED_SCAN_SUPPORT`, with the
+pass-all flag); nl80211 START/STOP_SCHED_SCAN become `SCHED_SCAN_START`
+(the parsed request) and `SCHED_SCAN_STOP`; found BSSs arrive as
+`SCHED_SCAN_RESULT` and are published by `SCHED_SCAN_RESULTS` into the
+GET_SCAN cache before NL80211_CMD_SCHED_SCAN_RESULTS; a module-side end is
+`SCHED_SCAN_STOPPED`. The module validates the request in its callback;
+the firmware start runs afterwards, and its failure is reported as
+STOPPED (built in, START waits for the receipt).
+
+**Module.** The Gen3 radio reports the built-in limits
+(`Device::scheduled_support`: 8 match sets, 20 SSIDs, 256 IE octets, two
+plans of 65535 s / 254 iterations, every NVM channel, random address,
+pass-all). The firmware steps are the built-in ones, now shared in
+`scheduled_start.rs` (`sc_scheduled.rs` delegates to it): channels from the
+request's frequencies (non-PSC 6 GHz removed), the masked random address,
+the probe power and MCC for directed probes, the profiles and
+SCAN_REQ_UMAC, the notification pass, and SCAN_ABORT_UMAC with its
+terminal UID. A host request epoch makes a START that the host already
+stopped a no-op, and retires a scan that outlived its request. A scan
+or connect is refused (`-EBUSY`) while the scheduled scan runs, as built
+in; system suspend ends it (reported as STOPPED). A malformed scan
+notification stops the transport and ends the request.
+
+**Not covered.** The associated (MLD serving-link) scheduled scan: its
+RF authority (`mld_policy::ScanAuthority`) is bound to the built-in
+device, so the module refuses a start while associated, as mvm does. The
+Gen2 (AX200/AX201) scheduled scan and WoWLAN net-detect in the module.
+Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_sched_scan_records`; `wireless/module-host`
+`smoke_module_host_sched_scan_follows_ext_flags`.
+
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

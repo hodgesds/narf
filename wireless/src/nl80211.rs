@@ -2,7 +2,7 @@
 
 mod control;
 
-pub(crate) use control::scheduled_results;
+pub(crate) use control::{module_scheduled_results, scheduled_results};
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;

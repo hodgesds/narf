@@ -23,11 +23,13 @@
 //!   [`wowlan`]'s D3 configuration for an associated station;
 //! - [`monitor`] — monitor mode for both radios (`SET_IFTYPE` /
 //!   `SET_MONITOR_CHANNEL`, the receive-only listener, AF_PACKET capture);
+//! - [`scheduled`] — the scheduled scan (`ext::SCHED_SCAN`) of an idle
+//!   station;
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
 //!
 //! Scope is every id of the built-in table. Built in only: AP/P2P, monitor
-//! injection, scheduled scan and net-detect, MLO further links, Gen2
-//! roaming, and BIOS SAR/PPAG.
+//! injection, the associated (MLD) scheduled scan, Gen2 scheduled scan,
+//! net-detect, MLO further links, Gen2 roaming, and BIOS SAR/PPAG.
 
 pub(crate) mod absent;
 pub mod kernel;
@@ -36,6 +38,7 @@ pub(crate) mod mvm_netdev;
 pub(crate) mod netdev;
 pub(crate) mod pci;
 pub(crate) mod regulatory;
+pub(crate) mod scheduled;
 pub(crate) mod station_ext;
 pub(crate) mod system_pm;
 pub(crate) mod wowlan;

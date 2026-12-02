@@ -42,13 +42,16 @@
 //!   switch and Michael MIC failure events, station statistics and survey,
 //!   the user TX power, as the built-in service step raises and applies
 //!   them.
+//! - **scheduled scan** (`module/scheduled.rs`) — `sc_scheduled.rs`'s
+//!   firmware owner for an idle station (`ext::SCHED_SCAN`): START/STOP
+//!   events, the match/complete notifications reported as results and
+//!   stops.
 //! - **monitor** (`module/monitor.rs`) — `monitor_device.rs`'s down-only
 //!   role switch and channel, and on administrative UP the receive-only
 //!   `monitor_session` listener with its captures published to AF_PACKET.
 //!
 //! Not carried (built-in only): AP, P2P, monitor injection and virtual
-//! interfaces;
-//! scheduled scan; MLO (the v2 `CONNECT` has no MLO request); net-detect;
+//! interfaces; the scheduled scan beside an association; MLO (the v2 `CONNECT` has no MLO request); net-detect;
 //! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
 //! (`module/platform_power.rs`).
 
@@ -60,7 +63,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_wireless::scan::{BssSecurity, ColocatedAp};
-use narf_wireless::{BssInfo, ScanRequest, WirelessError};
+use narf_wireless::{BssInfo, ScanRequest, SchedScanRequest, WirelessError};
 
 use super::super::connection::wowlan::Handoff;
 use super::super::connection::{AuthMethod, Beacon, Connection};
@@ -79,6 +82,7 @@ use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
 use super::monitor;
 use super::regulatory;
+use super::scheduled;
 use super::station_ext;
 use super::wowlan;
 
@@ -205,6 +209,8 @@ struct State {
     stop_completed: bool,
     /// The running monitor listener (`monitor_device.rs`).
     monitor: Option<Box<monitor_session::Session>>,
+    /// The running scheduled scan (`sc_scheduled.rs`'s owner).
+    scheduled: Option<Box<scheduled::Owner>>,
 }
 
 impl State {
@@ -258,6 +264,8 @@ struct Radio {
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
     /// Monitor mode (`monitor_device.rs`'s netdev state).
     monitor: Box<monitor::Host>,
+    /// The host's scheduled-scan request (`ext::SCHED_SCAN`).
+    sched: Box<scheduled::Host>,
 }
 
 /// The radio callbacks find.
@@ -407,6 +415,12 @@ impl Radio {
     /// uncertain DMA. `true` when carrier was up.
     async fn stop_locked(&self, state: &mut State) -> bool {
         let lost = self.link_down();
+        // The stop ends a running scheduled scan (`cfg80211_sched_scan_stopped`).
+        if let Some(owner) = state.scheduled.take() {
+            self.sched.end_epoch(owner.epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
         state.needs_reset = true;
         state.clear_transmit(&self.tx);
         state.eapol.clear();
@@ -546,6 +560,10 @@ impl Radio {
             .filter(|ch| ch.band == Band::Six)
             .collect();
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
+        // `Device::scan`: no host scan beside the scheduled one.
+        if state.scheduled.is_some() {
+            return Err(WirelessError::Busy.into());
+        }
         self.ready(&mut state).await?;
         if state.connection.is_some() {
             return Err(WirelessError::Busy.into());
@@ -878,6 +896,10 @@ impl Radio {
             .request_snapshot()
             .map_err(|_| WirelessError::HardwareError)?;
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
+        // `Device::associate_links`: not beside a scheduled scan.
+        if state.scheduled.is_some() {
+            return Err(WirelessError::Busy);
+        }
         self.ready(&mut state).await?;
         if state.connection.is_some() {
             return Err(WirelessError::Busy);
@@ -1132,6 +1154,12 @@ impl Radio {
         let mut state = self.state.lock().await;
         state.beacons.clear();
         self.retire_monitor(&mut state);
+        // `iwl_mvm_suspend`: a running scheduled scan stops with the device.
+        if let Some(owner) = state.scheduled.take() {
+            self.sched.end_epoch(owner.epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
         let _ = self.stop_locked(&mut state).await;
         if left.is_err() || self.dead.load(Ordering::Acquire) {
             // A failed suspend is not resumed: leave the radio usable.
@@ -1298,11 +1326,14 @@ impl Radio {
             return step;
         }
         let mut receive_failed = false;
+        let mut sched_pass = None;
         {
             let State {
                 hardware,
                 connection,
                 eapol,
+                scheduled,
+                beacons,
                 ..
             } = &mut *state;
             hardware.retire_transmits();
@@ -1386,9 +1417,21 @@ impl Radio {
                     connection.authorized = false;
                     receive_failed = true;
                 }
+            } else if let Some(owner) = scheduled.as_deref_mut() {
+                sched_pass = Some(super::super::scheduled_start::drain(
+                    hardware,
+                    false,
+                    &owner.channels,
+                    &owner.request,
+                    beacons,
+                    &mut owner.results,
+                ));
             } else {
                 hardware.notifications.clear();
             }
+        }
+        if let Some(pass) = sched_pass {
+            self.scheduled_pass(state, pass, &mut step).await;
         }
         if receive_failed {
             // Closing carrier alone leaves firmware's autonomous station and
@@ -1610,6 +1653,183 @@ impl Radio {
         }
     }
 
+    // ── Scheduled scan (`sc_scheduled.rs`) ────────────────────────────
+
+    /// `start_scheduled`'s checks that need no firmware: an idle station
+    /// (the module carries the idle-only owner), no monitor, no running or
+    /// pending request, the channels and match profiles, and the
+    /// SCAN_REQ_UMAC preflight. `Ok` is the request's epoch.
+    fn scheduled_admit(&self, request: &SchedScanRequest) -> Result<u64, i32> {
+        if self.monitor.active()
+            || self.suspended.load(Ordering::Acquire)
+            || self.dead.load(Ordering::Acquire)
+            || self.link_up()
+            || self.connected().is_some()
+        {
+            return Err(EBUSY);
+        }
+        let state = self.state.try_lock().ok_or(EBUSY)?;
+        if state.connection.is_some() || state.scheduled.is_some() {
+            return Err(EBUSY);
+        }
+        let channels =
+            super::super::scheduled_start::channels(&self.channels, &self.six_channels, request)
+                .map_err(|errno| -errno)?;
+        super::super::scheduled_wire::profiles(&request.matches).map_err(|_| EINVAL)?;
+        let version = state.hardware.version(1, 0xd).ok_or(EOPNOTSUPP)?.0;
+        super::super::scheduled_wire::request_channels(
+            version,
+            &channels,
+            &alloc::vec![false; channels.len()],
+            self.mac,
+            self.phy,
+            request,
+        )
+        .map_err(|_| EINVAL)?;
+        drop(state);
+        self.sched.begin().ok_or(EBUSY)
+    }
+
+    /// `Device::start_scheduled` for an idle station: restart a stopped
+    /// transport, then the firmware start. A failure stops the transport
+    /// and ends the request (`SCHED_SCAN_STOPPED`); a request the host
+    /// already stopped is not started.
+    async fn scheduled_start(&self, epoch: u64, request: SchedScanRequest) {
+        let mut state = self.state.lock().await;
+        if !self.sched.current(epoch) {
+            return;
+        }
+        let started = self
+            .scheduled_start_locked(&mut state, epoch, request)
+            .await;
+        if !started && self.sched.current(epoch) {
+            self.sched.end_epoch(epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
+    }
+
+    async fn scheduled_start_locked(
+        &self,
+        state: &mut State,
+        epoch: u64,
+        request: SchedScanRequest,
+    ) -> bool {
+        if state.connection.is_some()
+            || state.scheduled.is_some()
+            || state.monitor.is_some()
+            || self.monitor.active()
+            || self.suspended.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if (state.needs_reset || state.hardware.is_failed()) && self.recover(state).await.is_err() {
+            return false;
+        }
+        let Ok(channels) =
+            super::super::scheduled_start::channels(&self.channels, &self.six_channels, &request)
+        else {
+            return false;
+        };
+        let Ok(local) = super::super::scheduled_start::address(self.mac, &request) else {
+            return false;
+        };
+        let Ok(profile) = super::super::scheduled_wire::profiles(&request.matches) else {
+            return false;
+        };
+        let Some(version) = state.hardware.version(1, 0xd).map(|v| v.0) else {
+            return false;
+        };
+        state.needs_reset = true;
+        state.stop_completed = false;
+        let result = crate::future_heap::build(|| {
+            super::super::scheduled_start::firmware_start(
+                &mut state.hardware,
+                &self.policy,
+                self.phy,
+                &channels,
+                &request,
+                local,
+                &profile,
+                version,
+                None,
+            )
+        })
+        .await;
+        if result.is_err() {
+            log(format_args!("scheduled scan start failed"));
+            let _ = self.stop_locked(state).await;
+            return false;
+        }
+        state.needs_reset = false;
+        state.scheduled = Some(Box::new(scheduled::Owner {
+            epoch,
+            request,
+            channels,
+            results: Vec::new(),
+        }));
+        // A STOP during the firmware start: retire at once.
+        if !self.sched.current(epoch) {
+            self.retire_scheduled(state).await;
+        }
+        true
+    }
+
+    /// `Device::retire_scheduled` (idle owner): SCAN_ABORT_UMAC of the
+    /// scheduled UID; a failed abort runs the bounded transport stop.
+    async fn retire_scheduled(&self, state: &mut State) {
+        if state.scheduled.take().is_none() {
+            return;
+        }
+        state.hardware.clear_rf_policy();
+        let result = crate::future_heap::build(|| {
+            super::super::scheduled_start::abort(&mut state.hardware, false)
+        })
+        .await;
+        if result.is_err() {
+            let _ = self.stop_locked(state).await;
+        }
+    }
+
+    /// The step's scheduled-scan outcome (`scheduled_step_with_budget`):
+    /// a request the host dropped is retired; a malformed notification
+    /// stops the transport and ends the request; matches are published;
+    /// a firmware completion ends the request.
+    async fn scheduled_pass(
+        &self,
+        state: &mut State,
+        pass: super::super::scheduled_start::Pass,
+        step: &mut Step,
+    ) {
+        let Some(epoch) = state.scheduled.as_ref().map(|owner| owner.epoch) else {
+            return;
+        };
+        if !self.sched.current(epoch) {
+            self.retire_scheduled(state).await;
+            return;
+        }
+        if pass.malformed {
+            state.scheduled = None;
+            state.hardware.clear_rf_policy();
+            let _ = self.stop_locked(state).await;
+            self.sched.end_epoch(epoch);
+            step.reports.push(scheduled::stopped_report());
+            return;
+        }
+        if let Some(owner) = state.scheduled.as_ref() {
+            if pass.publish && !owner.results.is_empty() && !pass.stopped {
+                step.reports
+                    .extend(scheduled::results_reports(&owner.results));
+            }
+        }
+        if pass.stopped {
+            state.scheduled = None;
+            state.hardware.clear_rf_policy();
+            self.sched.end_epoch(epoch);
+            step.reports.push(scheduled::stopped_report());
+        }
+    }
+
     // ── Monitor (`monitor_device.rs`) ─────────────────────────────────
 
     fn monitor_plan(
@@ -1811,6 +2031,28 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
         monitor::EVENT_SET_MONITOR_CHANNEL => radio
             .monitor
             .set_channel(&bytes, |channel| radio.monitor_plan(channel)),
+        narf_wireless::module_wire::EVENT_SCHED_SCAN_START => {
+            let Ok(request) = narf_wireless::module_wire::decode_sched_scan_request(&bytes) else {
+                return EINVAL;
+            };
+            match radio.scheduled_admit(&request) {
+                Ok(epoch) => {
+                    let _ = super::EXEC.spawn(async move {
+                        radio.scheduled_start(epoch, request).await;
+                    });
+                    0
+                }
+                Err(errno) => errno,
+            }
+        }
+        narf_wireless::module_wire::EVENT_SCHED_SCAN_STOP => {
+            radio.sched.end();
+            let _ = super::EXEC.spawn(async move {
+                let mut state = radio.state.lock().await;
+                radio.retire_scheduled(&mut state).await;
+            });
+            0
+        }
         wifi::EVENT_SCAN_REQUEST => {
             let Some(request) = decode_scan_request(&bytes) else {
                 return EINVAL;
@@ -2233,7 +2475,9 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.extend_from_slice(list);
     }
     // `Device::supports_roam` (station iftype).
-    let mut ext = station_ext::EXT | narf_wireless::module_wire::ext::ROAM;
+    let mut ext = station_ext::EXT
+        | narf_wireless::module_wire::ext::ROAM
+        | narf_wireless::module_wire::ext::SCHED_SCAN;
     if radio.wowlan_api.is_some() {
         ext |= narf_wireless::module_wire::ext::WOWLAN;
     }
@@ -2311,6 +2555,9 @@ pub(crate) fn publish(
     }
     let wowlan_api = wowlan_admit(&hardware, &firmware.executable);
     let monitor_capable = monitor_session::supported(&hardware);
+    let sched = scheduled::Host::boxed(Some(scheduled::gen3_support(
+        nvm.channels.len() + nvm.six_channels.len(),
+    )));
     let radio = Arc::new(Radio {
         mac,
         ifindex,
@@ -2330,6 +2577,7 @@ pub(crate) fn publish(
             needs_reset: false,
             stop_completed: false,
             monitor: None,
+            scheduled: None,
         }),
         policy: mld_policy::Source::native(),
         policy_fence: IrqSafeSpinLock::new(None),
@@ -2349,6 +2597,7 @@ pub(crate) fn publish(
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
         monitor: monitor::Host::boxed(monitor_capable, ifindex),
+        sched,
     });
     let rc = radio.report(wifi::OP_REGISTER_WIPHY, &encode_register_wiphy(&radio));
     if let Some((opcode, record)) = radio
@@ -2356,6 +2605,9 @@ pub(crate) fn publish(
         .support_report(wowlan_api.map(|api| api.support()))
         .filter(|_| rc == 0)
     {
+        let _ = radio.report(opcode, &record);
+    }
+    if let Some((opcode, record)) = radio.sched.support_report().filter(|_| rc == 0) {
         let _ = radio.report(opcode, &record);
     }
     if rc != 0 {

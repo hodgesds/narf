@@ -323,3 +323,88 @@ fn smoke_module_wire_rfkill_record() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_rfkill_record);
+
+fn sched_request() -> crate::SchedScanRequest {
+    crate::NetDetectConfig {
+        probe_ssids: alloc::vec![b"narf".to_vec(), Vec::new()],
+        frequencies_mhz: alloc::vec![2412, 5180],
+        probe_ies: alloc::vec![0xdd, 2, 0x50, 0x6f],
+        matches: alloc::vec![
+            crate::NetDetectMatch {
+                ssid: b"narf".to_vec(),
+                rssi_threshold_dbm: Some(-70),
+            },
+            crate::NetDetectMatch {
+                ssid: Vec::new(),
+                rssi_threshold_dbm: None,
+            },
+        ],
+        plans: alloc::vec![
+            crate::NetDetectScanPlan {
+                interval_secs: 10,
+                iterations: Some(3),
+            },
+            crate::NetDetectScanPlan {
+                interval_secs: 60,
+                iterations: None,
+            },
+        ],
+        delay_secs: 2,
+        random_mac: Some(crate::scan::ScanRandomMac {
+            addr: [2, 0, 0, 0, 0, 0],
+            mask: [0xff, 0xff, 0xff, 0, 0, 0],
+        }),
+    }
+}
+
+/// `SCHED_SCAN_SUPPORT` and the scheduled request (`SCHED_SCAN_START`)
+/// round-trip; truncated, extended or inconsistent records are refused.
+fn smoke_module_wire_sched_scan_records() -> TestResult {
+    let support = crate::SchedScanSupport {
+        max_match_sets: 8,
+        max_ssids: 20,
+        max_ie_len: 256,
+        max_scan_plans: 2,
+        max_plan_interval_secs: 65535,
+        max_plan_iterations: 254,
+        max_frequencies: 60,
+        random_mac: true,
+    };
+    let record = encode_sched_scan_support(&support, true);
+    if decode_sched_scan_support(&record) != Ok((support, true)) {
+        return TestResult::Fail("SCHED_SCAN_SUPPORT did not round-trip");
+    }
+    let mut bad = record;
+    bad[18] = 4;
+    let mut no_sets = record;
+    no_sets[0] = 0;
+    if decode_sched_scan_support(&bad).is_ok()
+        || decode_sched_scan_support(&no_sets).is_ok()
+        || decode_sched_scan_support(&record[..19]).is_ok()
+    {
+        return TestResult::Fail("malformed SCHED_SCAN_SUPPORT accepted");
+    }
+    let request = sched_request();
+    let Some(bytes) = encode_sched_scan_request(&request) else {
+        return TestResult::Fail("scheduled request not encodable");
+    };
+    if decode_sched_scan_request(&bytes) != Ok(request.clone()) {
+        return TestResult::Fail("scheduled request did not round-trip");
+    }
+    let mut long = bytes.clone();
+    long.push(0);
+    if decode_sched_scan_request(&long).is_ok()
+        || decode_sched_scan_request(&bytes[..bytes.len() - 1]).is_ok()
+    {
+        return TestResult::Fail("scheduled request length not exact");
+    }
+    let mut zero = request.clone();
+    zero.plans[0].iterations = Some(0);
+    let mut ssid = request;
+    ssid.probe_ssids.push(alloc::vec![0x41; 33]);
+    if encode_sched_scan_request(&zero).is_some() || encode_sched_scan_request(&ssid).is_some() {
+        return TestResult::Fail("an uncarriable request encoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/module-wire", smoke_module_wire_sched_scan_records);

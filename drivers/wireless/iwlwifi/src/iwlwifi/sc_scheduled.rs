@@ -4,7 +4,7 @@ use super::*;
 use narf_wireless::ap_control::{RadioControlAuthority, RadioEventAuthority};
 use narf_wireless::SchedScanRequest;
 
-use super::super::native_band::{Band, Channel};
+use super::super::native_band::Channel;
 use super::super::scheduled_wire as wire;
 
 pub(super) struct Owner {
@@ -291,11 +291,8 @@ impl Device {
     }
 
     /// The firmware start of a scheduled scan, also the WoWLAN net-detect
-    /// scan (`iwl_mvm_sched_scan_start` / `iwl_mld_sched_scan_start` with
-    /// `IWL_*_SCAN_NETDETECT`: the same commands): the RF policy, MCC and
-    /// probe power for directed probes, then SCAN_OFFLOAD_UPDATE_PROFILES
-    /// and SCAN_REQ_UMAC. `home` is the serving link of an associated MLD
-    /// station and its scan authority.
+    /// scan (`scheduled_start::firmware_start`). `home` is the serving link
+    /// of an associated MLD station and its scan authority.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn scheduled_firmware_start(
         &self,
@@ -310,140 +307,42 @@ impl Device {
             &super::super::mld_policy::ScanAuthority,
         )>,
     ) -> Result<(), &'static str> {
-        let associated = home.is_some();
-        if let Some((home, scan)) = home {
-            let fence = self.policy.bind(home.clone())?;
-            hw.install_rf_policy(super::super::mld_policy::Authority::StationAndScan {
-                home: fence,
-                scan: scan.clone(),
-            })?;
-        } else {
-            hw.clear_rf_policy();
-        }
-        let mut permitted = alloc::vec![false;channels.len()];
-        let mut phy = self.phy;
-        if !request.probe_ssids.is_empty() {
-            if let Ok(domain) = self.policy.snapshot() {
-                if !associated {
-                    hw.install_rf_policy(super::super::mld_policy::Authority::Transaction(
-                        self.policy.transaction(&domain)?,
-                    ))?;
-                }
-                let mcc =
-                    super::super::connection::regulatory_channels_in_domain(hw, &domain).await?;
-                if let Some((home, _)) = home {
-                    // A correlated response updates current facts for every
-                    // old home capture, preserving its original geometry.
-                    home.refresh_mcc(&domain, mcc.clone())?;
-                }
-                let powers: Vec<_> = channels
-                    .iter()
-                    .map(|&channel| {
-                        if channel.band == Band::Six {
-                            None
-                        } else {
-                            super::super::connection::channel_power(
-                                &domain,
-                                channel.number,
-                                &mcc.channels,
-                                true,
-                            )
-                        }
-                    })
-                    .collect();
-                if let Some(power) = powers.iter().flatten().min() {
-                    // SET_DEVICE is a lasting additional global bound.
-                    // Never loosen the existing serving-link ceiling.
-                    let power = home.map_or(*power, |(home, _)| (*power).min(home.power()));
-                    hw.ensure_platform_power().await?;
-                    let mut body = station_api::tx_power(
-                        hw.version(1, 0x9f)
-                            .ok_or("scheduled TX power version absent")?
-                            .0,
-                        power,
-                    )?;
-                    body[0] = 1;
-                    let receipt = hw.command(1, 0x9f, &body).await?;
-                    if !receipt.payload.is_empty() {
-                        return Err("scheduled global power receipt ambiguous");
-                    }
-                }
-                permitted = powers.iter().map(Option::is_some).collect();
-                phy.he &= mcc.he_allowed;
-            }
-        }
-        let mut body =
-            wire::request_channels(version, &channels, &permitted, local, phy, &request)?;
-        if associated {
-            // scan.h GENERAL_PARAMS_API_VER_12: link0 is our actual
-            // single serving link; WILD timing for the current low-load
-            // owner, with no additional host PHY or channel switch.
-            body[11] = 0;
-            body[20..24].copy_from_slice(&120u32.to_le_bytes());
-            body[28..32].copy_from_slice(&30u32.to_le_bytes());
-        }
-        discard_notifications(hw, associated);
-        // Linux MLD sends this fixed API3 layout. The narrow ID is
-        // normalized to LONG_GROUP by the HostCommand owner; actual
-        // Sc metadata reports command3 in that normalized group.
-        hw.command(0, 0x6e, &profile).await?;
-        hw.command(1, 0xd, &body).await?;
-        Ok(())
+        let home = match home {
+            Some((program, scan)) => Some((
+                program,
+                super::super::mld_policy::Authority::StationAndScan {
+                    home: self.policy.bind(program.clone())?,
+                    scan: scan.clone(),
+                },
+            )),
+            None => None,
+        };
+        super::super::scheduled_start::firmware_start(
+            hw,
+            &self.policy,
+            self.phy,
+            channels,
+            request,
+            local,
+            profile,
+            version,
+            home,
+        )
+        .await
     }
 
-    /// The scan channels of a scheduled request: its frequencies, else
-    /// every NVM channel; non-PSC 6 GHz entries are removed as Linux does.
+    /// The scan channels of a scheduled request
+    /// (`scheduled_start::channels`).
     pub(super) fn scheduled_channels(
         &self,
         request: &SchedScanRequest,
     ) -> Result<Vec<Channel>, i32> {
-        let supported: Vec<_> = self
-            .channels
-            .iter()
-            .filter_map(|&ch| Channel::legacy(ch))
-            .chain(self.six_channels.iter().copied())
-            .collect();
-        let mut channels = if request.frequencies_mhz.is_empty() {
-            supported.clone()
-        } else {
-            let mut channels = Vec::new();
-            for &frequency in &request.frequencies_mhz {
-                let channel = supported
-                    .iter()
-                    .copied()
-                    .find(|ch| ch.frequency() == frequency)
-                    .ok_or(22)?;
-                if !channels.contains(&channel) {
-                    channels.push(channel);
-                }
-            }
-            channels
-        };
-        // Linux removes non-PSC6GHz from periodic scans and transmits no
-        // probes on the surviving6GHz entries. Geometry grants no RF right.
-        channels.retain(|ch| ch.band != Band::Six || ch.number % 16 == 5);
-        if channels.is_empty() {
-            return Err(22);
-        }
-        Ok(channels)
+        super::super::scheduled_start::channels(&self.channels, &self.six_channels, request)
     }
 
-    /// The probe source address: the request's random address under its
-    /// mask (`get_random_mask_addr`), else the station's.
+    /// The probe source address (`scheduled_start::address`).
     pub(super) fn scheduled_address(&self, request: &SchedScanRequest) -> Result<[u8; 6], i32> {
-        let Some(random) = &request.random_mac else {
-            return Ok(self.mac);
-        };
-        let mut bytes = [0; 6];
-        narf_crypto::try_fill_random_bytes(&mut bytes).map_err(|_| 5)?;
-        bytes[0] = (bytes[0] | 2) & !1;
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = (*byte & !random.mask[i]) | (random.addr[i] & random.mask[i]);
-        }
-        if bytes[0] & 1 != 0 || bytes == [0; 6] {
-            return Err(22);
-        }
-        Ok(bytes)
+        super::super::scheduled_start::address(self.mac, request)
     }
 
     /// Forced transport retirement must close copied passive results too:
@@ -511,92 +410,19 @@ impl Device {
             self.start_scheduled_retirement();
             return (publications, 0);
         }
-        let mut stopped = false;
-        let mut publish = false;
-        let mut malformed = false;
-        let mut index = 0;
-        for _ in 0..64 {
-            let Some(packet) = state.hardware.notifications.get(index) else {
-                break;
-            };
-            let consumed = packet.header.group_id == 0
-                && matches!(packet.header.cmd, 0xf | 0xb2 | 0xb5 | 0xd9);
-            let copy = packet.header.group_id == 0
-                && packet.header.cmd == 0xc1
-                && packet.receive_queue == 0;
-            if !consumed && !copy {
-                if owner.associated {
-                    index += 1;
-                } else {
-                    state.hardware.notifications.remove(index);
-                }
-                continue;
-            }
-            if copy {
-                // Parse only scan facts from the borrowed fallback MPDU. Data
-                // packets incur no duplicate allocation or owner replacement.
-                let copied = wire::copied_bss_channels(
-                    packet,
-                    false,
-                    state.hardware.band_in_rx_supported(),
-                    &owner.channels,
-                    &owner.request,
-                );
-                if owner.associated {
-                    index += 1;
-                } else {
-                    state.hardware.notifications.remove(index);
-                }
-                if let Some((beacon, bss)) = copied {
-                    if let Some(old) = state.beacons.iter_mut().find(|old| {
-                        old.bssid == beacon.bssid
-                            && old.band == beacon.band
-                            && old.channel == beacon.channel
-                    }) {
-                        old.update(beacon.clone());
-                    } else if state.beacons.len() < 256 {
-                        state.beacons.push(beacon.clone());
-                    }
-                    let entry = (bss, beacon.information_elements);
-                    if let Some(old) = owner.results.iter_mut().find(|old| {
-                        old.0.bssid == entry.0.bssid && old.0.frequency_mhz == entry.0.frequency_mhz
-                    }) {
-                        *old = entry;
-                    } else if owner.results.len() < 256 {
-                        owner.results.push(entry);
-                    }
-                }
-                continue;
-            }
-            let packet = state.hardware.notifications.remove(index).unwrap();
-            match packet.header.cmd {
-                0xf => match wire::complete(&packet.payload) {
-                    Ok(Some(_)) => stopped = true,
-                    Ok(None) => {}
-                    Err(_) => {
-                        malformed = true;
-                        break;
-                    }
-                },
-                0xb5 => {
-                    if packet.payload.len() < 16 {
-                        malformed = true;
-                        break;
-                    }
-                    if packet.payload[..4] == wire::UID.to_le_bytes()
-                        && owner
-                            .request
-                            .matches
-                            .first()
-                            .is_none_or(|m| m.ssid.is_empty())
-                    {
-                        publish = true;
-                    }
-                }
-                0xd9 => publish = true,
-                _ => {}
-            }
-        }
+        let super::super::scheduled_start::Pass {
+            stopped,
+            publish,
+            malformed,
+            inspected: index,
+        } = super::super::scheduled_start::drain(
+            &mut state.hardware,
+            owner.associated,
+            &owner.channels,
+            &owner.request,
+            &mut state.beacons,
+            &mut owner.results,
+        );
         if malformed {
             self.start_repair(state);
             return (publications, 0);
@@ -690,42 +516,4 @@ impl Device {
     }
 }
 
-/// SCAN_ABORT_UMAC of the scheduled slot and its terminal UID
-/// (`iwl_umac_scan_stop`), as `iwl_mvm_scan_stop(SCHED | NETDETECT)`.
-pub(super) async fn abort_scheduled_scan(
-    hw: &mut Hardware,
-    associated: bool,
-) -> Result<(), &'static str> {
-    let mut abort = [0; 8];
-    abort[..4].copy_from_slice(&wire::UID.to_le_bytes());
-    let reply = hw.command(1, 0xe, &abort).await?;
-    if !wire::aborted_reply(&reply.payload)? {
-        let deadline = narf_time::Deadline::after_ms(2000);
-        loop {
-            let activity = hw.activity();
-            hw.poll()?;
-            if let Some(index) = hw.notifications.iter().position(|p| {
-                p.header.group_id == 0
-                    && p.header.cmd == 0xf
-                    && p.payload.get(..4) == Some(wire::UID.to_le_bytes().as_slice())
-            }) {
-                wire::complete(&hw.notifications.remove(index).unwrap().payload)?;
-                break;
-            }
-            if deadline.expired() {
-                return Err("scheduled abort terminal UID timed out");
-            }
-            activity.await;
-        }
-    }
-    discard_notifications(hw, associated);
-    Ok(())
-}
-
-fn discard_notifications(hw: &mut Hardware, associated: bool) {
-    hw.notifications.retain(|p| {
-        !(p.header.group_id == 0
-            && (matches!(p.header.cmd, 0xf | 0xb2 | 0xb5 | 0xd9)
-                || !associated && p.header.cmd == 0xc1))
-    });
-}
+pub(super) use super::super::scheduled_start::abort as abort_scheduled_scan;

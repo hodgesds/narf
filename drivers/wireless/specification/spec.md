@@ -1671,7 +1671,17 @@ copy-mode host services").
   `validate_monitor_flags` admits a mask of only CONTROL / OTHER_BSS (none
   included): the module's listener passes both whatever the mask
   (iwlwifi.ko). No event is sent; without the bit every explicit mask is
-  refused.
+  refused. With `ext::SCHED_SCAN` (bit 6) the module reports its limits
+  once as `SCHED_SCAN_SUPPORT` (0x10: match sets, SSIDs, IE length, plans,
+  plan interval/iterations, frequencies, flags random address / pass-all),
+  and the shell answers `sched_scan_support` on a station. START_SCHED_SCAN
+  becomes `SCHED_SCAN_START` (event 0x11, the `nl80211_parse_sched_scan`
+  request record) and STOP_SCHED_SCAN `SCHED_SCAN_STOP` (0x12); the
+  callback's return is the module's validation. While a request runs, found
+  BSSs come back as `SCHED_SCAN_RESULT` (0x11, the `SCAN_RESULT` record) and
+  `SCHED_SCAN_RESULTS` (0x12) publishes them to the GET_SCAN cache and
+  notifies; `SCHED_SCAN_STOPPED` (0x13) ends the request
+  (`cfg80211_sched_scan_stopped`).
 - **Not carried (version 2).** The frame-level userspace MLME
   (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
   interfaces. Those are a later protocol version. Station power save is carried for a module that sets

@@ -202,7 +202,7 @@ mod sc_tx_amsdu;
 pub mod scan_api;
 mod scan_features;
 mod scheduled_epoch;
-#[cfg(feature = "builtin")]
+mod scheduled_start;
 mod scheduled_wire;
 pub mod security;
 mod six_ghz_grade;

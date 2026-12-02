@@ -1895,3 +1895,114 @@ kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_rfkill_report_sets_hw_state
 );
+
+/// `ext::SCHED_SCAN`: the limits come from `SCHED_SCAN_SUPPORT`; START and
+/// STOP reach the module; results are kept only while a request runs and a
+/// module-side end clears it. Without the bit nothing is advertised.
+fn smoke_module_host_sched_scan_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::SCHED_SCAN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if shell.sched_scan_support().is_some() {
+        return TestResult::Fail("scheduled scan advertised before its limits");
+    }
+    let support = crate::SchedScanSupport {
+        max_frequencies: 3,
+        ..crate::SchedScanSupport::NET_DETECT
+    };
+    let support = crate::SchedScanSupport {
+        max_match_sets: 8,
+        ..support
+    };
+    let record = wire::encode_sched_scan_support(&support, true);
+    if report(f.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != 0
+        || shell.sched_scan_support() != Some(support)
+        || !shell.sched_scan_pass_all()
+        || report(f.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != -16
+    {
+        return TestResult::Fail("SCHED_SCAN_SUPPORT not kept exactly once");
+    }
+    let bss = scan_result(AP, b"narf", 2437, 6, &[]);
+    if report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != -22 {
+        return TestResult::Fail("a result accepted without a running request");
+    }
+    let scan = crate::NetDetectConfig {
+        probe_ssids: Vec::new(),
+        frequencies_mhz: alloc::vec![2437],
+        probe_ies: Vec::new(),
+        matches: alloc::vec![crate::NetDetectMatch {
+            ssid: b"narf".to_vec(),
+            rssi_threshold_dbm: None,
+        }],
+        plans: alloc::vec![crate::NetDetectScanPlan {
+            interval_secs: 30,
+            iterations: None,
+        }],
+        delay_secs: 0,
+        random_mac: None,
+    };
+    LAST_EVENT.store(0, Ordering::Release);
+    if shell.start_sched_scan(scan.clone()).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SCHED_SCAN_START)
+        || LAST_LEN.load(Ordering::Acquire)
+            != wire::encode_sched_scan_request(&scan).map_or(0, |b| b.len())
+    {
+        return TestResult::Fail("SCHED_SCAN_START did not reach the module");
+    }
+    if shell.start_sched_scan(scan.clone()) != Err(115) {
+        return TestResult::Fail("a second scheduled request accepted");
+    }
+    if report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != 0
+        || report(f.id, wire::OP_SCHED_SCAN_RESULTS, &[]) != 0
+        || report(f.id, wire::OP_SCHED_SCAN_RESULTS, &[0]) != -22
+    {
+        return TestResult::Fail("scheduled results not published");
+    }
+    if report(f.id, wire::OP_SCHED_SCAN_STOPPED, &[]) != 0 || shell.stop_sched_scan() != Err(2) {
+        return TestResult::Fail("a module-side end did not clear the request");
+    }
+    LAST_EVENT.store(0, Ordering::Release);
+    if shell.start_sched_scan(scan.clone()).is_err()
+        || shell.stop_sched_scan().is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SCHED_SCAN_STOP)
+        || report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != -22
+        || report(f.id, wire::OP_SCHED_SCAN_STOPPED, &[]) != 0
+    {
+        return TestResult::Fail("SCHED_SCAN_STOP did not end the request");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.sched_scan_support().is_some()
+        || report(g.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != -95
+        || plain.start_sched_scan(scan) != Err(crate::EOPNOTSUPP)
+    {
+        return TestResult::Fail("scheduled scan offered without ext::SCHED_SCAN");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_sched_scan_follows_ext_flags
+);

@@ -19,7 +19,8 @@
 //! fields of absent optionals must be zero.
 
 use crate::{
-    GtkRekeyMaterial, RateInfo, StationInfo, SurveyInfo, WowlanConfig, WowlanPattern, WowlanSupport,
+    GtkRekeyMaterial, NetDetectConfig, NetDetectMatch, NetDetectScanPlan, RateInfo,
+    SchedScanSupport, StationInfo, SurveyInfo, WowlanConfig, WowlanPattern, WowlanSupport,
 };
 use alloc::vec::Vec;
 
@@ -60,8 +61,17 @@ pub mod ext {
     /// the bit every explicit mask stays refused. Only meaningful with the
     /// MONITOR mode bit.
     pub const MONITOR_FLAGS: u32 = 1 << 5;
+    /// cfg80211 scheduled scan (`wiphy->max_sched_scan_*`): the module
+    /// reports its limits once as [`super::OP_SCHED_SCAN_SUPPORT`];
+    /// START/STOP_SCHED_SCAN become [`super::EVENT_SCHED_SCAN_START`] /
+    /// [`super::EVENT_SCHED_SCAN_STOP`]; matches come back as
+    /// [`super::OP_SCHED_SCAN_RESULT`] records published by
+    /// [`super::OP_SCHED_SCAN_RESULTS`], and a module-side end as
+    /// [`super::OP_SCHED_SCAN_STOPPED`].
+    pub const SCHED_SCAN: u32 = 1 << 6;
     /// Every bit this host knows.
-    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM | MONITOR_FLAGS;
+    pub const KNOWN: u32 =
+        CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM | MONITOR_FLAGS | SCHED_SCAN;
 
     /// The MONITOR_FLAGS mask [`MONITOR_FLAGS`] admits:
     /// `1 << NL80211_MNTR_FLAG_CONTROL | 1 << NL80211_MNTR_FLAG_OTHER_BSS`.
@@ -97,6 +107,20 @@ pub const OP_RFKILL: u32 = 0x0f;
 /// `cfg80211_gtk_rekey_notify` after a resume: `bssid[6] | reserved u16 |
 /// replay_counter[8]` (big-endian, as nl80211 carries it).
 pub const OP_GTK_REKEY: u32 = 0x0e;
+/// The scheduled-scan limits ([`encode_sched_scan_support`], only with
+/// [`ext::SCHED_SCAN`]).
+pub const OP_SCHED_SCAN_SUPPORT: u32 = 0x10;
+/// One BSS the running scheduled scan found: the `SCAN_RESULT` record
+/// (`module_host::decode_scan_result`). Kept until the next
+/// [`OP_SCHED_SCAN_RESULTS`].
+pub const OP_SCHED_SCAN_RESULT: u32 = 0x11;
+/// `cfg80211_sched_scan_results`: publish the BSSs reported since the last
+/// publication to GET_SCAN and notify (empty payload).
+pub const OP_SCHED_SCAN_RESULTS: u32 = 0x12;
+/// `cfg80211_sched_scan_stopped`: the module ended the running scheduled
+/// scan (a firmware stop, or a start that failed after its acceptance);
+/// empty payload.
+pub const OP_SCHED_SCAN_STOPPED: u32 = 0x13;
 
 /// `ieee80211_set_cqm_rssi_config`: `enabled u8 | reserved u8[3] |
 /// threshold_dbm i32 | hysteresis_db u32` (disabled: both zero).
@@ -113,6 +137,12 @@ pub const EVENT_SET_REKEY_DATA: u32 = 0x0f;
 /// `cfg80211_connect` while associated (a roam): the `CONNECT` record
 /// (`module_host::encode_connect`), only with [`ext::ROAM`].
 pub const EVENT_ROAM: u32 = 0x10;
+/// `rdev_sched_scan_start`: [`encode_sched_scan_request`]. The callback's
+/// return is the driver's validation; the firmware start runs afterwards and
+/// a failure is reported as [`OP_SCHED_SCAN_STOPPED`].
+pub const EVENT_SCHED_SCAN_START: u32 = 0x11;
+/// `rdev_sched_scan_stop` (empty payload).
+pub const EVENT_SCHED_SCAN_STOP: u32 = 0x12;
 
 /// [`OP_CQM`] kinds.
 pub const CQM_RSSI: u8 = 0;
@@ -876,3 +906,195 @@ pub fn decode_gtk_rekey(b: &[u8]) -> Result<([u8; 6], [u8; 8]), i32> {
 #[cfg(feature = "kernel-test")]
 #[path = "module_wire_tests.rs"]
 mod tests;
+
+/// Encode [`OP_SCHED_SCAN_SUPPORT`]: `max_match_sets u8 | max_ssids u8 |
+/// max_ie_len u16 | max_scan_plans u32 | max_plan_interval_secs u32 |
+/// max_plan_iterations u32 | max_frequencies u16 | flags u8 (0x01
+/// `NL80211_FEATURE_SCHED_SCAN_RANDOM_MAC_ADDR`, 0x02 a request without
+/// match sets reports every BSS) | reserved u8`.
+pub fn encode_sched_scan_support(support: &SchedScanSupport, pass_all: bool) -> [u8; 20] {
+    let mut b = [0u8; 20];
+    b[0] = support.max_match_sets;
+    b[1] = support.max_ssids;
+    b[2..4].copy_from_slice(&support.max_ie_len.to_le_bytes());
+    b[4..8].copy_from_slice(&support.max_scan_plans.to_le_bytes());
+    b[8..12].copy_from_slice(&support.max_plan_interval_secs.to_le_bytes());
+    b[12..16].copy_from_slice(&support.max_plan_iterations.to_le_bytes());
+    b[16..18].copy_from_slice(&support.max_frequencies.to_le_bytes());
+    b[18] = u8::from(support.random_mac) | u8::from(pass_all) << 1;
+    b
+}
+
+/// Decode [`OP_SCHED_SCAN_SUPPORT`] into the limits and the pass-all flag:
+/// match sets, one scan plan and one frequency at least, no unknown flag,
+/// the reserved byte zero.
+pub fn decode_sched_scan_support(b: &[u8]) -> Result<(SchedScanSupport, bool), i32> {
+    if b.len() != 20 || b[18] & !3 != 0 || b[19] != 0 {
+        return Err(EINVAL);
+    }
+    let support = SchedScanSupport {
+        max_match_sets: b[0],
+        max_ssids: b[1],
+        max_ie_len: u16_at(b, 2),
+        max_scan_plans: u32_at(b, 4),
+        max_plan_interval_secs: u32_at(b, 8),
+        max_plan_iterations: u32_at(b, 12),
+        max_frequencies: u16_at(b, 16),
+        random_mac: b[18] & 1 != 0,
+    };
+    if support.max_match_sets == 0
+        || support.max_scan_plans == 0
+        || support.max_plan_interval_secs == 0
+        || support.max_frequencies == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok((support, b[18] & 2 != 0))
+}
+
+/// The longest SSID a scheduled request carries.
+const MAX_SSID_LEN: usize = 32;
+
+/// Encode a scheduled-scan request ([`EVENT_SCHED_SCAN_START`]; the same
+/// `nl80211_parse_sched_scan` result WoWLAN net-detect carries):
+/// `delay_secs u32 | flags u8 (0x01 random address) | ssid_count u8 |
+/// match_count u8 | plan_count u8 | frequency_count u16 | ie_len u16`, then
+/// `addr[6] | mask[6]` with the random-address flag, per plan `interval u32 |
+/// iterations u32` (0: the final, unbounded plan), per frequency `mhz u32`,
+/// per probe SSID `len u8 | ssid`, per match set `len u8 | has_rssi u8 |
+/// reserved u16 | rssi_dbm i32 | ssid`, then the probe IEs. `None` for a
+/// request the record cannot carry (more than 255 SSIDs, match sets or
+/// plans, an SSID over 32 octets, a plan with zero iterations).
+pub fn encode_sched_scan_request(request: &NetDetectConfig) -> Option<Vec<u8>> {
+    let count = |n: usize| u8::try_from(n).ok();
+    let (ssids, matches, plans) = (
+        count(request.probe_ssids.len())?,
+        count(request.matches.len())?,
+        count(request.plans.len())?,
+    );
+    let frequencies = u16::try_from(request.frequencies_mhz.len()).ok()?;
+    let ie_len = u16::try_from(request.probe_ies.len()).ok()?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&request.delay_secs.to_le_bytes());
+    out.push(u8::from(request.random_mac.is_some()));
+    out.extend_from_slice(&[ssids, matches, plans]);
+    out.extend_from_slice(&frequencies.to_le_bytes());
+    out.extend_from_slice(&ie_len.to_le_bytes());
+    if let Some(random) = &request.random_mac {
+        out.extend_from_slice(&random.addr);
+        out.extend_from_slice(&random.mask);
+    }
+    for plan in &request.plans {
+        if plan.iterations == Some(0) {
+            return None;
+        }
+        out.extend_from_slice(&plan.interval_secs.to_le_bytes());
+        out.extend_from_slice(&plan.iterations.unwrap_or(0).to_le_bytes());
+    }
+    for frequency in &request.frequencies_mhz {
+        out.extend_from_slice(&frequency.to_le_bytes());
+    }
+    for ssid in &request.probe_ssids {
+        if ssid.len() > MAX_SSID_LEN {
+            return None;
+        }
+        out.push(ssid.len() as u8);
+        out.extend_from_slice(ssid);
+    }
+    for set in &request.matches {
+        if set.ssid.len() > MAX_SSID_LEN {
+            return None;
+        }
+        out.push(set.ssid.len() as u8);
+        out.push(u8::from(set.rssi_threshold_dbm.is_some()));
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&set.rssi_threshold_dbm.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&set.ssid);
+    }
+    out.extend_from_slice(&request.probe_ies);
+    Some(out)
+}
+
+/// Decode [`encode_sched_scan_request`]'s record (exact length, reserved
+/// bytes and absent RSSI thresholds zero).
+pub fn decode_sched_scan_request(b: &[u8]) -> Result<NetDetectConfig, i32> {
+    if b.len() < 12 || b[4] & !1 != 0 {
+        return Err(EINVAL);
+    }
+    let random = b[4] & 1 != 0;
+    let (ssids, matches, plans) = (b[5] as usize, b[6] as usize, b[7] as usize);
+    let frequencies = u16_at(b, 8) as usize;
+    let ie_len = u16_at(b, 10) as usize;
+    let mut at = 12;
+    let take = |at: &mut usize, n: usize| -> Result<usize, i32> {
+        let start = *at;
+        *at = start
+            .checked_add(n)
+            .filter(|&end| end <= b.len())
+            .ok_or(EINVAL)?;
+        Ok(start)
+    };
+    let random_mac = if random {
+        let start = take(&mut at, 12)?;
+        let mut addr = [0u8; 6];
+        let mut mask = [0u8; 6];
+        addr.copy_from_slice(&b[start..start + 6]);
+        mask.copy_from_slice(&b[start + 6..start + 12]);
+        Some(crate::scan::ScanRandomMac { addr, mask })
+    } else {
+        None
+    };
+    let mut scan_plans = Vec::with_capacity(plans);
+    for _ in 0..plans {
+        let start = take(&mut at, 8)?;
+        let iterations = u32_at(b, start + 4);
+        scan_plans.push(NetDetectScanPlan {
+            interval_secs: u32_at(b, start),
+            iterations: (iterations != 0).then_some(iterations),
+        });
+    }
+    let mut frequencies_mhz = Vec::with_capacity(frequencies);
+    for _ in 0..frequencies {
+        let start = take(&mut at, 4)?;
+        frequencies_mhz.push(u32_at(b, start));
+    }
+    let mut probe_ssids = Vec::with_capacity(ssids);
+    for _ in 0..ssids {
+        let len = b[take(&mut at, 1)?] as usize;
+        if len > MAX_SSID_LEN {
+            return Err(EINVAL);
+        }
+        let start = take(&mut at, len)?;
+        probe_ssids.push(b[start..start + len].to_vec());
+    }
+    let mut match_sets = Vec::with_capacity(matches);
+    for _ in 0..matches {
+        let start = take(&mut at, 8)?;
+        let (len, has_rssi) = (b[start] as usize, b[start + 1]);
+        let rssi = u32_at(b, start + 4) as i32;
+        if len > MAX_SSID_LEN || has_rssi > 1 || b[start + 2..start + 4] != [0, 0] {
+            return Err(EINVAL);
+        }
+        if has_rssi == 0 && rssi != 0 {
+            return Err(EINVAL);
+        }
+        let ssid = take(&mut at, len)?;
+        match_sets.push(NetDetectMatch {
+            ssid: b[ssid..ssid + len].to_vec(),
+            rssi_threshold_dbm: (has_rssi == 1).then_some(rssi),
+        });
+    }
+    let ies = take(&mut at, ie_len)?;
+    if at != b.len() {
+        return Err(EINVAL);
+    }
+    Ok(NetDetectConfig {
+        probe_ssids,
+        frequencies_mhz,
+        probe_ies: b[ies..ies + ie_len].to_vec(),
+        matches: match_sets,
+        plans: scan_plans,
+        delay_secs: u32_at(b, 0),
+        random_mac,
+    })
+}

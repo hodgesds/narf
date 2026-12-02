@@ -246,13 +246,35 @@ pub(crate) fn scheduled_results(
     name: &str,
     namespace: u64,
     index: u32,
+    results: Vec<(crate::BssInfo, Vec<u8>)>,
+) -> Result<(), crate::WirelessError> {
+    merge_scheduled_results(name, namespace, index, results, || source.current())
+}
+
+/// A loadable module's scheduled-scan results (`module_host`'s
+/// `SCHED_SCAN_RESULTS`): the same GET_SCAN cache merge, for the shell's own
+/// netdev. The module host already bound the session to this wiphy.
+pub(crate) fn module_scheduled_results(
+    name: &str,
+    namespace: u64,
+    index: u32,
+    results: Vec<(crate::BssInfo, Vec<u8>)>,
+) -> Result<(), crate::WirelessError> {
+    merge_scheduled_results(name, namespace, index, results, || Ok(()))
+}
+
+fn merge_scheduled_results(
+    name: &str,
+    namespace: u64,
+    index: u32,
     mut results: Vec<(crate::BssInfo, Vec<u8>)>,
+    current: impl Fn() -> Result<(), crate::WirelessError>,
 ) -> Result<(), crate::WirelessError> {
     let mut caches = CACHE.lock();
     if narf_net::iface::lookup_in(namespace, name).is_none_or(|link| link.ifindex != index) {
         return Err(crate::WirelessError::Denied);
     }
-    source.current()?;
+    current()?;
     results.truncate(SCAN_TABLE_MAX);
     let now = narf_time::wall::monotonic_ns();
     if let Some(cache) = caches.iter_mut().find(|c| c.name == name) {
