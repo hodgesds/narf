@@ -14,6 +14,12 @@ impl Owner {
         Firmware::of(&self.hardware)
     }
 
+    pub(in crate::iwlwifi) fn ftm_responder_firmware(
+        &self,
+    ) -> Option<super::super::ftm_responder::Firmware> {
+        super::super::ftm_responder::Firmware::of(&self.hardware)
+    }
+
     /// The associated BSS (`vif->cfg.assoc`): MAC 0 and the AP station 0
     /// of the API77 station owner, `sta->mfp` from the negotiated PMF.
     pub(in crate::iwlwifi) fn ftm_association(&self) -> Option<Association> {

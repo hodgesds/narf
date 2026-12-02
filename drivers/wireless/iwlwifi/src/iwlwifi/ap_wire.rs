@@ -44,7 +44,6 @@ impl Plan {
             || !config.ema_rnr_elems.is_empty()
             || config.fils_discovery.is_some()
             || config.unsol_bcast_probe_resp.is_some()
-            || config.ftm_responder.is_some()
             || config.twt_responder
             || config.he_obss_pd.is_some()
             || config.he_bss_color.is_some()

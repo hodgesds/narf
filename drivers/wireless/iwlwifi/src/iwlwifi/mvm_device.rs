@@ -1891,6 +1891,28 @@ impl WirelessNetIface for Device {
     ) -> Result<(), WirelessError> {
         self.monitor_set_channel(channel)
     }
+    fn pmsr_capabilities(&self) -> Option<narf_wireless::pmsr::Capabilities> {
+        self.ftm_capabilities()
+    }
+    async fn start_pmsr(&self, request: narf_wireless::pmsr::Request) -> Result<(), i32> {
+        self.ftm_start(request).await
+    }
+    fn abort_pmsr(&self, cookie: u64) {
+        self.ftm_abort(cookie)
+    }
+    fn supports_ftm_responder(&self) -> bool {
+        self.ftm_responder_firmware().is_some()
+    }
+    async fn set_ap_ftm_responder_async(
+        &self,
+        authority: &narf_wireless::ap_control::ApControlAuthority,
+        config: narf_wireless::FtmResponderConfig,
+    ) -> Result<(), WirelessError> {
+        self.ap_control(authority, ap::Operation::FtmResponder(Box::new(config)))
+            .await
+            .map(|_| ())
+            .map_err(ap::error)
+    }
     fn supports_ap(&self) -> bool {
         self.ap_capable
     }

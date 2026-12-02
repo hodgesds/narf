@@ -1899,6 +1899,19 @@ impl WirelessNetIface for Device {
     fn abort_pmsr(&self, cookie: u64) {
         self.ftm_abort(cookie)
     }
+    fn supports_ftm_responder(&self) -> bool {
+        self.ftm_responder_firmware().is_some()
+    }
+    async fn set_ap_ftm_responder_async(
+        &self,
+        authority: &narf_wireless::ap_control::ApControlAuthority,
+        config: narf_wireless::FtmResponderConfig,
+    ) -> Result<(), WirelessError> {
+        self.ap_control(authority, ap::Operation::FtmResponder(Box::new(config)))
+            .await
+            .map(|_| ())
+            .map_err(ap::error)
+    }
     fn supports_ibss(&self) -> bool {
         self.ibss_capable()
     }

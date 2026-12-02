@@ -66,6 +66,8 @@ pub(super) enum Operation {
     DefaultKey(u8, bool, bool, bool, bool),
     Control(narf_wireless::ControlPortTxRequest),
     Management(narf_wireless::MgmtTxRequest),
+    /// SET_BEACON's FTM responder (ftm_responder.rs).
+    FtmResponder(Box<narf_wireless::FtmResponderConfig>),
 }
 pub(super) struct Reply {
     pub(super) result: Option<Result<bool, i32>>,

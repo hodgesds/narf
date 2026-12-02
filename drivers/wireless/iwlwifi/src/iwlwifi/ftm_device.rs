@@ -17,6 +17,8 @@ use narf_wireless::pmsr::{Capabilities, Request};
 pub(in crate::iwlwifi) struct Ftm {
     /// `Some` on the mvm-driven family (API89) only.
     firmware: Option<Firmware>,
+    /// The mvm FTM responder of the AP role (ftm_responder.rs).
+    responder: Option<super::super::ftm_responder::Firmware>,
     initiator: Initiator,
 }
 
@@ -24,6 +26,10 @@ impl Ftm {
     pub(in crate::iwlwifi) fn boxed(hardware: &Hardware) -> Box<Self> {
         Box::new(Self {
             firmware: hardware.is_mvm89().then(|| Firmware::of(hardware)),
+            responder: hardware
+                .is_mvm89()
+                .then(|| super::super::ftm_responder::Firmware::of(hardware))
+                .flatten(),
             initiator: Initiator::new(),
         })
     }
@@ -31,6 +37,7 @@ impl Ftm {
     pub(in crate::iwlwifi) fn absent() -> Box<Self> {
         Box::new(Self {
             firmware: None,
+            responder: None,
             initiator: Initiator::new(),
         })
     }
@@ -165,6 +172,11 @@ impl Device {
     /// `iwl_mvm_ftm_restart`: the firmware stops under the request.
     pub(super) fn ftm_restart(&self) {
         self.ftm.initiator.restart();
+    }
+
+    /// `NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER` (mvm, FTM_CALIBRATED).
+    pub(super) fn ftm_responder_firmware(&self) -> Option<super::super::ftm_responder::Firmware> {
+        self.ftm.responder.filter(|_| self.ap_capable)
     }
 
     /// The reports for cfg80211, outside every native owner lock.

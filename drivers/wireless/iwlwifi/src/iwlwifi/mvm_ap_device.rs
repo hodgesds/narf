@@ -478,6 +478,12 @@ impl Device {
                 let _ = self.stop_ap_locked(state).await;
                 return Err(5);
             }
+            // iwl_mvm_ftm_restart_responder at the end of AP start.
+            let firmware = self.ftm_responder_firmware();
+            crate::future_heap::build(|| {
+                super::super::ftm_responder::start(&mut *hw, firmware, &ap.plan, self.mac, None)
+            })
+            .await;
             self.ap_host.early.lock().clear();
             state.ap = Some(ap);
             *self.ap_host.active.lock() = Some(proof);
@@ -539,6 +545,19 @@ impl Device {
                 }
                 Operation::Control(frame) => return ap.control(hw, &frame).await,
                 Operation::Management(frame) => return ap.management(hw, &frame).await,
+                Operation::FtmResponder(config) => {
+                    let firmware = self.ftm_responder_firmware();
+                    crate::future_heap::build(|| {
+                        super::super::ftm_responder::start(
+                            &mut *hw,
+                            firmware,
+                            &ap.plan,
+                            self.mac,
+                            Some(&config),
+                        )
+                    })
+                    .await
+                }
                 Operation::Start(..) | Operation::Stop => {
                     return Err("MVM AP invalid native operation state")
                 }

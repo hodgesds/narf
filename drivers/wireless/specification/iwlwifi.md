@@ -7249,7 +7249,7 @@ LOCATION_GROUP notifications before the idle clear / station receive;
 Gen3 filters them ahead of the station / AP consumers.
 Reports are flushed outside the native owner lock.
 
-Not covered: the FTM responder (§3.150), the pre-NEW_RANGE_REQ v5 layout,
+Not covered: the pre-NEW_RANGE_REQ v5 layout (the responder is §3.150),
 6 GHz targets on Gen2, a scan or join beside a running measurement (both
 generations refuse it with -EBUSY: their scan owners drain or reset the
 firmware's notifications),
@@ -7518,6 +7518,43 @@ before the station's is lost). Tests (unexecuted):
 `smoke_gen2_mlme_association_accept_and_refusal`,
 `smoke_gen2_mlme_worker_admission`.
 
+
+### 3.150 FTM responder (B17; AX200/AX201 and AX210 AP owners, implementation, validation pending)
+
+Linux: mvm/ftm-responder.c (`iwl_mvm_ftm_responder_cmd`,
+`iwl_mvm_ftm_responder_set_bw_v1/_v2`, `iwl_mvm_ftm_responder_set_ndp`,
+`iwl_mvm_ftm_responder_dyn_cfg_v2/_v3`, `iwl_mvm_ftm_start_responder`,
+`iwl_mvm_ftm_restart_responder`), mvm/mac80211.c and mld-mac80211.c (the
+responder at AP start, BSS_CHANGED_FTM_RESPONDER), mac80211 cfg.c
+(`ieee80211_set_ftm_responder_params`). Linux mld has no responder.
+
+The Gen2 netdev and the Gen3 netdev on the mvm-driven AX210 advertise
+`NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER` when AP-capable with
+`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED` and a TOF_RESPONDER_CONFIG_CMD
+version 6..10 (absent = 6). The AP plan now admits an enabled
+NL80211_ATTR_FTM_RESPONDER. After a started AP enables its beacon, and on
+SET_BEACON with the attribute (the native async AP path now carries it),
+TOF_RESPONDER_CONFIG_CMD (LOCATION_GROUP 0x8/0x4) is sent: CHAN_INFO,
+BSSID (our address) and STA_ID (the AP broadcast station 1) valid, the
+TOF bandwidth enum (v6) or format/bandwidth byte (v7+, 160 MHz from v9),
+ctrl position, NDP parameters (v8+), BSS colour 1 and the 7/1000 NTB
+spacing (v9+), the PHY band (v10); 28 octets up to v8, 32 from v9. With
+LCI or civic location TOF_RESPONDER_DYN_CONFIG_CMD (0x5) follows: v2
+lengths and the 4-aligned Measurement Report elements (400-octet bound),
+v3 the fixed 160-octet buffers with LCI|CIVIC valid (-ENOBUFS beyond);
+other versions are -EOPNOTSUPP. Failures are logged and the AP keeps
+running, as Linux warns. A P2P GO gets no responder ("not in AP mode").
+
+Not covered: re-sending the PHY context before the command
+(`iwl_mvm_phy_ctxt_changed` with an unchanged chandef; the native AP owner
+keeps its own), PASN responder stations (vendor/debugfs only), disabling
+the responder (an empty FTM_RESPONDER nest stays -EOPNOTSUPP in NARF;
+mvm sends no disable), the TOF_RESPONDER_STATS notification and
+NL80211_CMD_GET_FTM_RESPONDER_STATS, responder restart after a firmware
+recovery (the native AP owners stop on recovery), Bz/Sc and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/ftm`
+`smoke_iwl_ftm_responder_config_layouts`,
+`smoke_iwl_ftm_responder_dynamic_config`.
 
 ## 4. References
 

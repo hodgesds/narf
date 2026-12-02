@@ -111,6 +111,8 @@ mod firmware_parser_tests;
 pub mod frame_api;
 #[cfg(feature = "builtin")]
 mod ftm_initiator;
+#[cfg(feature = "builtin")]
+mod ftm_responder;
 pub mod fw_loader;
 mod gen2_prepare;
 mod gen2_profile;

@@ -12,6 +12,8 @@ use narf_wireless::pmsr::{Capabilities, Request};
 /// The FTM facts and state a Gen2 device owns (boxed in `Device`).
 pub(super) struct Ftm {
     firmware: Option<Firmware>,
+    /// The FTM responder of the AP role (ftm_responder.rs).
+    responder: Option<super::super::ftm_responder::Firmware>,
     initiator: Initiator,
 }
 
@@ -19,6 +21,7 @@ impl Ftm {
     pub(super) fn boxed(owner: &Owner, signed_power: bool) -> Box<Self> {
         Box::new(Self {
             firmware: (!signed_power).then(|| owner.ftm_firmware()),
+            responder: owner.ftm_responder_firmware(),
             initiator: Initiator::new(),
         })
     }
@@ -105,6 +108,11 @@ impl Device {
     /// `iwl_mvm_ftm_restart`.
     pub(super) fn ftm_restart(&self) {
         self.ftm.initiator.restart();
+    }
+
+    /// `NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER` (FTM_CALIBRATED).
+    pub(super) fn ftm_responder_firmware(&self) -> Option<super::super::ftm_responder::Firmware> {
+        self.ftm.responder.filter(|_| self.ap_capable)
     }
 
     /// The reports for cfg80211, outside every native owner lock.
