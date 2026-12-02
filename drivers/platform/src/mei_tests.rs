@@ -1336,14 +1336,14 @@ fn smoke_mei_wait_event_irq_and_timeout() -> TestResult {
     let Some(dev) = up(&model) else {
         return TestResult::Fail("bring-up");
     };
-    if narf_scheduler::block_on(dev.wait_event(5)) {
+    if narf_scheduler::block_on_spin(dev.wait_event(5)) {
         return TestResult::Fail("an event without an interrupt");
     }
     dev.note_irq();
-    if !narf_scheduler::block_on(dev.wait_event(1_000)) {
+    if !narf_scheduler::block_on_spin(dev.wait_event(1_000)) {
         return TestResult::Fail("interrupt before the wait was lost");
     }
-    if narf_scheduler::block_on(dev.wait_event(5)) {
+    if narf_scheduler::block_on_spin(dev.wait_event(5)) {
         return TestResult::Fail("one interrupt woke two waits");
     }
     if dev.interrupts_enabled() {

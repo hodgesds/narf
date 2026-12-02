@@ -349,7 +349,7 @@ fn smoke_iwlmei_ownership_flows() -> TestResult {
     r.start_ok(4);
     r.amt(true);
     let _ = r.host_msgs();
-    if narf_scheduler::block_on(r.sap.get_ownership()) != Err(crate::errno::ETIMEDOUT) {
+    if narf_scheduler::block_on_spin(r.sap.get_ownership()) != Err(crate::errno::ETIMEDOUT) {
         return TestResult::Fail("unanswered request did not time out");
     }
     if types(&r.host_msgs()) != [msg::HOST_ASKS_FOR_NIC_OWNERSHIP] {
@@ -365,7 +365,7 @@ fn smoke_iwlmei_ownership_flows() -> TestResult {
     {
         return TestResult::Fail("grant: confirm + rfkill(false)");
     }
-    if narf_scheduler::block_on(r.sap.get_ownership()).is_err() || !r.host_msgs().is_empty() {
+    if narf_scheduler::block_on_spin(r.sap.get_ownership()).is_err() || !r.host_msgs().is_empty() {
         return TestResult::Fail("owner asked again");
     }
     r.sap.device_state(true);
@@ -449,7 +449,7 @@ fn smoke_iwlmei_conn_status_ping_nvm() -> TestResult {
     nvm[20..24].copy_from_slice(&sap::MEI_NVM_CAPS_11AX_SUPPORT.to_le_bytes());
     nvm[28 + 4 * 109..32 + 4 * 109].copy_from_slice(&0x0f0fu32.to_le_bytes());
     r.csme_send(&[nvm]);
-    match narf_scheduler::block_on(r.sap.get_nvm()) {
+    match narf_scheduler::block_on_spin(r.sap.get_nvm()) {
         Some(n)
             if n.hw_addr == [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
                 && n.n_hw_addrs == 2
@@ -687,7 +687,7 @@ fn smoke_iwlmei_detach() -> TestResult {
     if types(&r.host_msgs()) != [msg::HOST_GOES_DOWN] {
         return TestResult::Fail("HOST_GOES_DOWN message");
     }
-    if narf_scheduler::block_on(r.sap.get_ownership()).is_err() {
+    if narf_scheduler::block_on_spin(r.sap.get_ownership()).is_err() {
         return TestResult::Fail("ownership without a bind");
     }
     r.sap.set_country_code(1);

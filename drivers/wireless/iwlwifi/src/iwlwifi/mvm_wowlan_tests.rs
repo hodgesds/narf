@@ -59,7 +59,20 @@ fn next_sequence(h: &Harness) -> u16 {
 fn smoke_mvm_gen2_wowlan_magic_wake_keeps_association_and_counters() -> TestResult {
     check(|| {
         let h = Harness::new(true)?;
-        if h.device.wowlan_support() != Some(mvm_d3::support(&HARNESS_D3)) {
+        // max_nd_match_sets follows this image's SCAN_OFFLOAD_UPDATE_PROFILES
+        // version (iwl_umac_scan_get_max_profiles: 8 at v3+, else 11), which
+        // mvm_d3_tests pins; every other advertised field must match exactly.
+        let nd_profiles = h
+            .device
+            .wowlan_support()
+            .map_or(HARNESS_D3.nd_profiles, |s| s.net_detect_max_match_sets);
+        let expected = mvm_d3::D3Api {
+            nd_profiles,
+            ..HARNESS_D3
+        };
+        if !matches!(nd_profiles, 8 | 11)
+            || h.device.wowlan_support() != Some(mvm_d3::support(&expected))
+        {
             return Err("admitted API77 image did not advertise WoWLAN");
         }
         h.join()?;
