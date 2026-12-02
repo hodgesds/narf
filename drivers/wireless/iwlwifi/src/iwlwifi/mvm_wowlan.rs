@@ -190,7 +190,7 @@ impl Owner {
         self.hardware
             .command(0, d3::D3_CONFIG_CMD, &d3::d3_config())
             .await?;
-        self.hardware.d3_suspend()
+        self.hardware.d3_suspend().await
     }
 
     /// `__iwl_mvm_resume` (notification-based, unified image, 22000 with

@@ -6854,6 +6854,44 @@ WoWLAN (the wake is then not armed by the PCI layer). Linux's
 (unexecuted): `smoke_mvm_gen2_wowlan_set_wakeup_follows_configuration`.
 
 
+### 3.124 Gen3 WoWLAN D3 transport: Sx doorbell handshake (B26)
+
+**Linux source.** `pcie/gen1_2/trans.c::{iwl_trans_pcie_d3_suspend,
+iwl_trans_pcie_d3_resume, iwl_pcie_d3_handshake,
+iwl_pcie_d3_complete_suspend, iwl_pcie_gen1_2_activate_nic,
+iwl_pcie_conf_msix_hw}`, `pcie/gen1_2/rx.c::iwl_pcie_irq_msix_handler`
+(Sx branch), `iwl-prph.h`/`iwl-csr.h`. Code: `runtime_d3.rs`.
+
+**Behaviour.** `Hardware::d3_suspend`/`d3_resume` (now async) serve the
+22000 path of §3.80 unchanged and add AX210 and Bz/Sc
+(`gen3_d3_transport`). Suspend sets `CSR_HW_IF_CONFIG_REG_PERSISTENCE`, runs
+the Sx handshake, then masks interrupts and clears MAC_ACCESS_REQ/INIT_DONE
+(Bz: BZ_MAC_ACCESS_REQ bit 21 and MAC_INIT bit 6). Resume sets the access
+request, activates the NIC (INIT_DONE then MAC_CLOCK_READY; Bz:
+BZ_MAC_ACCESS_REQ|MAC_INIT then MAC_STATUS, 25 ms), rewrites
+`UREG_CHICK_MSIX_ENABLE` and the MSI-X cause tables, fails on
+`CSR_RESET_REG_FLAG_NEVO_RESET`, and ends with the resume handshake. The
+handshake writes `UREG_DOORBELL_TO_ISR6` (UMAC offset 0x300000, SUSPEND bit
+18 / RESUME bit 19) on AX210 or `CSR_IPC_SLEEP_CONTROL` (3 / 0) on Bz and
+later, then waits up to 2 s for `MSIX_HW_INT_CAUSES_REG_WAKEUP` with
+`prph_info->sleep_notif` 0xD3 or 0xD0 (either completes, as in Linux); a
+firmware-error cause is `IWL_SX_ERROR`, a missing answer a timeout, and both
+fail the transport. RX keeps draining during the wait and RF-kill causes
+are still reported. `iwl_pcie_set_pwr` is a no-op without APMG on these
+families.
+
+**Deliberate difference.** Linux releases `CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ`
+at the end of resume because its runtime takes MAC access on demand; this
+transport holds the request while it runs (`Hardware::start`), so AX210+
+keeps it after resume (22000 keeps the Linux release of §3.80).
+
+**Not covered.** `reset == true` (non-unified images) and the MSI (non-MSI-X)
+ICT path. No family advertises WoWLAN from this section alone (§3.125).
+Tests (unexecuted): `smoke_iwl_d3_ax210_doorbell_suspend_and_resume`,
+`smoke_iwl_d3_bz_sleep_control_suspend_and_resume`,
+`smoke_iwl_d3_handshake_errors_fail_the_transport`
+(`drivers/wireless/iwlwifi/d3`).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
