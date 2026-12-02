@@ -395,6 +395,13 @@ pub trait WirelessNetIface: Interface {
         false
     }
 
+    /// `NL80211_EXT_FEATURE_PROTECTED_TWT`: the device protects TWT
+    /// action frames under MFP, so mac80211 marks an AP whose RSNXE
+    /// advertises Protected TWT Operations as `twt_protected`.
+    fn supports_protected_twt(&self) -> bool {
+        false
+    }
+
     /// `NL80211_CMD_SET_CQM`'s ordered RSSI threshold configuration. `None`
     /// disables CQM RSSI notifications. The control layer has already
     /// validated the nl80211 nesting, threshold order/sign and interface

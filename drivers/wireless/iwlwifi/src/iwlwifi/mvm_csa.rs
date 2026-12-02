@@ -532,7 +532,12 @@ impl Owner {
                 .ok_or("MVM channel switch data owner lost")?
                 .status
                 .aid;
-            let he = self.power.phy.negotiated.is_some_and(|p| p.he.is_some());
+            let he = self
+                .power
+                .phy
+                .negotiated
+                .filter(|p| p.he.is_some())
+                .map(|p| p.twt_policy);
             let mac = super::assoc::station_mac(local, aid, he);
             self.check_link_power(&policy()?)?;
             if !self

@@ -46,6 +46,7 @@ impl Fixture {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable: false,
+            protected_twt: false,
             go_capable: false,
             ap_host: ap::Host::new(),
             monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),

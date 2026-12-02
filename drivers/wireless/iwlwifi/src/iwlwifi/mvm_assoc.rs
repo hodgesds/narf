@@ -57,11 +57,13 @@ fn peer(aid: u16) -> [u8; 48] {
     put16(&mut body, 36, aid);
     body
 }
-/// The associated station's MAC_CONFIG modify (`iwl_mvm_mld_mac_ctxt_changed`).
-pub(super) fn station_mac(local: [u8; 6], aid: u16, he: bool) -> [u8; 52] {
+/// The associated station's MAC_CONFIG modify (`iwl_mvm_mld_mac_ctxt_changed`)
+/// with its HE data_policy TWT bits (twt.rs).
+pub(super) fn station_mac(local: [u8; 6], aid: u16, he: Option<u16>) -> [u8; 52] {
     let mut body = mac(local, Some(aid));
-    if he {
+    if let Some(policy) = he {
         station_he(&mut body);
+        super::super::twt::apply(&mut body, policy);
     }
     body
 }
@@ -324,6 +326,11 @@ impl Owner {
         };
         if he.is_some() {
             station_he(&mut mac);
+            // mvm/mld-mac.c: HE client data_policy TWT bits (twt.rs).
+            super::super::twt::apply(
+                &mut mac,
+                self.power.phy.negotiated.map_or(0, |p| p.twt_policy),
+            );
         }
         let commands = if he.is_some() {
             alloc::vec![(3, 8, mac.to_vec()), (3, 9, link.to_vec())]
@@ -421,6 +428,14 @@ impl Owner {
                 {
                     let (supported_rates, basic_rates) = plan.legacy_rates();
                     self.power.phy.confirm(plan, &body[6..])?;
+                    let protected_twt = self.hardware.protected_twt();
+                    if let Some(profile) = self.power.phy.negotiated.as_mut() {
+                        profile.twt_policy = super::super::twt::data_policy(
+                            &body[6..],
+                            protected_twt,
+                            profile.he.is_some(),
+                        );
+                    }
                     let capability = u16::from_le_bytes([body[0], body[1]]);
                     let beacon = self
                         .beacons

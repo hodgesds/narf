@@ -2129,6 +2129,11 @@ ACK_SIGNAL_SUPPORT and `GET_STATION` may carry the last successful TX ACK's
 signal in `NL80211_STA_INFO_ACK_SIGNAL`; it remains absent until a valid
 completion provides it.
 
+When `supports_protected_twt()` is true, `EXT_FEATURES` carries
+PROTECTED_TWT (bit 43): the device protects TWT action frames under MFP, so
+an AP whose RSNXE advertises Protected TWT Operations counts as
+`twt_protected` for the driver's station MAC policy.
+
 When `supports_scan_dwell()` is true, `EXT_FEATURES` carries SET_SCAN_DWELL.
 `TRIGGER_SCAN` accepts native-endian `MEASUREMENT_DURATION` (u16 TUs) and its
 zero-length `_MANDATORY` flag. The request retains both; ath11k applies a

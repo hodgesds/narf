@@ -66,6 +66,7 @@ fn vht80() -> Profile {
         ampdu_exp: 3,
         density: 0,
         operation,
+        twt_policy: 0,
     }
 }
 

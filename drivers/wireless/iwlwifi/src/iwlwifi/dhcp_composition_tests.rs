@@ -1939,6 +1939,7 @@ impl Guard {
         });
         let source = state.hardware.source_fence()?;
         let ap_capable = super::super::ap_session::supported(&state.hardware);
+        let protected_twt = state.hardware.protected_twt();
         let go_capable = ap_capable
             && matches!(
                 state.hardware.version(3, 0xfc).map(|version| version.1),
@@ -1967,6 +1968,7 @@ impl Guard {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            protected_twt,
             go_capable,
             ap_host: ap::Host::new(),
             monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),

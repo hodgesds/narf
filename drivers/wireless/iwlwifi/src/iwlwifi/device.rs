@@ -33,6 +33,8 @@ pub struct Device {
     mode: AtomicU32,
     mode_generation: AtomicU64,
     ap_capable: bool,
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (twt.rs).
+    protected_twt: bool,
     go_capable: bool,
     ap_host: ap::Host,
     p2p: p2p::Host,
@@ -292,6 +294,7 @@ impl Device {
         let irq_vector = hardware.irq_vector();
         let source = hardware.source_fence()?;
         let ap_capable = super::ap_session::supported(&hardware);
+        let protected_twt = hardware.protected_twt();
         let monitor_capable = Self::monitor_capable(&hardware);
         let go_capable = ap_capable
             && matches!(
@@ -307,6 +310,7 @@ impl Device {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            protected_twt,
             go_capable,
             ap_host: ap::Host::new(),
             p2p: p2p::Host::new(),
@@ -2176,6 +2180,12 @@ impl WirelessNetIface for Device {
     /// `NL80211_EXT_FEATURE_CQM_RSSI_LIST`.
     fn supports_cqm_rssi_list(&self) -> bool {
         false
+    }
+
+    /// mvm/mac80211.c and mld/mac80211.c set
+    /// NL80211_EXT_FEATURE_PROTECTED_TWT with CAPA_PROTECTED_TWT (twt.rs).
+    fn supports_protected_twt(&self) -> bool {
+        self.protected_twt
     }
 
     /// `ieee80211_set_cqm_rssi_config` -> BSS_CHANGED_CQM: the worker

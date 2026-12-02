@@ -157,6 +157,7 @@ impl Context {
             ampdu_exp: 0,
             density: 0,
             operation: [0; 22],
+            twt_policy: 0,
         };
         if let Some(phy) = plan.negotiated_phy() {
             let ht = phy.ht();
@@ -295,6 +296,8 @@ pub(super) struct Profile {
     pub ampdu_exp: u8,
     pub density: u8,
     pub operation: [u8; 22],
+    /// HE client MAC_CONFIG data_policy TWT bits (twt.rs).
+    pub twt_policy: u16,
 }
 /// The native Gen2 HT20/SISO capability: SGI20, RX LDPC and one RX STBC
 /// stream (Linux iwl-nvm-utils.c::iwl_init_ht_hw_capab with rf-hr/rf-jf

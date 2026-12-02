@@ -1547,6 +1547,9 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
     if iface.supports_cqm_rssi_list() {
         bits.push(13); // CQM_RSSI_LIST
     }
+    if iface.supports_protected_twt() {
+        bits.push(43); // PROTECTED_TWT
+    }
     if let Some(max) = bits.iter().max() {
         let mut ext = alloc::vec![0u8; (*max as usize) / 8 + 1];
         for bit in bits {

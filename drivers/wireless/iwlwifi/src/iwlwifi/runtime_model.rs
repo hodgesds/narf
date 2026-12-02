@@ -345,6 +345,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         versions: Vec::new(),
         band_in_rx: false,
         scan_fixed_antenna: false,
+        protected_twt: false,
         scan_six_capabilities: 0,
         power_save_firmware: super::super::ps::Firmware::default(),
         user_power_save: true,

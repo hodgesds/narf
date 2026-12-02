@@ -210,6 +210,8 @@ pub(super) struct Device {
     mode: AtomicU32,
     mode_generation: AtomicU64,
     ap_capable: bool,
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (twt.rs).
+    protected_twt: bool,
     /// The firmware installs GCMP/GCMP-256/BIP-GMAC (new RX API).
     aead_ciphers: bool,
     go_capable: bool,
@@ -429,6 +431,7 @@ impl Device {
         let he = owner.supports_native_he_contract();
         let schedule_profiles = owner.scheduled_profile()?.0 as u8;
         let ap_capable = owner.ap_capable();
+        let protected_twt = owner.ap_hardware().protected_twt();
         let aead_ciphers = owner.security_ciphers().0.len() > 1;
         let wowlan_capable = owner.wowlan_capable();
         let p2p_capable = owner.p2p_capable();
@@ -462,6 +465,7 @@ impl Device {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            protected_twt,
             aead_ciphers,
             go_capable,
             p2p_capable,
@@ -2286,6 +2290,11 @@ impl WirelessNetIface for Device {
     /// configuration on a `VIF_BEACON_FILTER` vif.
     fn supports_cqm_rssi_list(&self) -> bool {
         false
+    }
+    /// mvm/mac80211.c: NL80211_EXT_FEATURE_PROTECTED_TWT with
+    /// CAPA_PROTECTED_TWT (twt.rs).
+    fn supports_protected_twt(&self) -> bool {
+        self.protected_twt
     }
     /// BSS_CHANGED_CQM: maintenance resends the beacon filter thresholds.
     fn set_cqm_rssi(&self, config: Option<narf_wireless::CqmRssiConfig>) -> Result<(), i32> {

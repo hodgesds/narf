@@ -635,6 +635,8 @@ pub struct Hardware {
     versions: Vec<u8>,
     band_in_rx: bool,
     scan_fixed_antenna: bool,
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (twt.rs).
+    protected_twt: bool,
     /// Actual TLV capabilities59(hidden6GHz) and10(TPC report), separate
     /// from API59(BAND_IN_RX_DATA) and from the native MLD consumer.
     scan_six_capabilities: u8,
@@ -798,6 +800,7 @@ impl Hardware {
             versions: parsed.api.commands.to_vec(),
             band_in_rx: parsed.api.api_changes[1] & (1 << 27) != 0,
             scan_fixed_antenna: parsed.api.has_capability(111),
+            protected_twt: parsed.api.has_capability(super::twt::CAPA_PROTECTED_TWT),
             scan_six_capabilities: u8::from(parsed.api.has_capability(59))
                 | (u8::from(parsed.api.has_capability(10)) << 1),
             power_save_firmware: super::ps::Firmware::from_api(&parsed.api),
@@ -927,6 +930,10 @@ impl Hardware {
     /// notification lookup and data TX header encoding separate.
     /// Station power-save firmware gates plus the command versions they
     /// select (`iwl_fw_lookup_cmd_ver(MAC_PM_POWER_TABLE / POWER_TABLE_CMD)`).
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT`: NL80211_EXT_FEATURE_PROTECTED_TWT.
+    pub(in crate::iwlwifi) fn protected_twt(&self) -> bool {
+        self.protected_twt
+    }
     pub(in crate::iwlwifi) fn power_save_firmware(&self) -> super::ps::Firmware {
         super::ps::Firmware {
             mac_pm_version: self.version(1, 0xa9).map_or(0, |v| v.0),

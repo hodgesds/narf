@@ -5670,8 +5670,9 @@ and `connection_csa.rs` (Gen3 owner).
   MLO (and its per-link CSA/EMLSR exit and silent deactivation) and
   P2P-client owners keep "reassociation required". Linux uses a second
   PHY context (REASSIGN_VIF) when one is free; NARF keeps PHY 0
-  (SWAP_CONTEXTS order). A switch never widens past the associated width,
-  a 160 MHz association moving to another 160 block drops to 80, the EHT
+  (SWAP_CONTEXTS order). A switch never widens past the current width
+  (a 160 MHz association keeps its 160 MHz VHT capability on another 160
+  block, but one narrowed to 80 does not widen back), the EHT
   Bandwidth Indication element and an EHT Operation Information that names
   the old channel are not re-derived (the next beacon then fails the PHY
   confirmation as before), and broadcast CSA action frames are not
@@ -6237,6 +6238,47 @@ in `mvm_csa.rs`, owned by the prepared data owner.
   associated (a change drops the link as before); no ADD_STA width flag
   update (Linux sends none either). The iwlwifi.ko KABI has no
   channel-switch event (the switch itself runs there).
+
+### 3.96 HE station TWT, MU EDCA, UL OFDMA and MU-MIMO (B12)
+
+Linux iwl-nvm-parse.c `iwl_iftype_cap` (station HE capabilities),
+mvm/mac80211.c `he_if_types_ext_capa_sta` / `tm_if_types_ext_capa_sta`
+and the PROTECTED_TWT ext feature, mvm/mac-ctxt.c
+`iwl_mvm_mac_ctxt_cmd_sta_get_twt_policy` (mvm/mld-mac.c, HE only),
+mld/iface.c `iwl_mld_fill_mac_cmd_sta`, mld/mac80211.c `ext_capa_base`;
+mac80211 mlme.c `ieee80211_assoc_config_link` /
+`ieee80211_twt_req_supported` / `ieee80211_twt_bcast_support`; code in
+`twt.rs`.
+
+- **Protected TWT.** cc-a0-77, API89 and c103 set
+  `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (56): Gen2 and Gen3 advertise
+  `NL80211_EXT_FEATURE_PROTECTED_TWT` (narf-wireless
+  `supports_protected_twt`). An HE association whose association response
+  RSNXE sets Protected TWT Operations puts `PROTECTED_TWT_SUPPORTED` (bit 3)
+  in the MAC_CONFIG client `data_policy` (offset 44) on the association
+  MAC (Gen3 mvm/mld; Gen2, also re-sent after a channel switch).
+- **TWT requester / broadcast TWT.** iwlwifi's station HE capabilities set
+  neither HE MAC CAP0 TWT_REQ nor CAP2 BCAST_TWT, so mac80211 never sets
+  `twt_requester`/`twt_broadcast` and `TWT_SUPPORTED` / `BROADCAST_TWT_SUPPORTED`
+  are never sent; NARF matches this (no TWT bit claimed). mvm's Extended
+  Capabilities TWT Requester bit only accompanies the timing-measurement
+  entry (`WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD`, B18); mld has none.
+- **MU EDCA / UL OFDMA.** MU EDCA parameters are already applied
+  (sc_he.rs / mvm_he.rs link `trig_based_txf`). Trigger-based UL OFDMA and
+  UORA are firmware functions (no driver command beyond the HE link and
+  station contexts).
+- **Not covered.** VHT MU-MIMO: Linux advertises VHT SU beamformee (4 STS)
+  and MU beamformee on these RFs (`vht_mu_mimo_supported`), so mac80211
+  sets `mu_mimo_owner` and records `MU_GROUP_MGMT_NOTIF` (DATA_PATH 0xFE)
+  through `ieee80211_update_mu_groups`; the firmware tracks the groups
+  itself and `UPDATE_MU_GROUPS_CMD` is only re-sent on a hardware restart
+  or for a monitor. NARF advertises no VHT or HE beamformee role (the
+  Gen2/Gen3 receive-rate filters would first have to admit beamformed and
+  MU PPDUs), so no AP adds it to an MU group and the notification is not
+  consumed. The wider Linux HE MAC/PHY capability set (multi-TID
+  aggregation, OMI, HE beamformee, MCS 8-11) stays outside the bounded
+  local HE profile. The `COEX_HIGH_PRIORITY_ENABLE` data-policy bit is BT
+  coex (B20).
 
 ### 3.113 Gen2 (API77) monitor frame injection (implementation, validation pending)
 

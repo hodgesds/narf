@@ -1468,6 +1468,11 @@ impl Connection {
         };
         if let Some(he) = this.he {
             he.apply_mac(&mut mac);
+            // HE client data_policy TWT bits (twt.rs).
+            super::twt::apply(
+                &mut mac,
+                super::twt::data_policy(&reply[6..], hw.protected_twt(), true),
+            );
         }
         if let Some(eht) = &this.eht {
             eht.apply_mac(&mut mac);
