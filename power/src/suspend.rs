@@ -178,9 +178,11 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     let _acpi =
         crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S3);
     PHASE.store(SuspendPhase::QuiescingDrivers as u8, Ordering::Release);
-    // Finish the fan-out so every driver gets a chance to quiesce, but never
-    // power off with an outstanding DMA/mailbox transaction. Roll back partial
-    // progress before returning to the caller, who can retry later.
+    // suspend_devices_and_enter: dpm_suspend_start stops at the first device
+    // that fails (an outstanding DMA/mailbox transaction never powers off);
+    // Recover_platform -> Resume_devices' dpm_resume_end then resumes the
+    // devices that did suspend before returning to the caller, who can retry
+    // later.
     if !crate::device_pm::suspend_all_devices().ok() {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();

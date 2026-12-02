@@ -2754,43 +2754,61 @@ kernel_test_in!(
     smoke_device_pm_fixture_restores_on_early_return
 );
 
-fn smoke_device_pm_one_failure_doesnt_abort_chain() -> TestResult {
+/// Linux `dpm_suspend` stops at the first failing device and
+/// `dpm_resume` resumes only the devices whose suspend succeeded
+/// (`power.is_suspended`): the failing device and the ones after it are
+/// not resumed.
+fn smoke_device_pm_suspend_stops_at_failing_device() -> TestResult {
     use crate::device_pm::{
-        __reset_for_test, register_device_pm, suspend_all_devices, DeviceSuspendError,
+        __reset_for_test, register_device_pm, resume_all_devices, suspend_all_devices,
+        DeviceSuspendError,
     };
     let _pm_registry = crate::device_pm::__test_isolate_registry();
     PM_SEQ.store(0, TestOrdering::Release);
     PM_FAIL_FLAG.store(0, TestOrdering::Release);
 
     // Three devices: A (Ok), Fail (Busy), B (Ok). Order in the suspend
-    // fan-out (reverse): B → Fail → A.
+    // fan-out (reverse): B → Fail, and A is never reached.
     register_device_pm("dev_a", smoke_pm_record_a_suspend, smoke_pm_record_a_resume);
     register_device_pm("dev_fail", smoke_pm_fail_suspend, smoke_pm_fail_resume);
     register_device_pm("dev_b", smoke_pm_record_b_suspend, smoke_pm_record_b_resume);
 
     let report = suspend_all_devices();
-    if report.outcomes.len() != 3 {
-        return TestResult::Fail("expected 3 outcomes");
+    if report.outcomes.len() != 2
+        || report.outcomes[0].name != "dev_b"
+        || report.outcomes[1].name != "dev_fail"
+    {
+        return TestResult::Fail("dpm_suspend must stop at the failing device");
     }
     if report.failure_count != 1 {
         return TestResult::Fail("expected exactly 1 failure");
     }
     if !matches!(report.outcomes[1].result, Err(DeviceSuspendError::Busy)) {
-        return TestResult::Fail("middle outcome must carry the Busy error");
+        return TestResult::Fail("the last outcome must carry the Busy error");
     }
-    // Both Ok handlers ran despite the middle failure.
-    if PM_SEQ.load(TestOrdering::Acquire) != 101 {
-        return TestResult::Fail("both Ok handlers must run despite failure");
+    // Only B's suspend ran before the failure; A's never did.
+    if PM_SEQ.load(TestOrdering::Acquire) != 100 {
+        return TestResult::Fail("no handler after the failing one may run");
     }
     if PM_FAIL_FLAG.load(TestOrdering::Acquire) != 1 {
         return TestResult::Fail("fail handler must have been called once");
+    }
+    // dpm_resume_end: B, the one suspended device, resumes; neither the
+    // failed device nor the never-suspended A does.
+    let report = resume_all_devices();
+    if !report.ok()
+        || report.outcomes.len() != 1
+        || report.outcomes[0].name != "dev_b"
+        || PM_SEQ.load(TestOrdering::Acquire) != 1100
+    {
+        return TestResult::Fail("dpm_resume must resume only the suspended device");
     }
     __reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!(
     "power/device_pm",
-    smoke_device_pm_one_failure_doesnt_abort_chain
+    smoke_device_pm_suspend_stops_at_failing_device
 );
 
 fn smoke_device_pm_re_register_replaces() -> TestResult {
@@ -3443,7 +3461,7 @@ fn poll_once_watchdog<F: core::future::Future>(mut fut: F) -> Option<F::Output> 
 // Smoke 1: write any byte → kick_count increments.
 // Linux ref: watchdog_dev.c:watchdog_write (lines 238–275) — any write = ping.
 fn smoke_watchdog_write_any_byte_kicks() -> TestResult {
-    use crate::watchdog_bridge::{DevWatchdog, __new_test_state};
+    use crate::watchdog_bridge::{__new_test_state, DevWatchdog};
     use core::sync::atomic::Ordering;
     use narf_filesystem::FileOps;
 
@@ -3522,7 +3540,7 @@ kernel_test_in!(
 // Smoke 4: /sys/class/watchdog/watchdog0/identity returns "SP5100 TCO\n".
 // Linux ref: watchdog_dev.c WDIOC_GETSUPPORT — identity string.
 fn smoke_watchdog_sysfs_identity() -> TestResult {
-    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
+    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
     use narf_filesystem::DirOps;
 
     let state = __new_test_state("SP5100 TCO", 60);
@@ -3550,7 +3568,7 @@ kernel_test_in!("power/watchdog", smoke_watchdog_sysfs_identity);
 // Smoke 5: /sys/class/watchdog/watchdog0/timeout: reads initial, writes new, reads back.
 // Linux ref: watchdog_dev.c:watchdog_set_timeout (lines 95–123).
 fn smoke_watchdog_sysfs_timeout_rw() -> TestResult {
-    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
+    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
     use narf_filesystem::DirOps;
 
     let state = __new_test_state("SP5100 TCO", 30);
@@ -3601,7 +3619,7 @@ kernel_test_in!("power/watchdog", smoke_watchdog_sysfs_timeout_rw);
 // Smoke 6: bootstatus reflects the CONTROL_FIRED bit.
 // Linux ref: sp5100_tco.c lines 291–327 — CONTROL_FIRED latched at probe.
 fn smoke_watchdog_sysfs_bootstatus() -> TestResult {
-    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
+    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
     use core::sync::atomic::Ordering;
     use narf_filesystem::DirOps;
 
@@ -3662,12 +3680,14 @@ fn suspend_busy_driver_aborts_and_rolls_back() -> TestResult {
     suspend::__test_reset();
     PM_SEQ.store(0, TestOrdering::Release);
     PM_FAIL_FLAG.store(0, TestOrdering::Release);
+    // Registered first, so suspended last: "prepared" suspends, "busy"
+    // stops dpm_suspend, and dpm_resume_end resumes "prepared" alone.
+    register_device_pm("busy", smoke_pm_fail_suspend, smoke_pm_fail_resume);
     register_device_pm(
         "prepared",
         smoke_pm_record_a_suspend,
         smoke_pm_record_a_resume,
     );
-    register_device_pm("busy", smoke_pm_fail_suspend, smoke_pm_fail_resume);
     let cap = narf_capabilities::Cap::<crate::Power, narf_capabilities::Invoke>::bootstrap();
     let outcome = suspend::suspend(&cap);
     let phase = suspend::current_phase();
@@ -4098,7 +4118,7 @@ kernel_test_in!(
 /// An interrupt-context `power_off()` request is served by the worker as
 /// the kernel power-off the caller asked for: no poweroff command, no sync.
 fn smoke_orderly_irq_request_is_kernel_power_off() -> TestResult {
-    use crate::orderly::{OrderlyOutcome, OrderlyReason, __swap_usermode_helper_for_test};
+    use crate::orderly::{__swap_usermode_helper_for_test, OrderlyOutcome, OrderlyReason};
     let saved_helper = __swap_usermode_helper_for_test(Some(helper_starts));
     HELPER_CALLS.lock().clear();
     let (outcome, steps) = run_orderly_work(OrderlyReason::IrqContextRequest, true);

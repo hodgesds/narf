@@ -358,14 +358,19 @@ side `dpm_suspend` (normal callback, reverse registration order), then
 `dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
 `dpm_resume_early`, then `dpm_resume` (forward), then `dpm_complete`: every
 registered device's `complete`, in reverse order, whatever its suspend did
-(no `prepare` phase exists, so every registered device counts as prepared). A failing normal callback
-does not stop its pass (the report lists every device) but skips the late
-and noirq passes; a failing late or noirq callback stops that pass and
-resumes the devices it already did (`dpm_resume_early` / `dpm_resume_noirq`).
-A device's late / noirq resume runs only after its late / noirq suspend
-succeeded (`is_late_suspended` / `is_noirq_suspended`); the normal resume
-runs for every registered device. A report has one outcome per device: the
-first error of any of its phases.
+(no `prepare` phase exists, so every registered device counts as prepared).
+As in `drivers/base/power/main.c`, a failing normal callback stops its pass
+at that device (`dpm_suspend`): the devices after it are not called, the
+late and noirq passes are skipped, and the failing device is the report's
+last outcome (`dpm_save_failed_dev`). A failing late or noirq callback stops
+that pass and resumes the devices it already did (`dpm_resume_early` /
+`dpm_resume_noirq`, as `PMSG_RECOVER` for a freeze). Each resume phase runs
+only for devices whose matching suspend phase ran and succeeded
+(`is_suspended` / `is_late_suspended` / `is_noirq_suspended`), so a device
+whose suspend failed is never resumed: its driver undoes its own failed
+suspend. A report has one outcome per device whose callbacks ran: the first
+error of any of its phases. `device_suspend`'s `pm_wakeup_pending()` abort
+is not modelled.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -2194,6 +2199,11 @@ drain cadence.
   transition carries a sticky error until the driver re-establishes the
   state. A parent is never runtime-suspended while a child that does not
   have it ignore children is active.
+- A `DevicePmOps` system-sleep suspend callback that fails leaves its
+  device as its Linux driver leaves it: the fan-out stops at it and never
+  resumes it (`dpm_suspend` / `device_resume`'s `power.is_suspended`); only
+  its `complete` follows. A registration standing for several devices
+  resumes the ones it already suspended before failing.
 - An `AsyncSystemPm` implementation must never retain an IRQ-safe lock across
   an await. Every hook whose prepare completed receives exactly one paired
   resume attempt, including when a later prepare or the synchronous fan-out
