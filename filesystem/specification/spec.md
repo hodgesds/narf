@@ -881,7 +881,7 @@ buffer at a time. Reads discard a truncated packet tail; splice actors retain
 it. Errors after a committed prefix return its length. Allocation failure is
 `FsError::OutOfMemory` (`ENOMEM`), distinct from `NoSpace` (`ENOSPC`). The last
 FIFO handle discards queued data and restores the default capacity before a
-new opener can observe the inode. `FifoShared::queue` and `notify_transfer`
+new opener can observe the inode. `FifoShared::queue` and `publish_transfer`
 allow anonymous/named transfers to use one ordered transaction.
 
 `PipeBufs` owns a bounded descriptor ring. Ordinary payload pages have inline
@@ -905,11 +905,21 @@ buffers return that committed prefix. Packet and merge rules are unchanged.
 pipe pages. `with_front_raw` exposes a retained pointer only for a callback's
 duration, avoiding Rust references over externally mutable imported pages.
 `FifoHandle::packetized`/`set_packetized` reflect O_DIRECT on an open description.
-`notify_transfer(event, transferred)` publishes the changed direction and relays
-exclusive waiters when work remains. Nonzero transfers smaller than `PIPE_BUF`
-also request a revalidated scheduler handoff to the selected peer at syscall
-exit; page-sized/bulk transfers use ordinary targeted wakes. Final close wakes
-every affected blocker.
+`pipe_queue::Transfer` carries what one completed transfer changed, sampled
+under the payload mutex, and `pipe_queue::publish` applies Linux `fs/pipe.c`
+wake rules to a pipe's durable readiness cell: a write wakes readers only when
+the ring was empty, a read wakes writers only when it freed a slot of a full
+ring, and once poll/select/epoll registers (`poll_usage`, set only by those
+arms, never by a blocking wait) every transfer notifies. A write that fills the
+ring or a read that drains it publishes the level without waking anyone; any
+other transfer by a caller that did not block makes no wake call and takes no
+lock. A caller that blocked earlier in the syscall relays one exclusive waiter
+on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
+Callers that may have re-executed after a park pass `slept = true`. Wakes are
+plain targeted wakes for every size: like Linux's `WF_SYNC` pipe wakeup with
+`NEXT_BUDDY` off, they never ask the scheduler to preempt the waker.
+`FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
+close wake every affected blocker.
 
 `FileOps::splice_read_page(offset, max)` returns a retained `SplicePage`, EOF
 (`Ok(None)`), or an error. `Unsupported` selects buffered I/O directly into

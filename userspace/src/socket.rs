@@ -12434,8 +12434,8 @@ const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
 /// Largest transfer that takes the synchronous handoff on the AF_UNIX
 /// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `wake_urgent_task` (Linux `WF_SYNC`, as pipes already
-/// do for transfers below `PIPE_BUF` = 4096). Bulk transfers keep the
+/// waiter through `wake_urgent_task` (modelled on Linux `WF_SYNC`; pipes
+/// no longer do this, see `pipe_queue::Transfer`). Bulk transfers keep the
 /// ordinary wake so the running endpoint can batch.
 const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
 
@@ -12885,9 +12885,9 @@ impl RingBuf {
     /// do. That edge is what the skip above forgoes when nobody is armed.
     ///
     /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's WF_SYNC-shaped handoff (`wake_urgent_task`, as pipes
-    /// do for token-sized transfers) so a small send/recv co-locates its
-    /// consumer instead of running the placement scan; bulk transfers
+    /// scheduler's WF_SYNC-shaped handoff (`wake_urgent_task`) so a small
+    /// send/recv co-locates its consumer instead of running the placement
+    /// scan; bulk transfers
     /// keep the ordinary wake so the running endpoint can batch. Closed
     /// rings always wake all and never take the urgent route.
     fn publish_sampled(&self, event: u32, data: bool, space: bool, closed: bool, urgent: bool) {

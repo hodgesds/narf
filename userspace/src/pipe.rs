@@ -95,19 +95,38 @@ impl<'a> Endpoint<'a> {
             Self::Named(fifo) => fifo.shared().reader_count() == 0,
         }
     }
-    fn notify(&self, event: u32, transferred: usize) {
+    /// Publish one completed transfer with Linux's wake rules
+    /// ([`queue::Transfer`]); called after the payload mutex is released.
+    fn publish(&self, transfer: queue::Transfer) {
         match self {
-            Self::Read(read) => {
-                read.shared
-                    .sync_readiness_after_transfer(event, 0, false, transferred)
-            }
-            Self::Write(write) => {
-                write
-                    .shared
-                    .sync_readiness_after_transfer(event, 0, false, transferred)
-            }
-            Self::Named(fifo) => fifo.shared().notify_transfer(event, transferred),
+            Self::Read(read) => read.shared.publish_transfer(transfer),
+            Self::Write(write) => write.shared.publish_transfer(transfer),
+            Self::Named(fifo) => fifo.shared().publish_transfer(transfer),
         }
+    }
+    /// A blocked reader (`reading`) or writer is leaving its park for a
+    /// signal restart without transferring anything. Linux's exclusive waiter
+    /// cannot do that: `prepare_to_wait_event` makes a waiter selected by a
+    /// wakeup consume the condition it was woken for, and its transfer then
+    /// passes the baton (`wake_next_reader`/`wake_next_writer`). Here the
+    /// restarting task may have been the one waiter a transfer selected, so it
+    /// relays the wakeup to the next exclusive waiter on its side while that
+    /// side can still make progress; otherwise a second blocked reader could
+    /// sleep with data queued.
+    pub(crate) fn pass_on_wakeup(&self, reading: bool) {
+        let (len, full) = self.queue().snapshot();
+        let transfer = if reading {
+            if len == 0 {
+                return;
+            }
+            queue::Transfer::read(false, false, true)
+        } else {
+            if full {
+                return;
+            }
+            queue::Transfer::write(false, false, true)
+        };
+        self.publish(transfer);
     }
     fn packetized(&self) -> bool {
         match self {
@@ -119,7 +138,8 @@ impl<'a> Endpoint<'a> {
 }
 
 /// One transactional raw iterator write, retaining a committed prefix across
-/// a blocking syscall's capacity wait.
+/// a blocking syscall's capacity wait. `slept` is Linux's `wake_next_writer`:
+/// the caller blocked for room earlier in this syscall.
 /// # Safety
 /// On success the callback initializes every requested destination byte and
 /// accesses only that range, without reading uninitialized bytes or retaining
@@ -127,22 +147,26 @@ impl<'a> Endpoint<'a> {
 pub(crate) unsafe fn write_from_raw_iter(
     output: &Endpoint<'_>,
     len: usize,
+    slept: bool,
     copy: impl FnMut(usize, *mut u8, usize) -> Result<(), u64>,
 ) -> Result<(usize, bool), u64> {
     let mut q = lock_queue(output.queue());
     if output.reader_closed() {
         return Err(EPIPE as u64);
     }
+    let was_empty = q.is_empty();
     // SAFETY: forwarded complete-initialization contract from the caller.
     let n = unsafe { q.write_with_raw(len, output.packetized(), copy) }?;
     let full = q.is_full();
     drop(q);
     if n != 0 {
-        output.notify(narf_filesystem::POLL_IN, n);
+        output.publish(queue::Transfer::write(was_empty, full, slept));
     }
     Ok((n, full))
 }
 
+/// One-shot pipe read for callers that may have re-executed after a park and
+/// so cannot tell whether they slept (vmsplice): relay conservatively.
 pub(crate) fn read_to_iter(
     ops: &dyn FileOps,
     len: usize,
@@ -150,13 +174,16 @@ pub(crate) fn read_to_iter(
     copy: impl FnMut(usize, *const u8, usize) -> Result<(), u64>,
 ) -> Result<usize, u64> {
     let input = Endpoint::from_file(ops).ok_or(EBADF as u64)?;
-    read_endpoint(&input, len, discard_packets, copy)
+    read_endpoint(&input, len, discard_packets, true, copy)
 }
 
+/// Read a stable prefix through `copy`. `slept` is Linux's
+/// `wake_next_reader`: the caller blocked for data earlier in this syscall.
 pub(crate) fn read_endpoint(
     input: &Endpoint<'_>,
     len: usize,
     discard_packets: bool,
+    slept: bool,
     mut copy: impl FnMut(usize, *const u8, usize) -> Result<(), u64>,
 ) -> Result<usize, u64> {
     let mut q = lock_queue(input.queue());
@@ -167,6 +194,7 @@ pub(crate) fn read_endpoint(
             Err(EAGAIN as u64)
         };
     }
+    let was_full = q.is_full();
     let mut total = 0;
     while total < len && !q.is_empty() {
         let (buffer_len, packet) = q.front_info().unwrap();
@@ -187,9 +215,11 @@ pub(crate) fn read_endpoint(
             break;
         }
     }
+    let freed_room = was_full && !q.is_full();
+    let now_empty = q.is_empty();
     drop(q);
     if total != 0 {
-        input.notify(narf_filesystem::POLL_OUT, total);
+        input.publish(queue::Transfer::read(freed_room, now_empty, slept));
     }
     Ok(total)
 }
@@ -225,6 +255,8 @@ pub(crate) fn transfer(
     if dst.is_full() {
         return Some(Err(FsError::WouldBlock));
     }
+    let src_was_full = src.is_full();
+    let dst_was_empty = dst.is_empty();
     let n = if duplicate {
         src.copy_prefix_to(&mut dst, max)
     } else {
@@ -235,13 +267,17 @@ pub(crate) fn transfer(
         Ok(n) => n,
         Err(error) => return Some(Err(error)),
     };
+    let src_freed = src_was_full && !src.is_full();
+    let src_empty = src.is_empty();
+    let dst_full = dst.is_full();
     drop(dst);
     drop(src);
     if n != 0 {
+        // splice/tee may have re-executed after a park: relay conservatively.
         if !duplicate {
-            input.notify(narf_filesystem::POLL_OUT, n);
+            input.publish(queue::Transfer::read(src_freed, src_empty, true));
         }
-        output.notify(narf_filesystem::POLL_IN, n);
+        output.publish(queue::Transfer::write(dst_was_empty, dst_full, true));
     }
     Some(Ok(n))
 }
@@ -257,7 +293,7 @@ pub(crate) fn resize(ops: &dyn FileOps, arg: u32) -> Option<Result<usize, u64>> 
             return Err(EPERM as u64);
         }
         lock_queue(endpoint.queue()).resize(requested / PIPE_BUF)?;
-        endpoint.notify(narf_filesystem::POLL_OUT, PIPE_BUF);
+        endpoint.publish(queue::Transfer::RESIZED);
         Ok(requested)
     })())
 }
@@ -277,15 +313,17 @@ pub(crate) fn vmsplice_into(
     if endpoint.reader_closed() {
         return Ok(Err(narf_filesystem::FsError::BrokenPipe));
     }
+    let was_empty = q.is_empty();
     #[cfg(feature = "kernel-test")]
     if crate::handlers::kernel_buf_scope::active() {
         let n = q.write_unmerged(len, |offset, dst| {
             // SAFETY: explicitly scoped kernel-test scratch buffers only.
             unsafe { crate::handlers::copy_from_user(dst, base + offset as u64) }
         })?;
+        let full = q.is_full();
         drop(q);
         if n != 0 {
-            endpoint.notify(narf_filesystem::POLL_IN, n);
+            endpoint.publish(queue::Transfer::write(was_empty, full, true));
         }
         return Ok(Ok(n));
     }
@@ -316,9 +354,11 @@ pub(crate) fn vmsplice_into(
         }
         total += count;
     }
+    let full = q.is_full();
     drop(q);
     if total != 0 {
-        endpoint.notify(narf_filesystem::POLL_IN, total);
+        // vmsplice may have re-executed after a park: relay conservatively.
+        endpoint.publish(queue::Transfer::write(was_empty, full, true));
     }
     Ok(Ok(total))
 }
@@ -338,6 +378,7 @@ pub(crate) fn splice_to_sink(
             Err(FsError::WouldBlock)
         };
     }
+    let was_full = q.is_full();
     let mut total = 0;
     while total < max && !q.is_empty() {
         let offered = q.front_len(max - total);
@@ -353,9 +394,12 @@ pub(crate) fn splice_to_sink(
             break;
         }
     }
+    let freed_room = was_full && !q.is_full();
+    let now_empty = q.is_empty();
     drop(q);
     if total != 0 {
-        input.notify(narf_filesystem::POLL_OUT, total);
+        // splice may have re-executed after a park: relay conservatively.
+        input.publish(queue::Transfer::read(freed_room, now_empty, true));
     }
     Ok(total)
 }
@@ -377,6 +421,7 @@ pub(crate) fn splice_from_source(
     if q.is_full() {
         return Err(FsError::WouldBlock);
     }
+    let was_empty = q.is_empty();
     let mut total = 0;
     while total < max && !q.is_full() {
         let result = match input.splice_read_page(offset + total as u64, max - total) {
@@ -414,9 +459,11 @@ pub(crate) fn splice_from_source(
             Err(_) => break,
         }
     }
+    let full = q.is_full();
     drop(q);
     if total != 0 {
-        output.notify(narf_filesystem::POLL_IN, total);
+        // splice may have re-executed after a park: relay conservatively.
+        output.publish(queue::Transfer::write(was_empty, full, true));
     }
     Ok(total)
 }
@@ -444,9 +491,10 @@ struct PipeShared {
     /// views: POLL_IN (queue non-empty), POLL_OUT (room), POLL_HUP (writer gone),
     /// POLL_ERR (reader gone). The read fd arms POLL_IN|POLL_HUP, the write fd
     /// arms POLL_OUT|POLL_ERR (the poll/epoll layer folds ERR|HUP into every arm
-    /// interest); `set` wakes each waiter on its own rising bits, and `notify`
-    /// (see [`PipeShared::sync_readiness_after_transfer`]) fires the wait-queue for the changed
-    /// direction so an EPOLLET consumer re-fires even at the same level.
+    /// interest); `set` wakes each waiter on its own rising bits, and a
+    /// transfer's wake event (see [`PipeShared::publish_transfer`]) fires the
+    /// wait-queue for the changed direction so an EPOLLET consumer re-fires
+    /// even at the same level once `poll_usage` is set.
     readiness: narf_lib::readiness::Readiness,
     /// Readiness publication is lazy. An untouched pipe has no possible
     /// waiter, so taking the readiness spinlock on every empty/full edge only
@@ -475,51 +523,55 @@ impl PipeShared {
         }
         let _publish = self.publish.lock();
         if !self.readiness_active.swap(true, Ordering::AcqRel) {
-            let (len, full) = self.queue.snapshot();
-            self.publish_readiness_state_with_policy(0, len, full, false, true);
+            let (add, clear) = self.level();
+            queue::publish(
+                &self.readiness,
+                add,
+                clear,
+                queue::Transfer::LEVEL,
+                self.poll_usage.load(Ordering::Acquire),
+            );
         }
     }
 
-    /// Recompute the durable readiness cell from the current queue occupancy and
-    /// the peer-close flags, publishing the transition. POLL_IN (queue
-    /// non-empty), POLL_OUT (room below capacity), POLL_HUP (writer gone),
-    /// POLL_ERR (reader gone) — exactly the union of `PipeRead::poll_readiness`
-    /// and `PipeWrite::poll_readiness`. `set_event` bumps its edge sequence and
-    /// wakes armed waiters under one lock (drop-free), so a concurrent `arm`
-    /// cannot miss the transition. Once poll/epoll has registered persistently,
-    /// the event argument also fires same-level events, matching Linux's
-    /// `pipe->poll_usage` gate without a second exclusive wake. `event` is the
-    /// direction the caller changed: POLL_IN on a write, POLL_OUT on a read.
-    /// Keep direct handoff for token-sized traffic. Page-sized and bulk pipe
-    /// traffic still gets an exact-waiter wake, but lets the running endpoint
-    /// fill or drain the ring before it naturally blocks.
-    #[inline]
-    fn sync_readiness_after_transfer(
-        &self,
-        event: u32,
-        len: usize,
-        full: bool,
-        transferred: usize,
-    ) {
-        self.sync_readiness_state_with_policy(event, len, full, false, transferred < PIPE_BUF);
+    /// The durable level as `(add, clear)`, from the current queue occupancy
+    /// and the peer-close flags: POLL_IN (queue non-empty), POLL_OUT (a free
+    /// buffer slot), POLL_HUP (writer gone), POLL_ERR (reader gone) — exactly
+    /// the union of `PipeRead::poll_readiness` and `PipeWrite::poll_readiness`.
+    fn level(&self) -> (u32, u32) {
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
+        let (len, full) = self.queue.snapshot();
+        let mut add = 0u32;
+        if len > 0 {
+            add |= POLL_IN;
+        }
+        // Room is a buffer question as well as a byte one — a packet pipe
+        // holding 16 short records is full at a few dozen bytes, and reporting
+        // POLL_OUT there would spin a writer that can never make progress.
+        if !full {
+            add |= POLL_OUT;
+        }
+        if self.writer_closed.load(Ordering::Acquire) {
+            add |= POLL_HUP;
+        }
+        if self.reader_closed.load(Ordering::Acquire) {
+            add |= POLL_ERR;
+        }
+        (add, (POLL_IN | POLL_OUT | POLL_HUP | POLL_ERR) & !add)
     }
 
-    #[inline]
-    fn sync_readiness_state_all(&self, event: u32, len: usize, full: bool) {
-        self.sync_readiness_state_with_policy(event, len, full, true, false);
-    }
-
-    #[inline]
-    fn sync_readiness_state_with_policy(
-        &self,
-        event: u32,
-        _len: usize,
-        _full: bool,
-        wake_all: bool,
-        urgent_handoff: bool,
-    ) {
-        // Re-sample under the publication lock so a delayed older writer
-        // cannot overwrite a newer state or a final-close notification.
+    /// Publish one completed transfer with Linux's wake rules (see
+    /// [`queue::Transfer`]). A transfer that crossed no empty/full edge, on a
+    /// pipe nobody polls, by a caller that did not sleep, makes no wake call
+    /// in Linux; here it takes no lock either. Every level change is an edge
+    /// whose owner publishes after it, re-sampling the latest snapshot under
+    /// the publication lock, so a delayed older transfer cannot overwrite a
+    /// newer state.
+    fn publish_transfer(&self, transfer: queue::Transfer) {
+        let poll_usage = self.poll_usage.load(Ordering::Acquire);
+        if transfer.is_silent(poll_usage) {
+            return;
+        }
         let _publish = self.publish.lock();
         // Serialize the inactive decision with first activation too: either
         // activation samples this completed mutation, or we see it active and
@@ -527,91 +579,19 @@ impl PipeShared {
         if !self.readiness_active.load(Ordering::Acquire) {
             return;
         }
-        let (len, full) = self.queue.snapshot();
-        self.publish_readiness_state_with_policy(event, len, full, wake_all, urgent_handoff);
+        let (add, clear) = self.level();
+        queue::publish(&self.readiness, add, clear, transfer, poll_usage);
     }
 
-    fn publish_readiness_state_with_policy(
-        &self,
-        event: u32,
-        len: usize,
-        full: bool,
-        wake_all: bool,
-        urgent_handoff: bool,
-    ) {
-        let writer_closed = self.writer_closed.load(Ordering::Acquire);
-        let reader_closed = self.reader_closed.load(Ordering::Acquire);
-        let mut add = 0u32;
-        let mut clear = 0u32;
-        if len > 0 {
-            add |= narf_filesystem::POLL_IN;
-        } else {
-            clear |= narf_filesystem::POLL_IN;
+    /// Publish the terminal level after the last reader or writer closed and
+    /// wake every sleeper, Linux `wake_up_interruptible_all` in `pipe_release`.
+    fn publish_close(&self) {
+        let _publish = self.publish.lock();
+        if !self.readiness_active.load(Ordering::Acquire) {
+            return;
         }
-        // Room is a buffer question as well as a byte one — a packet pipe
-        // holding 16 short records is full at a few dozen bytes, and reporting
-        // POLL_OUT there would spin a writer that can never make progress.
-        if !full {
-            add |= narf_filesystem::POLL_OUT;
-        } else {
-            clear |= narf_filesystem::POLL_OUT;
-        }
-        if writer_closed {
-            add |= narf_filesystem::POLL_HUP;
-        } else {
-            clear |= narf_filesystem::POLL_HUP;
-        }
-        if reader_closed {
-            add |= narf_filesystem::POLL_ERR;
-        } else {
-            clear |= narf_filesystem::POLL_ERR;
-        }
-        if wake_all {
-            self.readiness.set_wake_all(add, clear);
-        } else {
-            // Fire one wait-queue event for the caller's direction. Folding it
-            // into the level update avoids selecting two exclusive blockers
-            // when the same operation also creates a rising edge.
-            let notify = if self.poll_usage.load(Ordering::Acquire) {
-                (event | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR) & add
-            } else {
-                0
-            };
-            let continuation = if event == 0 {
-                0
-            } else {
-                (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT) & !event
-            };
-            let selected = self.readiness.set_event_with_continuation(
-                add,
-                clear,
-                notify,
-                continuation,
-                |task_id, waker| {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    if urgent_handoff {
-                        narf_scheduler::wake_urgent_task(waker, task_id);
-                    } else {
-                        waker.wake_by_ref();
-                    }
-                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    waker.wake_by_ref();
-                },
-            );
-            // Linux uses `wake_up_interruptible_sync_poll` (WF_SYNC) for pipe
-            // reader/writer wakeups: the consumer should run promptly and
-            // generate/free the next token. For a token-sized transfer, pass
-            // only the exact exclusive blocker selected above into the
-            // scheduler's revalidated handoff hint. Page-sized/bulk transfers
-            // keep the ordinary targeted wake so the running endpoint can
-            // batch. Plain poll/epoll observers never take this path.
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if urgent_handoff {
-                if let Some(task_id) = selected {
-                    narf_scheduler::stackful::note_urgent_wake_preempt(task_id);
-                }
-            }
-        }
+        let (add, clear) = self.level();
+        self.readiness.set_wake_all(add, clear);
     }
 }
 
@@ -729,17 +709,13 @@ impl PipeWrite {
             // the complete page fragment has been copied successfully.
             unsafe { crate::handlers::copy_from_user(dst, src_uptr + offset as u64) }
         })?;
-        let new_len = q.len();
         let new_full = q.is_full();
         drop(q);
-        if written != 0 && (was_empty || new_full || self.shared.poll_usage.load(Ordering::Acquire))
-        {
-            self.shared.sync_readiness_after_transfer(
-                narf_filesystem::POLL_IN,
-                new_len,
-                new_full,
-                written,
-            );
+        if written != 0 {
+            // Callers re-execute after a park, so they cannot tell whether
+            // they slept: relay conservatively.
+            self.shared
+                .publish_transfer(queue::Transfer::write(was_empty, new_full, true));
         }
         Ok(Ok(written))
     }
@@ -763,17 +739,16 @@ impl PipeWrite {
                 Ok(())
             })
             .map_err(|_| narf_filesystem::FsError::OutOfMemory)?;
-        let new_len = q.len();
         let new_full = q.is_full();
         drop(q);
-        if n != 0 && (was_empty || new_full || self.shared.poll_usage.load(Ordering::Acquire)) {
-            self.shared.sync_readiness_after_transfer(
-                narf_filesystem::POLL_IN,
-                new_len,
-                new_full,
-                n,
-            );
-            narf_net::readiness::bump_generation();
+        if n != 0 {
+            self.shared
+                .publish_transfer(queue::Transfer::write(was_empty, new_full, true));
+            // A legacy generation-parked waiter (`park_reexecute_on_io`) needs
+            // the global generation to advance on the same edges as before.
+            if was_empty || new_full || self.shared.poll_usage.load(Ordering::Acquire) {
+                narf_net::readiness::bump_generation();
+            }
         }
         Ok(n)
     }
@@ -896,18 +871,14 @@ impl PipeRead {
                 break;
             }
         }
-        let new_len = q.len();
-        let new_full = q.is_full();
+        let freed_room = was_full && !q.is_full();
+        let now_empty = q.is_empty();
         drop(q);
-        if copied != 0
-            && (was_full || new_len == 0 || self.shared.poll_usage.load(Ordering::Acquire))
-        {
-            self.shared.sync_readiness_after_transfer(
-                narf_filesystem::POLL_OUT,
-                new_len,
-                new_full,
-                copied,
-            );
+        if copied != 0 {
+            // Callers re-execute after a park, so they cannot tell whether
+            // they slept: relay conservatively.
+            self.shared
+                .publish_transfer(queue::Transfer::read(freed_room, now_empty, true));
         }
         Ok(copied)
     }
@@ -921,11 +892,9 @@ impl Drop for PipeRead {
         // there are no readers left and the writer should observe
         // EOF on its side.
         self.shared.reader_closed.store(true, Ordering::Release);
-        let (len, full) = self.shared.queue.snapshot();
         // Latch POLL_ERR into the durable cell after publishing closure — wakes
         // a writer parked on POLL_OUT|POLL_ERR, even on a full pipe.
-        self.shared
-            .sync_readiness_state_all(narf_filesystem::POLL_OUT, len, full);
+        self.shared.publish_close();
         narf_net::readiness::bump_generation();
     }
 }
@@ -935,11 +904,9 @@ impl Drop for PipeWrite {
         // Same Arc-counted reasoning as PipeRead::drop — only flips
         // when every writer fd has been closed.
         self.shared.writer_closed.store(true, Ordering::Release);
-        let (len, full) = self.shared.queue.snapshot();
         // Latch POLL_HUP into the durable cell after publishing closure — wakes
         // a reader parked on POLL_IN|POLL_HUP so it runs read()→0=EOF.
-        self.shared
-            .sync_readiness_state_all(narf_filesystem::POLL_IN, len, full);
+        self.shared.publish_close();
         narf_net::readiness::bump_generation();
     }
 }
@@ -977,19 +944,22 @@ impl FileOps for PipeRead {
                     Err(narf_filesystem::FsError::WouldBlock)
                 };
             }
+            let was_full = q.is_full();
             let (n, consumed) = q.read_span(buf.len());
             q.copy_out(0, &mut buf[..n]);
             q.commit(consumed);
+            let freed_room = was_full && !q.is_full();
+            let now_empty = q.is_empty();
             drop(q);
             if n != 0 {
                 // Draining can clear POLL_IN (queue now empty) and set POLL_OUT
-                // (room freed); republish so a writer parked on this pipe's
+                // (room freed); publish so a writer parked on this pipe's
                 // readiness cell wakes, and bump the global notify generation so
                 // a writer parked via `park_reexecute_on_io` (armed on that
                 // generation, not the cell) re-runs instead of sleeping out its
-                // deadline.
+                // deadline. Generic callers cannot tell whether they slept.
                 self.shared
-                    .sync_readiness_after_transfer(narf_filesystem::POLL_OUT, 0, false, n);
+                    .publish_transfer(queue::Transfer::read(freed_room, now_empty, true));
                 narf_net::readiness::bump_generation();
             }
             Ok(n)
@@ -1075,14 +1045,13 @@ impl FileOps for PipeRead {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        // A plain poll()/select waiter — not just epoll's persistent arm — must
-        // mark the pipe poll-observed. Otherwise the write side skips
-        // `sync_readiness` on a non-edge write (see `copy_from_user_into_pipe`,
-        // gated on `was_empty || new_full || poll_usage`) and never republishes
-        // POLL_IN/POLL_OUT to this parked waiter. That is the fish fd_monitor
-        // self-pipe hang: fish parks in poll() on the notify read end while only
-        // its iothread writes it, so without this the wake is lost and fish
-        // stalls at startup until a SIGINT (Ctrl-C) breaks the poll.
+        // A plain poll()/select waiter — not just epoll's persistent arm — marks
+        // the pipe poll-observed, as Linux `pipe_poll` sets `poll_usage` for
+        // every poll/select/epoll caller. Same-level transfers then keep firing
+        // the wait-queue event (see `PipeShared::publish_transfer`). Losing that
+        // was the fish fd_monitor self-pipe hang: fish parks in poll() on the
+        // notify read end while only its iothread writes it, and without the
+        // event it stalled at startup until a SIGINT broke the poll.
         self.shared.poll_usage.store(true, Ordering::Release);
         self.shared.activate_readiness();
         Some(self.shared.readiness.arm(task_id, interest, waker))
@@ -1094,10 +1063,10 @@ impl FileOps for PipeRead {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        // See `arm_readiness`: a plain poll()/select waiter must mark the pipe
-        // poll-observed so the write side does not skip `sync_readiness` and lose
-        // this parked waiter's wake.
-        self.shared.poll_usage.store(true, Ordering::Release);
+        // A blocking read/write/splice parked on this pipe (Linux
+        // `wait_event_interruptible_exclusive`) is not a poll observer: Linux
+        // sets `poll_usage` only in `pipe_poll`. Its wake comes from the
+        // empty/full edge, or from a woken peer's relay (`wake_next_*`).
         self.shared.activate_readiness();
         Some(
             self.shared
@@ -1254,14 +1223,13 @@ impl FileOps for PipeWrite {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        // A plain poll()/select waiter — not just epoll's persistent arm — must
-        // mark the pipe poll-observed. Otherwise the write side skips
-        // `sync_readiness` on a non-edge write (see `copy_from_user_into_pipe`,
-        // gated on `was_empty || new_full || poll_usage`) and never republishes
-        // POLL_IN/POLL_OUT to this parked waiter. That is the fish fd_monitor
-        // self-pipe hang: fish parks in poll() on the notify read end while only
-        // its iothread writes it, so without this the wake is lost and fish
-        // stalls at startup until a SIGINT (Ctrl-C) breaks the poll.
+        // A plain poll()/select waiter — not just epoll's persistent arm — marks
+        // the pipe poll-observed, as Linux `pipe_poll` sets `poll_usage` for
+        // every poll/select/epoll caller. Same-level transfers then keep firing
+        // the wait-queue event (see `PipeShared::publish_transfer`). Losing that
+        // was the fish fd_monitor self-pipe hang: fish parks in poll() on the
+        // notify read end while only its iothread writes it, and without the
+        // event it stalled at startup until a SIGINT broke the poll.
         self.shared.poll_usage.store(true, Ordering::Release);
         self.shared.activate_readiness();
         Some(self.shared.readiness.arm(task_id, interest, waker))
@@ -1273,10 +1241,10 @@ impl FileOps for PipeWrite {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        // See `arm_readiness`: a plain poll()/select waiter must mark the pipe
-        // poll-observed so the write side does not skip `sync_readiness` and lose
-        // this parked waiter's wake.
-        self.shared.poll_usage.store(true, Ordering::Release);
+        // A blocking read/write/splice parked on this pipe (Linux
+        // `wait_event_interruptible_exclusive`) is not a poll observer: Linux
+        // sets `poll_usage` only in `pipe_poll`. Its wake comes from the
+        // empty/full edge, or from a woken peer's relay (`wake_next_*`).
         self.shared.activate_readiness();
         Some(
             self.shared
@@ -1335,4 +1303,263 @@ impl FileOps for PipeWrite {
         // and never reach the write path.
         Some(self)
     }
+}
+
+/// Linux `fs/pipe.c` wake rules on the `read(2)`/`write(2)` entry points.
+mod wake_tests {
+    use super::*;
+    use alloc::task::Wake;
+    use core::sync::atomic::AtomicU32;
+    use core::task::{Poll, Waker};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    struct CountWake(AtomicU32);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counter() -> (Arc<CountWake>, Waker) {
+        let count = Arc::new(CountWake(AtomicU32::new(0)));
+        (count.clone(), Waker::from(count))
+    }
+
+    fn wakes(count: &CountWake) -> u32 {
+        count.0.load(Ordering::Relaxed)
+    }
+
+    fn write(pipe: &PipeWrite, bytes: &[u8], slept: bool) -> Result<usize, u64> {
+        let end = Endpoint::Write(pipe);
+        let copy = |offset: usize, dst: *mut u8, len: usize| {
+            // SAFETY: the pipe hands out `len` writable bytes at `dst`, and
+            // `offset + len` never exceeds the requested `bytes.len()`.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst, len) };
+            Ok(())
+        };
+        // SAFETY: `copy` initializes exactly the requested range and retains
+        // no pointer beyond the call.
+        unsafe { write_from_raw_iter(&end, bytes.len(), slept, copy) }.map(|(n, _)| n)
+    }
+
+    fn read(pipe: &PipeRead, max: usize, slept: bool) -> Result<usize, u64> {
+        read_endpoint(&Endpoint::Read(pipe), max, true, slept, |_, _, _| Ok(()))
+    }
+
+    /// `anon_pipe_write` wakes readers only `if (was_empty || pipe->poll_usage)`
+    /// and a blocking read never sets `poll_usage`. Streaming writes into a
+    /// non-empty pipe therefore make no wake call, so the writer keeps the CPU
+    /// and fills the ring instead of handing off per message.
+    fn smoke_pipe_write_wakes_blocked_reader_only_on_empty_edge() -> TestResult {
+        let (r, w) = pipe_pair();
+        let (reader, waker) = counter();
+        if r.arm_readiness_exclusive(0x91_0001, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+            return TestResult::Fail("empty pipe did not park a blocking reader");
+        }
+        if r.shared.poll_usage.load(Ordering::Acquire) {
+            return TestResult::Fail(
+                "a blocking reader set poll_usage; Linux sets it only in pipe_poll",
+            );
+        }
+        if write(&w, &[1; 64], false) != Ok(64) || wakes(&reader) != 1 {
+            return TestResult::Fail(
+                "a write to an empty pipe did not wake the blocked reader once",
+            );
+        }
+        let seq = r.shared.readiness.seq();
+        for _ in 0..8 {
+            if write(&w, &[2; 64], false) != Ok(64) {
+                return TestResult::Fail("streaming write failed");
+            }
+        }
+        r.disarm_readiness(0x91_0001);
+        if wakes(&reader) != 1 || r.shared.readiness.seq() != seq {
+            return TestResult::Fail("writes to a non-empty pipe issued wakeups");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_write_wakes_blocked_reader_only_on_empty_edge
+    );
+
+    /// `anon_pipe_read` sets `wake_writer` only when it retires a buffer of a
+    /// full ring; consuming part of a buffer frees no slot.
+    fn smoke_pipe_read_wakes_blocked_writer_only_when_room_freed() -> TestResult {
+        let (r, w) = pipe_pair();
+        let page = [7u8; 4096];
+        for _ in 0..16 {
+            if write(&w, &page, false) != Ok(4096) {
+                return TestResult::Fail("filling the pipe failed");
+            }
+        }
+        let (writer, waker) = counter();
+        if w.arm_readiness_exclusive(0x91_0002, POLL_OUT | POLL_ERR, &waker) != Some(Poll::Pending)
+        {
+            return TestResult::Fail("a full pipe did not park a blocking writer");
+        }
+        if read(&r, 100, false) != Ok(100) || wakes(&writer) != 0 {
+            return TestResult::Fail("a partial-buffer read woke the writer of a still-full pipe");
+        }
+        if read(&r, 4096 - 100, false) != Ok(4096 - 100) || wakes(&writer) != 1 {
+            return TestResult::Fail(
+                "freeing a slot of a full pipe did not wake the blocked writer",
+            );
+        }
+        let seq = w.shared.readiness.seq();
+        if read(&r, 4096, false) != Ok(4096) {
+            return TestResult::Fail("draining a buffer failed");
+        }
+        w.disarm_readiness(0x91_0002);
+        if wakes(&writer) != 1 || w.shared.readiness.seq() != seq {
+            return TestResult::Fail("a read from a pipe that was not full issued a wakeup");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_read_wakes_blocked_writer_only_when_room_freed
+    );
+
+    /// `pipe_poll` sets `poll_usage`; afterwards every write notifies, which
+    /// EPOLLET consumers rely on for same-level arrivals.
+    fn smoke_pipe_poll_observer_sees_same_level_writes() -> TestResult {
+        let (r, w) = pipe_pair();
+        let (observer, waker) = counter();
+        let _ = r.arm_readiness_persistent(0x91_0003, POLL_IN, &waker);
+        if !r.shared.poll_usage.load(Ordering::Acquire) {
+            return TestResult::Fail("an epoll registration did not set poll_usage");
+        }
+        if write(&w, &[1; 64], false) != Ok(64) || wakes(&observer) != 1 {
+            return TestResult::Fail("epoll missed the first pipe write");
+        }
+        if write(&w, &[2; 64], false) != Ok(64) || wakes(&observer) != 2 {
+            return TestResult::Fail("epoll missed a same-level pipe write");
+        }
+        r.disarm_readiness(0x91_0003);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_poll_observer_sees_same_level_writes
+    );
+
+    /// `wake_next_reader`: only a reader woken from the exclusive wait passes
+    /// the baton, and only while data remains.
+    fn smoke_pipe_woken_reader_relays_to_next_blocked_reader() -> TestResult {
+        let (r, w) = pipe_pair();
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        for (id, waker) in [(0x91_0004, &first_waker), (0x91_0005, &second_waker)] {
+            if r.arm_readiness_exclusive(id, POLL_IN | POLL_HUP, waker) != Some(Poll::Pending) {
+                return TestResult::Fail("empty pipe did not park both readers");
+            }
+        }
+        let result = 'checks: {
+            if write(&w, &[1; 256], false) != Ok(256) || wakes(&first) != 1 || wakes(&second) != 0 {
+                break 'checks TestResult::Fail(
+                    "one write to an empty pipe must wake exactly one reader",
+                );
+            }
+            if read(&r, 64, false) != Ok(64) || wakes(&second) != 0 {
+                break 'checks TestResult::Fail("a reader that never slept relayed a wakeup");
+            }
+            if read(&r, 64, true) != Ok(64) || wakes(&second) != 1 {
+                break 'checks TestResult::Fail(
+                    "a woken reader that left data did not wake the next reader",
+                );
+            }
+            TestResult::Pass
+        };
+        r.disarm_readiness(0x91_0004);
+        r.disarm_readiness(0x91_0005);
+        result
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_woken_reader_relays_to_next_blocked_reader
+    );
+
+    /// `wake_next_writer`: a writer woken for room passes the baton when room
+    /// remains after its write.
+    fn smoke_pipe_woken_writer_relays_to_next_blocked_writer() -> TestResult {
+        let (r, w) = pipe_pair();
+        let page = [9u8; 4096];
+        for _ in 0..16 {
+            if write(&w, &page, false) != Ok(4096) {
+                return TestResult::Fail("filling the pipe failed");
+            }
+        }
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        for (id, waker) in [(0x91_0006, &first_waker), (0x91_0007, &second_waker)] {
+            if w.arm_readiness_exclusive(id, POLL_OUT | POLL_ERR, waker) != Some(Poll::Pending) {
+                return TestResult::Fail("a full pipe did not park both writers");
+            }
+        }
+        let result = 'checks: {
+            if read(&r, 3 * 4096, false) != Ok(3 * 4096)
+                || wakes(&first) != 1
+                || wakes(&second) != 0
+            {
+                break 'checks TestResult::Fail(
+                    "freeing room must wake exactly one blocked writer",
+                );
+            }
+            if write(&w, &page, false) != Ok(4096) || wakes(&second) != 0 {
+                break 'checks TestResult::Fail("a writer that never slept relayed a wakeup");
+            }
+            if write(&w, &page, true) != Ok(4096) || wakes(&second) != 1 {
+                break 'checks TestResult::Fail(
+                    "a woken writer that left room did not wake the next writer",
+                );
+            }
+            TestResult::Pass
+        };
+        w.disarm_readiness(0x91_0006);
+        w.disarm_readiness(0x91_0007);
+        result
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_woken_writer_relays_to_next_blocked_writer
+    );
+
+    /// A reader selected by a write that restarts for a signal instead of
+    /// reading must hand the wakeup to the next blocked reader.
+    fn smoke_pipe_abandoned_wakeup_passes_to_next_reader() -> TestResult {
+        let (r, w) = pipe_pair();
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        for (id, waker) in [(0x91_0008, &first_waker), (0x91_0009, &second_waker)] {
+            if r.arm_readiness_exclusive(id, POLL_IN | POLL_HUP, waker) != Some(Poll::Pending) {
+                return TestResult::Fail("empty pipe did not park both readers");
+            }
+        }
+        let result = 'checks: {
+            if write(&w, &[1; 64], false) != Ok(64) || wakes(&first) != 1 || wakes(&second) != 0 {
+                break 'checks TestResult::Fail("one write must wake exactly one reader");
+            }
+            // The selected reader leaves its park (`park_reexecute_on_fd` disarms it)
+            // and restarts for a signal without reading.
+            r.disarm_readiness(0x91_0008);
+            Endpoint::Read(&r).pass_on_wakeup(true);
+            if wakes(&second) != 1 {
+                break 'checks TestResult::Fail(
+                    "an abandoned wakeup stranded the next blocked reader",
+                );
+            }
+            TestResult::Pass
+        };
+        r.disarm_readiness(0x91_0009);
+        result
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_abandoned_wakeup_passes_to_next_reader
+    );
 }
