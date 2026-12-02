@@ -171,6 +171,8 @@ struct Radio {
     source: Source,
     state: Mutex<State>,
     /// The owner failed: restart before the next scan.
+    /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
+    power_save: AtomicBool,
     terminal: AtomicBool,
     /// A close is in progress (`Owner::bind_station_stop`).
     stopping: Arc<AtomicBool>,
@@ -611,6 +613,9 @@ impl Radio {
                     None => break,
                 }
             }
+            state
+                .owner
+                .station_set_power_save(self.power_save.load(Ordering::Acquire));
             if state.owner.station_needs_security() {
                 for frame in output.into_iter().rev() {
                     state.owner.station_defer_packet(frame);
@@ -934,6 +939,12 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         }
         // The MVM scan owner has no host abort; the host discards results.
         wifi::EVENT_SCAN_ABORT => 0,
+        // ieee80211_set_power_mgmt: the next worker step applies it.
+        wifi::EVENT_SET_POWER_SAVE if bytes.len() == 4 && bytes[0] <= 1 => {
+            radio.power_save.store(bytes[0] == 1, Ordering::Release);
+            0
+        }
+        wifi::EVENT_SET_POWER_SAVE => EINVAL,
         _ => EOPNOTSUPP,
     }
 }
@@ -973,7 +984,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         }
     }
     let hw = u8::from(radio.ht20) | u8::from(radio.vht) << 1 | u8::from(radio.he) << 2;
-    let mut flags = wifi::FLAG_REPORTS_DISCONNECT;
+    let mut flags = wifi::FLAG_REPORTS_DISCONNECT | wifi::FLAG_POWER_SAVE;
     if radio.wpa2 {
         flags |= wifi::FLAG_PSK_OFFLOAD;
     }
@@ -1087,6 +1098,9 @@ pub(crate) async fn start(
             scan_time: None,
         }),
         terminal: AtomicBool::new(false),
+        power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
+            super::super::ps::POWER_SCHEME,
+        )),
         stopping,
         up: AtomicBool::new(false),
         port: AtomicBool::new(false),

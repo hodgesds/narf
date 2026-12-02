@@ -34,7 +34,15 @@ impl Hardware {
         let mut runtime = super::super::station_api::RuntimeConfiguration {
             coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
             soc: [0; 8],
-            power: [0; 4],
+            // mld/power.c iwl_mld_update_device_power (D0).
+            power: super::super::ps::device_power(
+                super::super::ps::OpMode::Mld,
+                super::super::ps::POWER_SCHEME,
+                false,
+                false,
+                7,
+                false,
+            ),
         };
         // Linux cfg/bz.c: GL/discrete has no integrated LTR delay; the
         // integrated Bz PCI configs use LTR2500. Both use low-latency XTAL.

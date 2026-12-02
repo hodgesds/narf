@@ -149,6 +149,7 @@ mod p2p_owner;
 mod p2p_wire;
 pub mod pnvm;
 mod progress;
+mod ps;
 pub mod qos;
 pub mod rates;
 mod reg_source;

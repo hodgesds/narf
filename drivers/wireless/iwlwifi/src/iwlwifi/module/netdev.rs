@@ -110,9 +110,12 @@ pub(super) mod wifi {
     pub const EVENT_CONNECT: u32 = 0x02;
     pub const EVENT_DISCONNECT: u32 = 0x03;
     pub const EVENT_SCAN_ABORT: u32 = 0x04;
+    pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
+    /// `SUPPORTS_PS`: the host serves SET/GET_POWER_SAVE (default on).
+    pub const FLAG_POWER_SAVE: u8 = 0x10;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
@@ -202,6 +205,8 @@ struct Radio {
     dead: AtomicBool,
     /// The host aborted the running scan.
     abort: AtomicBool,
+    /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
+    power_save: AtomicBool,
     /// Ethernet frames from the stack, for the TX publication.
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's results, for a `CONNECT` without a BSSID.
@@ -988,6 +993,9 @@ impl Radio {
             step.lost = self.stop_locked(state).await;
             return step;
         }
+        if let Some(connection) = state.connection.as_mut() {
+            connection.set_user_power_save(self.power_save.load(Ordering::Acquire));
+        }
         let maintenance = state.connection.as_ref().is_some_and(|connection| {
             connection.authorized && (!state.eapol.is_empty() || connection.maintenance_pending())
         });
@@ -1241,6 +1249,12 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
             radio.abort.store(true, Ordering::Release);
             0
         }
+        // ieee80211_set_power_mgmt: the next worker step applies it.
+        wifi::EVENT_SET_POWER_SAVE if bytes.len() == 4 && bytes[0] <= 1 => {
+            radio.power_save.store(bytes[0] == 1, Ordering::Release);
+            0
+        }
+        wifi::EVENT_SET_POWER_SAVE => EINVAL,
         _ => EOPNOTSUPP,
     }
 }
@@ -1439,7 +1453,12 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
-    out.push(wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT);
+    out.push(
+        wifi::FLAG_PSK_OFFLOAD
+            | wifi::FLAG_SAE_OFFLOAD
+            | wifi::FLAG_REPORTS_DISCONNECT
+            | wifi::FLAG_POWER_SAVE,
+    );
     out.push(wifi::MAX_SCAN_SSIDS);
     out.push(0);
     out.extend_from_slice(&wifi::MAX_SCAN_IE_LEN.to_le_bytes());
@@ -1528,6 +1547,9 @@ pub(crate) fn publish(
         bssid: AtomicU64::new(0),
         dead: AtomicBool::new(false),
         abort: AtomicBool::new(false),
+        power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
+            super::super::ps::POWER_SCHEME,
+        )),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });

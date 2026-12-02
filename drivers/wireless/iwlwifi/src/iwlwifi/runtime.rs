@@ -638,6 +638,10 @@ pub struct Hardware {
     /// Actual TLV capabilities59(hidden6GHz) and10(TPC report), separate
     /// from API59(BAND_IN_RX_DATA) and from the native MLD consumer.
     scan_six_capabilities: u8,
+    /// The station power-save gates of the running image (ps.rs): TLV18
+    /// flag UAPSD_SUPPORT, API BEACON_FILTER_V4, CAPA P2P_SCM_UAPSD and
+    /// SHORT_PM_TIMEOUTS, as `iwl_fw_has_{api,capa}` reads them.
+    power_save_firmware: super::ps::Firmware,
     /// The actual installed6GHz AP power/HE snapshot. This constraint
     /// gate is checked after native credit waits at every TX publication.
     six_tx_profile: Option<alloc::sync::Arc<super::six_ghz_station::Profile>>,
@@ -783,6 +787,7 @@ impl Hardware {
             scan_fixed_antenna: parsed.api.has_capability(111),
             scan_six_capabilities: u8::from(parsed.api.has_capability(59))
                 | (u8::from(parsed.api.has_capability(10)) << 1),
+            power_save_firmware: super::ps::Firmware::from_api(&parsed.api),
             six_tx_profile: None,
             #[cfg(feature = "builtin")]
             ap_owner: None,
@@ -898,6 +903,16 @@ impl Hardware {
 
     /// Command payload lookup normalizes a narrow ID like Linux. Keep raw
     /// notification lookup and data TX header encoding separate.
+    /// Station power-save firmware gates plus the command versions they
+    /// select (`iwl_fw_lookup_cmd_ver(MAC_PM_POWER_TABLE / POWER_TABLE_CMD)`).
+    pub(in crate::iwlwifi) fn power_save_firmware(&self) -> super::ps::Firmware {
+        super::ps::Firmware {
+            mac_pm_version: self.version(1, 0xa9).map_or(0, |v| v.0),
+            device_power_version: self.version(1, 0x77).map_or(0, |v| v.0),
+            ..self.power_save_firmware
+        }
+    }
+
     pub(super) fn command_version(&self, group: u8, command: u8) -> Option<u8> {
         self.version(if group == 0 { 1 } else { group }, command)
             .map(|entry| entry.0)

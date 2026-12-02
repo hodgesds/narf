@@ -346,6 +346,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         band_in_rx: false,
         scan_fixed_antenna: false,
         scan_six_capabilities: 0,
+        power_save_firmware: super::super::ps::Firmware::default(),
         six_tx_profile: None,
         ap_owner: None,
         p2p_go: None,

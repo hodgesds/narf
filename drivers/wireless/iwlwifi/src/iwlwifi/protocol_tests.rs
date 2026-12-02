@@ -19,7 +19,7 @@ fn smoke_runtime_configuration_matches_linux_pci_profiles() -> TestResult {
         if config.coexistence != [1, 0, 0, 0, 17, 0, 0, 0]
             || config.soc[..4] != flags.to_le_bytes()
             || config.soc[4..] != latency.to_le_bytes()
-            || config.power != [0; 4]
+            || config.power != [1, 0, 0, 0]
         {
             return TestResult::Fail("runtime coexistence/SoC/CAM power layout");
         }

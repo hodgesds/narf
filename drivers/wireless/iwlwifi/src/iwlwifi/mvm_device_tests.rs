@@ -571,8 +571,9 @@ impl Actor {
                     vec![]
                 }
                 (1, 0x77) => {
-                    if b != [0; 4] {
-                        return Err("MVM configure awake power");
+                    // mvm/power.c iwl_mvm_power_update_device under BPS.
+                    if b != [1, 0, 0, 0] {
+                        return Err("MVM configure device power save");
                     }
                     vec![]
                 }
@@ -593,7 +594,12 @@ impl Actor {
                     vec![]
                 }
                 (1, 0xd2) => {
-                    if b.len() != 60 || b.iter().any(|v| *v != 0) {
+                    // Disabled at scan preparation; enabled with the
+                    // IWL_BF_CMD_CONFIG_DEFAULTS once the port opens (ps.rs).
+                    let enabled = b.len() == 60
+                        && b[..12] == [5, 0, 0, 0, 1, 0, 0, 0, 72, 0, 0, 0]
+                        && b[24..28] == [1, 0, 0, 0];
+                    if b.len() != 60 || (b.iter().any(|v| *v != 0) && !enabled) {
                         return Err("MVM native beacon filter extent");
                     }
                     vec![]

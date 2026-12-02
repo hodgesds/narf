@@ -70,7 +70,8 @@ validation. Reference: Linux
 After `INIT_COMPLETE` and NVM/antenna discovery, the live station runtime
 sends Linux's BT coexistence defaults (`BT_CONFIG` v6: network coexistence,
 MPLUT and high-band retention), the PCI-profile-specific
-`SOC_CONFIGURATION` v2, and `POWER_TABLE` v7 with continuously awake mode.
+`SOC_CONFIGURATION` v2, and `POWER_TABLE` v7 with device power save
+enabled under the default balanced power scheme (§3.90).
 Sc uses integrated-device flags, low-latency XTAL, a 12,000 µs stabilization
 latency and 2,500 µs LTR delay; the discrete BE200 configuration keeps the
 discrete flag and has no integrated LTR delay. Unknown PCI profiles or
@@ -5339,6 +5340,54 @@ reset-required restart. The `wow` row in
 `research/implemented-pending-validation.tsv` records that they pass on
 x86_64; aarch64 execution and physical D3 entry/exit on silicon remain
 unvalidated.
+
+### 3.90 Station power save (B8)
+
+Linux mvm/power.c (AX200/AX201/AX210), mld/power.c (Bz/Sc),
+fw/api/power.h and mac80211 mlme.c `ieee80211_powersave_allowed`; code in
+`ps.rs`, `connection_ps.rs` (Gen3) and `mvm_ps.rs` (Gen2).
+
+- **Policy.** `power_scheme` is Linux's default BPS, so
+  `power_save_default()` is `Some(true)` (`WIPHY_FLAG_PS_ON_BY_DEFAULT`)
+  and `set_power_save` updates `wdev->ps`. Both op-modes set
+  `SUPPORTS_PS`/`SUPPORTS_DYNAMIC_PS`: no host dynamic-PS timer; the
+  firmware enforces the RX/TX data timeouts. `vif->cfg.ps` is user PS AND
+  associated AND authorized (802.1X port open, so EAPOL completes awake)
+  AND a beacon seen (skipped on an MLO-capable mld wiphy). Scan, ROC and BA
+  sessions need no driver PS change in Linux; firmware handles them.
+- **Device power.** `POWER_TABLE_CMD` (v6 Gen2, v7 Gen3) carries
+  `POWER_SAVE_ENA` at init. mvm clears it while `ps_disabled` and adds
+  `NO_SLEEP_TILL_D3` only at v7; ECKV (`32K_CLK_VALID`) is BIOS data and
+  is not acquired.
+- **MAC power.** `MAC_PM_POWER_TABLE`: mvm always sends the 40-byte v2
+  layout (`ENABLE_SMPS` at v2+), mld the 20-byte v3 layout at version 3,
+  else v2. Keep-alive is max(3*DTIM*BI, 25 s); PM, LPRX (threshold 75 for a
+  1/6 Mbps beacon, rate decoded from the beacon's `rate_n_flags` in the
+  firmware's rate format), skip-DTIM (mvm LP scheme; D3 rule), the
+  100 ms / D3 10 ms / P2P low-latency short timeouts and the uAPSD block
+  (ACs, QNDP TID, snooze, heavy thresholds, misbehaving flag) follow the
+  Linux builders exactly. Unknown command versions (99) leave the owner
+  absent.
+- **Beacon filter / abort.** `REPLY_BEACON_FILTERING_CMD` with
+  `IWL_BF_CMD_CONFIG_DEFAULTS`, 60 bytes with `BEACON_FILTER_V4` else 44.
+  mvm enables it from BEACON_INFO/AUTHORIZED with beacon abort only while
+  PM is active; mld enables it on BEACON_INFO or CQM with abort always on.
+  CQM threshold/hysteresis map to `bf_roaming_state`/`bf_energy_delta`.
+- **U-APSD.** `IEEE80211_VIF_SUPPORTS_UAPSD` follows `uapsd_disable`
+  (default BSS|P2P_CLIENT: off) and, on mvm, `UAPSD_SUPPORT`/
+  `P2P_SCM_UAPSD`. mvm's `PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION` records
+  the AP and drops the uAPSD block until association elsewhere.
+- **Ordering.** Device → MAC → filter, one command per receipt on the
+  ordered maintenance worker (Gen3 `service_aggregation`, Gen2
+  `Operation::Maintain` under the link qualification). A failed receipt
+  leaves the slot unknown for resend. The iwlwifi.ko netdevs advertise
+  `FLAG_POWER_SAVE` and apply `SET_POWER_SAVE`.
+- **Not covered.** MAC power before the port opens (Linux sends the awake
+  form at add_interface/BEACON_INFO; NARF sends it after authorization);
+  P2P-client PS on Gen3; D3 power (WoWLAN rounds); explicit
+  beacon-filter disable at deauthorization (the MAC is removed);
+  mvm U-APSD no-aggregation TCM detection (only with non-default
+  `uapsd_disable`); the CSA/low-latency inputs (§§3.93–3.94).
 
 ## 4. References
 

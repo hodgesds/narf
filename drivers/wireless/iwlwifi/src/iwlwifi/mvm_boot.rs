@@ -156,7 +156,21 @@ impl Owner {
         // Context-v1 owns fallback0. Additional physical RFH rings/RSS
         // require their exact reported v1 contracts and retained receipts.
         self.hardware.prepare_receive_queues().await?;
-        self.hardware.command(1, 0x77, &[0; 4]).await?;
+        // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT).
+        self.hardware
+            .command(
+                1,
+                0x77,
+                &super::ps::device_power(
+                    super::ps::OpMode::Mvm,
+                    super::ps::POWER_SCHEME,
+                    false,
+                    false,
+                    6,
+                    false,
+                ),
+            )
+            .await?;
         // DQA/LAR and the idle station MAC are owned by the scan preparation
         // transaction. SCAN_CFG is sent there after those prerequisites.
         self.power.nvm_permissions = Some(
@@ -306,6 +320,8 @@ pub(super) type PowerFence = power::Fence;
 pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, channel: u8) -> bool {
     scan::passive_permitted(domain, channel)
 }
+#[path = "mvm_ps.rs"]
+mod ps_station;
 #[path = "mvm_station.rs"]
 mod station;
 #[path = "mvm_wowlan.rs"]

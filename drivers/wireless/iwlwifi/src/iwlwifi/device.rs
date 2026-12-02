@@ -67,6 +67,8 @@ pub struct Device {
     /// carried NL80211_ATTR_MLO_SUPPORT (`associate_mlo`); cleared by
     /// every new association or roam attempt.
     mlo_report: IrqSafeSpinLock<Option<narf_wireless::MloConnection>>,
+    /// `wdev->ps` (SET_POWER_SAVE), applied by the worker (ps.rs).
+    power_save: AtomicBool,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -330,6 +332,7 @@ impl Device {
             up: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
+            power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -1027,6 +1030,9 @@ impl Device {
             // same drain. Preserve its typed event, but never rebind older DATA
             // to the new host authorization generation at final publication.
             output.clear();
+        }
+        if let Some(connection) = state.connection.as_mut() {
+            connection.set_user_power_save(self.power_save.load(Ordering::Acquire));
         }
         let maintenance = !state.needs_reset
             && !state.hardware.is_failed()
@@ -1859,6 +1865,19 @@ impl WirelessNetIface for Device {
     }
     fn reports_disconnect_events(&self) -> bool {
         true
+    }
+
+    /// mvm/mld set `SUPPORTS_PS` + `SUPPORTS_DYNAMIC_PS` and
+    /// `WIPHY_FLAG_PS_ON_BY_DEFAULT` outside the CAM power scheme.
+    fn power_save_default(&self) -> Option<bool> {
+        Some(super::ps::ps_on_by_default(super::ps::POWER_SCHEME))
+    }
+
+    /// `ieee80211_set_power_mgmt`: the next worker step recomputes
+    /// `vif->cfg.ps` and sends the MAC power / beacon filter update.
+    fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
+        self.power_save.store(enabled, Ordering::Release);
+        Ok(())
     }
 
     fn scan_information_elements(&self, bssid: [u8; 6]) -> Option<Vec<u8>> {

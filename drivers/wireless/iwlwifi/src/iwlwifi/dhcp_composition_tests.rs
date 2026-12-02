@@ -866,7 +866,16 @@ impl Wire {
                 .collect::<Vec<_>>(),
                 "Sc scan chain defaults",
             )?,
-            (1, 0x77) => require(body == [0; 4], "Sc continuously awake defaults")?,
+            (1, 0x77) => require(body == [1, 0, 0, 0], "Sc device power-save defaults")?,
+            // ps.rs: station MAC power and beacon filter once the port opens.
+            (1, 0xa9) => require(
+                matches!(body.len(), 20 | 40) && body[4] & 1 == 1,
+                "Sc station MAC power",
+            )?,
+            (1, 0xd2) => require(
+                matches!(body.len(), 44 | 60) && word(body, 24) == 1,
+                "Sc station beacon filter",
+            )?,
             _ => return Err("unexpected command in Sc composition"),
         }
         if (group, cmd) == (5, 0x0d) && self.fault == Fault::HoldRfh {
@@ -1974,6 +1983,7 @@ impl Guard {
             up: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
+            power_save: AtomicBool::new(true),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

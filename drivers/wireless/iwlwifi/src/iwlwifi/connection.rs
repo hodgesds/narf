@@ -109,6 +109,11 @@ pub struct Connection {
     amsdu_memory: Option<super::Gen2SharedMemory>,
     amsdu_memory_attempted: bool,
     tlc_notification_version: Option<u8>,
+    /// Station power save (connection_ps.rs); absent for model, P2P-client
+    /// and unsupported-ABI owners.
+    ps: Option<super::ps::Station>,
+    /// Firmware RX rate format for the beacon-rate LPRX decision.
+    ps_rate_version: Option<u8>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -247,6 +252,8 @@ impl Connection {
             amsdu_memory: None,
             amsdu_memory_attempted: false,
             tlc_notification_version: None,
+            ps: None,
+            ps_rate_version: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -851,6 +858,8 @@ impl Connection {
             amsdu_memory: None,
             amsdu_memory_attempted: false,
             tlc_notification_version: hw.version(5, 0xf7).map(|v| v.1),
+            ps: None,
+            ps_rate_version: None,
         });
         // Authenticate: open-system auth for Open/WPA2-PSK; the SAE
         // commit/confirm exchange for WPA3, which also yields the PMK.
@@ -1379,6 +1388,7 @@ impl Connection {
         }
         hw.poll()?;
         this.authorized = true;
+        this.start_power_save(hw);
         Ok(this)
     }
 
@@ -1751,6 +1761,7 @@ impl Connection {
     }
     pub(super) fn maintenance_pending(&self) -> bool {
         self.power_pending
+            || self.power_save_pending()
             || self.six.as_ref().is_some_and(|six| six.pending())
             || self.client.as_ref().is_some_and(|client| client.pending())
             || self.amsdu_memory_pending()
@@ -1881,6 +1892,7 @@ impl Connection {
             return Ok(output);
         }
         self.amsdu_feedback(packet);
+        self.power_save_notification(packet);
         if packet.header.group_id != 0 {
             if self.mld.is_some() {
                 self.mlo_notification(packet)?;
@@ -2163,6 +2175,7 @@ impl Connection {
             self.active_request = None;
             return Ok(());
         }
+        self.service_power_save(hw).await?;
         self.service_link_selection(hw).await?;
         self.service_active_links(hw).await?;
         self.prepare_amsdu_memory(hw).await?;
@@ -2456,6 +2469,7 @@ impl Connection {
                         }
                     }
                 }
+                self.power_save_beacon(mpdu);
                 self.last_beacon = narf_time::now_cycles();
             }
             if matches!(frame[0], 0xa0 | 0xc0)
@@ -4098,6 +4112,8 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
     domain.map_err(|_| "wireless regulatory domain is not configured")
 }
 
+#[path = "connection_ps.rs"]
+mod power_save;
 #[path = "connection_tx_amsdu.rs"]
 pub(super) mod tx_amsdu;
 

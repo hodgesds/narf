@@ -206,6 +206,8 @@ pub(super) struct Device {
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
     /// Firmware owns the association in D3 until the resume conversation.
     wowlan_d3: AtomicBool,
+    /// `wdev->ps` (SET_POWER_SAVE), applied by maintenance (ps.rs).
+    power_save: AtomicBool,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
     stopping: Arc<AtomicBool>,
@@ -439,6 +441,7 @@ impl Device {
             wowlan_capable,
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
+            power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             stopping,
             generation: Arc::new(AtomicU64::new(0)),
@@ -1200,6 +1203,7 @@ impl Device {
                     None => break,
                 }
             }
+            owner.station_set_power_save(self.power_save.load(Ordering::Acquire));
             if owner.station_needs_security() {
                 for (frame, _) in output.into_iter().rev() {
                     owner.station_defer_packet(frame);
@@ -2007,6 +2011,17 @@ impl WirelessNetIface for Device {
     }
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
         self.wowlan_capable.then(super::mvm_d3::support)
+    }
+    /// mvm sets `SUPPORTS_PS` + `SUPPORTS_DYNAMIC_PS` and
+    /// `WIPHY_FLAG_PS_ON_BY_DEFAULT` outside the CAM power scheme.
+    fn power_save_default(&self) -> Option<bool> {
+        Some(super::ps::ps_on_by_default(super::ps::POWER_SCHEME))
+    }
+    /// `ieee80211_set_power_mgmt`: the next step recomputes `vif->cfg.ps`
+    /// and maintenance sends the MAC power / beacon filter update.
+    fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
+        self.power_save.store(enabled, Ordering::Release);
+        Ok(())
     }
     fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
         if !self.wowlan_capable {

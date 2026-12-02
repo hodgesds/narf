@@ -61,6 +61,10 @@ pub(super) struct Prepared {
     /// PMF receive owner (IGTKs, management PN) when `status.pmf`.
     pub(super) pmf: super::pmf::PmfRx,
     pub(super) tx_amsdu: super::tx_amsdu::Limits,
+    /// Station power save (ps.rs, mvm op-mode); `None` without a supported
+    /// MAC/device power ABI.
+    pub(super) ps: Option<super::super::ps::Station>,
+    pub(super) ps_rate_version: Option<u8>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -345,6 +349,8 @@ impl Owner {
             aggregate: super::amsdu::Receiver::default(),
             pmf: super::pmf::PmfRx::default(),
             tx_amsdu: super::tx_amsdu::Limits::default(),
+            ps: self.power_save_station(association.bssid),
+            ps_rate_version: super::super::ps::rx_rate_version(&self.hardware),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -781,6 +787,7 @@ impl Owner {
         // TLC rate/aggregate reports share RFH with MPDUs. Consume them
         // before ordinary receive selection so they cannot accumulate in
         // the notification queue or get mistaken for an Ethernet frame.
+        self.power_save_notifications();
         for _ in 0..32 {
             let Some(index) = self
                 .hardware
@@ -894,6 +901,7 @@ impl Owner {
                 }) {
                     return Err("MVM current AP changed retained WMM/HT profile");
                 }
+                self.power_save_beacon(mpdu.body(24, 0), mpdu.rate_n_flags);
                 self.power
                     .prepared
                     .as_mut()
