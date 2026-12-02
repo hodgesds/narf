@@ -3290,6 +3290,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-filesystem",
+ "narf-firmware-lookup",
  "narf-init",
  "narf-initramfs",
  "narf-io",
