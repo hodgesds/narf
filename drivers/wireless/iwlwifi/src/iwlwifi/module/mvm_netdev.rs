@@ -49,7 +49,9 @@ use narf_wireless::{BssInfo, ScanRequest, WirelessError};
 use zeroize::Zeroizing;
 
 use super::super::connection::AuthMethod;
-use super::super::mvm_boot::{self, Credential, LegacyReceive, Owner, Phase, PowerEmission};
+use super::super::mvm_boot::{
+    self, Credential, LegacyReceive, Owner, Phase, PowerEmission, TxPowerSource,
+};
 use super::super::mvm_publication::{Power, Publication, Source};
 use super::super::runtime::Hardware;
 use super::firmware_asset::{self, Asset};
@@ -92,24 +94,34 @@ fn load_signed(name: &str) -> Result<Asset, narf_firmware::FirmwareError> {
     firmware_asset::load(&authority, name, POWER_RECORD_MAX, true)
 }
 
-/// `Environment::native().scan_power`.
-fn scan_power(owner: &mut Owner, channels: &[u8]) -> Result<(Asset, [u8; 32]), &'static str> {
+/// `Environment::native().scan_power`: Linux unless the
+/// `signed-tx-qualification` crate feature requires the signed program.
+fn scan_power(owner: &mut Owner, channels: &[u8]) -> Result<TxPowerSource, &'static str> {
+    if !TxPowerSource::REQUIRED {
+        return Ok(TxPowerSource::Linux);
+    }
     let request = owner.scan_power_request(channels)?;
     let source = load_signed(&request.name)
         .map_err(|_| "MVM signed active-scan power source unavailable")?;
-    Ok((source, request.binding))
+    Ok(TxPowerSource::Signed(source, request.binding))
 }
 
-/// `Environment::native().power`: the widest signed program present — a
-/// feature program, else the nested-BA program, else the station program.
-/// An absent optional program falls back; an invalid one never downgrades.
-fn station_power(owner: &mut Owner) -> Result<(Asset, [u8; 32]), &'static str> {
+/// `Environment::native().power`. Linux (default): the widest offered
+/// feature set, no signed program. With `signed-tx-qualification`: the
+/// widest signed program present — a feature program, else the nested-BA
+/// program, else the station program. An absent optional program falls
+/// back; an invalid one never downgrades.
+fn station_power(owner: &mut Owner) -> Result<TxPowerSource, &'static str> {
+    if !TxPowerSource::REQUIRED {
+        owner.select_linux_features();
+        return Ok(TxPowerSource::Linux);
+    }
     for bits in owner.feature_offers() {
         let request = owner.transmit_power_request_for(PowerEmission::Features(bits))?;
         match load_signed(&request.name) {
             Ok(source) => {
                 owner.select_feature_power(&source, request.binding, bits)?;
-                return Ok((source, request.binding));
+                return Ok(TxPowerSource::Signed(source, request.binding));
             }
             Err(narf_firmware::FirmwareError::NotFound) => {}
             Err(_) => return Err("MVM signed feature power source invalid"),
@@ -120,7 +132,7 @@ fn station_power(owner: &mut Owner) -> Result<(Asset, [u8; 32]), &'static str> {
         match load_signed(&request.name) {
             Ok(source) => {
                 owner.select_nested_power(&source, request.binding)?;
-                return Ok((source, request.binding));
+                return Ok(TxPowerSource::Signed(source, request.binding));
             }
             Err(narf_firmware::FirmwareError::NotFound) => {}
             Err(_) => return Err("MVM signed nested BA power source invalid"),
@@ -129,7 +141,7 @@ fn station_power(owner: &mut Owner) -> Result<(Asset, [u8; 32]), &'static str> {
     let request = owner.station_power_request()?;
     let source =
         load_signed(&request.name).map_err(|_| "MVM signed platform power source unavailable")?;
-    Ok((source, request.binding))
+    Ok(TxPowerSource::Signed(source, request.binding))
 }
 
 /// `mvm_device::admitted`, for frames without offload metadata.
@@ -484,9 +496,9 @@ impl Radio {
             };
             self.fenced(fence, None, async {
                 let mut result = if active {
-                    let (source, binding) = scan_power(owner, &channels)?;
+                    let source = scan_power(owner, &channels)?;
                     owner
-                        .active_scan_using(&channels, &ssids, source, binding, policy)
+                        .active_scan_using(&channels, &ssids, source, policy)
                         .await?
                 } else {
                     owner.station_scan(&channels, &policy()?).await?
@@ -589,7 +601,7 @@ impl Radio {
                 }
                 owner.select_station_offer(bssid, &ssid, channel, &elements, credential.mode())?;
                 owner.restrict_offer(&policy()?);
-                let (source, binding) = station_power(owner)?;
+                let source = station_power(owner)?;
                 crate::future_heap::build(|| {
                     owner.station_join(
                         bssid,
@@ -598,7 +610,6 @@ impl Radio {
                         &elements,
                         credential,
                         source,
-                        binding,
                         self.stopping.clone(),
                         policy,
                         nonce,

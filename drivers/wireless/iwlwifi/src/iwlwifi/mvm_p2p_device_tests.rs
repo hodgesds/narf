@@ -691,8 +691,7 @@ fn native() -> Result<(), &'static str> {
         let wrong = asset("narf-test/mvm-p2p/wrong-power-tag", &bytes, true)?;
         require(
             super::super::super::mvm_boot::P2pPowerPlan::new(
-                wrong,
-                request.binding,
+                super::super::super::mvm_boot::TxPowerSource::Signed(wrong, request.binding),
                 NODE,
                 1,
                 &domain(),

@@ -57,6 +57,13 @@ builtin = [
 module = [
     "dep:narf-module-rt", "dep:narf-crypto", "dep:narf-wireless", "dep:zeroize",
 ]
+# Gen2 (AX200/AX201) transmit power. Off (default): Linux mvm behaviour —
+# firmware/NVM calibration and the BIOS SAR/geo/PPAG/TAS tables bound the
+# radio and each role's link power is the host regulatory limit capped at
+# 22 dBm. On: every Gen2 emission program also requires NARF's signed,
+# identity-bound NIPW qualification record, whose SAR replaces the BIOS table
+# (spec §3.11).
+signed-tx-qualification = []
 # Kernel tests imply the built-in body and add the test-only harness/fixture
 # crates plus the cascades the driver's smokes need.
 kernel-test = [

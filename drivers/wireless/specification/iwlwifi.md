@@ -561,6 +561,27 @@ operator-UP interface; a later physical carrier sample cannot undo operator DOWN
 
 ### 3.11 Retained API77 platform and host power preparation
 
+**Default (Linux mvm).** Gen2 transmit power follows Linux: the firmware/NVM
+calibration and the BIOS SAR/geo/PPAG/SGOM/TAS tables published at boot
+(§3.101) bound the radio, and each role's link power is SET_LINK with the host
+regulatory limit capped at the NVM default (`IWL_DEFAULT_MAX_TX_POWER`, 22
+dBm; `IWL_DEV_MAX_TX_POWER` at that cap), as `iwl_mvm_set_tx_power` sends it.
+No per-role or per-scan SET_CHAINS/SET_DEVICE is sent, so the BIOS SAR stays in
+force; P2P DEVICE sends no REDUCE_TX_POWER. A station takes the widest feature
+set both sides offer (HT/VHT/HE widths, BA, per-TID QoS), else the nested-BA
+profile (`Owner::select_linux_features`). The NVM/MCC/host channel admission,
+NO_IR/NO_P2P and stop checks below still apply to every publication
+(`mvm_power.rs` `TxPowerSource::Linux`; the fences run them without a signed
+capability).
+
+**Optional signed qualification.** The rest of this section, and every later
+Gen2 section that names a signed emission program ("tag1"–"tag10",
+"qualified", "signed source"), describes NARF's exact-platform NIPW
+qualification. With the `signed-tx-qualification` crate feature the production
+loaders require it for every Gen2 emission program, and its SAR replaces the
+BIOS table for the role (`TxPowerSource::Signed`). Without the feature they
+never read it. The signed paths stay compiled and fixture-tested either way.
+
 `mvm_boot::Owner::transmit_power_request(&mut self)` returns a `PowerRequest`
 containing the exact asset name
 `iwlwifi/mvm-api77-power-v1-<12 lowercase MAC hex digits>.bin` and a 32-byte
@@ -5708,7 +5729,7 @@ puncturing applied to channel admission; profile selection beyond 1/1; the
 module build, which has no KABI for ACPI objects, `_DSM` or GetVariable.
 Tests are RAM BIOS scripts only (`drivers/wireless/iwlwifi/bios`).
 
-### 3.101 Gen2 BIOS command publication (user review)
+### 3.101 Gen2 BIOS command publication
 
 Linux `mvm/ops.c` (`iwl_mvm_get_bios_tables`) and `mvm/fw.c::iwl_mvm_up`.
 The AX200/AX201 boot owner (`mvm_boot::Owner::configure`) acquires the
@@ -5720,11 +5741,10 @@ PER_CHAIN_LIMIT_OFFSET, SAR_OFFSET_MAPPING_TABLE and TAS_CONFIG after
 device power. Linux sends these without reading a response payload; any
 transport failure fails boot. Without BIOS data nothing extra is sent.
 
-The §3.11 signed qualification is unchanged: Gen2 transmit admission still
-requires it, and its later SET_CHAINS replaces the BIOS SAR table Linux
-would keep in force. Making BIOS tables authoritative on Gen2 (Linux
-behaviour) requires retiring that gate for every Gen2 emission program and
-is flagged for user review. LED sync, UATS (AX210+ only) and RFI from
+By default the BIOS tables are the Gen2 transmit-power authority, as in
+Linux; the §3.11 signed qualification, and its SET_CHAINS replacing the BIOS
+SAR, apply only with the `signed-tx-qualification` crate feature (user
+decision, 2026-12-02). LED sync, UATS (AX210+ only) and RFI from
 `iwl_mvm_up` are outside this step.
 
 ### 3.102 Thermal management: CT-kill, throttling, zone and cooling (B19)

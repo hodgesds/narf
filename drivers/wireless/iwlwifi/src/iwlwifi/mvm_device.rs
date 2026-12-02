@@ -1,7 +1,7 @@
 //! Native API77 netdev and driver-retained station/control work. External
 //! waiters never own the hardware future or its logical/DMA cancellation.
 use super::{
-    mvm_boot::{LegacyReceive, Owner, Phase},
+    mvm_boot::{LegacyReceive, Owner, Phase, TxPowerSource},
     mvm_publication::{Publication, Source},
     progress::{self, Work},
     runtime::Hardware,
@@ -30,9 +30,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 type Policy = Arc<dyn Fn() -> Result<RegulatoryDomain, &'static str> + Send + Sync>;
 type Nonce = Arc<dyn Fn() -> Result<[u8; 32], &'static str> + Send + Sync>;
-type Power = Arc<dyn Fn(&mut Owner) -> Result<(Asset, [u8; 32]), &'static str> + Send + Sync>;
+type Power = Arc<dyn Fn(&mut Owner) -> Result<TxPowerSource, &'static str> + Send + Sync>;
 type ScanPower =
-    Arc<dyn Fn(&mut Owner, &[u8]) -> Result<(Asset, [u8; 32]), &'static str> + Send + Sync>;
+    Arc<dyn Fn(&mut Owner, &[u8]) -> Result<TxPowerSource, &'static str> + Send + Sync>;
 type ApPower =
     Arc<dyn Fn(&super::Gen2TransmitPowerRequest) -> Result<Asset, &'static str> + Send + Sync>;
 #[derive(Clone)]
@@ -44,11 +44,19 @@ struct Environment {
     scan_power: ScanPower,
     ap_power: ApPower,
     p2p_power: ApPower,
+    /// Whether AP/GO/P2P roles load a signed program through `ap_power` /
+    /// `p2p_power` (§3.11). Production: the `signed-tx-qualification`
+    /// crate feature; otherwise Linux power and those loaders are unused.
+    signed_power: bool,
     ap_policy: super::mld_policy::Source,
 }
 impl Environment {
     fn native() -> Self {
+        if !TxPowerSource::REQUIRED {
+            return Self::linux();
+        }
         Self {
+            signed_power: true,
             observation_clock: Arc::new(narf_time::now_cycles),
             policy: Arc::new(|| {
                 narf_wireless::reg::db::get_domain().ok_or("MVM authenticated policy unavailable")
@@ -76,7 +84,7 @@ impl Environment {
                     .ok_or("MVM active-scan power loader authority unavailable")?;
                 let source = crate::firmware_asset::load(&authority, &request.name, 64, true)
                     .map_err(|_| "MVM signed active-scan power source unavailable")?;
-                Ok((source, request.binding))
+                Ok(TxPowerSource::Signed(source, request.binding))
             }),
             power: Arc::new(|owner| {
                 let authority = narf_firmware::trusted_loader_authority()
@@ -89,7 +97,7 @@ impl Environment {
                     match crate::firmware_asset::load(&authority, &request.name, 64, true) {
                         Ok(source) => {
                             owner.select_feature_power(&source, request.binding, bits)?;
-                            return Ok((source, request.binding));
+                            return Ok(TxPowerSource::Signed(source, request.binding));
                         }
                         // An absent optional program keeps the narrower
                         // BE-only program; an invalid one never downgrades.
@@ -103,7 +111,7 @@ impl Environment {
                     match crate::firmware_asset::load(&authority, &request.name, 64, true) {
                         Ok(source) => {
                             owner.select_nested_power(&source, request.binding)?;
-                            return Ok((source, request.binding));
+                            return Ok(TxPowerSource::Signed(source, request.binding));
                         }
                         // Only an absent optional program retains tag3. A bad,
                         // unsigned or revoked tag4 cannot silently downgrade.
@@ -114,7 +122,29 @@ impl Environment {
                 let request = owner.station_power_request()?;
                 let source = crate::firmware_asset::load(&authority, &request.name, 64, true)
                     .map_err(|_| "MVM signed platform power source unavailable")?;
-                Ok((source, request.binding))
+                Ok(TxPowerSource::Signed(source, request.binding))
+            }),
+        }
+    }
+    /// Linux mvm power (the default): firmware/NVM calibration and the BIOS
+    /// tables from boot bound the radio; a station takes the widest offered
+    /// feature set as mac80211 would, and no signed program is loaded.
+    fn linux() -> Self {
+        let unused: ApPower = Arc::new(|_| Err("MVM signed role power is not configured"));
+        Self {
+            signed_power: false,
+            observation_clock: Arc::new(narf_time::now_cycles),
+            policy: Arc::new(|| {
+                narf_wireless::reg::db::get_domain().ok_or("MVM authenticated policy unavailable")
+            }),
+            nonce: Arc::new(super::security::fresh_nonce),
+            ap_policy: super::mld_policy::Source::native(),
+            ap_power: unused.clone(),
+            p2p_power: unused,
+            scan_power: Arc::new(|_, _| Ok(TxPowerSource::Linux)),
+            power: Arc::new(|owner| {
+                owner.select_linux_features();
+                Ok(TxPowerSource::Linux)
             }),
         }
     }
@@ -969,9 +999,9 @@ impl Device {
                 let started = (self.environment.observation_clock)();
                 *scan_time = None;
                 let mut result = if active {
-                    let (source, binding) = (self.environment.scan_power)(owner, &channels)?;
+                    let source = (self.environment.scan_power)(owner, &channels)?;
                     owner
-                        .active_scan_using(&channels, &ssids, source, binding, || {
+                        .active_scan_using(&channels, &ssids, source, || {
                             (self.environment.policy)()
                         })
                         .await?
@@ -1017,7 +1047,7 @@ impl Device {
                     request.credential.mode(),
                 )?;
                 owner.restrict_offer(&(self.environment.policy)()?);
-                let (source, binding) = (self.environment.power)(owner)?;
+                let source = (self.environment.power)(owner)?;
                 crate::future_heap::build(|| {
                     owner.station_join(
                         request.bssid,
@@ -1026,7 +1056,6 @@ impl Device {
                         &request.elements,
                         request.credential,
                         source,
-                        binding,
                         self.stopping.clone(),
                         || (self.environment.policy)(),
                         || (self.environment.nonce)(),

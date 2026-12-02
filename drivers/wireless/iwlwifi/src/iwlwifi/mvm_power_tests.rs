@@ -56,7 +56,11 @@ fn smoke_mvm_scan_program_binds_channels_and_never_reuses_station_power() -> Tes
         let mut host = domain();
         host.rules[0].freq_end_mhz = 2447;
         let fence = prepared.scan_fence(&[1, 6], &[true, true], &host)?;
-        if fence.device_command()[..10] != [1, 0, 0, 0, 0, 0, 0, 0, 64, 0] {
+        if fence
+            .device_command()
+            .ok_or("signed scan fence lacks SET_DEVICE")?[..10]
+            != [1, 0, 0, 0, 0, 0, 0, 0, 64, 0]
+        {
             return Err("scan device power is not global host EIRP minus measured gain");
         }
         signed.cap.revoke();
@@ -161,8 +165,10 @@ pub(in crate::iwlwifi::mvm_boot) fn ready_link_fixture(lar: bool) -> Result<Fixt
     let mut fixture = fixture(false)?;
     {
         let owner = fixture.owner.as_mut().unwrap();
-        let mut operation =
-            pin!(owner.prepare_power_using(source(&record(), true)?, BINDING, || Ok(domain())));
+        let mut operation = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(source(&record(), true)?, BINDING),
+            || Ok(domain())
+        ));
         if !poll(operation.as_mut()).is_pending() {
             return Err("link prerequisite did not await SAR receipt");
         }
@@ -194,7 +200,15 @@ pub(in crate::iwlwifi::mvm_boot) fn ready_link_fixture(lar: bool) -> Result<Fixt
 pub(in crate::iwlwifi::mvm_boot) fn retained_source(
     owner: &Owner,
 ) -> narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read> {
-    owner.power.prepared.as_ref().unwrap().source.cap
+    owner
+        .power
+        .prepared
+        .as_ref()
+        .unwrap()
+        .source
+        .as_ref()
+        .unwrap()
+        .cap
 }
 fn mcc(flags: u32) -> Vec<u8> {
     let mut bytes = vec![0; 16 + 110 * 4];
@@ -211,7 +225,10 @@ fn composed(lar: bool) -> Result<(), &'static str> {
     let owner = fixture.owner.as_mut().unwrap();
     let mut sequence = 2;
     {
-        let mut operation = pin!(owner.prepare_power_using(asset, BINDING, || Ok(domain())));
+        let mut operation = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(asset, BINDING),
+            || Ok(domain())
+        ));
         if !poll(operation.as_mut()).is_pending() {
             return Err("power owner did not wait on actual native transport");
         }
@@ -339,7 +356,10 @@ fn cancellation(stage: u8) -> Result<(), &'static str> {
     let cap = asset.cap;
     let owner = fixture.owner.as_mut().unwrap();
     {
-        let mut operation = pin!(owner.prepare_power_using(asset, BINDING, || Ok(domain())));
+        let mut operation = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(asset, BINDING),
+            || Ok(domain())
+        ));
         if !poll(operation.as_mut()).is_pending() {
             return Err("power cancellation fixture did not publish");
         }
@@ -356,7 +376,8 @@ fn cancellation(stage: u8) -> Result<(), &'static str> {
             .power
             .prepared
             .as_ref()
-            .map(|p| p.source.bytes.as_slice())
+            .and_then(|p| p.source.as_ref())
+            .map(|s| s.bytes.as_slice())
             != Some(&record()[..])
         || runtime::model::retained(&owner.hardware) != (1, 1, 0)
         || owner.release_transmit_power().is_ok()
@@ -372,8 +393,10 @@ fn cancellation(stage: u8) -> Result<(), &'static str> {
     }
     let before = fixture.firmware.tx_write();
     {
-        let mut retry =
-            pin!(owner.prepare_power_using(source(&record(), true)?, BINDING, || Ok(domain())));
+        let mut retry = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(source(&record(), true)?, BINDING),
+            || Ok(domain())
+        ));
         if !matches!(poll(retry.as_mut()), Poll::Ready(Err(_))) {
             return Err("late power receipt reopened cancelled preparation");
         }
@@ -411,7 +434,10 @@ fn revoked(stage: u8) -> Result<(), &'static str> {
         cap.revoke();
     }
     {
-        let mut operation = pin!(owner.prepare_power_using(asset, BINDING, || Ok(domain())));
+        let mut operation = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(asset, BINDING),
+            || Ok(domain())
+        ));
         if stage == 0 {
             if !matches!(poll(operation.as_mut()), Poll::Ready(Err(_))) {
                 return Err("revoked qualification published SAR DMA");
@@ -468,14 +494,17 @@ fn policy_changes(after_link: bool) -> Result<(), &'static str> {
     let owner = fixture.owner.as_mut().unwrap();
     let mut calls = 0;
     {
-        let mut operation = pin!(owner.prepare_power_using(asset, BINDING, || {
-            calls += 1;
-            let mut current = domain();
-            if calls >= if after_link { 4 } else { 3 } {
-                current.rules[0].max_power_dbm = 4;
+        let mut operation = pin!(owner.prepare_power_using(
+            super::TxPowerSource::Signed(asset, BINDING),
+            || {
+                calls += 1;
+                let mut current = domain();
+                if calls >= if after_link { 4 } else { 3 } {
+                    current.rules[0].max_power_dbm = 4;
+                }
+                Ok(current)
             }
-            Ok(current)
-        }));
+        ));
         if !poll(operation.as_mut()).is_pending() {
             return Err("power policy fixture did not reach SAR");
         }
@@ -561,8 +590,10 @@ fn preflight() -> Result<(), &'static str> {
             _ => unreachable!(),
         }
         {
-            let mut operation =
-                pin!(owner.prepare_power_using(asset, BINDING, || Ok(host.clone())));
+            let mut operation = pin!(owner
+                .prepare_power_using(super::TxPowerSource::Signed(asset, BINDING), || Ok(
+                    host.clone()
+                )));
             if !matches!(poll(operation.as_mut()), Poll::Ready(Err(_))) {
                 return Err(
                     "unqualified/mismatched power input or restrictive host policy published DMA",
@@ -662,8 +693,10 @@ fn firmware_policy() -> Result<(), &'static str> {
             let owner = fixture.owner.as_mut().unwrap();
             owner.power.nvm_permissions.as_mut().unwrap()[0] = flags;
             {
-                let mut operation =
-                    pin!(owner.prepare_power_using(copy(&source), BINDING, || Ok(domain())));
+                let mut operation = pin!(owner.prepare_power_using(
+                    super::TxPowerSource::Signed(copy(&source), BINDING),
+                    || Ok(domain())
+                ));
                 if lar {
                     if !poll(operation.as_mut()).is_pending() {
                         return Err("power firmware-policy fixture did not refresh MCC");
@@ -699,8 +732,10 @@ fn malformed() -> Result<(), &'static str> {
             let mut fixture = fixture(false)?;
             let owner = fixture.owner.as_mut().unwrap();
             {
-                let mut operation =
-                    pin!(owner.prepare_power_using(copy(&source), BINDING, || Ok(domain())));
+                let mut operation = pin!(owner.prepare_power_using(
+                    super::TxPowerSource::Signed(copy(&source), BINDING),
+                    || Ok(domain())
+                ));
                 if !poll(operation.as_mut()).is_pending() {
                     return Err("power malformed fixture did not reach SAR");
                 }
@@ -807,4 +842,67 @@ fn smoke_mvm_feature_power_tag5_is_exact_bit_set_and_identity_bound() -> TestRes
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/qos",
     smoke_mvm_feature_power_tag5_is_exact_bit_set_and_identity_bound
+);
+
+/// Linux mvm power (§3.11 default): no signed record, the host regulatory
+/// limit capped at the 22 dBm NVM default, SET_LINK only (no SET_CHAINS or
+/// pre-scan SET_DEVICE, so the BIOS SAR stays), and fences that still check
+/// the current host policy without a signed capability.
+fn smoke_iwl_mvm_power_linux_source_follows_iwl_mvm_set_tx_power() -> TestResult {
+    (|| {
+        let wide = |dbm: i8, flags: RegFlags| RegulatoryDomain {
+            country_code: *b"US",
+            rules: vec![RegRule {
+                freq_start_mhz: 2402,
+                freq_end_mhz: 2422,
+                max_bandwidth_mhz: 20,
+                max_power_dbm: dbm,
+                flags,
+            }],
+        };
+        let mut low = prepare_for(TxPowerSource::Linux, [2; 6], 1, Emission::Legacy)?;
+        let planned = low.host_ceiling(&domain())?;
+        if planned != 80 {
+            return Err("Linux link power is not 8 x the regulatory dBm");
+        }
+        let (chains, link) = low.ap_commands(planned);
+        if chains.is_some() || link[..12] != [0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0] {
+            return Err("Linux role power is not SET_LINK alone");
+        }
+        let high = linux_for(1, Emission::ApLegacy);
+        let capped = high.host_ceiling(&wide(30, RegFlags::empty()))?;
+        if capped != 22 * 8 || high.ap_commands(capped).1[8..10] != [0xff, 0x7f] {
+            return Err("Linux link power at the NVM cap is not IWL_DEV_MAX_TX_POWER");
+        }
+        let scan = linux_for(1, Emission::ActiveScan);
+        let fence = scan.scan_fence(&[1], &[true], &domain())?;
+        if scan.scan_chain_command().is_some() || fence.device_command().is_some() {
+            return Err("Linux scan sent REDUCE_TX_POWER");
+        }
+        fence.invoke(&domain(), || Ok(()))?;
+        if fence.invoke(&wide(5, RegFlags::empty()), || Ok(())).is_ok() {
+            return Err("Linux scan fence ignored a tightened host limit");
+        }
+        low.applied = Some(planned);
+        let publication = low.fence()?;
+        publication.invoke(&domain(), || Ok(()))?;
+        if publication
+            .invoke(&wide(5, RegFlags::empty()), || Ok(()))
+            .is_ok()
+            || publication
+                .invoke(&wide(10, RegFlags::NO_IR), || Ok(()))
+                .is_ok()
+        {
+            return Err("Linux publication fence ignored current host policy");
+        }
+        if TxPowerSource::REQUIRED != cfg!(feature = "signed-tx-qualification") {
+            return Err("signed qualification requirement differs from the crate feature");
+        }
+        Ok(())
+    })()
+    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2",
+    smoke_iwl_mvm_power_linux_source_follows_iwl_mvm_set_tx_power
 );

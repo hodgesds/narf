@@ -13,7 +13,9 @@ use narf_wireless::{
     ap_control::{RadioControlAuthority, RadioEmissionAuthority, RadioEventAuthority},
     WirelessNetIface,
 };
-pub(super) type PowerSource = (crate::firmware_asset::Asset, [u8; 32]);
+/// The Gen2 transmit-power input for a P2P role: Linux, or a signed
+/// program (mvm_power.rs `TxPowerSource`).
+pub(super) type PowerSource = super::mvm_boot::TxPowerSource;
 
 /// Original successful physical publication receipts. Re-invocation adds
 /// current registrar/parent authority to the independent original child

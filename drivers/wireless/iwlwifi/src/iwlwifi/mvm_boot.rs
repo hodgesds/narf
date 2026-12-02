@@ -307,6 +307,7 @@ pub type PowerStatus = power::PowerStatus;
 #[cfg(feature = "builtin")]
 pub(super) use power::feature as feature_bits;
 pub(super) use power::Emission as PowerEmission;
+pub(in crate::iwlwifi) use power::TxPowerSource;
 
 #[cfg(feature = "builtin")]
 #[path = "mvm_monitor.rs"]

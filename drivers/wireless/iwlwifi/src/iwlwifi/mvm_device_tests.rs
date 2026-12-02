@@ -1554,6 +1554,9 @@ impl Harness {
         let ap_cap = ap_power.clone();
         let ap_staged = available.clone();
         let environment = Environment {
+            // These fixtures stage signed programs (§3.11); the Linux
+            // default is Environment::linux.
+            signed_power: true,
             p2p_power: Arc::new(move |request| {
                 if emission != 8 {
                     return Err("fixture has no staged tag8 P2P source");
@@ -1580,7 +1583,7 @@ impl Harness {
                 if !scan_staged.load(Ordering::Acquire) {
                     return Err("fixture measured scan power asset not staged");
                 }
-                Ok((
+                Ok(TxPowerSource::Signed(
                     Asset {
                         bytes: scan_signed.bytes.clone(),
                         cap: scan_signed.cap,
@@ -1610,7 +1613,7 @@ impl Harness {
                     let request = owner.station_power_request()?;
                     let mut record = bytes.to_vec();
                     record[8..40].copy_from_slice(&request.binding);
-                    return Ok((
+                    return Ok(TxPowerSource::Signed(
                         asset("narf-test/mvm-client/power-tag10", &record, true)?,
                         request.binding,
                     ));
@@ -1627,7 +1630,7 @@ impl Harness {
                 if emission == 5 {
                     owner.select_feature_power(&asset, BINDING, features)?;
                 }
-                Ok((asset, BINDING))
+                Ok(TxPowerSource::Signed(asset, BINDING))
             }),
         };
         let device = Device::configured(owner, source, environment)?;

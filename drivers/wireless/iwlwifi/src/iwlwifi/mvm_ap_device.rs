@@ -10,7 +10,7 @@ type Start = (
     Box<super::super::ap_wire::Plan>,
     Arc<super::super::ap_owner::Owner>,
     host::early::Prepared,
-    (Asset, [u8; 32]),
+    super::super::mvm_boot::TxPowerSource,
 );
 
 impl Device {
@@ -292,7 +292,10 @@ impl Device {
         }
         // The actual provider runs outside State and the retained Work slot.
         // Its returned record is re-bound to original hardware before I/O.
-        let power = if matches!(operation, Operation::Start(..)) {
+        let power = if matches!(operation, Operation::Start(..)) && !self.environment.signed_power {
+            // Linux (default): no signed tag7/tag9 program to load.
+            Some(super::super::mvm_boot::TxPowerSource::Linux)
+        } else if matches!(operation, Operation::Start(..)) {
             let request = if self.current_iftype() == 9 {
                 let Operation::Start(config, settings) = &operation else {
                     return Err(22);
@@ -311,7 +314,10 @@ impl Device {
                 self.ap_power_request().await.map_err(|_| 5)?
             };
             let source = (self.environment.ap_power)(&request).map_err(|_| 95)?;
-            Some((source, request.binding))
+            Some(super::super::mvm_boot::TxPowerSource::Signed(
+                source,
+                request.binding,
+            ))
         } else {
             None
         };
@@ -431,7 +437,7 @@ impl Device {
         }
         let request = request.ok_or(1)?;
         request.check().map_err(|_| 1)?;
-        if let Some((plan, proof, early, (source, binding))) = start {
+        if let Some((plan, proof, early, source)) = start {
             if state.ap.is_some() || state.scheduled.is_some() {
                 return Err(16);
             }
@@ -453,7 +459,6 @@ impl Device {
                     request.clone(),
                     self.ap_host.history.clone(),
                     source,
-                    binding,
                 )
             })
             .await;

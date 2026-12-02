@@ -1151,6 +1151,16 @@ impl super::Owner {
         sets.sort_by_key(|bits| core::cmp::Reverse(bits.count_ones()));
         sets
     }
+    /// Linux power (§3.11): mac80211 uses every capability both sides
+    /// offer, so take the widest feature set, else the nested-BA profile,
+    /// in the signed loader's preference order; no signed program is read.
+    pub(in crate::iwlwifi) fn select_linux_features(&mut self) {
+        if let Some(bits) = self.feature_offers().into_iter().next() {
+            self.power.phy.features = bits & !(feature::BA | feature::NESTED_BA);
+        } else if self.nested_ba_offer() {
+            self.power.phy.ba.nested_selected = true;
+        }
+    }
     /// Selection requires the actual signed tag5 asset for exactly `bits`.
     pub(in crate::iwlwifi) fn select_feature_power(
         &mut self,

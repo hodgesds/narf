@@ -3,10 +3,9 @@
 //! firmware's scan engine is fenced by global device power and per-chain
 //! SAR before SCAN_REQ_UMAC; a link/peer power command is insufficient here.
 use super::{
-    power::{self, Emission, ScanFence},
+    power::{self, Emission, ScanFence, TxPowerSource},
     Owner, Phase,
 };
-use crate::firmware_asset::Asset;
 use alloc::vec::Vec;
 use core::{
     future::{poll_fn, Future},
@@ -67,11 +66,15 @@ impl Owner {
         &mut self,
         channels: &[u8],
         ssids: &[Vec<u8>],
-        source: Asset,
-        binding: [u8; 32],
+        source: TxPowerSource,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<Vec<BssInfo>, &'static str> {
-        if self.phase != Phase::Configured || self.hardware.is_failed() || !self.scan_power_api() {
+        // Only a signed program sends REDUCE_TX_POWER before the scan.
+        let signed = matches!(source, TxPowerSource::Signed(..));
+        if self.phase != Phase::Configured
+            || self.hardware.is_failed()
+            || (signed && !self.scan_power_api())
+        {
             return Err("MVM owner is not ready for qualified active scan");
         }
         let nvm = self.nvm.as_ref().ok_or("MVM active scan lacks NVM")?;
@@ -88,7 +91,7 @@ impl Owner {
         }
         let version = self.validate_scan_profile()?;
         let local = self.mac.ok_or("MVM active scan lacks MAC")?;
-        let prepared = power::parse_for(source, binding, local, channels[0], Emission::ActiveScan)?;
+        let prepared = power::prepare_for(source, local, channels[0], Emission::ActiveScan)?;
         let initial = self.active_scan_mask(channels, &domain)?;
         let fence = prepared.scan_fence(channels, &initial, &domain)?;
         // Validate caller SSIDs before any native preparation command.
@@ -103,17 +106,21 @@ impl Owner {
             let fence = prepared.scan_fence(channels, &active, &domain)?;
             let request =
                 super::super::scan_api::active(version, 0, channels, &active, local, ssids)?;
-            let chains = prepared.scan_chain_command();
-            let reply =
-                checked(&fence, &mut policy, self.hardware.command(1, 0x9f, &chains)).await?;
-            if !reply.payload.is_empty() {
-                return Err("MVM active-scan SAR receipt is malformed");
+            // A signed program's SAR and device limit; Linux sends neither
+            // before a scan (the BIOS SAR from boot stays in force).
+            if let Some(chains) = prepared.scan_chain_command() {
+                let reply =
+                    checked(&fence, &mut policy, self.hardware.command(1, 0x9f, &chains)).await?;
+                if !reply.payload.is_empty() {
+                    return Err("MVM active-scan SAR receipt is malformed");
+                }
             }
-            let device = fence.device_command();
-            let reply =
-                checked(&fence, &mut policy, self.hardware.command(1, 0x9f, &device)).await?;
-            if !reply.payload.is_empty() {
-                return Err("MVM active-scan device power receipt is malformed");
+            if let Some(device) = fence.device_command() {
+                let reply =
+                    checked(&fence, &mut policy, self.hardware.command(1, 0x9f, &device)).await?;
+                if !reply.payload.is_empty() {
+                    return Err("MVM active-scan device power receipt is malformed");
+                }
             }
             // Retire stale slot0 events received while preparing power.
             self.hardware.poll()?;

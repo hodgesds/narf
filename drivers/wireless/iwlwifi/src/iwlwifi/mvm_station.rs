@@ -1,8 +1,8 @@
 //! Composed legacy station lifecycle for the native API77 interface.
 use super::{Owner, Phase};
+use crate::future_heap;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
-use crate::{firmware_asset::Asset, future_heap};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 use narf_wireless::{
@@ -387,8 +387,7 @@ impl Owner {
         channel: u8,
         elements: &[u8],
         credential: Credential,
-        source: Asset,
-        binding: [u8; 32],
+        source: super::power::TxPowerSource,
         stop: Arc<AtomicBool>,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
         mut nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
@@ -413,23 +412,17 @@ impl Owner {
             information_elements: beacon.information_elements.clone(),
         };
         self.station_plan(&bss, ssid, mode, elements, self.power.phy.offered.is_some())?;
-        if let Some(client) = self.hardware.p2p_client_native() {
+        if let (Some(client), Some(binding)) = (self.hardware.p2p_client_native(), source.binding())
+        {
             if self.client_power_request(&client.plan)?.binding != binding {
                 return Err("MVM client signed source differs from actual original program");
             }
         }
-        // Decode and bind the exact signed input BEFORE the first PHY/queue
+        // Decode and bind the power input BEFORE the first PHY/queue
         // publication. No missing/malformed board asset consumes a lifecycle.
-        let probe = Asset {
-            bytes: source.bytes.clone(),
-            cap: source.cap,
-            signer: source.signer,
-            digest: source.digest,
-        };
         {
             let mut prepared = super::power::parse_retained(
-                probe,
-                binding,
+                source.probe(),
                 self.mac.unwrap(),
                 channel,
                 self.power.phy.emission(),
@@ -455,7 +448,7 @@ impl Owner {
             future_heap::build(|| self.prepare_peer_in_domain(bssid, &domain)).await?;
         }
         future_heap::build(|| self.prepare_management_queue()).await?;
-        future_heap::build(|| self.prepare_power_using(source, binding, &mut policy)).await?;
+        future_heap::build(|| self.prepare_power_using(source, &mut policy)).await?;
         self.power.prepared.as_mut().unwrap().stop = Some(stop);
         future_heap::build(|| self.activate_link_using(&mut policy)).await?;
         let authenticated = match &credential {
