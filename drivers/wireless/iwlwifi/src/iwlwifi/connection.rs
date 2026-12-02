@@ -3068,7 +3068,8 @@ impl Connection {
                 let phys = self.active_phy_ids();
                 self.mlo_select.measure.update_phys(&loads, &phys);
             }
-            None
+            // stats.c iwl_mld_process_per_link_stats (connection_mlo_signal.rs).
+            self.link_signals(&mut emlsr, payload, now_ms)
         } else if key == sc_emlsr::EMLSR_TRANS_FAIL_NOTIF {
             match emlsr.transition_failure(payload, |fw| self.spec_of_fw_link(fw), now_ms) {
                 Ok(TransitionFailure::Disconnect) => return Err("MLD EMLSR transition failure"),
@@ -3242,11 +3243,12 @@ impl Connection {
                 load_not_by_us: phy_id.map_or(0, |p| measure.avg_not_by_us[usize::from(p)]),
             });
         }
-        // No low-latency classification reaches link selection yet.
+        // iwl_mld_vif_low_latency (traffic) relaxes the channel-load rule.
         let capable = self.emlsr_capable();
+        let low_latency = self.traffic_low_latency();
         if let Some(selection) = self
             .emlsr
-            .select(&candidates, capable, self.bt_active, false)
+            .select(&candidates, capable, self.bt_active, low_latency)
         {
             self.active_request = Some(selection.active);
         }
@@ -4524,6 +4526,8 @@ mod ml_reconf;
 mod mlo_coex;
 #[path = "connection_mlo_csa.rs"]
 mod mlo_csa;
+#[path = "connection_mlo_signal.rs"]
+mod mlo_signal;
 #[path = "connection_mlo_wowlan.rs"]
 mod mlo_wowlan;
 #[path = "connection_ttlm.rs"]

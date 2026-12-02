@@ -301,6 +301,14 @@ impl Connection {
         }
     }
 
+    /// `iwl_mld_vif_low_latency` for the traffic cause: an EMLSR
+    /// link-selection input (mlo.c `iwl_mld_channel_load_allows_emlsr`).
+    pub(super) fn traffic_low_latency(&self) -> bool {
+        self.ps
+            .as_ref()
+            .is_some_and(|ps| ps.low_latency.low_latency())
+    }
+
     /// One unicast data MPDU from the AP (mvm `iwl_mvm_rx_handle_tcm`,
     /// mld `iwl_mld_low_latency_update_counters`).
     pub(super) fn low_latency_rx(&mut self, frame: &[u8]) {

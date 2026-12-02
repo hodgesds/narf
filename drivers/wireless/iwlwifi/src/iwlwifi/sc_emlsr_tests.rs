@@ -641,3 +641,40 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_mlo_scan_mixes_6ghz_passive
 );
+
+/// stats.c `iwl_mld_update_link_sig` over STATISTICS_OPER_NOTIF's
+/// per-link `beacon_filter_average_energy`.
+fn smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan() -> TestResult {
+    let mut notif = alloc::vec![0u8; 492];
+    notif[4..8].copy_from_slice(&75u32.to_le_bytes());
+    notif[4 + 28..8 + 28].copy_from_slice(&60u32.to_le_bytes());
+    let Ok(signals) = per_link_signals(&notif) else {
+        return TestResult::Fail("per-link signals refused");
+    };
+    if signals != [-75, -60, 0, 0] || per_link_signals(&notif[..491]).is_ok() {
+        return TestResult::Fail("per-link signal layout");
+    }
+    let mut state = Emlsr::default();
+    state.links_activated(0b10, 0);
+    if state.link_signal(1, -80, 80, 0) != LinkSignal::Rescan
+        || state.link_signal(1, -60, 80, 0) != LinkSignal::None
+        || state.link_signal(1, 0, 80, 0) != LinkSignal::None
+    {
+        return TestResult::Fail("outside EMLSR: MLO scan below -72 dBm only");
+    }
+    state.links_activated(0b110, 0);
+    if state.link_signal(1, -70, 80, 0) != LinkSignal::None {
+        return TestResult::Fail("EMLSR left above the low threshold");
+    }
+    if state.link_signal(1, -75, 80, 0) != LinkSignal::Exit(1 << 2) {
+        return TestResult::Fail("EXIT_LOW_RSSI did not keep the other link");
+    }
+    if state.blocked & blocked::PREVENTION == 0 {
+        return TestResult::Fail("EXIT_LOW_RSSI did not run the prevention check");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan
+);

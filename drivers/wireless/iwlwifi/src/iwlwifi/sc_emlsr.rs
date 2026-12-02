@@ -335,6 +335,42 @@ impl Emlsr {
         }
     }
 
+    /// stats.c `iwl_mld_update_link_sig` (EMLSR part) for active `link`
+    /// of `width_mhz` at `signal` dBm; a zero signal is skipped.
+    pub fn link_signal(
+        &mut self,
+        link: u8,
+        signal: i32,
+        width_mhz: u32,
+        now_ms: u64,
+    ) -> LinkSignal {
+        if signal == 0 {
+            return LinkSignal::None;
+        }
+        if !self.emlsr_active() {
+            return if signal < LOW_RSSI_MLO_SCAN_THRESH {
+                LinkSignal::Rescan
+            } else {
+                LinkSignal::None
+            };
+        }
+        let Some(threshold) = rssi_threshold(width_mhz, true) else {
+            return LinkSignal::None;
+        };
+        if signal >= i32::from(threshold) {
+            return LinkSignal::None;
+        }
+        // iwl_mld_get_other_link.
+        let other = self.active & !(1u16 << (link & 15));
+        let keep = if other == 0 {
+            link
+        } else {
+            other.trailing_zeros() as u8
+        };
+        self.exit(exit::LOW_RSSI, keep, now_ms)
+            .map_or(LinkSignal::None, LinkSignal::Exit)
+    }
+
     /// mlo.c _iwl_mld_emlsr_block: returns the link set to request.
     pub fn block(&mut self, reason: u32, keep: u8, capable: bool, now_ms: u64) -> Option<u16> {
         if !capable || self.blocked & reason != 0 {
@@ -829,6 +865,37 @@ pub(super) fn per_phy_loads(payload: &[u8]) -> Result<[(u32, u32); STATS_PHYS], 
         );
     }
     Ok(loads)
+}
+
+/// mld/constants.h IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH.
+pub(super) const LOW_RSSI_MLO_SCAN_THRESH: i32 = -72;
+
+/// STATISTICS_OPER_NOTIF `per_link[fw_id].beacon_filter_average_energy`
+/// as a signal (stats.c `iwl_mld_process_per_link_stats`: `sig = -energy`)
+/// for the four firmware links, from the same exact-size layouts as
+/// [`per_phy_loads`].
+pub(super) fn per_link_signals(payload: &[u8]) -> Result<[i32; 4], &'static str> {
+    if !matches!(payload.len(), 444 | 492) {
+        return Err("statistics notification size");
+    }
+    let mut signals = [0; 4];
+    for (fw_link, signal) in signals.iter_mut().enumerate() {
+        let energy = word(payload, 4 + fw_link * 28).ok_or("statistics notification short")?;
+        *signal = -(energy.min(i32::MAX as u32) as i32);
+    }
+    Ok(signals)
+}
+
+/// What one link's signal asks for (stats.c `iwl_mld_update_link_sig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkSignal {
+    None,
+    /// Not in EMLSR and below IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH:
+    /// `iwl_mld_int_mlo_scan` to try another link.
+    Rescan,
+    /// In EMLSR and below the low EMLSR threshold of the link's width:
+    /// `iwl_mld_exit_emlsr(EXIT_LOW_RSSI)` keeping the other link.
+    Exit(u16),
 }
 
 /// mld/constants.h IWL_MLD_TPT_COUNT_WINDOW and

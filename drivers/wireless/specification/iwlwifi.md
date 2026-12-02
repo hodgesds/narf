@@ -8298,6 +8298,36 @@ link's counters and keys. BIGTK (single-link or MLO) has no host owner and
 fails closed / is skipped. Tests (unexecuted): `smoke_mld_d3_info_v3_v5_v6_layouts`
 extended with the MLO GTK decode (`drivers/wireless/iwlwifi/d3`).
 
+### 3.167 EMLSR exits on link signal; low latency in link selection (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `stats.c` `iwl_mld_process_per_link_stats`,
+`iwl_mld_update_link_sig`; `mlo.c` `iwl_mld_get_emlsr_rssi_thresh`,
+`iwl_mld_exit_emlsr`, `iwl_mld_channel_load_allows_emlsr`
+(`iwl_mld_vif_low_latency`); `constants.h`
+`IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH`, `IWL_MLD_LOW_RSSI_THRESH_*`; fw/api
+`stats.h` `struct iwl_stats_ntfy_per_link`. Code:
+`connection_mlo_signal.rs`, `sc_emlsr.rs` (`per_link_signals`,
+`Emlsr::link_signal`), `connection_ps.rs` (`traffic_low_latency`).
+
+**Behaviour.** Each STATISTICS_OPER_NOTIF (v3/v4 exact sizes) of a
+multi-link association reads `per_link[fw_id].beacon_filter_average_energy`
+for every owned FW link (signal = -energy; zero is skipped). Outside EMLSR a
+signal below -72 dBm requests an internal MLO scan; in EMLSR a link below
+the low EMLSR threshold of its width exits EMLSR (`EXIT_LOW_RSSI`, with the
+prevention bookkeeping) keeping the other active link. Link selection passes
+the traffic low-latency state (low_latency.rs) to the channel-load rule, so
+a low-latency vif is allowed EMLSR whenever the primary's load clears the
+minimum.
+
+**Not covered.** The channel-load triggers (`iwl_mld_emlsr_check_chan_load`:
+per-link load levels with hysteresis (`iwl_mld_chan_load_requires_scan`),
+the EMLSR exit when the primary's load by others drops below 2 %, the retry
+when a threshold is crossed) are not ported; RFI has no EMLSR trigger in
+Linux 7.3/7.4 mld (`IWL_MLD_EMLSR_EXIT_RFI` is only declared); low-latency
+causes other than traffic do not exist natively. Tests (unexecuted):
+`smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan`
+(`drivers/wireless/iwlwifi/mlo`).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
