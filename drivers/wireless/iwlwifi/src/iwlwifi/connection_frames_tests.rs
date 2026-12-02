@@ -41,7 +41,7 @@ fn smoke_iwl_station_management_rx_collection() -> TestResult {
     if !c.take_management_rx().is_empty() {
         return TestResult::Fail("frames kept without a collector");
     }
-    c.collect_management_rx();
+    c.collect_management_rx(None);
     let gas = mpdu(LOCAL, [6; 6], [6; 6], &[4, 11, 1, 0, 0]);
     let foreign_wnm = mpdu(LOCAL, [6; 6], [6; 6], &[10, 7, 1, 0, 0]);
     let addba = mpdu(LOCAL, AP, AP, &[3, 0, 1, 2, 16, 0, 0, 0x40, 6]);

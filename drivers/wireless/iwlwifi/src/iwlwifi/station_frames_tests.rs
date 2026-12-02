@@ -157,6 +157,7 @@ fn smoke_iwl_station_frames_tx_frame_and_rate() -> TestResult {
             frequency_mhz: 2437,
             signal_dbm: -40,
             link_id: None,
+            times: None,
         });
     }
     let taken = inbox.take();

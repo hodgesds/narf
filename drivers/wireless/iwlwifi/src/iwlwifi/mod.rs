@@ -223,6 +223,7 @@ mod station_frames;
 mod station_stats;
 mod tdls;
 mod thermal;
+mod time_sync;
 pub mod transport;
 pub mod tx;
 pub mod tx_gen2;

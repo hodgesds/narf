@@ -197,6 +197,8 @@ enum Operation {
     MlmeRelease(Option<u16>),
     /// `ieee80211_mgmt_tx` (mvm_station_frames_device.rs).
     Frame(Arc<narf_wireless::MgmtTxRequest>),
+    /// `iwl_mvm_time_sync_config` (mvm_time_sync_device.rs).
+    TimeSync(super::time_sync::Config),
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -216,8 +218,11 @@ enum Outcome {
     Wowlan(super::mvm_boot::WowlanResumed),
     /// The TOF_RANGE_REQ_CMD result (an errno for cfg80211).
     Ftm(Result<(), i32>),
-    /// A userspace frame's ACK status, or the errno refusing it.
-    Frame(Result<bool, i32>),
+    /// A userspace frame's ACK status with its time-sync TX/ACK times, or
+    /// the errno refusing it.
+    Frame(Result<(bool, Option<(u64, u64)>), i32>),
+    /// The time-sync configuration command's result.
+    TimeSync(Result<(), i32>),
 }
 struct Completion {
     result: Option<Result<Outcome, &'static str>>,
@@ -291,6 +296,8 @@ pub(super) struct Device {
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
     /// The FTM initiator (mvm_ftm_device.rs).
     ftm: Box<ftm::Ftm>,
+    /// `set_hw_timestamp` (mvm_time_sync_device.rs); None when unsupported.
+    time_sync: Option<Box<super::time_sync::Host>>,
     /// TDLS admission and the actions the worker applies (tdls.rs,
     /// mvm_tdls.rs).
     tdls: Box<super::tdls::Control>,
@@ -492,6 +499,7 @@ impl Device {
         // The signed qualification (§3.11) has no TDLS emission program.
         let tdls_capable = owner.station_tdls_capable() && !environment.signed_power;
         let ftm = ftm::Ftm::boxed(&owner, environment.signed_power);
+        let time_sync = Self::time_sync_host(&owner);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
         Ok(Arc::new_cyclic(|me| Self {
@@ -554,6 +562,7 @@ impl Device {
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             ftm,
+            time_sync,
             tdls: Box::new(super::tdls::Control::new()),
             tdls_capable,
             stopping,
@@ -615,6 +624,7 @@ impl Device {
         if terminal {
             self.terminal.store(true, Ordering::Release);
             self.ftm_restart();
+            self.time_sync_lost();
         }
         self.bssid.store(0, Ordering::Release);
         *self.fence.lock() = None;
@@ -700,6 +710,7 @@ impl Device {
         {
             // The firmware stops under a measurement (iwl_mvm_ftm_restart).
             self.ftm_restart();
+            self.time_sync_lost();
         }
         let terminal = self.terminal.load(Ordering::Acquire);
         if recovering && !terminal {
@@ -736,7 +747,10 @@ impl Device {
                 ) && phase != Phase::DataPrepared)
                 || (matches!(
                     operation,
-                    Operation::Thermal | Operation::Ftm(_) | Operation::FtmAbort(_)
+                    Operation::Thermal
+                        | Operation::Ftm(_)
+                        | Operation::FtmAbort(_)
+                        | Operation::TimeSync(_)
                 ) && !matches!(phase, Phase::Configured | Phase::DataPrepared))
                 || (recovering && !owner.station_failed())
                 || (suspending && phase != Phase::Configured && !owner.station_failed())
@@ -765,10 +779,12 @@ impl Device {
             }
             _ => None,
         };
-        // Neither reads emission policy: geometry and thermal commands
-        // radiate nothing.
-        let reading_geometry =
-            matches!(operation, Operation::QuerySharedMemory | Operation::Thermal);
+        // None reads emission policy: geometry, thermal and time-sync
+        // commands radiate nothing.
+        let reading_geometry = matches!(
+            operation,
+            Operation::QuerySharedMemory | Operation::Thermal | Operation::TimeSync(_)
+        );
         // Like a close: its one optional frame is qualified by the owner.
         let releasing = matches!(operation, Operation::MlmeRelease(_));
         let port_commit = matches!(operation, Operation::Join(_) | Operation::Maintain);
@@ -1226,6 +1242,9 @@ impl Device {
                 owner.ftm_range_abort(command).await;
                 Ok(Outcome::Done)
             }
+            Operation::TimeSync(config) => {
+                Ok(Outcome::TimeSync(owner.time_sync_command(config).await))
+            }
             Operation::Frame(request) => crate::future_heap::build(|| {
                 owner.station_management(&request, || (self.environment.policy)())
             })
@@ -1261,6 +1280,8 @@ impl Device {
                         }
                     }
                 }
+                // mvm/fw.c: an active time sync after a restart.
+                self.time_sync_resend(owner).await?;
                 // mac80211's TDLS driver callbacks, in order (mvm_tdls.rs).
                 if self.tdls.pending() {
                     let actions = self.tdls.take(16);
@@ -1490,6 +1511,7 @@ impl Device {
             // BT coex sees the station link, or its absence (mvm_ps.rs).
             owner.station_coex();
             self.ftm_poll(owner)?;
+            owner.station_set_time_sync(self.time_sync_peer());
             // The TDLS view of the association and the setup timeout (tdls.rs).
             let tdls_bssid = owner.station_tdls_bssid().filter(|_| self.tdls_capable);
             self.tdls.sync(tdls_bssid, || {
@@ -1629,7 +1651,7 @@ impl Device {
                     .into_iter()
                     .map(|(frame, _)| (frame, authority.clone()))
                     .collect(),
-                self.tdls.pending(),
+                self.tdls.pending() || self.time_sync_pending(),
                 send,
                 control,
             ))
@@ -2404,6 +2426,16 @@ impl WirelessNetIface for Device {
     fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
         Err(2)
     }
+    // set_hw_timestamp (mvm_time_sync_device.rs).
+    fn hw_timestamp_max_peers(&self) -> u16 {
+        self.hw_timestamp_peers()
+    }
+    async fn set_hw_timestamp(&self, peer: Option<[u8; 6]>, enable: bool) -> Result<(), i32> {
+        self.time_sync_set(peer, enable).await
+    }
+    fn take_mgmt_tx_timestamps(&self, cookie: u64) -> Option<(u64, u64)> {
+        self.take_time_sync_stamp(cookie)
+    }
     fn async_p2p_netdev_management_rx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
@@ -2414,7 +2446,7 @@ impl WirelessNetIface for Device {
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
         if self.current_iftype() == 2 {
-            return self.station_frame(authority, request).await;
+            return self.station_frame(authority, cookie, request).await;
         }
         if self.current_iftype() == 8 {
             return self.client_frame(authority, cookie, request).await;
@@ -2921,3 +2953,5 @@ mod p2p;
 mod client_control;
 #[path = "mvm_station_frames_device.rs"]
 mod station_frames;
+#[path = "mvm_time_sync_device.rs"]
+mod time_sync;

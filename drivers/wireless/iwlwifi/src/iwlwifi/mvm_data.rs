@@ -1187,6 +1187,9 @@ impl Owner {
                 }));
             }
         }
+        // mvm/time-sync.c measurement notifications (mvm_time_sync.rs).
+        #[cfg(feature = "builtin")]
+        self.time_sync_notifications();
         self.check_link_power(&policy()?)?;
         Ok(None)
     }

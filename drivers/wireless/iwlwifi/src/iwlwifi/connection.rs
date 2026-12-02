@@ -2190,6 +2190,10 @@ impl Connection {
             }
             return Ok(output);
         }
+        // time-sync.c measurement / confirmation (connection_frames.rs).
+        if self.time_sync_notification(packet) {
+            return Ok(output);
+        }
         if self.mlo_select.scan_running
             && matches!(
                 packet.header.cmd,

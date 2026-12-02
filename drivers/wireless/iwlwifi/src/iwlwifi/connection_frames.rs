@@ -12,9 +12,31 @@ use super::*;
 impl Connection {
     /// Collect declined frames from now on; the built-in device drains them
     /// after every receive pass.
-    pub(in crate::iwlwifi) fn collect_management_rx(&mut self) {
-        if self.management_rx.is_none() {
-            self.management_rx = Some(alloc::boxed::Box::default());
+    pub(in crate::iwlwifi) fn collect_management_rx(&mut self, time_sync: Option<[u8; 6]>) {
+        self.management_rx
+            .get_or_insert_with(alloc::boxed::Box::default)
+            .set_time_sync(time_sync);
+    }
+
+    /// LEGACY_GROUP time-sync notifications: a measurement releases its
+    /// held frame (`iwl_mld_handle_time_msmt_notif`); a confirmation no
+    /// transmit waits for any more is dropped. Returns whether taken.
+    pub(super) fn time_sync_notification(
+        &mut self,
+        packet: &super::super::runtime::Packet,
+    ) -> bool {
+        match packet.header.cmd {
+            super::super::time_sync::MEASUREMENT => {
+                if let (Some(times), Some(inbox)) = (
+                    super::super::time_sync::parse_measurement(&packet.payload),
+                    self.management_rx.as_mut(),
+                ) {
+                    inbox.measured(&times);
+                }
+                true
+            }
+            super::super::time_sync::CONFIRM => true,
+            _ => false,
         }
     }
 
@@ -37,6 +59,7 @@ impl Connection {
                 frequency_mhz: channel.frequency(),
                 signal_dbm: mpdu.rssi,
                 link_id,
+                times: None,
             });
         }
     }
@@ -148,7 +171,7 @@ impl Connection {
         &mut self,
         hw: &mut Hardware,
         request: &narf_wireless::MgmtTxRequest,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(bool, Option<(u64, u64)>), &'static str> {
         if !self.authorized {
             return Err("station FRAME association retired");
         }
@@ -165,14 +188,52 @@ impl Connection {
         self.sequence = self.sequence.wrapping_add(1);
         let no_cck = request.no_cck && self.beacon.band == super::super::native_band::Band::Two;
         let rate = frames::rate(self.rates, self.tx_antenna, no_cck);
-        match hw
+        let acked = match hw
             .transmit(self.management_queue, &frame, 24, Some(rate))
             .await
         {
-            Ok(()) => Ok(true),
-            Err(super::super::runtime::TX_FAILED) => Ok(false),
-            Err(reason) => Err(reason),
+            Ok(()) => true,
+            Err(super::super::runtime::TX_FAILED) => false,
+            Err(reason) => return Err(reason),
+        };
+        let peer = self
+            .management_rx
+            .as_ref()
+            .and_then(|inbox| inbox.time_sync_peer());
+        Ok((
+            acked,
+            Self::time_sync_confirm(hw, &request.frame, peer).await,
+        ))
+    }
+
+    /// `iwl_mld_handle_time_sync_confirm_notif`: a TM/FTM frame sent to the
+    /// time-sync peer reports its status with the confirmation's t1/t4 (10
+    /// ns GP2), or without timestamps when none arrives in time.
+    #[cfg(feature = "builtin")]
+    async fn time_sync_confirm(
+        hw: &mut Hardware,
+        frame: &[u8],
+        peer: Option<[u8; 6]>,
+    ) -> Option<(u64, u64)> {
+        use super::super::time_sync as sync;
+        if peer.is_none_or(|peer| frame.get(4..10) != Some(&peer[..]))
+            || sync::measurement_token(frame).is_none()
+        {
+            return None;
         }
+        let deadline = narf_time::Deadline::after_ms(sync::CONFIRM_WAIT_MS);
+        while !deadline.expired() {
+            let packet = hw
+                .wait_notification(0, sync::CONFIRM, sync::CONFIRM_WAIT_MS)
+                .await
+                .ok()?;
+            if let Some(times) =
+                sync::parse_confirm(&packet.payload).filter(|t| sync::matches(frame, t))
+            {
+                return Some((times.first, times.second));
+            }
+        }
+        None
     }
 }
 

@@ -21,6 +21,7 @@ impl Device {
     pub(super) async fn station_frame(
         &self,
         authority: &narf_wireless::ap_control::RadioControlAuthority,
+        cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
         authority.check_for(self)?;
@@ -68,7 +69,11 @@ impl Device {
         authority.check_for(self)?;
         authority.require_link()?;
         match outcome {
-            Ok(Outcome::Frame(Ok(acked))) => Ok(acked),
+            Ok(Outcome::Frame(Ok((acked, times)))) => {
+                // cfg80211_mgmt_tx_status_ext's timestamps.
+                self.time_sync_stamp(cookie, times);
+                Ok(acked)
+            }
             Ok(Outcome::Frame(Err(errno))) => Err(super::super::ap_host::error(errno)),
             Ok(_) => Ok(false),
             Err(_) => Err(WirelessError::HardwareError),
@@ -90,8 +95,8 @@ impl Device {
                     signal_dbm: i32::from(frame.signal_dbm),
                     frame: &frame.frame,
                     link_id: None,
-                    rx_timestamp_ns: 0,
-                    ack_timestamp_ns: 0,
+                    rx_timestamp_ns: frame.times.map_or(0, |(rx, _)| self.time_sync_ns(rx)),
+                    ack_timestamp_ns: frame.times.map_or(0, |(_, ack)| self.time_sync_ns(ack)),
                 },
             );
         }

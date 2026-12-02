@@ -38,6 +38,7 @@ impl Owner {
                 frequency_mhz,
                 signal_dbm: rssi,
                 link_id: None,
+                times: None,
             });
         }
     }
@@ -150,7 +151,7 @@ impl Owner {
         &mut self,
         request: &narf_wireless::MgmtTxRequest,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
-    ) -> Result<Result<bool, i32>, &'static str> {
+    ) -> Result<Result<(bool, Option<(u64, u64)>), i32>, &'static str> {
         if self.phase != Phase::DataPrepared {
             return Ok(Err(frames::EBUSY));
         }
@@ -169,7 +170,7 @@ impl Owner {
             true,
         ) {
             Err(errno) => return Ok(Err(errno)),
-            Ok(Route::Drop) => return Ok(Ok(false)),
+            Ok(Route::Drop) => return Ok(Ok((false, None))),
             Ok(Route::Ap) => {}
         }
         let queue = self
@@ -197,22 +198,25 @@ impl Owner {
             request.no_cck && status.channel <= 14,
         );
         let frame = frames::prepare(&request.frame, data.sequence, data.status.pmf && keyed);
+        let peer = data
+            .management_rx
+            .as_ref()
+            .and_then(|inbox| inbox.time_sync_peer());
         data.sequence = data.sequence.wrapping_add(1) & 4095;
         self.fresh_data_policy(&mut policy).await?;
         self.phase = Phase::TransmittingData;
-        match self
+        let acked = match self
             .qualified_management_transmit(queue, &frame, rate, &mut policy)
             .await
         {
-            Ok(()) => {
-                self.phase = Phase::DataPrepared;
-                Ok(Ok(true))
-            }
-            Err(super::super::runtime::TX_FAILED) => {
-                self.phase = Phase::DataPrepared;
-                Ok(Ok(false))
-            }
-            Err(reason) => self.data_failed(reason),
-        }
+            Ok(()) => true,
+            Err(super::super::runtime::TX_FAILED) => false,
+            Err(reason) => return self.data_failed(reason),
+        };
+        self.phase = Phase::DataPrepared;
+        Ok(Ok((
+            acked,
+            self.time_sync_confirm(&request.frame, peer).await,
+        )))
     }
 }

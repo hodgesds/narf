@@ -45,6 +45,9 @@ pub(super) struct Received {
     pub frequency_mhz: u32,
     pub signal_dbm: i8,
     pub link_id: Option<u8>,
+    /// A Timing Measurement / FTM frame's GP2 RX (t2) and ACK TX (t3)
+    /// times in 10 ns units (time_sync.rs).
+    pub times: Option<(u64, u64)>,
 }
 
 /// The frames a station owner collected for userspace in one receive pass
@@ -52,13 +55,44 @@ pub(super) struct Received {
 #[derive(Default)]
 pub(super) struct Inbox {
     frames: VecDeque<Received>,
+    /// The time-sync peer and its TM/FTM frames held for their
+    /// notification (`iwl_mvm_time_sync_frame`).
+    time_sync: Option<[u8; 6]>,
+    held: super::time_sync::Held,
 }
 impl Inbox {
     const DEPTH: usize = 16;
     pub fn push(&mut self, frame: Received) {
+        let peer = frame.frame.get(10..16);
+        if self.time_sync.is_some_and(|sync| peer == Some(&sync[..]))
+            && super::time_sync::measurement_token(&frame.frame).is_some()
+        {
+            self.held.hold(frame);
+            return;
+        }
+        self.queue(frame);
+    }
+    fn queue(&mut self, frame: Received) {
         if self.frames.len() < Self::DEPTH {
             self.frames.push_back(frame);
         }
+    }
+    /// The configured peer; another (or none) drops the held frames
+    /// (`skb_queue_purge`).
+    pub fn set_time_sync(&mut self, peer: Option<[u8; 6]>) {
+        if self.time_sync != peer {
+            self.held.clear();
+        }
+        self.time_sync = peer;
+    }
+    /// A measurement notification releases its frame with the times.
+    pub fn measured(&mut self, times: &super::time_sync::Times) {
+        if let Some(frame) = self.held.release(times) {
+            self.queue(frame);
+        }
+    }
+    pub fn time_sync_peer(&self) -> Option<[u8; 6]> {
+        self.time_sync
     }
     pub fn take(&mut self) -> Vec<Received> {
         self.frames.drain(..).collect()

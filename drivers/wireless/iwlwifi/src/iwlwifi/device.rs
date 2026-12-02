@@ -98,6 +98,8 @@ pub struct Device {
     mlo_requests: Box<super::mlo_requests::Requests>,
     /// The FTM initiator (ftm_device.rs).
     ftm: Box<ftm::Ftm>,
+    /// `set_hw_timestamp` (time_sync_device.rs); None when unsupported.
+    time_sync: Option<Box<super::time_sync::Host>>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -339,6 +341,7 @@ impl Device {
         // mvm/mac80211.c: IWL_UCODE_TLV_CAPA_TDLS_SUPPORT (6); mld always.
         let tdls_capable = !hardware.is_mvm89() || parsed.api.has_capability(6);
         let ftm = ftm::Ftm::boxed(&hardware);
+        let time_sync = Self::time_sync_host(&hardware, parsed);
         let go_capable = ap_capable
             && matches!(
                 hardware.version(3, 0xfc).map(|version| version.1),
@@ -416,6 +419,7 @@ impl Device {
             tdls_capable,
             mlo_requests: Box::new(super::mlo_requests::Requests::new()),
             ftm,
+            time_sync,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -435,6 +439,7 @@ impl Device {
         }
         self.set_link(false);
         self.ftm_restart();
+        self.time_sync_lost();
         *self.policy_fence.lock() = None;
         state.hardware.clear_rf_policy();
         state.needs_reset = true;
@@ -728,6 +733,7 @@ impl Device {
     async fn stop_locked(&self, state: &mut State) {
         state.mlme = None;
         self.ftm_restart();
+        self.time_sync_lost();
         self.retire_ibss(state);
         self.retire_ap(state);
         self.retire_monitor(state);
@@ -751,6 +757,7 @@ impl Device {
     fn start_repair(self: &Arc<Self>, state: &mut State) {
         state.mlme = None;
         self.ftm_restart();
+        self.time_sync_lost();
         self.retire_ibss(state);
         self.retire_ap(state);
         self.set_link(false);
@@ -1143,7 +1150,7 @@ impl Device {
                 }
             }
         } else if let Some(connection) = connection {
-            connection.collect_management_rx();
+            connection.collect_management_rx(self.time_sync_peer());
             for _ in 0..receive_budget {
                 let Some(packet) = hardware.notifications.pop_front() else {
                     break;
@@ -1317,6 +1324,7 @@ impl Device {
                     && (!state.eapol.is_empty()
                         || connection.maintenance_pending()
                         || self.tdls.pending()
+                        || self.time_sync_pending()
                         || self.mlo_requests.pending()
                         || connection.external() && self.external.pending())
             });
@@ -1471,6 +1479,8 @@ impl Device {
                         })
                         .await?;
                     }
+                    // mvm/fw.c: an active time sync after a restart.
+                    device.time_sync_resend(hardware).await?;
                     if let Some(params) = device.mlo_requests.take_ttlm() {
                         crate::future_heap::build(|| connection.request_neg_ttlm(hardware, params))
                             .await?;
@@ -2197,6 +2207,16 @@ impl WirelessNetIface for Device {
     fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
         Err(2)
     }
+    // set_hw_timestamp (time_sync_device.rs).
+    fn hw_timestamp_max_peers(&self) -> u16 {
+        self.hw_timestamp_peers()
+    }
+    async fn set_hw_timestamp(&self, peer: Option<[u8; 6]>, enable: bool) -> Result<(), i32> {
+        self.time_sync_set(peer, enable).await
+    }
+    fn take_mgmt_tx_timestamps(&self, cookie: u64) -> Option<(u64, u64)> {
+        self.take_time_sync_stamp(cookie)
+    }
     fn async_p2p_netdev_management_rx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
@@ -2207,7 +2227,7 @@ impl WirelessNetIface for Device {
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
         if self.current_iftype() == 2 {
-            return self.station_frame(authority, request).await;
+            return self.station_frame(authority, cookie, request).await;
         }
         if self.current_iftype() == 8 {
             return self.client_frame(authority, cookie, request).await;
@@ -3248,6 +3268,8 @@ mod scheduled;
 mod station_frames_device;
 #[path = "device_roam.rs"]
 mod station_roam;
+#[path = "time_sync_device.rs"]
+mod time_sync_device;
 #[path = "device_mlme.rs"]
 mod userspace_mlme;
 #[path = "mld_wowlan_device.rs"]

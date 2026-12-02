@@ -193,6 +193,18 @@ pub(super) fn register(device: &Arc<dyn Gp2>) -> u32 {
     index
 }
 
+/// `iwl_mvm_ptp_get_adj_time` on the clock registered for the device at
+/// `key` (its `Arc` data pointer), for a GP2 time in ns.
+pub(super) fn adj_time(key: *const (), base_time_ns: u64) -> Option<u64> {
+    let phc = CLOCKS
+        .lock()
+        .iter()
+        .find(|(k, _, _)| *k == key as usize)
+        .map(|(_, _, phc)| phc.clone())?;
+    let time = phc.clock.lock().adj_time(base_time_ns);
+    Some(time)
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "ptp_tests.rs"]
 mod tests;

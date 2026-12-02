@@ -2029,6 +2029,7 @@ impl Guard {
             tdls_capable: false,
             mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
             ftm: super::ftm::Ftm::absent(),
+            time_sync: None,
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

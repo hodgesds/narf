@@ -352,6 +352,9 @@ mod tdls_station;
 #[cfg(feature = "builtin")]
 #[path = "mvm_station_frames.rs"]
 mod station_mgmt;
+#[cfg(feature = "builtin")]
+#[path = "mvm_time_sync.rs"]
+mod time_sync_station;
 
 #[path = "mvm_link.rs"]
 mod link;

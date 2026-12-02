@@ -22,6 +22,7 @@ impl Device {
     pub(super) async fn station_frame(
         &self,
         authority: &narf_wireless::ap_control::RadioControlAuthority,
+        cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
         authority.check_for(self)?;
@@ -43,7 +44,16 @@ impl Device {
         let retained = authority.clone();
         let mut pending = Some(Work::new(async move {
             let mut state = device.state.lock().await;
-            let result = device.station_frame_locked(&mut state, &request).await;
+            let result = device
+                .station_frame_locked(&mut state, &request)
+                .await
+                .map(|outcome| {
+                    outcome.map(|(acked, times)| {
+                        // cfg80211_mgmt_tx_status_ext's timestamps.
+                        device.time_sync_stamp(cookie, times);
+                        acked
+                    })
+                });
             if result.is_err() {
                 // As a failed maintenance pass: the transmit's outcome is
                 // uncertain, so the owner restarts.
@@ -105,7 +115,7 @@ impl Device {
         &self,
         state: &mut State,
         request: &narf_wireless::MgmtTxRequest,
-    ) -> Result<Result<bool, i32>, &'static str> {
+    ) -> Result<Result<(bool, Option<(u64, u64)>), i32>, &'static str> {
         if state.needs_reset || state.hardware.is_failed() || !self.current_owner() {
             return Ok(Err(frames::EBUSY));
         }
@@ -122,7 +132,7 @@ impl Device {
         match route {
             Err(errno) => Ok(Err(errno)),
             // mld drops it unsent: the status reports no ACK.
-            Ok(Route::Drop) => Ok(Ok(false)),
+            Ok(Route::Drop) => Ok(Ok((false, None))),
             Ok(Route::Ap) => connection
                 .as_mut()
                 .ok_or("station FRAME association retired")?
@@ -147,8 +157,8 @@ impl Device {
                     signal_dbm: i32::from(frame.signal_dbm),
                     frame: &frame.frame,
                     link_id: frame.link_id,
-                    rx_timestamp_ns: 0,
-                    ack_timestamp_ns: 0,
+                    rx_timestamp_ns: frame.times.map_or(0, |(rx, _)| self.time_sync_ns(rx)),
+                    ack_timestamp_ns: frame.times.map_or(0, |(_, ack)| self.time_sync_ns(ack)),
                 },
             );
         }

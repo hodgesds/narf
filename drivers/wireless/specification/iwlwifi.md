@@ -8371,6 +8371,44 @@ write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
 (`drivers/wireless/iwlwifi/fw_dump`).
 
 
+### 3.154 Hardware timestamps of TM/FTM frames (B18; Gen2 and Gen3 station netdevs, implementation, validation pending)
+
+Linux: mvm/time-sync.c (`iwl_mvm_time_sync_config`, `iwl_mvm_time_sync_frame`,
+`iwl_mvm_time_sync_msmt_event`, `iwl_mvm_time_sync_msmt_confirm_event`),
+mvm/mac80211.c (`iwl_mvm_set_hw_timestamp`, `hw_timestamp_max_peers` with
+`IWL_UCODE_TLV_CAPA_TIME_SYNC_BOTH_FTM_TM`), mvm/fw.c (resend in HW
+restart), mld/time_sync.c and mld/mac80211.c (`hw_timestamp_max_peers = 1`,
+notifications at version 1), fw/api/datapath.h, net/mac80211 rx.c / status.c
+(`rx_tstamp`/`ack_tstamp` for `ieee80211_is_timing_measurement` /
+`ieee80211_is_ftm`).
+
+The station netdev advertises one timestamp peer on AX200/AX201 and AX210
+with CAPA 108 and on Bz/Sc when both LEGACY_GROUP notifications
+(WNM_80211V_TIMING_MEASUREMENT_NOTIFICATION 0x67,
+..._CONFIRM_NOTIFICATION 0x68) are version 1; the configuration command
+WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD (DATA_PATH_GROUP 0x4,
+`iwl_time_sync_cfg_cmd` VER_1: protocols TM|FTM or 0, peer) must be
+unlisted or version 1 (`time_sync.rs`). SET_HW_TIMESTAMP needs a peer
+(-EOPNOTSUPP) and another peer while one is active is -ENOBUFS; the command
+runs as Gen3 control work or a Gen2 owner operation and its result answers
+the request. An active configuration is resent by the first maintenance
+pass after a firmware restart. With the §3.153 paths, a Timing Measurement
+(WNM-Unprotected action 1, at least 38 octets) or FTM (Public action 33, at
+least 44 octets) frame from the peer is held until its measurement
+notification (196 octets; peer and dialog token match, earlier held frames
+are dropped) gives t2 (RX) and t3 (ACK TX); a sent one waits up to 100 ms
+after its ACK status for the confirmation (36 octets) giving t1 (TX) and t4
+(ACK RX), and reports without timestamps when none arrives. Times are GP2 in
+10 ns units converted by the device's PHC (`ptp::adj_time`, §3.116) and
+reach userspace in NL80211_CMD_FRAME and FRAME_TX_STATUS.
+
+Not covered: the AP/GO and P2P interfaces (the timestamped frame paths are
+the station's), off-channel FTM/TM frames (§3.153), the PTP context element
+of the notification, `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD), and
+`iwlwifi.ko`. Tests (unexecuted): `wireless/hw_timestamp`
+`smoke_nl80211_set_hw_timestamp_parse`; `drivers/wireless/iwlwifi/time_sync`
+`smoke_iwl_time_sync_layouts`, `smoke_iwl_time_sync_hold_and_config`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

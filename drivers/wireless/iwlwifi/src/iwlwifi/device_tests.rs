@@ -109,6 +109,7 @@ impl Fixture {
             tdls_capable: false,
             mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
             ftm: super::ftm::Ftm::absent(),
+            time_sync: None,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });
