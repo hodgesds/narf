@@ -2998,6 +2998,7 @@ dependencies = [
  "narf-driver-macros",
  "narf-drivers",
  "narf-drivers-wireless-core",
+ "narf-efi",
  "narf-firmware",
  "narf-firmware-smbios",
  "narf-interrupts",

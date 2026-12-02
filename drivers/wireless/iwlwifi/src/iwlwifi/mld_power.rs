@@ -35,11 +35,22 @@ fn wifi(value: &Value, size: usize) -> Result<&[Value], &'static str> {
 }
 fn bands(version: u8) -> Result<usize, &'static str> {
     match version {
-        5 => Ok(5),
+        3 | 4 | 5 | 9 => Ok(5),
         8 | 10 => Ok(11),
         11 => Ok(12),
-        _ => Err("unsupported Intel MLD REDUCE_TX_POWER version"),
+        _ => Err("unsupported Intel REDUCE_TX_POWER version"),
     }
+}
+/// `iwl_acpi_parse_chains_table`: `chains` chains of `bands` values, each
+/// zero-filled to 12 subbands; values must be integers <= U8_MAX.
+fn acpi_chains(fields: &[Value], out: &mut [[u8; 12]]) -> Result<(), &'static str> {
+    let bands = fields.len() / out.len();
+    for (chain, values) in out.iter_mut().enumerate() {
+        for (band, value) in values[..bands].iter_mut().enumerate() {
+            *value = integer(&fields[chain * bands + band])?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +60,79 @@ pub(super) struct Sar {
     chains: [[u8; 12]; 4],
 }
 impl Sar {
+    /// `iwl_acpi_get_ewrd_table`: SAR profiles 2..=4. Revisions0/1 carry
+    /// two chains, revisions2/3 add the CDB chains after every profile's
+    /// non-CDB chains. More than three profiles is invalid.
+    pub fn ewrd_acpi(value: &Value) -> Result<Vec<Self>, &'static str> {
+        let (cdb, bands) = match revision(value)? {
+            0 => (false, 5),
+            1 => (false, 11),
+            2 => (true, 11),
+            3 => (true, 12),
+            _ => return Err("unsupported Intel ACPI EWRD revision"),
+        };
+        let chains = if cdb { 4 } else { 2 };
+        let fields = wifi(value, 3 + 3 * chains * bands)?;
+        let (Value::Integer(enabled), Value::Integer(count)) = (&fields[1], &fields[2]) else {
+            return Err("Intel ACPI EWRD header is not integer");
+        };
+        if *count >= 4 {
+            return Err("Intel ACPI EWRD profile count exceeds BIOS_SAR_MAX_PROFILE_NUM");
+        }
+        let count = *count as usize;
+        let mut profiles = alloc::vec![
+            Self {
+                enabled: *enabled != 0,
+                flags: 0,
+                chains: [[0; 12]; 4],
+            };
+            count
+        ];
+        let mut at = 3;
+        for profile in profiles.iter_mut() {
+            acpi_chains(&fields[at..at + 2 * bands], &mut profile.chains[..2])?;
+            at += 2 * bands;
+        }
+        if cdb {
+            for profile in profiles.iter_mut() {
+                acpi_chains(&fields[at..at + 2 * bands], &mut profile.chains[2..])?;
+                at += 2 * bands;
+            }
+        }
+        Ok(profiles)
+    }
+    /// `iwl_uefi_get_ewrd_table`: exact revision2/3 extent, four chains per
+    /// profile, the profile-enable bit from `mode`.
+    pub fn ewrd_uefi(bytes: &[u8]) -> Result<Vec<Self>, &'static str> {
+        let bands = match bytes.first() {
+            Some(2) => 11,
+            Some(3) => 12,
+            _ => return Err("unsupported Intel UEFI EWRD revision"),
+        };
+        let size = 4 * bands;
+        if bytes.len() != 9 + 3 * size {
+            return Err("Intel UEFI EWRD extent mismatch");
+        }
+        let mode = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        let count = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+        if count >= 4 {
+            return Err("Intel UEFI EWRD profile count exceeds BIOS_SAR_MAX_PROFILE_NUM");
+        }
+        Ok((0..count as usize)
+            .map(|profile| {
+                let mut sar = Self {
+                    enabled: mode & 1 != 0,
+                    flags: 0,
+                    chains: [[0; 12]; 4],
+                };
+                let values = &bytes[9 + profile * size..9 + (profile + 1) * size];
+                for (chain, out) in sar.chains.iter_mut().enumerate() {
+                    out[..bands].copy_from_slice(&values[chain * bands..(chain + 1) * bands]);
+                }
+                sar
+            })
+            .collect())
+    }
     /// WRDS revisions0/1 carry A/B; revisions2/3 additionally carry CDB A/B.
     /// Missing higher subbands are zero-filled exactly as Linux parses them.
     pub fn acpi(value: &Value) -> Result<Self, &'static str> {
@@ -105,9 +189,14 @@ impl Sar {
             // synthesize an all-zero replacement or an enabling default.
             return Ok(None);
         }
+        // fw/api/power.h: v3..v8 carry the 10-byte common part and the
+        // 6-byte per-band part; v9..v11 drop per-band (v9 has 2 reserved).
         let (length, first, flags) = match version {
+            3 => (36, 16, None),
+            4 => (40, 16, None),
             5 => (44, 16, None),
             8 => (120, 16, Some(112)),
+            9 => (40, 12, None),
             10 => (108, 10, Some(104)),
             11 => (116, 10, Some(112)),
             _ => return Err("unsupported native SAR profile"),
@@ -138,9 +227,14 @@ struct GeoBand {
 pub(super) struct Geo {
     revision: u8,
     source: u8,
+    /// `fwrt->geo_num_profiles`: valid profiles (3..=8).
+    count: u8,
     profiles: [[GeoBand; 4]; 8],
 }
 impl Geo {
+    pub fn count(&self) -> u8 {
+        self.count
+    }
     pub fn acpi(value: &Value) -> Result<Self, &'static str> {
         let revision = revision(value)?;
         let (bands, capacity, header) = match revision {
@@ -162,6 +256,7 @@ impl Geo {
         let mut geo = Self {
             revision,
             source: 1,
+            count: profiles as u8,
             profiles: [[GeoBand::default(); 4]; 8],
         };
         for (profile, out) in geo.profiles[..profiles].iter_mut().enumerate() {
@@ -192,6 +287,7 @@ impl Geo {
         let mut geo = Self {
             revision: bytes[0],
             source: 2,
+            count: bytes[1],
             profiles: [[GeoBand::default(); 4]; 8],
         };
         for (profile, out) in geo.profiles[..usize::from(bytes[1])].iter_mut().enumerate() {
@@ -206,26 +302,35 @@ impl Geo {
         }
         Ok(geo)
     }
+    /// `iwl_sar_geo_fill_table` into `iwl_geo_tx_power_profiles_cmd_v1..v6`.
+    /// Layout versions1/2 are MVM's pre-v3 choice (API55 selects v2).
     pub fn command(&self, version: u8) -> Result<Vec<u8>, &'static str> {
-        let count = match version {
-            5 => 3,
-            6 => 4,
-            _ => return Err("unsupported Intel MLD PER_CHAIN_LIMIT_OFFSET version"),
+        let (profiles, count, trailer) = match version {
+            1 => (3, 2, false),
+            2 => (3, 2, true),
+            3 => (3, 3, true),
+            4 => (8, 2, true),
+            5 => (8, 3, true),
+            6 => (8, 4, true),
+            _ => return Err("unsupported Intel PER_CHAIN_LIMIT_OFFSET version"),
         };
-        let mut body = alloc::vec![0;4+8*count*4+4];
+        let mut body = alloc::vec![0; 4 + profiles * count * 4 + if trailer { 4 } else { 0 }];
         // ops0 = IWL_PER_CHAIN_OFFSET_SET_TABLES
-        for (profile, values) in self.profiles.iter().enumerate() {
+        for (profile, values) in self.profiles[..profiles].iter().enumerate() {
             for (band, value) in values[..count].iter().enumerate() {
                 let at = 4 + (profile * count + band) * 4;
                 body[at..at + 2].copy_from_slice(&u16::from(value.maximum).to_le_bytes());
                 body[at + 2..at + 4].copy_from_slice(&value.chains);
             }
         }
-        let at = body.len() - 4;
-        if version == 5 {
-            body[at..].copy_from_slice(&u32::from(self.revision == 1).to_le_bytes());
-        } else {
-            body[at..].copy_from_slice(&[self.source, self.revision, 0, 0]);
+        if trailer {
+            let at = body.len() - 4;
+            if version < 6 {
+                // Only South Korea (table revision1) sets table_revision.
+                body[at..].copy_from_slice(&u32::from(self.revision == 1).to_le_bytes());
+            } else {
+                body[at..].copy_from_slice(&[self.source, self.revision, 0, 0]);
+            }
         }
         Ok(body)
     }
@@ -282,15 +387,23 @@ impl Ppag {
         }
         Ok(ppag)
     }
+    /// `iwl_uefi_get_ppag_table`: a variable of at least the revision5
+    /// size must be revision5; otherwise at least the revision4 size and
+    /// revision1..=4. Linux checks only the minimum size.
     pub fn uefi(bytes: &[u8]) -> Result<Self, &'static str> {
-        let bands = match bytes.first() {
-            Some(4) => 11,
-            Some(5) => 12,
-            _ => return Err("unsupported Intel UEFI PPAG revision"),
-        };
-        if bytes.len() != 5 + 2 * bands {
+        let bands = if bytes.len() >= 5 + 2 * 12 {
+            if bytes[0] != 5 {
+                return Err("unsupported Intel UEFI PPAG revision");
+            }
+            12
+        } else if bytes.len() >= 5 + 2 * 11 {
+            if !(1..=4).contains(&bytes[0]) {
+                return Err("unsupported Intel UEFI PPAG revision");
+            }
+            11
+        } else {
             return Err("Intel UEFI PPAG extent mismatch");
-        }
+        };
         let mut ppag = Self {
             revision: bytes[0],
             source: 2,
@@ -304,6 +417,53 @@ impl Ppag {
             out[..bands].copy_from_slice(&bytes[5 + chain * bands..5 + (chain + 1) * bands]);
         }
         Ok(ppag)
+    }
+    /// `iwl_mvm_fill_ppag_table` for the MVM op-mode: v1 (only with non-zero
+    /// modes and in-range gains; China mode needs capability112), v5, v7.
+    /// Other versions are not sent, as Linux treats them as unsupported.
+    pub fn command_mvm(&self, version: u8, china: bool) -> Option<Vec<u8>> {
+        match version {
+            1 => {
+                if self.flags == 0 {
+                    return None;
+                }
+                let mut flags = self.flags & 3;
+                if !china {
+                    flags &= 1;
+                }
+                let mut body = alloc::vec![0; 16];
+                body[..4].copy_from_slice(&flags.to_le_bytes());
+                for (chain, gain) in self.gain.iter().enumerate() {
+                    for (band, value) in gain[..5].iter().enumerate() {
+                        let signed = *value as i8;
+                        let (low, high) = if band == 0 { (-16, 24) } else { (-16, 40) };
+                        if !(low..=high).contains(&signed) {
+                            return None;
+                        }
+                        body[4 + chain * 5 + band] = *value;
+                    }
+                }
+                Some(body)
+            }
+            5 => {
+                let mut body = alloc::vec![0; 28];
+                body[..4].copy_from_slice(&(self.flags & 0x27).to_le_bytes());
+                for (chain, gain) in self.gain.iter().enumerate() {
+                    body[4 + chain * 11..15 + chain * 11].copy_from_slice(&gain[..11]);
+                }
+                Some(body)
+            }
+            7 => {
+                let mut body = alloc::vec![0; 32];
+                body[..4].copy_from_slice(&[self.source, self.revision, 0, 0]);
+                body[4..8].copy_from_slice(&self.flags.to_le_bytes());
+                for (chain, gain) in self.gain.iter().enumerate() {
+                    body[8 + chain * 11..19 + chain * 11].copy_from_slice(&gain[..11]);
+                }
+                Some(body)
+            }
+            _ => None,
+        }
     }
     fn flags(revision: u8, flags: u32) -> u32 {
         match revision {
@@ -400,10 +560,12 @@ pub(super) struct Inputs {
     pub geo: Option<Geo>,
     pub ppag: Option<Ppag>,
     pub ppag_approved: bool,
-    /// EWRD profiles are not selected by MLD's default A/B profile1.
-    pub ewrd: Option<Value>,
+    /// EWRD profiles2..=4 are not selected by Linux's default A/B profile1.
+    pub ewrd: Option<Vec<Sar>>,
     /// WRDS, EWRD, WGDS, PPAG retrieval/decoding facts respectively.
     pub status: [InputStatus; 4],
+    /// The remaining `fw/{acpi,uefi}.c` tables (`bios.rs`).
+    pub extra: super::bios::Extra,
 }
 impl Inputs {
     pub fn decoded(
@@ -429,11 +591,7 @@ impl Inputs {
         let (sar, wrds) = parse(wrds, Sar::acpi);
         let (geo, wgds) = parse(wgds, Geo::acpi);
         let (ppag, ppag_status) = parse(ppag, Ppag::acpi);
-        let (ewrd, ewrd_status) = match ewrd {
-            Ok(Some(value)) => (Some(value), InputStatus::Present),
-            Ok(None) => (None, InputStatus::Absent),
-            Err(error) => (None, error),
-        };
+        let (ewrd, ewrd_status) = parse(ewrd, Sar::ewrd_acpi);
         Self {
             sar,
             geo,
@@ -441,6 +599,7 @@ impl Inputs {
             ppag_approved,
             ewrd,
             status: [wrds, ewrd_status, wgds, ppag_status],
+            extra: Default::default(),
         }
     }
     pub fn unavailable(error: InputStatus) -> Self {

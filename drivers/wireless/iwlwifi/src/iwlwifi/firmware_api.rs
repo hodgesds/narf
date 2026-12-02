@@ -123,3 +123,47 @@ impl<'a> FirmwareApi<'a> {
             .map_or(default, |entry| entry[usize::from(source) + 1])
     }
 }
+
+/// Firmware TLV facts retained for BIOS/platform commands: the complete
+/// capability and API-change maps and `fw->ucode_ver` (image header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformFacts {
+    capabilities: [u32; 8],
+    api_changes: [u32; 8],
+    pub ucode_version: u32,
+}
+impl PlatformFacts {
+    pub fn new(api: &FirmwareApi<'_>, ucode_version: u32) -> Self {
+        Self {
+            capabilities: api.capabilities,
+            api_changes: api.api_changes,
+            ucode_version,
+        }
+    }
+    /// Explicit facts for RAM fixtures.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub fn with(capabilities: &[usize], api_changes: &[usize], ucode_version: u32) -> Self {
+        let mut facts = Self {
+            ucode_version,
+            ..Self::default()
+        };
+        for bit in capabilities {
+            facts.capabilities[bit / 32] |= 1 << (bit % 32);
+        }
+        for bit in api_changes {
+            facts.api_changes[bit / 32] |= 1 << (bit % 32);
+        }
+        facts
+    }
+    fn bit(words: &[u32; 8], bit: usize) -> bool {
+        words
+            .get(bit / 32)
+            .is_some_and(|word| word & (1 << (bit % 32)) != 0)
+    }
+    pub fn capa(&self, bit: usize) -> bool {
+        Self::bit(&self.capabilities, bit)
+    }
+    pub fn api(&self, bit: usize) -> bool {
+        Self::bit(&self.api_changes, bit)
+    }
+}

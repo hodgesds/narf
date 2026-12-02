@@ -97,6 +97,10 @@ mod context_v1;
 pub mod csum;
 pub mod data_queue;
 #[cfg(feature = "builtin")]
+mod bios;
+#[cfg(feature = "builtin")]
+mod bios_cmd;
+#[cfg(feature = "builtin")]
 pub mod device;
 pub mod firmware_api;
 mod firmware_identity;

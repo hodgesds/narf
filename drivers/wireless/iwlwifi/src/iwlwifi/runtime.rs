@@ -670,6 +670,8 @@ pub struct Hardware {
     mld_link: Option<alloc::sync::Arc<super::sc_mlo::Binding>>,
     eht_source: Option<super::sc_eht::Source>,
     bios_versions: Vec<u8>,
+    /// Capability/API maps and ucode version for BIOS platform commands.
+    platform_facts: super::firmware_api::PlatformFacts,
     platform_power: platform_power::State,
     shared_memory: smem::State,
     armed: bool,
@@ -814,6 +816,10 @@ impl Hardware {
             mld_link: None,
             eht_source: None,
             bios_versions: parsed.api.bios_commands.unwrap_or(&[]).to_vec(),
+            platform_facts: super::firmware_api::PlatformFacts::new(
+                &parsed.api,
+                parsed.header.version,
+            ),
             platform_power: platform_power::State::default(),
             shared_memory: smem::State::new(parsed),
             armed: false,

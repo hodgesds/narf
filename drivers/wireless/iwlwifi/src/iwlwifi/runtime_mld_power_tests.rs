@@ -55,6 +55,10 @@ impl Transport {
                 0,
             ],
         );
+        // AX210 runs Linux's mvm op-mode: PPAG needs capability52 and
+        // geographic SAR needs iwl_sar_geo_support (ucode serial >= 38).
+        hw.platform_facts =
+            super::super::super::firmware_api::PlatformFacts::with(&[52], &[], 0x4d);
         Self {
             hw: Some(hw),
             firmware,

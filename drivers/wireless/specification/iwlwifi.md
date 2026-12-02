@@ -2952,9 +2952,8 @@ another failed lookup cannot default-clear an already programmed limit.
 revision records. Malformed or duplicate records, including duplicate
 empty tables, fail parsing. `bios_revision` distinguishes ACPI and UEFI
 revision support and uses Linux's caller-provided fallback when no matching
-record exists. UEFI WRDS/WGDS/PPAG payload decoders describe already
-verified values; they do not provide UEFI variable acquisition or verify a
-variable. The current native acquisition path uses the actual AML facade.
+record exists. Table acquisition, including the UEFI variables and the
+remaining BIOS commands, is §3.100.
 
 The initial station scalar intersects current host/MCC power with the
 applicable legacy AP Country/Power Constraint and Cisco DTPC bound, and
@@ -2968,8 +2967,8 @@ the possible higher value before command publication, and a decrease
 becomes visible only after its native receipt and current-authority proof.
 
 Ten native BIOS source/receipt/cancellation and complete Sc AP-power
-conversations cover this owner. No additional chip-specific station ABI,
-physical RF measurement or UEFI provider follows from these tests.
+conversations cover this owner. No additional chip-specific station ABI or
+physical RF measurement follows from these tests.
 
 
 ### 3.48 Native Sc negotiated PMF and SAE-EXT-KEY
@@ -5470,6 +5469,54 @@ Linux mvm/power.c `iwl_mvm_beacon_filter_set_cqm_params`, mvm/rx.c
   Pre-v15 legacy statistics layouts (not used by the claimed firmware).
   mvm's synchronous wait for the clear-statistics notifications. BT-coex
   RSSI events from the same iterator (lane plat, B20).
+
+### 3.100 BIOS platform tables: ACPI/UEFI acquisition and commands
+
+Linux `fw/regulatory.c`, `fw/acpi.c`, `fw/uefi.c`, `mvm/fw.c` and
+`mld/regulatory.c`. `bios::acquire` (`bios.rs`) reads every table in the
+op-mode's Linux order: `iwl_mld_get_bios_tables` for Bz/Sc (`mld/`),
+`iwl_mvm_get_bios_tables` plus `ops.c`'s SGOM/STEP for AX200/AX201/AX210
+(`mvm/`), then the per-command reads (DSM, WBEM, TAS, WRDD, SPLC) and the
+transport reads (ECKV, DSBR for integrated Bz+, STEP for AX210+).
+
+Sources. ACPI objects (WRDS, EWRD, WGDS, PPAG, WTAS, WRDD, SPLC, ECKV, WBEM,
+DSBR, GLAI, WPFC) and the Intel Wi-Fi `_DSM` run through
+`narf_power::pci_firmware::PciMetadata` (`object`, `dsm`; power §3.3a) at the
+exact endpoint. UEFI variables (`UefiCnvWlan*`/`UefiCnvCommon*`, the
+`CnvUefiWlanUATS/UNEB` maps, `WPFC`) come from `narf_efi::runtime::
+get_variable` under the Wi-Fi or Wi-Fi/BT vendor GUIDs. `GET_BIOS_TABLE`
+order holds: UEFI first only when ACPI GLAI reports a locked table status
+(1..2), ACPI otherwise or on UEFI failure. Revision/extent validation is
+Linux's per table, including the UEFI PPAG minimum-size classes, EWRD
+profile count < 4, WGDS 3..8 profiles, WTAS revisions (ACPI 0..2, UEFI
+1..2) and <= 16 blocked MCCs, DSM (ACPI function-0 bitmap with u8/u32
+sizes, function 5 skipped; UEFI revision 4), WRDD China only, WBEM masked
+to bits 0..1, and ACPI SPLC's literal Linux check (`value ==
+ACPI_TYPE_INTEGER`). SGOM requires WGDS and clears group nibbles beyond the
+valid profile count. The DMI PPAG and TAS allowlists use SMBIOS vendors.
+
+Commands, in Linux order. LARI (after SoC configuration): MLD
+LARI_CONFIG_CHANGE v12..v15 with raw-DSM handling and BIOS headers; MVM
+LARI_CONFIG_EXTENSION then LARI_CONFIG_CHANGE (v1/v6/v8/v12 extents, the
+Indonesia/SRD/China-2022 bitmap and per-version masks). Then PPAG (MLD
+v7/v8 with TLV73 BIOS-revision check; MVM v1/v5/v7 behind capability 52,
+v1 needing non-zero modes, in-range gains and capability 112 for China),
+REDUCE_TX_POWER profile 1/1 (MLD v10/v11; MVM v3/v4/v5/v8/v9/v10 chosen as
+`iwl_mvm_sar_select_profile` does), PER_CHAIN_LIMIT_OFFSET (MLD v5/v6; MVM
+v1..v5 behind `iwl_sar_geo_support`), SAR_OFFSET_MAPPING_TABLE (MVM v2),
+TAS_CONFIG (MVM v2..v5, MLD v5; US/Canada added to the block list off the
+DMI list) and MCC_ALLOWED_AP_TYPE (MVM v1 on AX210+, MLD v1/v2). All-zero
+LARI and unknown versions are not sent. Gen3 publishes them through the
+§3.47 owner before the first emission (not at `config_fw` time); PPAG/SAR/geo
+keep their empty-ACK requirement, the others accept any ACK as Linux does.
+
+Not covered here: Gen2 publication (§3.101); ECKV/DSBR/STEP in the boot
+context scratch and the MVM POWER_TABLE 32 kHz bit; WRDD as a regulatory
+hint; WPFC in PHY_CONFIGURATION; UEFI OEM PNVM and reduced-power images;
+puncturing applied to channel admission; profile selection beyond 1/1; the
+module build, which has no KABI for ACPI objects, `_DSM` or GetVariable.
+Tests are RAM BIOS scripts only (`drivers/wireless/iwlwifi/bios`).
+
 
 ## 4. References
 

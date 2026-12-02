@@ -362,6 +362,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         mld_link: None,
         eht_source: None,
         bios_versions: Vec::new(),
+        platform_facts: Default::default(),
         platform_power: platform_power::State::default(),
         shared_memory: smem::State::default(),
         armed: false,

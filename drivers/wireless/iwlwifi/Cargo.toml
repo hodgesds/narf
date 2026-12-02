@@ -42,7 +42,7 @@ default = ["builtin"]
 # Built-in: pull the real kernel crates. The driver body only compiles here.
 builtin = [
     "dep:narf-aml", "dep:narf-bus", "dep:narf-capabilities",
-    "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers",
+    "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers", "dep:narf-efi",
     "dep:narf-drivers-wireless-core", "dep:narf-firmware",
     "dep:narf-firmware-smbios", "dep:narf-interrupts", "dep:narf-io",
     "dep:narf-ipc", "dep:narf-lib", "dep:narf-memory", "dep:narf-net",
@@ -81,6 +81,7 @@ narf-crypto       = { path = "../../../crypto", optional = true, default-feature
 narf-drivers      = { path = "../..", optional = true }
 narf-drivers-wireless-core = { path = "../core", optional = true }
 narf-firmware     = { path = "../../../firmware", optional = true }
+narf-efi          = { path = "../../../efi", optional = true }
 narf-firmware-smbios = { path = "../../../firmware/smbios", optional = true }
 narf-interrupts   = { path = "../../../interrupts", optional = true }
 narf-io           = { path = "../../../io", optional = true }

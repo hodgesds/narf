@@ -1,7 +1,7 @@
 //! Optional BIOS power preparation for the current native MLD firmware owner.
 //! Every command uses the ordinary correlated RFH/TFH path. Once publishing
 //! begins, cancellation/errors require reset; a new read cannot erase limits.
-use super::super::mld_power::{Inputs, Ppag};
+use super::super::mld_power::Inputs;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,10 +49,11 @@ impl Hardware {
             // Native BIOS/receipt tests supply their real fixture snapshot.
             Inputs::unavailable(super::super::mld_power::InputStatus::Unavailable)
         } else {
-            super::super::mld_platform::read(self.device, &self.cap)
+            super::super::mld_platform::read_for(self.device, &self.cap, self.bios_profile())
         };
         #[cfg(not(any(test, feature = "kernel-test")))]
-        let input = super::super::mld_platform::read(self.device, &self.cap);
+        let input =
+            super::super::mld_platform::read_for(self.device, &self.cap, self.bios_profile());
         self.prepare_platform_power_using(input).await
     }
 
@@ -62,6 +63,53 @@ impl Hardware {
             ..Default::default()
         };
         api.bios_revision(source, group, command, default)
+    }
+    /// Linux's op-mode for this device: `mld/` drives Bz and later
+    /// (`iwl_drv_is_wifi7_supported`), `mvm/` drives AX200/AX201/AX210.
+    pub(in crate::iwlwifi) fn bios_mld(&self) -> bool {
+        self.format == rx_rfh::CompletionFormat::Bz
+    }
+    /// The Linux reader branches for this device.
+    pub(in crate::iwlwifi) fn bios_profile(&self) -> super::super::bios::Profile {
+        // SOC_CONFIG_CMD_FLAGS_DISCRETE is the inverse of `integrated`.
+        let integrated = self
+            .runtime_configuration()
+            .is_ok_and(|runtime| runtime.soc[0] & 1 == 0);
+        super::super::bios::Profile {
+            mld: self.bios_mld(),
+            ax210: self.format != rx_rfh::CompletionFormat::Qu,
+            bz: self.bios_mld(),
+            integrated,
+            geo_support: super::super::bios::geo_support(self.platform_facts.ucode_version),
+            dmi: Default::default(),
+        }
+    }
+    /// The radio's `CSR_HW_RFID_TYPE` (RF-ID register 0x9c, bits12..23).
+    fn rf_type(&mut self) -> u32 {
+        (self.mmio.read(0x9c) >> 12) & 0xfff
+    }
+    /// Build the BIOS command sequence in Linux order: LARI (sent after
+    /// SoC configuration), then PPAG, SAR, geographic SAR, SGOM, TAS and
+    /// the AP-type table.
+    pub(in crate::iwlwifi) fn bios_commands(
+        &mut self,
+        input: &Inputs,
+        mld: bool,
+    ) -> Result<Vec<super::super::bios_cmd::Command>, &'static str> {
+        let rf_type = self.rf_type();
+        let version = |id: (u8, u8)| self.command_version(id.0, id.1);
+        let bios_revision =
+            |source: u8, id: (u8, u8), default: u8| self.bios_revision(source, id.0, id.1, default);
+        let cx = super::super::bios_cmd::Context {
+            facts: self.platform_facts,
+            version: &version,
+            bios_revision: &bios_revision,
+            rf_type,
+            ax210: self.format != rx_rfh::CompletionFormat::Qu,
+        };
+        let mut commands = super::super::bios_cmd::lari(input, &cx, mld);
+        commands.extend(super::super::bios_cmd::power(input, &cx, mld)?);
+        Ok(commands)
     }
     pub(in crate::iwlwifi) async fn prepare_platform_power_using(
         &mut self,
@@ -73,42 +121,21 @@ impl Hardware {
         if self.format == rx_rfh::CompletionFormat::Qu {
             return Err("MLD platform owner on the signed Gen2 profile");
         }
-        let mut commands: Vec<(u8, u8, Vec<u8>)> = Vec::new();
-        // Linux mld/fw.c applies optional PPAG before SAR and geographic SAR.
-        if input.ppag_approved {
-            let ppag = input.ppag.clone().unwrap_or_else(Ppag::disabled);
-            let version = self.version(4, 7).ok_or("missing MLD PPAG command ABI")?.0;
-            let maximum = if version == 5 {
-                u8::MAX
-            } else {
-                self.bios_revision(ppag.source(), 4, 7, if version == 7 { 4 } else { 5 })
-            };
-            if let Some(body) = ppag.command(version, maximum)? {
-                commands.push((4, 7, body));
-            }
-        }
-        if let Some(sar) = &input.sar {
-            let version = self
-                .version(1, 0x9f)
-                .ok_or("missing MLD TX-power command ABI")?
-                .0;
-            if let Some(body) = sar.command(version)? {
-                commands.push((1, 0x9f, body));
-                if let Some(geo) = &input.geo {
-                    let version = self
-                        .version(4, 5)
-                        .ok_or("missing MLD geographic SAR command ABI")?
-                        .0;
-                    commands.push((4, 5, geo.command(version)?));
-                }
-            }
-        }
+        let mld = self.bios_mld();
+        let commands = self.bios_commands(&input, mld)?;
         self.source_fence()?.invoke(|| Ok(()))?;
         self.platform_power.inputs = Some(input);
         self.platform_power.phase = Phase::Publishing;
-        for (group, command, body) in commands {
+        for super::super::bios_cmd::Command {
+            id: (group, command),
+            body,
+        } in commands
+        {
+            // The PPAG/SAR/geo receipts are retained as empty ACKs; Linux
+            // ignores the LARI/SGOM/TAS/AP-type response contents.
+            let strict = matches!((group, command), (4, 7) | (1, 0x9f) | (4, 5));
             let receipt = match self.command(group, command, &body).await {
-                Ok(receipt) if receipt.payload.is_empty() => receipt,
+                Ok(receipt) if !strict || receipt.payload.is_empty() => receipt,
                 Ok(_) => {
                     self.platform_power.phase = Phase::Failed;
                     self.fail();
