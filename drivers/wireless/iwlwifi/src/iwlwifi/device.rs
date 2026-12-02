@@ -146,6 +146,9 @@ struct StepOutcome {
     control: Vec<super::external_sme::ControlRx>,
     radio: Vec<scheduled::Publication>,
     ap: Vec<ap::Publication>,
+    /// Declined management frames for cfg80211_rx_mgmt
+    /// (station_frames_device.rs).
+    management: Vec<super::station_frames::Received>,
 }
 
 #[derive(Clone)]
@@ -1004,6 +1007,7 @@ impl Device {
         for publication in self.client_publications() {
             publication.publish();
         }
+        self.deliver_management_rx(outcome.management);
         for rx in outcome.control {
             // cfg80211_rx_control_port; mac80211 frees the frame when the
             // owner is gone.
@@ -1139,6 +1143,7 @@ impl Device {
                 }
             }
         } else if let Some(connection) = connection {
+            connection.collect_management_rx();
             for _ in 0..receive_budget {
                 let Some(packet) = hardware.notifications.pop_front() else {
                     break;
@@ -1166,6 +1171,7 @@ impl Device {
                     output.push((rx.ethernet, narf_net::RxMeta::default()));
                 }
             }
+            outcome.management = connection.take_management_rx();
             // link.c iwl_mld_handle_missed_beacon_notif ->
             // ieee80211_cqm_beacon_loss_notify (as set_link_locked emits
             // its nl80211 event under the owner lock).
@@ -2171,6 +2177,21 @@ impl WirelessNetIface for Device {
     fn async_p2p_netdev_management_tx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
+    // Station FRAME / REGISTER_FRAME / FRAME_WAIT_CANCEL
+    // (station_frames_device.rs).
+    fn async_radio_management_tx_control(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    fn mgmt_rx_stypes(&self) -> u16 {
+        self.station_rx_stypes()
+    }
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    /// `ieee80211_cancel_roc`: no station frame waits off-channel.
+    fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
+        Err(2)
+    }
     fn async_p2p_netdev_management_rx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
@@ -2180,6 +2201,9 @@ impl WirelessNetIface for Device {
         cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
+        if self.current_iftype() == 2 {
+            return self.station_frame(authority, request).await;
+        }
         if self.current_iftype() == 8 {
             return self.client_frame(authority, cookie, request).await;
         }
@@ -3342,6 +3366,8 @@ mod monitor;
 pub(in crate::iwlwifi) mod p2p;
 #[path = "sc_scheduled.rs"]
 mod scheduled;
+#[path = "station_frames_device.rs"]
+mod station_frames_device;
 #[path = "device_mlme.rs"]
 mod userspace_mlme;
 #[path = "mld_wowlan_device.rs"]

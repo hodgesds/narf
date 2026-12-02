@@ -71,6 +71,10 @@ pub(super) struct Prepared {
     /// The association's TDLS peers (mvm_tdls.rs).
     #[cfg(feature = "builtin")]
     pub(super) tdls: Option<alloc::boxed::Box<super::tdls_station::Peers>>,
+    /// Declined management frames for cfg80211_rx_mgmt
+    /// (mvm_station_frames.rs).
+    #[cfg(feature = "builtin")]
+    pub(super) management_rx: Option<alloc::boxed::Box<super::super::station_frames::Inbox>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -365,6 +369,8 @@ impl Owner {
             ),
             #[cfg(feature = "builtin")]
             tdls: None,
+            #[cfg(feature = "builtin")]
+            management_rx: Some(alloc::boxed::Box::default()),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -917,6 +923,12 @@ impl Owner {
                     }
                 }
             }
+            // cfg80211_rx_mgmt: another transmitter (mvm_station_frames.rs).
+            #[cfg(feature = "builtin")]
+            if self.station_foreign_management_rx(&mpdu, local, status.bssid, status.channel) {
+                self.clear_data_queue(receive_queue, true);
+                continue;
+            }
             if mpdu.channel != status.channel || f.len() < 24 || f[10..16] != status.bssid {
                 self.clear_data_queue(receive_queue, true);
                 continue;
@@ -925,6 +937,12 @@ impl Owner {
             if self.channel_switch_action(&mpdu, local, &domain)?
                 || self.receive_phy_action(&mpdu, local, status.bssid)
             {
+                self.clear_data_queue(receive_queue, true);
+                continue;
+            }
+            // rx.c ieee80211_rx_h_userspace_mgmt (mvm_station_frames.rs).
+            #[cfg(feature = "builtin")]
+            if self.station_management_rx(&mpdu, local, status.bssid) {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }

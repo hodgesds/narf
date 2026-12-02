@@ -150,6 +150,8 @@ pub struct Connection {
     stats: Option<Box<super::station_stats::Counters>>,
     /// TDLS firmware peers (connection_tdls.rs).
     tdls: Option<Box<super::tdls::Links>>,
+    /// Declined management frames for cfg80211_rx_mgmt (connection_frames.rs).
+    management_rx: Option<Box<super::station_frames::Inbox>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -317,6 +319,7 @@ impl Connection {
             leave: Some((0xa0, 3)),
             stats: None,
             tdls: None,
+            management_rx: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -985,6 +988,7 @@ impl Connection {
             leave: Some((0xa0, 3)),
             stats,
             tdls: None,
+            management_rx: None,
         });
         Ok(boxed_in_own_frame(|| Prepared {
             this,
@@ -2258,6 +2262,10 @@ impl Connection {
                         self.low_latency_rx(frame);
                     }
                 }
+                // cfg80211_rx_mgmt: another transmitter (connection_frames.rs).
+                if self.queue_foreign_management_rx(&mpdu, local, peer) {
+                    return Ok(output);
+                }
                 if frame.len() >= 24
                     && frame[0] == 0xd0
                     && frame[1] & 0x87 == 0
@@ -2294,7 +2302,12 @@ impl Connection {
                             self.pmf_negotiated && body.len() == 4 && body[..2] == [8, 0];
                         if (block_ack || sa_query) && self.actions.len() < 16 {
                             self.actions.push_back(body.to_vec());
+                        } else if !block_ack && !sa_query {
+                            // rx.c ieee80211_rx_h_userspace_mgmt.
+                            self.queue_management_rx(&mpdu, body);
                         }
+                    } else {
+                        self.queue_unprotected_management_rx(&mpdu);
                     }
                     return Ok(output);
                 }
@@ -4500,6 +4513,8 @@ mod external;
 #[cfg(feature = "builtin")]
 #[path = "connection_ftm.rs"]
 mod ftm_view;
+#[path = "connection_frames.rs"]
+mod management_frames;
 #[path = "connection_ml_reconf.rs"]
 mod ml_reconf;
 #[path = "connection_mlo_coex.rs"]

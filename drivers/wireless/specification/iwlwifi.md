@@ -8053,6 +8053,62 @@ trigger timers. Trigger collection is §3.186. Tests (unexecuted):
 `smoke_iwl_debug_ini_dram_monitor`, `smoke_iwl_debug_ini_config_sets`
 (`drivers/wireless/iwlwifi/fw_dump`).
 
+### 3.153 Station management frame registration and TX (B18 prerequisite; Gen2 and Gen3 station netdevs, implementation, validation pending)
+
+Linux: net/wireless/mlme.c (`cfg80211_mlme_register_mgmt`,
+`cfg80211_rx_mgmt_ext`, `cfg80211_mlme_mgmt_tx`), net/mac80211/offchannel.c
+(`ieee80211_mgmt_tx`, `ieee80211_mgmt_tx_cancel_wait`), net/mac80211/rx.c
+(`ieee80211_rx_h_action`, `ieee80211_drop_unencrypted_mgmt`,
+`ieee80211_rx_h_userspace_mgmt`), net/mac80211/main.c
+(`ieee80211_default_mgmt_stypes`), mvm/mac80211.c `iwl_mvm_mac_tx` (no
+station and not off-channel: through the AP station), mld/tx.c
+`iwl_mld_get_tx_queue_id` (a station frame without a station TXQ that is
+not off-channel is dropped).
+
+The managed (iftype 2) netdevs of both generations let nl80211 own
+REGISTER_FRAME (`mgmt_rx_stypes` = Action | Authentication | Probe Request,
+wireless spec §3.1) and opt into the native station FRAME
+(`async_radio_management_tx_control`). RX (`station_frames.rs`): an Action
+frame from the AP that no station handler consumes (mac80211's
+`ieee80211_rx_h_action` set: Block Ack, HT, SA Query Request, spectrum
+measurement / channel switch, (protected dual of) public ECSA, VHT
+operating mode / group ID, the station's Protected EHT actions) is handed
+to `nl80211::rx_mgmt` with its decrypted body, the header keeping the
+Protected bit (an MLO AP's link addresses become MLD addresses); under PMF
+a robust frame must be protected (Gen3 `robust_unicast_body`, Gen2 station-0
+decryption and the management PN), a non-robust one may be clear. From
+another transmitter only Public, Self-Protected and Spectrum Management
+Action frames and Authentication frames (PASN) to us pass. Frames are
+collected in the receive pass (Gen3 `Connection`, Gen2 data owner) and
+delivered after the native locks are released. TX: `cfg80211_mlme_mgmt_tx`'s
+station checks run in nl80211; `ieee80211_mgmt_tx`'s routing without a
+remain-on-channel follows (unassociated: -EINVAL without a channel, -EBUSY
+with one; a channel other than an operating link's: -EBUSY; MLO to a peer
+other than the AP MLD: -EBUSY); the frame then goes out on the AP station's
+management queue with the driver's sequence number, the Protected bit for a
+robust frame under PMF with a pairwise key, the management rate (lowest
+basic OFDM rate for NO_CCK at 2.4 GHz), and MLD-to-link address projection
+to the AP MLD; on mld (Bz/Sc) a frame to a non-AP peer reports no ACK
+unsent, on mvm (AX210, AX200/AX201) it goes through the AP. Gen3 runs it as
+ordered control work (waiting for the slot), Gen2 as an owner operation in
+`DataPrepared`; FRAME_TX_STATUS carries the firmware's ACK and the cookie.
+FRAME_WAIT_CANCEL is accepted and answers -ENOENT (no frame waits
+off-channel).
+
+Not covered: off-channel FRAME (no station remain-on-channel: HOT_SPOT_CMD /
+ROC_CMD with an AUX station), so WIPHY_FLAG_OFFCHAN_TX and DURATION stay
+unadvertised; returning an unclaimed Action frame with the 0x80 category bit
+(`ieee80211_rx_h_action_return`); frames from non-AP transmitters on an MLO
+link; Probe Request delivery (registered, never passed by the station MAC
+filter, as on Linux mvm); `iwlwifi.ko`. Tests (unexecuted):
+`wireless/mgmt_rx` `smoke_nl80211_mgmt_register_rules`,
+`smoke_nl80211_mgmt_release_and_purge`, `smoke_nl80211_mgmt_send_layout`,
+`smoke_nl80211_station_frame_checks`; `drivers/wireless/iwlwifi/frames`
+`smoke_iwl_station_frames_rx_classification`,
+`smoke_iwl_station_frames_tx_route`,
+`smoke_iwl_station_frames_tx_frame_and_rate`,
+`smoke_iwl_station_management_rx_collection`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

@@ -86,6 +86,7 @@ fn connection() -> Connection {
         leave: Some((0xa0, 3)),
         stats: None,
         tdls: None,
+        management_rx: None,
     }
 }
 

@@ -195,6 +195,8 @@ enum Operation {
     MlmeAuth(Box<mlme::Auth>),
     MlmeAssoc(Box<mlme::Assoc>),
     MlmeRelease(Option<u16>),
+    /// `ieee80211_mgmt_tx` (mvm_station_frames_device.rs).
+    Frame(Arc<narf_wireless::MgmtTxRequest>),
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -214,6 +216,8 @@ enum Outcome {
     Wowlan(super::mvm_boot::WowlanResumed),
     /// The TOF_RANGE_REQ_CMD result (an errno for cfg80211).
     Ftm(Result<(), i32>),
+    /// A userspace frame's ACK status, or the errno refusing it.
+    Frame(Result<bool, i32>),
 }
 struct Completion {
     result: Option<Result<Outcome, &'static str>>,
@@ -726,8 +730,10 @@ impl Device {
                     | Operation::QuerySharedMemory
                     | Operation::StartScheduled(_)
             ) && phase != Phase::Configured)
-                || (matches!(operation, Operation::Maintain | Operation::Transmit)
-                    && phase != Phase::DataPrepared)
+                || (matches!(
+                    operation,
+                    Operation::Maintain | Operation::Transmit | Operation::Frame(_)
+                ) && phase != Phase::DataPrepared)
                 || (matches!(
                     operation,
                     Operation::Thermal | Operation::Ftm(_) | Operation::FtmAbort(_)
@@ -779,7 +785,10 @@ impl Device {
             operation,
             Operation::Join(_) | Operation::MlmeAuth(_) | Operation::MlmeAssoc(_)
         );
-        let qualification = if matches!(operation, Operation::Maintain | Operation::Transmit) {
+        let qualification = if matches!(
+            operation,
+            Operation::Maintain | Operation::Transmit | Operation::Frame(_)
+        ) {
             self.fence.lock().clone()
         } else {
             None
@@ -1217,6 +1226,11 @@ impl Device {
                 owner.ftm_range_abort(command).await;
                 Ok(Outcome::Done)
             }
+            Operation::Frame(request) => crate::future_heap::build(|| {
+                owner.station_management(&request, || (self.environment.policy)())
+            })
+            .await
+            .map(Outcome::Frame),
             operation @ (Operation::MlmeAuth(_)
             | Operation::MlmeAssoc(_)
             | Operation::MlmeRelease(_)) => {
@@ -1624,9 +1638,15 @@ impl Device {
             .owner
             .as_ref()
             .is_some_and(|owner| owner.thermal_pending());
+        let management = state
+            .owner
+            .as_mut()
+            .map_or_else(Vec::new, |owner| owner.station_take_management_rx());
         match result {
             Ok((output, maintenance, transmit, control)) => {
                 drop(state);
+                // cfg80211_rx_mgmt (mvm_station_frames_device.rs).
+                self.deliver_management_rx(management);
                 for rx in control {
                     // cfg80211_rx_control_port while the station is current.
                     if self.up.load(Ordering::Acquire) && rx.ethernet.len() >= 14 {
@@ -2369,6 +2389,21 @@ impl WirelessNetIface for Device {
     fn async_p2p_netdev_management_tx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
+    // Station FRAME / REGISTER_FRAME / FRAME_WAIT_CANCEL
+    // (mvm_station_frames_device.rs).
+    fn async_radio_management_tx_control(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    fn mgmt_rx_stypes(&self) -> u16 {
+        self.station_rx_stypes()
+    }
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    /// `ieee80211_cancel_roc`: no station frame waits off-channel.
+    fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
+        Err(2)
+    }
     fn async_p2p_netdev_management_rx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
@@ -2378,6 +2413,9 @@ impl WirelessNetIface for Device {
         cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
+        if self.current_iftype() == 2 {
+            return self.station_frame(authority, request).await;
+        }
         if self.current_iftype() == 8 {
             return self.client_frame(authority, cookie, request).await;
         }
@@ -2881,3 +2919,5 @@ mod p2p;
 
 #[path = "mvm_client_device.rs"]
 mod client_control;
+#[path = "mvm_station_frames_device.rs"]
+mod station_frames;

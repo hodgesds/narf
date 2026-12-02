@@ -95,6 +95,7 @@ mod bios_cmd;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bz_fixture;
 mod bz_profile;
+mod coex;
 pub mod connection;
 mod context_v1;
 mod csa;
@@ -112,6 +113,7 @@ pub mod frame_api;
 mod ftm_initiator;
 #[cfg(feature = "builtin")]
 mod ftm_responder;
+mod fw_dump;
 pub mod fw_loader;
 mod gen2_prepare;
 mod gen2_profile;
@@ -190,15 +192,15 @@ mod sc_mlo;
 mod sc_mlo_assoc;
 mod smps;
 mod twt;
-mod coex;
-mod fw_dump;
 mod debug_ini;
 pub use sc_mlo_assoc::MldLinkCandidate;
-mod sc_security;
-mod sc_ttlm_neg;
-mod sc_ml_reconf;
+#[cfg(feature = "builtin")]
+mod led;
 #[cfg(feature = "builtin")]
 mod mlo_requests;
+mod sc_ml_reconf;
+mod sc_security;
+mod sc_ttlm_neg;
 mod sc_tx_amsdu;
 pub mod scan_api;
 mod scan_features;
@@ -213,11 +215,10 @@ mod six_ghz_span;
 mod six_ghz_station;
 pub mod sta;
 pub mod station_api;
+mod station_frames;
 mod station_stats;
 mod tdls;
 mod thermal;
-#[cfg(feature = "builtin")]
-mod led;
 pub mod transport;
 pub mod tx;
 pub mod tx_gen2;
