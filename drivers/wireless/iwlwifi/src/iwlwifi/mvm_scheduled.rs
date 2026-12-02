@@ -327,7 +327,7 @@ impl Owner {
                             .iter_mut()
                             .find(|old| old.bssid == beacon.bssid)
                         {
-                            *old = beacon.clone();
+                            old.update(beacon.clone());
                         } else if self.beacons.len() < 256 {
                             self.beacons.push(beacon.clone());
                         }

@@ -58,6 +58,16 @@ impl Owner {
             device,
         )
         .ok()?;
+        // `sdata->u.mgd.powersave` at association.
+        station.set_user_ps(self.hardware.user_power_save());
+        // mlme.c ieee80211_assoc_success: `have_beacon` (and
+        // BSS_CHANGED_BEACON_INFO with `bss->beacon_rate`) when the scan
+        // already received a Beacon; otherwise the first one does it.
+        let rate_version = ps::rx_rate_version(&self.hardware);
+        let lprx = beacon
+            .beacon_rate
+            .zip(rate_version)
+            .is_some_and(|(rate, version)| ps::beacon_rate_lprx(rate, version));
         station.associate(
             ps::Bss {
                 ap: bssid,
@@ -68,8 +78,8 @@ impl Owner {
                 // U-APSD stays off under the default `uapsd_disable`.
                 queues: [ps::Queue::default(); 4],
             },
-            false,
-            false,
+            beacon.beacon_rate.is_some(),
+            lprx,
         );
         let legacy_stats_version = if self.hardware.version(2, 0xf).is_some() {
             None
@@ -102,7 +112,7 @@ impl Owner {
         }
         Some(Box::new(PowerSave {
             station,
-            rate_version: ps::rx_rate_version(&self.hardware),
+            rate_version,
             legacy_stats_version,
             cqm_event: None,
             smps,
@@ -163,6 +173,22 @@ impl Owner {
             }
         }
         self.hardware.set_user_power_save(enabled);
+    }
+
+    /// The joined station's power state: mac80211 `ieee80211_sta_set_state`
+    /// AUTHORIZED -> `ieee80211_recalc_ps` (MAC power) and mvm
+    /// `iwl_mvm_sta_state_assoc_to_authorized` (beacon filter), with the
+    /// RX chains `ieee80211_recalc_smps_chanctx` gave the channel context
+    /// at assignment. Linux sends these inside the association, so the
+    /// carrier comes up with no power-save command outstanding.
+    pub(super) async fn authorize_power_save(
+        &mut self,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<(), &'static str> {
+        if let Some((ps, port)) = self.power_save_owner() {
+            ps.station.set_authorized(port);
+        }
+        self.service_power_save(policy).await
     }
 
     /// The transport's per-step platform work: hardware-kill reporting and
@@ -440,6 +466,9 @@ impl Owner {
         &mut self,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
+        // phy-ctxt.c iwl_mvm_phy_send_rlc: RLC_CONFIG_CMD below v2 is not
+        // sent (and succeeds); the chains stay with the PHY context.
+        let rlc_v2 = self.hardware.version(5, 8).map(|v| v.0) == Some(2);
         let Some((owner, _)) = self.power_save_owner() else {
             return Ok(());
         };
@@ -454,6 +483,10 @@ impl Owner {
         else {
             return Ok(());
         };
+        if !rlc_v2 {
+            owner.rlc = info;
+            return Ok(());
+        }
         self.check_link_power(&policy()?)?;
         let body = super::super::smps::rlc_command(0, info);
         let receipt = self

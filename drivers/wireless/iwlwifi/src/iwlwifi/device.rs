@@ -2599,13 +2599,14 @@ impl WirelessNetIface for Device {
                             privacy: body[10] & 0x10 != 0,
                             capabilities: u16::from_le_bytes([body[10], body[11]]),
                             information_elements: body[12..].to_vec(),
+                            beacon_rate: (mpdu.frame[0] == 0x80).then_some(mpdu.rate_n_flags),
                         };
                         let stored = if let Some(old) = beacons.iter_mut().find(|old| {
                             old.bssid == bssid
                                 && old.band == channel.band
                                 && old.channel == channel.number
                         }) {
-                            *old = record;
+                            old.update(record);
                             true
                         } else if beacons.len() < 256 {
                             beacons.push(record);

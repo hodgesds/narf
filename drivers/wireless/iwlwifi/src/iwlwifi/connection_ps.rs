@@ -89,6 +89,17 @@ impl Connection {
         ) else {
             return;
         };
+        // `sdata->u.mgd.powersave` at association.
+        station.set_user_ps(hw.user_power_save());
+        // mlme.c ieee80211_assoc_success: `have_beacon` (and
+        // BSS_CHANGED_BEACON_INFO with `bss->beacon_rate`) when the scan
+        // already received a Beacon; otherwise the first one does it.
+        let rate_version = ps::rx_rate_version(hw);
+        let lprx = self
+            .beacon
+            .beacon_rate
+            .zip(rate_version)
+            .is_some_and(|(rate, version)| ps::beacon_rate_lprx(rate, version));
         station.associate(
             ps::Bss {
                 ap: self.beacon.bssid,
@@ -98,8 +109,8 @@ impl Connection {
                 radar: false,
                 queues: queues(self.qos.as_ref()),
             },
-            false,
-            false,
+            self.beacon.beacon_rate.is_some(),
+            lprx,
         );
         station.set_authorized(self.port_authorized());
         let mut smps = self.station_smps(hw);
@@ -127,7 +138,7 @@ impl Connection {
         self.ps = Some(alloc::boxed::Box::new(PowerSave {
             station,
             op,
-            rate_version: ps::rx_rate_version(hw),
+            rate_version,
             oper_stats_version: hw.version(0x10, 0).map(|v| v.1),
             statistics: false,
             cqm_event: None,

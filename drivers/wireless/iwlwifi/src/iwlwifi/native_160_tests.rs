@@ -322,6 +322,7 @@ fn smoke_iwl_native160_needs_raw_nvm_and_every_host_mcc_constituent() -> TestRes
             privacy: false,
             capabilities: 1,
             information_elements: ies.clone(),
+            beacon_rate: None,
         };
         let permissions = vec![0xf0d; 51];
         for missing in 0..=8 {

@@ -15,6 +15,7 @@ fn connection() -> Connection {
             privacy: true,
             capabilities: 1,
             information_elements: Vec::new(),
+            beacon_rate: None,
         },
         local: [2; 6],
         management_queue: 1,

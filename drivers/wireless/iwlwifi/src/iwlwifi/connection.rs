@@ -23,6 +23,23 @@ pub struct Beacon {
     pub privacy: bool,
     pub capabilities: u16,
     pub information_elements: Vec<u8>,
+    /// `rate_n_flags` of the last scanned Beacon frame (cfg80211
+    /// `bss->beacon_ies`, mac80211 `bss->beacon_rate`); `None` when the scan
+    /// saw only probe responses from this BSS.
+    pub(super) beacon_rate: Option<u32>,
+}
+
+impl Beacon {
+    /// A newer scan observation of the same BSS. As cfg80211 keeps
+    /// `beacon_ies` apart from `proberesp_ies`, a probe response does not
+    /// forget the beacon already seen.
+    pub(super) fn update(&mut self, newer: Beacon) {
+        let beacon_rate = newer.beacon_rate.or(self.beacon_rate);
+        *self = Beacon {
+            beacon_rate,
+            ..newer
+        };
+    }
 }
 
 /// RSS selects a physical queue before CCMP/reorder admission. Linux keeps
@@ -238,6 +255,7 @@ impl Connection {
                 privacy: false,
                 capabilities: 1,
                 information_elements: Vec::new(),
+                beacon_rate: None,
             },
             local: [2; 6],
             management_queue: 1,
@@ -1602,9 +1620,12 @@ impl Connection {
         }
         hw.poll()?;
         this.authorized = true;
-        // IEEE80211_STA_AUTHORIZED -> ieee80211_recalc_ps_vif.
+        // IEEE80211_STA_AUTHORIZED -> ieee80211_recalc_ps_vif: the PS form of
+        // MAC power (and mvm's beacon filter at authorization) goes out
+        // inside the association, before the carrier (connection_ps.rs).
         let authorized = this.port_authorized();
         this.set_power_authorized(authorized);
+        crate::future_heap::build(|| this.service_power_save(hw)).await?;
         Ok(this)
     }
 

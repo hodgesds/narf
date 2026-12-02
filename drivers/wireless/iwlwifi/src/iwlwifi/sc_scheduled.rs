@@ -538,7 +538,7 @@ impl Device {
                             && old.band == beacon.band
                             && old.channel == beacon.channel
                     }) {
-                        *old = beacon.clone();
+                        old.update(beacon.clone());
                     } else if state.beacons.len() < 256 {
                         state.beacons.push(beacon.clone());
                     }

@@ -252,6 +252,7 @@ fn mld_beacon(bssid: [u8; 6], channel: u8, mld: [u8; 6], link: Option<u8>, eml: 
         privacy: true,
         capabilities: 0x11,
         information_elements: ies,
+        beacon_rate: None,
     }
 }
 

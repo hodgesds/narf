@@ -496,7 +496,9 @@ impl Owner {
         if !self.data_port_using(&mut policy) {
             return Err("MVM station native controlled port not completed");
         }
-        Ok(())
+        // The power state of the authorized station belongs to the join, not
+        // to later maintenance (mvm_ps.rs).
+        future_heap::build(|| self.authorize_power_save(&mut policy)).await
     }
 
     /// Every transition consumes the preceding native terminal receipt. A
