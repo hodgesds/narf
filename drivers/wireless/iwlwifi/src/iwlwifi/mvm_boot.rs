@@ -153,18 +153,20 @@ impl Owner {
         self.hardware
             .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
             .await?;
-        self.hardware.send_bt_init_conf().await?;
+        crate::future_heap::build(|| self.hardware.send_bt_init_conf()).await?;
         self.hardware.command(2, 1, &defaults.soc).await?;
         // mvm/fw.c::iwl_mvm_lari_cfg follows SoC latency configuration.
-        self.hardware
-            .gen2_bios_publish(super::runtime::Gen2Bios::Lari)
-            .await?;
+        crate::future_heap::build(|| {
+            self.hardware
+                .gen2_bios_publish(super::runtime::Gen2Bios::Lari)
+        })
+        .await?;
         // Context-v1 owns fallback0. Additional physical RFH rings/RSS
         // require their exact reported v1 contracts and retained receipts.
         self.hardware.prepare_receive_queues().await?;
         // mvm/fw.c iwl_mvm_up: temperature thresholds (or the minimal TX
         // backoff) and cTDP START before device power (thermal.rs).
-        self.hardware.thermal_boot().await?;
+        crate::future_heap::build(|| self.hardware.thermal_boot()).await?;
         // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT), with
         // ECKV's DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK from the BIOS read.
         self.hardware
@@ -184,9 +186,11 @@ impl Owner {
         // iwl_mvm_up: PPAG, SAR, geographic SAR, SGOM and TAS from BIOS.
         // The signed §3.11 qualification still governs transmit admission
         // and its later SET_CHAINS replaces this BIOS SAR table.
-        self.hardware
-            .gen2_bios_publish(super::runtime::Gen2Bios::Power)
-            .await?;
+        crate::future_heap::build(|| {
+            self.hardware
+                .gen2_bios_publish(super::runtime::Gen2Bios::Power)
+        })
+        .await?;
         // DQA/LAR and the idle station MAC are owned by the scan preparation
         // transaction. SCAN_CFG is sent there after those prerequisites.
         self.power.nvm_permissions = Some(
@@ -341,10 +345,10 @@ pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, cha
 mod csa_station;
 #[path = "mvm_ps.rs"]
 mod ps_station;
-#[path = "mvm_stats.rs"]
-mod station_statistics;
 #[path = "mvm_station.rs"]
 mod station;
+#[path = "mvm_stats.rs"]
+mod station_statistics;
 #[path = "mvm_wowlan.rs"]
 mod wowlan;
 #[cfg(any(test, feature = "kernel-test"))]

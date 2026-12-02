@@ -50,11 +50,11 @@ pub(super) async fn configure(
     hardware
         .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
         .await?;
-    hardware.send_bt_init_conf().await?;
+    crate::future_heap::build(|| hardware.send_bt_init_conf()).await?;
     hardware.command(2, 1, &runtime.soc).await?;
     // mld/fw.c iwl_mld_config_fw (temperature thresholds, cTDP) after SoC
     // latency; mvm/fw.c iwl_mvm_up sends them before device power.
-    hardware.thermal_boot().await?;
+    crate::future_heap::build(|| hardware.thermal_boot()).await?;
     hardware.station_receive_chains(nvm.rx_chains).await?;
     hardware
         .command(1, 0xc, &station_api::scan_config(&nvm))
