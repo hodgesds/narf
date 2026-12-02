@@ -3600,6 +3600,120 @@ mod tests {
     }
     kernel_test_in!("userspace/epoll", smoke_epoll_ctl_add_mod_del_round_trip);
 
+    fn smoke_epoll_ctl_add_del_readd() -> TestResult {
+        // ADD -> DEL -> ADD must succeed; a second ADD without DEL is
+        // EEXIST; MOD after DEL is ENOENT (Linux epoll_ctl semantics).
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let file = MaskFile::new(0);
+        let file_ops = file.clone() as Arc<dyn FileOps>;
+
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x11, &ep_ops) {
+            return TestResult::Fail("first CTL_ADD failed");
+        }
+        if ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x11, &ep_ops) {
+            return TestResult::Fail("second CTL_ADD without DEL must fail (EEXIST)");
+        }
+        if !ep.ctl_del(FD, &file_ops) {
+            return TestResult::Fail("CTL_DEL failed");
+        }
+        if ep.ctl_mod(FD, &file_ops, EPOLLOUT, 0x22, &ep_ops) {
+            return TestResult::Fail("CTL_MOD after DEL must fail (ENOENT)");
+        }
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x33, &ep_ops) {
+            return TestResult::Fail("CTL_ADD after DEL failed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_ctl_add_del_readd);
+
+    fn smoke_epoll_ctl_add_reuses_fd_after_close_without_del() -> TestResult {
+        // stress-ng epoll-unix repro (issue #2695): the server ADDs each
+        // accepted AF_UNIX fd and closes it WITHOUT EPOLL_CTL_DEL when the
+        // peer goes away. Linux auto-removes a closed fd from the interest
+        // set, so ADDing a fresh accepted connection on the reused fd
+        // number must succeed — EEXIST here is the reported bug.
+        use crate::socket::{SockAddr, SocketFile, SocketOp, SocketOpResult, AF_UNIX, SOCK_STREAM};
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let mut body = Vec::new();
+        body.push(0u8);
+        body.extend_from_slice(b"narf-epoll-eexist-2695");
+        let addr = SockAddr {
+            family: AF_UNIX,
+            body,
+        };
+        let listener = SocketFile::new(AF_UNIX, SOCK_STREAM);
+        if !matches!(
+            listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+            SocketOpResult::Ok(_)
+        ) {
+            return TestResult::Fail("unix bind failed");
+        }
+        if !matches!(
+            listener.dispatch_op(SocketOp::Listen { backlog: 8 }),
+            SocketOpResult::Ok(_)
+        ) {
+            listener.unregister();
+            return TestResult::Fail("unix listen failed");
+        }
+        // First connection: accept, ADD, then close without DEL.
+        let client = SocketFile::new(AF_UNIX, SOCK_STREAM);
+        if !matches!(
+            client.dispatch_op(SocketOp::Connect { addr: addr.clone() }),
+            SocketOpResult::Ok(_)
+        ) {
+            listener.unregister();
+            return TestResult::Fail("unix connect #1 failed");
+        }
+        let accepted = match listener.dispatch_op(SocketOp::Accept) {
+            SocketOpResult::Accepted { socket, .. } => socket,
+            _ => {
+                listener.unregister();
+                return TestResult::Fail("unix accept #1 failed");
+            }
+        };
+        let accepted_ops = accepted.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(FD, &accepted_ops, 0, EPOLLIN, FD as u64, &ep_ops) {
+            listener.unregister();
+            return TestResult::Fail("CTL_ADD of accepted fd #1 failed");
+        }
+        // Client goes away first (as in the stressor), then the server
+        // closes the accepted fd without EPOLL_CTL_DEL: drop every Arc.
+        drop(client);
+        drop(accepted);
+        drop(accepted_ops);
+        // Second connection on the reused fd number.
+        let client2 = SocketFile::new(AF_UNIX, SOCK_STREAM);
+        if !matches!(
+            client2.dispatch_op(SocketOp::Connect { addr }),
+            SocketOpResult::Ok(_)
+        ) {
+            listener.unregister();
+            return TestResult::Fail("unix connect #2 failed");
+        }
+        let accepted2 = match listener.dispatch_op(SocketOp::Accept) {
+            SocketOpResult::Accepted { socket, .. } => socket,
+            _ => {
+                listener.unregister();
+                return TestResult::Fail("unix accept #2 failed");
+            }
+        };
+        let accepted2_ops = accepted2.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(FD, &accepted2_ops, 0, EPOLLIN, FD as u64, &ep_ops) {
+            listener.unregister();
+            return TestResult::Fail(
+                "CTL_ADD of re-added fd after close-without-DEL returned EEXIST",
+            );
+        }
+        listener.unregister();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_ctl_add_reuses_fd_after_close_without_del
+    );
+
     fn smoke_nested_epoll_arm_sees_existing_ready_child() -> TestResult {
         let (child, _file) = one_fd(EPOLLIN, POLL_IN, 0, true, true);
         let child_ops = child.clone() as Arc<dyn FileOps>;
