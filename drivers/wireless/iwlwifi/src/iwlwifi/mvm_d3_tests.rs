@@ -271,6 +271,8 @@ fn smoke_mvm_d3_rsc_offload_and_d3_config_layouts() -> TestResult {
                 btm: true,
                 rekey: false,
             },
+            [2; 6],
+            &HostAddresses::default(),
         );
         if offload.len() != 428
             || offload[..8] != [1, 0, 0, 0, 0x10, 0, 0, 0]
@@ -278,7 +280,7 @@ fn smoke_mvm_d3_rsc_offload_and_d3_config_layouts() -> TestResult {
         {
             return Err("PROT_OFFLOAD_CONFIG v4 layout differs");
         }
-        if proto_offload_v4(1, &NO_REKEY)[4..8] != [0; 4] {
+        if proto_offload_v4(1, &NO_REKEY, [2; 6], &HostAddresses::default())[4..8] != [0; 4] {
             return Err("BTM enabled without capability");
         }
         if d3_config() != [0x80, 0x96, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
@@ -452,4 +454,83 @@ fn smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts
+);
+
+fn smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout() -> TestResult {
+    check(|| {
+        const MAC: [u8; 6] = [2, 0, 0, 0, 0, 7];
+        let address = |last: [u8; 3]| {
+            let mut a = [0; 16];
+            a[..2].copy_from_slice(&[0xfe, 0x80]);
+            a[13..].copy_from_slice(&last);
+            a
+        };
+        let mut global = address([0xaa, 0xbb, 0xcc]);
+        global[..2].copy_from_slice(&[0x20, 0x01]);
+        let addresses = HostAddresses {
+            ipv4: Some([192, 168, 1, 5]),
+            ipv6: vec![
+                (address([0xaa, 0xbb, 0xcc]), false),
+                (address([1, 2, 3]), true),
+                (global, false),
+            ],
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &addresses);
+        let solicited = |last: [u8; 3]| {
+            let mut a = [0; 16];
+            a[..2].copy_from_slice(&[0xff, 0x02]);
+            a[11..13].copy_from_slice(&[1, 0xff]);
+            a[13..].copy_from_slice(&last);
+            a
+        };
+        // ARP | NS | IPV4_VALID | IPV6_VALID; host address big-endian.
+        if bytes.len() != 428
+            || bytes[..4] != [3, 0, 0, 0]
+            || bytes[4..8] != [0x0f, 0, 0, 0]
+            || bytes[8..12] != [0; 4]
+            || bytes[12..16] != [192, 168, 1, 5]
+            || bytes[16..22] != MAC
+            || bytes[24..28] != [2, 0, 0, 0]
+        {
+            return Err("PROT_OFFLOAD_CONFIG v4 ARP/common layout differs");
+        }
+        // Target 0 and 2 share one solicited-node group (config 0); the
+        // tentative target 1 keeps its (empty) slot, as Linux.
+        let ns = 28 + 12 * 20;
+        if bytes[28..44] != address([0xaa, 0xbb, 0xcc])
+            || bytes[44..48] != [0; 4]
+            || bytes[48..68] != [0; 20]
+            || bytes[68..84] != global
+            || bytes[84..88] != [0; 4]
+            || bytes[ns..ns + 16] != [0; 16]
+            || bytes[ns + 16..ns + 32] != solicited([0xaa, 0xbb, 0xcc])
+            || bytes[ns + 32..ns + 38] != MAC
+            || bytes[ns + 40..].iter().any(|&b| b != 0)
+        {
+            return Err("PROT_OFFLOAD_CONFIG v4 NS layout differs");
+        }
+        // Only tentative IPv6: neither IPV6_VALID nor NS.
+        let tentative = HostAddresses {
+            ipv4: None,
+            ipv6: vec![(address([1, 2, 3]), true)],
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &tentative);
+        if bytes[4..8] != [0; 4] || bytes[24..28] != [0; 4] || bytes[16..22] != [0; 6] {
+            return Err("tentative-only IPv6 enabled NS offload");
+        }
+        // Five distinct groups: only four NS configurations exist.
+        let many = HostAddresses {
+            ipv4: None,
+            ipv6: (0..5u8).map(|n| (address([n, n, n]), false)).collect(),
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &many);
+        if bytes[24..28] != [4, 0, 0, 0] || bytes[28 + 4 * 20..28 + 5 * 20] != [0; 20] {
+            return Err("NS configuration bound differs");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout
 );

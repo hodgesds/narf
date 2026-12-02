@@ -406,3 +406,74 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_gen2_wowlan_rekey_report_fails_closed_without_offload_or_on_reuse
 );
+
+fn smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses() -> TestResult {
+    check(|| {
+        let h = Harness::new(false)?;
+        h.join()?;
+        let name = h.device.name();
+        narf_net::iface::set_iface_ipv4_fields(name, NETWORK.lease_ip, [0; 4]);
+        let link_local = narf_net::ipv6::addrs::link_local_from_mac(OWN);
+        let entry = |addr: [u8; 16], state| narf_net::ipv6::addrs::Ipv6IfAddr {
+            iface: name.into(),
+            addr,
+            prefix_len: 64,
+            state,
+            scope: narf_net::ipv6::addrs::AddrScope::LinkLocal,
+            preferred_deadline_ns: u64::MAX,
+            valid_deadline_ns: u64::MAX,
+            temporary: false,
+        };
+        let mut tentative = link_local;
+        tentative[15] ^= 1;
+        narf_net::ipv6::addrs::add(entry(
+            link_local,
+            narf_net::ipv6::addrs::AddrState::Preferred,
+        ));
+        narf_net::ipv6::addrs::add(entry(
+            tentative,
+            narf_net::ipv6::addrs::AddrState::Tentative,
+        ));
+        let result = (|| {
+            h.device
+                .set_wowlan(Some(wake_config()))
+                .map_err(|_| "WoWLAN configuration refused")?;
+            let start = h.actor.lock().commands.len();
+            run(h.device.system_suspend())??;
+            let body = h.actor.lock().commands[start..]
+                .iter()
+                .find(|(g, c, _)| *g == 1 && *c == 0xd4)
+                .map(|(_, _, b)| b.clone())
+                .ok_or("PROT_OFFLOAD_CONFIG_CMD absent")?;
+            let solicited = narf_net::ipv6::addrs::solicited_node_multicast(&link_local);
+            let ns = 28 + 12 * 20;
+            // iwl_mvm_send_proto_offload: ARP with the primary address, NS
+            // for the preferred link-local only (RFC 4862: skip tentative).
+            if body[4..8] != [0x0f, 0, 0, 0]
+                || body[12..16] != NETWORK.lease_ip
+                || body[16..22] != OWN
+                || body[24..28] != [1, 0, 0, 0]
+                || body[28..44] != link_local
+                || body[ns + 16..ns + 32] != solicited
+                || body[ns + 32..ns + 38] != OWN
+            {
+                return Err("protocol offload does not carry the interface addresses");
+            }
+            resume_notifications(
+                &h,
+                &info(mvm_d3::reason::MAGIC_PACKET, 0, 0),
+                Some(&[1; 16]),
+                false,
+            );
+            run(h.device.system_resume())??;
+            Ok(())
+        })();
+        narf_net::ipv6::addrs::remove(name, &link_local);
+        narf_net::ipv6::addrs::remove(name, &tentative);
+        result
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses
+);

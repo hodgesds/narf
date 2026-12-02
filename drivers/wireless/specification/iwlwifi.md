@@ -5342,9 +5342,8 @@ or notification failure, fails the owner and runs the §3.29 full restart,
 leaving the station disconnected for a new SME join, as Linux's
 `IWL_MVM_STATUS_HW_RESTART_REQUESTED` + `ieee80211_reconfig`.
 
-**Deliberate differences and remaining gaps.** NARF has no ARP/IPv6
-address notifier into the driver, so `PROT_OFFLOAD_CONFIG_CMD` carries no
-ARP/NS address (Linux's behaviour with `arp_addr_cnt == 0`), plus BTM when
+**Deliberate differences and remaining gaps.** `PROT_OFFLOAD_CONFIG_CMD`
+carries the interface's ARP/NS addresses (§3.121), plus BTM when
 capability 113 is set. The D3 MAC/device power-table re-send
 (`iwl_mvm_power_update_device/mac` with `IWL_MVM_STATUS_IN_D3`) is not
 performed: the already-qualified awake power program stays in force, so
@@ -6638,6 +6637,40 @@ fields), iwlwifi.ko (no D3, B29). Tests (unexecuted):
 the updated `smoke_mvm_d3_*` admission/limits/info tests, and in
 narf-wireless `smoke_nl80211_gtk_rekey_offload` (extended lengths).
 
+### 3.121 Gen2 ARP and IPv6 NS offload in D3 (B25)
+
+**Linux source.** `mvm/offloading.c::iwl_mvm_send_proto_offload`
+(`disable_offloading = false`, `offload_ns = true` from
+`iwl_mvm_wowlan_config`), `mvm/d3.c::iwl_mvm_ipv6_addr_change`, mac80211
+`main.c::ieee80211_ifa_changed` (`vif->cfg.arp_addr_list`),
+`addrconf_addr_solict_mult`, `fw/api/d3.h` (`iwl_proto_offload_cmd_v4`,
+`enum iwl_proto_offloads`). Code: `mvm_d3.rs` (`HostAddresses`,
+`proto_offload_v4`), `mvm_wowlan.rs`, `mvm_device.rs::system_suspend`.
+
+**Addresses.** At WoWLAN suspend the Gen2 interface snapshots its
+narf_net addresses, as mac80211's notifiers would have recorded them: the
+primary IPv4 address (the interface record, else the first `ifaddr`
+entry; `arp_addr_list[0]`) and up to 12 IPv6 addresses from the IPv6
+registry, each with its tentative state (`Tentative`, and DAD-failed
+`Invalid`, as Linux keeps `IFA_F_TENTATIVE` on a DAD failure).
+
+**Command.** PROT_OFFLOAD_CONFIG_CMD v4 (the NEW_NSOFFL_LARGE layout §3.80
+already admits, 428 octets): with an IPv4 address `ARP | IPV4_VALID`, the
+host address big-endian and the station MAC as ARP MAC; per non-tentative
+IPv6 address a target slot (address, NS configuration index) and up to four
+NS configurations keyed by solicited-node multicast address
+(ff02::1:ffXX:XXXX) with the station MAC as target MAC, addresses sharing a
+group sharing one configuration; `IPV6_VALID | NS` when any address is not
+tentative; `num_valid_ipv6_addrs` counts the filled slots. As in Linux a
+skipped tentative address keeps its slot index, and filling stops at the
+fourth distinct solicited-node group. BTM stays as §3.80.
+
+**Not covered.** The source IPv6 address of an NS configuration stays zero
+(Linux does not set it); there is no awake-time offload (Linux sends the
+command only in D3); iwlwifi.ko (B29). Tests (unexecuted):
+`smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout`,
+`smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses`, and the
+updated `smoke_mvm_d3_rsc_offload_and_d3_config_layouts`.
 
 ## 4. References
 

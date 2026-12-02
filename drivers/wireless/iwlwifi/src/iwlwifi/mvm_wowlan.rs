@@ -175,7 +175,12 @@ impl Owner {
             .command(
                 0,
                 d3::PROT_OFFLOAD_CONFIG_CMD,
-                &d3::proto_offload_v4(station.sta_id, &api),
+                &d3::proto_offload_v4(
+                    station.sta_id,
+                    &api,
+                    self.mac.ok_or("MVM WoWLAN station address absent")?,
+                    &wake.addresses,
+                ),
             )
             .await?;
         // "must be last -- this switches firmware state"

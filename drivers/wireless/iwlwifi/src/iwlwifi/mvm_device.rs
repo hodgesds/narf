@@ -919,6 +919,7 @@ impl Device {
                 .as_ref()
                 .filter(|(bssid, _)| Some(*bssid) == self.connected_bssid())
                 .map(|(_, material)| material.clone());
+            wake.addresses = super::mvm_d3::HostAddresses::of_interface(self.name());
             Some(wake)
         });
         if let Some(wake) = wake.filter(|_| self.link_up()) {

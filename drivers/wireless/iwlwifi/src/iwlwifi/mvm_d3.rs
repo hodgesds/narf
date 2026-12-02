@@ -191,6 +191,57 @@ pub(super) struct Wake {
     /// An external supplicant's `set_rekey_data` material for the current
     /// BSS; the in-driver supplicant supplies its own PTK instead.
     pub rekey: Option<alloc::boxed::Box<RekeyMaterial>>,
+    /// The interface addresses for ARP/NS offload at suspend time.
+    pub addresses: HostAddresses,
+}
+
+/// The addresses mac80211 hands mvm for protocol offload:
+/// `vif->cfg.arp_addr_list` (the netdev's IPv4 addresses, `ieee80211_ifa_changed`)
+/// and `iwl_mvm_ipv6_addr_change` (the inet6 device's addresses with their
+/// `IFA_F_TENTATIVE` bit, at most `IWL_PROTO_OFFLOAD_NUM_IPV6_ADDRS_MAX`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct HostAddresses {
+    /// `arp_addr_list[0]`, network byte order.
+    pub ipv4: Option<[u8; 4]>,
+    /// Address and tentative (DAD not complete, or failed).
+    pub ipv6: Vec<([u8; 16], bool)>,
+}
+
+impl HostAddresses {
+    /// The current narf_net addresses of `name`: the primary IPv4 address
+    /// (the interface record, else the first `ifaddr` entry), then its IPv6
+    /// registry in order. A DAD-failed (`Invalid`) address is tentative, as
+    /// Linux keeps `IFA_F_TENTATIVE | IFA_F_DADFAILED` set.
+    #[cfg(feature = "builtin")]
+    pub(super) fn of_interface(name: &str) -> Self {
+        let primary = narf_net::iface::lookup(name)
+            .map(|entry| entry.ipv4)
+            .filter(|ip| *ip != [0; 4]);
+        let ipv4 =
+            primary.or_else(|| narf_net::ifaddr::iface_primary_addr(name).map(|addr| addr.addr.0));
+        let ipv6 = narf_net::ipv6::addrs::list_iface(name)
+            .into_iter()
+            .take(PROTO_OFFLOAD_IPV6_MAX)
+            .map(|addr| {
+                use narf_net::ipv6::addrs::AddrState;
+                let tentative = matches!(addr.state, AddrState::Tentative | AddrState::Invalid);
+                (addr.addr, tentative)
+            })
+            .collect();
+        Self { ipv4, ipv6 }
+    }
+}
+
+/// `IWL_PROTO_OFFLOAD_NUM_IPV6_ADDRS_MAX` (= `_V3L`) and `_NUM_NS_CONFIG_V3L`.
+const PROTO_OFFLOAD_IPV6_MAX: usize = 12;
+const PROTO_OFFLOAD_NS_CONFIGS: usize = 4;
+/// `enum iwl_proto_offloads`.
+mod proto {
+    pub const OFFLOAD_ARP: u32 = 1 << 0;
+    pub const OFFLOAD_NS: u32 = 1 << 1;
+    pub const IPV4_VALID: u32 = 1 << 2;
+    pub const IPV6_VALID: u32 = 1 << 3;
+    pub const OFFLOAD_BTM: u32 = 1 << 4;
 }
 
 impl Wake {
@@ -230,6 +281,7 @@ impl Wake {
             gtk_rekey_failure: config.gtk_rekey_failure,
             patterns,
             rekey: None,
+            addresses: HostAddresses::default(),
         })
     }
 
@@ -348,16 +400,69 @@ pub(super) fn rsc_tsc_v5(
     Ok(Some(bytes))
 }
 
-/// `struct iwl_proto_offload_cmd_v4` (PROT_OFFLOAD_CONFIG_CMD_DB_S_VER_4):
-/// sta_id, common (20), num_valid_ipv6_addrs, 12 target addresses (20
-/// each) and 4 NS configurations (40 each). NARF publishes no ARP/IPv6
-/// address list to the driver, so like Linux with `arp_addr_cnt == 0` and no
-/// IPv6 targets only the BTM bit can be enabled.
-pub(super) fn proto_offload_v4(sta_id: u8, api: &D3Api) -> Vec<u8> {
-    let mut bytes = alloc::vec![0; 4 + 20 + 4 + 12 * 20 + 4 * 40];
+/// `iwl_mvm_send_proto_offload(disable_offloading = false, offload_ns =
+/// true)` with `struct iwl_proto_offload_cmd_v4`
+/// (PROT_OFFLOAD_CONFIG_CMD_DB_S_VER_4, the NEW_NSOFFL_LARGE layout): sta_id,
+/// common {enabled, remote_ipv4, host_ipv4 (BE), arp_mac, reserved},
+/// num_valid_ipv6_addrs, 12 `iwl_targ_addr` {addr, config_num} and 4
+/// `iwl_ns_config` {source, dest (solicited-node), target_mac, reserved}.
+/// Tentative addresses are skipped (RFC 4862) but, exactly as Linux, keep
+/// their target slot index; addresses sharing a solicited-node group share
+/// one NS configuration.
+pub(super) fn proto_offload_v4(
+    sta_id: u8,
+    api: &D3Api,
+    mac: [u8; 6],
+    addresses: &HostAddresses,
+) -> Vec<u8> {
+    const TARGETS: usize = 28;
+    const NS: usize = TARGETS + PROTO_OFFLOAD_IPV6_MAX * 20;
+    let mut bytes = alloc::vec![0; NS + PROTO_OFFLOAD_NS_CONFIGS * 40];
     put32(&mut bytes, 0, u32::from(sta_id));
-    // IWL_D3_PROTO_OFFLOAD_BTM
-    put32(&mut bytes, 4, if api.btm { 1 << 4 } else { 0 });
+    let mut enabled = 0;
+    let (mut index, mut configs, mut skipped) = (0, 0, 0);
+    while index < addresses.ipv6.len()
+        && index < PROTO_OFFLOAD_IPV6_MAX
+        && configs < PROTO_OFFLOAD_NS_CONFIGS
+    {
+        let (address, tentative) = addresses.ipv6[index];
+        if tentative {
+            skipped += 1;
+            index += 1;
+            continue;
+        }
+        // addrconf_addr_solict_mult: ff02::1:ffXX:XXXX.
+        let mut solicited = [0; 16];
+        solicited[..2].copy_from_slice(&[0xff, 0x02]);
+        solicited[11..13].copy_from_slice(&[0x01, 0xff]);
+        solicited[13..].copy_from_slice(&address[13..]);
+        let config = (0..configs)
+            .find(|&j| bytes[NS + j * 40 + 16..NS + j * 40 + 32] == solicited)
+            .unwrap_or(configs);
+        if config == configs {
+            configs += 1;
+        }
+        let target = TARGETS + index * 20;
+        bytes[target..target + 16].copy_from_slice(&address);
+        put32(&mut bytes, target + 16, config as u32);
+        let ns = NS + config * 40;
+        bytes[ns + 16..ns + 32].copy_from_slice(&solicited);
+        bytes[ns + 32..ns + 38].copy_from_slice(&mac);
+        index += 1;
+    }
+    if addresses.ipv6.len() > skipped {
+        enabled |= proto::IPV6_VALID | proto::OFFLOAD_NS;
+    }
+    put32(&mut bytes, 24, (index - skipped) as u32);
+    if let Some(ipv4) = addresses.ipv4 {
+        enabled |= proto::OFFLOAD_ARP | proto::IPV4_VALID;
+        bytes[12..16].copy_from_slice(&ipv4);
+        bytes[16..22].copy_from_slice(&mac);
+    }
+    if api.btm {
+        enabled |= proto::OFFLOAD_BTM;
+    }
+    put32(&mut bytes, 4, enabled);
     bytes
 }
 
