@@ -33,6 +33,10 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   known Intel NHI IDs; xHCI and PCIe tunnel bridges are separate drivers.
 - `topology::domains() -> Vec<Domain>` snapshots live per-NHI router/adapter
   state. Router route strings are meaningful only within their domain.
+  An unimplemented adapter (its port config read answered with
+  `INVALID_CONFIG_SPACE`) is listed as a `Port` of kind
+  `topology::TB_TYPE_INACTIVE` (0), with no capabilities, hop ranges or
+  credits. It does not fail the router, as in Linux `tb_init_port`.
 - `tunnel::displays()`, `tunnel::usb3_tunnels()` and `tunnel::pcie_tunnels()`
   return `TunnelInfo` snapshots with domain, protocol and input/output
   `(route, port)` endpoints. A DP `dprx_done` flag is reported separately from
@@ -201,9 +205,20 @@ bus-master revocation quarantines the controller's DMA/IRQ ownership. Config
 submission and receive/repost operations run through the PCI capability's
 `invoke` epoch check; revocation stops new work while teardown still quiesces
 the owned hardware. A malformed terminal reply poisons the channel. Config
-replies must match route, port, space, offset, length and sequence; a timeout
-or cancelled transaction poisons the channel so a late reply cannot satisfy a
-new command. Wire packets carry big-endian DWORDs and CRC32C.
+replies must match route, port, space, offset, length and sequence. Each
+configuration read or write is sent up to four times (Linux
+`TB_CTL_RETRIES`), each attempt with a fresh sequence number and a 100 ms
+wait (Linux `TB_TIMEOUT`), and only a timeout is retried. A late reply
+to an earlier attempt cannot satisfy a later one, because the sequence
+number differs. A transaction that times out on every attempt returns
+`Timeout` and leaves the channel usable, as in Linux. A transaction
+cancelled mid-wait poisons the channel, because its reply may still be
+in flight. Wire packets carry big-endian DWORDs and CRC32C. A received
+control frame is accepted on its length (at least the CRC, a DWORD
+multiple, within the 256-byte frame) and its software CRC32C alone, as in
+Linux `tb_ctl_rx_callback`; the packet type is the descriptor's EOF PDF.
+The descriptor's SOF PDF (on a RAW ring the NHI reports the PDF there too)
+and its CRC_ERROR / BUFFER_OVERRUN flags are not consulted.
 
 Capability chains, topology depth, event queues and packet lengths are
 bounded. Detach removes the affected subtree before rediscovery, including
@@ -338,6 +353,27 @@ unassigns its index.
 The transport is shared across x86_64 and aarch64 and uses the bus/DMA/IRQ
 abstractions. Intel MSI-X uses automatic interrupt clearing; AMD uses explicit
 W1C for the TX/RX ring-zero bits. Physical AMD hardware remains unvalidated.
+
+Controller bring-up in the Late-stage worker follows Linux `nhi_probe`
+(`nhi.c:1339-1404`). A USB4 v2 host interface (`REG_CAPS` version
+≥ 0x40) has its host router reset through `REG_RESET.HRR` before
+interrupt and bus-master setup: 100 ms settle, then up to 500 ms for the
+hardware to clear HRR. A timeout is logged and bring-up continues, as in
+Linux. A USB4 v1 host interface — AMD Pink Sardine among them — defines
+no host-router reset and is never written. Only natively managed
+controllers are reset. Next, every ring interrupt is masked and its
+latched status is cleared (`nhi_disable_interrupts`: write-1-to-clear at
+`REG_RING_INT_CLEAR` on non-Intel NHIs such as AMD, a status read on
+Intel). Then come ring-zero MSI-X — with the PCI INTx Disable bit set
+while MSI-X is on, as Linux `pci_intx_for_msi` does (`msi.c:745`) —
+memory space plus bus mastering (`pci_set_master`, `nhi.c:1389`), and
+only then the rings
+(`tb_ctl_start`): no ring runs before the function may master the bus. A
+ring start that fails revokes bus mastering. If revocation also fails,
+the DMA memory stays owned (quarantined). Teardown follows Linux remove:
+stop the rings (which turns MSI-X off), mask and clear the interrupts
+again, give INTx back if MSI-X was on (`pci_msix_shutdown`), then revoke
+bus mastering.
 
 ## 6. Dependencies and references
 

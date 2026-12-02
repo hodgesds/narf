@@ -13,7 +13,7 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 /// Intel PCI vendor ID.
 pub const INTEL_VENDOR: u16 = 0x8086;
 
-/// `REG_CAPS` — last 11 bits hold the hop (adapter port) count for
+/// `REG_CAPS` — the low bits hold the hop (adapter port) count for
 /// the NHI port, bits 23:16 hold the NHI silicon version. Linux
 /// `drivers/thunderbolt/nhi_regs.h` line 113. Stable across every
 /// NHI revision since Falcon Ridge.
@@ -22,12 +22,33 @@ pub const REG_CAPS: u64 = 0x39640;
 pub const REG_CAPS_VERSION_MASK: u32 = 0x00FF_0000;
 /// Right-shift applied to extract the version byte.
 pub const REG_CAPS_VERSION_SHIFT: u32 = 16;
-/// Mask covering the hop (adapter-port) count in the low 11 bits.
-pub const REG_CAPS_HOP_COUNT_MASK: u32 = 0x0000_07FF;
-/// Sentinel version-byte value Linux uses for the NHI rev-2 silicon
-/// (Falcon Ridge / Alpine Ridge onward). Stage-0 just records what
-/// the silicon reports; nothing branches on this yet.
+/// Mask covering the hop (adapter-port) count: the low 10 bits, as
+/// Linux reads it (`nhi.c:1365`: `ioread32(... + REG_CAPS) & 0x3ff`).
+/// The `nhi_regs.h` comment says "the last 11 bits"; the code that
+/// sizes the rings and interrupt banks uses 10, and so do we.
+pub const REG_CAPS_HOP_COUNT_MASK: u32 = 0x0000_03FF;
+/// `REG_CAPS` version byte of a USB4 v2 host interface. Linux
+/// `nhi_regs.h`: `#define REG_CAPS_VERSION_2 0x40`. Only hosts at or
+/// above it implement the host-router reset (`REG_RESET`); USB4 v1
+/// hosts — AMD Pink Sardine among them — report a lower version.
 pub const REG_CAPS_VERSION_2: u32 = 0x40;
+
+/// `REG_RESET` — the USB4 v2 host-router reset register. Linux
+/// `drivers/thunderbolt/nhi_regs.h`: `#define REG_RESET 0x39898`.
+pub const REG_RESET: u64 = 0x39898;
+/// `REG_RESET_HRR` — Host Router Reset. Software sets it; the hardware
+/// clears it when the reset has completed. Linux `nhi_regs.h`:
+/// `#define REG_RESET_HRR BIT(0)`.
+pub const REG_RESET_HRR: u32 = 1 << 0;
+/// Settle time after setting HRR, before the first poll. Linux
+/// `nhi.c:1250` (`nhi_reset`): `msleep(100)`.
+pub const HOST_RESET_SETTLE_MS: u64 = 100;
+/// How long HRR may stay set after the settle time. Linux
+/// `nhi.c:1252` (`nhi_reset`): `ktime_add_ms(ktime_get(), 500)`.
+pub const HOST_RESET_TIMEOUT_MS: u64 = 500;
+/// Delay between HRR polls. Linux `nhi.c:1259` (`nhi_reset`):
+/// `usleep_range(10, 20)`.
+pub const HOST_RESET_POLL_US: u64 = 20;
 
 /// BAR index for the NHI MMIO register block. Linux NHI binds BAR0
 /// (`pci_iomap(pdev, 0, 0)` in `nhi.c::nhi_probe`).
@@ -94,7 +115,7 @@ static TB_INSTANCE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Test-observable; on real-HW Maple Ridge / Goshen Ridge the silicon
 /// reports `REG_CAPS_VERSION_2` (0x40).
 static TB_LAST_NHI_VERSION: AtomicU32 = AtomicU32::new(0);
-/// Most recently observed hop / adapter-port count (low 11 bits of
+/// Most recently observed hop / adapter-port count (low 10 bits of
 /// `REG_CAPS`). Test-observable.
 static TB_LAST_HOP_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -125,7 +146,7 @@ pub struct Nhi {
     pub bar0: MmioRegion,
     /// `REG_CAPS[23:16]` — NHI silicon version byte.
     pub nhi_version: u8,
-    /// `REG_CAPS[10:0]` — hop / adapter-port count.
+    /// `REG_CAPS[9:0]` — hop / adapter-port count.
     pub hop_count: u16,
 }
 
@@ -312,6 +333,107 @@ impl CapOp<BusDeviceCap, Write> for PowerOn<'_> {
     }
 }
 
+/// 32-bit access to the NHI register block, the seam the host-router
+/// reset runs over: the owned BAR in production ([`OwnedRegs`]), a
+/// register model in the tests. An access that cannot be performed
+/// (revoked bus authority, offset outside the BAR) is an error, never
+/// a fabricated value.
+pub(crate) trait NhiRegs {
+    fn read32(&self, offset: u64) -> Result<u32, crate::ring::Error>;
+    fn write32(&self, offset: u64, value: u32) -> Result<(), crate::ring::Error>;
+}
+
+/// The controller's BAR0, accessed under the bus capability that owns
+/// the PCI function (the same `invoke` epoch check as every other
+/// Late-stage NHI access).
+pub(crate) struct OwnedRegs<'a> {
+    pub bar: MmioRegion,
+    pub cap: &'a Cap<BusDeviceCap, Write>,
+}
+
+impl NhiRegs for OwnedRegs<'_> {
+    fn read32(&self, offset: u64) -> Result<u32, crate::ring::Error> {
+        if offset.checked_add(4).is_none_or(|end| end > self.bar.len) {
+            return Err(crate::ring::Error::Invalid);
+        }
+        self.cap
+            .invoke(crate::ring::IoOp(|| {
+                // SAFETY: offset + 4 is inside the mapped BAR (checked
+                // above); invoked under current ownership of the function.
+                unsafe { self.bar.read32(offset) }
+            }))
+            .map_err(|_| crate::ring::Error::Failed)
+    }
+    fn write32(&self, offset: u64, value: u32) -> Result<(), crate::ring::Error> {
+        if offset.checked_add(4).is_none_or(|end| end > self.bar.len) {
+            return Err(crate::ring::Error::Invalid);
+        }
+        self.cap
+            .invoke(crate::ring::IoOp(|| {
+                // SAFETY: as for `read32`.
+                unsafe { self.bar.write32(offset, value) }
+            }))
+            .map_err(|_| crate::ring::Error::Failed)
+    }
+}
+
+/// Outcome of [`reset_host_router`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HostReset {
+    /// The host interface is older than USB4 v2: it has no host-router
+    /// reset, and nothing was written.
+    NotSupported,
+    /// HRR was set and the hardware cleared it.
+    Done,
+    /// HRR was still set when the poll window closed.
+    Timeout,
+    /// A register access failed (revoked authority).
+    Failed(crate::ring::Error),
+}
+
+/// Whether a host interface whose `REG_CAPS` reads `caps` implements
+/// the host-router reset. Linux `nhi.c:1240-1242`: only v2 and later
+/// (`FIELD_GET(REG_CAPS_VERSION_MASK, val) < REG_CAPS_VERSION_2` returns).
+pub fn host_reset_supported(caps: u32) -> bool {
+    (caps & REG_CAPS_VERSION_MASK) >> REG_CAPS_VERSION_SHIFT >= REG_CAPS_VERSION_2
+}
+
+/// Reset a USB4 v2 host router before its rings are used — Linux
+/// `nhi_reset` (`nhi.c:1234-1263`), which `nhi_probe` runs before
+/// `nhi_init_msi` and `pci_set_master` (`nhi.c:1377-1389`). A USB4 v1
+/// host interface is left untouched: v1 defines no host-router reset,
+/// so nothing is written to it. On a v2 host: set `REG_RESET.HRR`,
+/// sleep 100 ms, then poll for HRR to clear for up to 500 ms.
+pub(crate) async fn reset_host_router(regs: &impl NhiRegs) -> HostReset {
+    // Linux re-reads REG_CAPS here rather than trusting a cached value.
+    let caps = match regs.read32(REG_CAPS) {
+        Ok(caps) => caps,
+        Err(e) => return HostReset::Failed(e),
+    };
+    if !host_reset_supported(caps) {
+        return HostReset::NotSupported;
+    }
+    if let Err(e) = regs.write32(REG_RESET, REG_RESET_HRR) {
+        return HostReset::Failed(e);
+    }
+    narf_time::SleepUntil::new(narf_time::Deadline::after_ms(HOST_RESET_SETTLE_MS).as_instant())
+        .await;
+    let deadline = narf_time::Deadline::after_ms(HOST_RESET_TIMEOUT_MS);
+    // Linux's do/while: read, sleep, then test the deadline.
+    loop {
+        match regs.read32(REG_RESET) {
+            Ok(value) if value & REG_RESET_HRR == 0 => return HostReset::Done,
+            Ok(_) => {}
+            Err(e) => return HostReset::Failed(e),
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(HOST_RESET_POLL_US).as_instant())
+            .await;
+        if deadline.expired() {
+            return HostReset::Timeout;
+        }
+    }
+}
+
 /// Number of Thunderbolt / USB4 NHI controllers probed so far.
 /// Diagnostic + test-observable.
 pub fn instance_count() -> u32 {
@@ -323,7 +445,7 @@ pub fn last_nhi_version() -> u8 {
     TB_LAST_NHI_VERSION.load(Ordering::Acquire) as u8
 }
 
-/// Last-observed hop (adapter-port) count (`REG_CAPS[10:0]`).
+/// Last-observed hop (adapter-port) count (`REG_CAPS[9:0]`).
 pub fn last_hop_count() -> u16 {
     TB_LAST_HOP_COUNT.load(Ordering::Acquire) as u16
 }
@@ -357,5 +479,149 @@ mod matching_tests {
     kernel_test_in!(
         "drivers/thunderbolt/nhi",
         usb4_amd_class_excludes_xhci_and_pcie_bridges
+    );
+
+    /// NHI register model for the host-router reset: a `REG_CAPS`
+    /// value, a log of every write, and the number of `REG_RESET`
+    /// reads after which the hardware clears HRR (`None` = never).
+    struct ResetModel {
+        caps: u32,
+        clears_after: Option<u32>,
+        reset_reads: core::cell::Cell<u32>,
+        hrr: core::cell::Cell<bool>,
+        writes: core::cell::RefCell<alloc::vec::Vec<(u64, u32)>>,
+    }
+    impl ResetModel {
+        fn new(caps: u32, clears_after: Option<u32>) -> Self {
+            Self {
+                caps,
+                clears_after,
+                reset_reads: core::cell::Cell::new(0),
+                hrr: core::cell::Cell::new(false),
+                writes: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            }
+        }
+    }
+    impl NhiRegs for ResetModel {
+        fn read32(&self, offset: u64) -> Result<u32, crate::ring::Error> {
+            match offset {
+                REG_CAPS => Ok(self.caps),
+                REG_RESET => {
+                    let n = self.reset_reads.get() + 1;
+                    self.reset_reads.set(n);
+                    if self.clears_after.is_some_and(|after| n >= after) {
+                        self.hrr.set(false);
+                    }
+                    Ok(u32::from(self.hrr.get()))
+                }
+                _ => Ok(0),
+            }
+        }
+        fn write32(&self, offset: u64, value: u32) -> Result<(), crate::ring::Error> {
+            self.writes.borrow_mut().push((offset, value));
+            if offset == REG_RESET && value & REG_RESET_HRR != 0 {
+                self.hrr.set(true);
+            }
+            Ok(())
+        }
+    }
+
+    /// Register layout and timing pinned to Linux `nhi_regs.h`
+    /// (`REG_RESET 0x39898`, `REG_RESET_HRR BIT(0)`,
+    /// `REG_CAPS_VERSION_2 0x40`) and `nhi.c:1234-1263` `nhi_reset`
+    /// (`msleep(100)`, a 500 ms poll, `usleep_range(10, 20)`).
+    fn usb4_host_reset_layout_matches_linux() -> TestResult {
+        if REG_RESET != 0x39898
+            || REG_RESET_HRR != 1
+            || REG_CAPS_VERSION_2 != 0x40
+            || HOST_RESET_SETTLE_MS != 100
+            || HOST_RESET_TIMEOUT_MS != 500
+            || HOST_RESET_POLL_US > 20
+        {
+            return TestResult::Fail("host-router reset layout/timing differs from Linux");
+        }
+        // Version byte 0x40 is v2 (reset), 0x3f and the USB4 v1 range
+        // below it are not; the hop count never selects the reset.
+        if !host_reset_supported(0x0040_0000)
+            || !host_reset_supported(0x0041_000c)
+            || host_reset_supported(0x003f_07ff)
+            || host_reset_supported(0x0020_000c)
+        {
+            return TestResult::Fail("reset gating does not follow REG_CAPS version >= 0x40");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/nhi",
+        usb4_host_reset_layout_matches_linux
+    );
+
+    /// A USB4 v1 host interface (Pink Sardine reports a version below
+    /// 0x40) is never written: Linux `nhi_reset` returns before any
+    /// write (`nhi.c:1240-1242`). In particular nothing lands at
+    /// 0x39858, which no Linux header defines.
+    fn usb4_host_reset_skips_v1_without_writes() -> TestResult {
+        let model = ResetModel::new(0x0020_000c, Some(1));
+        let outcome = narf_scheduler::block_on_spin(reset_host_router(&model));
+        if outcome != HostReset::NotSupported {
+            return TestResult::Fail("v1 host interface was reset");
+        }
+        if !model.writes.borrow().is_empty() || model.reset_reads.get() != 0 {
+            return TestResult::Fail("v1 host interface saw a reset-register access");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/nhi",
+        usb4_host_reset_skips_v1_without_writes
+    );
+
+    /// A v2 host: exactly one write, HRR to `REG_RESET`, then at least
+    /// the 100 ms settle before success is reported once HRR clears.
+    fn usb4_host_reset_v2_sets_hrr_and_waits_for_clear() -> TestResult {
+        let model = ResetModel::new(0x0040_000c, Some(3));
+        let t0 = narf_time::monotonic_ns();
+        let outcome = narf_scheduler::block_on_spin(reset_host_router(&model));
+        let elapsed_ms = narf_time::monotonic_ns().saturating_sub(t0) / 1_000_000;
+        if outcome != HostReset::Done {
+            return TestResult::Fail("v2 reset did not report completion");
+        }
+        if *model.writes.borrow() != [(REG_RESET, REG_RESET_HRR)] {
+            return TestResult::Fail("v2 reset must write exactly HRR to REG_RESET");
+        }
+        if model.reset_reads.get() != 3 {
+            return TestResult::Fail("v2 reset did not poll until HRR cleared");
+        }
+        if elapsed_ms < HOST_RESET_SETTLE_MS {
+            return TestResult::Fail("v2 reset polled before the 100 ms settle");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/nhi",
+        usb4_host_reset_v2_sets_hrr_and_waits_for_clear
+    );
+
+    /// HRR that never clears is a timeout after settle + poll window
+    /// (Linux warns "timeout resetting host router" and carries on).
+    fn usb4_host_reset_v2_times_out_when_hrr_sticks() -> TestResult {
+        let model = ResetModel::new(0x0040_000c, None);
+        let t0 = narf_time::monotonic_ns();
+        let outcome = narf_scheduler::block_on_spin(reset_host_router(&model));
+        let elapsed_ms = narf_time::monotonic_ns().saturating_sub(t0) / 1_000_000;
+        if outcome != HostReset::Timeout {
+            return TestResult::Fail("stuck HRR was not reported as a timeout");
+        }
+        if elapsed_ms < HOST_RESET_SETTLE_MS + HOST_RESET_TIMEOUT_MS {
+            return TestResult::Fail("reset gave up before settle + 500 ms");
+        }
+        if model.writes.borrow().len() != 1 {
+            return TestResult::Fail("timed-out reset rewrote the register");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/nhi",
+        usb4_host_reset_v2_times_out_when_hrr_sticks
     );
 }

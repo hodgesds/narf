@@ -744,10 +744,10 @@ lines in order:
 6. the scan list;
 7. the association.
 
-The module build carries the station path only. It has no firmware crash
-recovery (a crash leaves the radio down until the next boot), and no AP,
-monitor, WoW/suspend or userspace-supplicant support. Keep Ethernet
-(`r8169`) attached for logs.
+The module build carries the station path. It has firmware crash recovery,
+suspend/resume, and userspace-supplicant support (WPA2/WPA3-Enterprise). It
+has no AP, P2P or monitor mode, and no WoWLAN. Keep Ethernet (`r8169`)
+attached for logs.
 
 The `hw2.1` files are symlinks into `hw2.0`. The import follows them; the
 `nfa765/` subdirectory is a Devicetree-only variant and is not used on this

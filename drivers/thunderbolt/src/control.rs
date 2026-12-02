@@ -13,9 +13,40 @@ pub(crate) struct Event {
     pub port: u8,
     pub unplug: bool,
 }
+/// Linux's software-CM control-channel timeout: `TB_TIMEOUT` (tb.c:19),
+/// handed to `tb_domain_alloc` (tb.c:3371) and used by every
+/// `tb_cfg_read` / `tb_cfg_write` as `ctl->timeout_msec`.
+pub(crate) const CFG_TIMEOUT_MS: u64 = 100;
+/// How many times one configuration read or write is sent before it
+/// times out: Linux `TB_CTL_RETRIES` (ctl.c:22).
+pub(crate) const CFG_RETRIES: u32 = 4;
+/// Pause before a retry: Linux `usleep_range(10, 100)` after a timed-out
+/// attempt in `tb_cfg_read_raw` / `tb_cfg_write_raw`.
+const CFG_RETRY_GAP_US: u64 = 100;
+
+/// The ring-zero operations the control channel runs over: the NHI's
+/// ring zero in production, a scripted router in the tests.
+#[allow(async_fn_in_trait)]
+pub(crate) trait Link {
+    fn send(&mut self, kind: u8, words: &[u32]) -> Result<(), Error>;
+    fn receive(&mut self) -> Result<Option<Packet>, Error>;
+    async fn wait(&self, millis: u64);
+}
+impl Link for Ring {
+    fn send(&mut self, kind: u8, words: &[u32]) -> Result<(), Error> {
+        Ring::send(self, kind, words)
+    }
+    fn receive(&mut self) -> Result<Option<Packet>, Error> {
+        Ring::receive(self)
+    }
+    async fn wait(&self, millis: u64) {
+        Ring::wait(self, millis).await
+    }
+}
+
 #[derive(Debug)]
-pub(crate) struct Control {
-    pub ring: Ring,
+pub(crate) struct Control<R = Ring> {
+    pub ring: R,
     sequence: u8,
     pub events: Vec<Event>,
     /// Unsolicited XDomain frames (kinds 6/7) buffered for the
@@ -32,8 +63,8 @@ pub(crate) struct Control {
     /// Hops entries they replaced (restored on release).
     bound_data: Vec<BoundData>,
 }
-impl Control {
-    pub fn new(ring: Ring) -> Self {
+impl<R> Control<R> {
+    pub fn new(ring: R) -> Self {
         Self {
             ring,
             sequence: 0,
@@ -44,6 +75,8 @@ impl Control {
             bound_data: Vec::new(),
         }
     }
+}
+impl<R: Link> Control<R> {
     fn event(&mut self, packet: &Packet) -> Result<bool, Error> {
         if packet.words.len() < 2 {
             return Err(Error::Invalid);
@@ -110,10 +143,21 @@ impl Control {
         }
         Ok(())
     }
+    /// One configuration read (`data` = None) or write, the way Linux
+    /// `tb_cfg_read_raw` / `tb_cfg_write_raw` send it (ctl.c:956-1015,
+    /// 1030-1090): up to [`CFG_RETRIES`] requests, each with a fresh
+    /// sequence number (`request.addr.seq = retries++`) and its own
+    /// [`CFG_TIMEOUT_MS`] wait; only a timeout is retried. A late reply
+    /// to an earlier attempt cannot satisfy a later one: `match_reply`
+    /// requires the attempt's route, address and sequence number. A
+    /// transaction that times out on every attempt returns `Timeout`
+    /// and leaves the channel usable, as in Linux. A transaction dropped
+    /// mid-wait (its reply may still be in flight) and a malformed
+    /// terminal reply poison the channel.
     async fn transaction(
         &mut self,
         route: u64,
-        addr: Address,
+        mut addr: Address,
         data: Option<&[u32]>,
     ) -> Result<Vec<u32>, Error> {
         if self.failed {
@@ -128,45 +172,59 @@ impl Control {
         {
             return Err(Error::Invalid);
         }
+        if data.is_some_and(|data| data.len() != addr.length as usize) {
+            return Err(Error::Invalid);
+        }
         let kind = if data.is_some() { 2 } else { 1 };
         let header = Header { route, unknown: 0 }.encode();
-        let mut words = alloc::vec![header[0], header[1], addr.encode()];
-        if let Some(data) = data {
-            if data.len() != addr.length as usize {
-                return Err(Error::Invalid);
+        for attempt in 0..CFG_RETRIES {
+            self.sequence = (self.sequence + 1) & 3;
+            addr.seq = self.sequence;
+            let mut words = alloc::vec![header[0], header[1], addr.encode()];
+            if let Some(data) = data {
+                words.extend_from_slice(data);
             }
-            words.extend_from_slice(data);
-        }
-        self.ring.send(kind, &words)?;
-        self.failed = true;
-        let deadline = narf_time::Deadline::after_ms(1000);
-        loop {
-            for _ in 0..32 {
-                match self.ring.receive() {
-                    Ok(Some(packet)) => {
-                        if self.event(&packet)? {
-                            continue;
+            self.ring.send(kind, &words)?;
+            // Poisoned until this attempt resolves: if the future is
+            // dropped mid-wait, its reply may still arrive.
+            self.failed = true;
+            let deadline = narf_time::Deadline::after_ms(CFG_TIMEOUT_MS);
+            loop {
+                for _ in 0..32 {
+                    match self.ring.receive() {
+                        Ok(Some(packet)) => {
+                            if self.event(&packet)? {
+                                continue;
+                            }
+                            if let Some(result) = match_reply(&packet, route, addr, kind) {
+                                self.failed = matches!(result, Err(Error::Invalid));
+                                return result;
+                            }
                         }
-                        if let Some(result) = match_reply(&packet, route, addr, kind) {
-                            self.failed = matches!(result, Err(Error::Invalid));
-                            return result;
+                        Ok(None) => break,
+                        Err(Error::Invalid) => continue,
+                        Err(e) => {
+                            self.failed = true;
+                            return Err(e);
                         }
-                    }
-                    Ok(None) => break,
-                    Err(Error::Invalid) => continue,
-                    Err(e) => {
-                        self.failed = true;
-                        return Err(e);
                     }
                 }
+                if deadline.expired() {
+                    break;
+                }
+                self.ring.wait(1).await;
             }
-            if deadline.expired() {
-                // No sequence-number reuse after a timed-out transaction.
-                self.failed = true;
-                return Err(Error::Timeout);
+            // Timed out. The next attempt carries a different sequence
+            // number, so this attempt's late reply cannot match it.
+            self.failed = false;
+            if attempt + 1 < CFG_RETRIES {
+                narf_time::SleepUntil::new(
+                    narf_time::Deadline::after_us(CFG_RETRY_GAP_US).as_instant(),
+                )
+                .await;
             }
-            self.ring.wait(1).await;
         }
+        Err(Error::Timeout)
     }
 }
 
@@ -401,7 +459,7 @@ pub trait Config {
         data: &[u32],
     ) -> Result<(), Error>;
 }
-impl Config for Control {
+impl<R: Link> Config for Control<R> {
     async fn read(
         &mut self,
         route: u64,
@@ -410,7 +468,7 @@ impl Config for Control {
         offset: u16,
         len: u8,
     ) -> Result<Vec<u32>, Error> {
-        self.sequence = (self.sequence + 1) & 3;
+        // `transaction` assigns the sequence number per attempt.
         self.transaction(
             route,
             Address {
@@ -418,7 +476,7 @@ impl Config for Control {
                 length: len,
                 port,
                 space,
-                seq: self.sequence,
+                seq: 0,
             },
             None,
         )
@@ -435,7 +493,6 @@ impl Config for Control {
         if data.len() > 60 {
             return Err(Error::Invalid);
         }
-        self.sequence = (self.sequence + 1) & 3;
         self.transaction(
             route,
             Address {
@@ -443,7 +500,7 @@ impl Config for Control {
                 length: data.len() as u8,
                 port,
                 space,
-                seq: self.sequence,
+                seq: 0,
             },
             Some(data),
         )
@@ -808,5 +865,165 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/control",
         usb4_data_path_approval_refusals_write_nothing
+    );
+
+    /// What the scripted router does with the n-th request it sees.
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        /// Never answer (the request is lost).
+        Drop,
+        /// Answer this request, every read DWORD = the value.
+        Answer(u32),
+        /// Do not answer this request; answer request `n` instead,
+        /// late, with the value.
+        LateFor(usize, u32),
+    }
+    /// A router at the far end of ring zero that follows a script.
+    #[derive(Debug, Default)]
+    struct ScriptedRouter {
+        script: Vec<Act>,
+        sent: Vec<(u8, Vec<u32>)>,
+        rx: alloc::collections::VecDeque<Packet>,
+    }
+    impl ScriptedRouter {
+        fn new(script: &[Act]) -> Self {
+            Self {
+                script: script.to_vec(),
+                ..Self::default()
+            }
+        }
+        fn reply(kind: u8, request: &[u32], value: u32) -> Packet {
+            // Replies set the top bit of the header's first DWORD.
+            let mut words = alloc::vec![request[0] | (1 << 31), request[1], request[2]];
+            if kind == 1 {
+                let length = Address::decode(request[2]).unwrap().length;
+                words.extend(core::iter::repeat_n(value, length as usize));
+            }
+            Packet { kind, words }
+        }
+        fn seqs(&self) -> Vec<u8> {
+            self.sent
+                .iter()
+                .map(|(_, w)| Address::decode(w[2]).unwrap().seq)
+                .collect()
+        }
+    }
+    impl Link for ScriptedRouter {
+        fn send(&mut self, kind: u8, words: &[u32]) -> Result<(), Error> {
+            let n = self.sent.len();
+            self.sent.push((kind, words.to_vec()));
+            match self.script.get(n).copied().unwrap_or(Act::Drop) {
+                Act::Drop => {}
+                Act::Answer(value) => self.rx.push_back(Self::reply(kind, words, value)),
+                Act::LateFor(earlier, value) => {
+                    let (k, w) = self.sent[earlier].clone();
+                    self.rx.push_back(Self::reply(k, &w, value));
+                }
+            }
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<Packet>, Error> {
+            Ok(self.rx.pop_front())
+        }
+        async fn wait(&self, millis: u64) {
+            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(millis).as_instant()).await;
+        }
+    }
+
+    /// The timeout and retry count are Linux's: `TB_TIMEOUT` 100 ms
+    /// (tb.c:19, tb.c:3371) and `TB_CTL_RETRIES` 4 (ctl.c:22).
+    fn usb4_cfg_timeout_and_retries_match_linux() -> TestResult {
+        if CFG_TIMEOUT_MS != 100 || CFG_RETRIES != 4 {
+            return TestResult::Fail("control timeout/retries differ from Linux");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/control",
+        usb4_cfg_timeout_and_retries_match_linux
+    );
+
+    /// Lost requests are resent with a fresh sequence number each time
+    /// (ctl.c:973-1015 `request.addr.seq = retries++`), and the fourth
+    /// attempt's reply completes the read; a write retries the same way.
+    fn usb4_cfg_lost_requests_are_retried_with_fresh_sequence() -> TestResult {
+        let mut ctl = Control::new(ScriptedRouter::new(&[
+            Act::Drop,
+            Act::Drop,
+            Act::Drop,
+            Act::Answer(42),
+        ]));
+        let t0 = narf_time::monotonic_ns();
+        let read = narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 2, 1));
+        let elapsed_ms = narf_time::monotonic_ns().saturating_sub(t0) / 1_000_000;
+        if read != Ok(alloc::vec![42]) {
+            return TestResult::Fail("read answered on the 4th attempt did not complete");
+        }
+        let seqs = ctl.ring.seqs();
+        if seqs.len() != 4 || (0..4).any(|i| (i + 1..4).any(|j| seqs[i] == seqs[j])) {
+            return TestResult::Fail("retries must each carry a distinct sequence number");
+        }
+        if elapsed_ms < 3 * CFG_TIMEOUT_MS {
+            return TestResult::Fail("a retry was sent before the 100 ms timeout");
+        }
+        let mut ctl = Control::new(ScriptedRouter::new(&[Act::Drop, Act::Answer(0)]));
+        let write = narf_scheduler::block_on_spin(ctl.write(0, 0, CfgSpace::Switch, 5, &[7]));
+        if write != Ok(()) || ctl.ring.sent.len() != 2 || ctl.ring.sent.iter().any(|(k, _)| *k != 2)
+        {
+            return TestResult::Fail("write was not retried as a write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/control",
+        usb4_cfg_lost_requests_are_retried_with_fresh_sequence
+    );
+
+    /// Negative: after four lost attempts the read is a `Timeout`, sent
+    /// exactly `TB_CTL_RETRIES` times; and the channel is NOT poisoned:
+    /// Linux keeps using the control channel after a timeout, so the
+    /// next transaction goes out and completes.
+    fn usb4_cfg_timeout_leaves_channel_usable() -> TestResult {
+        let mut ctl = Control::new(ScriptedRouter::new(&[
+            Act::Drop,
+            Act::Drop,
+            Act::Drop,
+            Act::Drop,
+            Act::Answer(9),
+        ]));
+        let first = narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 0, 1));
+        if first != Err(Error::Timeout) || ctl.ring.sent.len() != CFG_RETRIES as usize {
+            return TestResult::Fail("lost read not retried exactly 4 times, then Timeout");
+        }
+        let second = narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 0, 1));
+        if second != Ok(alloc::vec![9]) {
+            return TestResult::Fail("a timeout poisoned the control channel");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/control",
+        usb4_cfg_timeout_leaves_channel_usable
+    );
+
+    /// Negative: a late reply to an earlier attempt, arriving while the
+    /// next attempt waits, does not satisfy it (Linux `tb_cfg_match`
+    /// compares the sequence number); the read completes with the reply
+    /// to its own later attempt.
+    fn usb4_cfg_late_reply_to_earlier_attempt_is_ignored() -> TestResult {
+        let mut ctl = Control::new(ScriptedRouter::new(&[
+            Act::Drop,
+            Act::LateFor(0, 0xdead),
+            Act::Answer(0x77),
+        ]));
+        let read = narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 3, 1));
+        if read != Ok(alloc::vec![0x77]) || ctl.ring.sent.len() != 3 {
+            return TestResult::Fail("a stale reply satisfied a later attempt");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/control",
+        usb4_cfg_late_reply_to_earlier_attempt_is_ignored
     );
 }
