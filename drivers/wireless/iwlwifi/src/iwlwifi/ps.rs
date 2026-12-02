@@ -527,6 +527,49 @@ pub(in crate::iwlwifi) fn rx_rate_version(hw: &super::runtime::Hardware) -> Opti
     })
 }
 
+/// `STATISTICS_NOTIFICATION` (LEGACY 0x9d) TLV version 15
+/// (`iwl_statistics_operational_ntfy`): `per_mac[mac_id]
+/// .beacon_filter_average_energy`, after mvm's `iwl_mvm_verify_stats_len`
+/// header checks (operational type, version, exact size).
+pub(in crate::iwlwifi) const STATISTICS_NOTIFICATION: u8 = 0x9d;
+pub(in crate::iwlwifi) fn legacy_stats_filter_energy(
+    payload: &[u8],
+    notif_version: u8,
+    mac_id: usize,
+) -> Option<u32> {
+    const V15_LEN: usize = 480;
+    if notif_version != 15 || mac_id >= 4 || payload.len() < V15_LEN {
+        return None;
+    }
+    if payload[0] & 0x7f != 0
+        || payload[1] != notif_version
+        || usize::from(u16::from_le_bytes([payload[2], payload[3]])) != V15_LEN
+    {
+        return None;
+    }
+    let at = 8 + mac_id * 28;
+    Some(u32::from_le_bytes(payload[at..at + 4].try_into().ok()?))
+}
+
+/// `STATISTICS_OPER_NOTIF` (STATISTICS_GROUP 0x10): `per_link[fw_link]
+/// .beacon_filter_average_energy`. mvm admits only notification v3 (444
+/// bytes); mld also v4 (492 bytes), whose per-link prefix is identical.
+pub(in crate::iwlwifi) fn oper_stats_filter_energy(
+    op: OpMode,
+    payload: &[u8],
+    fw_link: usize,
+) -> Option<u32> {
+    let admitted = match op {
+        OpMode::Mvm => payload.len() == 444,
+        OpMode::Mld => matches!(payload.len(), 444 | 492),
+    };
+    if !admitted || fw_link >= 4 {
+        return None;
+    }
+    let at = 4 + fw_link * 28;
+    Some(u32::from_le_bytes(payload[at..at + 4].try_into().ok()?))
+}
+
 /// The associated BSS as mac80211's `bss_conf` describes it to the driver.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::iwlwifi) struct Bss {
@@ -590,6 +633,8 @@ pub(in crate::iwlwifi) struct Station {
     uapsd_disable: u32,
     /// `bss_conf.cqm_rssi_thold/hyst`.
     cqm: Option<(i32, u32)>,
+    /// `bf_data.last_cqm_event` / `link->last_cqm_rssi_event` (0 = none).
+    last_cqm_event: i32,
     /// mvm `uapsd_misbehaving_ap_addr`.
     misbehaving_ap: Option<[u8; 6]>,
     /// The bytes last accepted by firmware per slot.
@@ -638,6 +683,7 @@ impl Station {
             tdls: false,
             uapsd_disable: UAPSD_DISABLE,
             cqm: None,
+            last_cqm_event: 0,
             misbehaving_ap: None,
             applied: [Some(device.to_vec()), None, None],
             inflight: None,
@@ -722,11 +768,41 @@ impl Station {
     }
 
     /// `bss_conf.cqm_rssi_thold/hyst` (BSS_CHANGED_CQM). `None` disables.
+    /// A change re-sends the beacon filter thresholds; mvm also forgets the
+    /// last CQM event (`bf_data.last_cqm_event = 0`), mld keeps it.
     pub(in crate::iwlwifi) fn set_cqm(&mut self, cqm: Option<(i32, u32)>) {
-        self.cqm = cqm.filter(|(threshold, _)| *threshold != 0);
+        let cqm = cqm.filter(|(threshold, _)| *threshold != 0);
+        if cqm == self.cqm {
+            return;
+        }
+        self.cqm = cqm;
+        if self.op == OpMode::Mvm {
+            self.last_cqm_event = 0;
+        }
     }
-    pub(in crate::iwlwifi) fn cqm(&self) -> Option<(i32, u32)> {
-        self.cqm
+
+    /// The firmware's beacon-filter average energy for this vif's link
+    /// from a statistics notification (`sig = -beacon_filter_average_energy`):
+    /// the CQM part of mvm `iwl_mvm_update_link_sig` / mld
+    /// `iwl_mld_update_link_sig`. Returns the `ieee80211_cqm_rssi_notify`
+    /// event `(high, level)` to deliver. Only a non-P2P station vif sets
+    /// `IEEE80211_VIF_SUPPORTS_CQM_RSSI`.
+    pub(in crate::iwlwifi) fn cqm_signal(&mut self, sig: i32) -> Option<(bool, i32)> {
+        if sig == 0 || self.p2p || self.bss.is_none() {
+            return None;
+        }
+        let (thold, hyst) = self.cqm.unwrap_or((0, 0));
+        let hyst = hyst.min(i32::MAX as u32) as i32;
+        let last = self.last_cqm_event;
+        let high = if thold != 0 && sig < thold && (last == 0 || sig < last.saturating_sub(hyst)) {
+            false
+        } else if sig > thold && (last == 0 || sig > last.saturating_add(hyst)) {
+            true
+        } else {
+            return None;
+        };
+        self.last_cqm_event = sig;
+        Some((high, sig))
     }
 
     /// `PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION` for firmware station

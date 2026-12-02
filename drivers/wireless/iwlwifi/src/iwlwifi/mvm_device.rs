@@ -210,6 +210,8 @@ pub(super) struct Device {
     wowlan_d3: AtomicBool,
     /// `wdev->ps` (SET_POWER_SAVE), applied by maintenance (ps.rs).
     power_save: AtomicBool,
+    /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
+    cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
     stopping: Arc<AtomicBool>,
@@ -446,6 +448,7 @@ impl Device {
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
+            cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             stopping,
             generation: Arc::new(AtomicU64::new(0)),
@@ -1207,7 +1210,11 @@ impl Device {
                     None => break,
                 }
             }
-            owner.station_set_power_save(self.power_save.load(Ordering::Acquire));
+            owner.station_set_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
+            // mvm/rx.c iwl_mvm_update_link_sig -> ieee80211_cqm_rssi_notify.
+            if let Some((high, level)) = owner.station_take_cqm_rssi() {
+                narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
+            }
             if owner.station_needs_security() {
                 for (frame, _) in output.into_iter().rev() {
                     owner.station_defer_packet(frame);
@@ -2021,6 +2028,31 @@ impl WirelessNetIface for Device {
     /// and maintenance sends the MAC power / beacon filter update.
     fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
         self.power_save.store(enabled, Ordering::Release);
+        Ok(())
+    }
+    /// mvm sets `IEEE80211_VIF_BEACON_FILTER |
+    /// IEEE80211_VIF_SUPPORTS_CQM_RSSI` on the non-P2P station vif.
+    fn supports_cqm_rssi(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    /// No `NL80211_EXT_FEATURE_CQM_RSSI_LIST`; mac80211 refuses range
+    /// configuration on a `VIF_BEACON_FILTER` vif.
+    fn supports_cqm_rssi_list(&self) -> bool {
+        false
+    }
+    /// BSS_CHANGED_CQM: maintenance resends the beacon filter thresholds.
+    fn set_cqm_rssi(&self, config: Option<narf_wireless::CqmRssiConfig>) -> Result<(), i32> {
+        if !self.supports_cqm_rssi() {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        let cqm = match config {
+            None => None,
+            Some(config) if config.thresholds_dbm.len() == 1 => {
+                Some((config.thresholds_dbm[0], config.hysteresis_db))
+            }
+            Some(_) => return Err(narf_wireless::EOPNOTSUPP),
+        };
+        *self.cqm.lock() = cqm;
         Ok(())
     }
     fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {

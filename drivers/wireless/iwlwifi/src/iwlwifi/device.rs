@@ -69,6 +69,8 @@ pub struct Device {
     mlo_report: IrqSafeSpinLock<Option<narf_wireless::MloConnection>>,
     /// `wdev->ps` (SET_POWER_SAVE), applied by the worker (ps.rs).
     power_save: AtomicBool,
+    /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by the worker.
+    cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -333,6 +335,7 @@ impl Device {
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
+            cqm: IrqSafeSpinLock::new(None),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -992,6 +995,13 @@ impl Device {
             if connection.take_cqm_beacon_loss() && self.current_owner() {
                 narf_wireless::nl80211::notify_cqm_beacon_loss(self.name());
             }
+            // mvm/rx.c iwl_mvm_update_link_sig, mld/stats.c
+            // iwl_mld_update_link_sig -> ieee80211_cqm_rssi_notify.
+            if let Some((high, level)) = connection.take_cqm_rssi() {
+                if self.current_owner() {
+                    narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
+                }
+            }
             match connection.reorder_tick() {
                 Ok(frames) => {
                     for bytes in frames {
@@ -1032,7 +1042,7 @@ impl Device {
             output.clear();
         }
         if let Some(connection) = state.connection.as_mut() {
-            connection.set_user_power_save(self.power_save.load(Ordering::Acquire));
+            connection.set_station_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
         }
         let maintenance = !state.needs_reset
             && !state.hardware.is_failed()
@@ -1873,6 +1883,38 @@ impl WirelessNetIface for Device {
     /// `vif->cfg.ps` and sends the MAC power / beacon filter update.
     fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
         self.power_save.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
+    /// mvm/mld set `IEEE80211_VIF_BEACON_FILTER |
+    /// IEEE80211_VIF_SUPPORTS_CQM_RSSI` on a non-P2P station vif: the
+    /// firmware beacon filter carries the threshold and the statistics
+    /// path reports crossings.
+    fn supports_cqm_rssi(&self) -> bool {
+        self.current_iftype() == 2
+    }
+
+    /// mac80211 refuses `set_cqm_rssi_range_config` for a
+    /// `VIF_BEACON_FILTER` vif and iwlwifi does not advertise
+    /// `NL80211_EXT_FEATURE_CQM_RSSI_LIST`.
+    fn supports_cqm_rssi_list(&self) -> bool {
+        false
+    }
+
+    /// `ieee80211_set_cqm_rssi_config` -> BSS_CHANGED_CQM: the worker
+    /// resends the beacon filter with the new threshold.
+    fn set_cqm_rssi(&self, config: Option<narf_wireless::CqmRssiConfig>) -> Result<(), i32> {
+        if !self.supports_cqm_rssi() {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        let cqm = match config {
+            None => None,
+            Some(config) if config.thresholds_dbm.len() == 1 => {
+                Some((config.thresholds_dbm[0], config.hysteresis_db))
+            }
+            Some(_) => return Err(narf_wireless::EOPNOTSUPP),
+        };
+        *self.cqm.lock() = cqm;
         Ok(())
     }
 

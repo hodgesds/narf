@@ -446,3 +446,106 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/ps",
     smoke_iwl_ps_mld_station_needs_beacon_info_and_uapsd_default_off
 );
+
+fn smoke_iwl_ps_cqm_signal_follows_update_link_sig() -> TestResult {
+    check(|| {
+        let device = device_power(OpMode::Mvm, PowerScheme::Bps, false, false, 7, false);
+        let mut station = Station::new(
+            OpMode::Mvm,
+            fw(1),
+            PowerScheme::Bps,
+            0,
+            false,
+            false,
+            device,
+        )
+        .map_err(|_| "mvm ABI refused")?;
+        require(
+            station.cqm_signal(-60).is_none(),
+            "no event before association",
+        )?;
+        station.associate(bss(1), true, false);
+        require(
+            station.cqm_signal(-60).is_none(),
+            "no event without a threshold",
+        )?;
+        station.set_cqm(Some((-70, 5)));
+        require(station.cqm_signal(0).is_none(), "zero RSSI is skipped")?;
+        require(
+            station.cqm_signal(-60) == Some((true, -60)),
+            "first event above",
+        )?;
+        require(station.cqm_signal(-62).is_none(), "inside hysteresis")?;
+        require(
+            station.cqm_signal(-75) == Some((false, -75)),
+            "below threshold",
+        )?;
+        require(
+            station.cqm_signal(-78).is_none(),
+            "below, within hysteresis",
+        )?;
+        require(
+            station.cqm_signal(-81) == Some((false, -81)),
+            "below by more than hyst",
+        )?;
+        require(station.cqm_signal(-69) == Some((true, -69)), "back above")?;
+        // mvm forgets the last event on BSS_CHANGED_CQM.
+        station.set_cqm(Some((-50, 2)));
+        require(
+            station.cqm_signal(-69) == Some((false, -69)),
+            "mvm reset last event",
+        )?;
+        station.set_cqm(None);
+        require(station.cqm_signal(-90).is_none(), "disabled")
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/ps",
+    smoke_iwl_ps_cqm_signal_follows_update_link_sig
+);
+
+fn smoke_iwl_ps_statistics_beacon_filter_energy_layouts() -> TestResult {
+    check(|| {
+        let mut legacy = alloc::vec![0u8; 480];
+        legacy[1] = 15;
+        legacy[2..4].copy_from_slice(&480u16.to_le_bytes());
+        legacy[8..12].copy_from_slice(&63u32.to_le_bytes());
+        legacy[36..40].copy_from_slice(&40u32.to_le_bytes());
+        require(
+            legacy_stats_filter_energy(&legacy, 15, 0) == Some(63),
+            "v15 per_mac[0]",
+        )?;
+        require(
+            legacy_stats_filter_energy(&legacy, 15, 1) == Some(40),
+            "v15 per_mac[1]",
+        )?;
+        require(
+            legacy_stats_filter_energy(&legacy, 14, 0).is_none(),
+            "v14 not admitted",
+        )?;
+        legacy[0] = 1;
+        require(
+            legacy_stats_filter_energy(&legacy, 15, 0).is_none(),
+            "non-operational type",
+        )?;
+        let mut oper = alloc::vec![0u8; 444];
+        oper[4..8].copy_from_slice(&58u32.to_le_bytes());
+        require(
+            oper_stats_filter_energy(OpMode::Mvm, &oper, 0) == Some(58),
+            "v3 per_link[0]",
+        )?;
+        oper.resize(492, 0);
+        require(
+            oper_stats_filter_energy(OpMode::Mvm, &oper, 0).is_none(),
+            "mvm needs v3",
+        )?;
+        require(
+            oper_stats_filter_energy(OpMode::Mld, &oper, 0) == Some(58),
+            "mld v4",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/ps",
+    smoke_iwl_ps_statistics_beacon_filter_energy_layouts
+);

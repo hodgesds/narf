@@ -876,6 +876,8 @@ impl Wire {
                 matches!(body.len(), 44 | 60) && word(body, 24) == 1,
                 "Sc station beacon filter",
             )?,
+            // connection_ps.rs: clear + periodic statistics at association.
+            (2, 0xf) => require(body.len() == 12, "Sc station statistics request")?,
             _ => return Err("unexpected command in Sc composition"),
         }
         if (group, cmd) == (5, 0x0d) && self.fault == Fault::HoldRfh {
@@ -1984,6 +1986,7 @@ impl Guard {
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
             power_save: AtomicBool::new(true),
+            cqm: IrqSafeSpinLock::new(None),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

@@ -61,10 +61,9 @@ pub(super) struct Prepared {
     /// PMF receive owner (IGTKs, management PN) when `status.pmf`.
     pub(super) pmf: super::pmf::PmfRx,
     pub(super) tx_amsdu: super::tx_amsdu::Limits,
-    /// Station power save (ps.rs, mvm op-mode); `None` without a supported
-    /// MAC/device power ABI.
-    pub(super) ps: Option<super::super::ps::Station>,
-    pub(super) ps_rate_version: Option<u8>,
+    /// Station power save and CQM RSSI (mvm_ps.rs); `None` without a
+    /// supported MAC/device power ABI.
+    pub(super) ps: Option<alloc::boxed::Box<super::ps_station::PowerSave>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -350,7 +349,6 @@ impl Owner {
             pmf: super::pmf::PmfRx::default(),
             tx_amsdu: super::tx_amsdu::Limits::default(),
             ps: self.power_save_station(association.bssid),
-            ps_rate_version: super::super::ps::rx_rate_version(&self.hardware),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;

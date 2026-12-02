@@ -617,7 +617,9 @@ impl Radio {
             }
             state
                 .owner
-                .station_set_power_save(self.power_save.load(Ordering::Acquire));
+                .station_set_power(self.power_save.load(Ordering::Acquire), None);
+            // The WIFI v2 host has no CQM event.
+            let _ = state.owner.station_take_cqm_rssi();
             if state.owner.station_needs_security() {
                 for frame in output.into_iter().rev() {
                     state.owner.station_defer_packet(frame);

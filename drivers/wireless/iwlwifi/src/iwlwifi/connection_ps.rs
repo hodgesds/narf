@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
-//! Gen3 (AX210 mvm / Bz-Sc mld) station power save for the association
-//! owned by [`Connection`] (ps.rs). The station vif's MAC power and beacon
-//! filter are reconciled on the ordered maintenance worker, one firmware
-//! receipt at a time, after the 802.1X port opens.
+//! Gen3 (AX210 mvm / Bz-Sc mld) station power save and CQM RSSI for the
+//! association owned by [`Connection`] (ps.rs). The station vif's MAC power
+//! and beacon filter are reconciled on the ordered maintenance worker, one
+//! firmware receipt at a time, after the 802.1X port opens.
 use super::super::ps;
 use super::*;
+
+/// The association's power-save owner and its statistics consumer.
+#[derive(Debug)]
+pub(in crate::iwlwifi) struct PowerSave {
+    station: ps::Station,
+    op: ps::OpMode,
+    /// Firmware RX rate format for the beacon-rate LPRX decision.
+    rate_version: Option<u8>,
+    /// `STATISTICS_OPER_NOTIF` version (mvm admits only v3).
+    oper_stats_version: Option<u8>,
+    /// Periodic statistics were requested for this association.
+    statistics: bool,
+    /// An `ieee80211_cqm_rssi_notify` event awaiting delivery.
+    cqm_event: Option<(bool, i32)>,
+}
 
 /// mac80211 `IEEE80211_AC_VO..BK` from the WMM parameter order
 /// (`qos::TIDS`: BK, BE, VI, VO).
@@ -63,33 +78,63 @@ impl Connection {
             false,
         );
         station.set_authorized(self.authorized);
-        self.ps_rate_version = ps::rx_rate_version(hw);
-        self.ps = Some(station);
+        self.ps = Some(alloc::boxed::Box::new(PowerSave {
+            station,
+            op,
+            rate_version: ps::rx_rate_version(hw),
+            oper_stats_version: hw.version(0x10, 0).map(|v| v.1),
+            statistics: false,
+            cqm_event: None,
+        }));
     }
 
-    /// `ieee80211_set_power_mgmt` reached the association (the device's
-    /// current `wdev->ps`, synchronized by every worker step).
-    pub(in crate::iwlwifi) fn set_user_power_save(&mut self, enabled: bool) {
+    /// `ieee80211_set_power_mgmt` and `bss_conf.cqm_rssi_thold/hyst`
+    /// reached the association (the device's current `wdev->ps` and CQM
+    /// configuration, synchronized by every worker step).
+    pub(in crate::iwlwifi) fn set_station_power(&mut self, enabled: bool, cqm: Option<(i32, u32)>) {
         if let Some(ps) = self.ps.as_mut() {
-            ps.set_user_ps(enabled);
+            ps.station.set_user_ps(enabled);
+            ps.station.set_cqm(cqm);
         }
+    }
+
+    /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
+    pub(in crate::iwlwifi) fn take_cqm_rssi(&mut self) -> Option<(bool, i32)> {
+        self.ps.as_mut()?.cqm_event.take()
     }
 
     /// mvm `iwl_mvm_power_uapsd_misbehaving_ap_notif` for the AP station
-    /// (firmware station 0 of this owner).
+    /// (firmware station 0 of this owner), and the statistics consumer
+    /// (mvm `iwl_mvm_handle_rx_system_oper_stats`, mld
+    /// `iwl_mld_process_per_link_stats`) for the association link FW0.
     pub(super) fn power_save_notification(&mut self, packet: &super::super::runtime::Packet) {
-        if packet.receive_queue != 0
-            || (packet.header.group_id, packet.header.cmd) != (0, ps::UAPSD_MISBEHAVING_NOTIF)
-        {
+        let Some(ps) = self.ps.as_mut() else {
+            return;
+        };
+        if packet.receive_queue != 0 {
             return;
         }
-        if let Some(ps) = self.ps.as_mut() {
-            ps.uapsd_misbehaving(&packet.payload, 0);
+        let key = (packet.header.group_id, packet.header.cmd);
+        if key == (0, ps::UAPSD_MISBEHAVING_NOTIF) {
+            ps.station.uapsd_misbehaving(&packet.payload, 0);
+        } else if key == super::super::sc_emlsr::STATISTICS_OPER_NOTIF {
+            if ps.op == ps::OpMode::Mvm && ps.oper_stats_version != Some(3) {
+                return;
+            }
+            let Some(energy) = ps::oper_stats_filter_energy(ps.op, &packet.payload, 0) else {
+                return;
+            };
+            let sig = -(energy.min(i32::MAX as u32) as i32);
+            if let Some(event) = ps.station.cqm_signal(sig) {
+                ps.cqm_event = Some(event);
+            }
         }
     }
 
     pub(super) fn power_save_pending(&self) -> bool {
-        self.ps.as_ref().is_some_and(ps::Station::pending)
+        self.ps
+            .as_ref()
+            .is_some_and(|ps| !ps.statistics || ps.station.pending())
     }
 
     /// One beacon of the association link: the first one is mac80211's
@@ -99,27 +144,48 @@ impl Connection {
             return;
         };
         let dtim = mpdu.body(24, 0).map(scan_api::dtim_period);
-        let lprx = self
-            .ps_rate_version
+        let lprx = ps
+            .rate_version
             .is_some_and(|version| ps::beacon_rate_lprx(mpdu.rate_n_flags, version));
-        ps.observe_beacon(dtim, lprx);
+        ps.station.observe_beacon(dtim, lprx);
     }
 
-    /// Send whatever MAC power / beacon filter / device power command the
-    /// current policy still needs (mvm `iwl_mvm_power_update_mac`, mld
-    /// `iwl_mld_update_mac_power` + `iwl_mld_enable_beacon_filter`).
+    /// Request the association's periodic statistics (BSS_CHANGED_ASSOC:
+    /// mld `iwl_mld_clear_stats_in_fw` + `iwl_mld_request_periodic_fw_stats`,
+    /// mvm `iwl_mvm_request_statistics(clear)` +
+    /// `iwl_mvm_request_periodic_system_statistics`) unless the MLO link
+    /// selection owner does it, then send whatever MAC power / beacon
+    /// filter / device power command the current policy still needs (mvm
+    /// `iwl_mvm_power_update_mac`, mld `iwl_mld_update_mac_power` +
+    /// `iwl_mld_enable_beacon_filter`).
     pub(super) async fn service_power_save(
         &mut self,
         hw: &mut Hardware,
     ) -> Result<(), &'static str> {
+        let mlo_statistics = self.multi_link() && !hw.is_mvm89();
         let Some(ps) = self.ps.as_mut() else {
             return Ok(());
         };
-        while let Some(command) = ps.next() {
+        if !ps.statistics {
+            ps.statistics = true;
+            if !mlo_statistics && !self.mlo_select.authorized_setup && hw.version(2, 0xf).is_some()
+            {
+                let (group, cmd) = super::super::sc_emlsr::SYSTEM_STATISTICS_CMD;
+                let clear = super::super::sc_emlsr::stats_command(true, false);
+                let periodic = super::super::sc_emlsr::stats_command(false, true);
+                hw.command(group, cmd, &clear).await?;
+                hw.command(group, cmd, &periodic).await?;
+                self.mlo_select.authorized_setup = true;
+            }
+        }
+        let Some(ps) = self.ps.as_mut() else {
+            return Ok(());
+        };
+        while let Some(command) = ps.station.next() {
             let receipt = hw
                 .command(command.group, command.command, &command.body)
                 .await;
-            ps.complete(receipt.is_ok());
+            ps.station.complete(receipt.is_ok());
             receipt?;
         }
         Ok(())

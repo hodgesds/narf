@@ -965,6 +965,7 @@ impl Radio {
                 // The WIFI v2 host has no CQM event; the loss itself is
                 // reported below once the beacon bound expires.
                 let _ = connection.take_cqm_beacon_loss();
+                let _ = connection.take_cqm_rssi();
                 match connection.reorder_tick() {
                     Ok(frames) => {
                         for bytes in frames {
@@ -994,7 +995,7 @@ impl Radio {
             return step;
         }
         if let Some(connection) = state.connection.as_mut() {
-            connection.set_user_power_save(self.power_save.load(Ordering::Acquire));
+            connection.set_station_power(self.power_save.load(Ordering::Acquire), None);
         }
         let maintenance = state.connection.as_ref().is_some_and(|connection| {
             connection.authorized && (!state.eapol.is_empty() || connection.maintenance_pending())

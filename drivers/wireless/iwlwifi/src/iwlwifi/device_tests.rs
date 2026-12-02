@@ -92,6 +92,7 @@ impl Fixture {
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
             power_save: AtomicBool::new(true),
+            cqm: IrqSafeSpinLock::new(None),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });

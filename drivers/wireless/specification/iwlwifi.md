@@ -5440,6 +5440,37 @@ fw/api/power.h and mac80211 mlme.c `ieee80211_powersave_allowed`; code in
   mvm U-APSD no-aggregation TCM detection (only with non-default
   `uapsd_disable`); the CSA/low-latency inputs (§§3.93–3.94).
 
+### 3.91 CQM RSSI (B9)
+
+Linux mvm/power.c `iwl_mvm_beacon_filter_set_cqm_params`, mvm/rx.c
+`iwl_mvm_update_link_sig` (via `iwl_mvm_stats_ver_15` /
+`iwl_mvm_handle_rx_system_oper_stats`), mld/power.c
+`iwl_mld_enable_beacon_filter` and mld/stats.c `iwl_mld_update_link_sig`.
+
+- **Advertisement.** `supports_cqm_rssi` on the station iftype only (the
+  non-P2P station vif sets `VIF_BEACON_FILTER | VIF_SUPPORTS_CQM_RSSI`).
+  `supports_cqm_rssi_list` is false, as in Linux: iwlwifi does not set
+  `CQM_RSSI_LIST` and mac80211 refuses range configuration on a
+  beacon-filter vif.
+- **Configuration.** `set_cqm_rssi` stores the single threshold and
+  hysteresis; the worker applies it as BSS_CHANGED_CQM: the beacon filter
+  (§3.90) is resent with `bf_energy_delta = hyst` and
+  `bf_roaming_state = -thold`; mvm also forgets the last event.
+- **Measurement.** Gen2 API77 consumes `STATISTICS_NOTIFICATION` TLV v15
+  (480 bytes, operational header checked) `per_mac[0]`; Gen3 requests
+  periodic statistics at association (`SYSTEM_STATISTICS_CMD` clear, then
+  5 s periodic, unless the MLO link-selection owner already did) and
+  consumes `STATISTICS_OPER_NOTIF` `per_link[0]` (mvm: v3 only; mld: v3/v4).
+  `sig = -beacon_filter_average_energy`; zero is skipped; LOW/HIGH with
+  hysteresis exactly as the Linux iterators.
+- **Delivery.** `NL80211_CMD_NOTIFY_CQM` (`notify_cqm_rssi`) from the
+  Gen2/Gen3 workers; CQM beacon loss (existing) is unchanged.
+- **Not covered.** The iwlwifi.ko WIFI v2 KABI has no CQM configuration or
+  event (events are dropped there; the host would need a CQM op and flag).
+  Pre-v15 legacy statistics layouts (not used by the claimed firmware).
+  mvm's synchronous wait for the clear-statistics notifications. BT-coex
+  RSSI events from the same iterator (lane plat, B20).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
