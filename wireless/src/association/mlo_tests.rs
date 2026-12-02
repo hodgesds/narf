@@ -854,3 +854,31 @@ smoke!(
     smoke_mld_basic_mle_beside_reconfiguration_mle,
     basic_beside_reconf
 );
+
+/// mlme.c ieee80211_mgd_check_cross_link_csa reads another link's CSA from
+/// its per-STA profile in the Basic MLE (after the STA Info).
+fn cross_link_profile() -> Result<(), &'static str> {
+    let mut value = mle();
+    // Per-STA profile: link 5, STA Info length 1, then a CSA element.
+    value.extend_from_slice(&[0, 8, 0x05, 0x00, 1, 37, 3, 1, 44, 5]);
+    let mut ies = Vec::new();
+    element(&mut ies, 0, b"narf");
+    element(&mut ies, 255, &value);
+    check!(
+        mlo::basic_profile_elements(&ies, 5).as_deref() == Some(&[37, 3, 1, 44, 5][..]),
+        "per-STA profile elements of link 5"
+    );
+    check!(
+        mlo::basic_profile_elements(&ies, 3).is_none()
+            && mlo::basic_profile_elements(&ies, 15).is_none(),
+        "profile for a link the MLE does not carry"
+    );
+    let mut plain = Vec::new();
+    element(&mut plain, 255, &mle());
+    check!(
+        mlo::basic_profile_elements(&plain, 5).is_none(),
+        "profile from an MLE without per-STA profiles"
+    );
+    Ok(())
+}
+smoke!(smoke_mld_cross_link_profile_elements, cross_link_profile);

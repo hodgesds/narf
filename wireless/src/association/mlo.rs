@@ -490,6 +490,19 @@ impl BasicMultiLink {
     }
 }
 
+/// mlme.c `ieee80211_mgd_check_cross_link_csa`: the elements of `link_id`'s
+/// per-STA profile in the Basic MLE of a beacon's element stream (after its
+/// STA Info), reassembled from Fragment subelements. `None` when the MLE is
+/// absent or invalid or carries no profile for that link.
+pub fn basic_profile_elements(ies: &[u8], link_id: u8) -> Option<Vec<u8>> {
+    let body = basic_body(ies).ok()?;
+    let mle = BasicMultiLink::parse(&body).ok()?;
+    if link_id >= MAX_LINKS || mle.profile_links() & (1u16 << link_id) == 0 {
+        return None;
+    }
+    sta_profile(&body, link_id).map(|(_, _, content)| content)
+}
+
 /// One affiliated per-STA profile header (Linux ieee80211-eht.h
 /// IEEE80211_MLE_STA_CONTROL_*). Only bounded header facts are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

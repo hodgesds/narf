@@ -410,6 +410,41 @@ impl ValidLink {
         put32(&mut tlc, 0, 1 << station);
         Ok(tlc)
     }
+    /// The link's chandef in the csa.rs width encoding.
+    pub fn chandef(&self) -> super::csa::Chandef {
+        super::csa::Chandef {
+            primary: self.beacon.channel,
+            width: self.phy.width,
+            center: self.phy.center,
+        }
+    }
+    /// mlme.c `ieee80211_csa_switch_work` for this link (mac80211 replaces
+    /// `link->conf->chanreq` with the CSA's): it moves to `oper`, a
+    /// 2.4/5 GHz target of its announcement. The PHY is re-derived from the
+    /// AP's old-channel elements `ies` retargeted to `oper`
+    /// (`Negotiated::switched`, as the association link), with `host` the
+    /// new span's host/firmware power (`None`: `cfg80211_chandef_usable`
+    /// fails) and the AP's own limit from its elements, as at acceptance.
+    /// A 6 GHz link is not followed.
+    pub fn switch_channel(
+        &mut self,
+        local: super::ht_vht::Local,
+        ies: &[u8],
+        oper: super::csa::Chandef,
+        host: Option<i8>,
+    ) -> Result<(), &'static str> {
+        if self.six.is_some() || self.beacon.band == super::native_band::Band::Six {
+            return Err("native MLD 6GHz link channel switch is not followed");
+        }
+        let host = host.ok_or("AP switches an MLD link to an unusable channel")?;
+        let phy = self.phy.switched(local, ies, oper, self.qos.is_some())?;
+        let ap =
+            super::ap_power_limit::ap_limit_in_ies(ies, self.beacon.capabilities, oper.primary)?;
+        self.max_power = ap.map_or(host, |limit| i16::from(host).min(limit) as i8);
+        self.phy = phy;
+        self.beacon.channel = oper.primary;
+        Ok(())
+    }
     /// This link's group keys for its link STA only.
     pub fn group_keys(&self) -> alloc::vec::Vec<LinkKey> {
         let mut keys = alloc::vec::Vec::new();

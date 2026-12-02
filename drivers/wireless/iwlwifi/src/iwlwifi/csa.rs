@@ -362,6 +362,9 @@ pub(super) fn parse(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
     Beacon,
+    /// The link's per-STA profile in another link's beacon
+    /// (`ieee80211_mgd_check_cross_link_csa`).
+    OtherLink,
     ProtectedAction,
     UnprotectedAction,
 }
@@ -376,6 +379,9 @@ pub(super) enum Event {
     PostBeacon,
     /// `ieee80211_sta_abort_chanswitch`.
     Abort,
+    /// An inactive link's CSA is no longer in its per-STA profile:
+    /// `ieee80211_sta_other_link_csa_disappeared` checks the RNR.
+    Disappeared,
     /// csa_connection_drop_work (no deauth when TX was blocked).
     Disconnect(&'static str),
 }
@@ -426,6 +432,23 @@ impl Station {
         current: Chandef,
         usable: impl FnOnce(Chandef) -> bool,
     ) -> Event {
+        self.process_link(source, parsed, current, usable, true)
+    }
+
+    /// [`Self::process`] for one link of an MLD association, `link_active`
+    /// as `ieee80211_vif_link_active`. An announcement learned from another
+    /// link's beacon (`Source::OtherLink`) only starts a switch: an active
+    /// link then waits for its own beacon, an inactive link completes when
+    /// its switch time passes (the caller's software switch) or reports
+    /// `Disappeared` when the profile no longer carries it.
+    pub(super) fn process_link(
+        &mut self,
+        source: Source,
+        parsed: Result<Option<Target>, &'static str>,
+        current: Chandef,
+        usable: impl FnOnce(Chandef) -> bool,
+        link_active: bool,
+    ) -> Event {
         let parsed = match parsed {
             Err(_) if source == Source::UnprotectedAction => return Event::None,
             Err(reason) => return self.drop_connection(None, reason),
@@ -446,6 +469,15 @@ impl Station {
                 }
                 // drv_channel_switch_rx_beacon: the new flow returns early.
                 Source::Beacon => return Event::None,
+                // An active link waits for its own beacon.
+                Source::OtherLink if link_active => return Event::None,
+                Source::OtherLink if phase == Phase::WaitingBeacon => {
+                    self.post_beacon();
+                    posted = true;
+                }
+                // Still announced: already known.
+                Source::OtherLink if parsed.is_some() => return Event::None,
+                Source::OtherLink => return Event::Disappeared,
             }
         }
         let done = if posted {
@@ -528,10 +560,70 @@ impl Station {
         }
     }
 
-    /// Association ended.
+    /// Association ended, or an inactive link's software switch completed
+    /// (`ieee80211_csa_switch_work` for an inactive link clears
+    /// `csa_active`).
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// `ieee80211_sta_abort_chanswitch` after the RNR shows the switch was
+    /// called off.
+    pub(super) fn abort_switch(&mut self) {
+        self.abort();
+    }
+}
+
+/// mlme.c `link->u.mgd.csa.time`: `(max(count, 1) - 1) * beacon_int` TU
+/// after the announcement, in milliseconds.
+pub(super) fn switch_delay_ms(count: u8, beacon_interval_tu: u16) -> u64 {
+    let tu = u64::from(count.max(1) - 1) * u64::from(beacon_interval_tu);
+    tu * 1024 / 1000
+}
+
+/// cfg80211 `ieee80211_operating_class_to_band`: 0 = 2.4 GHz, 1 = 5 GHz,
+/// 2 = 6 GHz.
+fn class_band(class: u8) -> Option<u8> {
+    match class {
+        81..=84 => Some(0),
+        112 | 115..=130 => Some(1),
+        131..=137 => Some(2),
+        _ => None,
+    }
+}
+
+/// mlme.c `ieee80211_sta_csa_rnr_iter` over the Reduced Neighbor Report
+/// elements of `ies`: the (band, channel) cfg80211 `cfg80211_iter_rnr`
+/// finds for `link_id` of AP MLD `mld_id` in a TBTT-type entry of at least
+/// `ieee80211_tbtt_info_ge_11` (16 octets). `None` when no entry names
+/// the link or its operating class has no band (both disconnect).
+pub(super) fn rnr_link_channel(ies: &[u8], mld_id: u8, link_id: u8) -> Option<(u8, u8)> {
+    let mut rest = ies;
+    while let [id, len, tail @ ..] = rest {
+        let body = tail.get(..usize::from(*len))?;
+        rest = &tail[body.len()..];
+        if *id != 201 {
+            continue;
+        }
+        let mut pos = body;
+        while pos.len() >= 4 {
+            let (header, len) = (pos[0], usize::from(pos[1]));
+            let count = usize::from(header >> 4) + 1;
+            let Some(entries) = pos.get(4..4 + count * len) else {
+                break;
+            };
+            if header & 3 == 0 && len >= 16 {
+                for info in entries.chunks_exact(len) {
+                    let params = u16::from_le_bytes([info[14], info[15]]);
+                    if info[13] == mld_id && (params & 0xf) as u8 == link_id {
+                        return class_band(pos[2]).map(|band| (band, pos[3]));
+                    }
+                }
+            }
+            pos = &pos[4 + count * len..];
+        }
+    }
+    None
 }
 
 /// `CHANNEL_SWITCH_START_NOTIF` id: v1 `id_and_color` (mac id in the low

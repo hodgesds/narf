@@ -331,3 +331,104 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/csa",
     smoke_iwl_csa_retarget_operation_elements
 );
+
+/// mlme.c `ieee80211_sta_process_chanswitch` with
+/// IEEE80211_CSA_SOURCE_OTHER_LINK (cross-link CSA from a per-STA profile),
+/// `ieee80211_sta_other_link_csa_disappeared`'s RNR lookup and
+/// `u.mgd.csa.time`.
+fn smoke_iwl_csa_other_link_inactive_and_rnr() -> TestResult {
+    check(|| {
+        let current = def(36, 0, 36);
+        let target = Target {
+            ap: def(44, 0, 44),
+            oper: def(44, 0, 44),
+            block_tx: true,
+            count: 4,
+        };
+        // An inactive link learns its switch from another link's beacon.
+        let mut st = Station::default();
+        require(
+            st.process_link(Source::OtherLink, Ok(Some(target)), current, |_| true, false)
+                == Event::Start(target)
+                && st.active()
+                && st.blocked_tx,
+            "other-link CSA starts on an inactive link",
+        )?;
+        require(
+            st.process_link(Source::OtherLink, Ok(Some(target)), current, |_| true, false)
+                == Event::None,
+            "a still-announced switch is already known",
+        )?;
+        require(
+            st.process_link(Source::OtherLink, Ok(None), current, |_| true, false)
+                == Event::Disappeared
+                && st.active(),
+            "a vanished announcement asks for the RNR check",
+        )?;
+        st.abort_switch();
+        require(!st.active() && !st.blocked_tx, "RNR abort clears csa_active")?;
+        // An active link waits for its own beacon once a switch is known.
+        let mut st = Station::default();
+        require(
+            st.process_link(Source::OtherLink, Ok(Some(target)), current, |_| true, true)
+                == Event::Start(target),
+            "other-link CSA starts on an active link",
+        )?;
+        require(
+            st.process_link(Source::OtherLink, Ok(None), current, |_| true, true) == Event::None
+                && st.active(),
+            "an active link ignores the other link once switching",
+        )?;
+        require(st.firmware_started() && st.switching(), "firmware starts it")?;
+        st.switched();
+        // Deactivated before its first beacon: the other link completes it.
+        require(
+            st.process_link(Source::OtherLink, Ok(None), target.oper, |_| true, false)
+                == Event::PostBeacon
+                && !st.active(),
+            "waiting_bcn completes from the other link when inactive",
+        )?;
+        // Same channel from another link is ignored, as an action.
+        let mut st = Station::default();
+        let same = Target {
+            oper: current,
+            ap: current,
+            ..target
+        };
+        require(
+            st.process_link(Source::OtherLink, Ok(Some(same)), current, |_| true, false)
+                == Event::None
+                && !st.active(),
+            "other-link switch to the same channel ignored",
+        )?;
+        require(
+            switch_delay_ms(4, 100) == 307 && switch_delay_ms(0, 100) == 0,
+            "csa.time = (max(count,1)-1) * beacon_int TU",
+        )?;
+        // RNR: one TBTT-type neighbour (16-octet entries), op class 115 on
+        // channel 44, entry for MLD 0 link 2.
+        let mut info = [0u8; 16];
+        info[13] = 0;
+        info[14] = 2;
+        let mut rnr = alloc::vec![201, 20, 0x00, 16, 115, 44];
+        rnr.extend_from_slice(&info);
+        require(
+            rnr_link_channel(&rnr, 0, 2) == Some((1, 44)),
+            "RNR channel of the link",
+        )?;
+        require(
+            rnr_link_channel(&rnr, 0, 3).is_none() && rnr_link_channel(&rnr, 1, 2).is_none(),
+            "RNR entry for another link or MLD",
+        )?;
+        rnr[4] = 200;
+        require(
+            rnr_link_channel(&rnr, 0, 2).is_none(),
+            "RNR operating class without a band",
+        )?;
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/csa",
+    smoke_iwl_csa_other_link_inactive_and_rnr
+);

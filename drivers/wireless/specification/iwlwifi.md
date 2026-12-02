@@ -5651,9 +5651,9 @@ and `connection_csa.rs` (Gen3 owner).
   PHY is the AP's last operation elements re-encoded for the target and
   parsed by the ordinary beacon parser; later beacons are confirmed
   against it.
-- **Not covered.** Gen2 AX200/AX201 is §3.95. 6 GHz,
-  MLO (and its per-link CSA/EMLSR exit and silent deactivation) and
-  P2P-client owners keep "reassociation required". Linux uses a second
+- **Not covered.** Gen2 AX200/AX201 is §3.95. 6 GHz and
+  P2P-client owners keep "reassociation required"; the Sc/Bz MLD
+  association follows per-link switches since §3.164. Linux uses a second
   PHY context (REASSIGN_VIF) when one is free; NARF keeps PHY 0
   (SWAP_CONTEXTS order). A switch never widens past the current width
   (a 160 MHz association keeps its 160 MHz VHT capability on another 160
@@ -8185,6 +8185,62 @@ write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
 `smoke_iwl_fw_ini_dump_collection_rules`
 (`drivers/wireless/iwlwifi/fw_dump`).
 
+### 3.164 MLO channel switch following (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_sta_process_chanswitch`
+(per link, `IEEE80211_CSA_SOURCE_OTHER_LINK`),
+`ieee80211_mgd_check_cross_link_csa`,
+`ieee80211_sta_other_link_csa_disappeared`, `ieee80211_csa_switch_work`
+(inactive link), `link.c` `ieee80211_set_active_links` (switch work queued
+for a link deactivated during its CSA); iwl mld `mac80211.c`
+`iwl_mld_pre_channel_switch` / `_abort_channel_switch` /
+`_post_channel_switch`, `link.c` `iwl_mld_change_link_in_fw`
+(`silent_deactivation` -> `block_tx`), `mlo.c`
+`iwl_mld_emlsr_disallowed_with_link` (`csa_active`), `notif.c`
+`iwl_mld_handle_channel_switch_start_notif` / `_error_notif`; cfg80211
+`nl80211_ch_switch_notify` (MLO_LINK_ID). Code: `connection_mlo_csa.rs`,
+`connection_csa.rs` (per-link `LinkState`), `csa.rs` (`process_link`,
+`rnr_link_channel`, `switch_delay_ms`), `sc_mlo.rs`
+(`switch_link_channel`, `deactivation`, `Binding::with_link_channel`),
+`sc_mlo_assoc.rs` (`ValidLink::switch_channel`).
+
+**Behaviour.** The §3.93 owner is installed for an MLD association whose
+association link is on 2.4/5 GHz, and every 2.4/5 GHz valid link keeps its
+own CSA state. Sources: the link's own beacon, its per-STA profile in any
+other active link's Basic MLE (no profile is "no CSA"), and CSA actions
+on the receiving link. A switch starting in EMLSR exits EMLSR
+(EXIT_CSA, with its prevention bookkeeping), keeping the primary link or
+the other link when the primary switches with quiet; a link left under a
+quiet CSA is deactivated with LINK MODIFY `block_tx = 1` (byte 32). Link
+selection marks a `csa_active` link as disallowed for EMLSR.
+CHANNEL_SWITCH_START_NOTIF (v3 link id) and _ERROR_NOTIF are routed by FW
+link owner; a start for a link without a known CSA is cancelled with that
+id. An active link switches on the start notification: the association
+link as §3.93 (also moving the binding's channel and the retained
+association-link bodies), a further link on its own PHY id (LINK
+deactivate, PHY REMOVE/ADD, its per-link TX power, LINK RATES_INFO then
+ACTIVE, its link STA's TLC) with its PHY, power and channel re-derived
+from its own elements; the first beacon on the new channel posts it. An
+inactive link (including one deactivated during its CSA) takes the new
+chandef at `(max(count,1)-1) * beacon_int` TU without firmware commands.
+An inactive link's announcement that vanished from the profile is aborted
+when the reporting beacon's RNR shows the link on another channel; no RNR
+entry (or an operating class without a band) disconnects. nl80211
+CH_SWITCH_STARTED_NOTIFY / CH_SWITCH_NOTIFY carry `NL80211_ATTR_MLO_LINK_ID`
+(narf-wireless `nl80211::notify_link_channel_switch`) and a completed
+switch refreshes the reported MLO links' channels. narf-wireless
+`association::mlo::basic_profile_elements` returns a link's per-STA profile
+elements.
+
+**Not covered.** 6 GHz links (association or further) do not follow a CSA
+(as the single-link 6 GHz owner). The software switch of an inactive link
+uses the RNR only to detect an abort; TPE re-arrangement for the new
+channel and DBE state do not exist. iwlwifi.ko's channel-switch report has
+no link id. Tests (unexecuted): `smoke_iwl_csa_other_link_inactive_and_rnr`
+(`drivers/wireless/iwlwifi/csa`),
+`smoke_iwl_mld_silent_deactivation_and_link_channel`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_mld_cross_link_profile_elements`
+(narf-wireless association).
 
 ## 4. References
 

@@ -2279,7 +2279,7 @@ impl Connection {
                     // not robust and arrives unprotected even under MFP.
                     if frame[1] & 0x40 == 0 {
                         if let Some(body) = mpdu.body(24, 0).filter(|b| b.first() == Some(&4)) {
-                            if self.channel_switch_action(body, false)? {
+                            if self.channel_switch_action(&mpdu, body, false)? {
                                 return Ok(output);
                             }
                         }
@@ -2289,7 +2289,7 @@ impl Connection {
                         self.pmf_negotiated || self.mfp_active,
                         &mut self.management_pn,
                     ) {
-                        if self.channel_switch_action(body, frame[1] & 0x40 != 0)? {
+                        if self.channel_switch_action(&mpdu, body, frame[1] & 0x40 != 0)? {
                             return Ok(output);
                         }
                         // rx.c WLAN_CATEGORY_PROTECTED_EHT (connection_ttlm.rs).
@@ -2722,6 +2722,8 @@ impl Connection {
                 ) {
                     let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
                     self.emlsr.update_bss_param(link, ies, valid);
+                    // mlme.c per-link and cross-link CSA (connection_mlo_csa.rs).
+                    self.mlo_csa_beacon(link, ies)?;
                     // mlme.c ieee80211_ml_reconfiguration (connection_ml_reconf.rs).
                     self.ml_reconf_beacon(ies, valid);
                     // mlme.c ieee80211_process_adv_ttlm with the beacon TSF.
@@ -3233,8 +3235,7 @@ impl Connection {
                 center_mhz: center.frequency(),
                 width_mhz,
                 signal_dbm: seen.signal_dbm,
-                // Channel switch announcements are not followed natively.
-                csa_active: false,
+                csa_active: self.link_csa_active(seen.spec_link),
                 grade,
                 chan_load,
                 active: active & (1 << seen.spec_link) != 0,
@@ -3538,9 +3539,10 @@ impl Connection {
         let group_ids = self.association_group_keys();
         let baid_tids = self.baid_tids();
         let pairwise = self.pairwise_pmf();
+        let silent = self.take_silent_deactivation(further.owner.spec_link);
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
-            hw, &binding, &further, pairwise, &baid_tids, &group_ids,
+            hw, &binding, &further, pairwise, &baid_tids, &group_ids, silent,
         )
         .await?;
         hw.install_mld_link(next.clone())?;
@@ -3785,9 +3787,10 @@ impl Connection {
         let group_ids = valid.group_keys();
         let baid_tids = self.baid_tids();
         let pairwise = self.pairwise_pmf();
+        let silent = self.take_silent_deactivation(link_id);
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
-            hw, &binding, &further, pairwise, &baid_tids, &group_ids,
+            hw, &binding, &further, pairwise, &baid_tids, &group_ids, silent,
         )
         .await?;
         hw.install_mld_link(next.clone())?;
@@ -4519,6 +4522,8 @@ mod management_frames;
 mod ml_reconf;
 #[path = "connection_mlo_coex.rs"]
 mod mlo_coex;
+#[path = "connection_mlo_csa.rs"]
+mod mlo_csa;
 #[path = "connection_ttlm.rs"]
 pub(super) mod negotiated_ttlm;
 #[path = "connection_ps.rs"]

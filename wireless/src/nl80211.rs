@@ -607,6 +607,34 @@ pub fn notify_channel_switch(
     block_tx: bool,
     started: bool,
 ) {
+    notify_link_channel_switch(
+        name,
+        None,
+        frequency_mhz,
+        channel_width,
+        center_freq1_mhz,
+        center_freq2_mhz,
+        count,
+        block_tx,
+        started,
+    );
+}
+
+/// [`notify_channel_switch`] for one link of a multi-link (MLO) interface:
+/// `nl80211_ch_switch_notify` adds `NL80211_ATTR_MLO_LINK_ID` after IFINDEX
+/// whenever the interface has valid links (`link_id` is `Some`).
+#[allow(clippy::too_many_arguments)]
+pub fn notify_link_channel_switch(
+    name: &str,
+    link_id: Option<u8>,
+    frequency_mhz: u32,
+    channel_width: u32,
+    center_freq1_mhz: u32,
+    center_freq2_mhz: u32,
+    count: u8,
+    block_tx: bool,
+    started: bool,
+) {
     const CH_SWITCH_NOTIFY: u8 = 88;
     const CH_SWITCH_STARTED_NOTIFY: u8 = 110;
     const ATTR_CHANNEL_WIDTH: u16 = 159;
@@ -622,6 +650,9 @@ pub fn notify_channel_switch(
     };
     let mut attrs = Vec::new();
     push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    if let Some(link_id) = link_id {
+        push_attr(&mut attrs, NL80211_ATTR_MLO_LINK_ID, &[link_id]);
+    }
     push_attr(
         &mut attrs,
         NL80211_ATTR_WIPHY_FREQ,

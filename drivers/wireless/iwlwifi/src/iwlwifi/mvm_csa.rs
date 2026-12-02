@@ -289,7 +289,11 @@ impl Owner {
             }
             // mvm's abort returns early in the new flow: no command, and
             // ps_disabled stays as Linux leaves it.
-            csa::Event::Abort | csa::Event::None | csa::Event::PostBeacon => false,
+            // Disappeared is OTHER_LINK only (MLD), never a Gen2 source.
+            csa::Event::Abort
+            | csa::Event::None
+            | csa::Event::PostBeacon
+            | csa::Event::Disappeared => false,
             csa::Event::Disconnect(reason) => return Err(reason),
         };
         if start {
@@ -455,6 +459,7 @@ impl Owner {
                 count: target.count,
                 block_tx: target.block_tx,
                 started: true,
+                link_id: None,
             });
         }
         switch.done.take().map(|chandef| SwitchEvent {
@@ -462,6 +467,7 @@ impl Owner {
             count: 0,
             block_tx: false,
             started: false,
+            link_id: None,
         })
     }
 

@@ -1208,12 +1208,17 @@ impl Device {
                     narf_wireless::nl80211::notify_links_removed(self.name(), removed);
                 }
             }
-            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify
+            // (the latter also updates the link's BSS entry).
             while let Some(event) = connection.take_channel_switch_event() {
+                if !event.started && event.link_id.is_some() {
+                    *self.mlo_report.lock() = connection.mlo_report();
+                }
                 if self.current_owner() {
                     let (frequency, width, center) = event.chandef;
-                    narf_wireless::nl80211::notify_channel_switch(
+                    narf_wireless::nl80211::notify_link_channel_switch(
                         self.name(),
+                        event.link_id,
                         frequency,
                         width,
                         center,

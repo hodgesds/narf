@@ -2350,7 +2350,15 @@ wiphy command set (nl80211.c does not list it either).
 `nl80211::notify_links_removed(name, links)` is `cfg80211_links_removed`:
 NL80211_CMD_LINKS_REMOVED (154) on the MLME group with WIPHY, IFINDEX and
 `NL80211_ATTR_MLO_LINKS` nesting entry `link_id + 1` per removed link with
-its `MLO_LINK_ID`. `association::mlo::BasicMultiLink::from_ies` reads only
+its `MLO_LINK_ID`. `nl80211::notify_link_channel_switch(name, link_id, ...)`
+is `nl80211_ch_switch_notify` for one link of a multi-link interface:
+`NL80211_ATTR_MLO_LINK_ID` follows IFINDEX when `link_id` is `Some`;
+`notify_channel_switch` is the same with `None`.
+`association::mlo::basic_profile_elements(ies, link_id)` returns the
+elements of `link_id`'s per-STA profile in an element stream's Basic MLE
+(after its STA Info, reassembled from Fragment subelements), the input of
+mlme.c `ieee80211_mgd_check_cross_link_csa`.
+`association::mlo::BasicMultiLink::from_ies` reads only
 the Basic Multi-Link element: elements of another Multi-Link type and
 their fragments are skipped (parse.c), a second Basic element is refused.
 

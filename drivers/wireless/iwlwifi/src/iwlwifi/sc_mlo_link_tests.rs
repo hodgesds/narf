@@ -305,3 +305,57 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_scan_candidates_same_ap_mld_fresh_links
 );
+
+/// link.c `iwl_mld_change_link_in_fw`: deactivating a link under a quiet
+/// CSA in EMLSR (`silent_deactivation`) sets `block_tx`; a link's channel
+/// switch moves only that owner's channel in the binding.
+fn smoke_iwl_mld_silent_deactivation_and_link_channel() -> TestResult {
+    let one = binding();
+    let Ok(two) = one.with_secondary(further(2, 1, 1)) else {
+        return TestResult::Fail("distinct further link refused");
+    };
+    let link = FurtherLink {
+        owner: further(2, 1, 1),
+        phy_id: 1,
+        phy: [0; 32],
+        link: [0xff; 208],
+        peer: [0; 104],
+        power: alloc::vec![0; 12],
+        six_power: None,
+    };
+    let silent = deactivation(&link, true);
+    let loud = deactivation(&link, false);
+    if get32(&silent, 0) != 2
+        || get32(&silent, 4) != 1
+        || get32(&silent, 12) != 1
+        || get32(&silent, 24) != LINK_MODIFY_ACTIVE
+        || get32(&silent, 28) != 0
+        || silent[LINK_BLOCK_TX] != 1
+        || loud[LINK_BLOCK_TX] != 0
+        || silent[166] != 2
+    {
+        return TestResult::Fail("LINK MODIFY ACTIVE=0 / block_tx body");
+    }
+    let channel = Channel {
+        band: Band::Five,
+        number: 44,
+    };
+    let moved = two.with_link_channel(1, channel);
+    if moved.association().channel != channel
+        || moved.primary().channel != channel
+        || moved.secondary().map(|owner| owner.channel) != two.secondary().map(|owner| owner.channel)
+    {
+        return TestResult::Fail("association link channel switch moved another owner");
+    }
+    let moved = two.with_link_channel(2, channel);
+    if moved.secondary().map(|owner| owner.channel) != Some(channel)
+        || moved.association().channel != two.association().channel
+    {
+        return TestResult::Fail("further link channel switch not applied to its owner only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_silent_deactivation_and_link_channel
+);

@@ -267,6 +267,22 @@ impl Binding {
         }
         Ok(Arc::new(next))
     }
+    /// A copy with `spec_link`'s owner (active, or the association link's
+    /// fixed identity) on `channel` after that link's channel switch
+    /// (mac80211 `ieee80211_csa_switch_work` replacing `link->conf->chanreq`):
+    /// RX admission then expects the new channel.
+    pub fn with_link_channel(&self, spec_link: u8, channel: Channel) -> Arc<Self> {
+        let mut next = self.clone();
+        for owner in [&mut next.association, &mut next.primary]
+            .into_iter()
+            .chain(next.secondary.iter_mut().flatten())
+        {
+            if owner.spec_link == spec_link {
+                owner.channel = channel;
+            }
+        }
+        Arc::new(next)
+    }
     fn owner_of(&self, mpdu: &Mpdu<'_>) -> Option<&LinkOwner> {
         self.owners().find(|link| link.owns(mpdu))
     }
@@ -445,6 +461,81 @@ pub(super) struct FurtherLink {
     pub six_power: Option<[u8; 28]>,
 }
 
+/// `iwl_link_config_cmd.block_tx` (LINK_CONTEXT_CONFIG_CMD v5+).
+pub(super) const LINK_BLOCK_TX: usize = 32;
+
+/// LINK MODIFY (ACTIVE, active = 0) for `further`'s owner on its PHY,
+/// `block_tx` set for a silent deactivation.
+pub(super) fn deactivation(further: &FurtherLink, silent: bool) -> [u8; 208] {
+    let mut link = further.link;
+    apply_link_owner(&further.owner, &mut link);
+    put32(&mut link, 0, 2);
+    put32(&mut link, 12, u32::from(further.phy_id));
+    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
+    put32(&mut link, 28, 0);
+    link[LINK_BLOCK_TX] = u8::from(silent);
+    link
+}
+
+/// An active link's firmware-timed channel switch, mld
+/// `iwl_mld_switch_vif_chanctx_swap` for one station link: unassign
+/// (`iwl_mld_deactivate_link`), PHY REMOVE of the old channel context,
+/// PHY ADD of the new one on the same id, the link's TX power for the new
+/// channel, assign (LINK MODIFY RATES_INFO with the PHY, then
+/// `iwl_mld_activate_link`) and the link STA's TLC for the new width
+/// (`iwl_mld_tlc_update_phy`). `old`/`new` are the link's bodies before
+/// and after the switch, for the same owner ids and PHY id. A failure
+/// fails the device.
+pub(super) async fn switch_link_channel(
+    hw: &mut Hardware,
+    old: &FurtherLink,
+    new: &FurtherLink,
+    tlc: &[u8; 44],
+) -> Result<(), &'static str> {
+    let result = switch_link_commands(hw, old, new, tlc).await;
+    if result.is_err() {
+        hw.fail();
+    }
+    result
+}
+
+async fn switch_link_commands(
+    hw: &mut Hardware,
+    old: &FurtherLink,
+    new: &FurtherLink,
+    tlc: &[u8; 44],
+) -> Result<(), &'static str> {
+    let owner = &new.owner;
+    if old.phy_id != new.phy_id
+        || old.owner.fw_link != owner.fw_link
+        || old.owner.station != owner.station
+        || new.power.get(4..8) != Some(&u32::from(owner.fw_link).to_le_bytes()[..])
+    {
+        return Err("native MLD link switch changes its firmware identity");
+    }
+    hw.command(3, 9, &deactivation(old, false)).await?;
+    let mut phy = old.phy;
+    put32(&mut phy, 0, u32::from(old.phy_id));
+    put32(&mut phy, 4, 3); // FW_CTXT_ACTION_REMOVE
+    hw.station_phy(&phy, old.owner.channel.number).await?;
+    let mut phy = new.phy;
+    put32(&mut phy, 0, u32::from(new.phy_id));
+    put32(&mut phy, 4, 1);
+    hw.station_phy(&phy, owner.channel.number).await?;
+    hw.command(1, 0x9f, &new.power).await?;
+    let mut link = new.link;
+    apply_link_owner(owner, &mut link);
+    put32(&mut link, 0, 2);
+    put32(&mut link, 12, u32::from(new.phy_id));
+    put32(&mut link, 24, LINK_MODIFY_RATES_INFO);
+    put32(&mut link, 28, 0);
+    hw.command(3, 9, &link).await?;
+    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
+    put32(&mut link, 28, 1);
+    hw.command(3, 9, &link).await?;
+    hw.station_tlc(tlc).await
+}
+
 /// A per-link group key delivered for that link by the MLO 4-way/group
 /// handshake (GTK 1..3, IGTK 4/5, BIGTK 6/7) and its RX PN floor.
 pub(super) struct LinkKey {
@@ -600,6 +691,10 @@ async fn further_link_commands(
 /// removes that link's group keys -> `iwl_mld_update_link_stas` narrows
 /// queues/pairwise key/BAIDs before STA_REMOVE -> `iwl_mld_remove_link`
 /// LINK REMOVE. TX must be quiesced; a failure fails the device.
+/// `silent` is mld `silent_deactivation` (a link leaving EMLSR under a
+/// quiet CSA): the deactivating LINK MODIFY sets `block_tx`
+/// (link.c `iwl_mld_change_link_in_fw`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn deactivate_further_link(
     hw: &mut Hardware,
     binding: &Binding,
@@ -607,6 +702,7 @@ pub(super) async fn deactivate_further_link(
     pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
     group_ids: &[LinkKey],
+    silent: bool,
 ) -> Result<Arc<Binding>, &'static str> {
     if !binding.owners().any(|owner| *owner == further.owner)
         || group_ids.iter().any(|key| !(1..=7).contains(&key.id))
@@ -622,6 +718,7 @@ pub(super) async fn deactivate_further_link(
         pairwise_pmf,
         baid_tids,
         group_ids,
+        silent,
     )
     .await;
     if result.is_err() {
@@ -630,6 +727,7 @@ pub(super) async fn deactivate_further_link(
     result.map(|()| next)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remove_link_commands(
     hw: &mut Hardware,
     binding: &Binding,
@@ -638,16 +736,11 @@ async fn remove_link_commands(
     pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
     group_ids: &[LinkKey],
+    silent: bool,
 ) -> Result<(), &'static str> {
     let owner = &further.owner;
     let (old, new) = (binding.sta_mask(), next.sta_mask());
-    let mut link = further.link;
-    apply_link_owner(owner, &mut link);
-    put32(&mut link, 0, 2);
-    put32(&mut link, 12, u32::from(further.phy_id));
-    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
-    put32(&mut link, 28, 0);
-    hw.command(3, 9, &link).await?;
+    hw.command(3, 9, &deactivation(further, silent)).await?;
     let mut phy = further.phy;
     put32(&mut phy, 0, u32::from(further.phy_id));
     put32(&mut phy, 4, 3); // FW_CTXT_ACTION_REMOVE

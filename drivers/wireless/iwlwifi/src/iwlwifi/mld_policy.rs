@@ -651,6 +651,19 @@ impl Program {
         program.check(domain)?;
         Ok((program, power))
     }
+    /// The host/firmware station power of another span under this
+    /// program's current MCC facts (an MLD further link's channel switch
+    /// target; `cfg80211_chandef_usable`), `None` when it is prohibited.
+    pub fn span_power(
+        &self,
+        domain: &RegulatoryDomain,
+        primary: u8,
+        width: u8,
+        center: u8,
+    ) -> Option<i8> {
+        let firmware = self.firmware.lock();
+        super::connection::channel_power_width(domain, primary, width, center, &firmware.channels)
+    }
     pub fn ceiling(&self, domain: &RegulatoryDomain) -> Result<i8, &'static str> {
         let firmware = self.firmware.lock();
         self.check_firmware(domain, &firmware)?;
