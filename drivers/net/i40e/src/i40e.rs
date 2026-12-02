@@ -2112,12 +2112,24 @@ impl Hardware {
     /// steps (first `LAA_WOL`, then `MC_MAG_EN |
     /// WOL_PRESERVE_ON_PFR | UPDATE_MC_MAG`) against this PF's LAN
     /// MAC. The caller gates this on the `WOL_MC_MAGIC_PKT_WAKE`
-    /// capability.
-    pub fn enable_mc_magic_wake(&self) -> Result<(), I40eError> {
-        for (flags, mac) in wol::mc_magic_wake_steps(self.mac) {
-            self.aq_mac_address_write(flags, mac)?;
+    /// capability. Like Linux's `void` function, a failed step is
+    /// logged, not returned: a failed first write skips the second.
+    pub fn enable_mc_magic_wake(&self) {
+        use core::fmt::Write as _;
+        let [laa, mc_magic] = wol::mc_magic_wake_steps(self.mac);
+        if self.aq_mac_address_write(laa.0, laa.1).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i40e: Failed to update MAC address registers; cannot enable Multicast Magic packet wake up"
+            );
+            return;
         }
-        Ok(())
+        if self.aq_mac_address_write(mc_magic.0, mc_magic.1).is_err() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i40e: Failed to enable Multicast Magic Packet wake up"
+            );
+        }
     }
 
     /// Program the PFPM WoL arming words (`i40e_io_suspend`):

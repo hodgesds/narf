@@ -211,8 +211,12 @@ impl I40eNic {
     /// no-op. The PCI PME enable is the platform power layer's
     /// job (`narf_bus::pci_pme`); this programs only the
     /// device-side wake filtering. A failed magic-wake AQ command
-    /// is reported (Linux ignores it) but does not stop the PFPM
-    /// arming.
+    /// is logged and does not stop the PFPM arming or fail the
+    /// suspend: Linux `i40e_suspend` -> `i40e_io_suspend` returns 0
+    /// and `i40e_enable_mc_magic_wake` is `void`. The PM core does
+    /// not resume a device whose suspend failed (`device_resume`
+    /// checks `power.is_suspended`), so a suspend that quiesced the
+    /// PF must not report a failure.
     ///
     /// Deviation from Linux, documented: Linux's suspend also
     /// tears the queues down (`i40e_prep_for_reset`) and its
@@ -234,15 +238,12 @@ impl I40eNic {
             let state = self.wol.lock();
             (state.enabled, state.board.mc_magic_wake)
         };
-        let mut aq_err = Ok(());
         if enabled && mc_magic {
-            if let Err(e) = hw.enable_mc_magic_wake() {
-                aq_err = Err(e);
-            }
+            hw.enable_mc_magic_wake();
         }
         hw.set_wol_pfpm(enabled);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
-        aq_err
+        Ok(())
     }
 
     /// Resume a suspended PF (issues #792, #793): re-enable the
