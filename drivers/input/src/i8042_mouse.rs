@@ -288,6 +288,13 @@ static ELANTECH_STATE: narf_lib::sync::IrqSafeSpinLock<psmouse::ElantechState> =
 /// derivation on the global ring.
 static ELANTECH_PREV: narf_lib::sync::IrqSafeSpinLock<[psmouse::ElantechSlot; 5]> =
     narf_lib::sync::IrqSafeSpinLock::new([psmouse::ElantechSlot::new(); 5]);
+/// Monotonic tracking ids for the Elantech path (Linux
+/// `input_mt_new_trkid`): one id per live slot, fresh on every
+/// new contact, so a finger landing on a reused slot never
+/// reuses the previous finger's id. Only ever taken on the
+/// IRQ/test feed path, so IRQ context is safe.
+static ELANTECH_TRACKING: narf_lib::sync::IrqSafeSpinLock<psmouse::Ps2SlotTracking> =
+    narf_lib::sync::IrqSafeSpinLock::new(psmouse::Ps2SlotTracking::new());
 /// Evdev protocol-B MT emitter for the Elantech pad (5 slots).
 /// Created in `init()` once the protocol is known; `None` in
 /// tests that only force the protocol (global-ring assertions
@@ -304,6 +311,13 @@ static SYNAPTICS_AGM: narf_lib::sync::IrqSafeSpinLock<psmouse::SynapticsAgmState
 /// derivation on the global ring.
 static SYNAPTICS_PREV: narf_lib::sync::IrqSafeSpinLock<[psmouse::SynapticsMtSlot; 2]> =
     narf_lib::sync::IrqSafeSpinLock::new([psmouse::SynapticsMtSlot::new(); 2]);
+/// Monotonic tracking ids for the Synaptics semi-MT path (same
+/// Linux `input_mt_new_trkid` rule as the Elantech path); the
+/// image-sensor path keeps its ids in `SYNAPTICS_IMAGE_MT`
+/// instead. Only ever taken on the IRQ/test feed path, so IRQ
+/// context is safe.
+static SYNAPTICS_SEMI_MT_TRACKING: narf_lib::sync::IrqSafeSpinLock<psmouse::Ps2SlotTracking> =
+    narf_lib::sync::IrqSafeSpinLock::new(psmouse::Ps2SlotTracking::new());
 /// Evdev protocol-B MT emitter for the Synaptics pad (2 MT
 /// slots, semi-MT for AGM pads, tracked full-MT for
 /// image-sensor pads). Created in `init()` for AGM / image-sensor
@@ -1183,21 +1197,37 @@ fn dispatch_absolute_to_evdev(
 /// (it carries no `ABS_MT_PRESSURE`), so the MT updates carry
 /// none; both ring slots carry the frame's SGM pressure instead,
 /// matching the `ABS_PRESSURE` in the evdev frame. The semi-MT
-/// slots are positional (min/max corners), so the slot index
-/// doubles as the tracking id — there is no stable per-contact
-/// identity to report.
+/// slots are positional (min/max corners), so a slot has no
+/// stable per-contact identity of its own: each slot activation
+/// issues a fresh monotonic tracking id (Linux
+/// `input_mt_new_trkid`, held in
+/// `SYNAPTICS_SEMI_MT_TRACKING`), so a finger landing on a
+/// reused slot never reuses the previous finger's id.
 fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
     let agm = SYNAPTICS_AGM.lock().agm;
     let slots = psmouse::synaptics_semi_mt_slots(hw, &agm, num_fingers);
+    let mut tracking = SYNAPTICS_SEMI_MT_TRACKING.lock();
     let mut prev = SYNAPTICS_PREV.lock();
+    let mut ids = [0i32; 2];
     for (slot, s) in slots.iter().enumerate() {
         let was = prev[slot].active;
-        let state = match (was, s.active) {
-            (false, true) => Some(TouchState::Down),
-            (true, true) => Some(TouchState::Move),
-            (true, false) => Some(TouchState::Up),
-            (false, false) => None,
+        let was_id = tracking.ids[slot];
+        let (state, id) = match (was, s.active) {
+            (false, true) => (Some(TouchState::Down), Some(tracking.new_tracking_id())),
+            (true, true) => match was_id {
+                Some(id) => (Some(TouchState::Move), Some(id)),
+                // A live slot always holds an id; if one was
+                // ever lost, recover as a fresh Down rather
+                // than reporting a move with no id.
+                None => (Some(TouchState::Down), Some(tracking.new_tracking_id())),
+            },
+            // A release carries the old id (the image-sensor
+            // path's ring shape).
+            (true, false) => (Some(TouchState::Up), was_id),
+            (false, false) => (None, None),
         };
+        tracking.ids[slot] = if s.active { id } else { None };
+        ids[slot] = id.unwrap_or(0);
         if let Some(state) = state {
             // A release reports the last known position.
             let (x, y) = if s.active {
@@ -1207,8 +1237,8 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             };
             let _ = push_global(InputEvent::Touch(TouchEvent {
                 slot: slot as u8,
-                tracking_id: if s.active { Some(slot as i32) } else { None },
-                id: slot as u16,
+                tracking_id: id,
+                id: id.unwrap_or(slot as i32) as u16,
                 x,
                 y,
                 pressure: hw.z as i32,
@@ -1218,6 +1248,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
     }
     *prev = slots;
     drop(prev);
+    drop(tracking);
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
     if raw.is_null() {
         return;
@@ -1234,7 +1265,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
         MtContactUpdate {
             slot: 0,
             active: slots[0].active,
-            tracking_id: 0,
+            tracking_id: ids[0],
             x: slots[0].x,
             y: slots[0].y,
             pressure: None,
@@ -1242,7 +1273,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
         MtContactUpdate {
             slot: 1,
             active: slots[1].active,
-            tracking_id: 1,
+            tracking_id: ids[1],
             x: slots[1].x,
             y: slots[1].y,
             pressure: None,
@@ -1863,15 +1894,32 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             value: primary.y as i32,
         }));
     }
+    // Each slot activation issues a fresh monotonic tracking id
+    // (Linux `input_mt_new_trkid`, held in `ELANTECH_TRACKING`),
+    // so a finger landing on a reused slot never reuses the
+    // previous finger's id; a held contact keeps its id and a
+    // release carries the old id (the image-sensor path's ring
+    // shape).
+    let mut tracking = ELANTECH_TRACKING.lock();
     let mut prev = ELANTECH_PREV.lock();
+    let mut ids = [0i32; 5];
     for (slot, s) in frame.slots.iter().enumerate() {
         let was = prev[slot].active;
-        let state = match (was, s.active) {
-            (false, true) => Some(TouchState::Down),
-            (true, true) => Some(TouchState::Move),
-            (true, false) => Some(TouchState::Up),
-            (false, false) => None,
+        let was_id = tracking.ids[slot];
+        let (state, id) = match (was, s.active) {
+            (false, true) => (Some(TouchState::Down), Some(tracking.new_tracking_id())),
+            (true, true) => match was_id {
+                Some(id) => (Some(TouchState::Move), Some(id)),
+                // A live slot always holds an id; if one was
+                // ever lost, recover as a fresh Down rather
+                // than reporting a move with no id.
+                None => (Some(TouchState::Down), Some(tracking.new_tracking_id())),
+            },
+            (true, false) => (Some(TouchState::Up), was_id),
+            (false, false) => (None, None),
         };
+        tracking.ids[slot] = if s.active { id } else { None };
+        ids[slot] = id.unwrap_or(0);
         if let Some(state) = state {
             // A release reports the last known position.
             let (x, y) = if s.active {
@@ -1881,8 +1929,8 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             };
             let _ = push_global(InputEvent::Touch(TouchEvent {
                 slot: slot as u8,
-                tracking_id: if s.active { Some(slot as i32) } else { None },
-                id: slot as u16,
+                tracking_id: id,
+                id: id.unwrap_or(slot as i32) as u16,
                 x: x as i32,
                 y: y as i32,
                 pressure: if info.reports_pressure {
@@ -1896,6 +1944,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
     }
     *prev = frame.slots;
     drop(prev);
+    drop(tracking);
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
     if raw.is_null() {
         return;
@@ -1920,7 +1969,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         updates[slot] = MtContactUpdate {
             slot,
             active: s.active,
-            tracking_id: slot as i32,
+            tracking_id: ids[slot],
             x: s.x as i32,
             y: s.y as i32,
             pressure: if info.reports_pressure && s.active {
@@ -2093,9 +2142,11 @@ pub fn __reset_for_test() {
     STATE.syn_pkt_type.store(0, Ordering::Release);
     *ELANTECH_STATE.lock() = psmouse::ElantechState::new();
     *ELANTECH_PREV.lock() = [psmouse::ElantechSlot::new(); 5];
+    *ELANTECH_TRACKING.lock() = psmouse::Ps2SlotTracking::new();
     *ELANTECH_MT.lock() = None;
     *SYNAPTICS_AGM.lock() = psmouse::SynapticsAgmState::new();
     *SYNAPTICS_PREV.lock() = [psmouse::SynapticsMtSlot::new(); 2];
+    *SYNAPTICS_SEMI_MT_TRACKING.lock() = psmouse::Ps2SlotTracking::new();
     *SYNAPTICS_MT.lock() = None;
     *SYNAPTICS_IMAGE_MT.lock() = psmouse::SynapticsImageMtState::new();
     ALPS.lock().reset();
@@ -2120,11 +2171,15 @@ pub fn set_protocol_for_test(proto: psmouse::PsmouseProtocol) {
 }
 
 /// Test-only: force an Elantech protocol + info pair (lets
-/// absolute-packet fixtures feed without a device). Restored by
-/// `__reset_for_test` (which clears the info via `set_detected`).
+/// absolute-packet fixtures feed without a device); also creates
+/// the 5-slot MT emitter (mirroring what `init()` does for
+/// Elantech pads, and what `set_synaptics_agm_for_test` does for
+/// AGM pads). Restored by `__reset_for_test` (which clears the
+/// info via `set_detected`).
 pub fn set_elantech_for_test(proto: psmouse::PsmouseProtocol, info: &psmouse::ElantechInfo) {
     psmouse::set_elantech_info_for_test(info);
     psmouse::set_protocol_for_test(proto);
+    *ELANTECH_MT.lock() = Some(MtEvdevState::new(5));
 }
 
 /// Test-only: force Synaptics absolute mode with the given packet

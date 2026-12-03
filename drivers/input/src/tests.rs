@@ -700,6 +700,247 @@ kernel_test_in!(
     smoke_i8042_mouse_elantech_v2_absolute_reports_touch
 );
 
+/// Elantech tracking ids are monotonic per contact (Linux
+/// `input_mt_new_trkid`), not the slot index: a held contact
+/// keeps its id across reports, a lifted contact releases its
+/// slot, and the next contact on the freed slot gets a fresh
+/// id. Single-finger behaviour is unchanged (the first touch
+/// still reports id 0).
+fn smoke_elantech_tracking_ids_fresh_after_release() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::PsmouseProtocol;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring, pop_global, pop_touch, InputEvent, TouchState,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &elantech_v2_info_for_test());
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // v2 1-finger packet (verified vector): x=1000, y=500,
+    // pressure 0xAB, left pressed — the first touch reports
+    // tracking id 0, exactly as before.
+    for b in [0x55u8, 0xA3, 0xE8, 0x12, 0xB1, 0x0C] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 500)
+        || !has(EventType::Abs, abs::ABS_MT_PRESSURE, 0xAB)
+        || !has(EventType::Abs, abs::ABS_X, 1000)
+        || !has(EventType::Abs, abs::ABS_Y, 500)
+        || !has(EventType::Key, key::BTN_TOUCH, 1)
+        || !has(EventType::Key, key::BTN_LEFT, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "first 1-finger frame must report tracking id 0");
+    }
+    match (pop_global(), pop_global(), pop_global()) {
+        (
+            Some(InputEvent::Absolute(a)),
+            Some(InputEvent::Absolute(b)),
+            Some(InputEvent::Touch(t)),
+        ) if a.axis == abs::ABS_X
+            && a.value == 1000
+            && b.axis == abs::ABS_Y
+            && b.value == 500
+            && t.slot == 0
+            && t.tracking_id == Some(0)
+            && t.state == TouchState::Down
+            && t.x == 1000
+            && t.y == 500
+            && t.pressure == 0xAB => {}
+        _ => return fail(id, "ring must carry ABS + Touch Down id 0"),
+    }
+
+    // Lift (0-finger v2 packet: byte 0 0x04 / byte 3 0x02 pass
+    // the pressure-firmware constant-bit check with no fingers
+    // set): the slot releases (tracking -1), touch/left
+    // release, no X/Y.
+    for b in [0x04u8, 0, 0, 0x02, 0, 0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let n_released = events
+        .iter()
+        .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
+        .count();
+    if n_released != 1
+        || !has(EventType::Key, key::BTN_TOUCH, 0)
+        || !has(EventType::Key, key::BTN_LEFT, 0)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "lift frame must release slot 0 without X/Y");
+    }
+    match pop_touch() {
+        Some(t)
+            if t.slot == 0
+                && t.tracking_id == Some(0)
+                && t.state == TouchState::Up
+                && t.x == 1000
+                && t.y == 500
+                && t.pressure == 0 => {}
+        _ => return fail(id, "ring must carry Touch Up id 0 at last position"),
+    }
+
+    // v2 2-finger packet: slot 0 (1000, 500), slot 1 (500, 636),
+    // pressure 127 — fresh ids 1 and 2, not the reused slot
+    // indices 0 and 1.
+    for b in [0x84u8, 250, 67, 0x02, 125, 33] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 500)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 2)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 500)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 636)
+        || !has(EventType::Abs, abs::ABS_MT_PRESSURE, 127)
+        || !has(EventType::Key, key::BTN_TOUCH, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "2-finger frame must issue fresh ids 1/2");
+    }
+    match (pop_global(), pop_global(), pop_touch(), pop_touch()) {
+        (Some(InputEvent::Absolute(a)), Some(InputEvent::Absolute(b)), Some(t0), Some(t1))
+            if a.axis == abs::ABS_X
+                && a.value == 1000
+                && b.axis == abs::ABS_Y
+                && b.value == 500
+                && t0.slot == 0
+                && t0.tracking_id == Some(1)
+                && t0.state == TouchState::Down
+                && t0.x == 1000
+                && t0.y == 500
+                && t1.slot == 1
+                && t1.tracking_id == Some(2)
+                && t1.state == TouchState::Down
+                && t1.x == 500
+                && t1.y == 636 => {}
+        _ => return fail(id, "ring must carry two Touch Downs with ids 1/2"),
+    }
+
+    // Same 2-finger packet again: both contacts move in place,
+    // so the ids stay 1/2 and evdev emits no new tracking id.
+    for b in [0x84u8, 250, 67, 0x02, 125, 33] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    if events
+        .iter()
+        .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_POSITION_X)
+    {
+        return fail(id, "held contacts must keep their ids without re-reporting");
+    }
+    match (pop_global(), pop_global(), pop_touch(), pop_touch()) {
+        (Some(InputEvent::Absolute(a)), Some(InputEvent::Absolute(b)), Some(t0), Some(t1))
+            if a.axis == abs::ABS_X
+                && a.value == 1000
+                && b.axis == abs::ABS_Y
+                && b.value == 500
+                && t0.slot == 0
+                && t0.tracking_id == Some(1)
+                && t0.state == TouchState::Move
+                && t1.slot == 1
+                && t1.tracking_id == Some(2)
+                && t1.state == TouchState::Move => {}
+        _ => return fail(id, "ring must carry two Touch Moves with ids 1/2"),
+    }
+
+    // Lift both fingers, then touch down again on the same
+    // slots: fresh ids 3 and 4.
+    for b in [0x04u8, 0, 0, 0x02, 0, 0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let n_released = events
+        .iter()
+        .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
+        .count();
+    if n_released != 2 {
+        return fail(id, "lift frame must release both slots");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(1)
+                && t0.state == TouchState::Up
+                && t1.slot == 1
+                && t1.tracking_id == Some(2)
+                && t1.state == TouchState::Up => {}
+        _ => return fail(id, "ring must carry two Touch Ups with ids 1/2"),
+    }
+    for b in [0x84u8, 250, 67, 0x02, 125, 33] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 3)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 4)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "re-touch must issue fresh ids 3/4");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(3)
+                && t0.state == TouchState::Down
+                && t1.slot == 1
+                && t1.tracking_id == Some(4)
+                && t1.state == TouchState::Down => {}
+        _ => return fail(id, "ring must carry two Touch Downs with ids 3/4"),
+    }
+
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_elantech_tracking_ids_fresh_after_release
+);
+
 fn smoke_i8042_mouse_elantech_bad_packet_drops_and_resyncs() -> TestResult {
     use crate::i8042_mouse;
     use crate::psmouse::PsmouseProtocol;
@@ -9560,6 +9801,63 @@ fn synaptics_attach_evdev_for_test() -> (
     (id, node, reader)
 }
 
+/// Evdev caps for the Elantech IRQ fixtures: the production
+/// `init()` shape for a v2 pressure-reporting pad (absolute
+/// axes + 5 protocol-B MT slots).
+fn elantech_test_caps() -> narf_input::evdev::DeviceCaps {
+    use narf_input::{
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_TRIPLETAP},
+        evdev::{bus, key, prop, DeviceCaps, InputId},
+        AxisInfo,
+    };
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "PS/2 Elantech TouchPad",
+        "isa0060/serio1/input0",
+        "",
+        InputId::new(bus::I8042, 0x0002, 0x0001, 0),
+    );
+    caps.add_prop(prop::POINTER);
+    let axis = |max: i32| AxisInfo {
+        min: 0,
+        max,
+        fuzz: 0,
+        flat: 0,
+        res: 0,
+    };
+    caps.add_abs_info(narf_input::abs::ABS_X, axis(1152));
+    caps.add_abs_info(narf_input::abs::ABS_Y, axis(768));
+    caps.add_abs_info(narf_input::abs::ABS_MT_SLOT, axis(4));
+    caps.add_abs_info(narf_input::abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
+    caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_X, axis(1152));
+    caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_Y, axis(768));
+    caps.add_abs_info(narf_input::abs::ABS_PRESSURE, axis(255));
+    caps.add_abs_info(narf_input::abs::ABS_MT_PRESSURE, axis(255));
+    caps.add_key(key::BTN_LEFT);
+    caps.add_key(key::BTN_RIGHT);
+    caps.add_key(key::BTN_TOUCH);
+    caps.add_key(key::BTN_TOOL_FINGER);
+    caps.add_key(BTN_TOOL_DOUBLETAP);
+    caps.add_key(BTN_TOOL_TRIPLETAP);
+    caps.add_key(BTN_TOOL_QUADTAP);
+    caps
+}
+
+/// Register an evdev node for the Elantech IRQ fixtures and point
+/// the IRQ-path dispatch at it. Returns `(device id, node, reader)`.
+fn elantech_attach_evdev_for_test() -> (
+    narf_input::evdev::DeviceId,
+    alloc::sync::Arc<narf_input::evdev::DeviceNode>,
+    narf_input::evdev::Reader,
+) {
+    use narf_input::evdev::ROUTER;
+    let caps = elantech_test_caps();
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    crate::i8042_mouse::__set_evdev_node_for_test(&node);
+    (id, node, reader)
+}
+
 fn drain_evdev(
     reader: &narf_input::evdev::Reader,
 ) -> alloc::vec::Vec<narf_input::evdev::EvdevEvent> {
@@ -10002,6 +10300,28 @@ fn smoke_synaptics_agm_parse_and_slots() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_synaptics_agm_parse_and_slots);
 
+/// PS/2 slot tracking ids wrap at `TRKID_MAX` (Linux
+/// `input_mt_new_trkid`: `trkid++ & TRKID_MAX`).
+fn smoke_ps2_slot_tracking_ids_wrap_at_trkid_max() -> TestResult {
+    use crate::psmouse::{Ps2SlotTracking, SYN_MT_TRKID_MAX};
+    let mut tracking = Ps2SlotTracking {
+        ids: [None; 5],
+        next_tracking_id: SYN_MT_TRKID_MAX - 1,
+    };
+    if tracking.new_tracking_id() != SYN_MT_TRKID_MAX - 1
+        || tracking.new_tracking_id() != SYN_MT_TRKID_MAX
+        || tracking.new_tracking_id() != 0
+        || tracking.new_tracking_id() != 1
+    {
+        return TestResult::Fail("tracking ids must wrap at TRKID_MAX like input_mt_new_trkid");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_ps2_slot_tracking_ids_wrap_at_trkid_max
+);
+
 fn smoke_synaptics_agm_irq_path() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{
@@ -10153,6 +10473,258 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input", smoke_synaptics_agm_irq_path);
+
+/// Semi-MT tracking ids are monotonic per contact (Linux
+/// `input_mt_new_trkid`), not the slot index: a held contact
+/// keeps its id across reports, a lifted contact releases its
+/// slot, and the next contact on the freed slot gets a fresh
+/// id. A single-finger frame still reports on slot 0 only,
+/// with the next fresh id.
+fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
+        evdev::{key, EventType, ROUTER},
+        init_global_ring, pop_touch, set_scanout_dims, TouchState,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    set_scanout_dims(1024, 768);
+    let (id, _node, reader) = synaptics_attach_evdev_for_test();
+    // AGM multifinger pad: NEWABS, extended + multifinger caps,
+    // ADV_GESTURE in ext_cap_0c.
+    let hw = crate::psmouse::SynapticsHw {
+        identity: 0x054704,
+        model_id: 0x010080,
+        capabilities: 0xC04702,
+        ext_cap_0c: 0x080000,
+        newabs: true,
+        ..crate::psmouse::SynapticsHw::default()
+    };
+    i8042_mouse::set_synaptics_agm_for_test(&hw);
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // AGM gesture packet first: it updates the second-contact
+    // state and produces no frame at all.
+    for b in [0x84, 0xDC, 0xD0, 0xF0, 0x75, 0x12] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if !drain_evdev(&reader).is_empty() || pop_touch().is_some() {
+        return fail(id, "AGM gesture packet must emit nothing");
+    }
+
+    // SGM packet: x=1000, y=2000 (→ 3856 inverted), z=50, w=1,
+    // left — 3 fingers on this pad, so both semi-MT slots go
+    // live: slot 0 (1000, 3856), slot 1 (3000, 1856), with
+    // tracking ids 0 and 1.
+    for b in [0x81, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3856)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 3000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 1856)
+        || !has(EventType::Abs, abs::ABS_X, 1000)
+        || !has(EventType::Abs, abs::ABS_Y, 3856)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        || !has(EventType::Key, key::BTN_TOUCH, 1)
+        || !has(EventType::Key, key::BTN_LEFT, 1)
+        || !has(EventType::Key, key::BTN_TOOL_FINGER, 0)
+        || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+    {
+        return fail(id, "3-finger AGM frame must report tracking ids 0/1");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.state == TouchState::Down
+                && t0.x == 1000
+                && t0.y == 3856
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.state == TouchState::Down
+                && t1.x == 3000
+                && t1.y == 1856 => {}
+        _ => return fail(id, "ring must carry two Touch Downs with ids 0/1"),
+    }
+
+    // Same SGM packet again: both contacts move in place, so
+    // the ids stay 0/1 and evdev emits no new tracking id.
+    for b in [0x81, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    if events
+        .iter()
+        .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_POSITION_X)
+    {
+        return fail(id, "held contacts must keep their ids without re-reporting");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.state == TouchState::Move
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.state == TouchState::Move => {}
+        _ => return fail(id, "ring must carry two Touch Moves with ids 0/1"),
+    }
+
+    // Finger lifts (z=0): both slots release (tracking -1),
+    // touch/left release, pressure 0, tool keys all 0, no X/Y.
+    for b in [0x80, 0x73, 0, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let n_released = events
+        .iter()
+        .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
+        .count();
+    if n_released != 2
+        || !has(EventType::Key, key::BTN_TOUCH, 0)
+        || !has(EventType::Key, key::BTN_LEFT, 0)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 0)
+        || !has(EventType::Key, key::BTN_TOOL_FINGER, 0)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+    {
+        return fail(id, "lift frame must release both slots without X/Y");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.state == TouchState::Up
+                && t0.x == 1000
+                && t0.y == 3856
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.state == TouchState::Up
+                && t1.x == 3000
+                && t1.y == 1856 => {}
+        _ => return fail(id, "ring must carry two Touch Ups with ids 0/1"),
+    }
+
+    // Same SGM packet again: both slots go live on the same
+    // positions, but with fresh tracking ids 2 and 3.
+    for b in [0x81, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 2)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 3)
+        || !has(EventType::Key, key::BTN_TOUCH, 1)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+    {
+        return fail(id, "re-touch must issue fresh ids 2/3");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(2)
+                && t0.state == TouchState::Down
+                && t1.slot == 1
+                && t1.tracking_id == Some(3)
+                && t1.state == TouchState::Down => {}
+        _ => return fail(id, "ring must carry two Touch Downs with ids 2/3"),
+    }
+
+    // Single-finger frame (w=3 → 1 finger): slot 0 goes live
+    // with the next fresh id 4, slot 1 releases its id-3
+    // contact; BTN_TOOL_FINGER follows the count.
+    for b in [0x85, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let n_released = events
+        .iter()
+        .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
+        .count();
+    if n_released != 1
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 4)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3856)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        || !has(EventType::Key, key::BTN_TOOL_FINGER, 1)
+        || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+    {
+        return fail(id, "single-finger frame must report slot 0 with fresh id 4");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(4)
+                && t0.state == TouchState::Down
+                && t0.x == 1000
+                && t0.y == 3856
+                && t1.slot == 1
+                && t1.tracking_id == Some(3)
+                && t1.state == TouchState::Up
+                && t1.x == 3000
+                && t1.y == 1856 => {}
+        _ => {
+            return fail(
+                id,
+                "ring must carry Touch Down id 4 on slot 0 and Touch Up id 3 on slot 1",
+            )
+        }
+    }
+
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_synaptics_semi_mt_tracking_ids_fresh_after_release
+);
 
 fn smoke_synaptics_w2_without_agm_is_single_finger() -> TestResult {
     use crate::i8042_mouse;
