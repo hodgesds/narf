@@ -185,7 +185,7 @@ impl network::Nic for Nic {
             );
             let quiesced = network::tx_quiesce(self.device.token);
             let recovered = quiesced.is_ok()
-                && match self.controller.recover() {
+                && match self.controller.recover_module_tx_timeout() {
                     Ok(()) => true,
                     Err(error) => {
                         narf_module_rt::printkln!("rtl8125: MAC recovery error: {error:?}");

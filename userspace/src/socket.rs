@@ -1393,6 +1393,16 @@ pub struct SockOptions {
     pub ext: SockOptExt,
 }
 
+impl SockOptions {
+    fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
+        use narf_net::raw_sock::SkFilter;
+        match self.bpf_filter.as_ref() {
+            Some(prog) => Some(SkFilter::Ebpf(prog.clone())),
+            None => self.classic_filter.clone().map(SkFilter::Classic),
+        }
+    }
+}
+
 impl Default for SockOptions {
     fn default() -> Self {
         Self {
@@ -9315,15 +9325,7 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
                 if flags & MSG_ERRQUEUE != 0 {
-                    let Some(ext) = self.pop_inet_err() else {
-                        return SocketOpResult::Err(SockError::WouldBlock);
-                    };
-                    self.stash_inet_err_ancillary(ext);
-                    let peer = Some(make_sockaddr_in(
-                        u32::from_be_bytes(ext.name_ip),
-                        ext.name_port,
-                    ));
-                    return SocketOpResult::Received { n: 0, peer };
+                    return self.inet_recv_error(buf);
                 }
                 let mut state = self.state.lock();
                 let SocketState::InetRaw {

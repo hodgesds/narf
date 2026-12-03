@@ -886,11 +886,21 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         frame.discard(&iface);
         return;
     }
-    let _ = finish_output(net_ns_id, frame, iface, nexthop, dst_mac, mtu, true);
+    let _ = finish_output(
+        net_ns_id,
+        frame,
+        iface,
+        nexthop,
+        dst_mac,
+        mtu,
+        true,
+        iface::TxSkbInfo::default(),
+    );
 }
 
 /// Submit through the route's Ethernet device; queue unresolved next hops
 /// on that same device until their ARP reply arrives.
+#[allow(clippy::too_many_arguments)]
 fn finish_output(
     ns: u64,
     mut frame: iface::TxBuf,
@@ -899,17 +909,18 @@ fn finish_output(
     mac: Option<[u8; 6]>,
     mtu: u32,
     ignore_df: bool,
+    info: iface::TxSkbInfo,
 ) -> Result<(), crate::ip_output::OutputError> {
     let transmit = move |iface: &iface::NetIfaceSnapshot, frame: &[u8]| {
         crate::ip_output::ip_finish_output(ns, frame, ETH_HDR_LEN, mtu, ignore_df, |f| {
-            iface.xmit(f)
+            iface.xmit_meta_info(f, crate::TxMeta::plain(), info)
         })
     };
     if let Some(mac) = mac {
         frame[..6].copy_from_slice(&mac);
         if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
             return frame
-                .xmit(&iface, crate::TxMeta::plain(), iface::TxSkbInfo::default())
+                .xmit(&iface, crate::TxMeta::plain(), info)
                 .map_err(|()| crate::ip_output::OutputError::Output);
         }
         return transmit(&iface, &frame.into_vec(&iface));

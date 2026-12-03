@@ -618,7 +618,14 @@ pub(crate) fn l3_receive(
     // `skb_hwtstamps(skb)` while the handlers run, for the sockets that
     // queue the frame (`sock_recv_timestamp`, `tcp_recv_timestamp`).
     let _hwtstamp = crate::sock_tstamp::RxTstampScope::enter(skb.meta.timestamp_ns);
-    dispatch_l3_proto(iface_name, net_ns_id, skb.protocol, skb.frame, skb.net_off, csum);
+    dispatch_l3_proto(
+        iface_name,
+        net_ns_id,
+        skb.protocol,
+        &skb.frame,
+        skb.net_off,
+        csum,
+    );
     if rfs {
         crate::rps::set_current_rx_hash(0);
     }

@@ -602,17 +602,9 @@ impl SocketFile {
     /// Push the `SOL_SOCKET` state the delivery path reads (`sk_filter`,
     /// `sk_rcvbuf`) down into the kernel half after a successful setsockopt.
     fn sync_packet_socket_options(&self, sock: &PacketSock) {
-        let (classic, bpf, rcvbuf) = {
+        let (filter, rcvbuf) = {
             let o = self.options.lock();
-            (
-                o.classic_filter.clone(),
-                o.bpf_filter.clone(),
-                o.rcvbuf as usize,
-            )
-        };
-        let filter = match bpf {
-            Some(prog) => Some(packet::SkFilter::Ebpf(prog)),
-            None => classic.map(packet::SkFilter::Classic),
+            (o.sk_filter(), o.rcvbuf as usize)
         };
         sock.set_sk_filter(filter);
         sock.set_rcvbuf(rcvbuf);

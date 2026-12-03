@@ -572,24 +572,13 @@ kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_mtu_switch);
 
 // ── NicModel mapping (#2447) ───────────────────────────────────────
 
-fn smoke_rtl8125_model() -> TestResult {
-    use alloc::sync::Arc;
-    use core::sync::atomic::AtomicBool;
-
+// Keep the fake BAR alive through the callback. This fixture only exercises
+// registers below 4 KiB and a single posted TX slot.
+fn with_test_nic(check: impl FnOnce(super::RtlNic) -> TestResult) -> TestResult {
     use super::{
-        alloc_coherent, ChipKind, DomainId, IrqSafeSpinLock, MmioRegion, Rtl8125Nic, RtlNic,
-        RING_BYTES, RTL_DEV_8125, RTL_VENDOR,
+        alloc_coherent, ChipKind, DomainId, IrqSafeSpinLock, MmioRegion, RtlNic, RING_BYTES,
     };
-    use crate::{HwNic, NicModel};
-
-    // The enum → PCI id pair for this device id.
-    if NicModel::RealtekRtl8125.primary_pci_id() != (RTL_VENDOR, RTL_DEV_8125) {
-        return TestResult::Fail("RealtekRtl8125 primary_pci_id != (0x10EC, 0x8125)");
-    }
-    // Fixture NIC: a 4 KiB fake MMIO backing + descriptor rings, no
-    // register programming — `model()` never touches the hardware,
-    // so the fixture only has to be structurally valid. Allocation
-    // shape mirrors the r8169 TX-timeout fixture.
+    use core::sync::atomic::{AtomicBool, AtomicU64};
     let mut mem = match alloc_coherent(4096, DomainId::DRIVER_0) {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("fixture MMIO alloc failed"),
@@ -611,10 +600,14 @@ fn smoke_rtl8125_model() -> TestResult {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("fixture RX ring alloc failed"),
     };
+    let buffer = match alloc_coherent(super::TX_BUF_LEN, DomainId::DRIVER_0) {
+        Ok(buf) => buf,
+        Err(_) => return TestResult::Fail("fixture TX buffer alloc failed"),
+    };
     let nic = RtlNic {
         mmio: csr,
         tx_ring,
-        tx_pool: alloc::vec::Vec::new(),
+        tx_pool: alloc::vec![buffer],
         tx: IrqSafeSpinLock::new(super::TxState::new().unwrap()),
         rx_ring,
         rx_pool: alloc::vec::Vec::new(),
@@ -638,6 +631,8 @@ fn smoke_rtl8125_model() -> TestResult {
         control: AtomicBool::new(false),
         link: IrqSafeSpinLock::new(super::LinkState::new()),
         pci_function: 0,
+        tx_timeouts: AtomicU64::new(0),
+        tx_resets: AtomicU64::new(0),
         recovering: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         tx_queue: narf_net::txq::TxQueue::new(narf_net::txq::TxQueueGeometry {
@@ -653,16 +648,89 @@ fn smoke_rtl8125_model() -> TestResult {
         draining: AtomicBool::new(false),
         tx_ipc_ring: IrqSafeSpinLock::new(None),
     };
-    let iface = Rtl8125Nic {
-        nic: Arc::new(nic),
-        name: "rtl8125",
-    };
-    if iface.model() != NicModel::RealtekRtl8125 {
-        return TestResult::Fail("rtl8125 model() != RealtekRtl8125");
+    check(nic)
+}
+
+fn smoke_rtl8125_model() -> TestResult {
+    use crate::{HwNic, NicModel};
+    if NicModel::RealtekRtl8125.primary_pci_id() != (RTL_VENDOR, RTL_DEV_8125) {
+        return TestResult::Fail("RealtekRtl8125 primary_pci_id != (0x10EC, 0x8125)");
     }
-    // Keep the fake MMIO backing alive until the iface is dropped.
-    drop(iface);
-    drop(mem);
-    TestResult::Pass
+    with_test_nic(|nic| {
+        let iface = super::Rtl8125Nic {
+            nic: alloc::sync::Arc::new(nic),
+            name: "rtl8125",
+        };
+        if iface.model() != NicModel::RealtekRtl8125 {
+            return TestResult::Fail("rtl8125 model() != RealtekRtl8125");
+        }
+        TestResult::Pass
+    })
 }
 kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_model);
+
+fn smoke_rtl8125_tx_stall_detection() -> TestResult {
+    use narf_net::watchdog::NetdevWatchdog;
+    with_test_nic(|nic| {
+        if nic.tx_timed_out(u64::MAX) || nic.transmit(&[0xaa; 64], &super::TxMeta::plain()).is_err()
+        {
+            return TestResult::Fail("empty queue or first TX admission");
+        }
+        let deadline = nic.tx.lock().entries[0]
+            .deadline
+            .unwrap()
+            .as_instant()
+            .as_cycles();
+        if nic.tx_timed_out(deadline + 1) {
+            return TestResult::Fail("stalled with carrier down");
+        }
+        // SAFETY: the fake BAR and first coherent descriptor belong to this fixture.
+        unsafe { nic.mmio.write8(super::REG_PHYSTAT, PHYSTAT_LINKSTS) };
+        if nic.tx_timed_out(deadline) || !nic.tx_timed_out(deadline + 1) {
+            return TestResult::Fail("wrong TX watchdog boundary");
+        }
+        // Model a completion after the timer fires and before queued work runs.
+        // SAFETY: the fixture owns the descriptor, emulating hardware returning it.
+        unsafe { nic.tx_ring.cpu_mut_ptr_at::<u32>(0).write_volatile(0) };
+        nic.recover_timeout_at(deadline + 1);
+        if nic.tx_timeouts() != 0
+            || nic.tx_resets() != 0
+            || nic.reclaim_tx().packets != 1
+            || nic.tx_timed_out(u64::MAX)
+        {
+            return TestResult::Fail("late completion reset the NIC or escaped reclaim");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_tx_stall_detection);
+
+fn smoke_rtl8125_tx_timeout_recovery_fixture() -> TestResult {
+    use core::sync::atomic::Ordering;
+    with_test_nic(|nic| {
+        // SAFETY: the fixture owns the fake BAR. An all-ones TCR models a lost device.
+        unsafe {
+            nic.mmio.write8(super::REG_PHYSTAT, PHYSTAT_LINKSTS);
+            nic.mmio.write8(0xd3, 0x30);
+            nic.mmio.write32(super::REG_TCR, u32::MAX);
+        }
+        if nic.transmit(&[0xaa; 64], &super::TxMeta::plain()).is_err() {
+            return TestResult::Fail("TX did not queue");
+        }
+        nic.recover_timeout_at(u64::MAX);
+        nic.recover_timeout_at(u64::MAX);
+        if nic.tx_timeouts() != 1
+            || nic.tx_resets() != 0
+            || !nic.failed.load(Ordering::Acquire)
+            || nic.tx.lock().used != 1
+            || nic.transmit(&[0xaa; 64], &super::TxMeta::plain()).is_ok()
+        {
+            return TestResult::Fail("failed reset lost DMA ownership or reopened the queue");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/net/rtl8125",
+    smoke_rtl8125_tx_timeout_recovery_fixture
+);

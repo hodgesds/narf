@@ -155,6 +155,10 @@ pub fn send(
         mac,
         mtu,
         !options.hdrincl && crate::ip_output::ip_sk_ignore_df(options.pmtudisc),
+        iface::TxSkbInfo {
+            priority: options.route.priority,
+            rx_queue: None,
+        },
     )
     .map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,

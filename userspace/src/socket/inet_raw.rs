@@ -11,10 +11,12 @@ impl SocketFile {
         connected: bool,
     ) -> SocketOpResult {
         use narf_net::icmp_sock::{raw, EchoSendOpts, IcmpError2};
+        let priority = self.send_priority();
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
                 route: EchoSendOpts {
+                    priority,
                     src: (src != 0).then(|| src.to_be_bytes()),
                     oif: if o.bindtodevice_index != 0 {
                         o.bindtodevice_index
@@ -74,7 +76,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
             if opts.bindtodevice_index != 0 && opts.bindtodevice_index != ifindex {
                 continue;
             }
-            (opts.rcvbuf as usize, opts.classic_filter.clone())
+            (opts.rcvbuf as usize, opts.sk_filter())
         };
         let mut state = socket.state.lock();
         let SocketState::InetRaw {
@@ -120,7 +122,17 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 queue_mapping: 0,
                 hash: 0,
             };
-            let kept = narf_net::cbpf::run(&filter, &view) as usize;
+            let kept = match filter {
+                narf_net::raw_sock::SkFilter::Classic(prog) => narf_net::cbpf::run(&prog, &view),
+                narf_net::raw_sock::SkFilter::Ebpf(prog) => {
+                    prog.run(&narf_net::raw_sock::SkFilterSkb {
+                        data: bytes,
+                        protocol: view.protocol,
+                        pkt_type: view.pkt_type,
+                        ifindex,
+                    })
+                }
+            } as usize;
             if kept == 0 {
                 continue;
             }
@@ -144,6 +156,8 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 tos: bytes[1],
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
+                hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+                pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
             }),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;

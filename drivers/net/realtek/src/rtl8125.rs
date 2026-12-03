@@ -576,7 +576,9 @@ impl TxDesc {
 // ── Live driver state ───────────────────────────────────────────────
 // Stage 2b: descriptor rings, MMIO-backed bring_up, polled TX/RX path.
 
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+
+const TX_TIMEOUT_MS: u64 = 5_000;
 
 use alloc::sync::Arc;
 #[cfg(feature = "builtin")]
@@ -655,6 +657,7 @@ impl TxState {
 pub(crate) struct TxCompletion {
     pub packets: u32,
     pub bytes: u64,
+    #[cfg(feature = "module")]
     pub stalled: bool,
 }
 
@@ -716,6 +719,8 @@ pub struct RtlNic {
     control: AtomicBool,
     link: IrqSafeSpinLock<LinkState>,
     pci_function: u8,
+    tx_timeouts: AtomicU64,
+    tx_resets: AtomicU64,
     recovering: AtomicBool,
     failed: AtomicBool,
     #[cfg(feature = "builtin")]
@@ -831,6 +836,7 @@ impl RtlNic {
         let mut result = TxCompletion {
             packets: 0,
             bytes: 0,
+            #[cfg(feature = "module")]
             stalled: false,
         };
         let mut tx = self.tx.lock();
@@ -858,8 +864,11 @@ impl RtlNic {
             tx.used -= 1;
         }
         if tx.used != 0 {
-            result.stalled = tx.entries[tx.tail].deadline.is_some_and(|d| d.expired())
-                && self.phy_status() & PHYSTAT_LINKSTS != 0;
+            #[cfg(feature = "module")]
+            {
+                result.stalled = tx.entries[tx.tail].deadline.is_some_and(|d| d.expired())
+                    && self.phy_status() & PHYSTAT_LINKSTS != 0;
+            }
             if result.packets != 0 {
                 // Linux rtl_tx: re-ring after reclaim when descriptors remain.
                 // SAFETY: RTL8125's 16-bit TX doorbell, live device.
@@ -877,8 +886,29 @@ impl RtlNic {
 
     /// Linux cleanup/reset-work ordering. The caller must close the module
     /// host TX queue first. No pumped hardware wait holds a ring lock.
-    pub(crate) fn recover(&self) -> Result<(), NicError> {
-        let _control = self.try_control().ok_or(NicError::Suspended)?;
+    pub fn recover(&self) -> Result<(), NicError> {
+        let control = self.try_control().ok_or(NicError::Suspended)?;
+        self.recover_locked(control)
+    }
+
+    /// Watchdog timeouts accepted for recovery.
+    pub fn tx_timeouts(&self) -> u64 {
+        self.tx_timeouts.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "module")]
+    pub(crate) fn recover_module_tx_timeout(&self) -> Result<(), NicError> {
+        let control = self.try_control().ok_or(NicError::Suspended)?;
+        self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.recover_locked(control)
+    }
+
+    /// Successful MAC recoveries.
+    pub fn tx_resets(&self) -> u64 {
+        self.tx_resets.load(Ordering::Relaxed)
+    }
+
+    fn recover_locked(&self, _control: ControlGuard<'_>) -> Result<(), NicError> {
         if !self.datapath_ready() {
             return Err(NicError::Suspended);
         }
@@ -889,7 +919,9 @@ impl RtlNic {
         drop(self.tx.lock());
         drop(self.rx_head.lock());
         let result = self.recover_inner();
-        if result.is_err() {
+        if result.is_ok() {
+            self.tx_resets.fetch_add(1, Ordering::Relaxed);
+        } else {
             self.failed.store(true, Ordering::Release);
             self.phy_ready.store(false, Ordering::Release);
         }
@@ -1107,6 +1139,8 @@ impl RtlNic {
                 narf_bus::BusAddr::Pcie(a) => a.function,
                 _ => 0,
             },
+            tx_timeouts: AtomicU64::new(0),
+            tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             #[cfg(feature = "builtin")]
@@ -1545,7 +1579,7 @@ impl RtlNic {
 
         tx.entries[slot] = TxEntry {
             len: frame.len() as u32,
-            deadline: Some(narf_time::Deadline::after_ms(5000)),
+            deadline: Some(narf_time::Deadline::after_ms(TX_TIMEOUT_MS)),
             #[cfg(feature = "builtin")]
             charge,
         };
@@ -1831,6 +1865,50 @@ impl RtlNic {
         let up = phystat & PHYSTAT_LINKSTS != 0;
         self.link_up = up;
         up
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl narf_net::watchdog::NetdevWatchdog for RtlNic {
+    fn tx_timed_out(&self, now: u64) -> bool {
+        let tx = self.tx.lock();
+        if !self.datapath_ready() || tx.used == 0 {
+            return false;
+        }
+        let tail = tx.tail;
+        if tx.entries[tail]
+            .deadline
+            .is_none_or(|d| now <= d.as_instant().as_cycles())
+        {
+            return false;
+        }
+        // SAFETY: tail is an outstanding descriptor in the live coherent ring.
+        // Hardware can have completed it before the poller updates our cursor.
+        let flags = unsafe {
+            self.tx_ring
+                .cpu_ptr_at::<u32>((tail * 16) as u64)
+                .read_volatile()
+        };
+        flags & TXD_OWN != 0 && self.phy_status() & PHYSTAT_LINKSTS != 0
+    }
+
+    fn tx_timeout(&self) {
+        self.recover_timeout_at(narf_time::now_cycles());
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl RtlNic {
+    fn recover_timeout_at(&self, now: u64) {
+        use narf_net::watchdog::NetdevWatchdog;
+        let Some(control) = self.try_control() else {
+            return;
+        };
+        // Deferred work may run after completion, suspend or another reset.
+        if self.tx_timed_out(now) {
+            self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
+            let _ = self.recover_locked(control);
+        }
     }
 }
 
@@ -2695,6 +2773,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
 #[cfg(feature = "builtin")]
 fn spawn_pumps(device: Arc<RtlNic>, tx_cons: Consumer<Frame, TX_RING_N>) {
+    let watched: Arc<dyn narf_net::watchdog::NetdevWatchdog> = device.clone();
+    narf_net::watchdog::DevWatchdog::start_for_device(
+        Arc::downgrade(&watched),
+        TX_TIMEOUT_MS * 1_000_000,
+    );
     let d1 = device.clone();
     narf_scheduler::spawn(async move {
         rtl8125_rx_pump(d1).await;
@@ -2719,14 +2802,9 @@ async fn rtl8125_rx_pump(device: Arc<RtlNic>) {
             continue;
         }
         device.mask_interrupts();
-        let stalled = device.reclaim_tx().stalled;
+        device.reclaim_tx();
         device.tx_queue.run_wakeups();
         let isr = device.ack_isr();
-        if device.datapath_ready() && stalled {
-            use core::fmt::Write as _;
-            let result = device.recover();
-            let _ = writeln!(narf_console::Writer, "rtl8125: TX/MAC recovery: {result:?}");
-        }
         let _ = device.poll_link(isr & INT32_LINKCHG != 0);
         let sample = rtl8125_link_sample_with_phy(&device, device.phy_status());
         if sample != last_sample {
