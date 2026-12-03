@@ -97,29 +97,23 @@ end-to-end compatibility track.
 
 ## Install on a Linux distribution
 
-Prebuilt native packages are the recommended installation path and do not
-require a Rust toolchain. Download the package for your distribution from a
-NARF release, then install it with the distribution's package manager:
+> **No release exists yet.** Prebuilt native packages will be the
+> recommended installation path once the first tagged release lands
+> (with a one-line installer); until then there is nothing to
+> download from a release page. To try NARF today, build from a
+> checkout (below) and boot it under QEMU or from a USB stick — see
+> [Quick start](#quick-start).
 
-```sh
-VERSION=0.5.0
-
-# Debian or Ubuntu
-sudo apt install "./narf-kernel_${VERSION}_amd64.deb"
-
-# Fedora or another RPM-based distribution
-sudo dnf install ./narf-kernel-${VERSION}-*.x86_64.rpm
-
-# Arch Linux
-sudo pacman -U "./narf-kernel-${VERSION}-1-x86_64.pkg.tar.zst"
-```
-
-Packages are produced for x86_64/amd64 and aarch64/arm64. Each installs a
-versioned kernel in `/boot` and an isolated UEFI
-payload on the mounted EFI System Partition. It integrates with UEFI GRUB,
-systemd-boot/BLS, rEFInd, and CachyOS Limine; the GRUB generator retains a
-direct Multiboot2 path for legacy BIOS. Run `sudo narf-uefi status` before
-rebooting. Keep your distribution kernel installed and configured as the
+Prebuilt native packages do not require a Rust toolchain. Once the
+first release is published, download the package for your
+distribution from the release page, then install it with the
+distribution's package manager. Packages are produced for
+x86_64/amd64 and aarch64/arm64. Each installs a versioned kernel in
+`/boot` and an isolated UEFI payload on the mounted EFI System
+Partition. It integrates with UEFI GRUB, systemd-boot/BLS, rEFInd,
+and CachyOS Limine; the GRUB generator retains a direct Multiboot2
+path for legacy BIOS. Run `sudo narf-uefi status` before rebooting.
+Keep your distribution kernel installed and configured as the
 default until you have validated NARF on the machine.
 
 To build and install a native package from a NARF checkout, install the optional
@@ -128,9 +122,14 @@ Cargo frontend and let it detect the host package manager:
 ```sh
 cargo install --path build/cargo-narf
 cargo narf pkg detect
-cargo narf pkg install --version 0.5.0 --dry-run
-cargo narf pkg install --version 0.5.0
+cargo narf pkg install --version 0.1.0 --dry-run
+cargo narf pkg install --version 0.1.0
 ```
+
+If NARF fails on your hardware, file a report with
+[`cargo narf report`](docs/REPORTING_BUGS.md) — it collects only
+allow-listed diagnostics, shows you a preview, and files a public
+GitHub issue.
 
 `cargo narf pkg install` builds a native package and delegates installation to
 `apt`/`dpkg`, `dnf`/`rpm`, or `pacman`; it never copies files directly into
@@ -396,6 +395,10 @@ is binding on humans and AI agents alike. In short:
 
 AI agents contribute through identifiable, auditable accounts and never
 merge. Maintainers merge; see the process spec for the merge gates.
+
+Found a bug? File it with [`cargo narf report`](docs/REPORTING_BUGS.md)
+— it collects only allow-listed diagnostics, shows a preview, and files
+a public GitHub issue.
 
 ---
 

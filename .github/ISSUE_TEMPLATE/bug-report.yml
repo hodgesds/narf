@@ -140,8 +140,11 @@ body:
         and an attached narf-report.json ever disagree, the attachment wins.
         Format:
         ```narf-report
-        {"schema_version": 1, "narf_version": "0.1.0", "arch": "x86_64", "install_channel": "tagged v0.1.0", "devices": [{"bus": "pci", "vendor_id": "14c3", "device_id": "0616", "driver": "mt7921", "status": "fails"}], "symptom": "...", "repro": "..."}
+        {"schema_version": 1, "narf_version": "0.1.0", "arch": "x86_64", "install_channel": "tagged v0.1.0", "kernel_release": "6.1.0-narf", "devices": [{"bus": "pci", "vendor_id": "14c3", "device_id": "0616", "driver": "mt7921", "status": "fails"}], "symptom": "...", "repro": "..."}
         ```
+        `narf_version` is the release version; `kernel_release` is the
+        NARF UTS string systemd sees (`uname -r` under NARF, currently
+        6.1.0-narf) — the two are independent, so record both.
         Device status is one of: works, partial, fails, untested. Never put
         serial numbers, MAC addresses, or per-unit unique IDs in this block.
       render: json

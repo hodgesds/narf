@@ -372,6 +372,12 @@ fn detect_format(path: &Path) -> Result<PackageFormat> {
     })
 }
 
+/// Shared with the `report` module: classify os-release contents
+/// without touching the filesystem, returning the script name.
+pub(crate) fn detect_format_name(contents: &str) -> Option<&'static str> {
+    classify_os_release(contents).map(|format| format.as_script_name())
+}
+
 fn classify_os_release(contents: &str) -> Option<PackageFormat> {
     let mut identities = Vec::new();
     for line in contents.lines() {

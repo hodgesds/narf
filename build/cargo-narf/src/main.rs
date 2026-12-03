@@ -10,6 +10,7 @@
 
 mod dev;
 mod pkg;
+mod report;
 
 use std::process::ExitCode;
 
