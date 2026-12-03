@@ -2771,6 +2771,43 @@ impl SynapticsImageMtState {
     }
 }
 
+/// Monotonic tracking-id bookkeeping for one PS/2 MT path whose
+/// slots are positional (Linux `input_mt_new_trkid`): the tracking
+/// id currently on each slot, plus the next id to issue. Sized for
+/// the widest PS/2 MT path (Elantech, 5 slots); narrower paths use
+/// the leading entries. Owned by the IRQ/test feed path in
+/// `i8042_mouse`, next to that path's previous-slot state — the
+/// image-sensor path instead keeps its ids inside
+/// [`SynapticsImageMtState`], which already had this shape.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ps2SlotTracking {
+    /// Tracking id currently on each slot (`None` = inactive).
+    pub ids: [Option<i32>; 5],
+    /// Next tracking id to issue (masked to
+    /// [`SYN_MT_TRKID_MAX`] on issue, Linux
+    /// `input_mt_new_trkid`).
+    pub next_tracking_id: i32,
+}
+
+impl Ps2SlotTracking {
+    /// Empty state (no contacts, ids from 0); the const form of
+    /// `Default`, for static initializers.
+    pub const fn new() -> Self {
+        Self {
+            ids: [None; 5],
+            next_tracking_id: 0,
+        }
+    }
+
+    /// Issue the next tracking id (Linux `input_mt_new_trkid`:
+    /// `trkid++ & TRKID_MAX`).
+    pub fn new_tracking_id(&mut self) -> i32 {
+        let id = self.next_tracking_id & SYN_MT_TRKID_MAX;
+        self.next_tracking_id = (self.next_tracking_id + 1) & SYN_MT_TRKID_MAX;
+        id
+    }
+}
+
 /// One dual-adjustment pass of the assignment reduction (Linux
 /// `adjust_dual` in `input-mt.c`, verbatim, over the flat
 /// `red` matrix: `begin` is the first element, `step` the
