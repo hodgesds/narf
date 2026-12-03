@@ -3,8 +3,8 @@
 //! (including the user's AMD Ryzen 7 PRO 8840HS Phoenix laptop).
 //!
 //! Linux-parity port of `drivers/net/ethernet/realtek/r8169_main.c`
-//! for the 8168 family (verified against VER_51, the RTL8168ep/8111ep
-//! of the ThinkPad P14s Gen 5 AMD): probe/open follow `rtl_init_one`
+//! for the 8168 family (26 gigabit MAC revision programs from
+//! /usr/src/linux, Linux 7.3-rc4): probe/open follow `rtl_init_one`
 //! and `rtl8169_up` (OOB hand-over, reset, MAC, DASH, PHY, the full
 //! `rtl_hw_start`), the datapath is MSI-X + a NAPI-style pump with
 //! asynchronous TX completion, RX follows `rtl_rx`, TX offloads follow
@@ -348,6 +348,8 @@ pub enum NicError {
     /// The XID matches no known chip (Linux `rtl_init_one` fails with
     /// `-ENODEV`, r8169_main.c:5646).
     UnknownChip,
+    /// A revision-specific MAC program, PCI operation or required MAC patch failed.
+    MacConfiguration,
     /// The controller has not finished its asynchronous open yet.
     NotUp,
 }
@@ -598,6 +600,9 @@ impl RtlNic {
             return Err(NicError::DeviceGone);
         }
         let ver = crate::features::mac_version_from_xid(txcfg).ok_or(NicError::UnknownChip)?;
+        if !mac::hw_config_ported(ver) {
+            return Err(NicError::UnknownChip);
+        }
         let mac_version = Some(ver);
         let csum_v2 = crate::features::supports_csum_v2(mac_version);
         let mut regs = crate::features::MmioRegs(&mmio);
@@ -704,9 +709,8 @@ impl RtlNic {
         Ok(rtl)
     }
 
-    /// The MAC version (always known after [`RtlNic::bring_up`]; the
-    /// fixtures run with none, which takes every sequence's default
-    /// arm).
+    /// The MAC version, known after [`RtlNic::bring_up`]; the DMA-ring
+    /// fixtures use VER_17 and the register models cover all 26 revisions.
     fn ver(&self) -> u32 {
         self.mac_version.unwrap_or(0)
     }
@@ -1670,12 +1674,82 @@ impl RtlNic {
         self.tx_posted_at.lock().fill(0);
         self.prime_rx_ring();
         let cfg = self.hw_start_cfg();
+        // RTL8411B's RX fix contains MAC instructions, imported as external
+        // firmware rather than committed as a source array. Own the small copy
+        // throughout the async program; a missing patch leaves the NIC stopped.
+        let patch = if ver == 44 {
+            Some(self.mac_patch_8411b()?)
+        } else {
+            None
+        };
         // SAFETY: as above; the rings named in `cfg` are primed.
-        unsafe { crate::rtl8168::mac::hw_start(&mut regs, &cfg) }.await;
+        let result = unsafe {
+            crate::rtl8168::mac::hw_start(&mut regs, &cfg, patch.as_deref(), |_, op| {
+                match op {
+                    crate::rtl8168::mac::PlatformOp::ClockRequest(enable) => {
+                        let (cap, device) = self
+                            .bus
+                            .as_ref()
+                            .ok_or(crate::rtl8168::mac::HwConfigError::PciConfiguration)?;
+                        // PCI_EXP_LNKCTL_CLKREQ_EN is Link Control bit 8.
+                        narf_bus::pci_express::clear_and_set_link_control(
+                            cap,
+                            device,
+                            if enable { 0 } else { 1 << 8 },
+                            if enable { 1 << 8 } else { 0 },
+                        )
+                        .map(|_| ())
+                        .map_err(|_| crate::rtl8168::mac::HwConfigError::PciConfiguration)
+                    }
+                    crate::rtl8168::mac::PlatformOp::MacFirmware => {
+                        crate::rtl8168::load_8168_firmware(
+                            &mut crate::phy_access::PhyAccess::new(&self.mmio),
+                            self.txcfg,
+                        );
+                        Ok(())
+                    }
+                }
+            })
+        }
+        .await;
+        if let Err(error) = result {
+            self.up.store(false, Ordering::Release);
+            crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
+            log_line(format_args!(
+                "  r8169: MAC version {} setup failed: {:?}",
+                ver, error
+            ));
+            return Err(NicError::MacConfiguration);
+        }
         // rtl_hw_start → rtl_jumbo_config → pcie_set_readrq.
         self.program_readrq(cfg.mtu > 1500);
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         Ok(())
+    }
+
+    fn mac_patch_8411b(&self) -> Result<alloc::vec::Vec<u8>, NicError> {
+        let result = (|| {
+            let auth = narf_firmware::trusted_loader_authority()?.derive().ok()?;
+            let cap = narf_firmware::open(crate::rtl8168::mac::MAC_PATCH_NAME, &auth).ok()?;
+            let view = narf_firmware::view_of(&cap).ok()?;
+            if view.bytes.len() != crate::rtl8168::mac::MAC_PATCH_LEN {
+                return None;
+            }
+            let mut bytes = alloc::vec::Vec::new();
+            bytes.try_reserve_exact(view.bytes.len()).ok()?;
+            bytes.extend_from_slice(view.bytes);
+            Some(bytes)
+        })();
+        result.ok_or_else(|| {
+            self.up.store(false, Ordering::Release);
+            crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
+            log_line(format_args!(
+                "  r8169: RTL8411B requires {} ({} bytes); NIC remains stopped",
+                crate::rtl8168::mac::MAC_PATCH_NAME,
+                crate::rtl8168::mac::MAC_PATCH_LEN,
+            ));
+            NicError::MacConfiguration
+        })
     }
 
     /// Re-evaluate the link state from PHYStatus. Returns the new
@@ -2753,19 +2827,19 @@ mod tests {
                 mac: IrqSafeSpinLock::new(mac),
                 perm_mac: IrqSafeSpinLock::new(mac),
                 bus: None,
-                txcfg: 0,
+                txcfg: 0x380 << 20,
                 cp_cmd: 0x0020,
                 dash_type: crate::rtl8168::mac::DashType::None,
                 dash_enabled: false,
                 aspm_manageable: AtomicBool::new(false),
-                rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(0)),
+                rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(17)),
                 up: AtomicBool::new(true),
                 counters_inited: AtomicBool::new(false),
                 aspm_off_logged: AtomicBool::new(false),
                 pause_adv: AtomicBool::new(true),
                 pump_halves: IrqSafeSpinLock::new(None),
                 self_ref: IrqSafeSpinLock::new(None),
-                mac_version: None,
+                mac_version: Some(17),
                 csum_v2: false,
                 mtu: IrqSafeSpinLock::new(1500),
                 wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
@@ -3076,9 +3150,9 @@ mod tests {
         {
             return TestResult::Fail("r8169 resume did not reprogram the ring bases");
         }
-        // rtl_hw_start's RxConfig: rtl_init_rxcfg default arm
-        // (RX128_INT_EN | RX_DMA_BURST, version unknown here) + accept bits.
-        if rcr != 0x0000_8700 | 0x0e {
+        // Linux rtl_init_rxcfg (r8169_main.c:2594), VER_17:
+        // RX_FIFO_THRESH (7 << 13) | RX_DMA_BURST (7 << 8) + accept bits.
+        if rcr != 0x0000_e700 | 0x0e {
             return TestResult::Fail("r8169 resume did not reprogram RxConfig");
         }
         TestResult::Pass

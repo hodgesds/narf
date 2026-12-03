@@ -10,8 +10,30 @@ rings, WoL, and EEE), `rtl8125.rs` (2.5 GbE), `rtl8126.rs` (5 GbE),
 and `rtl8127.rs` (10 GbE, including the RSS register model). Shared
 code lives in `features.rs` (one feature model for the family),
 `phy_access.rs`, and `rtl8168.rs` (per-revision PHY init tables).
+`rtl8168_mac.rs` implements all 26 gigabit MAC revision programs from
+`/usr/src/linux` (Linux 7.3-rc4), including PCI clock-request changes,
+H/RTL8117 measured timer setup, and RTL8411B's external MAC patch.
 The parent README's `r8169` and `rtl8125` rows both describe drivers
 in this crate.
+
+RTL8411B needs an additional 222-byte MAC instruction asset that Linux
+embeds in `r8169_main.c::rtl8411b_fix_phy_down`. Firmware stays outside
+git. Extract the source-pinned payload and pack it with the existing
+firmware tooling:
+
+```sh
+python3 build/extract-rtl8411b.py --linux /usr/src/linux
+cargo narf firmware pack-firmware --name rtl_nic/rtl8411b-mac-fix.bin \
+  --payload target/firmware-sources/rtl8411b-mac-fix.bin \
+  --out target/firmware/rtl_nic/rtl8411b-mac-fix.bin
+```
+
+Add `--initramfs-firmware rtl_nic/rtl8411b-mac-fix.bin` to the image build;
+normal deployment signing requirements apply. The extractor checks the
+reviewed source payload's length and SHA-256 and never compiles or executes
+Linux code. A missing or wrong-sized asset leaves RTL8411B stopped. Other
+revisions do not request this patch. Register-model validation does not
+establish physical link, firmware or suspend/resume acceptance.
 
 Dual-build: the built-in build includes all four drivers. The module build
 runs the shared RTL8125 hardware engine through device-scoped KABI grants,

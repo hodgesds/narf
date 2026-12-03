@@ -453,7 +453,7 @@ pub const fn firmware_name_for_xid(xid: u32) -> Option<&'static str> {
 /// are logged and skipped — never fatal to bring-up, matching
 /// Linux (`r8169_apply_firmware` runs only `if (tp->rtl_fw)`)
 /// and the 8125 driver's precedent.
-fn load_8168_firmware(phy: &mut PhyAccess, txcfg: u32) {
+pub(super) fn load_8168_firmware(phy: &mut PhyAccess, txcfg: u32) {
     let xid = (txcfg >> 20) & 0xfcf;
     let Some(name) = firmware_name_for_xid(xid) else {
         return;
@@ -1459,11 +1459,14 @@ mod tests {
     }
 }
 
-// ── MAC-side register conversations (r8169 VER_40+) ─────────────────
+#[path = "rtl8168_mac.rs"]
+mod mac_revisions;
+
+// ── MAC-side register conversations (r8169 VER_17..52) ──────────────
 
 /// RTL8168 MAC-side register conversations Linux's `r8169_main.c`
 /// performs outside the PHY: the MAC-OCP and EPHY windows, the OOB /
-/// DASH hand-over, `rtl_hw_start` and its 8168ep table, reset,
+/// DASH hand-over, `rtl_hw_start` and its revision tables, reset,
 /// receive filter, WoL and ASPM programming.
 ///
 /// Every sequence is written over [`crate::features::RegFile`], so
@@ -1476,6 +1479,35 @@ mod tests {
 /// module's own constants in the tests.
 pub mod mac {
     use crate::features::{self, RegFile};
+
+    /// A PCI or firmware operation interleaved with the MAC register program.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PlatformOp {
+        /// Set/clear PCI Express Link Control CLKREQ_EN, not Config2.ClkReqEn.
+        ClockRequest(bool),
+        /// RTL8117 MAC firmware, after the MAC setup and before enabling TX/RX.
+        MacFirmware,
+    }
+
+    /// An initialization failure leaves TX/RX disabled and config registers locked.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum HwConfigError {
+        /// Not an RTL8168/8111-lineage entry in Linux's revision dispatch.
+        UnsupportedRevision,
+        /// RTL8411B needs its external MAC patch before starting RX.
+        MissingMacPatch,
+        /// The external MAC patch must contain exactly 111 little-endian words.
+        InvalidMacPatch,
+        /// The device's PCI Express Link Control could not be updated.
+        PciConfiguration,
+        /// A live PHY measurement did not complete.
+        Phy(crate::phy_access::PhyError),
+    }
+
+    /// External RTL8411B MAC instruction payload (Linux rtl8411b_fix_phy_down).
+    pub const MAC_PATCH_NAME: &str = super::mac_revisions::MAC_PATCH_NAME;
+    /// Required RTL8411B MAC instruction payload length in bytes.
+    pub const MAC_PATCH_LEN: usize = super::mac_revisions::MAC_PATCH_LEN;
 
     // ── Register offsets (Linux `enum rtl_registers` and friends,
     //    r8169_main.c:233-430) ─────────────────────────────────────
@@ -2546,12 +2578,10 @@ pub mod mac {
         pub cmac_window: (u64, u32),
     }
 
-    /// LINUX-GAP marker: whether `rtl_hw_config` has a ported table for
-    /// `ver`. Only VER_51 (`rtl_hw_start_8168ep_3`) is ported; every
-    /// other 8168 revision runs `rtl_hw_start` without its per-revision
-    /// table, as NARF did before.
+    /// Whether Linux's gigabit RTL8168-lineage revision program is implemented.
+    /// RTL8411B additionally requires its separately staged MAC patch payload.
     pub const fn hw_config_ported(ver: u32) -> bool {
-        ver == 51
+        super::mac_revisions::supported(ver)
     }
 
     /// `rtl_hw_start` (r8169_main.c:4097) with `rtl_hw_start_8168`
@@ -2563,15 +2593,27 @@ pub mod mac {
     /// RxConfig, TxConfig, the accept-error bits, the receive filter and
     /// the interrupt mask — Linux's order.
     ///
-    /// LINUX-GAP: `rtl_jumbo_config`'s `pcie_set_readrq` is not
-    /// programmed (NARF's bus layer owns Device Control); its pause
-    /// withdrawal in jumbo mode lives in the PHY autoneg program.
-    ///
     /// # Safety
-    /// The caller owns the register window for the whole future, and
-    /// the descriptor rings it names are allocated and primed.
-    pub async unsafe fn hw_start<R: RegFile>(regs: &mut R, cfg: &HwStart) {
+    /// The caller owns the register window for the whole future; TX/RX and
+    /// interrupts are disabled and the descriptor rings are allocated and primed. `platform`
+    /// accesses only this device; `patch` comes from the firmware registry
+    /// (or synthetic bytes in register-model tests).
+    pub async unsafe fn hw_start<R: RegFile>(
+        regs: &mut R,
+        cfg: &HwStart,
+        patch: Option<&[u8]>,
+        mut platform: impl FnMut(&mut R, PlatformOp) -> Result<(), HwConfigError>,
+    ) -> Result<(), HwConfigError> {
         let ver = cfg.ver;
+        if !hw_config_ported(ver) {
+            return Err(HwConfigError::UnsupportedRevision);
+        }
+        if ver == 44 {
+            let patch = patch.ok_or(HwConfigError::MissingMacPatch)?;
+            if patch.len() != MAC_PATCH_LEN {
+                return Err(HwConfigError::InvalidMacPatch);
+            }
+        }
         // SAFETY: forwarded contract (every access below).
         unsafe {
             regs.write8(CFG9346, CFG9346_UNLOCK);
@@ -2591,9 +2633,14 @@ pub mod mac {
                 },
             );
         }
-        if ver == 51 {
-            // SAFETY: as above.
-            unsafe { hw_start_8168ep_3(regs, cfg.func, cfg.cmac_window) }.await;
+        // SAFETY: same ownership, primed rings and device-scoped platform operations.
+        let result =
+            unsafe { super::mac_revisions::configure(regs, cfg, patch, &mut platform) }.await;
+        if let Err(error) = result {
+            // No TX/RX enable or interrupt re-arm after a failed revision program.
+            // SAFETY: same exclusive register ownership.
+            unsafe { regs.write8(CFG9346, CFG9346_LOCK) };
+            return Err(error);
         }
         // SAFETY: as above.
         unsafe {
@@ -2626,6 +2673,7 @@ pub mod mac {
             set_rx_mode(regs, ver, &cfg.rx_mode);
             regs.write16(INTR_MASK, cfg.irq_mask);
         }
+        Ok(())
     }
 
     /// `rtl_set_tx_config_registers` (r8169_main.c:2783).
@@ -3257,7 +3305,7 @@ pub mod gphy {
 /// and every logical access (BAR write, MAC-OCP write, ERI write,
 /// EPHY write, PHY-OCP write) lands in [`fake::Fake8168::log`] in
 /// order.
-#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+#[cfg(feature = "builtin")]
 pub(crate) mod fake {
     use alloc::vec::Vec;
 
@@ -3281,6 +3329,10 @@ pub(crate) mod fake {
         Csi(u32, u32),
         /// A `CmdReset` the model performed.
         ChipReset,
+        /// PCI Express Link Control CLKREQ_EN (separate from MAC Config2).
+        ClockRequest(bool),
+        /// RTL8117 MAC firmware application at this point in the program.
+        MacFirmware,
     }
 
     /// The register model. See the module docs.
@@ -3299,6 +3351,8 @@ pub(crate) mod fake {
         pub fifo_ready: bool,
         /// When false, IBISR0 bit 5 never rises (negative tests).
         pub cmac_done: bool,
+        /// When false, a GPHY OCP read never raises its completion flag.
+        pub phy_ready: bool,
         /// Every logical access, in order.
         pub log: Vec<Access>,
     }
@@ -3317,6 +3371,7 @@ pub(crate) mod fake {
                 xid_bits: (xid & 0xfcf) << 20,
                 fifo_ready: true,
                 cmac_done: true,
+                phy_ready: true,
                 log: Vec::new(),
             }
         }
@@ -3546,7 +3601,13 @@ pub(crate) mod fake {
                         self.store(off, 4, value & !0x8000_0000);
                     } else {
                         let data = self.phy_ocp(addr) as u32;
-                        self.store(off, 4, 0x8000_0000 | (value & !0xffff) | data);
+                        self.store(
+                            off,
+                            4,
+                            (if self.phy_ready { 0x8000_0000 } else { 0 })
+                                | (value & !0xffff)
+                                | data,
+                        );
                     }
                 }
                 // CounterAddrLow: CounterDump (bit 3) / CounterReset
@@ -3594,7 +3655,7 @@ pub(crate) mod fake {
     }
 }
 
-#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+#[cfg(feature = "builtin")]
 mod mac_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -3982,7 +4043,8 @@ mod mac_tests {
             cmac_window: mac::STOP_CMAC_POLL,
         };
         // SAFETY: register model, no hardware.
-        narf_scheduler::block_on_spin(unsafe { mac::hw_start(&mut f, &cfg) });
+        narf_scheduler::block_on_spin(unsafe { mac::hw_start(&mut f, &cfg, None, |_, _| Ok(())) })
+            .expect("VER_51 register program");
         f
     }
 
@@ -4144,8 +4206,7 @@ mod mac_tests {
         if f.mac_ocp(0xc0ac) != 0x1f80 {
             return TestResult::Fail("L1-exit events not set without ASPM management");
         }
-        // VER_46 (8168h): no 8168ep table (not ported, LINUX-GAP), still
-        // EarlySize, AUTO_FIFO, RX_EARLY_OFF.
+        // VER_46 (8168h): its own EPHY/FIFO program, EarlySize and AUTO_FIFO.
         let mut h = Fake8168::new(0x541);
         let cfg = mac::HwStart {
             ver: 46,
@@ -4160,12 +4221,15 @@ mod mac_tests {
             cmac_window: (10, 3),
         };
         // SAFETY: register model.
-        narf_scheduler::block_on_spin(unsafe { mac::hw_start(&mut h, &cfg) });
-        if !h
-            .matching(|a| matches!(a, Access::Ephy(..) | Access::Eri(..)))
-            .is_empty()
+        if narf_scheduler::block_on_spin(unsafe {
+            mac::hw_start(&mut h, &cfg, None, |_, _| Ok(()))
+        })
+        .is_err()
         {
-            return TestResult::Fail("VER_46 ran the VER_51 table");
+            return TestResult::Fail("VER_46 register program failed");
+        }
+        if h.ephy(0x05) != 0x2089 || h.eri(0, 0x5f0) != 0x4f87 {
+            return TestResult::Fail("VER_46 did not run its own EPHY/FIFO table");
         }
         if h.position(Access::Bar(0xec, 1, 0x27)).is_none() || h.peek(0x40, 4) & 0x80 == 0 {
             return TestResult::Fail("VER_46 MaxTxPacketSize / AUTO_FIFO mismatch");
@@ -4174,7 +4238,7 @@ mod mac_tests {
         if h.mac_ocp(0xe048) != 1500 + 14 + 0x20 {
             return TestResult::Fail("VER_46 EEE TX idle timer mismatch");
         }
-        if mac::hw_config_ported(46) || !mac::hw_config_ported(51) {
+        if !mac::hw_config_ported(46) || !mac::hw_config_ported(51) {
             return TestResult::Fail("hw_config port marker mismatch");
         }
         // Pre-evl 8168 (VER_25): TxPacketMax 0x3f, no AUTO_FIFO.

@@ -833,8 +833,32 @@ frame itself and builds its descriptors from the shared builders.
   the stack does not register its own groups; interrupts try MSI-X
   then MSI (Linux order) but there is no INTx routing (polled at 1 ms
   without either); no ethtool WoL/stats/EEE surface; no runtime PM;
-  no `pci_reset_bus`; the per-revision `rtl_hw_config` table is
-  ported for VER_51 only.
+  no `pci_reset_bus`.
+  The revision-specific MAC program follows `/usr/src/linux` (Linux
+  7.3-rc4), `r8169_main.c::rtl_hw_config`, for all 26 gigabit entries:
+  VER_17..26, 28, 31..36, 38, 40, 42..44, 46, 48, 51 and 52.
+  B/C/CP/D/E/F/G/H, RTL8411/8411B, EP and RTL8117 retain their own
+  EPHY, FIFO, pause, power and RX workarounds. CLKREQ changes go through
+  the bound function's PCI Express Link Control (not MAC Config2);
+  H/RTL8117 derive the MAC timer from the live PHY SAW counter, with
+  zero handled without division. RTL8117 applies its optional MAC
+  firmware after its MAC setup and before TX/RX enable. Unknown or
+  non-gigabit revisions are refused rather than running a generic
+  initialization. PCI/PHY setup failures leave TX/RX and interrupts
+  disabled and configuration registers locked.
+  `rtl8168::mac::hw_start` returns `Result<(), HwConfigError>` and
+  receives device-scoped `PlatformOp::{ClockRequest, MacFirmware}`
+  callbacks plus an optional MAC patch borrowed for the whole future.
+  RTL8411B additionally requires `rtl_nic/rtl8411b-mac-fix.bin`, a
+  222-byte, little-endian MAC instruction payload loaded through the
+  firmware registry. Missing or wrong-sized payloads keep the NIC
+  stopped, including on recovery/resume. Its upstream embedded
+  `rtl8411b_fix_phy_down::fix_data` instructions are deployment data,
+  never an in-tree array. `build/extract-rtl8411b.py --linux /usr/src/linux`
+  extracts the reviewed 111-word program, checks its length and pinned
+  SHA-256, and writes below `target/firmware-sources/`; normal firmware
+  packing/signing and `--initramfs-firmware` stage it. Physical acceptance
+  remains separate for every silicon revision.
 - **RSS (RTL8127 only).** Linux enables RSS only on VER_80.
   Bring-up selects the RX queue count by Linux's rule
   (`rounddown_pow2(min(cpu_count, 8))`, minimum 1); when it
@@ -860,7 +884,12 @@ frame itself and builds its descriptors from the shared builders.
   jumbo, RSS programming, XID decode, transport parsing, RX
   checksum decode, and offload word layout; each driver keeps
   its existing kernel-test smokes plus PHY-table/firmware
-  coverage where it has tables. RTL8127 adds multi-ring
+  coverage where it has tables. Portable RTL8168 register models
+  check all 26 revision dispatch entries against
+  fixed Linux-reference EPHY writes, PCI clock-request operations,
+  FIFO/power differences, measured/zero SAW counts, RTL8117 firmware
+  ordering, RTL8411B patch bounds/activation and failed PCI/PHY setup.
+  RTL8127 adds multi-ring
   smokes (queue-count selection, per-queue bases, MSI-X
   count, RSS-format checksum decode, RSS fill/rearm words,
   indirection balance and routing properties). No silicon
