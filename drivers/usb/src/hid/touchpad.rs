@@ -37,7 +37,7 @@
 //!    Feature, value=mode_report_id, mode byte = 3 → "Mouse and
 //!    Touch" Microsoft mode) so the device emits PTP-format reports
 //!    instead of falling back to Boot Mouse on attach.
-//! 5b. Attach the MT class driver (`MtDevice::attach`, class Win8)
+//!    5b. Attach the MT class driver (`MtDevice::attach`, class Win8)
 //!    and register it (issue #2799); `pump_all` routes each decoded
 //!    report through `MtDevice::pump_ptp` as well as the
 //!    relative-motion emit, so the class slot table + NSMU sweep
