@@ -26,10 +26,12 @@
 //! - [`scheduled`] — the scheduled scan (`ext::SCHED_SCAN`) of an idle
 //!   station (Gen2 in `mvm_scheduled.rs`, under [`mvm_netdev`]);
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
+//! BIOS acquisition (`bios_platform.rs`) uses the bound device's fixed
+//! firmware KABI and the shared BIOS parsers and publication owner.
 //!
 //! Scope is every id of the built-in table. Built in only: AP/P2P, monitor
 //! injection, the associated (MLD) scheduled scan, MLO further links, Gen2
-//! roaming, and BIOS SAR/PPAG.
+//! roaming.
 
 pub(crate) mod absent;
 pub mod kernel;

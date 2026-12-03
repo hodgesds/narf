@@ -201,6 +201,28 @@ callback, and delivers copied RX frames through a cap-gated ingress export.
 Responsive MMIO/DMA wait exports keep reset and descriptor-completion polling
 inside the scheduler bridge rather than in module-local spin loops.
 
+`narf_pci_firmware_query(dev, source, key, out, out_len, out_needed)` requires
+`BusDevice` at symbol resolution and the calling module's live, exact PCI
+probe context at every call. Source 1 selects the twelve fixed Intel Wi-Fi
+ACPI objects, source 2 the Intel Wi-Fi `_DSM` revision 0 with function
+0..255 and an empty argument package, and source 3 one of seventeen fixed
+Intel Wi-Fi EFI name/GUID pairs. The stable selectors and kernel-free decoder
+are in `modules/src/kabi_pci_firmware_abi.rs`. ACPI/DSM run through
+`power::pci_firmware::PciMetadata`, including its delegated Power invocation,
+exact endpoint matching and absence/error distinction. No arbitrary path,
+GUID, variable name or AML arguments cross this ABI.
+
+Results are either the existing preorder AML quad stream (at most 256 nodes,
+depth 4 and 4096 payload bytes, 12288 bytes total) or at most 65536 raw EFI
+bytes. Zero `out_needed` means absent. `-28` sets the required length; callers
+should allocate the full source budget and make one call, since AML methods
+may have side effects. Other errors preserve invalid input (`-22`), foreign
+or retired device (`-19`), authority (`-13`), ambiguity (`-76`), firmware
+failure (`-5`) and exceeded bounds (`-7`). Calls require task context with no
+IRQ lock held. Firmware executes outside the bus context lock; final output
+copy uses `module_device_publish` to validate and retain the same current
+probe context/grant through publication. BIOS inputs confer no RF authority.
+
 ### 3.5 CPU thermal probe admission
 
 The in-tree `hwmon::coretemp::register_msr_driver()` returns

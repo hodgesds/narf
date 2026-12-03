@@ -750,15 +750,20 @@ The parity work adds module CQM/station events and statistics, receive-only
 monitor mode, idle scheduled scan, Gen3 roaming, system PM and WoWLAN/D3
 including net-detect (§§3.170–3.178 of the Intel specification).
 AP/P2P, monitor injection, associated scheduled
-scan, MLO further links, Gen2 roaming and BIOS SAR/PPAG remain built-in-only;
-the module has no KABI for the device's ACPI/UEFI objects. QEMU has no Intel
+scan, MLO further links and Gen2 roaming remain built-in-only.
+Module BIOS acquisition now uses fixed, bounded queries through its bound
+PCI device and shares the built-in parsers and command publication owner
+(§3.179), including SAR/PPAG, boot settings and SPLC. QEMU has no Intel
 Wi-Fi device: module firmware boot, scan and association still require
 hardware acceptance. Gen2 TDLS discovery now also has the time-event
 fallback and initializes protection before its first peer (§3.155).
 
-The 2026-12-03 QEMU run selecting `drivers/wireless/iwlwifi,wireless`
-passes **1314 tests / 0 fail / 0 skip on each architecture**, x86_64 and
-aarch64. Built-in and module Clippy checks (including dependencies) and
+The 2026-12-03 QEMU run selecting `drivers/wireless/iwlwifi,wireless` plus
+`modules/pci-firmware,modules/e2e/iwlwifi` passes **1318 tests / 0 fail /
+0 skip on each architecture**, x86_64 and aarch64. The BIOS fixtures cover
+large AML values, single method execution, exact endpoint authority and
+retirement/replacement fences. Built-in and module Clippy checks (including
+dependencies) and
 release `iwlwifi.ko` builds pass on both architectures. These are software
 checks; production-boot smoke and btrfs interoperability checks also pass on
 both architectures. Firmware/RF and external interoperability acceptance

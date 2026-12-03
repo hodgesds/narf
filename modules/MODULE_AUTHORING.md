@@ -205,6 +205,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_pcie_aspm` | `(u64, u16, *mut u16) -> i32` | set Link Control's ASPM field (bits 1:0) only; writes the previous field |
 | `narf_pci_config_write32` | `(u64, u16, u32) -> i32` | config dword in the device-specific window 0x40..0x100 (dword-aligned); `-1` (EPERM) inside the PM, MSI, MSI-X or PCI Express capability or any capability header; vendor-specific bodies writable; requires `BusDevice` |
 | `narf_pci_command` | `(u64, u16, u16, *mut u16) -> i32` | clear then set Command bits (decode 0x2, master 0x4, INTx disable 0x400 only) and write the readback; requires `BusDevice` |
+| `narf_pci_firmware_query` | `(u64, u32, u32, *mut u8, usize, *mut usize) -> i32` | fixed Intel Wi-Fi BIOS query on the calling module's bound PCI device; requires `BusDevice`; source 1 ACPI key 1..12, source 2 Intel Wi-Fi DSM function 0..255, source 3 EFI catalog key 1..17; see below |
 | `narf_msix_enable` | `(u64) -> i32` | discover/retain MSI-X; `-95` when unsupported; requires `BusDevice` |
 | `narf_msix_claim` | `(u64, *mut u16) -> i32` | allocate/program one kernel IRQ vector |
 | `narf_irq_set_handler` | `(u64, u16, usize, u64) -> i32` | attach `extern "C" fn(u64) -> i32`; callback runs in task context |
@@ -445,6 +446,24 @@ across CPUs but never mask interrupts.
 `modules/rt-smoke` is the reference: it allocates, formats and runs two
 futures under an async mutex from `narf_module_init`, and the
 `modules/e2e` kernel test loads it on both architectures.
+
+`narf_pci_firmware_query` is for bounded BIOS acquisition in PCI driver task
+context, with no IRQ lock held. Its selectors, EFI name/GUID catalog,
+bounded AML decoder and single-call buffer helper live in
+`src/kabi_pci_firmware_abi.rs`, which is kernel-free and can be included in
+the module. ACPI keys 1..12 are WRDS, EWRD, WGDS, PPAG, WTAS, WRDD, SPLC,
+ECKV, WBEM, DSBR, GLAI and WPFC. The Intel Wi-Fi DSM uses its fixed GUID,
+revision 0 and empty argument package. Both sources require the kernel's
+delegated Power authority and the exact PCI endpoint companion. EFI keys
+select only cataloged names under the Intel Wi-Fi or Wi-Fi/Bluetooth GUID.
+
+Allocate 12288 bytes for an AML result (256 preorder 32-byte quads maximum,
+depth 4, at most 4096 payload bytes) or 65536 bytes for a raw EFI result.
+Zero needed means absent. `-28` reports the required length, but a second
+call executes firmware again: use `fetch` to avoid repeating AML side effects.
+Authority, firmware and ambiguous-companion failures are errors rather than
+absent tables. The owner/token and retained probe grant must still match at
+the terminal copy, so a retired device's result cannot reach its replacement.
 
 `drivers/wireless/ath11k` is the full-driver example: a whole Wi-Fi driver
 that builds both built in and as a `.ko` from one source tree. Its kernel

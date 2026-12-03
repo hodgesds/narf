@@ -2,6 +2,8 @@
 //! Optional native MLD BIOS SAR inputs, following Linux fw/{acpi,uefi,
 //! regulatory}.c and mld/regulatory.c. Absent/disabled profiles leave the
 //! calibrated firmware/NVM policy in force; they create no host measurement.
+#[cfg(feature = "module")]
+use crate::iwlwifi::module::kernel::*;
 use alloc::vec::Vec;
 use narf_aml::Value;
 

@@ -10,8 +10,19 @@
 //! an absent or invalid table publishes nothing and leaves the firmware's
 //! own limits in force. No value is invented here.
 use super::mld_power::{Geo, InputStatus, Inputs, Ppag, Sar};
+#[cfg(feature = "module")]
+use crate::iwlwifi::module::kernel::*;
 use alloc::vec::Vec;
 use narf_aml::Value;
+#[cfg(feature = "builtin")]
+use narf_console::klog as bios_log;
+#[cfg(feature = "module")]
+macro_rules! bios_log {
+    ($($args:tt)*) => {{
+        use core::fmt::Write;
+        let _ = writeln!(narf_console::Writer, $($args)*);
+    }};
+}
 
 /// Linux `enum bios_source` (`BIOS_SOURCE_NONE` is0).
 pub(super) const SOURCE_ACPI: u8 = 1;
@@ -702,7 +713,7 @@ pub(super) fn acquire(platform: &mut impl Platform, profile: Profile) -> Inputs 
 /// reports each table it read.
 pub(super) fn log(input: &Inputs) {
     let x = &input.extra;
-    narf_console::klog!(
+    bios_log!(
         "iwlwifi: BIOS lock={} wrds/ewrd/wgds/ppag={:?} tas={:?} dsm=({},{},{:?}) \
          wbem={:?} punct={:?} sgom={} aptype={} filters={:?} eckv={:?} dsbr={:?} \
          splc={} mcc={:?} step={:?}",

@@ -2606,13 +2606,7 @@ mod fw_dump_owner;
 #[path = "runtime_debug_ini.rs"]
 mod debug_owner;
 
-#[cfg(feature = "builtin")]
 #[path = "runtime_mld_power.rs"]
-mod platform_power;
-/// The module build's platform-power owner: no ACPI tables, so nothing to
-/// publish (`module/platform_power.rs`).
-#[cfg(feature = "module")]
-#[path = "module/platform_power.rs"]
 mod platform_power;
 pub(in crate::iwlwifi) use platform_power::Gen2Bios;
 

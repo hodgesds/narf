@@ -527,6 +527,15 @@ pub fn module_netif_rx(
 /// validates. Sinks outside the bus (the module block sink in
 /// `narf-modules`) gate registration on it.
 pub fn module_device_live(owner: u64, dev: u64) -> bool;
+/// Terminal non-reentrant copy only: retain context presence and the exact
+/// expected grant under the context lock. Never execute firmware or invoke
+/// a host/module callback inside `publish`.
+pub fn module_device_publish<T>(
+    owner: u64,
+    token: u64,
+    expected: Cap<BusDeviceCap, Write>,
+    publish: impl FnOnce() -> T,
+) -> Result<T, i32>;
 /// Told `(owner, token)` whenever a module's PCI or USB device context is
 /// retired (unplug, reprobe, declined probe, unload), outside every
 /// context lock, before the context's DMA buffers or transfers go away.

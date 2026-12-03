@@ -47,6 +47,7 @@ narf-ipc          = { path = "../ipc" }
 # `narf_pci_pm_*`: a module PCI driver's `dev_pm_ops` behind the PCI bus
 # PM layer (`narf_power::pci_pm`).
 narf-power        = { path = "../power" }
+narf-efi          = { path = "../efi" }
 # `modules/e2e/rtw88`: the USB module match table the rtw88 `.ko` fills.
 narf-drivers-usb  = { path = "../drivers/usb" }
 # `narf_smbios_read`: the firmware SMBIOS table, for drivers whose board data
@@ -64,6 +65,8 @@ workspace = true
 
 [features]
 default = []
+# Native endpoint/AML fixtures for the bounded PCI firmware KABI.
+firmware-test = ["narf-power/wake-test", "narf-bus/kernel-test"]
 # Developer / CI escape hatch for raw, unsigned `.ko` images. Production
 # builds leave this disabled and require a valid trailer from a configured
 # trusted signer.

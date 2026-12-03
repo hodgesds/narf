@@ -500,6 +500,7 @@ pub(super) fn power(
         if let Some(body) = sar.command(layout)? {
             // iwl_mvm_sar_select_profile: the enabled profile also goes
             // to CSME (mvm only).
+            #[cfg(feature = "builtin")]
             if !mld {
                 super::mei::set_power_limit(&sar.mei_power_limit(layout)?);
             }

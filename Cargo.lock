@@ -3653,6 +3653,7 @@ dependencies = [
  "narf-drivers-hwmon",
  "narf-drivers-leds",
  "narf-drivers-usb",
+ "narf-efi",
  "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",

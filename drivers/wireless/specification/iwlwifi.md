@@ -7861,13 +7861,13 @@ Code: `bios.rs` (`eckv_valid`), `mld_platform.rs` (`ext_clock_valid_for`),
 first POWER_TABLE_CMD (Gen3 otherwise reads the BIOS tables lazily at the
 first association), and set bit 12 in that command and in every device
 power command the station power owner sends later. mld (Bz/Sc) never sets
-it, as Linux; Gen2 already did (§3.101). The module has no BIOS access and
-never sets it.
+it, as Linux; Gen2 already did (§3.101). The module uses the same acquisition
+and publication owner through the bound-device BIOS KABI (§3.179).
 
 **Remaining B23 ownership.** Gen3 context-info ECKV/DSBR/STEP and WPFC
 are §3.187, which also records the puncturing/SAR-selection applicability.
-WRDD as an initial regulatory hint, UEFI OEM PNVM/reduced-power images and
-the module's BIOS KABI remain open. Tests (unexecuted):
+WRDD as an initial regulatory hint and UEFI OEM PNVM/reduced-power images
+remain open. Tests (unexecuted):
 `smoke_iwl_bios_scalar_tables_follow_linux` (extended).
 
 
@@ -8459,8 +8459,8 @@ restarts: DSBR on integrated Bz/Sc (its URM bits become
 §3.184) and, on Bz/Sc, WPFC (UEFI then ACPI) as PHY_CONFIGURATION v3's
 `phy_specific_cfg`. These are written into the context-info scratch
 before it is published. Gen2 (context-info v1) has none of these fields
-and mvm unified images send no PHY_CONFIGURATION. The module has no BIOS
-access and keeps zeros.
+and mvm unified images send no PHY_CONFIGURATION. The module acquires the
+same boot configuration through its bound-device BIOS KABI (§3.179).
 
 **Version-specific applicability.** Linux 7.3 consumes the BIOS puncturing value
 only in LARI_CONFIG (`bios_wcpe_hdr`, already sent, §3.100);
@@ -8478,10 +8478,40 @@ non-unified images; mld has no selection.
 regulatory setup; NARF's per-operation MCC flow has no init hook yet),
 the UEFI OEM PNVM (`iwl_uefi_get_pnvm` for non-Intel SKUs) and the
 reduced-power image (`iwl_uefi_get_reduced_power`, scratch
-`reduce_power_cfg`), the module's BIOS KABI. Tests (unexecuted):
+`reduce_power_cfg`). Tests (unexecuted):
 `smoke_iwl_bios_boot_config_follows_linux`
 (`drivers/wireless/iwlwifi/bios`).
 
+
+### 3.179 iwlwifi.ko BIOS acquisition and publication (B29, part)
+
+The module reuses `bios.rs`, `mld_power.rs`, `bios_cmd.rs` and
+`runtime_mld_power.rs` for both Gen2 and Gen3. Its `module/bios_platform.rs`
+adapter replaces the former no-table owner with the bound PCI device's
+`narf_pci_firmware_query` KABI (drivers spec §3.4; module authoring guide).
+The kernel's fixed ACPI/Intel Wi-Fi DSM selectors use the exact-endpoint
+delegated Power facade; fixed EFI name/GUID pairs provide the same optional
+UEFI-first/ACPI-fallback reads, lock check and SMBIOS DMI policy as built in.
+AML values use a bounded kernel-free decoder, sized for EWRD's larger tree.
+Each AML query evaluates its method once; the adapter never retries it for
+sizing. EFI retains the runtime service's standard GetVariable protocol.
+
+Firmware lookup runs outside the bus context lock. Output publication checks
+the current owner/token and retains the original probe grant through the
+copy, rejecting revocation, retirement and replacement. Missing tables stay
+optional; ACPI authority, ambiguity and execution errors remain distinct.
+The shared owner publishes LARI, SAR/geo, PPAG, TAS, SGOM and AP-type commands
+through correlated transport receipts with the same version/capability and
+cancellation rules as built in. ECKV/DSBR/STEP/WPFC boot settings and the SPLC
+cTDP input are shared too. MEI remains absent in the module, as a Linux build
+without CONFIG_IWLMEI. BIOS inputs do not create RF authority.
+
+Tests: `modules/pci-firmware` covers EWRD-sized AML, malformed and oversized
+trees, single execution, native exact-endpoint AML/DSM effects, optional
+absence, firmware failure, foreign tokens, revoked endpoint/Power grants
+and rejection after context replacement. The real `.ko` loader test and
+both architecture builds cover the new import. Physical firmware/RF
+acceptance remains pending. Other B23 gaps in §3.187 remain open.
 
 ### 3.155 Gen2 TDLS discovery protection by time event (B3 gap; AX200/AX201 station)
 

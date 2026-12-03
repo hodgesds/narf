@@ -88,9 +88,10 @@ pub use bootstrap::{provision, provision_state, ProvisionState};
 pub use mvm_boot::PowerRequest as Gen2TransmitPowerRequest;
 mod gen2_smem;
 pub use gen2_smem::SharedMemory as Gen2SharedMemory;
-#[cfg(feature = "builtin")]
 mod bios;
-#[cfg(feature = "builtin")]
+#[cfg(feature = "module")]
+#[path = "../../../../../modules/src/kabi_pci_firmware_abi.rs"]
+mod bios_abi;
 mod bios_cmd;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bz_fixture;
@@ -139,8 +140,10 @@ mod mld_d3;
 mod mld_net_detect_d3;
 #[cfg(feature = "builtin")]
 mod mld_platform;
+#[cfg(feature = "module")]
+#[path = "module/bios_platform.rs"]
+mod mld_platform;
 mod mld_policy;
-#[cfg(feature = "builtin")]
 mod mld_power;
 mod mld_regulatory;
 mod mld_start;

@@ -104,7 +104,6 @@ impl Hardware {
     /// `iwl_bios_get_pwr_limit` for the cTDP budget: the acquired BIOS
     /// tables when present (Gen2 reads them before boot), otherwise a direct
     /// SPLC read as Linux does at op-mode start.
-    #[cfg(feature = "builtin")]
     fn thermal_bios_limit(&self) -> u64 {
         if let Some(input) = self.platform_power.inputs.as_ref() {
             return input.extra.splc;
@@ -114,11 +113,6 @@ impl Hardware {
             return 0;
         }
         super::super::mld_platform::pwr_limit_for(self.device, &self.cap)
-    }
-    /// The module has no ACPI/UEFI KABI: no BIOS limit.
-    #[cfg(feature = "module")]
-    fn thermal_bios_limit(&self) -> u64 {
-        0
     }
 
     /// `iwl_m{vm,ld}_thermal_initialize`.

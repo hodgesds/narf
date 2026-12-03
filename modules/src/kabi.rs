@@ -468,6 +468,41 @@ kernel_abi! {
         narf_bus::module_pci_prepare_probe(owner, dev)
     }
 
+    /// Read one fixed Intel Wi-Fi BIOS object from the bound PCI function.
+    /// Sources: 1 = ACPI key 1..12 (WRDS..WPFC), 2 = Intel Wi-Fi DSM
+    /// function 0..255, 3 = fixed EFI variable catalog key 1..17. ACPI
+    /// and DSM require the delegated Power facade's exact endpoint.
+    /// Writes the encoded AML quad stream, or raw EFI bytes. Zero needed
+    /// means absent. Errors: -22 invalid input, -19 foreign/retired device,
+    /// -13 authority, -76 ambiguous companion, -5 firmware, -7 budget,
+    /// -28 output too short (needed is set). Every call executes firmware;
+    /// callers should allocate the full source budget instead of retrying.
+    ///
+    /// # Safety
+    /// Task context only, with no IRQ lock held. `out` names `out_len`
+    /// writable bytes (at most 65536); `out_needed` is a separate writable
+    /// usize. Both pointers remain valid for the call.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_firmware_query(
+        dev: u64,
+        source: u32,
+        key: u32,
+        out: *mut u8,
+        out_len: usize,
+        out_needed: *mut usize,
+    ) -> i32 {
+        if out.is_null() || out_needed.is_null()
+            || out_len > crate::kabi_pci_firmware_abi::MAX_VARIABLE_BYTES {
+            return -22;
+        }
+        let owner = crate::kabi_platform::calling_owner();
+        match crate::kabi_pci_firmware::query(owner, dev, source, key) {
+            // SAFETY: caller provides live, separate output ranges.
+            Ok(response) => unsafe { response.publish(out, out_len, out_needed) },
+            Err(error) => error,
+        }
+    }
+
     /// Enable PCI command bits (e.g. `MEM_SPACE | BUS_MASTER`) on the module's
     /// device so its BARs respond. Returns 0, or `-ENODEV`/`-EIO`.
     ///
