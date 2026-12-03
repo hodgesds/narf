@@ -1422,6 +1422,120 @@ fn smoke_psci_version() -> TestResult {
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/psci", smoke_psci_version);
 
+/// The fake trap records its last call here: (conduit 0 = HVC /
+/// 1 = SMC, function id, first argument).
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+static FAKE_LAST_CALL: narf_lib::sync::IrqSafeSpinLock<(u8, u32, u64)> =
+    narf_lib::sync::IrqSafeSpinLock::new((0, 0, 0));
+
+/// Fake PSCI firmware for the conduit / negotiation smokes: reports
+/// PSCI 1.2, implements CPU_SUSPEND + CPU_ON, nothing else.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn fake_psci_trap(
+    conduit: crate::aarch64::psci::Conduit,
+    fn_id: u32,
+    a1: u64,
+    _a2: u64,
+    _a3: u64,
+) -> [u64; 4] {
+    use crate::aarch64::psci::{self, Conduit};
+    let code = match conduit {
+        Conduit::Hvc => 0u8,
+        Conduit::Smc => 1u8,
+    };
+    *FAKE_LAST_CALL.lock() = (code, fn_id, a1);
+    if fn_id == psci::PSCI_VERSION {
+        return [0x0001_0002, 0, 0, 0];
+    }
+    if fn_id == psci::PSCI_FEATURES {
+        let supported = a1 as u32 == psci::PSCI_CPU_SUSPEND_64 || a1 as u32 == psci::PSCI_CPU_ON_64;
+        return [if supported { 0 } else { 0xFFFF_FFFF_FFFF_FFFF }, 0, 0, 0];
+    }
+    [0, 0, 0, 0]
+}
+
+/// Restore live firmware after a fake-trap smoke: clear the fake,
+/// select HVC, re-negotiate against the real firmware.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn restore_live_psci() {
+    use crate::aarch64::psci;
+    psci::set_fake_trap(None);
+    psci::set_conduit(psci::Conduit::Hvc);
+    let _ = psci::init();
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_psci_conduit_from_method() -> TestResult {
+    use crate::aarch64::psci::{self, Conduit};
+    if psci::conduit_from_method("smc") != Some(Conduit::Smc) {
+        return TestResult::Fail("\"smc\" did not map to Smc");
+    }
+    if psci::conduit_from_method("hvc") != Some(Conduit::Hvc) {
+        return TestResult::Fail("\"hvc\" did not map to Hvc");
+    }
+    if psci::conduit_from_method("foo").is_some() || psci::conduit_from_method("").is_some() {
+        return TestResult::Fail("unknown method mapped to a conduit");
+    }
+    TestResult::Pass
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/psci", smoke_psci_conduit_from_method);
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_psci_fake_trap_both_conduits() -> TestResult {
+    use crate::aarch64::psci::{self, Conduit};
+    let mut result = TestResult::Pass;
+    psci::set_fake_trap(Some(fake_psci_trap));
+    psci::set_conduit(Conduit::Smc);
+    let _ = psci::version();
+    let (code, id, _) = *FAKE_LAST_CALL.lock();
+    if code != 1 || id != psci::PSCI_VERSION {
+        result = TestResult::Fail("SMC conduit not used for version()");
+    } else {
+        psci::set_conduit(Conduit::Hvc);
+        let _ = psci::version();
+        let (code, id, _) = *FAKE_LAST_CALL.lock();
+        if code != 0 || id != psci::PSCI_VERSION {
+            result = TestResult::Fail("HVC conduit not used for version()");
+        } else {
+            // Standby suspend: 64-bit CPU_SUSPEND, power_state 0.
+            let _ = psci::cpu_suspend_standby();
+            let (code, id, a1) = *FAKE_LAST_CALL.lock();
+            if code != 0 || id != psci::PSCI_CPU_SUSPEND_64 || a1 != 0 {
+                result = TestResult::Fail(
+                    "cpu_suspend_standby did not issue CPU_SUSPEND_64 with power_state 0",
+                );
+            }
+        }
+    }
+    restore_live_psci();
+    result
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/psci", smoke_psci_fake_trap_both_conduits);
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_psci_negotiation_under_fake() -> TestResult {
+    use crate::aarch64::psci::{self, Conduit};
+    psci::set_fake_trap(Some(fake_psci_trap));
+    psci::set_conduit(Conduit::Hvc);
+    let report = psci::init();
+    let mut result = TestResult::Pass;
+    if !report.present || report.version != (1, 2) {
+        result = TestResult::Fail("negotiation did not record PSCI 1.2");
+    } else if !report.cpu_suspend || !report.cpu_on {
+        result = TestResult::Fail("negotiation missed CPU_SUSPEND / CPU_ON");
+    } else if report.system_suspend || report.affinity_info {
+        result = TestResult::Fail("negotiation claimed an unimplemented function");
+    } else if !psci::cpu_suspend_supported() || !psci::cpu_on_supported() {
+        result = TestResult::Fail("supported() accessors disagree with the report");
+    }
+    restore_live_psci();
+    result
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/psci", smoke_psci_negotiation_under_fake);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_mce_supported_and_snapshot() -> TestResult {
     use crate::x86_64::mce;

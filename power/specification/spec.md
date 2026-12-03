@@ -136,6 +136,15 @@ executor uses typed hints. Existing idle-governor install and generation-based
 struct-ops detach APIs retain their capability checks. The legacy trait method
 is the default adapter for older/BPF governors; core validation still applies.
 
+On aarch64, `psci::register_standby_state(&Cap<Power, Grant>)` publishes the
+PSCI standby C-state (id 2, same latency class as HALT: standby resumes like
+WFI) once the boot path has negotiated CPU_SUSPEND support through
+`arch::psci::init`. Its entry calls `arch::psci::cpu_suspend_standby()`
+(power_state 0) and ignores a refused suspend — the CPU simply continues.
+The state flows into the executor through the legacy registry like any other
+registered C-state; deeper PSCI power-down states are not registered (their
+state IDs are implementation-defined per board, §5 aarch64).
+
 The active governor is Arc-backed. Per-CPU caches clone it only when a cold
 policy generation changes; steady idle selection takes neither a global slot
 lock nor a shared Arc reference-count update. Displaced implementations are

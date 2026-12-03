@@ -1,9 +1,11 @@
 //! aarch64 SMP bring-up via PSCI.
 //!
-//! `cpu_on(target_aff, entry, context)` issues a `CPU_ON` SMC. QEMU
-//! virt's PSCI implementation accepts HVC; real silicon may use SMC
-//! depending on `psci-method` in the DTB. We default to HVC since
-//! that's what QEMU exposes; SMC fallback can land if needed.
+//! `cpu_on(target_aff, entry, context)` issues a `CPU_ON` through
+//! `narf_arch::aarch64::psci`, which dispatches on the conduit the
+//! boot path selected from the DT `/psci` `method` property (HVC
+//! when there is no DTB — the QEMU virt case). The arch module owns
+//! the trap; this file owns the AP stacks, the entry trampoline
+//! handoff, and the online spin.
 //!
 //! The AP entry path lives in `smp_entry.S`. Rust on the BSP side:
 //!   1. Reserves a contiguous per-CPU stack for each AP via `alloc_pages_on`.
@@ -12,16 +14,12 @@
 //!   4. Spins until the AP marks itself online via
 //!      `narf_lib::smp::mark_online(logical_id)`.
 
-use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use core::fmt::Write;
 use narf_console::Writer;
 
 use narf_memory::alloc_pages_on;
-
-/// PSCI 1.0 function ids.
-const PSCI_CPU_ON_64: u64 = 0xC400_0003;
 
 /// AP kernel stack order. APs run the full executor and take interrupts on this
 /// stack, so they need the same 64 KiB headroom as x86_64 APs. A single 4 KiB
@@ -103,35 +101,24 @@ fn map_psci_status(s: i64) -> Result<(), PsciError> {
     }
 }
 
-/// Issue a PSCI `CPU_ON` HVC. `target_aff` is the MPIDR affinity
-/// pack of the target CPU. `entry` is a *physical* address — APs
-/// start with the MMU off, so passing a virtual kernel-half symbol
-/// would land in unmapped space.
+/// Issue a PSCI `CPU_ON` on the conduit the boot path selected
+/// from the DT `/psci` `method` property. `target_aff` is the MPIDR
+/// affinity pack of the target CPU. `entry` is a *physical* address
+/// — APs start with the MMU off, so passing a virtual kernel-half
+/// symbol would land in unmapped space.
 ///
 /// # Safety
-/// HVC #0 traps to the secure firmware (or PSCI emulator). Caller
-/// must confirm the platform exposes PSCI via HVC (QEMU virt does).
+/// The platform exposes PSCI on the selected conduit (QEMU virt
+/// does, via HVC). Caller must confirm the conduit was selected
+/// before `start_aps` — `bare_main` runs `psci::init_from_dtb`
+/// first.
 pub unsafe fn cpu_on(target_aff: u64, entry: u64, context: u64) -> Result<(), PsciError> {
-    let status: i64;
-    // SAFETY: HVC at EL1 invokes EL2's PSCI handler. Args follow
-    // PSCI 1.0 §5.1.4: x0=function id, x1=target, x2=entry, x3=context.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        asm!(
-            "hvc #0",
-            inout("x0") PSCI_CPU_ON_64 => status,
-            in("x1") target_aff,
-            in("x2") entry,
-            in("x3") context,
-            // PSCI clobbers x0..x3 but defines x0 as the return.
-            out("x4") _, out("x5") _, out("x6") _, out("x7") _,
-            out("x8") _, out("x9") _, out("x10") _, out("x11") _,
-            out("x12") _, out("x13") _, out("x14") _, out("x15") _,
-            out("x16") _, out("x17") _,
-            options(nostack),
-        );
-    }
-    map_psci_status(status)
+    // SAFETY: PSCI CPU_ON; arguments well-formed per PSCI 1.0
+    // §5.1.4: x0=function id, x1=target, x2=entry, x3=context.
+    // The arch dispatch owns the trap (SMCCC v1.1+ preserves
+    // X4..X17, so no extra clobbers are needed here).
+    let status = narf_arch::aarch64::psci::cpu_on(target_aff, entry, context);
+    map_psci_status(status as i64)
 }
 
 /// Bring up every AP advertised by `narf_lib::smp::cpu_count()`.
@@ -193,7 +180,8 @@ pub unsafe fn start_aps() -> u32 {
         // start, rather than pre-mapping all MAX_CPUS frames.
         narf_interrupts::aarch64::gic::remap_mmio(logical);
 
-        // SAFETY: PSCI HVC; arguments well-formed.
+        // SAFETY: PSCI CPU_ON on the selected conduit; arguments
+        // well-formed.
         match unsafe { cpu_on(target_aff, entry, logical as u64) } {
             Ok(()) => {
                 let _ = writeln!(
