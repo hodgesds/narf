@@ -1051,7 +1051,6 @@ impl TxTimeoutFixture {
                 crate::features::RSS_INDIR_ENTRIES,
             )),
             mac,
-            xid: 0,
             mac_version: MacVersion::Ver80,
             mtu: IrqSafeSpinLock::new(1500),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
