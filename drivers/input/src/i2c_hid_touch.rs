@@ -338,6 +338,43 @@ pub fn pump_report_to_evdev(
     decoded: &DecodedTouchReport,
     node: Option<&DeviceNode>,
 ) -> usize {
+    pump_touchscreen_core(profile, state, decoded, node, true)
+}
+
+/// Evdev-only touchscreen frame (issue #2799): the same slot
+/// allocation + slot-protocol-B frame on `node` as
+/// [`pump_report_to_evdev`], but nothing is mirrored to the global
+/// ring. The i2c-HID bind loop uses this once the MT class driver
+/// owns the global-ring `TouchEvent` stream
+/// (`MtDevice::pump_screen`); calling the combined pump there too
+/// would double-deliver every contact. Returns the number of
+/// non-SYN evdev events `dispatch_frame` emitted (`0` when `node`
+/// is `None`).
+pub fn pump_touchscreen_frame_to_evdev(
+    profile: &TouchscreenProfile,
+    state: &mut TouchPumpState,
+    decoded: &DecodedTouchReport,
+    node: Option<&DeviceNode>,
+) -> usize {
+    pump_touchscreen_core(profile, state, decoded, node, false)
+}
+
+/// Shared touchscreen contact walk: allocate slots, build the evdev
+/// update list, dispatch the frame. When `emit_ring` is true each
+/// contact is additionally mirrored to the global ring as a
+/// `TouchEvent` (the [`pump_report`] contract); when false the ring
+/// is untouched and the return value is the evdev event count
+/// instead of the ring push count. The two callers must stay in
+/// sync on slot allocation — both key first-free slots by contact
+/// id — so the ring slots and the evdev `ABS_MT_SLOT` ids agree
+/// for one device.
+fn pump_touchscreen_core(
+    profile: &TouchscreenProfile,
+    state: &mut TouchPumpState,
+    decoded: &DecodedTouchReport,
+    node: Option<&DeviceNode>,
+    emit_ring: bool,
+) -> usize {
     let mut pushed = 0usize;
     let mut updates: Vec<MtContactUpdate> = Vec::new();
     let n = (decoded.contact_count as usize).min(decoded.contacts.len());
@@ -361,7 +398,10 @@ pub fn pump_report_to_evdev(
             } else {
                 TouchState::Down
             };
-            push_touch_event(slot, cid, c, xy_state, x_min, x_max, y_min, y_max);
+            if emit_ring {
+                push_touch_event(slot, cid, c, xy_state, x_min, x_max, y_min, y_max);
+                pushed += 1;
+            }
             updates.push(MtContactUpdate {
                 slot: slot as usize,
                 active: true,
@@ -370,13 +410,15 @@ pub fn pump_report_to_evdev(
                 y: c.y,
                 pressure: c.pressure,
             });
-            pushed += 1;
         } else if let Some(slot) = state.slot_of(cid) {
             // Tip Switch dropped → release. Some firmwares emit
             // a final "lift" frame with the position from the
             // last hold; we surface that as an Up event so the
             // consumer can finalise gestures.
-            push_touch_event(slot, cid, c, TouchState::Up, x_min, x_max, y_min, y_max);
+            if emit_ring {
+                push_touch_event(slot, cid, c, TouchState::Up, x_min, x_max, y_min, y_max);
+                pushed += 1;
+            }
             updates.push(MtContactUpdate {
                 slot: slot as usize,
                 active: false,
@@ -386,13 +428,14 @@ pub fn pump_report_to_evdev(
                 pressure: None,
             });
             state.release(cid);
-            pushed += 1;
         }
     }
 
-    if let Some(node) = node {
-        state.evdev.dispatch_frame(node, &updates, false, false);
-    }
+    let evdev_emitted = if let Some(node) = node {
+        state.evdev.dispatch_frame(node, &updates, false, false)
+    } else {
+        0
+    };
 
     // Edge case: a contact disappeared from the per-finger
     // array entirely (Contact Count dropped, slot not present
@@ -400,7 +443,11 @@ pub fn pump_report_to_evdev(
     // final "tip_switch=0" frame, so the bookkeeping above
     // handles release. We don't synthesize Up events for
     // missing slots — leave that for the next report.
-    pushed
+    if emit_ring {
+        pushed
+    } else {
+        evdev_emitted
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,6 +858,19 @@ pub fn __pump_report_to_evdev_for_test(
     node: &DeviceNode,
 ) -> usize {
     pump_report_to_evdev(profile, state, decoded, Some(node))
+}
+
+/// Evdev-only touchscreen frame for tests (issue #2799): the
+/// [`pump_touchscreen_frame_to_evdev`] path the wired bind loop
+/// takes once the MT class driver owns the global-ring stream.
+#[doc(hidden)]
+pub fn __pump_touchscreen_frame_to_evdev_for_test(
+    profile: &TouchscreenProfile,
+    state: &mut TouchPumpState,
+    decoded: &DecodedTouchReport,
+    node: &DeviceNode,
+) -> usize {
+    pump_touchscreen_frame_to_evdev(profile, state, decoded, Some(node))
 }
 
 #[doc(hidden)]

@@ -81,9 +81,22 @@
 //!
 //! Transport (USB / i2c-HID) is out of scope here — those layers
 //! feed bytes in via [`pump_decoded_ptp`] / [`pump_decoded_touch`],
-//! and the bind layer they own (USB: `drivers/usb/src/hid/touchpad.rs`
-//! today; the new MT bind path lives in this module) calls
-//! [`MtDevice::attach`] once per device.
+//! and the bind layer they own calls [`MtDevice::attach`] once per
+//! device: the i2c-HID bind (`drivers/input/src/i2c_hid_bind.rs`)
+//! and the USB-HID touchpad bind (`drivers/usb/src/hid/touchpad.rs`)
+//! both attach at probe (issue #2799) and route decoded reports
+//! through [`MtDevice::pump_ptp`] / [`MtDevice::pump_screen`].
+//!
+//! The class driver emits only to the global input ring
+//! (slot-protocol-B [`TouchEvent`]s, button edges, and the
+//! touchscreen contact-0 absolute shadow). It has no evdev-node
+//! output and no relative-motion output, so the transports keep
+//! their own pumps for those sinks: the evdev ABS_MT frames
+//! (`i2c_hid_touch::pump_ptp_report_to_evdev` and the touchscreen
+//! evdev frame) and the first-contact relative-pointer feed that
+//! drives the cursor. The touchscreen pump's global-ring half is
+//! the one parallel path this driver retires — its `TouchEvent`
+//! stream now comes from [`MtDevice::pump_screen`].
 
 extern crate alloc;
 
@@ -493,9 +506,22 @@ pub struct MtDevice {
 impl MtDevice {
     /// Construct an [`MtDevice`] from a parsed descriptor. Returns
     /// `None` if no MT shape was detected — caller falls back to
-    /// the legacy single-touch path.
+    /// the legacy single-touch path. The shape is the first one
+    /// [`MtShape::detect`] finds (TouchPad wins over TouchScreen);
+    /// a device exposing both collections needs one attach per
+    /// shape via [`MtDevice::attach_shape`].
     pub fn attach(d: &ReportDescriptor, class: MtClass) -> Option<Arc<Self>> {
         let shape = MtShape::detect(d)?;
+        Self::attach_shape(d, class, shape)
+    }
+
+    /// Construct an [`MtDevice`] for an explicitly requested shape.
+    /// Returns `None` when the descriptor carries no profile for
+    /// that shape (no PTP profile for `TouchPad`, no touchscreen
+    /// profile for `TouchScreen`). Lets one device bind one
+    /// `MtDevice` per digitizer collection it exposes instead of
+    /// only the first shape [`MtShape::detect`] finds.
+    pub fn attach_shape(d: &ReportDescriptor, class: MtClass, shape: MtShape) -> Option<Arc<Self>> {
         let entry = lookup_class(class);
         match shape {
             MtShape::TouchPad => {

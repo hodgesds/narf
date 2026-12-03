@@ -3002,6 +3002,81 @@ mod i2c_hid_touch_smokes {
         smoke_touchscreen_reports_reach_evdev_node
     );
 
+    // Split check (issue #2799): once the MT class driver owns the
+    // global-ring `TouchEvent` stream, the bind loop drives the
+    // touchscreen evdev node through the evdev-only pump. The evdev
+    // frames it emits must be identical to the combined pump's, and
+    // the global ring must stay silent on that path.
+    fn smoke_touchscreen_evdev_only_frame_matches_combined() -> TestResult {
+        use crate::i2c_hid_touch::{
+            __build_decoded_for_test, __new_state_for_test, __pump_report_to_evdev_for_test,
+            __pump_touchscreen_frame_to_evdev_for_test, build_touchscreen_caps,
+        };
+        use narf_input::evdev::{bus, DeviceCaps, InputId, ROUTER};
+        use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch};
+
+        let profile = make_profile();
+        let frames = [
+            __build_decoded_for_test(&[(3, true, 0x0100, 0x0200), (7, true, 0x6000, 0x6000)]),
+            __build_decoded_for_test(&[(3, true, 0x0110, 0x0210), (7, true, 0x6010, 0x6010)]),
+            __build_decoded_for_test(&[(3, false, 0x0110, 0x0210), (7, false, 0x6010, 0x6010)]),
+        ];
+
+        init_global_ring(64);
+        let run = |evdev_only: bool| {
+            let mut identity = DeviceCaps::new();
+            identity.set_identity(
+                "GDIX I2C-HID Touchscreen",
+                "i2c-GDIX0001/input0",
+                "",
+                InputId::new(bus::I2C, 0x27C6, 0x0117, 0x0001),
+            );
+            let caps = build_touchscreen_caps(&profile, &identity);
+            let (id, node) = ROUTER.register_device(caps);
+            let reader = ROUTER.open_reader(id).expect("reader");
+            let mut state = __new_state_for_test();
+            __reset_global_ring_for_test();
+            for f in &frames {
+                if evdev_only {
+                    let _ =
+                        __pump_touchscreen_frame_to_evdev_for_test(&profile, &mut state, f, &node);
+                } else {
+                    let _ = __pump_report_to_evdev_for_test(&profile, &mut state, f, &node);
+                }
+            }
+            let mut events = alloc::vec::Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                events.push((ev.type_, ev.code, ev.value));
+            }
+            let mut ring_touches = 0usize;
+            while pop_touch().is_some() {
+                ring_touches += 1;
+            }
+            ROUTER.unregister_device(id);
+            (events, ring_touches)
+        };
+
+        let (combined_events, combined_ring) = run(false);
+        let (only_events, only_ring) = run(true);
+        if combined_events != only_events {
+            return TestResult::Fail("evdev-only frame differs from combined pump frame");
+        }
+        if combined_events.is_empty() {
+            return TestResult::Fail("no evdev events emitted on either path");
+        }
+        if only_ring != 0 {
+            return TestResult::Fail("evdev-only pump mirrored events to the global ring");
+        }
+        if combined_ring != 6 {
+            return TestResult::Fail("combined pump must mirror 6 TouchEvents to the ring");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_touchscreen_evdev_only_frame_matches_combined
+    );
+
     // Publication: pen reports must reach the evdev node with tablet
     // semantics (BTN_TOOL_PEN + BTN_TOUCH + ABS_PRESSURE), not the
     // global ring's BTN_STYLUS-for-tip mapping.
@@ -4762,6 +4837,226 @@ fn smoke_mt_apple_synth_descriptor_carries_scan_time() -> TestResult {
 kernel_test_in!(
     "drivers/input/hid-multitouch",
     smoke_mt_apple_synth_descriptor_carries_scan_time
+);
+
+// ── Issue #2799: MT class driver wiring ──────────────────────────
+//
+// The class driver was real code with no live caller. These fixtures
+// pin the wiring the transports now do at probe: one `MtDevice`
+// per digitizer shape (`attach_shape`), registration in the global
+// registry, and report flow through `pump_screen` that matches the
+// legacy touchscreen pump's global-ring stream event for event
+// (except the two documented deltas: Up carries `tracking_id =
+// None` per slot-protocol-B, and contact 0 gains the
+// `INPUT_MT_DIRECT` absolute shadow).
+
+fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
+    use crate::hid_multitouch::{MtClass, MtShape};
+    use narf_hid::descriptor::parse;
+
+    // PTP blob → TouchPad shape, Win8 class.
+    let pad_blob = narf_hid::ptp::__ptp_descriptor_blob();
+    let pad_parsed = match parse(pad_blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("PTP blob parse"),
+    };
+    let pad = match crate::hid_multitouch::MtDevice::attach_shape(
+        &pad_parsed,
+        MtClass::Win8,
+        MtShape::TouchPad,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("attach_shape(TouchPad) rejected the PTP blob"),
+    };
+    if pad.shape != MtShape::TouchPad || pad.class != MtClass::Win8 {
+        return TestResult::Fail("pad attach has wrong shape/class");
+    }
+    // The PTP blob carries no touchscreen collection.
+    if crate::hid_multitouch::MtDevice::attach_shape(
+        &pad_parsed,
+        MtClass::Default,
+        MtShape::TouchScreen,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("attach_shape(TouchScreen) accepted a touchpad descriptor");
+    }
+    // Plain attach() on the same blob picks the TouchPad shape.
+    match crate::hid_multitouch::MtDevice::attach(&pad_parsed, MtClass::Win8) {
+        Some(d) if d.shape == MtShape::TouchPad => {}
+        _ => return TestResult::Fail("attach() did not pick TouchPad on the PTP blob"),
+    }
+
+    // Touchscreen blob → TouchScreen shape, Default class.
+    let screen_blob = narf_hid::touchscreen::__touchscreen_descriptor_blob();
+    let screen_parsed = match parse(screen_blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("touchscreen blob parse"),
+    };
+    let screen = match crate::hid_multitouch::MtDevice::attach_shape(
+        &screen_parsed,
+        MtClass::Default,
+        MtShape::TouchScreen,
+    ) {
+        Some(d) => d,
+        None => {
+            return TestResult::Fail("attach_shape(TouchScreen) rejected the touchscreen blob");
+        }
+    };
+    if screen.shape != MtShape::TouchScreen || screen.class != MtClass::Default {
+        return TestResult::Fail("screen attach has wrong shape/class");
+    }
+    if screen.max_contacts != 2 {
+        return TestResult::Fail("screen attach max_contacts must come from the 2-finger profile");
+    }
+    // The touchscreen blob carries no touchpad collection.
+    if crate::hid_multitouch::MtDevice::attach_shape(
+        &screen_parsed,
+        MtClass::Win8,
+        MtShape::TouchPad,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("attach_shape(TouchPad) accepted a touchscreen descriptor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_attach_shape_binds_one_device_per_shape
+);
+
+fn smoke_mt_attach_registers_device_in_registry() -> TestResult {
+    use crate::hid_multitouch::{
+        __reset_registry_for_test, attached_device_count, devices_snapshot, register_device,
+        MtClass,
+    };
+    use narf_hid::descriptor::parse;
+    __reset_registry_for_test();
+    if attached_device_count() != 0 {
+        return TestResult::Fail("registry not empty after reset");
+    }
+    let blob = narf_hid::ptp::__ptp_descriptor_blob();
+    let parsed = match parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("PTP blob parse"),
+    };
+    let dev = match crate::hid_multitouch::MtDevice::attach(&parsed, MtClass::Win8) {
+        Some(d) => d,
+        None => return TestResult::Fail("attach rejected the PTP blob"),
+    };
+    register_device(dev);
+    if attached_device_count() != 1 || devices_snapshot().len() != 1 {
+        return TestResult::Fail("registered device missing from registry");
+    }
+    __reset_registry_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_attach_registers_device_in_registry
+);
+
+fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
+    use crate::hid_multitouch::{MtClass, MtShape, __reset_registry_for_test};
+    use crate::i2c_hid_touch::{__build_decoded_for_test, __new_state_for_test, pump_report};
+    use narf_hid::descriptor::parse;
+    use narf_input::{
+        __reset_global_ring_for_test, abs, init_global_ring, pop_absolute, pop_touch, TouchEvent,
+        TouchState,
+    };
+
+    let blob = narf_hid::touchscreen::__touchscreen_descriptor_blob();
+    let parsed = match parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("touchscreen blob parse"),
+    };
+    let profile = match narf_hid::touchscreen::detect(&parsed) {
+        Some(p) => p,
+        None => return TestResult::Fail("touchscreen detect"),
+    };
+    let down = __build_decoded_for_test(&[(3, true, 0x0100, 0x0200), (7, true, 0x6000, 0x6000)]);
+    let mv = __build_decoded_for_test(&[(3, true, 0x0110, 0x0210), (7, true, 0x6010, 0x6010)]);
+    let up = __build_decoded_for_test(&[(3, false, 0x0110, 0x0210), (7, false, 0x6010, 0x6010)]);
+
+    // Legacy run: the pre-#2799 global-ring pump.
+    init_global_ring(64);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let mut legacy_state = __new_state_for_test();
+    let _ = pump_report(&profile, &mut legacy_state, &down);
+    let _ = pump_report(&profile, &mut legacy_state, &mv);
+    let _ = pump_report(&profile, &mut legacy_state, &up);
+    let mut legacy: alloc::vec::Vec<TouchEvent> = alloc::vec::Vec::new();
+    while let Some(t) = pop_touch() {
+        legacy.push(t);
+    }
+    // Legacy emits no absolute shadow.
+    if pop_absolute().is_some() {
+        return TestResult::Fail("legacy touchscreen pump emitted AbsoluteEvents");
+    }
+
+    // Class-driver run: the wired bind-loop path.
+    __reset_global_ring_for_test();
+    let dev = match crate::hid_multitouch::MtDevice::attach_shape(
+        &parsed,
+        MtClass::Default,
+        MtShape::TouchScreen,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("attach_shape rejected the touchscreen blob"),
+    };
+    let _ = dev.pump_screen(&down);
+    let _ = dev.pump_screen(&mv);
+    let _ = dev.pump_screen(&up);
+    let mut wired: alloc::vec::Vec<TouchEvent> = alloc::vec::Vec::new();
+    while let Some(t) = pop_touch() {
+        wired.push(t);
+    }
+    // Contact-0 absolute shadow: one ABS_X + ABS_Y per tip-down
+    // frame (down + move), none for the lift frame.
+    let mut abs_seen = 0usize;
+    while let Some(a) = pop_absolute() {
+        if a.axis != abs::ABS_X && a.axis != abs::ABS_Y {
+            return TestResult::Fail("unexpected absolute axis from pump_screen");
+        }
+        abs_seen += 1;
+    }
+    if abs_seen != 4 {
+        return TestResult::Fail("pump_screen must emit ABS_X/ABS_Y for each tip-down frame");
+    }
+
+    if legacy.len() != 6 || wired.len() != 6 {
+        return TestResult::Fail("expected 2 contacts x Down/Move/Up on each path");
+    }
+    for (i, (l, w)) in legacy.iter().zip(wired.iter()).enumerate() {
+        if l.slot != w.slot || l.id != w.id || l.x != w.x || l.y != w.y || l.state != w.state {
+            let _ = i;
+            return TestResult::Fail("class-driver TouchEvent differs from legacy pump");
+        }
+        // Documented delta: slot-protocol-B releases carry
+        // tracking_id None; the legacy pump echoed the contact id.
+        match w.state {
+            TouchState::Up => {
+                if w.tracking_id.is_some() {
+                    return TestResult::Fail("class-driver Up must carry tracking_id None");
+                }
+                if l.tracking_id.is_none() {
+                    return TestResult::Fail("legacy Up unexpectedly carries tracking_id None");
+                }
+            }
+            _ => {
+                if w.tracking_id != l.tracking_id {
+                    return TestResult::Fail("non-Up tracking_id differs from legacy pump");
+                }
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_screen_matches_legacy_touch_ring_stream
 );
 
 // ─── hid-rmi (RMI4 over HID transport) smoke tests ─────────────────

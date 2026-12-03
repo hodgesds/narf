@@ -33,7 +33,11 @@
 //! - Detects a Microsoft Precision Touchpad profile via
 //!   `narf_hid::ptp::detect`. When present, pump-decoded contact
 //!   deltas are pushed as `narf_input::PointerEvent`s on the
-//!   global ring.
+//!   global ring — and the MT class driver is attached at probe
+//!   (issue #2799): decoded PTP reports also flow through
+//!   `MtDevice::pump_ptp`, decoded touchscreen reports through
+//!   `MtDevice::pump_screen`, so the class slot table + NSMU
+//!   sweep run on the live path instead of only in tests.
 //! - Registers the device with the HID registry
 //!   (`narf_input::hid_device`, Linux `hid_add_device`) over an
 //!   [`I2cHidTransport`](crate::i2c_hid_transport::I2cHidTransport), so
@@ -1043,6 +1047,37 @@ async fn pump_task_inner(
         }),
     );
 
+    // MT class driver attach (issue #2799): Linux `mt_probe`
+    // (hid-multitouch.c:2116) binds the class driver at probe —
+    // parse -> set modes -> input registration — and every report
+    // then flows through `mt_report`. The mode-set above already
+    // ran; attach here, one `MtDevice` per digitizer shape the
+    // descriptor exposes, and register each so the report loop
+    // below can route reports through `pump_ptp` / `pump_screen`.
+    // Class: the Goodix table row when the VID:PID matches, else
+    // the generic Win8 PTP class for touchpads and Default for
+    // touchscreens.
+    let mt_pad = ptp.as_ref().and_then(|_| {
+        attach_mt_device(
+            &parsed,
+            mt_class_for_ptp(
+                &identity.acpi_hid,
+                hid_desc.w_vendor_id,
+                hid_desc.w_product_id,
+            ),
+            crate::hid_multitouch::MtShape::TouchPad,
+            &path,
+        )
+    });
+    let mt_screen = touchscreen.as_ref().and_then(|_| {
+        attach_mt_device(
+            &parsed,
+            crate::hid_multitouch::MtClass::Default,
+            crate::hid_multitouch::MtShape::TouchScreen,
+            &path,
+        )
+    });
+
     if let Some(ts_profile) = &touchscreen {
         // One-line boot summary per the touchscreen Stage-0 spec.
         crate::i2c_hid_touch::log_boot_summary(&path, ts_profile);
@@ -1286,6 +1321,16 @@ async fn pump_task_inner(
         if let Some(profile) = &ptp {
             if payload.first() == Some(&profile.input_report_id) {
                 if let Ok(decoded) = narf_hid::ptp::decode_input(profile, payload) {
+                    // MT class driver (issue #2799): the decoded
+                    // report flows through `mt_report` — slot-B
+                    // `TouchEvent`s on the global ring, with the
+                    // class slot table + NSMU sweep. The relative
+                    // pointer feed and the evdev frame below stay:
+                    // the class driver emits neither relative
+                    // motion nor evdev events.
+                    if let Some(mt) = &mt_pad {
+                        mt.pump_ptp(&decoded);
+                    }
                     push_ptp_pointer(&decoded, &mut last_x, &mut last_y, &mut last_button);
                     if let Some(node) = &ptp_node {
                         crate::i2c_hid_touch::pump_ptp_report_to_evdev(
@@ -1307,12 +1352,33 @@ async fn pump_task_inner(
                 || payload.first() == Some(&ts_profile.input_report_id)
             {
                 if let Ok(decoded) = narf_hid::touchscreen::decode_input(ts_profile, payload) {
-                    crate::i2c_hid_touch::pump_report_to_evdev(
-                        ts_profile,
-                        &mut touch_state,
-                        &decoded,
-                        touch_node.as_deref(),
-                    );
+                    match &mt_screen {
+                        // MT class driver (issue #2799): it owns
+                        // the global-ring `TouchEvent` stream now,
+                        // so the live pump keeps only the evdev
+                        // frame — calling the combined pump too
+                        // would double-deliver every contact.
+                        Some(mt) => {
+                            mt.pump_screen(&decoded);
+                            crate::i2c_hid_touch::pump_touchscreen_frame_to_evdev(
+                                ts_profile,
+                                &mut touch_state,
+                                &decoded,
+                                touch_node.as_deref(),
+                            );
+                        }
+                        // No class device (attach failed): the
+                        // combined pump preserves the old
+                        // behaviour exactly.
+                        None => {
+                            crate::i2c_hid_touch::pump_report_to_evdev(
+                                ts_profile,
+                                &mut touch_state,
+                                &decoded,
+                                touch_node.as_deref(),
+                            );
+                        }
+                    }
                 }
                 continue;
             }
@@ -1649,6 +1715,57 @@ async fn read_rmi_buttons(
     }
 }
 
+/// Resolve the MT class Linux binds to a PTP touchpad on this
+/// transport (issue #2799). A Goodix GT7868Q VID:PID hit returns
+/// its table class (`Win8ForceMultiInputNsmu`); everything else
+/// falls back to the generic Win8 PTP class — the Linux generic
+/// fallback for unlisted Precision Touchpads. The full VID/PID
+/// class table is a separate issue; this lane wires the attach,
+/// it does not build the table.
+pub fn mt_class_for_ptp(
+    acpi_hid: &str,
+    vendor: u16,
+    product: u16,
+) -> crate::hid_multitouch::MtClass {
+    crate::hid_goodix::classify_device(acpi_hid, vendor, product)
+        .unwrap_or(crate::hid_multitouch::MtClass::Win8)
+}
+
+/// Attach one MT class device for `shape` and register it (issue
+/// #2799). Returns `None` (with a log line) when the descriptor
+/// carries no profile for the shape — the transport keeps its own
+/// pump for that shape, exactly as before the wiring.
+fn attach_mt_device(
+    parsed: &narf_hid::descriptor::ReportDescriptor,
+    class: crate::hid_multitouch::MtClass,
+    shape: crate::hid_multitouch::MtShape,
+    path: &str,
+) -> Option<Arc<crate::hid_multitouch::MtDevice>> {
+    match crate::hid_multitouch::MtDevice::attach_shape(parsed, class, shape) {
+        Some(dev) => {
+            crate::hid_multitouch::register_device(dev.clone());
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pump: {}: multitouch {:?} bound (class {:?}, max_contacts={})",
+                path,
+                shape,
+                class,
+                dev.max_contacts,
+            );
+            Some(dev)
+        }
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pump: {}: multitouch {:?} attach failed; keeping transport pump",
+                path,
+                shape,
+            );
+            None
+        }
+    }
+}
+
 /// Send the Microsoft Precision Touchpad SET_FEATURE(Device Mode =
 /// MULTI_TOUCH) request that switches a PTP-capable touchpad out
 /// of legacy mouse-emulation mode and into multi-touch reporting.
@@ -1964,4 +2081,71 @@ pub mod tests {
         "drivers/input",
         smoke_bound_nodes_unregister_removes_router_and_sysfs
     );
+
+    // ── Issue #2799: MT class driver attach ──────────────────────
+    //
+    // Fixtures for the probe-time wiring the pump does once the
+    // descriptor is parsed and the PTP mode is set: class
+    // resolution (Goodix table row vs generic Win8 fallback) and
+    // the attach + register sequence itself, driven with the real
+    // PTP blob and no bus.
+
+    fn smoke_mt_class_for_ptp_goodix_and_generic() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        // Goodix GT7868Q rows bind the NSMU class.
+        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e8) != MtClass::Win8ForceMultiInputNsmu {
+            return TestResult::Fail("27c6:01e8 must resolve to Win8ForceMultiInputNsmu");
+        }
+        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e9) != MtClass::Win8ForceMultiInputNsmu {
+            return TestResult::Fail("27c6:01e9 must resolve to Win8ForceMultiInputNsmu");
+        }
+        // 0d42 carries only the resume quirk — no table row, so it
+        // falls back to the generic class, never the GT7868Q one.
+        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x0d42) != MtClass::Win8 {
+            return TestResult::Fail("27c6:0d42 must fall back to Win8");
+        }
+        // Unlisted vendors / generic PTP hardware: Win8 fallback.
+        if mt_class_for_ptp("PNP0C50", 0x04f3, 0x3045) != MtClass::Win8 {
+            return TestResult::Fail("unlisted Elan VID:PID must fall back to Win8");
+        }
+        if mt_class_for_ptp("ELAN09BD", 0x04f3, 0x0000) != MtClass::Win8 {
+            return TestResult::Fail("vendor _HID alone must not select a vendor class");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_mt_class_for_ptp_goodix_and_generic);
+
+    fn smoke_i2c_hid_mt_attach_binds_goodix_class() -> TestResult {
+        use crate::hid_multitouch::{
+            __reset_registry_for_test, attached_device_count, MtClass, MtShape,
+        };
+        __reset_registry_for_test();
+        // Mirror the pump's probe sequence minus the bus: parse →
+        // detect → class → attach → register.
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        if narf_hid::ptp::detect(&parsed).is_none() {
+            return TestResult::Fail("PTP detect rejected the blob");
+        }
+        let class = mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e8);
+        if class != MtClass::Win8ForceMultiInputNsmu {
+            return TestResult::Fail("Goodix class resolution wrong");
+        }
+        let dev = match attach_mt_device(&parsed, class, MtShape::TouchPad, "test-GDIX") {
+            Some(d) => d,
+            None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
+        };
+        if dev.class != MtClass::Win8ForceMultiInputNsmu || dev.shape != MtShape::TouchPad {
+            return TestResult::Fail("attached device has wrong class/shape");
+        }
+        if attached_device_count() != 1 {
+            return TestResult::Fail("attached device missing from registry");
+        }
+        __reset_registry_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_i2c_hid_mt_attach_binds_goodix_class);
 }

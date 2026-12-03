@@ -65,7 +65,11 @@ pub fn register_initcalls() {
     // HID multi-touch class driver — banner + class-table load.
     // Transport-specific probes (USB / i2c-HID) call into
     // `hid_multitouch::MtDevice::attach` when they find an
-    // MT-shaped Report Descriptor.
+    // MT-shaped Report Descriptor (issue #2799): the i2c-HID bind
+    // pump attaches one `MtDevice` per digitizer shape at probe
+    // and routes decoded reports through `pump_ptp` /
+    // `pump_screen`; the USB-HID touchpad bind does the same for
+    // its PTP shape.
     hid_multitouch::register_initcalls();
 
     // hid-rmi (Synaptics RMI4 over HID) — banner + device-id
