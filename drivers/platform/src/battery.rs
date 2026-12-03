@@ -6,9 +6,12 @@
 //! Walks the AML namespace for `PNP0C0A` (Control Method Battery)
 //! devices and registers one `AcpiBattery` per device. Live state
 //! (charge level, charging flag) is sourced from the AML
-//! `_BST` method on each call; a one-shot `_BIF` evaluation at
-//! init caches LastFullChargeCapacity so `capacity_percent()` can
-//! produce a ratio without re-evaluating _BIF every poll.
+//! `_BST` method on each call; the last-full-charge denominator
+//! for `capacity_percent()` comes from the shared info path
+//! (`narf_power::battery::BatteryDevice::info`: `_BIX` first,
+//! `_BIF` fallback — Refs #2725), so a `_BIX`-only firmware
+//! populates the denominator exactly like a `_BIF`-only one
+//! instead of falling back to the fabricated 100/50.
 //!
 //! `_BST` returns `Package(4)` of integers (ACPI 6.5 §10.2.2.6):
 //!     0  Battery State           bit0=discharging, bit1=charging,
@@ -17,9 +20,10 @@
 //!     2  Remaining Capacity      mAh or mWh
 //!     3  Present Voltage         mV
 //!
-//! `_BIF` returns `Package(13)` (ACPI 6.5 §10.2.2.1) — fields 0..2
-//! are PowerUnit / DesignCapacity / LastFullChargeCapacity, which
-//! is all we need today.
+//! Static info comes from `_BIX` (`Package(20)`, ACPI 6.5
+//! §10.2.2.2) with `_BIF` fallback (`Package(13)`, §10.2.2.1) —
+//! see `narf_power::battery::decode_bix` / `decode_bif` for the
+//! field layouts.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -27,6 +31,7 @@ use alloc::sync::Arc;
 use narf_aml::eval::evaluate_method;
 use narf_aml::{find_all_devices_by_hid, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::battery::BatteryDevice;
 use narf_power::{register_source, PowerSource, PowerSourceType};
 
 /// Per-battery state pulled at init time. The full-charge capacity
@@ -37,15 +42,18 @@ use narf_power::{register_source, PowerSource, PowerSourceType};
 #[derive(Debug)]
 pub struct AcpiBattery {
     /// Fully-qualified namespace path of the battery device, e.g.
-    /// `"\\_SB.PCI0.LPCB.EC0.BAT0"`. `_BST` / `_BIF` are evaluated
-    /// against `<path>._BST` / `<path>._BIF`.
+    /// `"\\_SB.PCI0.LPCB.EC0.BAT0"`. `_BST` / `_BIX` / `_BIF` are
+    /// evaluated against `<path>._BST` / `<path>._BIX` /
+    /// `<path>._BIF`.
     path: String,
-    /// `LastFullChargeCapacity` from `_BIF` field 2; the units (mAh
-    /// vs mWh) are determined by `_BIF` field 0 (PowerUnit) but
-    /// cancel in the percentage ratio so we don't need to keep them.
-    /// `0` means "_BIF unavailable / 0 — fall back to design
-    /// capacity-based heuristic" (which we don't have either, so
-    /// we just report 100% if charging / 50% otherwise).
+    /// `LastFullChargeCapacity` from the shared info path
+    /// (`_BIX` first, `_BIF` fallback); the units (mAh vs mWh)
+    /// are determined by the info's PowerUnit but cancel in the
+    /// percentage ratio so we don't need to keep them.
+    /// `0` means "neither `_BIX` nor `_BIF` yielded info — fall
+    /// back to design capacity-based heuristic" (which we don't
+    /// have either, so we just report 100% if charging / 50%
+    /// otherwise; that fabrication is #2728's scope).
     full_capacity: IrqSafeSpinLock<u64>,
     /// Static name leaked once per battery so the `&'static str`
     /// PowerSource API is honoured. `BAT0`, `BAT1`, ... per device
@@ -84,33 +92,21 @@ impl AcpiBattery {
         ])
     }
 
-    /// Evaluate `<path>._BIF` and return field 2 (LastFullCharge).
-    fn read_full_capacity(&self) -> Option<u64> {
-        let mut method = self.path.clone();
-        method.push_str("._BIF");
-        let v = evaluate_method(&method, &[]).ok()?;
-        let pkg = match v {
-            Value::Package(p) => p,
-            _ => return None,
-        };
-        // _BIF field 2 = LastFullChargeCapacity. Some firmware
-        // returns 0xFFFF_FFFF for "unknown" — treat as missing.
-        if pkg.len() < 3 {
-            return None;
-        }
-        let v = pkg[2].as_integer();
-        if v == 0 || v == 0xFFFF_FFFF {
-            None
-        } else {
-            Some(v)
-        }
-    }
-
-    /// Refresh `full_capacity` from `_BIF`. Called at init; any
+    /// Refresh `full_capacity` from the shared info path
+    /// (`_BIX` first, `_BIF` fallback). Called at init; any
     /// caller can re-invoke after a known charge-cycle event.
+    /// A `0` / `0xFFFF_FFFF` last-full-charge is "unknown" and
+    /// leaves the cached value untouched rather than caching a
+    /// denominator that would divide every later poll by zero.
     pub fn refresh_full_capacity(&self) {
-        if let Some(fc) = self.read_full_capacity() {
-            *self.full_capacity.lock() = fc;
+        let bat = BatteryDevice {
+            path: self.path.clone(),
+        };
+        if let Ok(info) = bat.info() {
+            let full = info.last_full_charge;
+            if full != 0 && full != 0xFFFF_FFFF {
+                *self.full_capacity.lock() = full;
+            }
         }
     }
 }
@@ -128,10 +124,13 @@ impl PowerSource for AcpiBattery {
         let remaining = bst[2];
         let full = *self.full_capacity.lock();
         if full == 0 {
-            // No _BIF data; signal "present but unknown" with 100
-            // when charging, 50 otherwise. Better than reporting
-            // 0% on a healthy battery just because firmware hid
-            // _BIF behind a region we don't decode.
+            // No info from either _BIX or _BIF; signal "present
+            // but unknown" with 100 when charging, 50 otherwise.
+            // Better than reporting 0% on a healthy battery just
+            // because firmware hid the info behind a region we
+            // don't decode. (The fabrication itself is #2728's
+            // scope; this path now only fires when neither method
+            // yields info at all.)
             return if (bst[0] & 0x02) != 0 { 100 } else { 50 };
         }
         let pct = remaining.saturating_mul(100) / full;

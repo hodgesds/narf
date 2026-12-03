@@ -9,8 +9,9 @@
 //!
 //! - lid transitions (`crate::lid`) → `service::on_lid_changed`
 //! - button presses (`crate::buttons`) → `service::on_*_button_press`
-//! - snapshot providers → live AML evaluation: battery `_BIF`/`_BST`
-//!   (PNP0C0A), AC `_PSR` (ACPI0003), the lid driver's cached state
+//! - snapshot providers → live AML evaluation: battery `_BIX`-first
+//!   with `_BIF` fallback + `_BST` (PNP0C0A), AC `_PSR` (ACPI0003),
+//!   the lid driver's cached state
 //! - action executor → `PowerAction::Suspend` runs the suspend core
 //!   with a freshly minted `Cap<Power, Invoke>` (this composition
 //!   site is the authority owner; the service itself holds no cap),
@@ -26,16 +27,15 @@
 //! snapshot, exactly like the platform drivers' own reads; snapshots
 //! are UI/diagnostic-rate, not hot-path.
 
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_acpi::ac_adapter::{decode_psr, AcAdapterState};
-use narf_acpi::battery::{decode_bif, decode_bst, BatteryInfo, BatteryState};
+use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
 use narf_aml::eval::evaluate_method;
-use narf_aml::{find_all_devices_by_hid, Value};
+use narf_aml::find_all_devices_by_hid;
 use narf_capabilities::{Cap, Invoke};
+use narf_power::battery::BatteryDevice;
 use narf_power::service::{self, PowerAction, StateProviders};
 use narf_power::sleep_request::{SleepRequestError, SleepState};
 
@@ -93,14 +93,6 @@ fn forward_sleep_request(state: SleepState) -> Result<(), SleepRequestError> {
     Ok(())
 }
 
-/// Evaluate `<path>` and return its package elements, if any.
-fn eval_package(path: &str) -> Option<Vec<Value>> {
-    match evaluate_method(path, &[]) {
-        Ok(Value::Package(items)) => Some(items),
-        _ => None,
-    }
-}
-
 /// Battery provider for the power service: one battery
 /// abstraction over two transports. The ACPI control-method
 /// battery (`PNP0C0A`) wins where one exists; machines whose
@@ -115,37 +107,76 @@ fn battery_snapshot() -> Option<(BatteryInfo, BatteryState)> {
     }
 }
 
-/// First control-method battery's fused info + state, via the same
-/// `_BIF` / `_BST` evaluations the battery driver performs.
+/// Saturating `u64` → `u32` for the snapshot conversion. Real
+/// capacities are far below `u32::MAX`, and saturating keeps the
+/// `0xFFFF_FFFF` unknown sentinel intact.
+fn sat_u32(v: u64) -> u32 {
+    v.min(u32::MAX as u64) as u32
+}
+
+/// Map a `power`-shape battery info onto the `narf_acpi` shape
+/// the fused snapshot carries. Lossless for the fields the
+/// snapshot uses: `_BIF`-sourced infos keep their unknown
+/// markers (`0xFFFF_FFFF` for the `_BIX`-only fields), which the
+/// `narf_acpi` shape also reads as unknown; `power_unit` /
+/// `technology` follow Linux's `== 1` check (anything else reads
+/// as the mW / primary default, matching the lenient `power`
+/// decoders — range validation is #2735's scope).
+pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -> BatteryInfo {
+    BatteryInfo {
+        power_unit: if info.power_unit == 1 {
+            PowerUnit::MilliAmp
+        } else {
+            PowerUnit::MilliWatt
+        },
+        design_capacity: sat_u32(info.design_capacity),
+        last_full_capacity: sat_u32(info.last_full_charge),
+        technology: if info.technology == 1 {
+            BatteryTech::Secondary
+        } else {
+            BatteryTech::Primary
+        },
+        design_voltage_mv: sat_u32(info.design_voltage),
+        design_capacity_warning: sat_u32(info.design_capacity_warning),
+        design_capacity_low: sat_u32(info.design_capacity_low),
+        model_number: info.model_number.clone(),
+        serial_number: info.serial_number.clone(),
+        battery_type: info.battery_type.clone(),
+        oem_info: info.oem_info.clone(),
+    }
+}
+
+/// First control-method battery's fused info + state, via the
+/// shared info path (`narf_power::battery::BatteryDevice::info`:
+/// `_BIX` first, `_BIF` fallback) and the live `_BST` read — the
+/// same path the sysfs bridge reads, so the snapshot and sysfs
+/// can no longer disagree about which method supplies the info
+/// (Refs #2725). The `power` info shape is converted to the
+/// `narf_acpi` shape the service's snapshot type carries (see
+/// [`power_info_to_acpi_info`]).
+///
+/// Note: `_BST` comes through the same `BatteryDevice::status()`
+/// the sysfs bridge uses, so its state word is masked to the
+/// modelled bits (`KNOWN_MASK = 0b111`, dropping the reserved
+/// upper bits and the unmodelled CHARGE_LIMIT bit) where the old
+/// hand-rolled snapshot kept the raw word. The snapshot's
+/// consumers only read DISCHARGING / CHARGING / CRITICAL, so no
+/// consumer-visible field changes; the CHARGE_LIMIT mapping is
+/// #2727's scope.
 fn control_method_battery_snapshot() -> Option<(BatteryInfo, BatteryState)> {
     let dev = find_all_devices_by_hid("PNP0C0A").into_iter().next()?;
-    let bif = eval_package(&alloc::format!("{}._BIF", dev.path))?;
-    if bif.len() < 13 {
-        return None;
-    }
-    let mut ints = [0u32; 9];
-    for (i, slot) in ints.iter_mut().enumerate() {
-        *slot = bif[i].as_integer() as u32;
-    }
-    let mut strings: [String; 4] = Default::default();
-    for (i, slot) in strings.iter_mut().enumerate() {
-        match &bif[9 + i] {
-            Value::String(s) => *slot = s.clone(),
-            _ => return None,
-        }
-    }
-    let info = decode_bif(&ints, &strings).ok()?;
-
-    let bst = eval_package(&alloc::format!("{}._BST", dev.path))?;
-    if bst.len() < 4 {
-        return None;
-    }
-    let mut values = [0u32; 4];
-    for (i, slot) in values.iter_mut().enumerate() {
-        *slot = bst[i].as_integer() as u32;
-    }
-    let state = decode_bst(&values).ok()?;
-    Some((info, state))
+    let bat = BatteryDevice { path: dev.path };
+    let info = bat.info().ok()?;
+    let status = bat.status().ok()?;
+    Some((
+        power_info_to_acpi_info(&info),
+        BatteryState {
+            status: BatteryStatus(status.state.0 as u32),
+            present_rate: sat_u32(status.present_rate),
+            remaining_capacity: sat_u32(status.remaining_capacity),
+            present_voltage_mv: sat_u32(status.present_voltage),
+        },
+    ))
 }
 
 /// First AC adapter's live state (`_PSR`).
