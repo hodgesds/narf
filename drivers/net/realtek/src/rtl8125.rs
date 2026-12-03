@@ -1165,9 +1165,18 @@ impl RtlNic {
         *head_g = next_head;
         drop(head_g);
 
-        // Post time for the watchdog (see `tx_stalled`).
+        // Post time for the watchdog (see `tx_stalled`). Built-in
+        // only: the module build has no `narf_time` cycle counter
+        // (its `crate::platform::time` shim exposes only `Deadline`),
+        // and nothing consumes the stamp without the kernel watchdog.
+        #[cfg(feature = "builtin")]
         let stamped = narf_time::now_cycles();
-        self.tx_posted_at.lock()[slot] = stamped;
+        // Block, not a bare assignment: `#[cfg]` on an assignment
+        // statement needs `stmt_expr_attributes`.
+        #[cfg(feature = "builtin")]
+        {
+            self.tx_posted_at.lock()[slot] = stamped;
+        }
 
         // Poll for OWN → 0. 250 ms wall-clock budget covers worst-
         // case Tx congestion. responsive_spin_until ticks sleep_pumps
@@ -1183,6 +1192,7 @@ impl RtlNic {
             // already advanced, so the slot is consumed until then.
             return Err(NicError::TxTimeout);
         }
+        #[cfg(feature = "builtin")]
         tx_note_completed(&mut self.tx_posted_at.lock(), slot, stamped);
         // A reset that straddled this poll zeroed the ring, so OWN
         // cleared without the frame going out — report `TxTimeout`
@@ -1522,6 +1532,11 @@ impl RtlNic {
     /// One watchdog pass, synchronously (the fixture): the core
     /// watchdog's check, then the reset if it fired. Returns true
     /// when recovery fired and succeeded.
+    ///
+    /// Built-in only: the check drives the `NetdevWatchdog` trait
+    /// (`narf_net::watchdog`), which the module build cannot link —
+    /// same reason `spawn_pumps` and the trait impl below are gated.
+    #[cfg(feature = "builtin")]
     fn check_tx_watchdog_at(&self, now: u64) -> bool {
         use narf_net::watchdog::NetdevWatchdog;
         if !self.tx_timed_out(now) {
@@ -1642,6 +1657,14 @@ impl RtlNic {
 /// The core transmit watchdog's view of the device (`dev_watchdog` +
 /// `rtl8169_tx_timeout` → `rtl_task`'s reset, adapted for this
 /// family's synchronous transmit).
+///
+/// Built-in only: `narf_net::watchdog` and the `narf_time` cycle
+/// counter are kernel crates the `.ko` build cannot link (see
+/// `crate::platform`), and `rtl8125_link_sample` is builtin-gated.
+/// The module build keeps the stamp fields and `recover()` but no
+/// watchdog registration — matching e1000, whose watchdog impl
+/// lives in its builtin-only driver body.
+#[cfg(feature = "builtin")]
 impl narf_net::watchdog::NetdevWatchdog for RtlNic {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with carrier up and no
     /// recovery in progress. The pure PHYStatus decode (no PHY read)
