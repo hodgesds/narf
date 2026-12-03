@@ -277,6 +277,9 @@ fn try_remap_user_umem(
         phys: backing,
     };
     let lifetime: Option<Arc<dyn narf_filesystem::MmapLifetime>> = Some(umem.clone());
+    let futex_identity = owner
+        .as_ref()
+        .map(|ops| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
     as_ref
         .with_vma_transaction(|| {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
@@ -290,6 +293,7 @@ fn try_remap_user_umem(
                             ops,
                             lifetime,
                             writeback_phys: None,
+                            futex_identity,
                             private_copy: false,
                             replace: true,
                             zero_from: None,

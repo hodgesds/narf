@@ -787,7 +787,12 @@ is an explicit activation source and performs the same ownership transition.
 Runnable dequeue, in-flight poll, parked ownership, and remote runnable staging
 are mutually exclusive slot states; a direct transfer instead pins its resident
 slot under an atomic claim. Releasing that claim re-stages any pending wake or
-completion. Sleeping residents continue to receive timer/pump maintenance,
+completion. Each completed direct run contributes to the target's virtual
+runtime immediately. Policy reads include that charge while the slot is
+resident. Ordinary dispatch folds it into the slot once, as does migration
+before normalizing virtual runtime against the destination CPU. The resumed
+root's elapsed slice excludes the cycles spent running the target.
+Sleeping residents continue to receive timer/pump maintenance,
 and a separate capped-slot index observes revocation without walking uncapped
 sleepers.
 

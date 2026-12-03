@@ -1563,7 +1563,17 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
         sp: frame.rsp,
         regs,
     };
-    narf_interrupts::on_irq_with_user_state(frame.vector as u8, frame.rip, Some(&user_state));
+    narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
+        let tick_vector =
+            narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
+        if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
+            // Hard hrtimers (including perf software clocks) need the original
+            // interrupted IP/CPL before expiry. Keep local timer service ahead
+            // of the generic soft-mask check, on the hardirq stack.
+            narf_interrupts::x86_64::apic::on_timer_tick();
+        }
+        narf_interrupts::on_irq(frame.vector as u8);
+    });
     // SAFETY: APIC is initialised before interrupts are enabled.
     unsafe {
         narf_interrupts::eoi();
@@ -1886,16 +1896,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             frame.vector == 32
         };
         if is_tick {
-            // LAPIC backend still wants its own TIMER_TICKS bump
-            // — keep the on_timer_tick call so existing
-            // diagnostics (`apic::timer_ticks()`) still work.
-            // For HPET the backend ISR handles its own counter
-            // already; double-counting LAPIC isn't a concern
-            // because tick_vector == 32 only when LAPIC is the
-            // selected backend.
-            if tick_vector == 32 || (tick_vector == 0 && frame.vector == 32) {
-                narf_interrupts::x86_64::apic::on_timer_tick();
-            }
+            // Local timer expiry runs in irq_dispatch_body, after publishing
+            // the interrupted registers and before the registered handlers.
             // Per-CPU perf counters: tag this tick by interrupted CPL.
             narf_lib::perf::tick((frame.cs & 3) != 3);
             // Scheduler-stall watchdog: record this CPU's RIP/CPL and, on a

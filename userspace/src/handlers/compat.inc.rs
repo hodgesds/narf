@@ -11510,22 +11510,20 @@ pub(crate) fn futex_shared_key_in(
         if space.is_guard_page(VirtAddr::new(uaddr)) {
             return Err(EFAULT);
         }
-        if let Some((ops, offset)) = crate::mapped_file::shared_file_at(space.identity(), uaddr) {
-            let ino = ops.ino();
-            return Ok(if ino != 0 {
-                FutexKey {
-                    namespace: FUTEX_NS_SHARED_INODE,
-                    object: [ops.inode_attrs().dev, ino],
-                    uaddr: offset,
-                    node: handler_sys_futex_wait::FUTEX_NO_NODE,
+        if let Some(key) = crate::mapped_file::shared_futex_key_at(space.identity(), uaddr) {
+            let (namespace, object) = match key.identity {
+                crate::mapped_file::SharedFutexIdentity::Inode { device, inode } => {
+                    (FUTEX_NS_SHARED_INODE, [device, inode])
                 }
-            } else {
-                FutexKey {
-                    namespace: FUTEX_NS_SHARED_FILEOBJ,
-                    object: [0, ops.mmap_backing_identity() as u64],
-                    uaddr: offset,
-                    node: handler_sys_futex_wait::FUTEX_NO_NODE,
+                crate::mapped_file::SharedFutexIdentity::Object(identity) => {
+                    (FUTEX_NS_SHARED_FILEOBJ, [0, identity])
                 }
+            };
+            return Ok(FutexKey {
+                namespace,
+                object,
+                uaddr: key.offset,
+                node: handler_sys_futex_wait::FUTEX_NO_NODE,
             });
         }
         if phys.raw() != 0 {

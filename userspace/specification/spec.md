@@ -1534,6 +1534,20 @@ and exec clears both TLS and FPSIMD in line with Linux arm64
 Private futex wait queues are keyed by `(address-space identity, user address)`;
 `CLONE_VM` threads share wakes, while unrelated processes that map the same
 virtual address cannot consume one another's `FUTEX_WAKE_PRIVATE` events.
+Shared futex file/object identity is supplied in `MappingOwnerRegistration`,
+captured by its caller before the VMA/shared-mapping transaction. Private and
+PFN mappings supply no key. Fork, split and remap inherit the identity with the
+adjusted file offset. Repeated key lookups use RCU snapshots containing scalar key ranges and
+weak owner-table references; they take neither mapping-owner lock and do not
+clone or invoke FileOps. Writer transactions invalidate their range view before
+publishing VMA changes; mutable owner-table access also invalidates before
+exposing the rows. Readers revalidate both publications and leave
+RCU before releasing owned handles, faulting or scheduling. Cold/invalidated
+views and IRQ access use the authoritative locked rows; allocation failure
+disables the optional view without failing the futex operation. Retired views
+cannot retain mapped-file or device lifetimes. VMA backing/guard validation and
+private-futex keying remain independent of this optional lookup view.
+
 Classic `FUTEX_WAIT` returns `EAGAIN` when the user word no longer equals the
 expected value; a stale wait is never reported as a successful wake.
 Classic `FUTEX_WAKE` and `FUTEX_WAKE_BITSET` interpret the low 32 count bits as

@@ -8,6 +8,80 @@ use narf_linux_perf_uapi::{
 
 struct TestIrq(u8);
 
+/// Exercise the actual architecture timer entry, not a registered test handler.
+/// Before the ordering fix, the hard callback ran with interrupted_ip == 0.
+#[cfg(target_arch = "x86_64")]
+fn smoke_perf_software_clock_lapic_trap_context() -> TestResult {
+    let tick_vector =
+        narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
+    if tick_vector != 0 && tick_vector != narf_interrupts::VECTOR_TIMER {
+        return TestResult::Skip("LAPIC is not the selected clockevent");
+    }
+    with_setup(|| {
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_CPU_CLOCK,
+            sample_period_or_freq: 1_000_000_000,
+            sample_type: PERF_SAMPLE_IP,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_USER,
+            ..PerfEventAttr::default()
+        };
+        let fd = match call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        ) {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("local timer perf open failed"),
+        };
+        let ops = crate::fd::with_table(FAKE_TASK, |table| {
+            table.get(fd).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("local timer perf fd missing")?;
+        let frames = ops
+            .mmap_frames(0, 2 * 4096)
+            .map_err(|_| "local timer mmap failed")?;
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+        ) != Some(0)
+        {
+            return Err("local timer perf enable failed");
+        }
+        narf_lib::sync::without_interrupts(|| {
+            assert!(crate::perf_event::expire_software_clock_for_test(fd));
+            // SAFETY: kernel-test boot installed the IDT and LAPIC. A software
+            // timer interrupt takes the real trap/IRQ-stack/EOI path with a
+            // kernel interrupted PC, without waiting for physical timer delivery.
+            unsafe { core::arch::asm!("int 0x20") };
+        });
+        crate::perf_event::drain_irq_samples();
+        let header = read_word(frames[1], 0);
+        let valid = read_word(frames[0], 1024) == 16
+            && header as u32 == PERF_RECORD_SAMPLE
+            && (header >> 32) as u16 == narf_linux_perf_uapi::PERF_RECORD_MISC_KERNEL
+            && header >> 48 == 16
+            && read_word(frames[1], 8) >= 0xffff_8000_0000_0000
+            && narf_interrupts::interrupted_ip() == 0
+            && narf_interrupts::interrupted_user_state().is_none();
+        let _ = call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_DISABLE, 0),
+        );
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if !valid {
+            return Err("LAPIC expiry did not record and clear the interrupted kernel context");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf_software_clock",
+    smoke_perf_software_clock_lapic_trap_context
+);
+
 impl TestIrq {
     fn new() -> Result<Self, &'static str> {
         let vector =

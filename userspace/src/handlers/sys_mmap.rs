@@ -537,6 +537,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             writable: shared && fd_writable,
         })
     });
+    // Filesystem identity callbacks run before every VMA/owner transaction.
+    let futex_identity = file
+        .as_ref()
+        .filter(|_| shared)
+        .map(|(ops, _)| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
 
     // `mm/mmap.c::do_mmap`:
     //
@@ -791,6 +796,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     ops: Arc::clone(ops),
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
+                                    futex_identity,
                                     private_copy: false,
                                     replace: destructive_fixed,
                                     zero_from: None,
@@ -936,6 +942,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     ops: Arc::clone(ops),
                                     lifetime: mmap_lifetime.clone(),
                                     writeback_phys: None,
+                                    futex_identity,
                                     private_copy: false,
                                     replace: destructive_fixed,
                                     zero_from: None,
@@ -1054,6 +1061,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     ops: Arc::clone(ops),
                                     lifetime: None,
                                     writeback_phys: None,
+                                    futex_identity,
                                     private_copy: false,
                                     replace: destructive_fixed,
                                     zero_from: None,
@@ -1368,6 +1376,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     };
     let mut eager_file_population = false;
     let map_result = if let Some(ops) = shared_file_ops.as_ref() {
+        // Anonymous shmem is created later than the fd-backed branches above.
+        let futex_identity = Some(futex_identity.unwrap_or_else(|| {
+            crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())
+        }));
         as_ref.with_vma_transaction(|| {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 crate::mapped_file::publish_current_mapping(
@@ -1379,6 +1391,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         ops: Arc::clone(ops),
                         lifetime: None,
                         writeback_phys,
+                        futex_identity,
                         private_copy: false,
                         replace: destructive_fixed,
                         zero_from: None,
@@ -1447,6 +1460,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         ops: Arc::clone(ops),
                         lifetime: None,
                         writeback_phys: None,
+                        futex_identity: None,
                         private_copy: true,
                         replace: destructive_fixed,
                         zero_from: None,

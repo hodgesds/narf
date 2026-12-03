@@ -914,6 +914,87 @@ kernel_test_in!(
     smoke_dispatch_publishes_interrupted_ip_during_handler
 );
 
+fn smoke_interrupted_state_nested_kernel_hides_and_restores_user() -> TestResult {
+    let user = crate::InterruptedUserState {
+        user: true,
+        abi: 1,
+        ip: 0x1234_5678,
+        sp: 0x7000_1234,
+        regs: [0xfeed_face; 34],
+    };
+    let kernel = crate::InterruptedUserState {
+        user: false,
+        ip: 0xffff_ffff_1234_5678,
+        ..user
+    };
+    let valid = crate::with_interrupted_state(user.ip, Some(&user), || {
+        let nested = crate::with_interrupted_state(kernel.ip, Some(&kernel), || {
+            crate::interrupted_ip() == kernel.ip && crate::interrupted_user_state().is_none()
+        });
+        let restored = crate::interrupted_user_state().is_some_and(|state| {
+            state.ip == user.ip && state.sp == user.sp && state.regs == user.regs
+        });
+        // An explicit context-less dispatch must temporarily hide the user
+        // snapshot too, then restore it for the enclosing local timer body.
+        crate::on_irq_with_context(SCRATCH_VEC_CONTEXT, 0);
+        nested
+            && restored
+            && crate::interrupted_ip() == user.ip
+            && crate::interrupted_user_state().is_some()
+    });
+    if !valid || crate::interrupted_ip() != 0 || crate::interrupted_user_state().is_some() {
+        return TestResult::Fail("nested IRQ context leaked or failed to restore user registers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts",
+    smoke_interrupted_state_nested_kernel_hides_and_restores_user
+);
+
+fn smoke_local_timer_context_survives_masked_dispatch() -> TestResult {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    fn expired(_timer: &HrTimer) -> HrtimerRestart {
+        SEEN.store(crate::interrupted_ip(), Ordering::Release);
+        HrtimerRestart::NoRestart
+    }
+    SEEN.store(0, Ordering::Relaxed);
+    hrtimer::hrtimers_prepare_cpu(narf_lib::percpu::current_cpu());
+    let timer = HrTimer::new(expired, ClockId::Monotonic, HrtimerMode::ABS_HARD);
+    let before = crate::fire_count(SCRATCH_VEC_CONTEXT);
+    crate::disable_irq(SCRATCH_VEC_CONTEXT);
+    let valid = crate::with_interrupted_state(0x1234_5678, None, || {
+        // SAFETY: stack storage stays put until cancellation below; the scope
+        // masks IRQs across arming and the synchronous local expiry.
+        unsafe {
+            hrtimer::hrtimer_start_on(
+                &timer,
+                narf_lib::percpu::current_cpu(),
+                0,
+                0,
+                HrtimerMode::ABS_PINNED.union(HrtimerMode::HARD),
+            );
+        }
+        hrtimer::hrtimer_interrupt();
+        crate::on_irq(SCRATCH_VEC_CONTEXT);
+        SEEN.load(Ordering::Acquire) == 0x1234_5678
+            && crate::interrupted_ip() == 0x1234_5678
+            && crate::fire_count(SCRATCH_VEC_CONTEXT) == before
+    });
+    hrtimer::hrtimer_cancel(&timer);
+    crate::enable_irq(SCRATCH_VEC_CONTEXT);
+    if !valid || crate::interrupted_ip() != 0 {
+        return TestResult::Fail("local timer lost context or soft-masked dispatch ran");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts",
+    smoke_local_timer_context_survives_masked_dispatch
+);
+
 fn smoke_dispatch_sync_handler_runs_on_on_irq() -> TestResult {
     // `install(v, h)` + `on_irq(v)` fires the synchronous handler.
     // No trap path involved — just exercises the dispatch table.
