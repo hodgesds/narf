@@ -936,14 +936,14 @@ pub fn __reset_registry_for_test() {
 
 /// Emit one completed PTP frame as Slot-Protocol-B `TouchEvent`s
 /// + button events. Mirrors the structure of
-/// `i2c_hid_touch::pump_report` so the two pumps share the same
-/// per-frame contract. Called once per frame by [`MtDevice::pump_ptp`]
-/// — never once per packet — so a contact split across packets is
-/// reported as one frame with one sync, and a 0-count frame syncs
-/// (empty) instead of vanishing: with `NOT_SEEN_MEANS_UP` the sweep
-/// below releases every slot the empty frame did not see, and
-/// explicit tip=0 entries the accumulator kept are released by the
-/// per-contact loop.
+///   `i2c_hid_touch::pump_report` so the two pumps share the same
+///   per-frame contract. Called once per frame by [`MtDevice::pump_ptp`]
+///   — never once per packet — so a contact split across packets is
+///   reported as one frame with one sync, and a 0-count frame syncs
+///   (empty) instead of vanishing: with `NOT_SEEN_MEANS_UP` the sweep
+///   below releases every slot the empty frame did not see, and
+///   explicit tip=0 entries the accumulator kept are released by the
+///   per-contact loop.
 fn emit_ptp_frame(
     dev: &MtDevice,
     state: &mut MtPumpState,
