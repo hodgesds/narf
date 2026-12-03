@@ -21,11 +21,15 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_memory::{
     AddressSpace, AddressSpaceError, FileFaultError, MappingReceipt, PhysAddr, RegionPerms,
     VirtAddr, ZapOutcome,
 };
+
+#[path = "mapped_file/futex_index.rs"]
+mod futex_index;
+pub(crate) use futex_index::{Identity as SharedFutexIdentity, Key as SharedFutexKey};
 
 const ANON_SHARED_INLINE_PAGES: usize = 4;
 
@@ -508,6 +512,9 @@ struct MappingOwner {
     /// therefore adjusted wherever `base` moves (`punch`).
     file_offset: u64,
     ops: Arc<dyn FileOps>,
+    /// Stable shared-futex object identity, captured before publication.
+    /// Splits, aliases and fork inherit it with the owner reference.
+    futex_identity: Option<SharedFutexIdentity>,
     /// Optional per-object backing owner. The open file alone is insufficient
     /// for multiplexed devices such as DRM, where GEM_CLOSE removes one buffer
     /// while the fd and other resources remain live.
@@ -597,7 +604,57 @@ pub(crate) fn file_provenance_snapshot(address_space_id: u64) -> Vec<FileMapping
     snapshot
 }
 
-type MappingOwners = Arc<IrqSafeSpinLock<Vec<MappingOwner>>>;
+type MappingOwners = Arc<MappingOwnerTable>;
+
+struct MappingOwnerTable {
+    rows: IrqSafeSpinLock<Vec<MappingOwner>>,
+    futex_view: futex_index::View,
+}
+
+impl MappingOwnerTable {
+    fn new() -> Self {
+        Self {
+            rows: IrqSafeSpinLock::new(Vec::new()),
+            futex_view: futex_index::View::new(),
+        }
+    }
+
+    fn lock(&self) -> MappingOwnerGuard<'_> {
+        MappingOwnerGuard {
+            rows: self.rows.lock(),
+            view: &self.futex_view,
+        }
+    }
+
+    /// Invalidate before a VMA transaction can publish memory-side changes,
+    /// even when the owner rows themselves are only updated after its callback.
+    fn lock_mut(&self) -> MappingOwnerGuard<'_> {
+        let guard = self.lock();
+        self.futex_view.invalidate();
+        guard
+    }
+}
+
+struct MappingOwnerGuard<'a> {
+    rows: IrqSafeSpinLockGuard<'a, Vec<MappingOwner>>,
+    view: &'a futex_index::View,
+}
+
+impl core::ops::Deref for MappingOwnerGuard<'_> {
+    type Target = Vec<MappingOwner>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl core::ops::DerefMut for MappingOwnerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Every structural mutation passes this boundary, including whole-Vec
+        // replacement. Read-only owner queries leave a published view intact.
+        self.view.invalidate();
+        &mut self.rows
+    }
+}
 
 /// The top-level index is sharded by address-space incarnation. Publication
 /// and faults then serialize only on that address space's payload lock; an
@@ -609,12 +666,14 @@ const MAPPING_OWNER_SHARDS: usize = 64;
 #[repr(align(64))]
 struct MappingOwnerShard {
     buckets: IrqSafeSpinLock<BTreeMap<u64, MappingOwners>>,
+    futex_owners: futex_index::Owners,
 }
 
 impl MappingOwnerShard {
     const fn new() -> Self {
         Self {
             buckets: IrqSafeSpinLock::new(BTreeMap::new()),
+            futex_owners: futex_index::Owners::new(),
         }
     }
 }
@@ -631,9 +690,12 @@ fn mapping_owners(address_space_id: u64) -> MappingOwners {
     if let Some(existing) = existing_mapping_owners(address_space_id) {
         return existing;
     }
-    let candidate = Arc::new(IrqSafeSpinLock::new(Vec::new()));
-    let mut buckets = mapping_owner_shard(address_space_id).buckets.lock();
-    Arc::clone(buckets.entry(address_space_id).or_insert_with(|| candidate))
+    let candidate = Arc::new(MappingOwnerTable::new());
+    let shard = mapping_owner_shard(address_space_id);
+    let mut buckets = shard.buckets.lock();
+    let owner = Arc::clone(buckets.entry(address_space_id).or_insert(candidate));
+    shard.futex_owners.publish(&buckets);
+    owner
 }
 
 fn existing_mapping_owners(address_space_id: u64) -> Option<MappingOwners> {
@@ -687,16 +749,38 @@ fn extend_owners_sorted(owners: &mut Vec<MappingOwner>, batch: Vec<MappingOwner>
     }
 }
 
-/// The file object a `MAP_SHARED` mapping at `va` exposes, and the absolute
-/// file offset of `va` in it — the `(inode, pgoff)` half of a shared
-/// `get_futex_key`. `None` for an address no file owner covers, and for a
-/// `MAP_PRIVATE` file mapping (whose pages belong to the mm, not the file).
+/// Resolve the `(object, file offset)` half of a shared futex key. The warm
+/// RCU view needs neither owner lock nor a FileOps reference/callback. Cold,
+/// invalidated, allocation-failed and IRQ lookups use the authoritative rows.
+pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<SharedFutexKey> {
+    if let Some(result) = mapping_owner_shard(address_space_id)
+        .futex_owners
+        .lookup(address_space_id, va)
+    {
+        return result;
+    }
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let result = find_owner(&owners, va).and_then(|m| {
+        Some(SharedFutexKey {
+            identity: m.futex_identity?,
+            offset: m.file_offset.checked_add(va - m.base)?,
+        })
+    });
+    bucket.futex_view.prepare(&owners);
+    result
+}
+
+/// Retain the actual owner for mmap identity tests, outside the futex hot path.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
-    find_owner(&owners, va)
-        .filter(|m| !m.private_copy && m.pfn.is_none())
-        .map(|m| (Arc::clone(&m.ops), m.file_offset + (va - m.base)))
+    let mapping = find_owner(&owners, va).filter(|m| !m.private_copy && m.pfn.is_none())?;
+    Some((
+        Arc::clone(&mapping.ops),
+        mapping.file_offset.checked_add(va - mapping.base)?,
+    ))
 }
 
 pub(crate) fn drop_address_space(address_space_id: u64) {
@@ -716,10 +800,15 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
     // Drop the bucket (and therefore FileOps/MmapLifetime references) after
     // releasing the global index: destructors may allocate or take arbitrary
     // filesystem locks.
-    let retired = mapping_owner_shard(address_space_id)
-        .buckets
-        .lock()
-        .remove(&address_space_id);
+    let retired = {
+        let shard = mapping_owner_shard(address_space_id);
+        let mut buckets = shard.buckets.lock();
+        let retired = buckets.remove(&address_space_id);
+        if retired.is_some() {
+            shard.futex_owners.publish(&buckets);
+        }
+        retired
+    };
     drop(retired);
     // The space's recorded batches die with it (#737 step 2).
     drop_advice_records(address_space_id);
@@ -770,6 +859,9 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) len: u64,
     pub(crate) file_offset: u64,
     pub(crate) ops: Arc<dyn FileOps>,
+    /// Captured outside the VMA/shared-mapping transaction; None for private
+    /// and PFN mappings. Publication must not invoke filesystem metadata hooks.
+    pub(crate) futex_identity: Option<SharedFutexIdentity>,
     pub(crate) lifetime: Option<Arc<dyn MmapLifetime>>,
     pub(crate) writeback_phys: Option<Vec<PhysAddr>>,
     pub(crate) private_copy: bool,
@@ -813,6 +905,7 @@ fn publish_mapping_owner(
         len,
         file_offset,
         ops,
+        futex_identity,
         lifetime,
         writeback_phys,
         private_copy,
@@ -824,9 +917,11 @@ fn publish_mapping_owner(
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
     // publication fails.
+    debug_assert!(private_copy || pfn.is_some() || futex_identity.is_some());
+    let futex_identity = futex_identity.filter(|_| !private_copy && pfn.is_none());
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let receipt = publish()?;
     if replace {
         punch_locked(&mut owners, base, len);
@@ -839,6 +934,7 @@ fn publish_mapping_owner(
             len,
             file_offset,
             ops,
+            futex_identity,
             lifetime,
             private_copy,
             writeback: writeback_phys.map(|phys| FileWriteback {
@@ -855,7 +951,7 @@ fn publish_mapping_owner(
     // which may walk many pages and must not serialize unrelated processes.
     drop(owners);
     if let Err(error) = finish(receipt) {
-        let mut owners = owner_bucket.lock();
+        let mut owners = owner_bucket.lock_mut();
         punch_locked(&mut owners, base, len);
         return Err(error);
     }
@@ -887,7 +983,7 @@ pub(crate) fn publish_current_unowned_mapping<T: Copy>(
         finish(receipt)?;
         return Ok(receipt);
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     if !replace {
         // A non-replacing unowned mapping cannot retire a file owner. Do not
         // hold an unrelated per-AS IRQ-safe lock across page-table work.
@@ -953,7 +1049,7 @@ fn publish_fixed_remap<T>(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let Some(end) = base.checked_add(len) else {
         return publish();
     };
@@ -1055,7 +1151,7 @@ fn publish_owner_relocation<T>(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let fail = |error| narf_memory::FixedRelocationError {
         error,
         target_punched: false,
@@ -1163,7 +1259,7 @@ pub(crate) fn publish_current_owner_resize<T>(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let replacement = prepare_relocated_owners_locked(&owners, base, old_len, base, new_len)?;
     if replacement.is_empty() {
         drop(owners);
@@ -1208,7 +1304,7 @@ fn publish_owner_alias<T>(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let fail = |error| narf_memory::FixedRelocationError {
         error,
         target_punched: false,
@@ -1292,7 +1388,7 @@ pub(crate) fn publish_current_punch(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let suffixes = prepare_punch_locked(&mut owners, base, len, 0)?;
     let result = publish();
     if result.is_ok() {
@@ -1358,7 +1454,7 @@ pub(crate) fn publish_current_zap(
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return publish();
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     let suffixes = prepare_punch_locked(&mut owners, base, len, 0)?;
     let result = publish();
     match &result {
@@ -2215,7 +2311,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     // failed, and the failures are re-derived from `out` rather than
     // collected in a second allocation.
     {
-        let mut owners = owner_bucket.lock();
+        let mut owners = owner_bucket.lock_mut();
         for index in 0..run {
             if !retained[index] {
                 continue;
@@ -2500,7 +2596,7 @@ fn demand_frame_inner(
     // may have moved since the resolution above (see
     // [`WritebackRegistration`]).
     let registration = {
-        let mut owners = owner_bucket.lock();
+        let mut owners = owner_bucket.lock_mut();
         match find_owner_mut(&mut owners, page).filter(|mapping| {
             Arc::ptr_eq(&mapping.ops, &ops)
                 && mapping.file_offset.checked_add(page - mapping.base) == Some(offset)
@@ -3899,9 +3995,10 @@ fn register(
     lifetime: Option<Arc<dyn MmapLifetime>>,
     writeback: Option<FileWriteback>,
 ) {
+    let futex_identity = Some(SharedFutexIdentity::of(ops.as_ref()));
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     insert_owner_sorted(
         &mut owners,
         MappingOwner {
@@ -3910,6 +4007,7 @@ fn register(
             len,
             file_offset,
             ops,
+            futex_identity,
             lifetime,
             private_copy: false,
             writeback,
@@ -3926,7 +4024,7 @@ pub(crate) fn unmap_current(base: u64) {
     if let Some(address_space_id) = current_address_space_id() {
         if let Some(owners) = existing_mapping_owners(address_space_id) {
             let retired_len = {
-                let mut owners = owners.lock();
+                let mut owners = owners.lock_mut();
                 let retired_len = owners
                     .iter()
                     .find(|mapping| mapping.base == base)
@@ -3949,7 +4047,7 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let mut owners = owner_bucket.lock();
+    let mut owners = owner_bucket.lock_mut();
     punch_locked(&mut owners, base, len);
 }
 
@@ -4026,6 +4124,7 @@ fn prepare_aliases_locked(
             file_offset,
             mapper: mapping.mapper.clone(),
             ops: Arc::clone(&mapping.ops),
+            futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
@@ -4161,6 +4260,7 @@ fn prepare_relocated_owners_locked(
                 .ok_or(AddressSpaceError::OutOfRange)?,
             mapper: mapping.mapper.clone(),
             ops: Arc::clone(&mapping.ops),
+            futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
@@ -4258,6 +4358,7 @@ fn prepare_punch_suffixes_locked(
             file_offset: mapping.file_offset.saturating_add(end - mapping.base),
             mapper: mapping.mapper.clone(),
             ops: Arc::clone(&mapping.ops),
+            futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
@@ -4382,6 +4483,7 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     file_offset: mapping.file_offset.saturating_add(end - original_base),
                     mapper: mapping.mapper.clone(),
                     ops: Arc::clone(&mapping.ops),
+                    futex_identity: mapping.futex_identity,
                     lifetime: mapping.lifetime.clone(),
                     private_copy: mapping.private_copy,
                     zero_from: mapping.zero_from,
@@ -4448,6 +4550,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             len: mapping.len,
             file_offset: mapping.file_offset,
             ops: Arc::clone(&mapping.ops),
+            futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
@@ -4805,6 +4908,10 @@ pub(crate) use writeback::{
 #[cfg(feature = "kernel-test")]
 #[path = "mapped_file_teardown_tests.rs"]
 mod teardown_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "mapped_file/futex_index_tests.rs"]
+mod futex_index_tests;
 
 mod tests {
     use super::*;

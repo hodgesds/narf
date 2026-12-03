@@ -509,6 +509,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 ops: alloc::sync::Arc::clone(ops),
                                 lifetime: None,
                                 writeback_phys: None,
+                                futex_identity: None,
                                 private_copy: true,
                                 replace: false,
                                 // `binfmt_elf`'s `padzero()`. When `p_memsz`
