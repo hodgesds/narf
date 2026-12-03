@@ -508,6 +508,9 @@ fn map_hid_error(e: I2cHidError) -> TransportError {
         I2cHidError::Bus(_) => TransportError::Protocol,
         I2cHidError::ShortReport | I2cHidError::BufferTooSmall => TransportError::Short,
         I2cHidError::NotInitialised => TransportError::NotReady,
+        // An unstarted or dead transport is not ready for RMI
+        // traffic either (issue #2814).
+        I2cHidError::NotStarted | I2cHidError::DeviceDead => TransportError::NotReady,
         I2cHidError::BadDescriptor
         | I2cHidError::BadPowerState
         | I2cHidError::InvalidRequest

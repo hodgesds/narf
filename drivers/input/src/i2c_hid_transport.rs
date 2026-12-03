@@ -42,6 +42,10 @@ pub fn hid_io_error(e: I2cHidError) -> HidIoError {
         }
         I2cHidError::NotInitialised => HidIoError::NoDevice,
         I2cHidError::ShortReport | I2cHidError::BadDescriptor => HidIoError::Io,
+        // Linux `i2c_hid_xfer` refuses with `-ENODEV` while
+        // `I2C_HID_STARTED` is clear, and the transport stays
+        // unusable once it has given up (issue #2814).
+        I2cHidError::NotStarted | I2cHidError::DeviceDead => HidIoError::NoDevice,
     }
 }
 
@@ -242,12 +246,13 @@ mod tests {
 
     fn transport(bus: &Arc<RecBus>, max_output: u16) -> I2cHidTransport {
         let dyn_bus: Arc<dyn I2cBus> = bus.clone();
-        I2cHidTransport::new(I2cHidDriver::from_descriptor(
-            dyn_bus,
-            0x2c,
-            0x0020,
-            desc(max_output),
-        ))
+        let driver = I2cHidDriver::from_descriptor(dyn_bus, 0x2c, 0x0020, desc(max_output));
+        // The device is started (issue #2814): these framing
+        // fixtures drive a handle for a device the pump already
+        // brought up, so the handle mirrors the started state
+        // instead of tripping the STARTED gate.
+        driver.mark_started();
+        I2cHidTransport::new(driver)
     }
 
     fn smoke_i2c_hid_set_report_framing_and_id_encoding() -> TestResult {
@@ -349,6 +354,41 @@ mod tests {
     kernel_test_in!(
         "drivers/input/i2c-hid-transport",
         smoke_i2c_hid_output_report_uses_output_register
+    );
+
+    fn smoke_i2c_hid_transport_refuses_io_before_start() -> TestResult {
+        // A transport handle for a device nobody started: both
+        // directions refuse with NoDevice (Linux `i2c_hid_xfer`
+        // `-ENODEV` while STARTED is clear, issue #2814) before
+        // touching the bus. The started handles in the other
+        // fixtures call `mark_started` in `transport()` above.
+        let bus = RecBus::new();
+        let dyn_bus: Arc<dyn I2cBus> = bus.clone();
+        let t = I2cHidTransport::new(I2cHidDriver::from_descriptor(
+            dyn_bus,
+            0x2c,
+            0x0020,
+            desc(32),
+        ));
+        if now(t.output_report(&[0, 0x10])) != Some(Err(HidIoError::NoDevice))
+            || now(t.raw_request(3, &mut [3, 0xaa], ReportType::Feature, true))
+                != Some(Err(HidIoError::NoDevice))
+            || !bus.take().is_empty()
+        {
+            return TestResult::Fail(
+                "unstarted transport must refuse I/O without touching the bus",
+            );
+        }
+        // ... while a started handle on the same bus serves I/O.
+        let t2 = transport(&bus, 32);
+        if now(t2.output_report(&[0, 0x10])) != Some(Ok(2)) {
+            return TestResult::Fail("started transport must serve I/O");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-transport",
+        smoke_i2c_hid_transport_refuses_io_before_start
     );
 
     fn smoke_i2c_hid_get_report_is_one_transaction() -> TestResult {

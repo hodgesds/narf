@@ -801,6 +801,10 @@ async fn pump_task_inner(
                 hid_desc,
             );
             raw.set_bufsize(driver.bufsize());
+            // The pump's `bring_up` above already started this
+            // device; the transport handle mirrors that so hidraw
+            // I/O passes the STARTED gate (issue #2814).
+            raw.mark_started();
             raw
         })),
     ));
@@ -1185,6 +1189,19 @@ async fn pump_task_inner(
                         return;
                     }
                 }
+            }
+            Err(I2cHidError::DeviceDead | I2cHidError::NotStarted) => {
+                // The transport gave up (or was stopped) — a
+                // defined failed state, not a transient error:
+                // give up boundedly instead of spinning on the
+                // `Err(_) => continue` arm below (issue #2814).
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i2c-hid-pump: {}: transport dead/stopped; unregistering device, pump exiting",
+                    path
+                );
+                bound.unregister_all();
+                return;
             }
             Err(I2cHidError::BufferTooSmall) => {
                 // Resize once, retry next loop.
