@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Bug report
+description: Report a NARF bug. File from the web, or let `narf bug-report` fill this in for you.
+title: "[bug-report] "
+labels: ["bug-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** Do not paste serial numbers, MAC addresses,
+        IP addresses, usernames, hostnames, home-directory paths, full logs,
+        or Secure Boot keys. `narf bug-report` collects only the allow-listed
+        diagnostics below and always shows you a preview before posting.
+        If you ran `narf bug-report`, the fields below are already filled in.
+  - type: input
+    id: narf-version
+    attributes:
+      label: NARF version
+      description: Installed NARF version (e.g. 0.1.0), or "head" if built from source.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - x86_64
+        - aarch64
+    validations:
+      required: true
+  - type: dropdown
+    id: install-channel
+    attributes:
+      label: Install channel
+      description: Tagged release, or built from head (never guess — pick "unknown" if unsure).
+      options:
+        - Tagged release (vX.Y.Z)
+        - Head / nightly (built from source)
+        - Unknown
+    validations:
+      required: true
+  - type: input
+    id: narf-commit
+    attributes:
+      label: NARF commit (if known)
+      description: Kernel tip commit hash, if you know it. Leave blank if unknown — never guess one.
+      placeholder: 1b6dc175d3b53a9d3f94191bd1ebc895a67d4f8f
+    validations:
+      required: false
+  - type: input
+    id: install-method
+    attributes:
+      label: Install method / package format
+      description: How NARF was installed (native .deb / .rpm / .pkg.tar.zst, one-line installer, QEMU ISO, built from source).
+      placeholder: .deb via the one-line installer
+    validations:
+      required: false
+  - type: input
+    id: distro
+    attributes:
+      label: Host distro + version (Linux host, for host-side reports)
+      description: From /etc/os-release (ID + VERSION_ID), plus the host Linux kernel release (uname -r).
+      placeholder: Ubuntu 24.04, Linux 6.8.0
+    validations:
+      required: false
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware (PCI / USB IDs)
+      description: |
+        The devices relevant to this bug. Paste the `lspci -nn` / `lsusb` lines
+        for them, or the vendor:device IDs (e.g. 14c3:0616). `narf bug-report`
+        fills in the structured metadata block below instead.
+      placeholder: |
+        00:14.3 Network controller [0280]: Intel Corporation ... [8086:51f1]
+        03:00.0 VGA compatible controller [0300]: Advanced Micro Devices ... [1002:73df]
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom
+      description: What happened, in your own words.
+      placeholder: Wi-Fi is not detected after boot; no wlan interface appears.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that shows the problem.
+      placeholder: |
+        1. Boot NARF.
+        2. Open a terminal.
+        3. No wlan interface appears.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: uefi-status
+    attributes:
+      label: `narf-uefi status` output
+      description: Output of `sudo narf-uefi status` on the Linux host (omit if not applicable).
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: boot-log
+    attributes:
+      label: Boot-log tail (last 50 lines at most)
+      description: |
+        Last 50 lines of a saved NARF boot log, if one exists. Never paste a
+        full log. Omit this section entirely if there is no saved boot log.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: install-report
+    attributes:
+      label: Install report (only if this happened while installing NARF)
+      description: |
+        Which installer step failed, the package name, and the Secure Boot state
+        (enabled / disabled only — never keys or certificates).
+      placeholder: |
+        Step: package install
+        Package: narf-kernel_0.1.0_amd64.deb
+        Secure Boot: disabled
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: narf-report
+    attributes:
+      label: Structured metadata (`narf-report` block)
+      description: |
+        Machine-readable report metadata, schema version 1. `narf bug-report`
+        generates this block; manual filers may paste it by hand. If this block
+        and an attached narf-report.json ever disagree, the attachment wins.
+        Format:
+        ```narf-report
+        {"schema_version": 1, "narf_version": "0.1.0", "arch": "x86_64", "install_channel": "tagged v0.1.0", "kernel_release": "6.1.0-narf", "devices": [{"bus": "pci", "vendor_id": "14c3", "device_id": "0616", "driver": "mt7921", "status": "fails"}], "symptom": "...", "repro": "..."}
+        ```
+        `narf_version` is the release version; `kernel_release` is the
+        NARF UTS string systemd sees (`uname -r` under NARF, currently
+        6.1.0-narf) — the two are independent, so record both.
+        Device status is one of: works, partial, fails, untested. Never put
+        serial numbers, MAC addresses, or per-unit unique IDs in this block.
+      render: json
+    validations:
+      required: false

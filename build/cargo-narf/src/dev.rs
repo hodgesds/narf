@@ -115,6 +115,10 @@ pub(crate) enum TopCommand {
     /// USB sticks and disk images.
     #[command(subcommand)]
     Disk(DiskCmd),
+    /// Collect diagnostics and file a bug report on GitHub
+    /// (host-side Linux path only; alias: bug-report).
+    #[command(alias = "bug-report")]
+    Report(crate::report::ReportArgs),
 }
 
 #[derive(Subcommand)]
@@ -350,6 +354,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             DiskCmd::DiskWritePartitioned(a) => Cmd::DiskWritePartitioned(a),
             DiskCmd::UsbImage(a) => Cmd::UsbImage(*a),
         },
+        TopCommand::Report(a) => Cmd::Report(a),
         TopCommand::Pkg(_) => unreachable!("pkg is dispatched in main() before to_flat()"),
     }
 }
@@ -388,6 +393,9 @@ enum Cmd {
     /// kernel linker script, privileged instructions, or QEMU belong in
     /// `cargo narf test test`, not in this gate.
     HostTest,
+    /// Collect diagnostics and file a bug report on GitHub
+    /// (host-side Linux path only; see `crate::report`).
+    Report(crate::report::ReportArgs),
     /// Compute which CI jobs and kernel-test subsystems a change can
     /// affect, from the git diff against a base ref + the workspace
     /// reverse-dependency closure. Emits JSON (default) or GitHub Actions
@@ -16765,6 +16773,7 @@ pub(crate) fn main() -> Result<()> {
 fn run_flat(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::HostTest => host_test_cmd(),
+        Cmd::Report(args) => crate::report::run_report(args),
         Cmd::Passthrough(args) => passthrough_cmd(&args),
         Cmd::Relocs(args) => {
             let table = if args.patch {
