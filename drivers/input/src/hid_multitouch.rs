@@ -68,6 +68,14 @@
 //!    stable slot 0..N for the lifetime of one finger (Down →
 //!    Up); free the slot when Tip Switch drops.
 //!
+//! 4b. **Multi-packet frame assembly**: reports sharing one Scan
+//!    Time accumulate in [`FrameAccumulator`] until the frame's
+//!    declared Contact Count is reached, then emit once (Linux
+//!    `mt_touch_report` num_received / num_expected). A 0-count
+//!    packet completes the frame; a fresh 0-count frame syncs
+//!    empty and releases via `NOT_SEEN_MEANS_UP`. Buttons are
+//!    handled from the first packet only.
+//!
 //! 5. **Emit Slot-Protocol-B**: per dirty slot, push one
 //!    [`narf_input::TouchEvent`] with `state =
 //!    Down | Move | Up`, the slot id, the tracking id (`None` =
@@ -355,6 +363,19 @@ pub struct MtPumpState {
     /// descriptor exposes Button 2.
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     last_right: bool,
+    /// Multi-packet frame accumulator for the PTP pump: buffers
+    /// contacts across reports sharing one Scan Time until the
+    /// frame is complete (Linux `mt_touch_report` num_received /
+    /// num_expected). See [`FrameAccumulator`].
+    accum_ptp: FrameAccumulator<narf_hid::ptp::DecodedContact>,
+    /// Same accumulator for the touchscreen pump. Touchscreen
+    /// reports carry no Scan Time, so frames are keyed by count
+    /// only (`None` key).
+    accum_screen: FrameAccumulator<narf_hid::touchscreen::DecodedTouchContact>,
+    /// Scan Time (100 µs ticks) of the most recently completed PTP
+    /// frame; `None` until the first frame completes, or when the
+    /// descriptor carries no Scan Time field (decoded as 0).
+    last_frame_scan_time: Option<u32>,
 }
 
 impl Default for MtPumpState {
@@ -372,6 +393,9 @@ impl MtPumpState {
             }; MAX_SLOTS],
             last_left: false,
             last_right: false,
+            accum_ptp: FrameAccumulator::new(),
+            accum_screen: FrameAccumulator::new(),
+            last_frame_scan_time: None,
         }
     }
 
@@ -406,6 +430,16 @@ impl MtPumpState {
             .map(|i| i as u8)
     }
 
+    /// Whether the slot for `contact_id` was already touched by the
+    /// frame currently being emitted — the `IGNORE_DUPLICATES`
+    /// guard: a second Down/Move for the same contact inside one
+    /// frame is a firmware duplicate, not a new event.
+    fn slot_seen_this_frame(&self, contact_id: u8) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.contact_id == Some(contact_id) && s.seen_this_frame)
+    }
+
     /// Release the slot mapped to `contact_id`.
     fn release(&mut self, contact_id: u8) {
         for s in self.slots.iter_mut() {
@@ -434,6 +468,247 @@ impl MtPumpState {
             .enumerate()
             .filter_map(|(i, s)| s.contact_id.map(|c| (i as u8, c)))
             .collect()
+    }
+}
+
+// ── Multi-packet frame accumulation ───────────────────────────────
+
+/// Minimal per-contact surface the frame accumulator needs: the
+/// wire contact id and the Tip Switch bit. Both the PTP
+/// (`DecodedContact`) and touchscreen (`DecodedTouchContact`)
+/// decoded shapes carry exactly these fields.
+pub trait FrameContact: Clone {
+    fn contact_id(&self) -> u8;
+    fn tip_switch(&self) -> bool;
+}
+
+impl FrameContact for narf_hid::ptp::DecodedContact {
+    fn contact_id(&self) -> u8 {
+        self.contact_id
+    }
+    fn tip_switch(&self) -> bool {
+        self.tip_switch
+    }
+}
+
+impl FrameContact for narf_hid::touchscreen::DecodedTouchContact {
+    fn contact_id(&self) -> u8 {
+        self.contact_id
+    }
+    fn tip_switch(&self) -> bool {
+        self.tip_switch
+    }
+}
+
+/// One completed multi-touch frame, ready to emit exactly once.
+/// Produced by [`FrameAccumulator::feed`].
+#[derive(Debug, Default)]
+pub struct CompletedFrame<C: FrameContact> {
+    /// Contacts of the frame in wire order, across every packet
+    /// that carried a piece of it.
+    pub contacts: Vec<C>,
+    /// Primary-button state from the frame's FIRST packet. Linux
+    /// handles buttons only on the first packet
+    /// (`mt_touch_report` `first_packet`); a continuation packet's
+    /// button bits are ignored so a held button does not re-fire.
+    pub button1: bool,
+    /// Scan Time of the frame (100 µs ticks); `None` when the
+    /// reports carry no Scan Time (touchscreens, or a PTP
+    /// descriptor without the field, decoded as 0).
+    pub scan_time: Option<u32>,
+}
+
+/// Linux-style multi-packet frame assembly
+/// (`drivers/hid/hid-multitouch.c` `mt_touch_report`, `:1314` in
+/// the audit baseline; `num_expected` / `num_received` /
+/// `first_packet`, plus the 0-count-sentinel fix, upstream commit
+/// `e8e60b6439ee`).
+///
+/// Rules, in order:
+/// - The first packet of a frame declares the frame's contact
+///   total: a non-zero Contact Count sets `num_expected`, and the
+///   packet's first `contact_count` entries are the frame's first
+///   contacts. (A non-zero count "always indicates a first
+///   packet" — Linux's words.)
+/// - Later packets with the same Scan Time are continuations: their
+///   entries accumulate (`num_received`) until
+///   `num_received >= num_expected`, and the frame is emitted once.
+///   Continuation entries are taken in order, capped at the
+///   contacts still missing, so trailing padding slots in a
+///   continuation never displace real contacts.
+/// - A packet whose Scan Time differs from the open frame's starts
+///   a new frame; the partial frame is flushed first rather than
+///   merged across scans. Scan Time `0` (or `None`) means "no Scan
+///   Time field" — the packet carries no frame key, so framing
+///   falls back to count only and a keyed packet after unkeyed
+///   ones still starts a new frame.
+/// - A 0-count packet completes the frame: as a continuation it
+///   is the end-of-frame sentinel (live contacts it carries are
+///   taken, capped at the contacts still missing); with no frame
+///   open it is a fresh empty frame, which syncs immediately
+///   (`0 >= 0`) and — via the emitter's `NOT_SEEN_MEANS_UP` sweep
+///   — releases slots the frame did not see, matching upstream's
+///   0-count fix. A fresh 0-count packet carries no contact data,
+///   so the only entries kept from it are explicit tip=0 releases
+///   of contacts the pump still holds — the entries the old
+///   per-report loop dropped by truncating at `n = 0`.
+///
+/// Known limitation (documented, not silently papered over): a
+/// release for a contact from a *previous* frame that arrives in a
+/// non-zero-count continuation packet is taken only up to the
+/// remaining-count cap; a device whose Contact Count lies low can
+/// strand such a release until the next frame, where the
+/// `NOT_SEEN_MEANS_UP` sweep (NSMU classes) still releases it.
+/// Devices without a Scan Time field rely on count-accurate first
+/// packets — the Microsoft PTP spec requires Scan Time, so its
+/// absence is already a spec deviation.
+#[derive(Debug, Default)]
+pub struct FrameAccumulator<C: FrameContact> {
+    open: bool,
+    scan_time: Option<u32>,
+    expected: usize,
+    received: usize,
+    contacts: Vec<C>,
+    button1: bool,
+}
+
+impl<C: FrameContact> FrameAccumulator<C> {
+    pub const fn new() -> Self {
+        Self {
+            open: false,
+            scan_time: None,
+            expected: 0,
+            received: 0,
+            contacts: Vec::new(),
+            button1: false,
+        }
+    }
+
+    /// Feed one decoded report packet. Returns the frames this
+    /// packet completes: zero while a frame is still accumulating,
+    /// one for a normal completion, or two when a Scan Time change
+    /// flushes a partial frame and the new packet's frame also
+    /// completes at once (single-packet or 0-count).
+    ///
+    /// `scan_time` is `None` when the reports carry no Scan Time;
+    /// `active_ids` lists the contact ids the pump currently holds
+    /// (consulted only for 0-count packets, to keep explicit
+    /// tip=0 releases). `contacts` is the packet's full decoded
+    /// contact list; the count rules above decide how many entries
+    /// belong to this frame.
+    pub fn feed(
+        &mut self,
+        contact_count: u8,
+        scan_time: Option<u32>,
+        button1: bool,
+        contacts: &[C],
+        active_ids: &[u8],
+    ) -> Vec<CompletedFrame<C>> {
+        let mut out = Vec::new();
+
+        // A keyed packet that disagrees with the open frame's key
+        // starts a new frame — flush the partial one first.
+        // An unkeyed packet carries no evidence of a new frame, so
+        // it continues a keyed frame.
+        let mut continued = self.open;
+        if self.open {
+            match (self.scan_time, scan_time) {
+                (Some(a), Some(b)) if a != b => {
+                    out.push(self.take_frame());
+                    continued = false;
+                }
+                (None, Some(_)) => {
+                    out.push(self.take_frame());
+                    continued = false;
+                }
+                _ => {}
+            }
+        }
+
+        if !self.open {
+            self.open = true;
+            self.scan_time = scan_time;
+            self.expected = contact_count as usize;
+            self.received = 0;
+            self.contacts.clear();
+            self.button1 = button1;
+        }
+
+        if contact_count == 0 {
+            if continued {
+                // 0-count continuation sentinel: completes the
+                // frame. The count carries no bound here, so take
+                // live contacts plus in-frame releases, in order,
+                // capped at the contacts still missing — trailing
+                // padding slots are never taken.
+                let remaining = self.expected.saturating_sub(self.received);
+                let mut n = 0usize;
+                for c in contacts {
+                    if n >= remaining {
+                        break;
+                    }
+                    if c.tip_switch()
+                        || self
+                            .contacts
+                            .iter()
+                            .any(|b| b.contact_id() == c.contact_id())
+                    {
+                        self.contacts.push(c.clone());
+                        self.received += 1;
+                        n += 1;
+                    }
+                }
+            } else {
+                // Fresh 0-count frame: the count carries no contact
+                // data, so the only entries worth keeping are
+                // explicit tip=0 releases of contacts the pump
+                // still holds — the entries the old per-report loop
+                // dropped by truncating at `n = 0`. A tip=1 entry
+                // in a 0-count packet is a ghost under
+                // `CONTACT_CNT_ACCURATE` and is skipped.
+                for c in contacts {
+                    if !c.tip_switch() && active_ids.contains(&c.contact_id()) {
+                        self.contacts.push(c.clone());
+                        self.received += 1;
+                    }
+                }
+            }
+            out.push(self.take_frame());
+            return out;
+        }
+
+        if self.received == 0 && self.contacts.is_empty() {
+            // First packet of the frame: Contact Count is
+            // authoritative — take its first entries.
+            let n = (contact_count as usize).min(contacts.len());
+            self.contacts.extend(contacts.iter().take(n).cloned());
+            self.received += n;
+        } else {
+            // Continuation packet: take entries in order, capped at
+            // the contacts still missing to fill the frame.
+            let remaining = self.expected.saturating_sub(self.received);
+            let n = remaining.min(contacts.len());
+            self.contacts.extend(contacts.iter().take(n).cloned());
+            self.received += n;
+        }
+
+        if self.received >= self.expected {
+            out.push(self.take_frame());
+        }
+        out
+    }
+
+    fn take_frame(&mut self) -> CompletedFrame<C> {
+        self.open = false;
+        let frame = CompletedFrame {
+            contacts: core::mem::take(&mut self.contacts),
+            button1: self.button1,
+            scan_time: self.scan_time,
+        };
+        self.expected = 0;
+        self.received = 0;
+        self.button1 = false;
+        frame
     }
 }
 
@@ -566,26 +841,84 @@ impl MtDevice {
     }
 
     /// PTP-shape pump: feed a decoded touchpad report into the
-    /// driver. Emits Slot-Protocol-B [`TouchEvent`]s + button
-    /// transitions and returns the number of events pushed.
+    /// driver. Reports sharing one Scan Time accumulate in the
+    /// frame accumulator until the frame is complete; a completed
+    /// frame emits its Slot-Protocol-B [`TouchEvent`]s + button
+    /// transitions exactly once. Returns the number of events
+    /// pushed (0 while a frame is still accumulating).
     pub fn pump_ptp(&self, decoded: &PtpDecoded) -> usize {
         let mut st = self.state.lock();
-        pump_ptp_inner(self, &mut st, decoded)
+        // Contact ids the pump still holds — consulted only for
+        // 0-count packets, to keep explicit tip=0 releases.
+        let active_ids: Vec<u8> = if decoded.contact_count == 0 {
+            st.active_contacts().iter().map(|&(_, c)| c).collect()
+        } else {
+            Vec::new()
+        };
+        // Scan Time 0 means the descriptor has no Scan Time field
+        // (ptp.rs decodes a missing field as 0): no frame key.
+        let scan_key = if decoded.scan_time == 0 {
+            None
+        } else {
+            Some(decoded.scan_time)
+        };
+        let frames = st.accum_ptp.feed(
+            decoded.contact_count,
+            scan_key,
+            decoded.button1,
+            &decoded.contacts,
+            &active_ids,
+        );
+        let mut emitted = 0usize;
+        for f in &frames {
+            st.last_frame_scan_time = f.scan_time;
+            emitted += emit_ptp_frame(self, &mut st, f);
+        }
+        emitted
     }
 
     /// Touchscreen pump: feed a decoded touchscreen report.
-    /// Emits absolute `ABS_X/ABS_Y` for contact 0 (matches Linux's
+    /// Same frame assembly as [`MtDevice::pump_ptp`] (count-keyed
+    /// only — touchscreen reports carry no Scan Time). Emits
+    /// absolute `ABS_X/ABS_Y` for contact 0 (matches Linux's
     /// `INPUT_MT_DIRECT` "shadow" mouse cursor) AND
     /// Slot-Protocol-B events for every contact.
     pub fn pump_screen(&self, decoded: &DecodedTouchReport) -> usize {
         let mut st = self.state.lock();
-        pump_screen_inner(self, &mut st, decoded)
+        let active_ids: Vec<u8> = if decoded.contact_count == 0 {
+            st.active_contacts().iter().map(|&(_, c)| c).collect()
+        } else {
+            Vec::new()
+        };
+        let frames = st.accum_screen.feed(
+            decoded.contact_count,
+            None,
+            false,
+            &decoded.contacts,
+            &active_ids,
+        );
+        let mut emitted = 0usize;
+        for f in &frames {
+            emitted += emit_screen_frame(self, &mut st, f);
+        }
+        emitted
     }
 
     /// Snapshot the pump state for tests / boot diagnostics.
     #[doc(hidden)]
     pub fn snapshot_active_contacts(&self) -> Vec<(u8, u8)> {
         self.state.lock().active_contacts()
+    }
+
+    /// Scan Time (100 µs ticks) of the most recently completed PTP
+    /// frame; `None` until the first frame completes, or when the
+    /// descriptor carries no Scan Time field. Retained so the
+    /// frame grouping key is observable to tests and diagnostics —
+    /// the per-frame timestamp itself has no event sink yet: there
+    /// is no `MSC_TIMESTAMP` variant on the global input ring (see
+    /// the follow-up noted in the PR body for #2802).
+    pub fn last_frame_scan_time(&self) -> Option<u32> {
+        self.state.lock().last_frame_scan_time
     }
 }
 
@@ -627,24 +960,42 @@ pub fn __reset_registry_for_test() {
 
 // ── Per-shape pump logic ──────────────────────────────────────────
 
-/// Convert one decoded PTP report into Slot-Protocol-B
-/// `TouchEvent`s + button events. Mirrors the structure of
-/// `i2c_hid_touch::pump_report` so the two pumps share the same
-/// per-frame contract.
-fn pump_ptp_inner(dev: &MtDevice, state: &mut MtPumpState, r: &PtpDecoded) -> usize {
+/// Emit one completed PTP frame as Slot-Protocol-B `TouchEvent`s
+/// + button events. Mirrors the structure of
+///   `i2c_hid_touch::pump_report` so the two pumps share the same
+///   per-frame contract. Called once per frame by [`MtDevice::pump_ptp`]
+///   — never once per packet — so a contact split across packets is
+///   reported as one frame with one sync, and a 0-count frame syncs
+///   (empty) instead of vanishing: with `NOT_SEEN_MEANS_UP` the sweep
+///   below releases every slot the empty frame did not see, and
+///   explicit tip=0 entries the accumulator kept are released by the
+///   per-contact loop.
+fn emit_ptp_frame(
+    dev: &MtDevice,
+    state: &mut MtPumpState,
+    frame: &CompletedFrame<narf_hid::ptp::DecodedContact>,
+) -> usize {
     state.begin_frame();
     let mut emitted = 0usize;
 
     // Per-contact processing.
-    let n = (r.contact_count as usize)
-        .min(r.contacts.len())
-        .min(dev.max_contacts as usize);
-    for c in r.contacts.iter().take(n) {
+    let n = frame.contacts.len().min(dev.max_contacts as usize);
+    for c in frame.contacts.iter().take(n) {
         let valid = is_contact_valid(dev.quirks, c.tip_switch, c.in_range, c.confidence);
         let cid = c.contact_id;
 
         if valid && c.tip_switch {
             let was_active = state.slot_of(cid).is_some();
+            // `IGNORE_DUPLICATES`: a contact already emitted in
+            // this frame is a firmware duplicate (Linux
+            // `mt_process_slot` returns `-EAGAIN` for an
+            // already-active-and-used slot) — emit once.
+            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                && was_active
+                && state.slot_seen_this_frame(cid)
+            {
+                continue;
+            }
             let slot = match state.map_contact(cid) {
                 Some(s) => s,
                 None => continue,
@@ -690,8 +1041,10 @@ fn pump_ptp_inner(dev: &MtDevice, state: &mut MtPumpState, r: &PtpDecoded) -> us
         }
     }
 
-    // Button transitions. Win8 PTP-class devices emit Button 1 on
-    // the descriptor's Button page; in NARF's event model
+    // Button transitions, from the frame's FIRST packet only
+    // (Linux `first_packet`): a continuation packet's button bits
+    // must not re-fire a held button. Win8 PTP-class devices emit
+    // Button 1 on the descriptor's Button page; in NARF's event model
     // primary / secondary clicks ride `PointerEvent` with
     // `PointerButtons::{LEFT,RIGHT}` — that's where the rest of the
     // pointer pipeline (cursor pump, libinput-style gesture
@@ -700,8 +1053,8 @@ fn pump_ptp_inner(dev: &MtDevice, state: &mut MtPumpState, r: &PtpDecoded) -> us
     // without a synthetic motion event. BTN_RIGHT comes from a
     // hypothetical Button 2 the PTP profile doesn't yet expose;
     // when it does, the same diff path adds it.
-    if r.button1 != state.last_left {
-        let buttons = if r.button1 {
+    if frame.button1 != state.last_left {
+        let buttons = if frame.button1 {
             PointerButtons::LEFT
         } else {
             PointerButtons::EMPTY
@@ -711,16 +1064,28 @@ fn pump_ptp_inner(dev: &MtDevice, state: &mut MtPumpState, r: &PtpDecoded) -> us
             dy: 0,
             buttons,
         }));
-        state.last_left = r.button1;
+        state.last_left = frame.button1;
         MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
         emitted += 1;
     }
 
+    // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
     emitted
 }
 
-fn pump_screen_inner(dev: &MtDevice, state: &mut MtPumpState, r: &DecodedTouchReport) -> usize {
+/// Emit one completed touchscreen frame: absolute `ABS_X/ABS_Y`
+/// for the first in-range contact plus Slot-Protocol-B for every
+/// contact. Count-keyed only (no Scan Time on this path); the
+/// accumulator still assembles multi-packet frames and completes
+/// 0-count sentinels. No `NOT_SEEN_MEANS_UP` sweep here — the
+/// screen pump never had one, and adding it belongs to the
+/// slot-quirk follow-up, not this frame-assembly fix.
+fn emit_screen_frame(
+    dev: &MtDevice,
+    state: &mut MtPumpState,
+    frame: &CompletedFrame<narf_hid::touchscreen::DecodedTouchContact>,
+) -> usize {
     state.begin_frame();
     let mut emitted = 0usize;
 
@@ -734,11 +1099,9 @@ fn pump_screen_inner(dev: &MtDevice, state: &mut MtPumpState, r: &DecodedTouchRe
     let (x_min, x_max) = profile.x_range;
     let (y_min, y_max) = profile.y_range;
 
-    let n = (r.contact_count as usize)
-        .min(r.contacts.len())
-        .min(dev.max_contacts as usize);
+    let n = frame.contacts.len().min(dev.max_contacts as usize);
     let mut primary_emitted = false;
-    for c in r.contacts.iter().take(n) {
+    for c in frame.contacts.iter().take(n) {
         let valid = is_contact_valid(dev.quirks, c.tip_switch, c.in_range, c.confidence);
         let cid = c.contact_id;
 
@@ -766,6 +1129,14 @@ fn pump_screen_inner(dev: &MtDevice, state: &mut MtPumpState, r: &DecodedTouchRe
 
         if valid && c.tip_switch {
             let was_active = state.slot_of(cid).is_some();
+            // `IGNORE_DUPLICATES`: same one-emission-per-frame rule
+            // as the PTP path.
+            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                && was_active
+                && state.slot_seen_this_frame(cid)
+            {
+                continue;
+            }
             let slot = match state.map_contact(cid) {
                 Some(s) => s,
                 None => continue,
@@ -784,6 +1155,7 @@ fn pump_screen_inner(dev: &MtDevice, state: &mut MtPumpState, r: &DecodedTouchRe
         }
     }
 
+    // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
     emitted
 }
@@ -955,11 +1327,27 @@ macro_rules! __mt_quirk_bitflags {
 // ── Test helpers (synth-driven smokes) ───────────────────────────
 
 /// Build a synthetic `PtpDecoded` from `(contact_id, tip, x, y)`
-/// tuples — keeps the smoke tests compact.
+/// tuples — keeps the smoke tests compact. Scan Time is 0 and
+/// Contact Count is the tuple count (single-packet frame).
 #[doc(hidden)]
 pub fn __build_ptp_decoded_for_test(
     contacts: &[(u8, bool, i32, i32)],
     button1: bool,
+) -> PtpDecoded {
+    __build_ptp_decoded_full_for_test(contacts, button1, 0, contacts.len() as u8)
+}
+
+/// Full synthetic-`PtpDecoded` builder: explicit Scan Time and
+/// Contact Count, so frame-assembly tests can build multi-packet
+/// frames (first packet declares a total the packet does not
+/// carry), 0-count sentinels (count 0 with tip=0 entries), and
+/// continuation packets (count 0 with live contacts).
+#[doc(hidden)]
+pub fn __build_ptp_decoded_full_for_test(
+    contacts: &[(u8, bool, i32, i32)],
+    button1: bool,
+    scan_time: u32,
+    contact_count: u8,
 ) -> PtpDecoded {
     use narf_hid::ptp::DecodedContact;
     let mut decoded = Vec::with_capacity(contacts.len());
@@ -974,11 +1362,10 @@ pub fn __build_ptp_decoded_for_test(
             confidence: true,
         });
     }
-    let n = decoded.len() as u8;
     PtpDecoded {
         contacts: decoded,
-        contact_count: n,
-        scan_time: 0,
+        contact_count,
+        scan_time,
         button1,
     }
 }
@@ -987,6 +1374,17 @@ pub fn __build_ptp_decoded_for_test(
 /// pump tests.
 #[doc(hidden)]
 pub fn __build_screen_decoded_for_test(contacts: &[(u8, bool, i32, i32)]) -> DecodedTouchReport {
+    __build_screen_decoded_full_for_test(contacts, contacts.len() as u8)
+}
+
+/// Full synthetic-`DecodedTouchReport` builder with an explicit
+/// Contact Count, so frame-assembly tests can build multi-packet
+/// screen frames and 0-count sentinels.
+#[doc(hidden)]
+pub fn __build_screen_decoded_full_for_test(
+    contacts: &[(u8, bool, i32, i32)],
+    contact_count: u8,
+) -> DecodedTouchReport {
     use narf_hid::touchscreen::DecodedTouchContact;
     let mut decoded = Vec::with_capacity(contacts.len());
     for &(cid, tip, x, y) in contacts {
@@ -1000,10 +1398,9 @@ pub fn __build_screen_decoded_for_test(contacts: &[(u8, bool, i32, i32)]) -> Dec
             confidence: true,
         });
     }
-    let n = decoded.len() as u8;
     DecodedTouchReport {
         contacts: decoded,
-        contact_count: n,
+        contact_count,
     }
 }
 
