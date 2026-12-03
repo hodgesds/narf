@@ -1075,6 +1075,25 @@ fn smoke_s3_resume_context_save_captures_cr3() -> TestResult {
 kernel_test_in!("power/suspend", smoke_s3_resume_context_save_captures_cr3);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_s3_real_mode_wake_stub_refuses_pml4_above_4gib() -> TestResult {
+    // The real-mode stub loads CR3 with a 32-bit `mov`, which
+    // zero-extends, so a PML4 at or above 4 GiB is unrepresentable
+    // on the 32-bit path. The installer must refuse before touching
+    // memory — no stub copy, no parameter patch.
+    use crate::suspend;
+    match suspend::install_real_mode_wake_stub(1 << 32, 0xFFFF_8000_0000_0000) {
+        Err(suspend::SuspendError::Aborted) => TestResult::Pass,
+        Err(_) => TestResult::Fail("expected SuspendError::Aborted for a PML4 above 4 GiB"),
+        Ok(()) => TestResult::Fail("installer accepted a PML4 above 4 GiB"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "power/suspend",
+    smoke_s3_real_mode_wake_stub_refuses_pml4_above_4gib
+);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_pstate_detect_mechanism() -> TestResult {
     use crate::pstate;
     pstate::__reset_for_test();
