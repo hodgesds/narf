@@ -7083,6 +7083,48 @@ fn smoke_scheduler_task_cap_transfer_between_tasks() -> TestResult {
 #[cfg(feature = "native-ring")]
 kernel_test_in!("scheduler", smoke_scheduler_task_cap_transfer_between_tasks);
 
+fn smoke_direct_runtime_visible_before_and_after_dispatch_fold() -> TestResult {
+    use crate::policy::RunQueue;
+    use core::sync::atomic::Ordering;
+
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    let peer = crate::spawn(async {});
+    let mut valid = true;
+    {
+        let mut ready = crate::READY[cpu].lock();
+        let queue = ready.as_mut().unwrap();
+        let slot = queue.iter_mut().find(|slot| slot.id == peer).unwrap();
+        let expected = slot.vruntime.wrapping_add(37);
+        slot.awake
+            .direct_runtime_cycles
+            .store(37, Ordering::Release);
+        let handle = crate::policy::TaskHandle::from_id(peer);
+        for _ in 0..2 {
+            let view = RunQueue::projected(queue);
+            valid &= view
+                .iter_meta()
+                .any(|(h, m)| h == handle && m.vruntime == expected);
+            valid &= view
+                .iter_sched()
+                .any(|row| row.handle == handle && row.vruntime == expected);
+            let slot = queue.iter_mut().find(|slot| slot.id == peer).unwrap();
+            slot.fold_direct_runtime();
+            valid &= slot.vruntime == expected;
+        }
+    }
+    crate::__reset_queues_for_test();
+    if valid {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("direct runtime missing or charged twice in queue projections")
+    }
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_direct_runtime_visible_before_and_after_dispatch_fold
+);
+
 fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult {
     use crate::policy::{CpuSchedContext, CurrentTask, RunQueue, Scheduler};
     use crate::{CpuId, Priority, SchedClass, TaskSpec};

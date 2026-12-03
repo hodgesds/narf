@@ -1576,7 +1576,7 @@ pub(crate) struct WakeCell {
     /// transitions false->true; cleared before control returns to the executor.
     direct_claimed: AtomicBool,
     /// Runtime accumulated while this resident slot ran through a direct
-    /// handoff; drained into vruntime on its next ordinary dispatch.
+    /// handoff. Queue projections include it until dispatch or migration folds it.
     direct_runtime_cycles: AtomicU64,
     /// Most recent cycle at which this task returned from execution. Idle
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
@@ -1748,6 +1748,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
     slot.awake.direct_claimed.store(true, Ordering::Release);
     slot.awake.flag.store(false, Ordering::Release);
     slot.awake.blocking_wake.store(false, Ordering::Release);
+    let vruntime = slot.sched_vruntime();
     Some(DirectHandoffTarget {
         task,
         id: slot.awake.task,
@@ -1757,8 +1758,8 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
             id: slot.id,
             class: slot.spec.class,
             priority: slot.spec.priority,
-            vruntime: slot.vruntime,
-            vdeadline: slot.vruntime.wrapping_add(EEVDF_BASE_SLICE),
+            vruntime,
+            vdeadline: vruntime.wrapping_add(EEVDF_BASE_SLICE),
         },
     })
 }
@@ -3706,6 +3707,23 @@ pub(crate) struct TaskSlot {
     pub(crate) vruntime: u64,
 }
 
+impl TaskSlot {
+    /// Include service accrued while the slot remained in the run queue.
+    #[inline]
+    fn sched_vruntime(&self) -> u64 {
+        self.vruntime
+            .wrapping_add(self.awake.direct_runtime_cycles.load(Ordering::Acquire))
+    }
+
+    /// The executor exclusively owns the slot at dispatch and migration.
+    #[inline]
+    fn fold_direct_runtime(&mut self) {
+        self.vruntime = self
+            .vruntime
+            .wrapping_add(self.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel));
+    }
+}
+
 /// One in-flight time-slice donation handed to a task by
 /// `donate_to`. The donee carries the claim until its next
 /// dispatch round; `settle_donation` then either keeps the credit
@@ -5458,6 +5476,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason)
         // origin skew can neither grant unbounded credit nor bury the task.
         let lo = vfloor(cpu).saturating_sub(EEVDF_BASE_SLICE);
         let hi = vfloor(cpu).saturating_add(EEVDF_BASE_SLICE);
+        slot.fold_direct_runtime();
         slot.vruntime = slot.vruntime.clamp(lo, hi);
     }
     // Record ownership before deciding between runnable and parked storage. A
@@ -6616,7 +6635,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                             runnable: d.awake.executor_runnable(),
                             affinity: d.spec.affinity,
                             addr_space: d.addr_space.is_some(),
-                            vruntime: d.vruntime,
+                            vruntime: d.sched_vruntime(),
                         },
                         true,
                     )
@@ -7554,9 +7573,7 @@ pub fn poll_one_round() -> usize {
         // Advance this CPU's EEVDF virtual-time floor to the dispatched task's
         // vruntime (monotone), then publish its scheduling snapshot so a later
         // wake-preemption check can read it. See VFLOOR / CURRENT_SCHED.
-        slot.vruntime = slot
-            .vruntime
-            .wrapping_add(slot.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel));
+        slot.fold_direct_runtime();
         bump_vfloor(cpu, slot.vruntime);
         publish_current_sched(cpu, &slot);
         let waker = make_waker(slot.awake.clone());
@@ -8174,9 +8191,7 @@ pub fn run_until_empty() {
             // Advance this CPU's EEVDF virtual-time floor to the dispatched
             // task's vruntime (monotone), then publish its scheduling snapshot
             // for a later wake-preemption check. See VFLOOR / CURRENT_SCHED.
-            slot.vruntime = slot
-                .vruntime
-                .wrapping_add(slot.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel));
+            slot.fold_direct_runtime();
             bump_vfloor(cpu, slot.vruntime);
             publish_current_sched(cpu, &slot);
 

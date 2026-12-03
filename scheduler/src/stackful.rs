@@ -1834,6 +1834,7 @@ unsafe fn try_direct_handoff(
 
         let root_sched = crate::current_sched_snapshot(cpu);
         crate::publish_sched_snapshot(cpu, target.sched);
+        crate::bump_vfloor(cpu, target.sched.vruntime);
 
         // SAFETY: source is the uniquely running task whose continuation this
         // switch saves; no executor can access its off-queue slot concurrently.
@@ -1924,8 +1925,16 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     unsafe {
         (*target)
             .direct_runtime_cycles
-            .fetch_add(ran, Ordering::Relaxed)
+            .fetch_add(ran, Ordering::AcqRel)
     };
+    // The root resumes the same slice. Exclude the cycles just charged to
+    // the target from the elapsed time that preemption checks will see.
+    let root_started = root_ref.tsc_started.load(Ordering::Acquire);
+    if root_started != 0 {
+        root_ref
+            .tsc_started
+            .store(root_started.wrapping_add(ran), Ordering::Release);
+    }
     // The target just executed even though its slot stayed resident in READY;
     // publish the same cache-hot timestamp an ordinary poll return records.
     // SAFETY: `target` is the strong Arc-backed WakeCell published for the
@@ -2329,9 +2338,16 @@ fn this_cpu() -> usize {
 /// instead of eight.
 #[inline]
 fn stamp_slice_start(task: &KernelTask, cpu: usize) {
-    task.wake_preempt_at.store(0, Ordering::Release);
     let now = narf_time::now_cycles();
-    task.tsc_started.store(now, Ordering::Release);
+    stamp_slice_start_at(task, cpu, now, now);
+}
+
+/// A direct return continues the root's adjusted slice, while dispatch and
+/// wake-delay accounting still use the actual time of this resume.
+#[inline]
+fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u64) {
+    task.wake_preempt_at.store(0, Ordering::Release);
+    task.tsc_started.store(slice_start, Ordering::Release);
     // Count the dispatch in the task's own accounting (Linux
     // `sched_info.pcount`, `/proc/<pid>/schedstat`'s third field). The
     // aggregate per-CPU counter is healthy, but the per-task count used to
@@ -2398,7 +2414,7 @@ fn stamp_slice_start(task: &KernelTask, cpu: usize) {
         control.last_cpu.store(cpu as u32, Ordering::Release);
     }
     #[cfg(feature = "hrtick")]
-    crate::hrtick::arm(cpu, now, task.slice_cycles.load(Ordering::Acquire));
+    crate::hrtick::arm(cpu, slice_start, task.slice_cycles.load(Ordering::Acquire));
 }
 
 /// Attribute only this continuation's execution. Direct handoffs and nested
@@ -4808,7 +4824,15 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
     // SAFETY: still our live task.
     unsafe {
         CURRENT_STACKFUL_TASK.inner[cpu].store(p, Ordering::Release);
-        stamp_slice_start(&*p, cpu);
+        let task = &*p;
+        let now = narf_time::now_cycles();
+        let slice_start =
+            if direct && DIRECT_HANDOFF[cpu].returned_root.load(Ordering::Acquire) == p {
+                task.tsc_started.load(Ordering::Acquire)
+            } else {
+                now
+            };
+        stamp_slice_start_at(task, cpu, now, slice_start);
         if masked_trap_park {
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
@@ -10188,7 +10212,7 @@ pub mod tests {
             let _ = FAILURE.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
         }
 
-        fn current_direct_identity() -> Option<(u64, Waker)> {
+        fn current_direct_identity() -> Option<(u64, Waker, u64)> {
             let p = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
             if p.is_null() {
                 return None;
@@ -10198,7 +10222,7 @@ pub mod tests {
             let cell = task.wake_cell.lock().clone()?;
             cell.direct_eligible.store(true, Ordering::Release);
             let waker = task.current_waker.lock().clone()?;
-            Some((cell.task, waker))
+            Some((cell.task, waker, task.tsc_started.load(Ordering::Acquire)))
         }
 
         struct Target {
@@ -10321,7 +10345,7 @@ pub mod tests {
         crate::spawn_user(
             crate::alloc_task_id(),
             async move {
-                let Some((root_task, root_waker)) = current_direct_identity() else {
+                let Some((root_task, root_waker, slice_start)) = current_direct_identity() else {
                     fail(9);
                     return;
                 };
@@ -10347,6 +10371,8 @@ pub mod tests {
                     fail(12);
                     return;
                 };
+                let target_cell = crate::scheduler_wake_cell(&wake).expect("target wake cell");
+                let before = target_cell.direct_runtime_cycles.load(Ordering::Acquire);
                 PHASE.store(2, Ordering::Release);
                 crate::wake_urgent_task(&wake, target.raw());
                 if !cooperative_yield() {
@@ -10371,6 +10397,16 @@ pub mod tests {
                     || DIRECT_HANDOFF[cpu].returned_root.load(Ordering::Acquire) != root
                 {
                     fail(16);
+                } else {
+                    let charged = target_cell
+                        .direct_runtime_cycles
+                        .load(Ordering::Acquire)
+                        .wrapping_sub(before);
+                    // SAFETY: CURRENT names this running root continuation.
+                    let resumed_start = unsafe { (*root).tsc_started.load(Ordering::Acquire) };
+                    if charged == 0 || resumed_start.wrapping_sub(slice_start) != charged {
+                        fail(31);
+                    }
                 }
                 let returns = DIRECT_HANDOFF[cpu].returns.load(Ordering::Acquire);
                 if returns != 1 {
@@ -10456,6 +10492,7 @@ pub mod tests {
             28 => return TestResult::Fail("second target-to-root transfer lost root FPU state"),
             29 => return TestResult::Fail("direct-root return count did not advance twice"),
             30 => return TestResult::Fail("second executor resume lost target FPU state"),
+            31 => return TestResult::Fail("direct target runtime also counted against root slice"),
             _ => return TestResult::Fail("unexpected direct-transfer smoke failure"),
         }
         if PHASE.load(Ordering::Acquire) != 7 {

@@ -176,7 +176,7 @@ impl TaskMeta {
             runnable: slot.awake.executor_runnable(),
             affinity: slot.spec.affinity,
             addr_space: slot.addr_space.is_some(),
-            vruntime: slot.vruntime,
+            vruntime: slot.sched_vruntime(),
         }
     }
 }
@@ -451,7 +451,7 @@ impl<'a> RunQueue<'a> {
             eligibility: crate::user_policy::budget_view(slot, now).eligibility,
             runnable: slot.awake.executor_runnable(),
             addr_space: slot.addr_space.is_some(),
-            vruntime: slot.vruntime,
+            vruntime: slot.sched_vruntime(),
         })
     }
 
