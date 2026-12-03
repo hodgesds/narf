@@ -708,16 +708,33 @@ registration restores the retired entry's ifindex, admin state, addresses,
 MTU, namespace and counters, as an in-place same-name re-registration does,
 so the interface keeps its `wlan%d` name and ifindex across generations.
 
-### 3.1a Receive-only monitor link representation
+### 3.1a Monitor link representation
 
 `iface::LinkLayer` defaults to `Ethernet`; `Ieee80211Radiotap` is a separate
-receive-only representation (`ARPHRD_IEEE80211_RADIOTAP = 803` in rtnetlink
+monitor representation (`ARPHRD_IEEE80211_RADIOTAP = 803` in rtnetlink
 and packet socket metadata). `set_link_layer(name, kind)` requires the caller
 to hold live interface-control authority and accepts a change only while the
 interface is administratively down with no carrier. It invalidates existing
-bound packet hooks. All monitor transmit entry points return an error;
-primary/FIB egress selection excludes monitor devices. Ordinary Ethernet
-registrations and link transitions retain their existing behavior.
+bound packet hooks. Primary/FIB egress selection excludes monitor devices.
+Ordinary Ethernet registrations and link transitions retain their existing
+behavior.
+
+Monitor transmit is radiotap injection only (mac80211
+`ieee80211_monitor_start_xmit`). Every snapshot transmit entry point
+(`xmit*`, `xmit_frame*`, `xmit_direct*`, packet sockets) on a radiotap
+device goes to `iface::monitor` instead of the Ethernet driver hook: the
+frame needs a version-0 radiotap header whose length fits the frame
+(`ieee80211_validate_radiotap_len`), the outgoing packet taps
+(`dev_queue_xmit_nit`, network offset 0, skipped for `PACKET_QDISC_BYPASS`)
+see it, then the hook a retained driver bound with
+`enable_monitor_tx(token, cookie, send: MonitorTxFn)` receives the whole
+radiotap+MPDU buffer. The hook belongs to that token's capture generation:
+it is accepted only while the generation is current with carrier, and any
+retirement (DOWN, mode, MAC, namespace, rebind, `end_monitor_rx`) leaves a
+later generation without one. Without a current hook, and for a frame with
+transmit timing, the transmit fails (`NET_XMIT_DROP`). No lock is held
+across the hook. The driver parses the radiotap fields and applies its own
+emission and regulatory policy; the hook grants no RF authority.
 
 A retained native driver calls `begin_monitor_rx(expected_snapshot)` only after its
 sniffer/channel receipts. This returns an opaque `MonitorRxToken` containing
@@ -2061,8 +2078,9 @@ current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,
 receivers obtain the complete radiotap plus MPDU; no Ethernet source address,
 VLAN or protocol dissection is invented (`sll_halen = 0`). ETH_P_ALL and
 ETH_P_802_2 hooks receive it, with normal socket filters, queue bounds,
-readiness and namespace matching. The ordinary Ethernet tap refuses monitor
-devices. Injection is unsupported.
+readiness and namespace matching. The ordinary Ethernet receive tap refuses
+monitor devices. Injected radiotap frames reach the outgoing taps with
+`PACKET_OUTGOING` and network offset zero (§3.1a).
 
 `cbpf::Program::from_bytes` is `bpf_check_classic` + `check_load_and_stores`
 (`None` = `EINVAL`); `cbpf::run(prog, skb)` interprets the program with the

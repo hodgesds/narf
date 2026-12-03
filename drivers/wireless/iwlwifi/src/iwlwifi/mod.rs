@@ -49,7 +49,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub mod aggregation;
-#[cfg(feature = "builtin")]
 mod ap_gen2_wire;
 #[cfg(feature = "builtin")]
 mod ap_host;
@@ -89,20 +88,37 @@ pub use bootstrap::{provision, provision_state, ProvisionState};
 pub use mvm_boot::PowerRequest as Gen2TransmitPowerRequest;
 mod gen2_smem;
 pub use gen2_smem::SharedMemory as Gen2SharedMemory;
+mod bios;
+#[cfg(feature = "module")]
+#[path = "../../../../../modules/src/kabi_pci_firmware_abi.rs"]
+mod bios_abi;
+mod bios_cmd;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bz_fixture;
 mod bz_profile;
+mod coex;
 pub mod connection;
 mod context_v1;
+mod csa;
 pub mod csum;
 pub mod data_queue;
+mod debug_ini;
 #[cfg(feature = "builtin")]
 pub mod device;
+pub mod external_sme;
 pub mod firmware_api;
 mod firmware_identity;
 #[cfg(any(test, feature = "kernel-test"))]
 mod firmware_parser_tests;
 pub mod frame_api;
+#[cfg(feature = "builtin")]
+mod ftm_initiator;
+#[cfg(feature = "builtin")]
+mod ftm_responder;
+#[cfg(feature = "builtin")]
+mod fw_coredump;
+mod fw_dump;
+mod fw_ini_dump;
 pub mod fw_loader;
 mod gen2_prepare;
 mod gen2_profile;
@@ -112,16 +128,32 @@ mod gen3_profile;
 mod gen3_wire;
 pub mod handshake;
 pub mod ht_vht;
+#[cfg(feature = "builtin")]
+mod ibss_session;
 pub mod iwl_msix;
+mod low_latency;
 pub mod mac_ctx;
+/// CSME link sharing glue (Linux mvm's `iwl_mvm_mei_*`).
+#[cfg(feature = "builtin")]
+mod mei;
+mod mld_d3;
+mod mld_net_detect_d3;
 #[cfg(feature = "builtin")]
 mod mld_platform;
+#[cfg(feature = "module")]
+#[path = "module/bios_platform.rs"]
+mod mld_platform;
 mod mld_policy;
-#[cfg(feature = "builtin")]
 mod mld_power;
 mod mld_regulatory;
 mod mld_start;
 pub mod mlme;
+mod monitor_inject;
+#[cfg(feature = "builtin")]
+mod monitor_mu;
+mod monitor_rx;
+mod monitor_session;
+mod monitor_wire;
 mod mvm_boot;
 mod mvm_d3;
 #[cfg(feature = "builtin")]
@@ -149,6 +181,9 @@ mod p2p_owner;
 mod p2p_wire;
 pub mod pnvm;
 mod progress;
+mod ps;
+#[cfg(feature = "builtin")]
+mod ptp;
 pub mod qos;
 pub mod rates;
 mod reg_source;
@@ -163,21 +198,35 @@ mod sc_emlsr;
 mod sc_he;
 mod sc_mlo;
 mod sc_mlo_assoc;
+mod smps;
+mod twt;
 pub use sc_mlo_assoc::MldLinkCandidate;
+#[cfg(feature = "builtin")]
+mod led;
+#[cfg(feature = "builtin")]
+mod mlo_requests;
+mod sc_ml_reconf;
 mod sc_security;
 mod sc_ttlm_neg;
 mod sc_tx_amsdu;
 pub mod scan_api;
+mod scan_features;
 mod scheduled_epoch;
-#[cfg(feature = "builtin")]
+mod scheduled_start;
 mod scheduled_wire;
 pub mod security;
+mod six_ghz_grade;
 mod six_ghz_power;
 mod six_ghz_scan;
 mod six_ghz_span;
 mod six_ghz_station;
 pub mod sta;
 pub mod station_api;
+mod station_frames;
+mod station_stats;
+mod tdls;
+mod thermal;
+mod time_sync;
 pub mod transport;
 pub mod tx;
 pub mod tx_gen2;
@@ -1644,6 +1693,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// name is still recorded via `record_bound("iwlwifi", ...)`).
 #[cfg(feature = "builtin")]
 pub fn register() {
+    // Linux loads iwlmei as iwlwifi's dependency: its MEI client driver
+    // binds when the HECI interface carries the WLAN client.
+    narf_drivers_wireless_iwlmei::init();
     for &(did, name) in PCI_DIDS.iter() {
         narf_bus::register_pci_driver(narf_bus::PciMatch {
             name,

@@ -333,19 +333,36 @@ pub fn parse_gtk_kde(kde_data: &[u8]) -> Option<GtkKde> {
 /// KDE type = IGTK (802.11w Integrity Group Temporal Key).
 const KDE_TYPE_IGTK: u8 = 9;
 
-/// Parsed IGTK KDE: key_id + IPN + 16-byte IGTK (BIP-CMAC-128).
-#[derive(Clone, Debug)]
+/// Parsed IGTK KDE: key_id + IPN + IGTK (16 octets for BIP-CMAC-128 and
+/// BIP-GMAC-128, 32 for BIP-GMAC-256 / BIP-CMAC-256).
+#[derive(Clone)]
 pub struct IgtkKde {
     /// IGTK key index (4 or 5 for 802.11w).
     pub key_id: u16,
-    /// IGTK material (16 bytes for BIP-CMAC-128).
-    pub igtk: [u8; 16],
+    /// IGTK material, the KDE's remaining octets; the caller checks it
+    /// against the negotiated group management cipher's key length.
+    pub igtk: Vec<u8>,
     /// IGTK packet number (IPN) the receiver's BIP replay floor starts at.
     pub ipn: u64,
 }
 
+impl core::fmt::Debug for IgtkKde {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IgtkKde")
+            .field("key_id", &self.key_id)
+            .field("len", &self.igtk.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for IgtkKde {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.igtk);
+    }
+}
+
 /// Parse the IGTK KDE (§12.7.2, Figure 12-43) from a plaintext KDE
-/// stream: `DD len 00:0F:AC:09 | KeyID(2 LE) | IPN(6) | IGTK(16)`.
+/// stream: `DD len 00:0F:AC:09 | KeyID(2 LE) | IPN(6) | IGTK(16 or 32)`.
 /// Present in M3 only when management-frame protection is negotiated.
 pub fn parse_igtk_kde(kde_data: &[u8]) -> Option<IgtkKde> {
     let mut pos = 0usize;
@@ -357,11 +374,14 @@ pub fn parse_igtk_kde(kde_data: &[u8]) -> Option<IgtkKde> {
             break;
         }
         let data = &kde_data[pos..pos + len];
-        // OUI(3) | type(1) | KeyID(2) | IPN(6) | IGTK(16) = 28 bytes.
-        if tag == KDE_DDH && len >= 28 && data[0..3] == RSN_OUI && data[3] == KDE_TYPE_IGTK {
+        // OUI(3) | type(1) | KeyID(2) | IPN(6) | IGTK(16 or 32).
+        if tag == KDE_DDH
+            && matches!(len, 28 | 44)
+            && data[0..3] == RSN_OUI
+            && data[3] == KDE_TYPE_IGTK
+        {
             let key_id = u16::from_le_bytes([data[4], data[5]]);
-            let mut igtk = [0u8; 16];
-            igtk.copy_from_slice(&data[12..28]);
+            let igtk = data[12..].to_vec();
             // IPN is little-endian like the BIP MMIE (IEEE 802.11-2020 12.7.2).
             let mut ipn = [0u8; 8];
             ipn[..6].copy_from_slice(&data[6..12]);
@@ -691,6 +711,24 @@ pub mod tests {
             Some(parsed)
                 if parsed.key_id == 4 && parsed.igtk == igtk && parsed.ipn == 0x0605_0403_0201 => {}
             _ => return TestResult::Fail("IGTK KDE not parsed correctly"),
+        }
+        // BIP-GMAC-256 / BIP-CMAC-256: DD 2C with a 32-octet IGTK; any
+        // other length is no IGTK KDE.
+        let mut wide = alloc::vec![0xDD, 0x2C, 0x00, 0x0F, 0xAC, 0x09, 0x05, 0x00];
+        wide.extend_from_slice(&[9, 0, 0, 0, 0, 0]);
+        wide.extend((0u8..32).map(|i| i ^ 0x5a));
+        match parse_igtk_kde(&wide) {
+            Some(parsed)
+                if parsed.key_id == 5
+                    && parsed.ipn == 9
+                    && parsed.igtk.iter().copied().eq((0u8..32).map(|i| i ^ 0x5a)) => {}
+            _ => return TestResult::Fail("32-octet IGTK KDE not parsed"),
+        }
+        let mut odd = kde.clone();
+        odd[1] = 0x1D;
+        odd.push(0);
+        if parse_igtk_kde(&odd).is_some() {
+            return TestResult::Fail("IGTK KDE with a 17-octet key accepted");
         }
         // A GTK-only key-data stream yields no IGTK.
         if parse_igtk_kde(&[0xDD, 0x06, 0x00, 0x0F, 0xAC, 0x01, 0x00, 0x00]).is_some() {

@@ -49,6 +49,33 @@ fn smoke_mvm_d3_admits_only_exact_api77_unified_versions() -> TestResult {
         if admitted.btm {
             return Err("BTM offload without capability 113");
         }
+        if admitted.nd_profiles != 11 {
+            return Err("profile count without SCAN_OFFLOAD_UPDATE_PROFILES v3");
+        }
+        let mut profiles = API77_D3.to_vec();
+        profiles.push([0x6e, 1, 3, 0]);
+        if D3Api::admit(&api(&flat(&profiles)))?.nd_profiles != 8 {
+            return Err("SCAN_OFFLOAD_UPDATE_PROFILES v3 profile count differs");
+        }
+        if !admitted.rekey {
+            return Err("WOWLAN_KEK_KCK_MATERIAL v4 not admitted for rekey offload");
+        }
+        // KEK/KCK is optional: another version or none leaves the WoWLAN
+        // surface admitted without GTK rekey offload.
+        for version in [None, Some(3u8), Some(5)] {
+            let mut rows = API77_D3.to_vec();
+            let row = rows.iter().position(|r| r[0] == 0xe4).unwrap();
+            match version {
+                None => {
+                    rows.remove(row);
+                }
+                Some(v) => rows[row][2] = v,
+            }
+            let bytes = flat(&rows);
+            if D3Api::admit(&api(&bytes))?.rekey {
+                return Err("unadmitted KEK/KCK version enabled rekey offload");
+            }
+        }
         let mut btm = api(&commands);
         btm.capabilities[3] = 1 << (113 - 96);
         if !D3Api::admit(&btm)?.btm {
@@ -111,9 +138,20 @@ fn pattern(len: usize, offset: u32) -> narf_wireless::WowlanPattern {
     }
 }
 
+const NO_REKEY: D3Api = D3Api {
+    btm: false,
+    rekey: false,
+    nd_profiles: 8,
+};
+const REKEY: D3Api = D3Api {
+    btm: false,
+    rekey: true,
+    nd_profiles: 8,
+};
+
 fn smoke_mvm_d3_wake_limits_and_configuration_v6_layout() -> TestResult {
     check(|| {
-        let support = support();
+        let support = support(&NO_REKEY);
         if !support.disconnect
             || !support.magic_packet
             || support.gtk_rekey
@@ -122,7 +160,8 @@ fn smoke_mvm_d3_wake_limits_and_configuration_v6_layout() -> TestResult {
             || support.min_pattern_len != 16
             || support.max_pattern_len != 128
             || support.max_packet_offset != 0
-            || support.net_detect_max_match_sets != 0
+            || support.net_detect_max_match_sets != 8
+            || !support.net_detect_random_mac
         {
             return Err("WoWLAN support differs from the admitted trigger set");
         }
@@ -132,26 +171,36 @@ fn smoke_mvm_d3_wake_limits_and_configuration_v6_layout() -> TestResult {
             patterns: vec![pattern(16, 0), pattern(128, 0)],
             ..WowlanConfig::default()
         };
-        let wake = Wake::from_config(&config)?;
+        let wake = Wake::from_config(&config, &NO_REKEY)?;
         for bad in [pattern(15, 0), pattern(129, 0), pattern(16, 1)] {
             config.patterns = vec![bad];
-            if Wake::from_config(&config).is_ok() {
+            if Wake::from_config(&config, &NO_REKEY).is_ok() {
                 return Err("pattern outside firmware limits admitted");
             }
         }
         config.patterns = (0..21).map(|_| pattern(16, 0)).collect();
-        if Wake::from_config(&config).is_ok() {
+        if Wake::from_config(&config, &NO_REKEY).is_ok() {
             return Err("21 patterns admitted");
         }
-        if Wake::from_config(&WowlanConfig::default()).is_ok() {
+        if Wake::from_config(&WowlanConfig::default(), &REKEY).is_ok() {
             return Err("empty trigger set admitted");
         }
         let rekey = WowlanConfig {
             gtk_rekey_failure: true,
             ..WowlanConfig::default()
         };
-        if Wake::from_config(&rekey).is_ok() {
+        if Wake::from_config(&rekey, &NO_REKEY).is_ok() {
             return Err("unadvertised GTK failure trigger admitted");
+        }
+        // With KEK/KCK v4: WIPHY_WOWLAN_SUPPORTS_GTK_REKEY | GTK_REKEY_FAILURE,
+        // and the failure trigger alone is a valid configuration.
+        let offload = super::support(&REKEY);
+        if !offload.gtk_rekey || !offload.gtk_rekey_failure {
+            return Err("KEK/KCK v4 did not advertise GTK rekey offload");
+        }
+        let failure = Wake::from_config(&rekey, &REKEY)?;
+        if failure.filter() != filter::GTK_REKEY_FAIL || failure.rekey.is_some() {
+            return Err("GTK rekey failure filter differs");
         }
         let station = Station {
             sta_id: 1,
@@ -227,14 +276,23 @@ fn smoke_mvm_d3_rsc_offload_and_d3_config_layouts() -> TestResult {
         if rsc_tsc_v5(1, &three).is_ok() || rsc_tsc_v5(1, &duplicate).is_ok() {
             return Err("invalid GTK set admitted");
         }
-        let offload = proto_offload_v4(1, &D3Api { btm: true });
+        let offload = proto_offload_v4(
+            1,
+            &D3Api {
+                btm: true,
+                rekey: false,
+                nd_profiles: 8,
+            },
+            [2; 6],
+            &HostAddresses::default(),
+        );
         if offload.len() != 428
             || offload[..8] != [1, 0, 0, 0, 0x10, 0, 0, 0]
             || offload[8..].iter().any(|&b| b != 0)
         {
             return Err("PROT_OFFLOAD_CONFIG v4 layout differs");
         }
-        if proto_offload_v4(1, &D3Api { btm: false })[4..8] != [0; 4] {
+        if proto_offload_v4(1, &NO_REKEY, [2; 6], &HostAddresses::default())[4..8] != [0; 4] {
             return Err("BTM enabled without capability");
         }
         if d3_config() != [0x80, 0x96, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
@@ -290,7 +348,7 @@ fn smoke_mvm_d3_info_v1_wake_packet_and_d3_end() -> TestResult {
         {
             return Err("WOWLAN_INFO v1 conversion differs");
         }
-        if !keeps_connection(&status) {
+        if !keeps_connection(&status, false) || status.igtk.is_some() {
             return Err("magic-packet wake dropped the connection");
         }
         for (reasons, rekeys) in [
@@ -299,9 +357,22 @@ fn smoke_mvm_d3_info_v1_wake_packet_and_d3_end() -> TestResult {
             (reason::UCODE_ERROR, 0),
             (0, 1),
         ] {
-            if keeps_connection(&parse_info_v1(&info(reasons, rekeys))?) {
+            if keeps_connection(&parse_info_v1(&info(reasons, rekeys))?, false) {
                 return Err("disconnect/error/rekey wake kept the connection");
             }
+        }
+        // A rekey keeps the association only when firmware had KEK/KCK; a
+        // GTK failure wake is reported as a disconnect but keeps it (Linux
+        // disconnection_reasons are missed beacon and deauth only).
+        let rekeyed = parse_info_v1(&info(reason::GTK_REKEY_FAILURE, 1))?;
+        if !keeps_connection(&rekeyed, true)
+            || keeps_connection(&parse_info_v1(&info(reason::DEAUTH, 1))?, true)
+        {
+            return Err("offloaded rekey keep decision differs");
+        }
+        let failure = super::report(&rekeyed, Vec::new());
+        if !failure.disconnect || !failure.gtk_rekey_failure {
+            return Err("GTK rekey failure wake report differs");
         }
         let mut packet = vec![0; 8];
         put32(&mut packet, 0, 4);
@@ -335,4 +406,238 @@ fn smoke_mvm_d3_info_v1_wake_packet_and_d3_end() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/wowlan",
     smoke_mvm_d3_info_v1_wake_packet_and_d3_end
+);
+
+fn smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts() -> TestResult {
+    check(|| {
+        // nl80211 material: big-endian replay counter, AKM suite 00-0f-ac:8.
+        let data = narf_wireless::GtkRekeyMaterial::new(
+            &[0x11; 32],
+            &[0x22; 24],
+            [0, 0, 0, 0, 0, 0, 1, 2],
+            Some(0x000f_ac08),
+        )
+        .ok_or("extended nl80211 material refused")?;
+        let mut material = RekeyMaterial::from_nl80211(&data).ok_or("material refused")?;
+        material.gtk_cipher = key_type_cipher(narf_wireless::rsn::CIPHER_GCMP_256);
+        material.igtk_cipher = key_type_cipher(narf_wireless::rsn::CIPHER_BIP_CMAC_128);
+        let bytes = kek_kck_material_v4(1, &material);
+        if bytes.len() != 96
+            || bytes[..4] != [1, 0, 0, 0]
+            || bytes[4..28] != [0x22; 24]
+            || bytes[28..36] != [0; 8]
+            || bytes[36..68] != [0x11; 32]
+            || bytes[68..72] != [24, 0, 32, 0]
+            || bytes[72..80] != 0x0102u64.to_le_bytes()
+            || bytes[80..84] != [8, 0, 0, 0]
+            || bytes[84..88] != [5, 0, 0, 0]
+            || bytes[88..92] != [2, 0, 0, 0]
+            || bytes[92..96] != [0; 4]
+        {
+            return Err("WOWLAN_KEK_KCK_MATERIAL v4 layout differs");
+        }
+        if alloc::format!("{material:?}").contains("17")
+            || RekeyMaterial::new(&[0; 20], &[0; 16], 0, 2).is_some()
+        {
+            return Err("rekey material printed or bad KCK admitted");
+        }
+        // igtk[0] of WOWLAN_INFO v1: key index 5, LE IPN.
+        let mut bytes = info(reason::MAGIC_PACKET, 1);
+        bytes[488..504].copy_from_slice(&[0x66; 16]);
+        bytes[520..526].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        bytes[526] = 16;
+        bytes[527] = 0x41;
+        let status = parse_info_v1(&bytes)?;
+        let igtk = status.igtk.as_ref().ok_or("reported IGTK missing")?;
+        if igtk.id != 5
+            || igtk.len != 16
+            || igtk.ipn != 0x0605_0403_0201
+            || igtk.key[..16] != [0x66; 16]
+        {
+            return Err("WOWLAN_INFO v1 IGTK conversion differs");
+        }
+        bytes[526] = 33;
+        if parse_info_v1(&bytes).is_ok() {
+            return Err("oversized reported IGTK admitted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts
+);
+
+fn smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout() -> TestResult {
+    check(|| {
+        const MAC: [u8; 6] = [2, 0, 0, 0, 0, 7];
+        let address = |last: [u8; 3]| {
+            let mut a = [0; 16];
+            a[..2].copy_from_slice(&[0xfe, 0x80]);
+            a[13..].copy_from_slice(&last);
+            a
+        };
+        let mut global = address([0xaa, 0xbb, 0xcc]);
+        global[..2].copy_from_slice(&[0x20, 0x01]);
+        let addresses = HostAddresses {
+            ipv4: Some([192, 168, 1, 5]),
+            ipv6: vec![
+                (address([0xaa, 0xbb, 0xcc]), false),
+                (address([1, 2, 3]), true),
+                (global, false),
+            ],
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &addresses);
+        let solicited = |last: [u8; 3]| {
+            let mut a = [0; 16];
+            a[..2].copy_from_slice(&[0xff, 0x02]);
+            a[11..13].copy_from_slice(&[1, 0xff]);
+            a[13..].copy_from_slice(&last);
+            a
+        };
+        // ARP | NS | IPV4_VALID | IPV6_VALID; host address big-endian.
+        if bytes.len() != 428
+            || bytes[..4] != [3, 0, 0, 0]
+            || bytes[4..8] != [0x0f, 0, 0, 0]
+            || bytes[8..12] != [0; 4]
+            || bytes[12..16] != [192, 168, 1, 5]
+            || bytes[16..22] != MAC
+            || bytes[24..28] != [2, 0, 0, 0]
+        {
+            return Err("PROT_OFFLOAD_CONFIG v4 ARP/common layout differs");
+        }
+        // Target 0 and 2 share one solicited-node group (config 0); the
+        // tentative target 1 keeps its (empty) slot, as Linux.
+        let ns = 28 + 12 * 20;
+        if bytes[28..44] != address([0xaa, 0xbb, 0xcc])
+            || bytes[44..48] != [0; 4]
+            || bytes[48..68] != [0; 20]
+            || bytes[68..84] != global
+            || bytes[84..88] != [0; 4]
+            || bytes[ns..ns + 16] != [0; 16]
+            || bytes[ns + 16..ns + 32] != solicited([0xaa, 0xbb, 0xcc])
+            || bytes[ns + 32..ns + 38] != MAC
+            || bytes[ns + 40..].iter().any(|&b| b != 0)
+        {
+            return Err("PROT_OFFLOAD_CONFIG v4 NS layout differs");
+        }
+        // Only tentative IPv6: neither IPV6_VALID nor NS.
+        let tentative = HostAddresses {
+            ipv4: None,
+            ipv6: vec![(address([1, 2, 3]), true)],
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &tentative);
+        if bytes[4..8] != [0; 4] || bytes[24..28] != [0; 4] || bytes[16..22] != [0; 6] {
+            return Err("tentative-only IPv6 enabled NS offload");
+        }
+        // Five distinct groups: only four NS configurations exist.
+        let many = HostAddresses {
+            ipv4: None,
+            ipv6: (0..5u8).map(|n| (address([n, n, n]), false)).collect(),
+        };
+        let bytes = proto_offload_v4(3, &NO_REKEY, MAC, &many);
+        if bytes[24..28] != [4, 0, 0, 0] || bytes[28 + 4 * 20..28 + 5 * 20] != [0; 20] {
+            return Err("NS configuration bound differs");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout
+);
+
+fn smoke_mvm_d3_net_detect_config_match_info_and_report() -> TestResult {
+    check(|| {
+        let detect = narf_wireless::NetDetectConfig {
+            probe_ssids: vec![],
+            frequencies_mhz: vec![],
+            probe_ies: vec![],
+            matches: vec![
+                narf_wireless::NetDetectMatch {
+                    ssid: b"first".to_vec(),
+                    rssi_threshold_dbm: None,
+                },
+                narf_wireless::NetDetectMatch {
+                    ssid: b"second".to_vec(),
+                    rssi_threshold_dbm: None,
+                },
+            ],
+            plans: vec![narf_wireless::NetDetectScanPlan {
+                interval_secs: 30,
+                iterations: None,
+            }],
+            delay_secs: 0,
+            random_mac: None,
+        };
+        let config = WowlanConfig {
+            net_detect: Some(detect.clone()),
+            ..WowlanConfig::default()
+        };
+        let wake = Wake::from_config(&config, &NO_REKEY)?;
+        if wake.net_detect.as_deref() != Some(&detect) {
+            return Err("net-detect configuration not retained");
+        }
+        let mut many = detect.clone();
+        many.matches = (0..9)
+            .map(|_| narf_wireless::NetDetectMatch {
+                ssid: b"x".to_vec(),
+                rssi_threshold_dbm: None,
+            })
+            .collect();
+        if Wake::from_config(
+            &WowlanConfig {
+                net_detect: Some(many),
+                ..WowlanConfig::default()
+            },
+            &NO_REKEY,
+        )
+        .is_ok()
+        {
+            return Err("more match sets than firmware profiles admitted");
+        }
+        // iwl_scan_offload_match_info: profile 0 matched on channels 0 and 2.
+        let mut info = vec![0; 24 + 8 * 18];
+        put32(&mut info, 0, 1);
+        info[24 + 11] = 0b101;
+        let parsed = parse_match_info(&info, 8)?;
+        if parsed.matched_profiles != 1 || parsed.channels[0][0] != 5 {
+            return Err("match info conversion differs");
+        }
+        if parse_match_info(&info[..24 + 7 * 18], 8).is_ok() {
+            return Err("short match info admitted");
+        }
+        let idle = parse_info_v1(&vec![0; INFO_V1_LEN])?;
+        // Profile 0 is the last match set (the request inverted them).
+        let report = report_net_detect(&idle, Some(&parsed), &detect.matches, &[2412, 2437, 2462]);
+        if report.non_wireless
+            || report.net_detect != Some(vec![(b"second".to_vec(), vec![2412, 2462])])
+        {
+            return Err("net-detect wake report differs");
+        }
+        // Too few scan channels: the SSID without frequencies.
+        let short = report_net_detect(&idle, Some(&parsed), &detect.matches, &[2412]);
+        if short.net_detect != Some(vec![(b"second".to_vec(), vec![])]) {
+            return Err("net-detect channel bound differs");
+        }
+        if !report_net_detect(&idle, None, &detect.matches, &[2412]).non_wireless {
+            return Err("missing match info not a non-wireless wake");
+        }
+        let mut rfkill = vec![0; INFO_V1_LEN];
+        put32(&mut rfkill, 596, reason::RFKILL_DEASSERTED);
+        let rfkill = report_net_detect(
+            &parse_info_v1(&rfkill)?,
+            Some(&parsed),
+            &detect.matches,
+            &[2412],
+        );
+        if !rfkill.rfkill_release || rfkill.non_wireless || rfkill.net_detect.is_some() {
+            return Err("RF-kill net-detect wake report differs");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/wowlan",
+    smoke_mvm_d3_net_detect_config_match_info_and_report
 );

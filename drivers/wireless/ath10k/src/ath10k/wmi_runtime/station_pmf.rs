@@ -70,6 +70,8 @@ pub(super) fn options(security: SecurityMode, ies: &[u8]) -> Result<JoinOptions,
     Ok(match security {
         SecurityMode::Open => JoinOptions::default(),
         SecurityMode::Wpa3Sae { .. } => JoinOptions::default().with_akms(AkmSet::ALL),
+        // This owner runs its own supplicant; no external-RSNA plan.
+        SecurityMode::External { .. } => return Err(Error::Unsupported),
         SecurityMode::Wpa2Psk => match ap_rsn_capabilities(ies)? {
             Some(caps) if caps & narf_wireless::rsn::RSN_CAP_MFP_CAPABLE != 0 => {
                 JoinOptions::default()

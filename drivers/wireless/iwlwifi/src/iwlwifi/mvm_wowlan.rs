@@ -27,6 +27,12 @@ pub(in crate::iwlwifi) struct Resumed {
     /// The association and every restored counter remain valid. False
     /// requires the full firmware restart and a disconnected station.
     pub keep: bool,
+    /// Firmware completed GTK rekeys that the host adopted: the replay
+    /// counter `ieee80211_gtk_rekey_notify` reports to userspace.
+    pub rekey_replay: Option<u64>,
+    /// Net-detect: the station was idle, so no port reopens and `keep`
+    /// only means no restart is needed.
+    pub idle: bool,
 }
 
 impl Owner {
@@ -39,8 +45,10 @@ impl Owner {
 
     /// `wiphy->wowlan` registration: the exact D3 surface plus the 22000
     /// D3 transport this driver implements.
-    pub(in crate::iwlwifi) fn wowlan_capable(&self) -> bool {
-        self.hardware.d3_transport_supported() && self.wowlan_api().is_ok()
+    pub(in crate::iwlwifi) fn wowlan_capable(&self) -> Option<D3Api> {
+        self.wowlan_api()
+            .ok()
+            .filter(|_| self.hardware.d3_transport_supported())
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -142,6 +150,18 @@ impl Owner {
                 .command(0, d3::WOWLAN_TSC_RSC_PARAM, &rsc)
                 .await?;
         }
+        // "configure rekey data only if offloaded rekey is supported".
+        self.security.take_d3_rekey();
+        if let Some(material) = api
+            .rekey
+            .then(|| self.wowlan_rekey_command(wake.rekey.as_deref(), station.sta_id))
+            .flatten()
+        {
+            self.hardware
+                .command(0, d3::WOWLAN_KEK_KCK_MATERIAL, &material[..])
+                .await?;
+            self.set_wowlan_rekey_offloaded();
+        }
         self.hardware
             .command(
                 0,
@@ -158,24 +178,52 @@ impl Owner {
             .command(
                 0,
                 d3::PROT_OFFLOAD_CONFIG_CMD,
-                &d3::proto_offload_v4(station.sta_id, &api),
+                &d3::proto_offload_v4(
+                    station.sta_id,
+                    &api,
+                    self.mac.ok_or("MVM WoWLAN station address absent")?,
+                    &wake.addresses,
+                ),
             )
             .await?;
         // "must be last -- this switches firmware state"
         self.hardware
             .command(0, d3::D3_CONFIG_CMD, &d3::d3_config())
             .await?;
-        self.hardware.d3_suspend()
+        crate::future_heap::build(|| self.hardware.d3_suspend()).await
     }
 
     /// `__iwl_mvm_resume` (notification-based, unified image, 22000 with
     /// `D0I3_END_FIRST`). An `Err` means the transport did not come back and
     /// no report exists; the caller restarts exactly like `Ok(keep: false)`.
     pub(in crate::iwlwifi) async fn wowlan_resume(&mut self) -> Result<Resumed, &'static str> {
+        let (status, packet, reset) = self.wowlan_notifications().await?;
+        let report = d3::report(&status, packet);
+        let offloaded = self.security.take_d3_rekey();
+        let rekeyed = offloaded && status.gtk_rekeys != 0;
+        let keep = !reset
+            && d3::keeps_connection(&status, offloaded)
+            && status.station_id == super::data::STATION
+            && self.wowlan_restore(&status).is_ok()
+            && (!rekeyed || self.wowlan_adopt_rekeys(&status).is_ok());
+        Ok(Resumed {
+            report,
+            keep,
+            rekey_replay: (keep && rekeyed).then_some(status.replay_counter),
+            idle: false,
+        })
+    }
+
+    /// `iwl_mvm_resume_firmware` + `iwl_mvm_d3_notif_wait`: the converted
+    /// WOWLAN_INFO, the wake packet (when a packet reason is set) and the
+    /// D3_END reset flag, all within `IWL_MVM_D3_NOTIF_TIMEOUT`.
+    pub(in crate::iwlwifi) async fn wowlan_notifications(
+        &mut self,
+    ) -> Result<(d3::WakeStatus, Vec<u8>, bool), &'static str> {
         if !self.hardware.is_in_d3() {
             return Err("MVM WoWLAN resume without D3");
         }
-        self.hardware.d3_resume().await?;
+        crate::future_heap::build(|| self.hardware.d3_resume()).await?;
         // `iwl_mvm_resume_firmware`: 22000 with D0I3_END_FIRST triggers the
         // resume flow with D0I3_END_CMD before the D3 notifications.
         self.hardware.command(0, d3::D0I3_END_CMD, &[]).await?;
@@ -209,13 +257,7 @@ impl Owner {
             .hardware
             .wait_notification(d3::PROT_OFFLOAD_GROUP, d3::D3_END_NOTIFICATION, remaining())
             .await?;
-        let reset = d3::parse_d3_end(&end.payload)?;
-        let report = d3::report(&status, packet);
-        let keep = !reset
-            && d3::keeps_connection(&status)
-            && status.station_id == super::data::STATION
-            && self.wowlan_restore(&status).is_ok();
-        Ok(Resumed { report, keep })
+        Ok((status, packet, d3::parse_d3_end(&end.payload)?))
     }
 
     /// `iwl_mvm_query_wakeup_reasons` + `iwl_mvm_d3_update_keys`: replay

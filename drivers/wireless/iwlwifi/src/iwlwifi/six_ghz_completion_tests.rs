@@ -43,6 +43,7 @@ fn smoke_iwl_six_ghz_active_rnr_psc_native_tables_and_capability_namespaces() ->
             tpc: true,
             fixed: true,
             extra_ies: &[221, 3, 1, 2, 3],
+            min_content: false,
         };
         for version in 14..=18 {
             let bytes = six_ghz_scan::request(version, 0, &channels, OWN, &request)?;

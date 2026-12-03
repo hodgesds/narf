@@ -1,7 +1,7 @@
 //! Native API77 netdev and driver-retained station/control work. External
 //! waiters never own the hardware future or its logical/DMA cancellation.
 use super::{
-    mvm_boot::{LegacyReceive, Owner, Phase},
+    mvm_boot::{LegacyReceive, Owner, Phase, TxPowerSource},
     mvm_publication::{Publication, Source},
     progress::{self, Work},
     runtime::Hardware,
@@ -30,9 +30,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 type Policy = Arc<dyn Fn() -> Result<RegulatoryDomain, &'static str> + Send + Sync>;
 type Nonce = Arc<dyn Fn() -> Result<[u8; 32], &'static str> + Send + Sync>;
-type Power = Arc<dyn Fn(&mut Owner) -> Result<(Asset, [u8; 32]), &'static str> + Send + Sync>;
+type Power = Arc<dyn Fn(&mut Owner) -> Result<TxPowerSource, &'static str> + Send + Sync>;
 type ScanPower =
-    Arc<dyn Fn(&mut Owner, &[u8]) -> Result<(Asset, [u8; 32]), &'static str> + Send + Sync>;
+    Arc<dyn Fn(&mut Owner, &[u8]) -> Result<TxPowerSource, &'static str> + Send + Sync>;
 type ApPower =
     Arc<dyn Fn(&super::Gen2TransmitPowerRequest) -> Result<Asset, &'static str> + Send + Sync>;
 #[derive(Clone)]
@@ -44,11 +44,19 @@ struct Environment {
     scan_power: ScanPower,
     ap_power: ApPower,
     p2p_power: ApPower,
+    /// Whether AP/GO/P2P roles load a signed program through `ap_power` /
+    /// `p2p_power` (§3.11). Production: the `signed-tx-qualification`
+    /// crate feature; otherwise Linux power and those loaders are unused.
+    signed_power: bool,
     ap_policy: super::mld_policy::Source,
 }
 impl Environment {
     fn native() -> Self {
+        if !TxPowerSource::REQUIRED {
+            return Self::linux();
+        }
         Self {
+            signed_power: true,
             observation_clock: Arc::new(narf_time::now_cycles),
             policy: Arc::new(|| {
                 narf_wireless::reg::db::get_domain().ok_or("MVM authenticated policy unavailable")
@@ -76,7 +84,7 @@ impl Environment {
                     .ok_or("MVM active-scan power loader authority unavailable")?;
                 let source = crate::firmware_asset::load(&authority, &request.name, 64, true)
                     .map_err(|_| "MVM signed active-scan power source unavailable")?;
-                Ok((source, request.binding))
+                Ok(TxPowerSource::Signed(source, request.binding))
             }),
             power: Arc::new(|owner| {
                 let authority = narf_firmware::trusted_loader_authority()
@@ -89,7 +97,7 @@ impl Environment {
                     match crate::firmware_asset::load(&authority, &request.name, 64, true) {
                         Ok(source) => {
                             owner.select_feature_power(&source, request.binding, bits)?;
-                            return Ok((source, request.binding));
+                            return Ok(TxPowerSource::Signed(source, request.binding));
                         }
                         // An absent optional program keeps the narrower
                         // BE-only program; an invalid one never downgrades.
@@ -103,7 +111,7 @@ impl Environment {
                     match crate::firmware_asset::load(&authority, &request.name, 64, true) {
                         Ok(source) => {
                             owner.select_nested_power(&source, request.binding)?;
-                            return Ok((source, request.binding));
+                            return Ok(TxPowerSource::Signed(source, request.binding));
                         }
                         // Only an absent optional program retains tag3. A bad,
                         // unsigned or revoked tag4 cannot silently downgrade.
@@ -114,7 +122,29 @@ impl Environment {
                 let request = owner.station_power_request()?;
                 let source = crate::firmware_asset::load(&authority, &request.name, 64, true)
                     .map_err(|_| "MVM signed platform power source unavailable")?;
-                Ok((source, request.binding))
+                Ok(TxPowerSource::Signed(source, request.binding))
+            }),
+        }
+    }
+    /// Linux mvm power (the default): firmware/NVM calibration and the BIOS
+    /// tables from boot bound the radio; a station takes the widest offered
+    /// feature set as mac80211 would, and no signed program is loaded.
+    fn linux() -> Self {
+        let unused: ApPower = Arc::new(|_| Err("MVM signed role power is not configured"));
+        Self {
+            signed_power: false,
+            observation_clock: Arc::new(narf_time::now_cycles),
+            policy: Arc::new(|| {
+                narf_wireless::reg::db::get_domain().ok_or("MVM authenticated policy unavailable")
+            }),
+            nonce: Arc::new(super::security::fresh_nonce),
+            ap_policy: super::mld_policy::Source::native(),
+            ap_power: unused.clone(),
+            p2p_power: unused,
+            scan_power: Arc::new(|_, _| Ok(TxPowerSource::Linux)),
+            power: Arc::new(|owner| {
+                owner.select_linux_features();
+                Ok(TxPowerSource::Linux)
             }),
         }
     }
@@ -126,9 +156,14 @@ struct State {
     pending: Option<Frame>,
     scan_time: Option<u64>,
     scheduled: Option<scheduled::Control>,
+    /// The net-detect scan firmware runs in D3 (mvm_d3_device.rs).
+    d3_scan: Option<Box<super::mvm_boot::scheduled::Scheduled>>,
     ap: Option<Box<super::ap_session::Session>>,
     ap_probes: alloc::collections::VecDeque<Vec<u8>>,
     ap_pending: Option<super::progress::PendingTx<Frame>>,
+    monitor: Option<Box<super::monitor_session::Session>>,
+    /// The IBSS owner (mvm_ibss_device.rs).
+    ibss: Option<Box<super::ibss_session::Session>>,
 }
 enum Operation {
     StartScheduled(Box<scheduled::Start>),
@@ -144,9 +179,26 @@ enum Operation {
     Suspend,
     /// Associated WoWLAN entry into D3 (`__iwl_mvm_suspend`).
     WowlanSuspend(super::mvm_d3::Wake),
+    /// Unassociated WoWLAN net-detect entry into D3 (mvm_d3_device.rs).
+    NetDetectSuspend(Box<d3_device::NetDetect>),
     /// D3 exit and wake-reason query (`__iwl_mvm_resume`).
     WowlanResume,
     QuerySharedMemory,
+    /// Runtime thermal commands: cooling-state cTDP, host TX backoff.
+    Thermal,
+    /// `iwl_mvm_ftm_start` / `iwl_mvm_ftm_abort` (mvm_ftm_device.rs).
+    Ftm(Box<narf_wireless::pmsr::Request>),
+    FtmAbort([u8; 4]),
+    /// Userspace MLME (mvm_mlme_device.rs): one AUTHENTICATE, one
+    /// ASSOCIATE, and the release of the authentication state (with the
+    /// reason of a Deauthentication to send first).
+    MlmeAuth(Box<mlme::Auth>),
+    MlmeAssoc(Box<mlme::Assoc>),
+    MlmeRelease(Option<u16>),
+    /// `ieee80211_mgmt_tx` (mvm_station_frames_device.rs).
+    Frame(Arc<narf_wireless::MgmtTxRequest>),
+    /// `iwl_mvm_time_sync_config` (mvm_time_sync_device.rs).
+    TimeSync(super::time_sync::Config),
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -158,10 +210,19 @@ struct Join {
 }
 enum Outcome {
     Scan(Vec<BssInfo>),
-    Joined([u8; 6]),
+    /// The port opens; a userspace ASSOCIATE carries its response frame.
+    Joined([u8; 6], Option<Vec<u8>>),
+    Mlme(mlme::Reply),
     Done,
     SharedMemory(super::mvm_boot::SharedMemory),
     Wowlan(super::mvm_boot::WowlanResumed),
+    /// The TOF_RANGE_REQ_CMD result (an errno for cfg80211).
+    Ftm(Result<(), i32>),
+    /// A userspace frame's ACK status with its time-sync TX/ACK times, or
+    /// the errno refusing it.
+    Frame(Result<(bool, Option<(u64, u64)>), i32>),
+    /// The time-sync configuration command's result.
+    TimeSync(Result<(), i32>),
 }
 struct Completion {
     result: Option<Result<Outcome, &'static str>>,
@@ -177,10 +238,16 @@ pub(super) struct Device {
     mode: AtomicU32,
     mode_generation: AtomicU64,
     ap_capable: bool,
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (twt.rs).
+    protected_twt: bool,
+    /// The firmware installs GCMP/GCMP-256/BIP-GMAC (new RX API).
+    aead_ciphers: bool,
     go_capable: bool,
     p2p_capable: bool,
     p2p: super::device::p2p::Host,
     ap_host: super::ap_host::Host,
+    monitor: Box<super::monitor_session::Host>,
+    ibss: Box<ibss::Host>,
     ap_stopped: AtomicBool,
     ap_cleanup: AtomicBool,
     scan_generation: Arc<super::scheduled_epoch::Epoch>,
@@ -201,13 +268,40 @@ pub(super) struct Device {
     suspended: AtomicBool,
     /// The retained executable admits the exact API77 D3 surface on a
     /// 22000 transport (`wiphy->wowlan` registration).
-    wowlan_capable: bool,
+    wowlan_capable: Option<super::mvm_d3::D3Api>,
+    /// `iwl_mvm_set_rekey_data` from an external supplicant, bound to the
+    /// BSS it was set for.
+    rekey_data: IrqSafeSpinLock<Option<([u8; 6], Box<super::mvm_d3::RekeyMaterial>)>>,
     /// cfg80211's retained `SET_WOWLAN` configuration.
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
     /// Firmware owns the association in D3 until the resume conversation.
     wowlan_d3: AtomicBool,
+    /// `wdev->ps` (SET_POWER_SAVE), applied by maintenance (ps.rs).
+    power_save: AtomicBool,
+    /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
+    user_tx_power: core::sync::atomic::AtomicI32,
+    /// GET_STATION / GET_SURVEY records (station_stats.rs).
+    statistics: Box<super::station_stats::Published>,
+    /// Scan facts fixed at registration (scan_features.rs).
+    scan_caps: super::scan_features::Caps,
+    /// `wiphy->rts_threshold` (SET_WIPHY RTS_THRESHOLD; `u32::MAX` off).
+    rts_threshold: core::sync::atomic::AtomicU32,
+    /// External-supplicant key/port/control-port requests (external_sme.rs).
+    external: Box<super::external_sme::Requests>,
+    /// Userspace MLME state (mvm_mlme_device.rs).
+    mlme: Box<mlme::Host>,
+    /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
+    cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
+    /// The FTM initiator (mvm_ftm_device.rs).
+    ftm: Box<ftm::Ftm>,
+    /// `set_hw_timestamp` (mvm_time_sync_device.rs); None when unsupported.
+    time_sync: Option<Box<super::time_sync::Host>>,
+    /// TDLS admission and the actions the worker applies (tdls.rs,
+    /// mvm_tdls.rs).
+    tdls: Box<super::tdls::Control>,
+    tdls_capable: bool,
     stopping: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     up: AtomicBool,
@@ -350,10 +444,11 @@ impl Device {
         })
     }
     pub(super) async fn initialize(
-        hardware: Hardware,
+        // Boxed: never carried by value through the boot chain.
+        hardware: Box<Hardware>,
         firmware: Asset,
     ) -> Result<Arc<Self>, &'static str> {
-        let mut owner = Box::new(Owner::new(hardware, &firmware.bytes)?);
+        let mut owner = Owner::new_boxed(hardware, &firmware.bytes)?;
         let boot = owner.station_source(firmware.cap, false);
         {
             let mut future = pin!(owner.initialize());
@@ -377,6 +472,7 @@ impl Device {
         }
         let (mac, nvm) = owner.identity().ok_or("MVM native identity missing")?;
         let channels = nvm.channels.clone();
+        let scan_phy = nvm.phy;
         let irq = owner.station_irq();
         let wpa2 = owner.station_wpa2_supported();
         let sae = owner.station_sae_supported();
@@ -385,6 +481,9 @@ impl Device {
         let he = owner.supports_native_he_contract();
         let schedule_profiles = owner.scheduled_profile()?.0 as u8;
         let ap_capable = owner.ap_capable();
+        let protected_twt = owner.ap_hardware().protected_twt();
+        let scan_caps = super::scan_features::Caps::gen2(owner.ap_hardware(), &scan_phy);
+        let aead_ciphers = owner.security_ciphers().0.len() > 1;
         let wowlan_capable = owner.wowlan_capable();
         let p2p_capable = owner.p2p_capable();
         let go_capable = ap_capable
@@ -395,6 +494,12 @@ impl Device {
                     .map(|version| version.1),
                 None | Some(1 | 99)
             );
+        let monitor = Self::monitor_host(&owner);
+        let ibss = Self::ibss_host(&owner);
+        // The signed qualification (§3.11) has no TDLS emission program.
+        let tdls_capable = owner.station_tdls_capable() && !environment.signed_power;
+        let ftm = ftm::Ftm::boxed(&owner, environment.signed_power);
+        let time_sync = Self::time_sync_host(&owner);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
         Ok(Arc::new_cyclic(|me| Self {
@@ -406,19 +511,26 @@ impl Device {
                 pending: None,
                 scan_time: None,
                 scheduled: None,
+                d3_scan: None,
                 ap: None,
                 ap_probes: alloc::collections::VecDeque::new(),
                 ap_pending: None,
+                monitor: None,
+                ibss: None,
             }),
             control: Mutex::new(None),
             radio_control: Arc::new(narf_wireless::ap_control::ExclusiveControl::new()),
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            protected_twt,
+            aead_ciphers,
             go_capable,
             p2p_capable,
             p2p: super::device::p2p::Host::new(),
             ap_host: super::ap_host::Host::new(),
+            monitor,
+            ibss,
             ap_stopped: AtomicBool::new(true),
             ap_cleanup: AtomicBool::new(false),
             scan_generation: Arc::new(super::scheduled_epoch::Epoch::new()),
@@ -437,9 +549,22 @@ impl Device {
             terminal: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             wowlan_capable,
+            rekey_data: IrqSafeSpinLock::new(None),
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
+            power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            statistics: Box::new(super::station_stats::Published::new()),
+            scan_caps,
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
+            external: Box::new(super::external_sme::Requests::new()),
+            mlme: mlme::Host::new(),
+            cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
+            ftm,
+            time_sync,
+            tdls: Box::new(super::tdls::Control::new()),
+            tdls_capable,
             stopping,
             generation: Arc::new(AtomicU64::new(0)),
             up: AtomicBool::new(false),
@@ -462,12 +587,14 @@ impl Device {
             let _publication = self.admission.lock();
             if authority.current() && !self.stopping.load(Ordering::Acquire) {
                 self.down_locked(true);
-                matches!(self.current_iftype(), 3 | 9)
+                matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9)
             } else {
                 false
             }
         };
-        if stop_ap {
+        if stop_ap && self.current_iftype() == ibss::IFTYPE {
+            self.ibss_request_leave();
+        } else if stop_ap {
             self.ap_request_stop();
         }
     }
@@ -490,16 +617,21 @@ impl Device {
         }
     }
     fn down_locked(&self, terminal: bool) {
+        let bssid = self.connected_bssid();
+        super::mei::disassociated(self.mac);
+        self.external.end();
         self.retire_port_locked();
         if terminal {
             self.terminal.store(true, Ordering::Release);
+            self.ftm_restart();
+            self.time_sync_lost();
         }
         self.bssid.store(0, Ordering::Release);
         *self.fence.lock() = None;
         let was_up = self.up.swap(false, Ordering::AcqRel);
         narf_net::iface::set_link_metadata(self.name(), false, None, None);
-        if was_up && !matches!(self.current_iftype(), 3 | 9) {
-            narf_wireless::nl80211::notify_disconnect(self.name(), 1, false);
+        if was_up && !matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9) {
+            self.report_link_down(bssid);
         }
     }
     fn admit_port(&self, owner: &mut Owner, bssid: [u8; 6]) -> Result<(), &'static str> {
@@ -547,7 +679,7 @@ impl Device {
         if self.p2p.active() && !matches!(operation, Operation::Recover) {
             return Err("MVM control busy");
         }
-        if matches!(self.current_iftype(), 3 | 9)
+        if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 6 | 9)
             && !matches!(
                 operation,
                 Operation::Recover | Operation::Suspend | Operation::Close
@@ -563,8 +695,23 @@ impl Device {
             return Err("MVM WoWLAN D3 ownership mismatch");
         }
         let wowlan_suspending = matches!(operation, Operation::WowlanSuspend(_));
+        let net_detecting = matches!(operation, Operation::NetDetectSuspend(_));
         let recovering = matches!(operation, Operation::Recover);
         let suspending = matches!(operation, Operation::Suspend);
+        // Scans and joins drain every notification while they run.
+        if matches!(
+            operation,
+            Operation::Scan(..) | Operation::StartScheduled(_) | Operation::Join(_)
+        ) && self.ftm_busy()
+        {
+            return Err("MVM control busy");
+        }
+        if wowlan_suspending || net_detecting || suspending || matches!(operation, Operation::Close)
+        {
+            // The firmware stops under a measurement (iwl_mvm_ftm_restart).
+            self.ftm_restart();
+            self.time_sync_lost();
+        }
         let terminal = self.terminal.load(Ordering::Acquire);
         if recovering && !terminal {
             return Err("MVM recovery requires a terminal station");
@@ -594,11 +741,23 @@ impl Device {
                     | Operation::QuerySharedMemory
                     | Operation::StartScheduled(_)
             ) && phase != Phase::Configured)
-                || (matches!(operation, Operation::Maintain | Operation::Transmit)
-                    && phase != Phase::DataPrepared)
+                || (matches!(
+                    operation,
+                    Operation::Maintain | Operation::Transmit | Operation::Frame(_)
+                ) && phase != Phase::DataPrepared)
+                || (matches!(
+                    operation,
+                    Operation::Thermal
+                        | Operation::Ftm(_)
+                        | Operation::FtmAbort(_)
+                        | Operation::TimeSync(_)
+                ) && !matches!(phase, Phase::Configured | Phase::DataPrepared))
                 || (recovering && !owner.station_failed())
                 || (suspending && phase != Phase::Configured && !owner.station_failed())
-                || ((wowlan_suspending || wowlan_resuming) && phase != Phase::DataPrepared)
+                || (wowlan_suspending && phase != Phase::DataPrepared)
+                || (net_detecting && phase != Phase::Configured)
+                || (wowlan_resuming && !matches!(phase, Phase::DataPrepared | Phase::Scanning))
+                || mlme::admits(&operation, phase) == Some(false)
             {
                 return Err("MVM control busy");
             }
@@ -620,16 +779,32 @@ impl Device {
             }
             _ => None,
         };
-        let reading_geometry = matches!(operation, Operation::QuerySharedMemory);
+        // None reads emission policy: geometry, thermal and time-sync
+        // commands radiate nothing.
+        let reading_geometry = matches!(
+            operation,
+            Operation::QuerySharedMemory | Operation::Thermal | Operation::TimeSync(_)
+        );
+        // Like a close: its one optional frame is qualified by the owner.
+        let releasing = matches!(operation, Operation::MlmeRelease(_));
         let port_commit = matches!(operation, Operation::Join(_) | Operation::Maintain);
         let channels = match &operation {
             Operation::Scan(channels, _, _) => channels.clone(),
             Operation::StartScheduled(start) => start.channels.clone(),
+            Operation::NetDetectSuspend(detect) => detect.channels.clone(),
             Operation::Join(request) => alloc::vec![request.channel],
+            Operation::MlmeAuth(auth) => alloc::vec![auth.channel],
+            Operation::MlmeAssoc(assoc) => alloc::vec![assoc.channel],
             _ => Vec::new(),
         };
-        let transmit_policy = matches!(operation, Operation::Join(_));
-        let qualification = if matches!(operation, Operation::Maintain | Operation::Transmit) {
+        let transmit_policy = matches!(
+            operation,
+            Operation::Join(_) | Operation::MlmeAuth(_) | Operation::MlmeAssoc(_)
+        );
+        let qualification = if matches!(
+            operation,
+            Operation::Maintain | Operation::Transmit | Operation::Frame(_)
+        ) {
             self.fence.lock().clone()
         } else {
             None
@@ -661,6 +836,7 @@ impl Device {
                             || wowlan_resuming
                             || reading_geometry
                             || stopping_schedule
+                            || releasing
                         {
                             return Ok(future.as_mut().poll(cx));
                         }
@@ -704,14 +880,22 @@ impl Device {
             }
             let result = match result {
                 Ok(_) if !closing && device.stopping.load(Ordering::Acquire) => Ok(Outcome::Done),
-                Ok(Outcome::Joined(bssid)) => {
-                    device.admit_port(owner, bssid).map(|()| Outcome::Done)
-                }
+                Ok(Outcome::Joined(bssid, frame)) => device.admit_port(owner, bssid).map(|()| {
+                    // iwl_mvm_mei_host_associated once the port is open.
+                    if let (Some((pairwise, akm)), Some(data)) =
+                        (owner.mei_suites(), owner.prepared_legacy_data())
+                    {
+                        super::mei::joined(device.mac, bssid, data.channel, pairwise, akm);
+                    }
+                    frame.map_or(Outcome::Done, |frame| {
+                        Outcome::Mlme(mlme::Reply::Associated(frame))
+                    })
+                }),
                 Ok(Outcome::Wowlan(mut resumed)) => {
                     // iwl_mvm_d3_disconnect_iter: only a kept connection
                     // reopens its port; anything else is torn down and
                     // restarted by the caller.
-                    if resumed.keep {
+                    if resumed.keep && !resumed.idle {
                         let bssid = owner
                             .prepared_legacy_data()
                             .ok_or("MVM WoWLAN data identity missing")
@@ -754,7 +938,7 @@ impl Device {
             } else if closing {
                 let _publication = device.admission.lock();
                 device.stopping.store(false, Ordering::Release);
-            } else if wowlan_suspending {
+            } else if wowlan_suspending || net_detecting {
                 let _publication = device.admission.lock();
                 device.retire_port_locked();
                 *device.fence.lock() = None;
@@ -823,6 +1007,8 @@ impl Device {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.monitor_hold().await;
+        self.ibss_hold().await?;
         self.p2p
             .stop_retained()
             .await
@@ -831,18 +1017,45 @@ impl Device {
         // configuration: an associated station enters D3; an idle one makes
         // `__iwl_mvm_suspend` return 1 (no net-detect) and falls through to
         // the ordinary quiesce/stop below. A D3 entry failure aborts suspend.
-        let wake = self
-            .wowlan
-            .lock()
-            .as_ref()
-            .and_then(|config| super::mvm_d3::Wake::from_config(config).ok());
-        if let Some(wake) = wake.filter(|_| self.wowlan_capable && self.link_up()) {
-            let reply = self.begin(Operation::WowlanSuspend(wake))?;
-            self.wait(reply).await?;
-            if !self.wowlan_d3.load(Ordering::Acquire) {
-                return Err("MVM WoWLAN suspend did not enter D3");
+        let wake = self.wowlan_capable.as_ref().and_then(|api| {
+            let config = self.wowlan.lock();
+            let mut wake = super::mvm_d3::Wake::from_config(config.as_ref()?, api).ok()?;
+            wake.rekey = self
+                .rekey_data
+                .lock()
+                .as_ref()
+                .filter(|(bssid, _)| Some(*bssid) == self.connected_bssid())
+                .map(|(_, material)| material.clone());
+            wake.addresses = super::mvm_d3::HostAddresses::of_interface(self.name());
+            Some(wake)
+        });
+        if let Some(wake) = wake {
+            if self.link_up() {
+                let reply = self.begin(Operation::WowlanSuspend(wake))?;
+                self.wait(reply).await?;
+                if !self.wowlan_d3.load(Ordering::Acquire) {
+                    return Err("MVM WoWLAN suspend did not enter D3");
+                }
+                return Ok(());
             }
-            return Ok(());
+            // No AP station: `iwl_mvm_netdetect_config` when nd_config is set.
+            if let Some(request) = wake
+                .net_detect
+                .as_ref()
+                .filter(|_| !self.terminal.load(Ordering::Acquire))
+            {
+                WirelessNetIface::disassociate(self)
+                    .await
+                    .map_err(|_| "MVM net-detect could not leave the BSS")?;
+                let channels = self.net_detect_channels(request)?;
+                let detect = d3_device::NetDetect { wake, channels };
+                let reply = self.begin(Operation::NetDetectSuspend(Box::new(detect)))?;
+                self.wait(reply).await?;
+                if !self.wowlan_d3.load(Ordering::Acquire) {
+                    return Err("MVM net-detect suspend did not enter D3");
+                }
+                return Ok(());
+            }
         }
         if !self.terminal.load(Ordering::Acquire) {
             WirelessNetIface::disassociate(self)
@@ -872,6 +1085,15 @@ impl Device {
                 Ok(Outcome::Wowlan(resumed)) => {
                     let keep = resumed.keep;
                     *self.wowlan_wakeup.lock() = Some(resumed.report);
+                    // ieee80211_gtk_rekey_notify -> cfg80211_gtk_rekey_notify.
+                    if let Some((replay, bssid)) = resumed.rekey_replay.zip(self.connected_bssid())
+                    {
+                        narf_wireless::nl80211::notify_gtk_rekey(
+                            self.name(),
+                            bssid,
+                            replay.to_be_bytes(),
+                        );
+                    }
                     keep
                 }
                 _ => {
@@ -887,6 +1109,7 @@ impl Device {
         let result = self.recover_failed().await;
         if result.is_ok() {
             self.suspended.store(false, Ordering::Release);
+            self.monitor_release();
         }
         result
     }
@@ -922,6 +1145,7 @@ impl Device {
             scan_time,
             transmit,
             scheduled,
+            d3_scan,
             ..
         } = state;
         let owner = owner.as_mut().ok_or("MVM native owner absent")?;
@@ -941,9 +1165,9 @@ impl Device {
                 let started = (self.environment.observation_clock)();
                 *scan_time = None;
                 let mut result = if active {
-                    let (source, binding) = (self.environment.scan_power)(owner, &channels)?;
+                    let source = (self.environment.scan_power)(owner, &channels)?;
                     owner
-                        .active_scan_using(&channels, &ssids, source, binding, || {
+                        .active_scan_using(&channels, &ssids, source, || {
                             (self.environment.policy)()
                         })
                         .await?
@@ -966,6 +1190,7 @@ impl Device {
                 Ok(Outcome::Scan(result))
             }
             Operation::Join(request) => {
+                super::mei::join_started(self.mac, &request.ssid);
                 if scan_time.is_none_or(|time| {
                     (self.environment.observation_clock)().wrapping_sub(time)
                         > narf_time::wall::ns_to_cycles(10_000_000_000)
@@ -989,7 +1214,7 @@ impl Device {
                     request.credential.mode(),
                 )?;
                 owner.restrict_offer(&(self.environment.policy)()?);
-                let (source, binding) = (self.environment.power)(owner)?;
+                let source = (self.environment.power)(owner)?;
                 crate::future_heap::build(|| {
                     owner.station_join(
                         request.bssid,
@@ -998,14 +1223,38 @@ impl Device {
                         &request.elements,
                         request.credential,
                         source,
-                        binding,
                         self.stopping.clone(),
                         || (self.environment.policy)(),
                         || (self.environment.nonce)(),
                     )
                 })
                 .await?;
-                Ok(Outcome::Joined(request.bssid))
+                Ok(Outcome::Joined(request.bssid, None))
+            }
+            Operation::Thermal => {
+                crate::future_heap::build(|| owner.service_thermal()).await?;
+                Ok(Outcome::Done)
+            }
+            Operation::Ftm(request) => {
+                crate::future_heap::build(|| self.ftm_execute(owner, *request)).await
+            }
+            Operation::FtmAbort(command) => {
+                owner.ftm_range_abort(command).await;
+                Ok(Outcome::Done)
+            }
+            Operation::TimeSync(config) => {
+                Ok(Outcome::TimeSync(owner.time_sync_command(config).await))
+            }
+            Operation::Frame(request) => crate::future_heap::build(|| {
+                owner.station_management(&request, || (self.environment.policy)())
+            })
+            .await
+            .map(Outcome::Frame),
+            operation @ (Operation::MlmeAuth(_)
+            | Operation::MlmeAssoc(_)
+            | Operation::MlmeRelease(_)) => {
+                let scan_time = *scan_time;
+                crate::future_heap::build(|| self.execute_mlme(owner, scan_time, operation)).await
             }
             Operation::Maintain => {
                 crate::future_heap::build(|| {
@@ -1015,6 +1264,32 @@ impl Device {
                     )
                 })
                 .await?;
+                if owner.station_external() {
+                    for request in self.external.take(16) {
+                        let status = crate::future_heap::build(|| {
+                            owner.apply_external_using(request, || (self.environment.policy)())
+                        })
+                        .await?;
+                        if let Some((cookie, frame, acked)) = status {
+                            narf_wireless::nl80211::notify_control_port_tx_status(
+                                self.name(),
+                                cookie,
+                                &frame,
+                                acked,
+                            );
+                        }
+                    }
+                }
+                // mvm/fw.c: an active time sync after a restart.
+                self.time_sync_resend(owner).await?;
+                // mac80211's TDLS driver callbacks, in order (mvm_tdls.rs).
+                if self.tdls.pending() {
+                    let actions = self.tdls.take(16);
+                    crate::future_heap::build(|| {
+                        owner.station_tdls(actions, &self.tdls, || (self.environment.policy)())
+                    })
+                    .await?;
+                }
                 Ok(Outcome::Done)
             }
             Operation::Transmit => {
@@ -1031,7 +1306,10 @@ impl Device {
                 // their own DQA queue singly.
                 let tid = owner.data_tid(frame.payload());
                 let amsdu = owner.station_can_amsdu_batch(tid);
-                if (owner.station_can_pipeline() && tid == 0) || amsdu {
+                if ((owner.station_can_pipeline() && tid == 0) || amsdu)
+                    && owner.station_batch_allowed(frame.payload())
+                    && !owner.station_tdls_routed(frame.payload())
+                {
                     let mut packets = alloc::vec![prepare(&frame)?];
                     if let Some(tx) = transmit.as_mut() {
                         for _ in 1..8 {
@@ -1040,10 +1318,12 @@ impl Device {
                             else {
                                 break;
                             };
-                            if !admitted(next.payload(), self.mac, next.tx_meta()) {
+                            if !self.admitted_tx(next.payload(), next.tx_meta()) {
                                 continue;
                             }
-                            if owner.data_tid(next.payload()) != tid {
+                            if owner.data_tid(next.payload()) != tid
+                                || owner.station_tdls_routed(next.payload())
+                            {
                                 // Keep order within this TID: it is the next
                                 // single send.
                                 *pending = Some(next);
@@ -1079,11 +1359,16 @@ impl Device {
                         }
                     }
                 }
+                // A userspace DEAUTHENTICATE/DISASSOCIATE names its frame.
+                if let Some(leave) = self.mlme.take_leave() {
+                    owner.set_mlme_leave(leave);
+                }
                 owner.station_close(|| (self.environment.policy)()).await?;
                 Ok(Outcome::Done)
             }
             Operation::Recover => {
                 *scheduled = None;
+                *d3_scan = None;
                 // Host frames queued for the failed station never reach the
                 // restarted instance (mac80211 drops them on restart).
                 *pending = None;
@@ -1120,12 +1405,29 @@ impl Device {
                 owner.wowlan_suspend(&wake).await?;
                 Ok(Outcome::Done)
             }
-            Operation::WowlanResume => owner.wowlan_resume().await.map(Outcome::Wowlan),
+            Operation::WowlanResume => match d3_scan.take() {
+                Some(scan) => owner.net_detect_resume(*scan).await,
+                None => owner.wowlan_resume().await,
+            }
+            .map(Outcome::Wowlan),
+            Operation::NetDetectSuspend(detect) => {
+                *pending = None;
+                *scan_time = None;
+                // Inline like the scheduled-start arm (a heap future of this
+                // chain would be a new >8 KiB frame); the arm's own
+                // temporaries stay boxed (build/frame-budget.txt).
+                self.execute_net_detect(owner, scheduled, d3_scan, detect)
+                    .await
+            }
         }
     }
     fn request_close(&self) {
         if matches!(self.current_iftype(), 3 | 9) {
             self.ap_request_stop();
+            return;
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            self.ibss_request_leave();
             return;
         }
         {
@@ -1137,12 +1439,21 @@ impl Device {
     }
     fn step(&self, cx: Option<&mut Context<'_>>) -> Vec<(Vec<u8>, Publication)> {
         let output = self.step_native(cx);
+        // cfg80211_pmsr_report / _complete, outside the native owner.
+        self.ftm_flush();
         for publication in self.client_publications() {
             publication.publish();
         }
         output
     }
     fn step_native(&self, cx: Option<&mut Context<'_>>) -> Vec<(Vec<u8>, Publication)> {
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            self.monitor_step(cx);
+            return Vec::new();
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_step(cx);
+        }
         if matches!(self.current_iftype(), 3 | 9) {
             return self.ap_step(cx);
         }
@@ -1157,6 +1468,12 @@ impl Device {
         if root_pending || p2p_busy {
             return Vec::new();
         }
+        // CT-kill / RF-kill reach cfg80211 even while the station is down.
+        if let Some(mut state) = self.state.try_lock() {
+            if let Some(owner) = state.owner.as_mut() {
+                owner.platform_step(self.wiphy_id());
+            }
+        }
         // Firmware owns the device in D3; the transport is not touched
         // until the resume conversation (`IWL_MVM_STATUS_IN_D3`).
         if self.terminal.load(Ordering::Acquire) || self.wowlan_d3.load(Ordering::Acquire) {
@@ -1164,6 +1481,9 @@ impl Device {
         }
         if self.stopping.load(Ordering::Acquire) {
             let _ = self.begin(Operation::Close);
+            return Vec::new();
+        }
+        if self.mlme_step() {
             return Vec::new();
         }
         let Some(mut state) = self.state.try_lock() else {
@@ -1183,9 +1503,36 @@ impl Device {
         let result = (|| {
             let owner = state.owner.as_mut().ok_or("MVM retained owner missing")?;
             self.source.invoke(|| Ok(()))?;
+            owner.set_user_power_save(self.power_save.load(Ordering::Acquire));
+            owner.station_set_tx_power_limit(match self.user_tx_power.load(Ordering::Acquire) {
+                i32::MIN => None,
+                dbm => Some(dbm.clamp(0, 127) as i8),
+            });
+            // BT coex sees the station link, or its absence (mvm_ps.rs).
+            owner.station_coex();
+            self.ftm_poll(owner)?;
+            owner.station_set_time_sync(self.time_sync_peer());
+            // The TDLS view of the association and the setup timeout (tdls.rs).
+            let tdls_bssid = owner.station_tdls_bssid().filter(|_| self.tdls_capable);
+            self.tdls.sync(tdls_bssid, || {
+                owner
+                    .station_tdls_local()
+                    .unwrap_or_else(|| narf_wireless::tdls::Local {
+                        own: self.mac,
+                        bssid: [0; 6],
+                        frequency_mhz: 0,
+                        rates: Vec::new(),
+                        channels: Vec::new(),
+                        oper_class: None,
+                        wmm: true,
+                        edca: super::tdls::edca(None),
+                    })
+            });
+            self.tdls
+                .expire(narf_time::wall::monotonic_ns() / 1_000_000);
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
-                return Ok((Vec::new(), false, false));
+                return Ok((Vec::new(), false, false, Vec::new()));
             }
             let mut output = Vec::new();
             for _ in 0..64 {
@@ -1200,13 +1547,56 @@ impl Device {
                     None => break,
                 }
             }
-            if owner.station_needs_security() {
+            let mut control = Vec::new();
+            for rx in owner.station_take_control_rx() {
+                if rx.to_owner {
+                    control.push(rx);
+                } else {
+                    output.push((rx.ethernet, narf_net::RxMeta::default()));
+                }
+            }
+            owner.station_set_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
+            owner.station_thermal_smps();
+            // mvm/rx.c iwl_mvm_update_link_sig -> ieee80211_cqm_rssi_notify.
+            if let Some((high, level)) = owner.station_take_cqm_rssi() {
+                narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
+            }
+            // wpa.c ieee80211_rx_h_michael_mic_verify ->
+            // cfg80211_michael_mic_failure (TKIP, §3.89).
+            if let Some((source, failure)) = owner.station_take_michael_failure() {
+                narf_wireless::nl80211::notify_michael_mic_failure(
+                    self.name(),
+                    source,
+                    failure.group,
+                    Some(failure.key_idx),
+                );
+            }
+            self.statistics
+                .publish(owner.station_snapshot(), owner.station_survey());
+            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+            while let Some(event) = owner.station_take_channel_switch_event() {
+                let (frequency, width, center) = event.chandef;
+                narf_wireless::nl80211::notify_channel_switch(
+                    self.name(),
+                    frequency,
+                    width,
+                    center,
+                    0,
+                    event.count,
+                    event.block_tx,
+                    event.started,
+                );
+            }
+            // iface.c ieee80211_vif_block_queues_csa: frames wait queued.
+            let tx_blocked = owner.station_tx_blocked();
+            if owner.station_needs_security() || owner.station_external() && self.external.pending()
+            {
                 for (frame, _) in output.into_iter().rev() {
                     owner.station_defer_packet(frame);
                 }
                 let _publication = self.admission.lock();
                 self.retire_port_locked();
-                return Ok((Vec::new(), true, false));
+                return Ok((Vec::new(), true, false, control));
             }
             if owner.station_expired() {
                 return Err("MVM current AP beacon/data liveness expired");
@@ -1240,7 +1630,7 @@ impl Device {
                     })?;
                 }
             }
-            if state.pending.is_none() {
+            if state.pending.is_none() && !tx_blocked {
                 if let Some(tx) = &mut state.transmit {
                     for _ in 0..16 {
                         let Some(frame) =
@@ -1248,30 +1638,58 @@ impl Device {
                         else {
                             break;
                         };
-                        if admitted(frame.payload(), self.mac, frame.tx_meta()) {
+                        if self.admitted_tx(frame.payload(), frame.tx_meta()) {
                             state.pending = Some(frame);
                             break;
                         }
                     }
                 }
             }
-            let send = state.pending.is_some();
+            let send = state.pending.is_some() && !tx_blocked;
             Ok((
                 output
                     .into_iter()
                     .map(|(frame, _)| (frame, authority.clone()))
                     .collect(),
-                false,
+                self.tdls.pending() || self.time_sync_pending(),
                 send,
+                control,
             ))
         })();
+        let thermal = state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.thermal_pending());
+        let management = state
+            .owner
+            .as_mut()
+            .map_or_else(Vec::new, |owner| owner.station_take_management_rx());
         match result {
-            Ok((output, maintenance, transmit)) => {
+            Ok((output, maintenance, transmit, control)) => {
                 drop(state);
+                // cfg80211_rx_mgmt (mvm_station_frames_device.rs).
+                self.deliver_management_rx(management);
+                for rx in control {
+                    // cfg80211_rx_control_port while the station is current.
+                    if self.up.load(Ordering::Acquire) && rx.ethernet.len() >= 14 {
+                        let mut src = [0; 6];
+                        src.copy_from_slice(&rx.ethernet[6..12]);
+                        let proto = u16::from_be_bytes([rx.ethernet[12], rx.ethernet[13]]);
+                        narf_wireless::nl80211::rx_control_port(
+                            self.name(),
+                            src,
+                            proto,
+                            &rx.ethernet[14..],
+                            rx.unencrypted,
+                        );
+                    }
+                }
                 if maintenance {
                     let _ = self.begin(Operation::Maintain);
                 } else if transmit {
                     let _ = self.begin(Operation::Transmit);
+                } else if thermal {
+                    let _ = self.begin(Operation::Thermal);
                 }
                 output
             }
@@ -1283,7 +1701,9 @@ impl Device {
                     let _ = self.begin(Operation::Close);
                     return Vec::new();
                 }
-                state.owner.as_mut().unwrap().station_fail();
+                let owner = state.owner.as_mut().unwrap();
+                owner.platform_step(self.wiphy_id());
+                owner.station_fail();
                 drop(state);
                 self.down(true);
                 Vec::new()
@@ -1308,7 +1728,10 @@ impl Device {
                         return Err("MVM stack RX closed");
                     }
                     // No owner/ring/admission guard survives this callback.
-                    narf_net::iface::on_rx_frame_from(self.name(), &mut bytes);
+                    // iwl_mei_rx_handler: CSME's frames stop here.
+                    if !super::mei::rx_consumed(self.mac, &bytes) {
+                        narf_net::iface::on_rx_frame_from(self.name(), &mut bytes);
+                    }
                     Ok(())
                 })
             });
@@ -1320,7 +1743,7 @@ impl Device {
         progressed
     }
     fn enqueue(&self, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-        let valid = if matches!(self.current_iftype(), 3 | 9) {
+        let valid = if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 9) {
             (14..=1514).contains(&bytes.len())
                 && bytes[6] & 1 == 0
                 && bytes[6..12] != [0; 6]
@@ -1331,11 +1754,12 @@ impl Device {
                 )
                 && super::csum::tx_admissible(bytes, meta)
         } else {
-            admitted(bytes, self.mac, meta)
+            self.admitted_tx(bytes, meta)
         };
         if !valid {
             return Err(());
         }
+        super::mei::tx_copy(self.mac, bytes);
         let authority = self.fence.lock().clone().ok_or(())?;
         let result = (|| {
             let memory = super::runtime::dma_alloc(bytes.len())?;
@@ -1409,6 +1833,7 @@ impl Device {
             drop(state);
             drop(active);
             narf_net::iface::register(self.name(), self.mac, send_frame);
+            super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);
             narf_net::iface::set_offloads(self.name(), super::csum::OFFLOADS);
             narf_net::iface::set_driver_info(
@@ -1426,6 +1851,7 @@ impl Device {
                 "iwlwifi-mvm",
                 Arc::new(SystemPm(self.clone())),
             );
+            super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
             let device = self.clone();
             narf_scheduler::spawn(async move {
                 device.pump().await;
@@ -1437,7 +1863,7 @@ impl Device {
         loop {
             let mut activity = super::iwl_msix::Activity::new(
                 self.irq,
-                if matches!(self.current_iftype(), 3 | 9) || self.p2p.active() {
+                if matches!(self.current_iftype(), ibss::IFTYPE | 3 | 6 | 9) || self.p2p.active() {
                     1
                 } else {
                     20
@@ -1515,13 +1941,115 @@ impl WirelessNetIface for Device {
         mode: u32,
         mac: Option<[u8; 6]>,
     ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+        // iwlwifi's interface limits never pair a monitor with another vif.
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            return Err(WirelessError::Busy);
+        }
         self.new_p2p_control(authority, name, mode, mac).await
     }
     fn current_iftype(&self) -> u32 {
         self.mode.load(Ordering::Acquire)
     }
     fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        if mode == super::monitor_wire::IFTYPE
+            || self.current_iftype() == super::monitor_wire::IFTYPE
+        {
+            self.monitor_set_mode(mode)?;
+            if matches!(mode, 2 | 6) {
+                return Ok(());
+            }
+        }
+        if mode == ibss::IFTYPE || self.current_iftype() == ibss::IFTYPE {
+            self.ibss_set_mode(mode)?;
+            if matches!(mode, ibss::IFTYPE | 2) {
+                return Ok(());
+            }
+        }
         self.ap_set_mode(mode)
+    }
+    fn supports_ibss(&self) -> bool {
+        self.ibss.capable
+    }
+    fn supports_tdls(&self) -> bool {
+        self.tdls_capable
+    }
+    /// mac80211 tdls.c / cfg.c through tdls.rs; the worker applies the
+    /// firmware side (mvm_tdls.rs).
+    fn tdls(&self, request: narf_wireless::tdls::Request) -> Result<(), i32> {
+        use narf_wireless::rsn::{CIPHER_CCMP_128, CIPHER_GCMP_128, CIPHER_GCMP_256};
+        super::tdls::admit(self.tdls_capable, self.current_iftype(), &request)?;
+        let ciphers: &[u8] = if self.aead_ciphers {
+            &[CIPHER_CCMP_128, CIPHER_GCMP_128, CIPHER_GCMP_256]
+        } else {
+            &[CIPHER_CCMP_128]
+        };
+        self.tdls.request(
+            request,
+            narf_time::wall::monotonic_ns() / 1_000_000,
+            ciphers,
+        )
+    }
+    async fn join_ibss(
+        &self,
+        params: narf_wireless::ibss::IbssParams,
+    ) -> Result<(), WirelessError> {
+        self.ibss_join(params).await
+    }
+    async fn leave_ibss(&self) -> Result<(), WirelessError> {
+        self.ibss_leave().await
+    }
+    fn ap_station_macs(&self) -> Vec<[u8; 6]> {
+        self.ibss_station_macs()
+    }
+    fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        self.ibss_station_info(peer)
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        self.monitor_validate_flags(flags)
+    }
+    fn supports_mu_mimo_air_sniffer(&self) -> bool {
+        // mld sets MU_MIMO_AIR_SNIFFER unconditionally; mvm for every
+        // vht_mu_mimo_supported RF (hr, gf), i.e. each NARF family.
+        self.monitor.capable
+    }
+    fn set_monitor_mu_mimo(
+        &self,
+        groups: Option<[u8; 24]>,
+        follow: Option<[u8; 6]>,
+    ) -> Result<(), WirelessError> {
+        if !self.monitor.capable || self.current_iftype() != super::monitor_wire::IFTYPE {
+            return Err(WirelessError::NotSupported);
+        }
+        self.monitor.mu.lock().configure(groups, follow);
+        Ok(())
+    }
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        self.monitor_set_channel(channel)
+    }
+    fn pmsr_capabilities(&self) -> Option<narf_wireless::pmsr::Capabilities> {
+        self.ftm_capabilities()
+    }
+    async fn start_pmsr(&self, request: narf_wireless::pmsr::Request) -> Result<(), i32> {
+        self.ftm_start(request).await
+    }
+    fn abort_pmsr(&self, cookie: u64) {
+        self.ftm_abort(cookie)
+    }
+    fn supports_ftm_responder(&self) -> bool {
+        self.ftm_responder_firmware().is_some()
+    }
+    async fn set_ap_ftm_responder_async(
+        &self,
+        authority: &narf_wireless::ap_control::ApControlAuthority,
+        config: narf_wireless::FtmResponderConfig,
+    ) -> Result<(), WirelessError> {
+        self.ap_control(authority, ap::Operation::FtmResponder(Box::new(config)))
+            .await
+            .map(|_| ())
+            .map_err(ap::error)
     }
     fn supports_ap(&self) -> bool {
         self.ap_capable
@@ -1543,7 +2071,7 @@ impl WirelessNetIface for Device {
         self.ap_capable
     }
     fn supports_control_port_tx_status(&self) -> bool {
-        self.ap_capable
+        self.ap_capable || self.supports_external_supplicant()
     }
     fn supports_ap_key_sequence(&self) -> bool {
         self.current_iftype() == 9 && self.go_capable
@@ -1558,17 +2086,160 @@ impl WirelessNetIface for Device {
         self.ap_key_sequence(authority, index, pairwise, peer)
     }
     fn supports_control_port_no_preauth(&self) -> bool {
-        self.ap_capable
+        self.ap_capable || self.supports_external_supplicant()
     }
-    fn cipher_suites(&self) -> &'static [u32] {
-        if self.ap_capable {
-            &[
-                narf_wireless::CIPHER_SUITE_CCMP,
-                narf_wireless::CIPHER_SUITE_AES_CMAC,
-            ]
-        } else {
-            &[narf_wireless::CIPHER_SUITE_CCMP]
+    /// mac80211 without an in-driver supplicant (external_sme.rs): needs the
+    /// station key path (`self.wpa2`, ADD_STA_KEY v2/v3).
+    /// mac80211 `ieee80211_set_tx_power` -> BSS_CHANGED_TXPOWER ->
+    /// `iwl_mvm_set_tx_power`: the user level bounds the station link power
+    /// (mvm_txpower.rs), re-sent by maintenance when it changes.
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        let level = narf_wireless::user_power_level(setting, mbm)?;
+        self.user_tx_power
+            .store(level.unwrap_or(i32::MIN), Ordering::Release);
+        Ok(())
+    }
+    /// `iwl_mvm_max_scan_ie_len` less mac80211's own `scan_ies_len`.
+    fn max_scan_ie_len(&self) -> u16 {
+        self.scan_caps.max_scan_ie_len()
+    }
+    /// NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR; the scheduled scan randomizes
+    /// its probes (mvm_scheduled.rs), the passive triggered scan has none.
+    fn supports_scan_random_mac(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    fn scan_features(&self) -> narf_wireless::ScanFeatures {
+        self.scan_caps.features()
+    }
+    /// `wiphy->rts_threshold`. mvm keeps it in `mvm->rts_threshold`, which
+    /// only the pre-22000 TX command consumes (TX_CMD_FLG_PROT_REQUIRE);
+    /// mld ignores it (`iwl_mld_mac80211_set_rts_threshold` returns 0).
+    fn rts_threshold(&self) -> Option<u32> {
+        Some(self.rts_threshold.load(Ordering::Acquire))
+    }
+    fn set_rts_threshold(&self, threshold: u32) -> Result<(), i32> {
+        self.rts_threshold.store(threshold, Ordering::Release);
+        Ok(())
+    }
+    /// mac80211 `sta_set_sinfo` with mvm `iwl_mvm_mac_sta_statistics`
+    /// (station_stats.rs).
+    fn station_info(&self) -> Option<narf_wireless::StationInfo> {
+        self.statistics.station(
+            self.connected_bssid(),
+            narf_time::wall::monotonic_ns() / 1_000_000,
+        )
+    }
+    /// `iwl_mvm_mac_get_survey`: the radio-wide record; the ACS channel
+    /// survey of an AP passive scan is not collected.
+    fn supports_survey(&self) -> bool {
+        true
+    }
+    fn survey_info(&self) -> Vec<narf_wireless::SurveyInfo> {
+        self.statistics.survey()
+    }
+    /// `ieee80211_get_tx_power`: the associated station link's power.
+    fn tx_power_dbm(&self) -> Option<i32> {
+        let state = self.state.try_lock()?;
+        state.owner.as_ref()?.station_tx_power_dbm()
+    }
+    fn supports_external_supplicant(&self) -> bool {
+        self.wpa2
+    }
+    /// mac80211 drives the station MLME (mlme.c) for wpa_supplicant's SME
+    /// (mvm_mlme_device.rs); CONNECT keeps the in-driver PSK/SAE owners.
+    fn supports_userspace_mlme(&self) -> bool {
+        self.mlme_capable()
+    }
+    async fn mlme_authenticate(
+        &self,
+        req: narf_wireless::MlmeAuthRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_auth(req).await
+    }
+    async fn mlme_associate(
+        &self,
+        req: narf_wireless::MlmeAssocRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_assoc(req).await
+    }
+    async fn mlme_deauthenticate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xc0, true).await
+    }
+    async fn mlme_disassociate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xa0, true).await
+    }
+    fn add_key(&self, key: narf_wireless::KeyParams) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
         }
+        let ciphers: &[u8] = if self.aead_ciphers {
+            &super::sc_security::EXTERNAL_KEY_CIPHERS
+        } else {
+            &[
+                narf_wireless::rsn::CIPHER_WEP40,
+                narf_wireless::rsn::CIPHER_WEP104,
+                narf_wireless::rsn::CIPHER_TKIP,
+                narf_wireless::rsn::CIPHER_CCMP_128,
+                narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+            ]
+        };
+        self.external.add_key(key, ciphers)
+    }
+    fn set_default_key(&self, idx: u8, unicast: bool, multicast: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Ok(());
+        }
+        self.external.default_key(idx, unicast, multicast)
+    }
+    fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.del_key(idx, pairwise, peer)
+    }
+    fn set_port_authorized(&self, peer: [u8; 6], authorized: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.authorize(peer, authorized)
+    }
+    fn tx_control_port(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+    ) -> Result<(), i32> {
+        self.tx_control_port_with_status(dest, proto, frame, no_encrypt, None)
+    }
+    fn tx_control_port_with_status(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+        cookie: Option<u64>,
+    ) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external
+            .transmit(self.mac, dest, proto, frame, no_encrypt, cookie)
+    }
+    /// mvm/mac80211.c `iwl_mvm_mac_setup_register`: WEP-40, WEP-104, TKIP,
+    /// CCMP and AES-CMAC, with GCMP/GCMP-256/BIP-GMAC-128/256 under the new
+    /// RX API. TKIP/WEP keys need the external-supplicant path (§3.89), so
+    /// they are listed only with it.
+    fn cipher_suites(&self) -> &'static [u32] {
+        super::sc_security::station_cipher_suites(self.aead_ciphers, self.wpa2)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_capable
@@ -1740,6 +2411,31 @@ impl WirelessNetIface for Device {
     fn async_p2p_netdev_management_tx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
+    // Station FRAME / REGISTER_FRAME / FRAME_WAIT_CANCEL
+    // (mvm_station_frames_device.rs).
+    fn async_radio_management_tx_control(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    fn mgmt_rx_stypes(&self) -> u16 {
+        self.station_rx_stypes()
+    }
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    /// `ieee80211_cancel_roc`: no station frame waits off-channel.
+    fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
+        Err(2)
+    }
+    // set_hw_timestamp (mvm_time_sync_device.rs).
+    fn hw_timestamp_max_peers(&self) -> u16 {
+        self.hw_timestamp_peers()
+    }
+    async fn set_hw_timestamp(&self, peer: Option<[u8; 6]>, enable: bool) -> Result<(), i32> {
+        self.time_sync_set(peer, enable).await
+    }
+    fn take_mgmt_tx_timestamps(&self, cookie: u64) -> Option<(u64, u64)> {
+        self.take_time_sync_stamp(cookie)
+    }
     fn async_p2p_netdev_management_rx_control(&self) -> bool {
         matches!(self.current_iftype(), 8 | 9) && self.go_capable
     }
@@ -1749,6 +2445,9 @@ impl WirelessNetIface for Device {
         cookie: u64,
         request: narf_wireless::MgmtTxRequest,
     ) -> Result<bool, WirelessError> {
+        if self.current_iftype() == 2 {
+            return self.station_frame(authority, cookie, request).await;
+        }
         if self.current_iftype() == 8 {
             return self.client_frame(authority, cookie, request).await;
         }
@@ -1862,11 +2561,19 @@ impl WirelessNetIface for Device {
                 WirelessModes::P2P
             } else {
                 WirelessModes::empty()
+            } | if self.monitor.capable {
+                WirelessModes::MONITOR
+            } else {
+                WirelessModes::empty()
+            } | if self.ibss.capable {
+                WirelessModes::ADHOC
+            } else {
+                WirelessModes::empty()
             },
             hw_caps: HwCaps {
-                ht_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.ht20,
-                vht_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.vht,
-                he_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.he,
+                ht_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.ht20,
+                vht_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.vht,
+                he_supported: !matches!(self.current_iftype(), 1 | 3 | 8 | 9) && self.he,
                 eht_supported: false,
             },
         }
@@ -1882,10 +2589,10 @@ impl WirelessNetIface for Device {
         if !matches!(self.current_iftype(), 2 | 8) {
             return Err(WirelessError::Busy);
         }
-        if request.random_mac.is_some()
-            || request.colocated_6ghz
+        // The owner scans passively (no SSIDs are admitted): a random
+        // probe source and caller probe elements have no probe to change.
+        if request.colocated_6ghz
             || request.duration_mandatory
-            || !request.extra_ies.is_empty()
             || request.ssids.len() > 20
             || request.ssids.iter().any(|s| s.len() > 32)
             || request.duration_tu.is_some()
@@ -1966,7 +2673,17 @@ impl WirelessNetIface for Device {
                 let secret = Zeroizing::new(core::mem::take(password));
                 Credential::Sae(secret)
             }
+            narf_wireless::SecurityConfig::External(security)
+                if self.wpa2 && self.current_iftype() == 2 =>
+            {
+                Credential::External(Box::new(*security))
+            }
             _ => return Err(WirelessError::NotSupported),
+        };
+        self.external.end();
+        let control_port = match &credential {
+            Credential::External(security) => Some(security.control_port),
+            _ => None,
         };
         let join = Join {
             client_role: (self.current_iftype() == 8).then(|| self.ap_host.role.lock().observe()),
@@ -1977,8 +2694,15 @@ impl WirelessNetIface for Device {
             credential,
         };
         self.ensure_scheduled_stopped().await.map_err(error)?;
+        let bssid = join.bssid;
         let reply = self.begin(Operation::Join(join)).map_err(error)?;
-        self.wait(reply).await.map_err(error).map(|_| ())
+        self.wait(reply).await.map_err(error)?;
+        if let Some(port) = &control_port {
+            if self.connected_bssid() == Some(bssid) {
+                self.external.begin(bssid, port);
+            }
+        }
+        Ok(())
     }
     async fn disassociate(&self) -> Result<(), WirelessError> {
         if self.p2p.active() {
@@ -1989,6 +2713,9 @@ impl WirelessNetIface for Device {
                 .stop_ap_retained()
                 .await
                 .map_err(|_| WirelessError::HardwareError);
+        }
+        if self.current_iftype() == ibss::IFTYPE {
+            return self.ibss_leave().await;
         }
         self.request_close();
         poll_fn(|cx| {
@@ -2006,16 +2733,84 @@ impl WirelessNetIface for Device {
         .await
     }
     fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
-        self.wowlan_capable.then(super::mvm_d3::support)
+        self.wowlan_capable.as_ref().map(super::mvm_d3::support)
     }
-    fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
-        if !self.wowlan_capable {
+    fn wowlan_net_detect_limits(&self) -> Option<narf_wireless::SchedScanSupport> {
+        self.net_detect_limits()
+    }
+    /// `.set_rekey_data`, once WOWLAN_KEK_KCK_MATERIAL v4 is admitted.
+    fn supports_gtk_rekey_offload(&self) -> bool {
+        self.wowlan_capable.is_some_and(|api| api.rekey)
+    }
+    /// `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: KEK/KCK command version >= 3.
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.supports_gtk_rekey_offload()
+    }
+    fn set_gtk_rekey_material(&self, data: narf_wireless::GtkRekeyMaterial) -> Result<(), i32> {
+        let bssid = self
+            .connected_bssid()
+            .filter(|_| self.supports_gtk_rekey_offload());
+        let material = super::mvm_d3::RekeyMaterial::from_nl80211(&data);
+        let (Some(bssid), Some(material)) = (bssid, material) else {
+            return Err(narf_wireless::EOPNOTSUPP);
+        };
+        *self.rekey_data.lock() = Some((bssid, Box::new(material)));
+        Ok(())
+    }
+    /// mvm sets `SUPPORTS_PS` + `SUPPORTS_DYNAMIC_PS` and
+    /// `WIPHY_FLAG_PS_ON_BY_DEFAULT` outside the CAM power scheme.
+    fn power_save_default(&self) -> Option<bool> {
+        Some(super::ps::ps_on_by_default(super::ps::POWER_SCHEME))
+    }
+    /// `ieee80211_set_power_mgmt`: the next step recomputes `vif->cfg.ps`
+    /// and maintenance sends the MAC power / beacon filter update.
+    fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
+        self.power_save.store(enabled, Ordering::Release);
+        Ok(())
+    }
+    /// mvm sets `IEEE80211_VIF_BEACON_FILTER |
+    /// IEEE80211_VIF_SUPPORTS_CQM_RSSI` on the non-P2P station vif.
+    fn supports_cqm_rssi(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    /// No `NL80211_EXT_FEATURE_CQM_RSSI_LIST`; mac80211 refuses range
+    /// configuration on a `VIF_BEACON_FILTER` vif.
+    fn supports_cqm_rssi_list(&self) -> bool {
+        false
+    }
+    /// mvm/mac80211.c: NL80211_EXT_FEATURE_PROTECTED_TWT with
+    /// CAPA_PROTECTED_TWT (twt.rs).
+    fn supports_protected_twt(&self) -> bool {
+        self.protected_twt
+    }
+    /// BSS_CHANGED_CQM: maintenance resends the beacon filter thresholds.
+    fn set_cqm_rssi(&self, config: Option<narf_wireless::CqmRssiConfig>) -> Result<(), i32> {
+        if !self.supports_cqm_rssi() {
             return Err(narf_wireless::EOPNOTSUPP);
         }
+        let cqm = match config {
+            None => None,
+            Some(config) if config.thresholds_dbm.len() == 1 => {
+                Some((config.thresholds_dbm[0], config.hysteresis_db))
+            }
+            Some(_) => return Err(narf_wireless::EOPNOTSUPP),
+        };
+        *self.cqm.lock() = cqm;
+        Ok(())
+    }
+    fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
+        let Some(api) = self.wowlan_capable else {
+            return Err(narf_wireless::EOPNOTSUPP);
+        };
         if let Some(config) = &config {
-            super::mvm_d3::Wake::from_config(config).map_err(|_| 22)?; // EINVAL, like nl80211 parse_wowlan
+            super::mvm_d3::Wake::from_config(config, &api).map_err(|_| 22)?; // EINVAL, like nl80211 parse_wowlan
         }
-        *self.wowlan.lock() = config;
+        let enabled = config.is_some();
+        let previous = core::mem::replace(&mut *self.wowlan.lock(), config).is_some();
+        // nl80211_set_wowlan -> rdev_set_wakeup on a change -> drv_set_wakeup.
+        if previous != enabled {
+            self.source.pci.set_wakeup(enabled);
+        }
         Ok(())
     }
     fn wowlan_config(&self) -> Option<narf_wireless::WowlanConfig> {
@@ -2040,6 +2835,20 @@ struct Registered(Arc<Device>);
 /// (`mvm/d3.c` without WoWLAN): it needs the scheduler and device
 /// interrupts, so it runs in the asynchronous system-PM phase rather than
 /// the interrupt-gated `DevicePmOps` fan-out.
+/// The PHC's GP2 source (`iwl_mvm_get_systime`) under the State owner.
+impl super::ptp::Gp2 for Device {
+    fn read_gp2(&self) -> Result<u32, i32> {
+        if self.terminal.load(Ordering::Acquire)
+            || self.wowlan_d3.load(Ordering::Acquire)
+            || self.suspended.load(Ordering::Acquire)
+        {
+            return Err(19);
+        }
+        let mut state = self.state.try_lock().ok_or(16)?;
+        state.owner.as_mut().ok_or(19)?.ap_hardware().read_gp2()
+    }
+}
+
 struct SystemPm(Arc<Device>);
 fn pm_error(error: &'static str) -> narf_power::device_pm::DevicePmError {
     if error == "MVM control busy" || error == "MVM station is closing" {
@@ -2054,6 +2863,18 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         Box::pin(async move { self.0.system_resume().await.map_err(pm_error) })
+    }
+}
+impl Device {
+    /// Netdev TX admission; an external supplicant may also send its
+    /// control port protocol on the netdev (tx.c `ieee80211_build_hdr`).
+    fn admitted_tx(&self, bytes: &[u8], meta: narf_net::TxMeta) -> bool {
+        admitted(bytes, self.mac, meta)
+            || (14..=1514).contains(&bytes.len())
+                && bytes[6..12] == self.mac
+                && self.external.control_protocol()
+                    == Some(u16::from_be_bytes([bytes[12], bytes[13]]))
+                && super::csum::tx_admissible(bytes, meta)
     }
 }
 fn admitted(bytes: &[u8], mac: [u8; 6], meta: narf_net::TxMeta) -> bool {
@@ -2110,13 +2931,27 @@ fn drain_network() -> bool {
 #[path = "mvm_device_tests.rs"]
 mod tests;
 
+#[path = "mvm_d3_device.rs"]
+mod d3_device;
+#[path = "mvm_mlme_device.rs"]
+mod mlme;
 #[path = "mvm_scheduled_device.rs"]
 mod scheduled;
 
 #[path = "mvm_ap_device.rs"]
 mod ap;
+#[path = "mvm_ftm_device.rs"]
+mod ftm;
+#[path = "mvm_ibss_device.rs"]
+mod ibss;
+#[path = "mvm_monitor_device.rs"]
+mod monitor;
 #[path = "mvm_p2p_device.rs"]
 mod p2p;
 
 #[path = "mvm_client_device.rs"]
 mod client_control;
+#[path = "mvm_station_frames_device.rs"]
+mod station_frames;
+#[path = "mvm_time_sync_device.rs"]
+mod time_sync;

@@ -308,6 +308,14 @@ fn probe_device(dev: u64) -> i32 {
     if unsafe { ffi::narf_spawn_poller(dev, poll as usize, 0) } != 0 {
         return EIO;
     }
+    // System sleep (`SystemPm` built in): optional, as a built-in radio
+    // without the registration would simply not take part.
+    if !super::system_pm::register(dev) {
+        log(format_args!(
+            "{}: system PM registration refused",
+            chip.display_name
+        ));
+    }
     // The WIFI session first: the regulatory queries need it, and the netif
     // bridge names a netdev `wlan%d` only on a device with a session.
     let Some(session) = super::netdev::open_session() else {

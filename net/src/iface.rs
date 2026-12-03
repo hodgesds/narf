@@ -24,8 +24,8 @@ mod boot_names;
 mod monitor;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use monitor::{
-    begin_monitor_rx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from, set_link_layer,
-    LinkLayer, MonitorRxToken,
+    begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
+    set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
@@ -204,6 +204,8 @@ pub struct NetIfaceEntry {
     registration_epoch: u64,
     native_lifetime: crate::native_emission::ProviderLifetime,
     monitor_epoch: u64,
+    /// Radiotap injection hook of one capture generation.
+    monitor_tx: Option<monitor::MonitorTx>,
     pub send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
     /// [`SendInfoCtxFn`] hook, preferred over the others when set.
@@ -1548,6 +1550,7 @@ fn register_inner(
         registration_epoch: next_ownership_epoch(),
         native_lifetime: crate::native_emission::ProviderLifetime::new(),
         monitor_epoch: 0,
+        monitor_tx: None,
         packet_generation: old.as_ref().map_or(0, |old| {
             if old.packet_generation != 0 {
                 monitor::next_epoch().unwrap_or(u64::MAX)
@@ -2533,6 +2536,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         registration_epoch: next_ownership_epoch(),
         native_lifetime: crate::native_emission::ProviderLifetime::new(),
         monitor_epoch: 0,
+        monitor_tx: None,
         send: context_send_placeholder,
         send_context: Some((net_ns_id, namespace_loopback_send)),
         send_info: None,
@@ -3004,6 +3008,12 @@ impl NetIfaceSnapshot {
         origin: TxOrigin<'_>,
         bypass: bool,
     ) -> Result<(), ()> {
+        if self.link_layer == LinkLayer::Ieee80211Radiotap
+            && frame.tx_timing() == crate::TxTiming::default()
+        {
+            let protocol = crate::raw_sock::tx_protocol(frame.payload());
+            return monitor::xmit(self, frame.payload(), protocol, origin.get(), !bypass);
+        }
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
@@ -3162,6 +3172,9 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
+        if self.link_layer == LinkLayer::Ieee80211Radiotap {
+            return monitor::xmit(self, frame, protocol, origin.get(), true);
+        }
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
@@ -3196,6 +3209,9 @@ impl NetIfaceSnapshot {
 
     /// [`Self::xmit_direct`] with `skb->priority`.
     pub(crate) fn xmit_direct_info(&self, frame: &[u8], info: TxSkbInfo) -> Result<(), ()> {
+        if self.link_layer == LinkLayer::Ieee80211Radiotap {
+            return monitor::xmit(self, frame, 0, None, false);
+        }
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }

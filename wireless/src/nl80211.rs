@@ -2,11 +2,18 @@
 
 mod control;
 
-pub(crate) use control::scheduled_results;
+pub(crate) use control::{module_scheduled_results, scheduled_results};
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
+pub use control::hw_timestamp::ALL_PEERS as ALL_HW_TIMESTAMP_PEERS;
+pub use control::ibss::{notify_ibss_joined, notify_station};
+pub use control::mgmt_rx::{rx_mgmt, RxMgmt};
 pub use control::notify_assoc_comeback;
+pub use control::pmsr::{
+    complete as pmsr_complete, report as pmsr_report, wdev_down as pmsr_wdev_down,
+};
+pub use control::tdls::notify_tdls_oper_request;
 
 pub use control::station::{
     control_port_over_nl80211, notify_control_port_tx_status, notify_gtk_rekey,
@@ -373,6 +380,44 @@ pub fn notify_cqm_packet_loss(name: &str, peer: [u8; 6], packets: u32) {
 /// `cfg80211_cqm_beacon_loss_notify`: the driver's beacon-loss threshold
 /// was crossed (`cfg80211_prepare_cqm` with no peer address, then the
 /// `NL80211_ATTR_CQM_BEACON_LOSS_EVENT` flag). Userspace owns any roam.
+/// `cfg80211_links_removed`: NL80211_CMD_LINKS_REMOVED (154) on the MLME
+/// group with `NL80211_ATTR_MLO_LINKS` nesting entry `link_id + 1` per
+/// removed link with its `NL80211_ATTR_MLO_LINK_ID`.
+pub fn notify_links_removed(name: &str, links: u16) {
+    const LINKS_REMOVED: u8 = 154;
+    let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(name) else {
+        return;
+    };
+    let Some(net) = narf_net::iface::lookup(name) else {
+        return;
+    };
+    let Some(wiphy) = wiphy_for_name(name) else {
+        return;
+    };
+    if links == 0 {
+        return;
+    }
+    let mut nested = Vec::new();
+    for link_id in (0..15u8).filter(|link| links & (1 << link) != 0) {
+        let mut entry = Vec::new();
+        push_attr(&mut entry, NL80211_ATTR_MLO_LINK_ID, &[link_id]);
+        push_attr(&mut nested, (u16::from(link_id) + 1) | NLA_F_NESTED, &entry);
+    }
+    let mut attrs = Vec::new();
+    push_attr(&mut attrs, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
+    push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    push_attr(&mut attrs, NL80211_ATTR_MLO_LINKS | NLA_F_NESTED, &nested);
+    narf_net::netlink_generic::publish_event(
+        NL80211_FAMILY_ID,
+        19,
+        net.net_ns_id,
+        GenlReply {
+            command: LINKS_REMOVED,
+            attrs,
+        },
+    );
+}
+
 pub fn notify_cqm_beacon_loss(name: &str) {
     const NOTIFY_CQM: u8 = 64;
     const ATTR_CQM: u16 = 94;
@@ -563,6 +608,34 @@ pub fn notify_channel_switch(
     block_tx: bool,
     started: bool,
 ) {
+    notify_link_channel_switch(
+        name,
+        None,
+        frequency_mhz,
+        channel_width,
+        center_freq1_mhz,
+        center_freq2_mhz,
+        count,
+        block_tx,
+        started,
+    );
+}
+
+/// [`notify_channel_switch`] for one link of a multi-link (MLO) interface:
+/// `nl80211_ch_switch_notify` adds `NL80211_ATTR_MLO_LINK_ID` after IFINDEX
+/// whenever the interface has valid links (`link_id` is `Some`).
+#[allow(clippy::too_many_arguments)]
+pub fn notify_link_channel_switch(
+    name: &str,
+    link_id: Option<u8>,
+    frequency_mhz: u32,
+    channel_width: u32,
+    center_freq1_mhz: u32,
+    center_freq2_mhz: u32,
+    count: u8,
+    block_tx: bool,
+    started: bool,
+) {
     const CH_SWITCH_NOTIFY: u8 = 88;
     const CH_SWITCH_STARTED_NOTIFY: u8 = 110;
     const ATTR_CHANNEL_WIDTH: u16 = 159;
@@ -578,6 +651,9 @@ pub fn notify_channel_switch(
     };
     let mut attrs = Vec::new();
     push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    if let Some(link_id) = link_id {
+        push_attr(&mut attrs, NL80211_ATTR_MLO_LINK_ID, &[link_id]);
+    }
     push_attr(
         &mut attrs,
         NL80211_ATTR_WIPHY_FREQ,
@@ -992,6 +1068,19 @@ fn wiphy_attrs(
     if iface.is_some_and(|iface| iface.supports_offchannel_mgmt_tx()) {
         push_attr(&mut attrs, NL80211_ATTR_OFFCHANNEL_TX_OK, &[]);
     }
+    // nl80211_send_pmsr_capa (split dump part 14).
+    if let Some(capa) = iface.and_then(|iface| iface.pmsr_capabilities()) {
+        push_attr(
+            &mut attrs,
+            control::pmsr::ATTR_PEER_MEASUREMENTS | NLA_F_NESTED,
+            &control::pmsr::capability_attrs(&capa),
+        );
+    }
+    // WIPHY_FLAG_SUPPORTS_TDLS; mac80211 adds WIPHY_FLAG_TDLS_EXTERNAL_SETUP.
+    if iface.is_some_and(|iface| iface.supports_tdls()) {
+        push_attr(&mut attrs, 139, &[]); // NL80211_ATTR_TDLS_SUPPORT
+        push_attr(&mut attrs, 140, &[]); // NL80211_ATTR_TDLS_EXTERNAL_SETUP
+    }
     if let Some(antenna) = iface.and_then(|iface| iface.antenna_info()) {
         push_attr(
             &mut attrs,
@@ -1033,6 +1122,9 @@ fn wiphy_attrs(
         );
     }
     let mut modes = Vec::new();
+    if info.modes.contains(crate::iface::WirelessModes::ADHOC) {
+        push_attr(&mut modes, 1, &[]); // NL80211_IFTYPE_ADHOC
+    }
     if info.modes.contains(crate::iface::WirelessModes::STATION) {
         push_attr(&mut modes, NL80211_IFTYPE_STATION as u16, &[]);
     }
@@ -1173,6 +1265,17 @@ fn wiphy_attrs(
     // nla_put_flag(msg, NL80211_ATTR_MLO_SUPPORT)`.
     if iface.is_some_and(|iface| iface.supports_mlo()) {
         push_attr(&mut attrs, NL80211_ATTR_MLO_SUPPORT, &[]);
+    }
+    // wiphy->hw_timestamp_max_peers.
+    if let Some(peers) = iface
+        .map(|iface| iface.hw_timestamp_max_peers())
+        .filter(|peers| *peers != 0)
+    {
+        push_attr(
+            &mut attrs,
+            control::hw_timestamp::ATTR_MAX_HW_TIMESTAMP_PEERS,
+            &peers.to_ne_bytes(),
+        );
     }
     if iface.is_some_and(|iface| iface.supports_ap_uapsd()) {
         push_attr(&mut attrs, NL80211_ATTR_SUPPORT_AP_UAPSD, &[]);
@@ -1354,6 +1457,7 @@ fn wiphy_attrs(
         if legacy
             || iface.async_radio_management_rx_control()
             || p2p_netdev && iface.async_p2p_netdev_management_rx_control()
+            || iface.mgmt_rx_stypes() != 0
         {
             command_list.push(58); // REGISTER_FRAME.
         }
@@ -1362,6 +1466,9 @@ fn wiphy_attrs(
             || p2p_netdev && iface.async_p2p_netdev_management_tx_control()
         {
             command_list.push(59); // FRAME.
+        }
+        if iface.supports_mgmt_tx_cancel_wait() {
+            command_list.push(67); // FRAME_WAIT_CANCEL.
         }
     }
     if iface.is_some_and(|iface| iface.max_remain_on_channel_duration_ms() != 0) {
@@ -1408,6 +1515,22 @@ fn wiphy_attrs(
             19, // NEW_STATION
             20, // DEL_STATION
         ]);
+    }
+    if iface.is_some_and(|iface| iface.supports_ibss()) {
+        command_list.extend_from_slice(&[
+            43, // JOIN_IBSS
+            44, // LEAVE_IBSS
+        ]);
+    }
+    if iface.is_some_and(|iface| iface.pmsr_capabilities().is_some()) {
+        command_list.push(131); // PEER_MEASUREMENT_START
+    }
+    if iface.is_some_and(|iface| iface.supports_tdls()) {
+        command_list.extend_from_slice(&[81, 82]); // TDLS_OPER, TDLS_MGMT
+        if !iface.is_some_and(|iface| iface.supports_ap()) {
+            // change_station / add_station for TDLS peers.
+            command_list.extend_from_slice(&[18, 19]);
+        }
     }
     if p2p_go_power {
         command_list.push(25);
@@ -1475,6 +1598,11 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
         // NL80211_FEATURE_SAE: SAE over AUTHENTICATE.
         feature_flags |= 1 << 5;
     }
+    let scan_features = iface.scan_features();
+    if scan_features.low_priority {
+        // NL80211_FEATURE_LOW_PRIORITY_SCAN.
+        feature_flags |= 1 << 6;
+    }
     if iface.supports_scan_random_mac() {
         // NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR.  The request parser applies
         // the same feature gating before ath11k reaches WMI.
@@ -1541,11 +1669,28 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
     if iface.supports_scan_dwell() {
         bits.push(5); // SET_SCAN_DWELL
     }
+    if iface.supports_mu_mimo_air_sniffer() {
+        bits.push(2); // MU_MIMO_AIR_SNIFFER
+    }
     if iface.supports_scan_random_sn() {
         bits.push(29); // SCAN_RANDOM_SN
     }
+    for (supported, bit) in [
+        (scan_features.fils_max_channel_time, 17), // FILS_MAX_CHANNEL_TIME
+        (scan_features.accept_bcast_probe_resp, 18), // ACCEPT_BCAST_PROBE_RESP
+        (scan_features.oce_probe_req_high_tx_rate, 19), // OCE_PROBE_REQ_HIGH_TX_RATE
+        (scan_features.oce_probe_req_deferral_suppression, 20), // ..._DEFERRAL_SUPPRESSION
+        (scan_features.min_preq_content, 30),      // SCAN_MIN_PREQ_CONTENT
+    ] {
+        if supported {
+            bits.push(bit);
+        }
+    }
     if iface.supports_cqm_rssi_list() {
         bits.push(13); // CQM_RSSI_LIST
+    }
+    if iface.supports_protected_twt() {
+        bits.push(43); // PROTECTED_TWT
     }
     if let Some(max) = bits.iter().max() {
         let mut ext = alloc::vec![0u8; (*max as usize) / 8 + 1];
@@ -1862,6 +2007,8 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(40, DO, UNS),    // DISASSOCIATE
     op(58, DO, UNS),    // REGISTER_FRAME
     op(59, DO, UNS),    // FRAME
+    op(67, DO, UNS),    // FRAME_WAIT_CANCEL
+    op(153, DO, UNS),   // SET_HW_TIMESTAMP
     op(127, DO, ADMIN), // EXTERNAL_AUTH
     // Access-Point mode commands.
     op(14, DO, UNS),  // SET_BEACON
@@ -1873,6 +2020,10 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(25, DO, UNS),  // bounded P2P GO SET_BSS
     op(107, DO, UNS), // CHANNEL_SWITCH
     op(142, DO, UNS), // COLOR_CHANGE_REQUEST
+    // IBSS (ad-hoc) commands.
+    op(43, DO, UNS),  // JOIN_IBSS
+    op(44, DO, UNS),  // LEAVE_IBSS
+    op(131, DO, UNS), // PEER_MEASUREMENT_START
     // External-supplicant station commands.
     op(9, DO, UNS),          // GET_KEY: AP transmit sequence only
     op(10, DO, UNS),         // SET_KEY
@@ -1938,6 +2089,15 @@ pub fn register() -> bool {
         );
         // nl80211_netlink_notifier.
         narf_net::netlink_generic::register_release_notifier(control::station::release);
+        // cfg80211_release_pmsr, and cfg80211_leave's cfg80211_pmsr_wdev_down.
+        narf_net::netlink_generic::register_release_notifier(control::pmsr::release);
+        let _ =
+            narf_net::netdev_notifier::register_netdevice_notifier(&control::pmsr::NETDEV_NOTIFIER);
+        // cfg80211_mlme_unregister_socket / _cfg80211_unregister_wdev's purge.
+        narf_net::netlink_generic::register_release_notifier(control::mgmt_rx::release);
+        let _ = narf_net::netdev_notifier::register_netdevice_notifier(
+            &control::mgmt_rx::NETDEV_NOTIFIER,
+        );
     }
     registered
 }

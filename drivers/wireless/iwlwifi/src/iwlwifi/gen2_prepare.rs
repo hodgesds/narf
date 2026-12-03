@@ -10,6 +10,11 @@ pub enum Error {
     Persistence,
     Terminal,
     RadioDisabled,
+    /// `iwl_pcie_prepare_card_hw`: the NIC stayed unready while SAP was
+    /// connected, so CSME owns it (`trans->csme_own`, `-EBUSY`). The
+    /// module build has no iwlmei and never reports it.
+    #[cfg_attr(not(feature = "builtin"), allow(dead_code))]
+    CsmeOwned,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -89,8 +94,8 @@ impl<I: Io> Registers<'_, I> {
             Err(Error::Timeout) => {}
             Err(e) => return Err(e),
         }
-        // No ME/SAP transport is exposed by this host. Never steal an owned
-        // device: only Linux's bounded WAKE_ME handshake can grant it back.
+        // Never steal an owned device: only Linux's bounded WAKE_ME
+        // handshake, or CSME over SAP (iwlmei), can grant it back.
         self.set(0x250, 1 << 31)?;
         self.0.delay_us(2000).await;
         for _ in 0..10 {
@@ -101,6 +106,10 @@ impl<I: Io> Registers<'_, I> {
                     Ok(()) => return Ok(()),
                     Err(Error::Timeout) => {}
                     Err(e) => return Err(e),
+                }
+                #[cfg(feature = "builtin")]
+                if super::mei::is_connected() {
+                    return Err(Error::CsmeOwned);
                 }
                 self.0.delay_us(200).await;
                 if self.0.now_us().saturating_sub(begin) >= 150000 {

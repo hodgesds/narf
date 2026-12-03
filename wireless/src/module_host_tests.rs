@@ -251,7 +251,11 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     cases.push(band_reserved);
     cases.push(register_request(0, mac, 1, 1, 0, 0, &[], &[(2412, &[1])])); // ifindex 0
     cases.push(r(0, 0x1, 0, 0, &[], &[(2412, &[1])])); // zero modes
-    cases.push(r(0x10, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
+                                                       // The first mode bit the protocol does not define, derived like the
+                                                       // flag bits below: a hard-coded 0x10 became WirelessModes::ADHOC.
+    let defined = crate::iface::WirelessModes::all().bits();
+    let unknown_mode = 1 << (32 - defined.leading_zeros());
+    cases.push(r(unknown_mode, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
     cases.push(r(0x1, 0x10, 0, 0, &[], &[(2412, &[1])])); // unknown hw-cap bit
                                                           // Every flag bit the protocol does not define. Derived from
                                                           // KNOWN_FLAGS: a hard-coded "unknown" bit silently becomes valid when
@@ -299,10 +303,24 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     {
         return TestResult::Fail("ath11k's nine cipher suites were refused or reordered");
     }
-    // The undefined bits are exactly 0x40 and 0x80 today, and every
-    // defined flag on its own is accepted.
-    if KNOWN_FLAGS != 0x3f {
+    // The undefined bit is exactly 0x40 today, and every defined flag on
+    // its own is accepted (FLAG_EXTENDED with its extension word).
+    if KNOWN_FLAGS != 0xbf {
         return TestResult::Fail("REGISTER_WIPHY flag set changed without this test");
+    }
+    let mut extended = r(0x1, 0x1, FLAG_EXTENDED, 0, &[], &[(2412, &[1])]);
+    if decode_register_wiphy(&extended) != Err(-22) {
+        return TestResult::Fail("FLAG_EXTENDED without its extension word accepted");
+    }
+    extended.extend_from_slice(&wire::ext::KNOWN.to_le_bytes());
+    if decode_register_wiphy(&extended).map(|d| d.ext) != Ok(wire::ext::KNOWN) {
+        return TestResult::Fail("FLAG_EXTENDED with known bits refused");
+    }
+    let unknown_ext = 1u32 << (32 - wire::ext::KNOWN.leading_zeros());
+    let len = extended.len();
+    extended[len - 4..].copy_from_slice(&unknown_ext.to_le_bytes());
+    if decode_register_wiphy(&extended) != Err(-22) {
+        return TestResult::Fail("unknown extension bit accepted");
     }
     for flag in [
         FLAG_PSK_OFFLOAD,
@@ -731,7 +749,7 @@ extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: u
             let _ = report(id, OP_SCAN_RESULT, &scan_result(AP2, b"lab", 5180, 36, &[]));
             let _ = report(id, OP_SCAN_DONE, &0i32.to_le_bytes());
         }
-        EVENT_CONNECT => {
+        EVENT_CONNECT | wire::EVENT_ROAM => {
             let status = if mode == 2 { 17 } else { 0 };
             let _ = report(id, OP_CONNECT_RESULT, &connect_result(status, AP, 2437));
         }
@@ -1145,6 +1163,75 @@ kernel_test_in!(
     smoke_module_host_monitor_advertised_and_flags_refused
 );
 
+/// `ext::MONITOR_FLAGS` (iwlwifi.ko's fixed listener filter) admits a
+/// MONITOR_FLAGS mask of only CONTROL / OTHER_BSS, none included; every
+/// other flag stays refused, and so does any mask without the MONITOR mode.
+fn smoke_module_host_monitor_flags_follow_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x5,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::MONITOR_FLAGS.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended monitor REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    let passive = wire::ext::MONITOR_FLAGS_PASSIVE;
+    if shell.validate_monitor_flags(0).is_err()
+        || shell.validate_monitor_flags(1 << 3).is_err()
+        || shell.validate_monitor_flags(passive).is_err()
+    {
+        return TestResult::Fail("CONTROL / OTHER_BSS refused with ext::MONITOR_FLAGS");
+    }
+    // FCSFAIL (1), PLCPFAIL (2), COOK_FRAMES (5), ACTIVE (6).
+    if [1u32 << 1, 1 << 2, 1 << 5, 1 << 6, passive | 1 << 6]
+        .iter()
+        .any(|&flags| shell.validate_monitor_flags(flags).is_ok())
+    {
+        return TestResult::Fail("an active or error-frame flag accepted");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let mut station = register_request(
+        g.ifindex,
+        g.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    station.extend_from_slice(&wire::ext::MONITOR_FLAGS.to_le_bytes());
+    if report(g.id, OP_REGISTER_WIPHY, &station) != 0 {
+        return TestResult::Fail("station REGISTER_WIPHY refused");
+    }
+    let Some(plain) = find_shell(g.mac) else {
+        return TestResult::Fail("station shell not published");
+    };
+    if plain.validate_monitor_flags(0).is_ok() {
+        return TestResult::Fail("monitor flags admitted without the MONITOR mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_monitor_flags_follow_ext_flags
+);
+
 /// `SET_IFTYPE` / `SET_MONITOR_CHANNEL` reach the module as the new events
 /// with the documented payloads; unadvertised roles and monitor channel
 /// selection while in station mode never reach it.
@@ -1422,4 +1509,612 @@ fn smoke_module_host_p2p_second_combination_and_noa_refused() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_p2p_second_combination_and_noa_refused
+);
+
+/// The station extensions (`FLAG_EXTENDED`): CQM, station statistics and
+/// TX power only with their `ext` bits; the reports need the association
+/// and reach nl80211, the requests reach the module as events.
+fn smoke_module_host_station_extensions_follow_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::KNOWN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if !shell.supports_cqm_rssi() || shell.supports_cqm_rssi_list() || !shell.supports_survey() {
+        return TestResult::Fail("extension capabilities not advertised");
+    }
+    let rssi = wire::encode_cqm(wire::Cqm::Rssi {
+        high: false,
+        level_dbm: -80,
+    });
+    let record = wire::StationRecord {
+        bssid: AP,
+        info: crate::StationInfo {
+            signal_dbm: Some(-55),
+            inactive_time_ms: Some(10),
+            ..crate::StationInfo::default()
+        },
+        connected_ms: Some(2_000),
+    };
+    // Before the association every report describing it is refused.
+    if report(f.id, wire::OP_CQM, &rssi) != -107
+        || report(
+            f.id,
+            wire::OP_STATION_INFO,
+            &wire::encode_station_record(&record),
+        ) != -107
+        || report(f.id, wire::OP_TX_POWER, &wire::encode_power(Some(15))) != -107
+    {
+        return TestResult::Fail("unassociated extension report accepted");
+    }
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err() {
+        return TestResult::Fail("associate failed");
+    }
+    let switch = wire::ChannelSwitch {
+        frequency_mhz: 2462,
+        width: 1,
+        center1_mhz: 2462,
+        center2_mhz: 0,
+        count: 3,
+        block_tx: false,
+        started: true,
+    };
+    let failure = wire::MichaelFailure {
+        source: AP,
+        group: false,
+        key_idx: Some(0),
+    };
+    if report(f.id, wire::OP_CQM, &rssi) != 0
+        || report(f.id, wire::OP_CQM, &wire::encode_cqm(wire::Cqm::BeaconLoss)) != 0
+        || report(
+            f.id,
+            wire::OP_CHANNEL_SWITCH,
+            &wire::encode_channel_switch(&switch),
+        ) != 0
+        || report(
+            f.id,
+            wire::OP_MICHAEL_MIC_FAILURE,
+            &wire::encode_michael_failure(&failure),
+        ) != 0
+    {
+        return TestResult::Fail("associated event report refused");
+    }
+    if report(
+        f.id,
+        wire::OP_STATION_INFO,
+        &wire::encode_station_record(&record),
+    ) != 0
+    {
+        return TestResult::Fail("station record refused");
+    }
+    let info = shell.station_info();
+    if info.and_then(|i| i.signal_dbm) != Some(-55)
+        || info.and_then(|i| i.connected_time_s).is_none_or(|s| s < 2)
+        || info
+            .and_then(|i| i.inactive_time_ms)
+            .is_none_or(|ms| ms < 10)
+    {
+        return TestResult::Fail("GET_STATION did not return the module's record");
+    }
+    let other = wire::StationRecord {
+        bssid: AP2,
+        ..record
+    };
+    if report(
+        f.id,
+        wire::OP_STATION_INFO,
+        &wire::encode_station_record(&other),
+    ) != -107
+    {
+        return TestResult::Fail("station record for another BSS accepted");
+    }
+    let survey = [crate::SurveyInfo {
+        frequency_mhz: 2437,
+        in_use: true,
+        ..crate::SurveyInfo::default()
+    }];
+    if report(f.id, wire::OP_SURVEY, &wire::encode_survey(&survey)) != 0
+        || shell.survey_info() != survey
+    {
+        return TestResult::Fail("survey not published");
+    }
+    if report(f.id, wire::OP_TX_POWER, &wire::encode_power(Some(15))) != 0
+        || shell.tx_power_dbm() != Some(15)
+    {
+        return TestResult::Fail("TX power not published");
+    }
+    SCRIPT_MODE.store(3, Ordering::Release);
+    let config = crate::CqmRssiConfig {
+        thresholds_dbm: alloc::vec![-70],
+        hysteresis_db: 4,
+    };
+    if shell.set_cqm_rssi(Some(config)).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_CQM_RSSI)
+        || LAST_LEN.load(Ordering::Acquire) != 12
+        || LAST_U32.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("SET_CQM_RSSI did not reach the module");
+    }
+    let list = crate::CqmRssiConfig {
+        thresholds_dbm: alloc::vec![-80, -70],
+        hysteresis_db: 0,
+    };
+    if shell.set_cqm_rssi(Some(list)) != Err(crate::EOPNOTSUPP) {
+        return TestResult::Fail("CQM threshold list accepted");
+    }
+    if shell.set_tx_power(2, 1500).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_TX_POWER)
+        || LAST_U32.load(Ordering::Acquire) != 15
+        || shell.set_tx_power(1, 1550) != Err(crate::EOPNOTSUPP)
+    {
+        return TestResult::Fail("SET_TX_POWER wrong");
+    }
+    // Link loss forgets the station record and the link power.
+    if report(f.id, OP_DISCONNECTED, &disconnected(4, false)) != 0
+        || shell.station_info().is_some()
+        || shell.tx_power_dbm().is_some()
+    {
+        return TestResult::Fail("link loss kept the station record");
+    }
+    // A plain module offers none of it, and its reports are refused.
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.supports_cqm_rssi()
+        || plain.supports_survey()
+        || plain.set_tx_power(0, 0) != Err(crate::EOPNOTSUPP)
+        || plain.set_cqm_rssi(None) != Err(crate::EOPNOTSUPP)
+        || report(g.id, wire::OP_SURVEY, &wire::encode_survey(&survey)) != -95
+    {
+        return TestResult::Fail("extensions offered without FLAG_EXTENDED");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_station_extensions_follow_ext_flags
+);
+
+/// `ext::WOWLAN`: `wiphy->wowlan` comes from the module's report, SET_WOWLAN
+/// and SET_REKEY_OFFLOAD reach it as events, and a D3 rekey's replay
+/// counter needs the association.
+fn smoke_module_host_wowlan_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::WOWLAN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if shell.wowlan_support().is_some() || shell.set_wowlan(None) != Err(crate::EOPNOTSUPP) {
+        return TestResult::Fail("WoWLAN offered before the module's report");
+    }
+    let capability = wire::WowlanCapability {
+        support: crate::WowlanSupport {
+            disconnect: true,
+            magic_packet: true,
+            gtk_rekey: true,
+            max_patterns: 20,
+            min_pattern_len: 16,
+            max_pattern_len: 128,
+            ..crate::WowlanSupport::default()
+        },
+        ext_kek_kck: true,
+    };
+    let support = wire::encode_wowlan_support(&capability);
+    if report(f.id, wire::OP_WOWLAN_SUPPORT, &support) != 0
+        || report(f.id, wire::OP_WOWLAN_SUPPORT, &support) != -16
+        || shell.wowlan_support() != Some(capability.support)
+        || !shell.supports_gtk_rekey_offload()
+        || !shell.supports_ext_kek_kck()
+        || shell.wowlan_net_detect_limits().is_some()
+    {
+        return TestResult::Fail("WOWLAN_SUPPORT not published once");
+    }
+    SCRIPT_MODE.store(3, Ordering::Release);
+    let config = crate::WowlanConfig {
+        magic_packet: true,
+        ..crate::WowlanConfig::default()
+    };
+    if shell.set_wowlan(Some(config.clone())).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_WOWLAN)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != u32::from_le_bytes([1, 2, 0, 0])
+        || shell.wowlan_config() != Some(config)
+    {
+        return TestResult::Fail("SET_WOWLAN did not reach the module");
+    }
+    let Some(material) = crate::GtkRekeyMaterial::new(&[1; 16], &[2; 16], [0; 8], None) else {
+        return TestResult::Fail("rekey material refused");
+    };
+    if shell.set_gtk_rekey_material(material).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_REKEY_DATA)
+        || LAST_LEN.load(Ordering::Acquire) != 48
+    {
+        return TestResult::Fail("SET_REKEY_DATA did not reach the module");
+    }
+    let rekey = wire::encode_gtk_rekey(AP, [0, 0, 0, 0, 0, 0, 0, 5]);
+    if report(f.id, wire::OP_GTK_REKEY, &rekey) != -107 {
+        return TestResult::Fail("GTK rekey without the association accepted");
+    }
+    SCRIPT_MODE.store(1, Ordering::Release);
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err()
+        || report(f.id, wire::OP_GTK_REKEY, &rekey) != 0
+    {
+        return TestResult::Fail("GTK rekey for the association refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_wowlan_follows_ext_flags
+);
+
+/// WoWLAN net-detect: the module's match sets make `wowlan_net_detect_limits`
+/// its scheduled-scan limits with that count (the low-power profile
+/// without `SCHED_SCAN_SUPPORT`), and an `nd_config` reaches the module as
+/// SET_WOWLAN's trailing request record.
+fn smoke_module_host_wowlan_net_detect_limits() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&(wire::ext::WOWLAN | wire::ext::SCHED_SCAN).to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    let capability = wire::WowlanCapability {
+        support: crate::WowlanSupport {
+            magic_packet: true,
+            net_detect_max_match_sets: 11,
+            net_detect_random_mac: true,
+            ..crate::WowlanSupport::default()
+        },
+        ext_kek_kck: false,
+    };
+    if report(
+        f.id,
+        wire::OP_WOWLAN_SUPPORT,
+        &wire::encode_wowlan_support(&capability),
+    ) != 0
+        || shell.wowlan_support() != Some(capability.support)
+    {
+        return TestResult::Fail("net-detect WOWLAN_SUPPORT not published");
+    }
+    let low_power = crate::SchedScanSupport {
+        max_match_sets: 11,
+        random_mac: true,
+        ..crate::SchedScanSupport::NET_DETECT
+    };
+    if shell.wowlan_net_detect_limits() != Some(low_power) {
+        return TestResult::Fail("net-detect limits without SCHED_SCAN_SUPPORT wrong");
+    }
+    let sched = crate::SchedScanSupport {
+        max_match_sets: 8,
+        max_ssids: 20,
+        max_ie_len: 256,
+        max_scan_plans: 2,
+        max_plan_interval_secs: 65535,
+        max_plan_iterations: 254,
+        max_frequencies: 3,
+        random_mac: true,
+    };
+    if report(
+        f.id,
+        wire::OP_SCHED_SCAN_SUPPORT,
+        &wire::encode_sched_scan_support(&sched, true),
+    ) != 0
+        || shell.wowlan_net_detect_limits()
+            != Some(crate::SchedScanSupport {
+                max_match_sets: 11,
+                ..sched
+            })
+    {
+        return TestResult::Fail("net-detect limits are not the scheduled-scan limits");
+    }
+    let nd = crate::NetDetectConfig {
+        probe_ssids: Vec::new(),
+        frequencies_mhz: alloc::vec![2437],
+        probe_ies: Vec::new(),
+        matches: alloc::vec![crate::NetDetectMatch {
+            ssid: b"narf".to_vec(),
+            rssi_threshold_dbm: None,
+        }],
+        plans: alloc::vec![crate::NetDetectScanPlan {
+            interval_secs: 30,
+            iterations: None,
+        }],
+        delay_secs: 0,
+        random_mac: None,
+    };
+    let Some(record) = wire::encode_sched_scan_request(&nd) else {
+        return TestResult::Fail("net-detect request not encodable");
+    };
+    let config = crate::WowlanConfig {
+        net_detect: Some(nd),
+        ..crate::WowlanConfig::default()
+    };
+    if shell.set_wowlan(Some(config.clone())).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SET_WOWLAN)
+        || LAST_LEN.load(Ordering::Acquire) != 4 + record.len()
+        || LAST_U32.load(Ordering::Acquire) != u32::from_le_bytes([1, 0x08, 0, 0])
+        || shell.wowlan_config() != Some(config)
+    {
+        return TestResult::Fail("net-detect SET_WOWLAN did not reach the module");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_wowlan_net_detect_limits
+);
+
+/// `ext::ROAM`: a connected station shell offers roaming and sends `ROAM`
+/// with the `CONNECT` record; the module's `CONNECT_RESULT` moves the
+/// association. Without the bit there is no roam.
+fn smoke_module_host_roam_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::ROAM.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if !shell.supports_roam() {
+        return TestResult::Fail("roaming not advertised");
+    }
+    let join = |bssid| AssociateRequest {
+        bssid,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(join(AP))).is_err() {
+        return TestResult::Fail("associate failed");
+    }
+    // The scripted module answers ROAM like CONNECT; its result names AP.
+    LAST_EVENT.store(0, Ordering::Release);
+    if narf_scheduler::block_on_spin(shell.roam(join(AP2))).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_ROAM)
+        || LAST_BYTE6.load(Ordering::Acquire) != usize::from(SECURITY_PSK)
+    {
+        return TestResult::Fail("ROAM did not reach the module with the CONNECT record");
+    }
+    let Some(g) = scripted_fixture(1) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.supports_roam()
+        || narf_scheduler::block_on_spin(plain.roam(join(AP2))) != Err(WirelessError::NotSupported)
+    {
+        return TestResult::Fail("roaming offered without ext::ROAM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_roam_follows_ext_flags
+);
+
+/// `RFKILL` reaches `wiphy_rfkill_set_hw_state` for the shell's wiphy, on
+/// any registered wiphy and whatever the link state.
+fn smoke_module_host_rfkill_report_sets_hw_state() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(true)) != -22 {
+        return TestResult::Fail("RFKILL before REGISTER_WIPHY accepted");
+    }
+    let Some(shell) = register(&f) else {
+        return TestResult::Fail("REGISTER_WIPHY failed");
+    };
+    let wiphy = shell.wiphy_id();
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(true)) != 0
+        || !crate::rfkill::hw_blocked(wiphy)
+    {
+        return TestResult::Fail("RFKILL did not set the hardware block");
+    }
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(false)) != 0
+        || crate::rfkill::hw_blocked(wiphy)
+        || report(f.id, wire::OP_RFKILL, &[2, 0, 0, 0]) != -22
+    {
+        return TestResult::Fail("RFKILL release or validation wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_rfkill_report_sets_hw_state
+);
+
+/// `ext::SCHED_SCAN`: the limits come from `SCHED_SCAN_SUPPORT`; START and
+/// STOP reach the module; results are kept only while a request runs and a
+/// module-side end clears it. Without the bit nothing is advertised.
+fn smoke_module_host_sched_scan_follows_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::SCHED_SCAN.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    if shell.sched_scan_support().is_some() {
+        return TestResult::Fail("scheduled scan advertised before its limits");
+    }
+    let support = crate::SchedScanSupport {
+        max_frequencies: 3,
+        ..crate::SchedScanSupport::NET_DETECT
+    };
+    let support = crate::SchedScanSupport {
+        max_match_sets: 8,
+        ..support
+    };
+    let record = wire::encode_sched_scan_support(&support, true);
+    if report(f.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != 0
+        || shell.sched_scan_support() != Some(support)
+        || !shell.sched_scan_pass_all()
+        || report(f.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != -16
+    {
+        return TestResult::Fail("SCHED_SCAN_SUPPORT not kept exactly once");
+    }
+    let bss = scan_result(AP, b"narf", 2437, 6, &[]);
+    if report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != -22 {
+        return TestResult::Fail("a result accepted without a running request");
+    }
+    let scan = crate::NetDetectConfig {
+        probe_ssids: Vec::new(),
+        frequencies_mhz: alloc::vec![2437],
+        probe_ies: Vec::new(),
+        matches: alloc::vec![crate::NetDetectMatch {
+            ssid: b"narf".to_vec(),
+            rssi_threshold_dbm: None,
+        }],
+        plans: alloc::vec![crate::NetDetectScanPlan {
+            interval_secs: 30,
+            iterations: None,
+        }],
+        delay_secs: 0,
+        random_mac: None,
+    };
+    LAST_EVENT.store(0, Ordering::Release);
+    if shell.start_sched_scan(scan.clone()).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SCHED_SCAN_START)
+        || LAST_LEN.load(Ordering::Acquire)
+            != wire::encode_sched_scan_request(&scan).map_or(0, |b| b.len())
+    {
+        return TestResult::Fail("SCHED_SCAN_START did not reach the module");
+    }
+    if shell.start_sched_scan(scan.clone()) != Err(115) {
+        return TestResult::Fail("a second scheduled request accepted");
+    }
+    if report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != 0
+        || report(f.id, wire::OP_SCHED_SCAN_RESULTS, &[]) != 0
+        || report(f.id, wire::OP_SCHED_SCAN_RESULTS, &[0]) != -22
+    {
+        return TestResult::Fail("scheduled results not published");
+    }
+    if report(f.id, wire::OP_SCHED_SCAN_STOPPED, &[]) != 0 || shell.stop_sched_scan() != Err(2) {
+        return TestResult::Fail("a module-side end did not clear the request");
+    }
+    LAST_EVENT.store(0, Ordering::Release);
+    if shell.start_sched_scan(scan.clone()).is_err()
+        || shell.stop_sched_scan().is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_SCHED_SCAN_STOP)
+        || report(f.id, wire::OP_SCHED_SCAN_RESULT, &bss) != -22
+        || report(f.id, wire::OP_SCHED_SCAN_STOPPED, &[]) != 0
+    {
+        return TestResult::Fail("SCHED_SCAN_STOP did not end the request");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("plain REGISTER_WIPHY failed");
+    };
+    if plain.sched_scan_support().is_some()
+        || report(g.id, wire::OP_SCHED_SCAN_SUPPORT, &record) != -95
+        || plain.start_sched_scan(scan) != Err(crate::EOPNOTSUPP)
+    {
+        return TestResult::Fail("scheduled scan offered without ext::SCHED_SCAN");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_sched_scan_follows_ext_flags
 );

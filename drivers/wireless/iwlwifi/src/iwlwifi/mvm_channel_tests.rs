@@ -258,7 +258,8 @@ fn smoke_iwl_mvm_inactive_phy_linux_packed_geometry_and_masks() -> TestResult {
         return TestResult::Fail("MVM v1 PHY does not match native40-byte API77 layout");
     }
     let rlc = context.rlc_command(&nvm).unwrap();
-    if rlc[..4] != [0; 4] || rlc[4..8] != 0x2806u32.to_le_bytes() || rlc[8..] != [0; 24] {
+    // smps.rs: 1/1 chains before association, no RX diversity under BPS.
+    if rlc[..4] != [0; 4] || rlc[4..8] != 0x1406u32.to_le_bytes() || rlc[8..] != [0; 24] {
         return TestResult::Fail("MVM RLCv2 native32-byte profile differs from Linux");
     }
     for version in [0, 1, 3, 4] {
@@ -368,8 +369,11 @@ fn smoke_iwl_mvm_native_rlc_v2_uses_source_explicit_command_id_version() -> Test
             );
         }
         if explicit {
+            // A new channel context has 1/1 RX chains (mac80211 chan.c
+            // ieee80211_alloc_chanctx) and BPS allows no RX diversity
+            // (iwl_mvm_rx_diversity_allowed): valid 3 << 1 | 1 << 10 | 1 << 12.
             let mut expected = [0; 32];
-            expected[4..8].copy_from_slice(&[6, 40, 0, 0]);
+            expected[4..8].copy_from_slice(&0x1406u32.to_le_bytes());
             if p.bytes.get(8..) != Some(expected.as_slice()) {
                 return TestResult::Fail("native RLCv2 changed PHY identity/RX chains/extent");
             }

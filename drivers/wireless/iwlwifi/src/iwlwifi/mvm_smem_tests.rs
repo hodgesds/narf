@@ -100,10 +100,10 @@ fn smoke_mvm_tlc_amsdu_native_feedback_is_consumed_without_packet_or_radio_grant
         if h.device
             .state
             .try_lock()
-            .unwrap()
+            .ok_or("TLC feedback left the native state locked")?
             .owner
             .as_ref()
-            .unwrap()
+            .ok_or("TLC feedback retired or checked out the native owner")?
             .firmware_amsdu_limit(0)
             .is_some()
             || h.actor.lock().commands.len() != before

@@ -20,7 +20,7 @@ const KEY: u8 = 0x17;
 const HISTORY: usize = 32;
 
 struct NativeKey {
-    material: Zeroizing<[u8; 16]>,
+    material: Zeroizing<security::Key>,
     id: u8,
     group: bool,
     slot: u8,
@@ -105,12 +105,16 @@ struct Pending {
 
 /// An IGTK this owner installed with MGMT_MCAST_KEY (index 4 or 5).
 struct InstalledIgtk {
-    material: Zeroizing<[u8; 16]>,
+    material: Zeroizing<security::Key>,
     id: u16,
 }
 
 struct Exchange {
-    session: security::Session,
+    /// The in-driver supplicant; `None` for an external supplicant, whose
+    /// keys arrive through `add_key` (mvm_external.rs).
+    session: Option<security::Session>,
+    /// The controlled port of an external-supplicant association.
+    port: Option<alloc::boxed::Box<super::super::external_sme::Port>>,
     /// Negotiated PMF: every key carries `STA_KEY_MFP` and IGTKs are installed.
     pmf: bool,
     igtks: [Option<InstalledIgtk>; 2],
@@ -131,8 +135,17 @@ pub(super) struct Context {
     history: Vec<KeyHistory>,
     cookie: u32,
     mic_keys: bool,
+    /// `IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT` (68): Linux
+    /// `iwl_mvm_has_new_rx_api` gates GCMP, GCMP-256 and BIP-GMAC-128/256
+    /// (mvm/mac80211.c `iwl_mvm_mac_setup_register`, `iwl_mvm_send_sta_igtk`).
+    new_rx_api: bool,
+    /// `IWL_UCODE_TLV_API_DEPRECATE_TTAK` (41): RX status bit 7 is
+    /// REPLAY_ERROR, not TTAK_OK (`iwl_mvm_rx_crypto`).
+    deprecate_ttak: bool,
     /// Station identity whose radio-scoped ledger this owner adopted.
     ledger: Option<[u8; 6]>,
+    /// WOWLAN_KEK_KCK_MATERIAL was sent for the current D3 (mvm_d3_keys.rs).
+    d3_rekey: bool,
 }
 
 /// Radio-scoped retired-key ledgers, keyed by station MAC. A native owner
@@ -197,13 +210,43 @@ impl Context {
             history: Vec::new(),
             cookie: 0,
             mic_keys: api.api_changes[0] & (1 << 29) != 0,
+            new_rx_api: api.has_capability(68),
+            deprecate_ttak: api.api_changes[1] & (1 << 9) != 0,
             ledger: None,
+            d3_rekey: false,
         }
     }
     pub(super) fn ready(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|s| s.complete && !s.waiting && s.pending.is_none() && s.keys[0].is_some())
+        self.active.as_ref().is_some_and(|s| match &s.port {
+            // WLAN_STA_AUTHORIZED from the supplicant.
+            Some(port) => port.open && s.pending.is_none(),
+            None => s.complete && !s.waiting && s.pending.is_none() && s.keys[0].is_some(),
+        })
+    }
+    /// An external-supplicant association owns this RSNA.
+    pub(super) fn external(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.port.is_some())
+    }
+    /// The data and BIP suites this firmware installs: CCMP and AES-CMAC,
+    /// plus GCMP/GCMP-256/BIP-GMAC-128/256 with the new RX API.
+    pub(super) fn ciphers(&self) -> (&'static [u8], &'static [u8]) {
+        use super::super::sc_security::{DATA_CIPHERS, MGMT_CIPHERS};
+        if self.new_rx_api {
+            (&DATA_CIPHERS, &MGMT_CIPHERS)
+        } else {
+            (&DATA_CIPHERS[..1], &MGMT_CIPHERS[..1])
+        }
+    }
+    /// [`Self::ciphers`] plus the TKIP/WEP data ciphers an external
+    /// supplicant installs (mvm: firmware TKIP with MIC space and firmware
+    /// WEP for a station, `__iwl_mvm_mac_set_key`).
+    pub(super) fn external_ciphers(&self) -> (&'static [u8], &'static [u8]) {
+        use super::super::sc_security::{EXTERNAL_DATA_CIPHERS, MGMT_CIPHERS};
+        if self.new_rx_api {
+            (&EXTERNAL_DATA_CIPHERS, &MGMT_CIPHERS)
+        } else {
+            (&EXTERNAL_DATA_CIPHERS[..4], &MGMT_CIPHERS[..1])
+        }
     }
     pub(super) fn started(&self) -> bool {
         self.active.is_some()
@@ -220,6 +263,15 @@ impl Context {
         encrypted: bool,
     ) -> Result<(), &'static str> {
         let active = self.active.as_mut().ok_or("MVM RSNA owner missing")?;
+        if let Some(port) = active.port.as_mut() {
+            // rx.c ieee80211_frame_allowed: retained for the control port.
+            // The data owner admitted only EAPOL addressed to this station.
+            let Some(local) = ethernet.get(..6).and_then(|dest| dest.try_into().ok()) else {
+                return Ok(());
+            };
+            let _ = port.receive(local, ethernet, encrypted);
+            return Ok(());
+        }
         if active.incoming.len() == 8 {
             return Err("MVM EAPOL input overflow");
         }
@@ -228,18 +280,70 @@ impl Context {
     }
 }
 
+/// `iwl_mvm_send_sta_key` cipher flags (`fw/api/sta.h`): CCM (2) for
+/// CCMP; GCMP (5), plus KEY_32BYTES (bit 12) for GCMP-256; TKIP (3); WEP
+/// (1), plus WEP_13BYTES (bit 12) for WEP-104. `None` for a suite this
+/// ADD_STA_KEY path does not install.
+pub(super) fn sta_key_cipher_flags(cipher: u8) -> Option<u16> {
+    use narf_wireless::rsn::*;
+    match cipher {
+        CIPHER_CCMP_128 => Some(2),
+        CIPHER_GCMP_128 => Some(5),
+        CIPHER_GCMP_256 => Some(5 | 1 << 12),
+        CIPHER_TKIP => Some(3),
+        CIPHER_WEP40 => Some(1),
+        CIPHER_WEP104 => Some(1 | 1 << 12),
+        _ => None,
+    }
+}
+
 fn key_command(key: &NativeKey, remove: bool, mfp: bool) -> Zeroizing<[u8; 76]> {
+    key_command_cast(key, remove, mfp, key.group)
+}
+
+/// [`key_command`] with an explicit STA_KEY_MULTICAST: a WEP key goes to
+/// firmware as both (`iwl_mvm_set_sta_key`: "the same key is used for
+/// multicast and unicast", one key offset).
+fn key_command_cast(key: &NativeKey, remove: bool, mfp: bool, mcast: bool) -> Zeroizing<[u8; 76]> {
     let mut bytes = Zeroizing::new([0; 76]);
     bytes[1] = key.slot;
-    // Linux iwl_mvm_send_sta_key adds STA_KEY_MFP for an MFP station.
+    // Linux iwl_mvm_send_sta_key adds STA_KEY_MFP for an MFP station; the
+    // REMOVE form (__iwl_mvm_remove_sta_key) is NOT_VALID with NO_ENC.
+    // key_changes admits only suites with ADD flags.
+    let cipher = sta_key_cipher_flags(key.material.cipher()).unwrap_or(2);
     let flags = 8
         | u16::from(key.id) << 8
-        | if key.group { 1 << 14 } else { 0 }
+        | if mcast { 1 << 14 } else { 0 }
         | if mfp { super::pmf::STA_KEY_MFP } else { 0 }
-        | if remove { 1 << 11 } else { 2 };
+        | if remove { 1 << 11 } else { cipher };
     put16(&mut bytes[..], 2, flags);
+    if !remove && security::wep_cipher(key.material.cipher()) {
+        // memcpy(u.cmd.common.key + 3, key->key, key->keylen); no PN.
+        let material = key.material.material();
+        bytes[7..7 + material.len()].copy_from_slice(material);
+        return bytes;
+    }
+    if !remove && key.material.cipher() == narf_wireless::rsn::CIPHER_TKIP {
+        // The whole 32-octet key, then (API v2+) tx_mic_key/rx_mic_key from
+        // NL80211_TKIP_DATA_OFFSET_TX_MIC_KEY (16) / _RX_MIC_KEY (24). The
+        // RX TSC is iv16 then iv32, low octet first, with the v2 hole at
+        // 2/3; the TX TSC is LE64 like a PN.
+        let field = key.material.field();
+        bytes[4..36].copy_from_slice(field);
+        bytes[52..60].copy_from_slice(&field[24..32]);
+        bytes[60..68].copy_from_slice(&field[16..24]);
+        let tsc = key.rsc.to_le_bytes();
+        bytes[36..38].copy_from_slice(&tsc[..2]);
+        let tail = if key.api == 2 { 40 } else { 38 };
+        bytes[tail..tail + 4].copy_from_slice(&tsc[2..6]);
+        if !key.group {
+            bytes[68..76].copy_from_slice(&key.tx_pn.to_le_bytes());
+        }
+        return bytes;
+    }
     if !remove {
-        bytes[4..20].copy_from_slice(key.material.as_ref());
+        // memcpy(key->key, key->keylen) into the zeroed 32-octet field.
+        bytes[4..36].copy_from_slice(key.material.field());
         // Match sta.c's memcpy from ieee80211_key_seq.ccmp.pn (six
         // most-significant-first bytes). v2 leaves a hole at2/3; v3
         // keeps the six bytes contiguous. TX sequence below is LE64.
@@ -457,19 +561,22 @@ impl Owner {
         if pmf && station_rsn.is_none() {
             return Err("MVM PMF association RSNE absent");
         }
+        let ciphers = plan.map_or(narf_wireless::rsn::Ciphers::LEGACY, |plan| plan.ciphers());
         let snonce = Zeroizing::new(nonce()?);
-        let session =
-            security::Session::new(akm, *pmk, status.bssid, own, *snonce, rsn).with_pmf(pmf);
+        let session = security::Session::new(akm, *pmk, status.bssid, own, *snonce, rsn)
+            .with_pmf(pmf)
+            .with_ciphers(ciphers)?;
         let session = if bind_extensions {
             session.with_rsn_extensions(station_rsnxe, ap_rsnxe)?
         } else {
             session
         };
         self.security.active = Some(Exchange {
-            session: match station_rsn {
+            session: Some(match station_rsn {
                 Some(body) => session.with_station_rsn(body),
                 None => session,
-            },
+            }),
+            port: None,
             pmf,
             igtks: [None, None],
             keys: core::array::from_fn(|_| None),
@@ -581,7 +688,11 @@ impl Owner {
                 {
                     return Err("unprotected group rekey");
                 }
-                let response = active.session.process_with_nonce(pdu, &mut *nonce)?;
+                let response = active
+                    .session
+                    .as_mut()
+                    .ok_or("MVM RSNA without an in-driver supplicant")?
+                    .process_with_nonce(pdu, &mut *nonce)?;
                 if challenge {
                     active.waiting = true;
                 }
@@ -746,6 +857,14 @@ impl Owner {
         {
             return Err("unsupported MVM key update");
         }
+        if change
+            .pairwise
+            .iter()
+            .chain([&change.group])
+            .any(|key| sta_key_cipher_flags(key.cipher()).is_none())
+        {
+            return Err("unsupported MVM key cipher");
+        }
         let mut keys = Vec::new();
         let api = self.security.active.as_ref().unwrap().key_api;
         let peer = self.security_status()?.bssid;
@@ -779,11 +898,11 @@ impl Owner {
         for mut key in keys {
             let index = usize::from(key.slot);
             if let Some(old) = self.security.active.as_ref().unwrap().keys[index].as_ref() {
-                if old.material.as_ref() == key.material.as_ref() {
+                if *old.material == *key.material {
                     continue;
                 }
             }
-            let digest = key_digest(key.material.as_ref());
+            let digest = key_digest(key.material.material());
             let previous = self
                 .security
                 .history
@@ -804,14 +923,14 @@ impl Owner {
                         .security
                         .history
                         .iter()
-                        .any(|h| h.digest == key_digest(k.material.as_ref()))
+                        .any(|h| h.digest == key_digest(k.material.material()))
                 })
                 .count();
             if previous.is_none() && self.security.history.len() + fresh >= HISTORY
                 || install
                     .iter()
                     .flatten()
-                    .any(|k: &NativeKey| key_digest(k.material.as_ref()) == digest)
+                    .any(|k: &NativeKey| key_digest(k.material.material()) == digest)
             {
                 return Err("MVM key history exhausted/aliased");
             }
@@ -826,7 +945,7 @@ impl Owner {
         let key = self.security.active.as_ref().unwrap().keys[slot]
             .as_ref()
             .ok_or("MVM key retirement owner absent")?;
-        let digest = key_digest(key.material.as_ref());
+        let digest = key_digest(key.material.material());
         let index = self
             .security
             .history
@@ -906,7 +1025,7 @@ impl Owner {
             let index = usize::from(key.slot);
             let pmf = self.security.active.as_ref().unwrap().pmf;
             let body = key_command(key, false, pmf);
-            let digest = key_digest(key.material.as_ref());
+            let digest = key_digest(key.material.material());
             let (peer, group, id, rsc, tx_pn) = (key.peer, key.group, key.id, key.rsc, key.tx_pn);
             let old_history = if self.security.active.as_ref().unwrap().keys[index].is_some() {
                 Some(self.snapshot_key_history(index)?)
@@ -1016,11 +1135,10 @@ impl Owner {
         // and the RX epoch, with the KDE IPN as replay floor (mac80211
         // ieee80211_crypto_aes_cmac_decrypt over the installed rx_pn).
         if let Some((material, id, ipn)) = igtk {
-            data.pmf
-                .mfp
-                .install_active(*material, id)
-                .map_err(|_| "MVM IGTK key index invalid")?;
-            data.pmf.mfp.active.as_mut().unwrap().rx_pn = ipn;
+            let key =
+                narf_wireless::mfp::BipKey::new(material.cipher(), material.material(), id, ipn)
+                    .map_err(|_| "MVM IGTK key index invalid")?;
+            data.pmf.mfp.install_active(key);
         }
         let change = pending.change.as_ref().unwrap();
         for pn in &mut data.replay.group[usize::from(change.group_id)] {
@@ -1063,7 +1181,7 @@ impl Owner {
             else {
                 continue;
             };
-            let body = super::pmf::igtk_command(None, id, 0);
+            let body = super::pmf::igtk_command(None, id, 0)?;
             self.hardware
                 .command_with_header_version(0, super::pmf::MGMT_MCAST_KEY, &body[..], 0)
                 .await?;
@@ -1094,7 +1212,7 @@ impl Owner {
     async fn install_igtk(
         &mut self,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
-    ) -> Result<Option<(Zeroizing<[u8; 16]>, u16, u64)>, &'static str> {
+    ) -> Result<Option<(Zeroizing<security::Key>, u16, u64)>, &'static str> {
         let active = self.security.active.as_ref().unwrap();
         let Some((material, id, ipn)) = active
             .pending
@@ -1108,11 +1226,11 @@ impl Owner {
         let slot = usize::from(id - 4);
         if active.igtks[slot]
             .as_ref()
-            .is_some_and(|k| k.material.as_ref() == material.as_ref())
+            .is_some_and(|k| *k.material == *material)
         {
             return Ok(None);
         }
-        let body = super::pmf::igtk_command(Some(&material), id, ipn);
+        let body = super::pmf::igtk_command(Some(&material), id, ipn)?;
         self.qualified_link_command(0, super::pmf::MGMT_MCAST_KEY, &body[..], policy)
             .await?;
         self.security.active.as_mut().unwrap().igtks[slot] = Some(InstalledIgtk {
@@ -1305,6 +1423,10 @@ fn key_digest(key: &[u8]) -> [u8; 32] {
     hash.finalize()
 }
 
+#[path = "mvm_d3_keys.rs"]
+mod d3_keys;
+#[path = "mvm_external.rs"]
+mod external;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "mvm_security_tests.rs"]
 pub(super) mod tests;

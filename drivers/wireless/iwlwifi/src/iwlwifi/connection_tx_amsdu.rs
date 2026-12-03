@@ -19,7 +19,7 @@ impl Connection {
         }
     }
     pub(in crate::iwlwifi) fn can_batch(&self, category: usize) -> bool {
-        self.authorized
+        self.port_authorized()
             && !self.power_pending
             && self.phy.mode != 0
             && self.qos.is_some()
@@ -51,7 +51,14 @@ impl Connection {
         second: &[u8],
         category: usize,
     ) -> Result<Batch, &'static str> {
-        if !self.can_batch(category) {
+        // No A-MSDU under a TKIP/WEP TX key (mac80211 only aggregates on HT
+        // links, which TKIP/WEP never negotiate; a mixed BSS's TKIP group
+        // key protects no transmission).
+        if !self.can_batch(category)
+            || self
+                .tx_key()
+                .is_some_and(|key| super::super::security::legacy_cipher(key.cipher()))
+        {
             return Ok(Batch::Unsuited);
         }
         let tid = super::super::qos::TIDS[category];
@@ -84,15 +91,19 @@ impl Connection {
         if !hw.transmit_space(queue)? {
             return Ok(Batch::Busy);
         }
+        // Both subframes share one protection decision (external port:
+        // tx.c `ieee80211_tx_h_check_control_port_protocol` per frame).
+        let protected = match (
+            self.tx_protection(first, false),
+            self.tx_protection(second, false),
+        ) {
+            (Some(first), Some(second)) if first == second => first,
+            _ => return Ok(Batch::Unsuited),
+        };
         let (own, peer) = self.management_addresses();
-        let Some(mut frame) = frame_api::transmit_qos(
-            own,
-            peer,
-            self.sequence,
-            first,
-            self.security.is_some(),
-            tid,
-        ) else {
+        let Some(mut frame) =
+            frame_api::transmit_qos(own, peer, self.sequence, first, protected, tid)
+        else {
             return Ok(Batch::Unsuited);
         };
         frame.truncate(26);
@@ -109,7 +120,10 @@ impl Connection {
             Err(super::super::six_ghz_station::UPDATE_REQUIRED) => return Ok(Batch::Busy),
             result => result?,
         }
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
+        self.low_latency_tx(&frame);
+        self.stats_tx(&frame);
         Ok(Batch::Sent)
     }
 }

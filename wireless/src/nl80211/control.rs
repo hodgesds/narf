@@ -18,14 +18,29 @@ use zeroize::Zeroizing;
 mod ap_async;
 #[path = "ap_key_async.rs"]
 mod ap_key_async;
+#[path = "ibss.rs"]
+pub(super) mod ibss;
 #[path = "p2p_async.rs"]
 mod p2p_async;
 #[path = "p2p_scan_async.rs"]
 mod p2p_scan_async;
+#[path = "pmsr.rs"]
+pub(super) mod pmsr;
 #[path = "sched_async.rs"]
 mod sched_async;
+#[path = "tdls.rs"]
+pub(super) mod tdls;
 #[path = "virtual_async.rs"]
 mod virtual_async;
+
+#[path = "mlo.rs"]
+mod mlo;
+
+#[path = "mgmt_rx.rs"]
+pub(super) mod mgmt_rx;
+
+#[path = "hw_timestamp.rs"]
+pub(super) mod hw_timestamp;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "control_tests.rs"]
@@ -92,6 +107,8 @@ const ATTR_TIMEOUT: u16 = 272;
 const REGISTER_FRAME: u8 = 58;
 const FRAME: u8 = 59;
 const FRAME_TX_STATUS: u8 = 60;
+/// `NL80211_CMD_FRAME_WAIT_CANCEL` (mgmt_rx.rs).
+const FRAME_WAIT_CANCEL: u8 = 67;
 const EXTERNAL_AUTH: u8 = 127;
 const REMAIN_ON_CHANNEL: u8 = 55;
 const CANCEL_REMAIN_ON_CHANNEL: u8 = 56;
@@ -237,13 +254,35 @@ pub(crate) fn scheduled_results(
     name: &str,
     namespace: u64,
     index: u32,
+    results: Vec<(crate::BssInfo, Vec<u8>)>,
+) -> Result<(), crate::WirelessError> {
+    merge_scheduled_results(name, namespace, index, results, || source.current())
+}
+
+/// A loadable module's scheduled-scan results (`module_host`'s
+/// `SCHED_SCAN_RESULTS`): the same GET_SCAN cache merge, for the shell's own
+/// netdev. The module host already bound the session to this wiphy.
+pub(crate) fn module_scheduled_results(
+    name: &str,
+    namespace: u64,
+    index: u32,
+    results: Vec<(crate::BssInfo, Vec<u8>)>,
+) -> Result<(), crate::WirelessError> {
+    merge_scheduled_results(name, namespace, index, results, || Ok(()))
+}
+
+fn merge_scheduled_results(
+    name: &str,
+    namespace: u64,
+    index: u32,
     mut results: Vec<(crate::BssInfo, Vec<u8>)>,
+    current: impl Fn() -> Result<(), crate::WirelessError>,
 ) -> Result<(), crate::WirelessError> {
     let mut caches = CACHE.lock();
     if narf_net::iface::lookup_in(namespace, name).is_none_or(|link| link.ifindex != index) {
         return Err(crate::WirelessError::Denied);
     }
-    source.current()?;
+    current()?;
     results.truncate(SCAN_TABLE_MAX);
     let now = narf_time::wall::monotonic_ns();
     if let Some(cache) = caches.iter_mut().find(|c| c.name == name) {
@@ -922,28 +961,55 @@ fn elements(mut ie: &[u8]) -> Result<Vec<(u8, &[u8])>, i32> {
 /// FREQ_KHZ is refused because the frequency list would then be in kHz,
 /// which this handler does not decode.
 fn scan_flags(flags: u32, random_mac_supported: bool, connected: bool) -> Result<(), i32> {
-    scan_flags_sn(flags, random_mac_supported, connected, false)
+    scan_flags_sn(
+        flags,
+        random_mac_supported,
+        connected,
+        false,
+        crate::ScanFeatures::default(),
+    )
 }
 
 /// `scan_flags` plus `NL80211_SCAN_FLAG_RANDOM_SN` (bit 11), which
-/// `nl80211_check_scan_flags` gates on `NL80211_EXT_FEATURE_SCAN_RANDOM_SN`.
+/// `nl80211_check_scan_flags` gates on `NL80211_EXT_FEATURE_SCAN_RANDOM_SN`,
+/// and the flags a wiphy's `ScanFeatures` admit: LOW_PRIORITY (bit 0,
+/// `NL80211_FEATURE_LOW_PRIORITY_SCAN`), FILS_MAX_CHANNEL_TIME (4),
+/// ACCEPT_BCAST_PROBE_RESP (5), OCE_PROBE_REQ_HIGH_TX_RATE (6),
+/// OCE_PROBE_REQ_DEFERRAL_SUPPRESSION (7) and MIN_PREQ_CONTENT (12).
 fn scan_flags_sn(
     flags: u32,
     random_mac_supported: bool,
     connected: bool,
     random_sn_supported: bool,
+    features: crate::ScanFeatures,
 ) -> Result<(), i32> {
     const LOW_PRIORITY: u32 = 1 << 0;
     const RANDOM_ADDR: u32 = 1 << 3;
     const RANDOM_SN: u32 = 1 << 11;
     const FEATURE_GATED: u32 = 0x1ff0; // bits 4..=12
     const FREQ_KHZ: u32 = 1 << 13;
-    let gated = if random_sn_supported {
+    let mut gated = if random_sn_supported {
         FEATURE_GATED & !RANDOM_SN
     } else {
         FEATURE_GATED
     };
-    if flags & (LOW_PRIORITY | gated | FREQ_KHZ) != 0 {
+    for (supported, bit) in [
+        (features.fils_max_channel_time, 4),
+        (features.accept_bcast_probe_resp, 5),
+        (features.oce_probe_req_high_tx_rate, 6),
+        (features.oce_probe_req_deferral_suppression, 7),
+        (features.min_preq_content, 12),
+    ] {
+        if supported {
+            gated &= !(1 << bit);
+        }
+    }
+    let low_priority = if features.low_priority {
+        0
+    } else {
+        LOW_PRIORITY
+    };
+    if flags & (low_priority | gated | FREQ_KHZ) != 0 {
         return Err(EOPNOTSUPP);
     }
     if flags & RANDOM_ADDR != 0 && (!random_mac_supported || connected) {
@@ -1008,6 +1074,7 @@ struct ConnectCaps {
     max_scan_ssids: u8,
     max_scan_ie_len: u16,
     scan_random_sn: bool,
+    scan_features: crate::ScanFeatures,
 }
 
 impl ConnectCaps {
@@ -1028,6 +1095,7 @@ impl ConnectCaps {
             max_scan_ssids: iface.max_scan_ssids(),
             max_scan_ie_len: iface.max_scan_ie_len(),
             scan_random_sn: iface.supports_scan_random_sn(),
+            scan_features: iface.scan_features(),
         }
     }
 }
@@ -1057,6 +1125,7 @@ fn parse_operation(
             max_scan_ssids: 16,
             max_scan_ie_len: 512,
             scan_random_sn: false,
+            scan_features: crate::ScanFeatures::default(),
         },
         0,
     )
@@ -1093,6 +1162,7 @@ fn parse_operation_caps(
                 caps.scan_random_mac,
                 caps.connected,
                 caps.scan_random_sn,
+                caps.scan_features,
             )?;
             let random_mac = scan_random_mac(attrs, flags)?;
             let ssids = attr(attrs, 45)
@@ -1146,6 +1216,12 @@ fn parse_operation_caps(
             };
             let scan_flags = crate::ScanFlags {
                 random_sn: flags & (1 << 11) != 0,
+                low_priority: flags & 1 != 0,
+                fils_max_channel_time: flags & (1 << 4) != 0,
+                accept_bcast_probe_resp: flags & (1 << 5) != 0,
+                oce_probe_req_high_tx_rate: flags & (1 << 6) != 0,
+                oce_probe_req_deferral_suppression: flags & (1 << 7) != 0,
+                min_preq_content: flags & (1 << 12) != 0,
             };
             Ok(if scan_flags == crate::ScanFlags::default() {
                 Operation::Scan(request)
@@ -1415,6 +1491,12 @@ fn route(
     if matches!(command, REMAIN_ON_CHANNEL | CANCEL_REMAIN_ON_CHANNEL) {
         return roc_handle(command, bytes, context, deferred);
     }
+    if command == FRAME_WAIT_CANCEL && !dump {
+        return mgmt_rx::cancel_wait(bytes, context);
+    }
+    if command == hw_timestamp::SET_HW_TIMESTAMP && !dump {
+        return hw_timestamp::handle(bytes, context, deferred);
+    }
     if matches!(
         command,
         AUTHENTICATE
@@ -1442,6 +1524,19 @@ fn route(
     ) || command == SET_STATION && station_iface(bytes, context.net_ns_id)
     {
         return station_handle(command, bytes, context, deferred);
+    }
+    if command == mlo::SET_TID_TO_LINK_MAPPING && !dump {
+        return mlo::set_ttlm(bytes, context);
+    }
+    if matches!(command, tdls::TDLS_MGMT | tdls::TDLS_OPER) && !dump {
+        return tdls::handle(command, bytes, context);
+    }
+    if command == pmsr::PEER_MEASUREMENT_START && !dump {
+        return pmsr::handle(bytes, context, deferred);
+    }
+    // nl80211_new_station on a station interface admits only TDLS peers.
+    if command == NEW_STATION && station_iface(bytes, context.net_ns_id) {
+        return tdls::new_station(bytes, context);
     }
     if command == station::GET_REG {
         return station::get_reg(bytes, dump, context.net_ns_id);
@@ -1471,6 +1566,9 @@ fn route(
     }
     if matches!(command, SET_INTERFACE | GET_STATION) {
         return interface_handle(command, bytes, dump, context);
+    }
+    if matches!(command, ibss::JOIN_IBSS | ibss::LEAVE_IBSS) && !dump {
+        return ibss::handle(command, bytes, context);
     }
     if !matches!(command, SCAN | GET_SCAN | CONNECT | DISCONNECT) {
         return super::handle_in(command, bytes, dump, context.net_ns_id);
@@ -1746,6 +1844,8 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
     const ATTR_RTS_THRESHOLD: u16 = 64;
     const ATTR_ANTENNA_TX: u16 = 105;
     const ATTR_ANTENNA_RX: u16 = 106;
+    const ATTR_TX_POWER_SETTING: u16 = 97;
+    const ATTR_TX_POWER_LEVEL: u16 = 98;
 
     let attrs = attributes(bytes)?;
     reject_unknown(
@@ -1758,6 +1858,8 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
             ATTR_RTS_THRESHOLD,
             ATTR_ANTENNA_TX,
             ATTR_ANTENNA_RX,
+            ATTR_TX_POWER_SETTING,
+            ATTR_TX_POWER_LEVEL,
             38,  // WIPHY_FREQ
             159, // CHANNEL_WIDTH
             160, // CENTER_FREQ1
@@ -1810,6 +1912,17 @@ fn set_wiphy_handle(bytes: &[u8], context: RequestContext<'_>) -> Result<Vec<Gen
             return Err(EINVAL);
         }
         iface.set_antenna(tx, rx)?;
+    }
+
+    // `nl80211_set_wiphy`: a level is required unless the setting is
+    // AUTOMATIC; the driver's `set_tx_power` validates the rest.
+    if let Some(setting) = u32_attr(&attrs, ATTR_TX_POWER_SETTING)? {
+        let mbm = match u32_attr(&attrs, ATTR_TX_POWER_LEVEL)? {
+            _ if setting == 0 => 0,
+            Some(level) => level as i32,
+            None => return Err(EINVAL),
+        };
+        iface.set_tx_power(setting, mbm)?;
     }
 
     if let Some(threshold) = u32_attr(&attrs, ATTR_RTS_THRESHOLD)? {
@@ -2131,7 +2244,11 @@ fn survey_handle(bytes: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlRep
             let mut info = Vec::new();
             // enum nl80211_survey_info: FREQUENCY=1, NOISE=2, IN_USE=3,
             // TIME=4, TIME_BUSY=5, TIME_RX=7, TIME_TX=8, PAD=10.
-            push_attr(&mut info, 1, &survey.frequency_mhz.to_ne_bytes());
+            // A zero frequency is a radio-wide record without a channel
+            // (`nl80211_send_survey` puts FREQUENCY only for a channel).
+            if survey.frequency_mhz != 0 {
+                push_attr(&mut info, 1, &survey.frequency_mhz.to_ne_bytes());
+            }
             if let Some(noise) = survey.noise_dbm {
                 push_attr(&mut info, 2, &[noise as u8]);
             }
@@ -2149,6 +2266,9 @@ fn survey_handle(bytes: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlRep
             }
             if let Some(time_tx) = survey.time_tx_ms {
                 push_attr(&mut info, 8, &time_tx.to_ne_bytes());
+            }
+            if let Some(time_scan) = survey.time_scan_ms {
+                push_attr(&mut info, 9, &time_scan.to_ne_bytes()); // TIME_SCAN
             }
             let mut reply = Vec::new();
             push_attr(&mut reply, 3, &ifindex.to_ne_bytes());
@@ -2903,8 +3023,35 @@ fn interface_handle(
                 }
                 iface.validate_monitor_flags(flags).map_err(mlme_errno)?;
             }
+            // nl80211_parse_mon_options: NL80211_ATTR_MU_MIMO_GROUP_DATA
+            // (NLA_EXACT_LEN 24) and _FOLLOW_MAC_ADDR (NLA_EXACT_LEN 6).
+            let groups = attr(&attrs, 231)
+                .map(|raw| <[u8; 24]>::try_from(raw).map_err(|_| EINVAL))
+                .transpose()?;
+            let follow = attr(&attrs, 232)
+                .map(|raw| <[u8; 6]>::try_from(raw).map_err(|_| EINVAL))
+                .transpose()?;
+            if groups.is_some() || follow.is_some() {
+                if new != MONITOR {
+                    return Err(EINVAL);
+                }
+                if !iface.supports_mu_mimo_air_sniffer() {
+                    return Err(EOPNOTSUPP);
+                }
+            }
+            // Bits 0 and 63 are reserved (cfg80211 tests byte 23 bit 7).
+            if groups.is_some_and(|g| g[0] & 1 != 0 || g[23] & 0x80 != 0) {
+                return Err(EINVAL);
+            }
             if new != current {
                 iface.set_iftype(new).map_err(mlme_errno)?;
+                // cfg80211_change_iface -> cfg80211_mlme_purge_registrations.
+                mgmt_rx::purge(iface.name());
+            }
+            if groups.is_some() || follow.is_some() {
+                iface
+                    .set_monitor_mu_mimo(groups, follow)
+                    .map_err(mlme_errno)?;
             }
             if let Some(enabled) = four_addr {
                 // A supported station owns the retained state. A clear on a
@@ -2922,7 +3069,8 @@ fn interface_handle(
             } else {
                 Some(mac_attr(&attrs, 6)?.ok_or(EINVAL)?)
             };
-            let ap = matches!(iface.current_iftype(), 3 | 9);
+            // IBSS peers are listed like AP stations (mac80211 sta_info).
+            let ap = matches!(iface.current_iftype(), 1 | 3 | 9);
             let peers = if ap {
                 match wanted {
                     Some(peer) if iface.ap_station_info(peer).is_some() => alloc::vec![peer],
@@ -3045,6 +3193,38 @@ fn put_sta_rate(out: &mut Vec<u8>, kind: u16, r: &crate::RateInfo) {
 
 /// The STA_INFO members a driver tracks (`nl80211_send_station`).
 fn sta_info_attrs(info: &mut Vec<u8>, s: &crate::StationInfo) {
+    if let Some(v) = s.connected_time_s {
+        push_attr(info, 16, &v.to_ne_bytes()); // CONNECTED_TIME
+    }
+    if let Some(v) = s.inactive_time_ms {
+        push_attr(info, 1, &v.to_ne_bytes()); // INACTIVE_TIME
+    }
+    // nl80211_send_station: the u32 RX_BYTES/TX_BYTES carry the truncated
+    // 64-bit count beside RX_BYTES64/TX_BYTES64.
+    if let Some(v) = s.rx_bytes {
+        push_attr(info, 2, &(v as u32).to_ne_bytes());
+    }
+    if let Some(v) = s.tx_bytes {
+        push_attr(info, 3, &(v as u32).to_ne_bytes());
+    }
+    if let Some(v) = s.rx_bytes {
+        push_attr(info, 23, &v.to_ne_bytes()); // RX_BYTES64
+    }
+    if let Some(v) = s.tx_bytes {
+        push_attr(info, 24, &v.to_ne_bytes()); // TX_BYTES64
+    }
+    if let Some(v) = s.expected_throughput_kbps {
+        push_attr(info, 27, &v.to_ne_bytes()); // EXPECTED_THROUGHPUT
+    }
+    if let Some(v) = s.beacon_loss_count {
+        push_attr(info, 18, &v.to_ne_bytes()); // BEACON_LOSS
+    }
+    if let Some(v) = s.beacon_rx {
+        push_attr(info, 29, &v.to_ne_bytes()); // BEACON_RX
+    }
+    if let Some(v) = s.beacon_signal_avg_dbm {
+        push_attr(info, 30, &[v as u8]); // BEACON_SIGNAL_AVG
+    }
     if let Some(v) = s.rx_packets {
         push_attr(info, 9, &v.to_ne_bytes());
     }
@@ -3457,6 +3637,10 @@ fn mlme_handle(
         })
         .ok_or(ENODEV)?;
     let admin = authority(&context, iface.as_ref())?;
+    // cfg80211-owned registrations (mgmt_rx.rs): NEED_WDEV, not UP.
+    if command == REGISTER_FRAME && mgmt_rx::supported(iface.as_ref()) {
+        return mgmt_rx::register(iface.as_ref(), index, &attrs, &context);
+    }
     if command == FRAME && p2p_async::netdev_management_supported(iface.as_ref(), true) {
         return p2p_async::frame(bytes, context, deferred);
     }
@@ -3623,11 +3807,10 @@ fn sme_command(
             {
                 return Err(EINVAL);
             }
-            // A WEP key (nl80211_parse_key) needs a WEP cipher suite, which
-            // no NARF wiphy has.
-            if attr(attrs, 80).is_some() || attr(attrs, 8).is_some() {
-                return Err(EINVAL);
-            }
+            // A WEP key (nl80211_parse_key) needs a listed WEP cipher suite;
+            // it serves Shared Key authentication, which no NARF owner runs
+            // (the driver refuses that auth type), so it is not passed on.
+            station::authenticate_key(iface.as_ref(), attrs)?;
             if !has_op || !station {
                 return Err(EOPNOTSUPP);
             }
@@ -4194,11 +4377,7 @@ fn ap_handle_with(
                 return Err(EINVAL);
             }
             if iface.ap_control_generation().is_some() {
-                if fils.is_some()
-                    || unsol_bcast_probe_resp.is_some()
-                    || ftm_responder.is_some()
-                    || he_bss_color.is_some()
-                {
+                if fils.is_some() || unsol_bcast_probe_resp.is_some() || he_bss_color.is_some() {
                     return Err(EOPNOTSUPP);
                 }
                 return ap_async::defer(
@@ -4211,6 +4390,7 @@ fn ap_handle_with(
                         head.map(|value| value.to_vec()),
                         tail.map(|value| value.to_vec()),
                         probe_resp.map(|value| value.to_vec()),
+                        ftm_responder,
                     ),
                 );
             }
@@ -4808,7 +4988,9 @@ async fn execute(
                 roaming = iface
                     .connected_bssid()
                     .is_some_and(|current| current != bss.bssid);
-                if roaming {
+                if roaming && mlo && iface.supports_mlo() {
+                    iface.roam_mlo(request).await
+                } else if roaming {
                     iface.roam(request).await
                 } else if mlo && iface.supports_mlo() {
                     iface.associate_mlo(request).await

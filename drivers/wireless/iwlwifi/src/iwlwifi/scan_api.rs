@@ -37,6 +37,18 @@ pub(super) fn passive_channels(
 ) -> Result<Vec<u8>, &'static str> {
     base_channels(version, uid, channels, false)
 }
+/// mld/scan.c `iwl_mld_int_mlo_scan_start`: one request over every usable
+/// link's channel. A 6 GHz channel outside a 6 GHz scan is allowed only
+/// here and is always FORCE_PASSIVE (`iwl_mld_scan_cmd_set_chan_params`:
+/// "The only exception is MLO scan, which has to be passive"), with no
+/// 6 GHz general flags: the periodic channel encoding.
+pub(super) fn mlo_channels(
+    version: u8,
+    uid: u32,
+    channels: &[super::native_band::Channel],
+) -> Result<Vec<u8>, &'static str> {
+    base_channels(version, uid, channels, true)
+}
 fn base_channels(
     version: u8,
     uid: u32,
@@ -217,6 +229,8 @@ pub struct Mpdu<'a> {
     /// Actual native MLD firmware link, independent of the AP spec id.
     pub(super) raw_fw_link: u8,
     pub rssi: i8,
+    /// The descriptor's raw chain energies (A, B), 0 = no measurement.
+    pub energy: [u8; 2],
     pub rate_n_flags: u32,
     pub status: u32,
     pub reorder: u32,
@@ -225,9 +239,22 @@ pub struct Mpdu<'a> {
     pub amsdu: bool,
     pub amsdu_index: u8,
     pub amsdu_last: bool,
+    /// `FH_RSCSR_RADA_EN` of the RX packet: the data path stripped a TKIP
+    /// ICV and Michael MIC (or a WEP ICV). Parsers start with it set, as
+    /// for every data frame of a station; [`Self::with_packet_flags`]
+    /// applies the packet's own word.
+    pub rada: bool,
 }
 
+/// `FH_RSCSR_RADA_EN` (iwl-trans.h).
+pub const FH_RSCSR_RADA_EN: u32 = 1 << 26;
+
 impl<'a> Mpdu<'a> {
+    /// Take `rada` from the RX packet's `len_n_flags`.
+    pub fn with_packet_flags(mut self, len_n_flags: u32) -> Self {
+        self.rada = len_n_flags & FH_RSCSR_RADA_EN != 0;
+        self
+    }
     /// Firmware padding follows the MAC header and any crypto IV.
     /// The envelope says how many CRC/MIC bytes remain at the tail.
     pub fn body(&self, header_len: usize, crypto_len: usize) -> Option<&'a [u8]> {
@@ -271,6 +298,7 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
         raw_band: bytes[7] >> 6,
         raw_fw_link: bytes[7] & 15,
         rssi: -(energy.min(127) as i8),
+        energy: [energy_a, energy_b],
         rate_n_flags: u32::from_le_bytes(bytes[energy_offset - 4..energy_offset].try_into().ok()?),
         status,
         reorder: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
@@ -279,6 +307,7 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
         amsdu: bytes[3] & 0x40 != 0,
         amsdu_index: bytes[4] & 0x7f,
         amsdu_last: bytes[4] & 0x80 != 0,
+        rada: true,
     })
 }
 

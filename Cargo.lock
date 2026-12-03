@@ -2986,6 +2986,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-wireless-iwlmei"
+version = "0.0.0"
+dependencies = [
+ "narf-drivers-platform",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
 name = "narf-drivers-wireless-iwlwifi"
 version = "0.0.0"
 dependencies = [
@@ -2997,7 +3008,11 @@ dependencies = [
  "narf-crypto",
  "narf-driver-macros",
  "narf-drivers",
+ "narf-drivers-leds",
  "narf-drivers-wireless-core",
+ "narf-drivers-wireless-iwlmei",
+ "narf-efi",
+ "narf-filesystem",
  "narf-firmware",
  "narf-firmware-smbios",
  "narf-interrupts",
@@ -3638,6 +3653,7 @@ dependencies = [
  "narf-drivers-hwmon",
  "narf-drivers-leds",
  "narf-drivers-usb",
+ "narf-efi",
  "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",

@@ -178,14 +178,15 @@ pub fn scan_config(nvm: &Nvm) -> [u8; 12] {
     out
 }
 
-/// Required post-INIT_COMPLETE defaults for the continuously awake station
-/// profile. Linux: mld/coex.c, fw/init.c, mld/power.c and cfg/{ax210,bz,sc}.c.
+/// Required post-INIT_COMPLETE defaults for the station profile (device
+/// power save under the default balanced power scheme, ps.rs). Linux:
+/// fw/init.c, mld/power.c and cfg/{ax210,bz,sc}.c; `BT_CONFIG` is built
+/// by coex.rs.
 /// Choose by the PCI configuration, since BE200 uses the discrete GL
 /// configuration while Sc uses the integrated configuration despite both
 /// having Bz-format RFH completions.
 #[derive(Debug)]
 pub struct RuntimeConfiguration {
-    pub coexistence: [u8; 8],
     pub soc: [u8; 8],
     pub power: [u8; 4],
 }
@@ -208,17 +209,27 @@ pub fn runtime_configuration(
         0x6e70 | 0x9327 | 0xd240 | 0xd340 | 0xe340 | 0xe440 => (2 | (2 << 2), 12000),
         _ => return Err("unsupported firmware runtime PCI configuration"),
     };
-    let mut out = RuntimeConfiguration {
-        coexistence: [0; 8],
-        soc: [0; 8],
-        power: [0; 4],
+    // Ty/So/Ma (AX210/AX211) run Linux's mvm op-mode, GL/Sc run mld. Both
+    // enable device power save outside CAM (mvm/power.c
+    // iwl_mvm_power_update_device, mld/power.c iwl_mld_update_device_power).
+    let op = if matches!(device, 0x2725 | 0x51f0 | 0x54f0 | 0x7e40) {
+        super::ps::OpMode::Mvm
+    } else {
+        super::ps::OpMode::Mld
     };
-    put32(&mut out.coexistence, 0, 1); // BT_COEX_NW.
-    put32(&mut out.coexistence, 4, 1 | (1 << 4)); // MPLUT + HIGH_BAND_RET.
+    let mut out = RuntimeConfiguration {
+        soc: [0; 8],
+        power: super::ps::device_power(
+            op,
+            super::ps::POWER_SCHEME,
+            false,
+            false,
+            power_version,
+            false,
+        ),
+    };
     put32(&mut out.soc, 0, flags);
     put32(&mut out.soc, 4, latency);
-    // Linux IWL_POWER_SCHEME_CAM: power saving disabled. Runtime PM and
-    // suspend are not implemented by this profile; never let firmware sleep.
     Ok(out)
 }
 

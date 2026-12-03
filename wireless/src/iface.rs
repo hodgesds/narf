@@ -35,6 +35,8 @@ bitflags::bitflags! {
         const AP      = 1 << 1;
         const MONITOR = 1 << 2;
         const P2P     = 1 << 3;
+        /// `NL80211_IFTYPE_ADHOC` (IBSS).
+        const ADHOC   = 1 << 4;
     }
 }
 

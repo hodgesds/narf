@@ -57,6 +57,17 @@ pub(super) struct Session {
     default_igtk: Option<u8>,
     history: Arc<IrqSafeSpinLock<super::sc_security::KeyHistory>>,
     qualification: Option<alloc::boxed::Box<super::mvm_boot::ApPreparedPower>>,
+    /// BSS_CHANGED_TXPOWER after a user-level change: the link power is
+    /// re-sent by the device's control worker (`service_power`).
+    power_pending: bool,
+}
+
+/// `bss_conf.txpower` of the AP/GO link (mac80211
+/// `__ieee80211_recalc_txpower`): the channel's regulatory power bounded by
+/// the user level (SET_WIPHY TX power, §3.85).
+fn user_link_power(program: &super::mld_policy::Program, hw: &Hardware) -> i8 {
+    hw.user_tx_power()
+        .map_or(program.power(), |user| user.min(program.power()))
 }
 pub(super) fn supported(hw: &Hardware) -> bool {
     let tuple = if hw.is_mvm89() {
@@ -88,6 +99,9 @@ impl Session {
     ) -> Result<Self, &'static str> {
         if !supported(hw) {
             return Err("actual native AP command consumer unsupported");
+        }
+        if !plan.ciphers_installable(hw.ap_aead_ciphers()) {
+            return Err("AP RSNE cipher not installed by this firmware");
         }
         proof.check()?;
         let domain = policy.snapshot()?;
@@ -147,6 +161,9 @@ impl Session {
         if hw.ap_legacy_selected() != power.is_some() {
             return Err("AP native adapter lacks exact role-qualified power owner");
         }
+        if !plan.ciphers_installable(hw.ap_aead_ciphers()) {
+            return Err("AP RSNE cipher not installed by this firmware");
+        }
         hw.source_fence()?.invoke(|| Ok(()))?;
         hw.install_ap_owner(proof.clone())?;
         let epoch = hw.close_receive_epoch()?;
@@ -189,7 +206,7 @@ impl Session {
             let power = super::station_api::tx_power(
                 hw.command_version(1, 0x9f)
                     .ok_or("AP native TX power ABI absent")?,
-                program.power(),
+                user_link_power(&program, hw),
             )?;
             command(hw, 1, 0x9f, &power).await?;
         }
@@ -226,7 +243,39 @@ impl Session {
             default_igtk: None,
             history,
             qualification,
+            power_pending: false,
         })
+    }
+    /// A user TX power change (`ieee80211_recalc_txpower` →
+    /// BSS_CHANGED_TXPOWER) for the AP/GO link.
+    pub fn request_power_update(&mut self) {
+        self.power_pending = true;
+    }
+    pub fn power_pending(&self) -> bool {
+        self.power_pending
+    }
+    /// mvm/mac80211.c `iwl_mvm_set_tx_power` / mld/power.c
+    /// `iwl_mld_set_tx_power` on BSS_CHANGED_TXPOWER: the AP/GO link's
+    /// REDUCE_TX_POWER with the regulatory (or Gen2 qualified) power
+    /// bounded by the current user level.
+    pub async fn service_power(&mut self, hw: &mut Hardware) -> Result<(), &'static str> {
+        self.power_pending = false;
+        self.current()?;
+        let body = match &self.qualification {
+            Some(prepared) => prepared
+                .ap_user_link(hw.user_tx_power())
+                .ok_or("AP link power has no acknowledged receipt")?
+                .to_vec(),
+            None => {
+                hw.ensure_platform_power().await?;
+                super::station_api::tx_power(
+                    hw.command_version(1, 0x9f)
+                        .ok_or("AP native TX power ABI absent")?,
+                    user_link_power(&self.program, hw),
+                )?
+            }
+        };
+        command(hw, 1, 0x9f, &body).await
     }
     pub(super) fn data_publication(&self) -> super::ap_owner::DataPublication {
         self.data_epoch.publication()
@@ -564,7 +613,28 @@ impl Session {
     }
     pub async fn key(&mut self, hw: &mut Hardware, p: &KeyParams) -> Result<(), &'static str> {
         self.current()?;
-        if p.key.len() != 16 || !self.plan.secure() || (!p.seq.is_empty() && p.seq.len() != 6) {
+        // mvm/mld set_key on an AP vif: CCMP/GCMP/GCMP-256 data keys and
+        // AES-CMAC/BIP-GMAC IGTKs (the AEAD suites only with the new RX API),
+        // each matching the advertised RSNE.
+        let suite = (p.cipher >> 8 == 0x0000_0fac).then_some(p.cipher as u8);
+        let native = suite
+            .filter(|&cipher| {
+                let mgmt = narf_wireless::rsn::mgmt_cipher_key_len(cipher).is_some();
+                let aead = hw.ap_aead_ciphers();
+                (if mgmt {
+                    super::sc_security::MGMT_CIPHERS.contains(&cipher)
+                        && (aead || cipher == narf_wireless::rsn::CIPHER_BIP_CMAC_128)
+                } else {
+                    super::sc_security::DATA_CIPHERS.contains(&cipher)
+                        && (aead || cipher == narf_wireless::rsn::CIPHER_CCMP_128)
+                }) && self.plan.key_cipher_allowed(
+                    cipher,
+                    p.pairwise,
+                    !p.pairwise && matches!(p.idx, 4 | 5),
+                ) && mgmt == (!p.pairwise && matches!(p.idx, 4 | 5))
+            })
+            .and_then(|cipher| super::security::Key::new(cipher, &p.key));
+        if !self.plan.secure() || (!p.seq.is_empty() && p.seq.len() != 6) {
             return Err("AP key material/cipher/RSC contract invalid");
         }
         let floor = if p.seq.is_empty() {
@@ -594,27 +664,19 @@ impl Session {
         {
             return Err("AP IGTK has no advertised PMF capability");
         }
-        if p.pairwise && (p.idx != 0 || p.cipher != narf_wireless::CIPHER_SUITE_CCMP)
-            || !p.pairwise
-                && (p.peer.is_some()
-                    || p.idx > 5
-                    || p.cipher
-                        != if igtk {
-                            narf_wireless::CIPHER_SUITE_AES_CMAC
-                        } else {
-                            narf_wireless::CIPHER_SUITE_CCMP
-                        })
+        if p.pairwise && p.idx != 0
+            || !p.pairwise && (p.peer.is_some() || p.idx > 5)
             || p.default_mgmt && !igtk
         {
             return Err("AP key identity/cipher has no native role");
         }
+        let native = zeroize::Zeroizing::new(native.ok_or("AP key cipher has no native role")?);
         let station = peer.map_or(if igtk { ap_wire::BCAST } else { ap_wire::MCAST }, |i| {
             self.peers[i].id
         });
         let pmf = peer.is_some_and(|i| self.peers[i].config.mfp.unwrap_or(false));
-        let material: &[u8; 16] = p.key.as_slice().try_into().unwrap();
         let mut hash = narf_crypto::sha256::Sha256::new();
-        hash.update(material);
+        hash.update(native.material());
         let digest = hash.finalize();
         let old = peer.and_then(|i| self.peers[i].key).or_else(|| {
             self.groups
@@ -644,7 +706,7 @@ impl Session {
             return Ok(());
         }
         let authorized = peer.is_some_and(|i| self.peers[i].authorized);
-        self.history.lock().reserve([Some(material), None, None])?;
+        self.history.lock().reserve([Some(&native), None, None])?;
         self.epoch = hw.close_receive_epoch()?;
         if let Some(i) = peer {
             self.peers[i].authorized = false;
@@ -658,7 +720,7 @@ impl Session {
             remove_key(hw, old).await?;
         }
         let mut body =
-            super::sc_security::key_command(p.idx, !p.pairwise, pmf, Some(material), floor)?;
+            super::sc_security::key_command(p.idx, !p.pairwise, pmf, &native, true, floor)?;
         put32(&mut body[..], 4, 1u32 << station);
         let flags = u32::from_le_bytes(body[12..16].try_into().unwrap()) & !8; // AP group is TX, never station NO_TX.
         put32(&mut body[..], 12, flags);
@@ -667,7 +729,7 @@ impl Session {
         let software = peer.is_none() && (self.plan.go.is_some() || igtk && hw.ap_software_bip());
         let gtk = if host_gtk {
             Some(super::p2p_go_key::Gtk::new(
-                p.idx, *material, self.own, floor,
+                p.idx, &native, self.own, floor,
             )?)
         } else {
             None
@@ -676,7 +738,7 @@ impl Session {
             // Linux chooses host CMAC on this actual capability profile.
             // The exact native flush/RX/source prefix still owns transition;
             // no fabricated empty SEC_KEY receipt promotes a host IGTK.
-            let key = bip::Key::new(p.idx, *material)?;
+            let key = bip::Key::new(p.idx, &native)?;
             Some(if self.plan.go.is_some() {
                 key.with_floor(floor)?
             } else {
@@ -843,13 +905,13 @@ impl Session {
         if id <= 3 {
             let gtk = self.go_gtk.iter().find(|key| key.id == id).ok_or(2)?;
             Ok(narf_wireless::KeySequence {
-                cipher: narf_wireless::CIPHER_SUITE_CCMP,
+                cipher: 0x000f_ac00 | u32::from(gtk.cipher()),
                 seq: gtk.sequence(),
             })
         } else {
             let igtk = self.bip.iter().find(|key| key.id() == id).ok_or(2)?;
             Ok(narf_wireless::KeySequence {
-                cipher: narf_wireless::CIPHER_SUITE_AES_CMAC,
+                cipher: 0x000f_ac00 | u32::from(igtk.cipher()),
                 seq: igtk.sequence(),
             })
         }
@@ -1009,7 +1071,7 @@ async fn retire_epoch(
         }
         let protected = peer.key.is_some() && peer.config.mfp.unwrap_or(false);
         if protected {
-            if f[1] & 0x40 == 0 || mpdu.status & 0x7c0 != 0x240 {
+            if f[1] & 0x40 == 0 || !super::sc_security::rx_decrypted(mpdu.status & 0x7c0) {
                 continue;
             }
             let Some(iv) = f.get(24..32) else {
@@ -1035,5 +1097,8 @@ async fn retire_epoch(
 #[path = "ap_packet.rs"]
 pub(super) mod packet;
 
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "ap_aead_tests.rs"]
+mod aead_tests;
 #[path = "ap_bip.rs"]
 mod bip;

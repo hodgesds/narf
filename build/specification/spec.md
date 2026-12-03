@@ -85,6 +85,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   whole-driver fixtures as `lib/modules/test-fixtures/<name>.ko.lz4`
   envelopes (intel_gpu, ath9k, ath10k, ath11k, brcmfmac, iwlwifi, mt76, rtl,
   rtw88), because the archive stays resident in guest RAM for the whole boot.
+  The kernel-test phase also enables `narf-modules/firmware-test` for native
+  bound-PCI BIOS KABI fixtures; the production boot phase strips that feature.
 
 - `NARF_FIRMWARE_TRUSTED_KEYS=/absolute/path/keys.txt` embeds firmware
   verification public keys (one 64-digit hex Ed25519 key per line).

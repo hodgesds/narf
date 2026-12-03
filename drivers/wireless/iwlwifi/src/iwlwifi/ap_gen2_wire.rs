@@ -1,11 +1,9 @@
 //! API77's actual legacy command/RX consumer. Retaining these ABI facts
 //! grants no AP role, power, key, beacon or controlled-port authority.
 //! Linux mvm/{sta,phy-ctxt}.c and fw/api/{sta,phy-ctxt}.h.
-use super::{
-    boot_context::{put16, put32},
-    firmware_api::FirmwareApi,
-    station_api::Nvm,
-};
+#[cfg(feature = "builtin")]
+use super::boot_context::put16;
+use super::{boot_context::put32, firmware_api::FirmwareApi, station_api::Nvm};
 use alloc::{vec, vec::Vec};
 
 pub(super) struct Adapter {
@@ -59,6 +57,7 @@ impl Adapter {
             software_bip: !api.has_capability(109),
         })
     }
+    #[cfg(feature = "builtin")]
     pub fn peer(&self, canonical: &[u8; 104]) -> Result<(u8, [u8; 48]), &'static str> {
         let word = |at| u32::from_le_bytes(canonical[at..at + 4].try_into().unwrap());
         let id = u8::try_from(word(0)).map_err(|_| "API77 AP station ID overflow")?;
@@ -105,6 +104,67 @@ impl Adapter {
             body[17] = 1 << 2; // STA_MODIFY_UAPSD_ACS
             body[46] = sp as u8;
             body[47] = ac as u8;
+        }
+        Ok((id, body))
+    }
+    /// ADD_STA v12 for an IBSS owner's station (`ibss_session.rs`): the
+    /// multicast station (mvm/mld-sta.c `iwl_mvm_mld_add_mcast_sta`), the
+    /// broadcast-management station at the IBSS BSSID
+    /// (`iwl_mvm_mld_add_bcast_sta`: `baddr = link_conf->bssid` for ADHOC)
+    /// and a peer as mvm/sta.c `iwl_mvm_sta_send_to_fw` sends it for an
+    /// IBSS member: `IWL_STA_LINK`, `assoc_id` 0 and, only for a WMM peer,
+    /// `STA_MODIFY_UAPSD_ACS` with `sp_length` 128 and no U-APSD ACs.
+    #[cfg(feature = "builtin")]
+    pub fn ibss_peer(&self, canonical: &[u8; 104]) -> Result<(u8, [u8; 48]), &'static str> {
+        let word = |at| u32::from_le_bytes(canonical[at..at + 4].try_into().unwrap());
+        let id = u8::try_from(word(0)).map_err(|_| "API77 IBSS station ID overflow")?;
+        let kind = word(24);
+        let sp = word(64);
+        let address: [u8; 6] = canonical[8..14].try_into().unwrap();
+        let shape = match kind {
+            0 => {
+                (super::ap_wire::FIRST_PEER
+                    ..super::ap_wire::FIRST_PEER + super::ap_wire::MAX_PEERS as u8)
+                    .contains(&id)
+                    && matches!(sp, 0 | 128)
+                    && address[0] & 1 == 0
+                    && word(36) == 0
+            }
+            1 => id == super::ap_wire::BCAST && address[0] & 1 == 0 && word(36) == 1 && sp == 0,
+            2 => {
+                id == super::ap_wire::MCAST
+                    && address == [3, 0, 0, 0, 0, 0]
+                    && word(36) == 0
+                    && sp == 0
+            }
+            _ => false,
+        };
+        if !shape
+            || address == [0; 6]
+            || canonical[16..22] != canonical[8..14]
+            || canonical[4..8] != [0; 4]
+            || canonical[14..16] != [0; 2]
+            || canonical[22..24] != [0; 2]
+            || word(28) != 0
+            || canonical[32..36] != [0; 4]
+            || canonical[40..64] != [0; 24]
+            || word(68) != 0
+            || canonical[72..] != [0; 32]
+        {
+            return Err("API77 IBSS station role/address contract invalid");
+        }
+        let mut body = [0; 48];
+        body[0] = u8::from(self.stations & (1u32 << id) != 0);
+        put16(&mut body, 2, u16::MAX);
+        body[8..14].copy_from_slice(&address);
+        body[16] = id;
+        body[35] = kind as u8;
+        if kind == 0 {
+            put32(&mut body, 24, (3 << 26) | (3 << 28) | (1 << 17));
+            if sp != 0 {
+                body[17] = 1 << 2; // STA_MODIFY_UAPSD_ACS
+                body[46] = sp as u8;
+            }
         }
         Ok((id, body))
     }

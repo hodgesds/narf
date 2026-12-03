@@ -61,6 +61,20 @@ pub(super) struct Prepared {
     /// PMF receive owner (IGTKs, management PN) when `status.pmf`.
     pub(super) pmf: super::pmf::PmfRx,
     pub(super) tx_amsdu: super::tx_amsdu::Limits,
+    /// Station power save and CQM RSSI (mvm_ps.rs); `None` without a
+    /// supported MAC/device power ABI.
+    pub(super) ps: Option<alloc::boxed::Box<super::ps_station::PowerSave>>,
+    /// Station channel-switch following (mvm_csa.rs).
+    pub(super) csa: Option<alloc::boxed::Box<super::csa_station::Switch>>,
+    /// The AP station's statistics (mvm_stats.rs).
+    pub(super) stats: Option<alloc::boxed::Box<super::super::station_stats::Counters>>,
+    /// The association's TDLS peers (mvm_tdls.rs).
+    #[cfg(feature = "builtin")]
+    pub(super) tdls: Option<alloc::boxed::Box<super::tdls_station::Peers>>,
+    /// Declined management frames for cfg80211_rx_mgmt
+    /// (mvm_station_frames.rs).
+    #[cfg(feature = "builtin")]
+    pub(super) management_rx: Option<alloc::boxed::Box<super::super::station_frames::Inbox>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -132,7 +146,7 @@ fn edca(local: [u8; 6], use_11b: bool) -> [u8; 208] {
     bytes
 }
 
-fn tlc(version: u8, rates: u16, chains: u8) -> Result<Vec<u8>, &'static str> {
+pub(super) fn tlc(version: u8, rates: u16, chains: u8) -> Result<Vec<u8>, &'static str> {
     // rs-fw.c converts v4 to v3 and omits the final max_tx_op dword
     // belowv3. Legacy20 has no HT/SGI/A-MSDU, so all remaining fields0.
     let length = match version {
@@ -208,7 +222,9 @@ impl Owner {
             return false;
         }
         match policy().and_then(|p| self.data_ready(&p)) {
-            Ok(status) => !status.protected || self.security.ready(),
+            // An external supplicant's port gates each frame itself
+            // (external_sme.rs), so the data owner is usable before it opens.
+            Ok(status) => !status.protected || self.security.ready() || self.security.external(),
             Err(error) => {
                 let _ = self.data_failed::<()>(error);
                 false
@@ -345,6 +361,16 @@ impl Owner {
             aggregate: super::amsdu::Receiver::default(),
             pmf: super::pmf::PmfRx::default(),
             tx_amsdu: super::tx_amsdu::Limits::default(),
+            ps: self.power_save_station(association.bssid),
+            csa: self.channel_switch_station(),
+            stats: self.station_counters(
+                association.channel,
+                narf_time::wall::monotonic_ns() / 1_000_000,
+            ),
+            #[cfg(feature = "builtin")]
+            tdls: None,
+            #[cfg(feature = "builtin")]
+            management_rx: Some(alloc::boxed::Box::default()),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -560,13 +586,34 @@ impl Owner {
             Err(error) if self.phase == Phase::DataPrepared => return self.data_failed(error),
             Err(error) => return Err(error),
         };
-        if status.protected && !self.security.ready() {
-            return Err("MVM secured controlled port requires real RSNA and keys");
-        }
-        // EAPOL belongs to an authenticated security owner, never an ordinary
-        // Ethernet caller. Reject before sequence reservation or native I/O.
-        if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
-            return Err("MVM ordinary data producer cannot submit EAPOL");
+        let protected = if self.security.external() {
+            // tx.c ieee80211_build_hdr: a closed external port drops all but
+            // the control port protocol, which userspace may send on the
+            // netdev (no control_port_over_nl80211).
+            match self.external_tx(ethernet, false) {
+                Some(protected) => protected,
+                None => return Ok(()),
+            }
+        } else {
+            if status.protected && !self.security.ready() {
+                return Err("MVM secured controlled port requires real RSNA and keys");
+            }
+            // EAPOL belongs to an authenticated security owner, never an
+            // ordinary Ethernet caller. Reject before sequence reservation
+            // or native I/O.
+            if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
+                return Err("MVM ordinary data producer cannot submit EAPOL");
+            }
+            status.protected
+        };
+        // tx.c ieee80211_lookup_ra_sta: a TDLS peer's frame goes direct.
+        #[cfg(feature = "builtin")]
+        if crate::future_heap::build(|| {
+            self.tdls_transmit(ethernet, status.bssid, assist, &mut policy)
+        })
+        .await?
+        {
+            return Ok(());
         }
         let qos = self.power.phy.negotiated.is_some();
         let tid = self.data_tid(ethernet);
@@ -589,13 +636,13 @@ impl Owner {
         } else {
             data.tid_sequences[usize::from(tid)]
         };
-        let frame = if qos {
+        let mut frame = if qos {
             frame_api::transmit_qos(
                 self.mac.unwrap(),
                 status.bssid,
                 sequence,
                 ethernet,
-                status.protected,
+                protected,
                 tid,
             )
         } else {
@@ -604,7 +651,7 @@ impl Owner {
                 status.bssid,
                 data.sequence,
                 ethernet,
-                status.protected,
+                protected,
             )
         }
         .ok_or("invalid MVM legacy Ethernet frame")?;
@@ -613,6 +660,9 @@ impl Owner {
         } else {
             let next = &mut data.tid_sequences[usize::from(tid)];
             *next = next.wrapping_add(1) & 0xfff;
+        }
+        if self.security.external() {
+            self.finish_external_frame(&mut frame);
         }
         self.phase = Phase::TransmittingData;
         let result = async {
@@ -644,6 +694,8 @@ impl Owner {
         match result {
             Ok(()) => {
                 self.phase = Phase::DataPrepared;
+                self.low_latency_tx(qos.then_some(tid));
+                self.stats_tx(frame.len());
                 Ok(())
             }
             Err(error) => self.data_failed(error),
@@ -722,6 +774,9 @@ impl Owner {
         match result {
             Ok(()) => {
                 self.phase = Phase::DataPrepared;
+                for (frame, _) in &frames {
+                    self.stats_tx(frame.len());
+                }
                 Ok(())
             }
             Err(e) => self.data_failed(e),
@@ -761,7 +816,7 @@ impl Owner {
             self.data_ready(&domain)?
         };
         let local = self.mac.unwrap();
-        let phy = self.power.phy.negotiated;
+        let mut phy = self.power.phy.negotiated;
         if !status.protected || self.security.ready() && self.phase == Phase::DataPrepared {
             let data = self
                 .power
@@ -781,6 +836,10 @@ impl Owner {
         // TLC rate/aggregate reports share RFH with MPDUs. Consume them
         // before ordinary receive selection so they cannot accumulate in
         // the notification queue or get mistaken for an Ethernet frame.
+        self.power_save_notifications();
+        self.channel_switch_notifications()?;
+        #[cfg(feature = "builtin")]
+        self.tdls_notifications();
         for _ in 0..32 {
             let Some(index) = self
                 .hardware
@@ -801,10 +860,12 @@ impl Owner {
                 .unwrap()
                 .tx_amsdu
                 .observe(&packet.payload);
+            self.stats_tlc(&packet.payload);
         }
         self.power.phy.ba.tick()?;
         for _ in 0..256 {
             self.check_link_power(&policy()?)?;
+            let mut len_n_flags = None;
             let (payload, released, receive_queue, receive_epoch) =
                 if let Some((queue, epoch, bytes)) = self.power.phy.ba.pop() {
                     (bytes, true, queue, epoch)
@@ -825,6 +886,7 @@ impl Owner {
                         }
                         continue;
                     }
+                    len_n_flags = Some(packet.header.len_n_flags);
                     (
                         packet.payload,
                         false,
@@ -832,7 +894,11 @@ impl Owner {
                         packet.receive_epoch,
                     )
                 };
-            let Some(mpdu) = scan_api::mpdu_gen2(&payload) else {
+            // A BA-released copy no longer has its packet word (RADA).
+            let Some(mpdu) = scan_api::mpdu_gen2(&payload).map(|mpdu| match len_n_flags {
+                Some(flags) => mpdu.with_packet_flags(flags),
+                None => mpdu,
+            }) else {
                 self.clear_data_queue(receive_queue, false);
                 continue;
             };
@@ -845,11 +911,38 @@ impl Owner {
             if self.receive_ba_bar(&mpdu, local, status.bssid, status.channel) {
                 continue;
             }
+            // rx.c: no-DS data of a TDLS peer of this BSS.
+            #[cfg(feature = "builtin")]
+            if mpdu.channel == status.channel {
+                if let Some(received) = self.tdls_receive(&mpdu, local, status.bssid, receive_queue)
+                {
+                    self.clear_data_queue(receive_queue, true);
+                    match received {
+                        Some(ethernet) => return Ok(Some(LegacyReceive::Ethernet(ethernet))),
+                        None => continue,
+                    }
+                }
+            }
+            // cfg80211_rx_mgmt: another transmitter (mvm_station_frames.rs).
+            #[cfg(feature = "builtin")]
+            if self.station_foreign_management_rx(&mpdu, local, status.bssid, status.channel) {
+                self.clear_data_queue(receive_queue, true);
+                continue;
+            }
             if mpdu.channel != status.channel || f.len() < 24 || f[10..16] != status.bssid {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }
-            if self.receive_phy_action(&mpdu, local, status.bssid) {
+            self.stats_rx(&mpdu, narf_time::wall::monotonic_ns() / 1_000_000);
+            if self.channel_switch_action(&mpdu, local, &domain)?
+                || self.receive_phy_action(&mpdu, local, status.bssid)
+            {
+                self.clear_data_queue(receive_queue, true);
+                continue;
+            }
+            // rx.c ieee80211_rx_h_userspace_mgmt (mvm_station_frames.rs).
+            #[cfg(feature = "builtin")]
+            if self.station_management_rx(&mpdu, local, status.bssid) {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }
@@ -887,13 +980,23 @@ impl Owner {
                             && (beacon.capability_info & 16 != 0) == status.protected
                     })
             {
-                if phy.is_some_and(|p| {
-                    mpdu.body(24, 0)
-                        .and_then(|b| b.get(12..))
-                        .is_none_or(|ies| !p.matches_beacon(ies))
-                }) {
+                // mlme.c ieee80211_rx_mgmt_beacon ->
+                // ieee80211_sta_process_chanswitch (mvm_csa.rs).
+                let switching = match mpdu.body(24, 0).and_then(|b| b.get(12..)) {
+                    Some(ies) => self.channel_switch_beacon(ies, &domain)?,
+                    None => false,
+                };
+                phy = self.power.phy.negotiated;
+                if !switching
+                    && phy.is_some_and(|p| {
+                        mpdu.body(24, 0)
+                            .and_then(|b| b.get(12..))
+                            .is_none_or(|ies| !p.matches_beacon(ies))
+                    })
+                {
                     return Err("MVM current AP changed retained WMM/HT profile");
                 }
+                self.power_save_beacon(mpdu.body(24, 0), mpdu.rate_n_flags);
                 self.power
                     .prepared
                     .as_mut()
@@ -977,11 +1080,11 @@ impl Owner {
             let encrypted = f[1] & 0x40 != 0;
             if encrypted {
                 // Native API4 must name station0 and report source/key-found,
-                // CCM, MIC-OK and DECRYPTED. The IV remains in the MPDU;
-                // firmware MIC stripping is described by its envelope.
+                // CCM or GCM, MIC-OK and DECRYPTED. The IV remains in the
+                // MPDU; firmware MIC stripping is described by its envelope.
                 if !status.protected
                     || !self.security.has_pairwise()
-                    || mpdu.status & (0x1f000000 | 0xf4c) != 0xa4c
+                    || !super::pmf::decrypted_station0(mpdu.status)
                 {
                     self.clear_data_queue(receive_queue, true);
                     continue;
@@ -1073,6 +1176,9 @@ impl Owner {
                     .as_mut()
                     .unwrap()
                     .last_peer = narf_time::now_cycles();
+                if !group {
+                    self.low_latency_rx(super::super::low_latency::qos_tid(f));
+                }
                 let meta = super::super::csum::rx_meta_l3l4(l3l4, &ethernet);
                 return Ok(Some(if meta == narf_net::RxMeta::default() {
                     LegacyReceive::Ethernet(ethernet)
@@ -1081,6 +1187,9 @@ impl Owner {
                 }));
             }
         }
+        // mvm/time-sync.c measurement notifications (mvm_time_sync.rs).
+        #[cfg(feature = "builtin")]
+        self.time_sync_notifications();
         self.check_link_power(&policy()?)?;
         Ok(None)
     }
@@ -1110,6 +1219,8 @@ impl Owner {
         self.power.phy.actions.clear();
         self.phase = Phase::ClosingData;
         let result = async {
+            #[cfg(feature = "builtin")]
+            self.remove_tdls_peers().await?;
             self.retire_ba(None::<&mut fn() -> Result<RegulatoryDomain, &'static str>>)
                 .await?;
             let reply = self

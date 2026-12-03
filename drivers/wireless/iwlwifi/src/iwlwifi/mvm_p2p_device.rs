@@ -187,7 +187,7 @@ impl Device {
         &self,
         request: &Request,
         channel: Channel,
-    ) -> Result<(Asset, [u8; 32]), WirelessError> {
+    ) -> Result<PowerSource, WirelessError> {
         request.check().map_err(|_| WirelessError::Denied)?;
         let wanted = {
             let mut state = self.state.lock().await;
@@ -198,16 +198,28 @@ impl Device {
             if owner.phase() != Phase::Configured || !owner.p2p_hardware().p2p_started() {
                 return Err(WirelessError::Busy);
             }
-            self.source
-                .invoke(|| owner.p2p_power_request(request.own(), channel.number))
-                .map_err(error)?
+            if !self.environment.signed_power {
+                None
+            } else {
+                Some(
+                    self.source
+                        .invoke(|| owner.p2p_power_request(request.own(), channel.number))
+                        .map_err(error)?,
+                )
+            }
+        };
+        // Linux (default): no signed tag8 program, nothing to load.
+        let Some(wanted) = wanted else {
+            request.check().map_err(|_| WirelessError::Denied)?;
+            self.source.invoke(|| Ok(())).map_err(error)?;
+            return Ok(PowerSource::Linux);
         };
         // This loader may be supplied by an actual platform/fixture. No
         // State, native Work or admission guard survives its callback.
         let source = (self.environment.p2p_power)(&wanted).map_err(error)?;
         request.check().map_err(|_| WirelessError::Denied)?;
         self.source.invoke(|| Ok(())).map_err(error)?;
-        Ok((source, wanted.binding))
+        Ok(PowerSource::Signed(source, wanted.binding))
     }
     pub(in crate::iwlwifi) async fn p2p_prepare_power(
         &self,
@@ -247,7 +259,7 @@ impl Device {
         owner: &mut Owner,
         request: Arc<Request>,
         channel: Channel,
-        source: (Asset, [u8; 32]),
+        source: PowerSource,
         cookie: u64,
         duration: u32,
         activity: RocActivity,
@@ -258,8 +270,7 @@ impl Device {
                 request.clone(),
                 channel,
                 &self.environment.ap_policy,
-                source.0,
-                source.1,
+                source,
             )
             .await?;
         let rx = owner

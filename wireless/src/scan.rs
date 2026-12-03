@@ -54,6 +54,33 @@ pub struct ScanFlags {
     /// of every Probe Request in this scan (accepted only when the wiphy
     /// advertises `NL80211_EXT_FEATURE_SCAN_RANDOM_SN`).
     pub random_sn: bool,
+    /// `NL80211_SCAN_FLAG_LOW_PRIORITY` (`NL80211_FEATURE_LOW_PRIORITY_SCAN`).
+    pub low_priority: bool,
+    /// `NL80211_SCAN_FLAG_FILS_MAX_CHANNEL_TIME`.
+    pub fils_max_channel_time: bool,
+    /// `NL80211_SCAN_FLAG_ACCEPT_BCAST_PROBE_RESP`.
+    pub accept_bcast_probe_resp: bool,
+    /// `NL80211_SCAN_FLAG_OCE_PROBE_REQ_HIGH_TX_RATE`.
+    pub oce_probe_req_high_tx_rate: bool,
+    /// `NL80211_SCAN_FLAG_OCE_PROBE_REQ_DEFERRAL_SUPPRESSION`.
+    pub oce_probe_req_deferral_suppression: bool,
+    /// `NL80211_SCAN_FLAG_MIN_PREQ_CONTENT`.
+    pub min_preq_content: bool,
+}
+
+/// The optional scan behaviours a wiphy implements, each gating its
+/// `NL80211_SCAN_FLAG_*` the way `nl80211_check_scan_flags` does:
+/// `low_priority` is `NL80211_FEATURE_LOW_PRIORITY_SCAN`, the others the
+/// `NL80211_EXT_FEATURE_*` of the same name (`min_preq_content` is
+/// `SCAN_MIN_PREQ_CONTENT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanFeatures {
+    pub low_priority: bool,
+    pub fils_max_channel_time: bool,
+    pub accept_bcast_probe_resp: bool,
+    pub oce_probe_req_high_tx_rate: bool,
+    pub oce_probe_req_deferral_suppression: bool,
+    pub min_preq_content: bool,
 }
 
 pub struct ScanResult {

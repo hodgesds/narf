@@ -2547,7 +2547,10 @@ fn smoke_rtw8852b_random_sn_probe_requests() -> TestResult {
         duration_mandatory: false,
         extra_ies: Vec::new(),
     };
-    let random = ScanFlags { random_sn: true };
+    let random = ScanFlags {
+        random_sn: true,
+        ..ScanFlags::default()
+    };
     let seq = |p: &Vec<u8>| u16::from_le_bytes([p[22], p[23]]);
     // Ordinary flags: the station counter numbers the probe.
     if complete(

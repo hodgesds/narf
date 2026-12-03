@@ -1114,3 +1114,241 @@ kernel_test_in!(
     "drivers/platform/mei",
     smoke_mei_hbm_version_falls_back_to_the_firmware_version
 );
+
+// ── Capabilities, client DMA, non-blocking receive, events ─────────
+
+const WLAN: u8 = 9;
+
+fn wlan_model() -> Arc<HeciModel> {
+    HeciModel::new(
+        32,
+        32,
+        vec![gsc(), ModelClient::new(WLAN, OTHER_UUID, 4096)],
+    )
+}
+
+/// `mei_hbm_capabilities_req` goes out between HOST_START and HOST_ENUM
+/// from HBM 2.2 on, asking for client DMA only; `client_dma` is what
+/// firmware grants.
+fn smoke_mei_capabilities_request_client_dma_only() -> TestResult {
+    let model = wlan_model();
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up at HBM 2.2");
+    };
+    let caps = hbm_sent(&model, mei::MEI_HBM_CAPABILITIES_REQ_CMD);
+    if caps
+        != [vec![
+            mei::MEI_HBM_CAPABILITIES_REQ_CMD,
+            mei::HBM_CAP_CD,
+            0,
+            0,
+        ]]
+        || !dev.client_dma
+    {
+        return TestResult::Fail("capabilities request / client DMA grant");
+    }
+    let order: Vec<u8> = model
+        .packets()
+        .iter()
+        .filter(|p| p.hdr.is_hbm())
+        .filter_map(|p| p.data.first().copied())
+        .take(3)
+        .collect();
+    if order
+        != [
+            mei::HOST_START_REQ_CMD,
+            mei::MEI_HBM_CAPABILITIES_REQ_CMD,
+            mei::HOST_ENUM_REQ_CMD,
+        ]
+    {
+        return TestResult::Fail("capabilities not between start and enumeration");
+    }
+    let model = wlan_model();
+    model.set_caps_grant(mei::HBM_CAP_VT);
+    match up(&model) {
+        Some(dev) if !dev.client_dma && dev.client_count() == 2 => {}
+        _ => return TestResult::Fail("client DMA without HBM_CAP_CD"),
+    }
+    let model = wlan_model();
+    model.set_fw_hbm_version(2, 1);
+    match up(&model) {
+        Some(dev)
+            if !dev.client_dma
+                && hbm_sent(&model, mei::MEI_HBM_CAPABILITIES_REQ_CMD).is_empty() => {}
+        _ => return TestResult::Fail("capabilities request below HBM 2.2"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/mei",
+    smoke_mei_capabilities_request_client_dma_only
+);
+
+/// `mei_cldev_dma_map` on a linked host client, then `mei_cldev_enable`,
+/// `mei_cldev_disable` (which keeps a mapped client linked) and
+/// `mei_cldev_dma_unmap` (which unlinks it).
+fn smoke_mei_cl_dma_map_connect_unmap() -> TestResult {
+    let model = wlan_model();
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up");
+    };
+    let Ok(h) = dev.cl_link(WLAN) else {
+        return TestResult::Fail("cl_link");
+    };
+    if dev.cl_connected(h) {
+        return TestResult::Fail("a linked client reads as connected");
+    }
+    let buf = match dev.cl_dma_map(h, 1, 2 * mei::MEI_FW_PAGE_SIZE) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("cl_dma_map"),
+    };
+    if model.dma_maps() != [(1, buf.dma_addr(), 8192)] || buf.len() != 8192 || buf.buffer_id() != 1
+    {
+        return TestResult::Fail("map request id/address/size");
+    }
+    let req = hbm_sent(&model, mei::MEI_HBM_CLIENT_DMA_MAP_REQ_CMD);
+    let addr = buf.dma_addr();
+    let mut want = vec![mei::MEI_HBM_CLIENT_DMA_MAP_REQ_CMD, 1, 0, 0];
+    want.extend_from_slice(&(addr as u32).to_le_bytes());
+    want.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+    want.extend_from_slice(&8192u32.to_le_bytes());
+    if req != [want] {
+        return TestResult::Fail("struct hbm_client_dma_map_request layout");
+    }
+    if buf.read_u32(0) != Some(0)
+        || !buf.write_u32(8188, 0x2150_4153)
+        || buf.read_u32(8188) != Some(0x2150_4153)
+    {
+        return TestResult::Fail("buffer zeroed / word access");
+    }
+    if buf.read_u32(8192).is_some() || buf.write(8190, &[0; 4]) {
+        return TestResult::Fail("out-of-range access allowed");
+    }
+    if dev.cl_dma_map(h, 2, 4096).err() != Some(errno::EPROTO) {
+        return TestResult::Fail("second map of one client");
+    }
+    if dev.cl_connect_linked(h).is_err() || !dev.cl_connected(h) {
+        return TestResult::Fail("connect after map");
+    }
+    if dev.cl_dma_unmap(h) != Err(errno::EPROTO) {
+        return TestResult::Fail("unmap of a connected client");
+    }
+    if dev.cl_disconnect(h).is_err() || dev.cl_connected(h) {
+        return TestResult::Fail("disconnect");
+    }
+    if dev.cl_dma_unmap(h).is_err() || !model.dma_maps().is_empty() {
+        return TestResult::Fail("unmap");
+    }
+    if hbm_sent(&model, mei::MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD)
+        != [vec![mei::MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD, 0, 1, 0]]
+    {
+        return TestResult::Fail("struct hbm_client_dma_unmap_request layout");
+    }
+    if dev.cl_dma_unmap(h) != Err(errno::ENODEV) {
+        return TestResult::Fail("unmap did not unlink");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/mei", smoke_mei_cl_dma_map_connect_unmap);
+
+/// `mei_cl_dma_alloc_and_map`'s refusals, and the refused-size retry
+/// iwlmei relies on (SAP v4's buffer first, then v3's).
+fn smoke_mei_cl_dma_map_refusals() -> TestResult {
+    let model = wlan_model();
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up");
+    };
+    let Ok(h) = dev.cl_link(WLAN) else {
+        return TestResult::Fail("cl_link");
+    };
+    for (id, size) in [(0u8, 4096usize), (1, 0), (1, 100)] {
+        if dev.cl_dma_map(h, id, size).err() != Some(errno::EINVAL) {
+            return TestResult::Fail("bad id/size not -EINVAL");
+        }
+    }
+    model.set_dma_max(4096);
+    if dev.cl_dma_map(h, 1, 8192).err() != Some(errno::EFAULT) || !model.dma_maps().is_empty() {
+        return TestResult::Fail("firmware-refused size not -EFAULT");
+    }
+    if dev.cl_dma_map(h, 1, 4096).is_err() {
+        return TestResult::Fail("retry with the smaller size");
+    }
+    let Ok(other) = dev.cl_link(GSC) else {
+        return TestResult::Fail("second link");
+    };
+    if dev.cl_dma_map(other, 1, 4096).err() != Some(errno::EPROTO) {
+        return TestResult::Fail("buffer id held by another client");
+    }
+    model.set_ignore_dma(true);
+    if dev.cl_dma_map(other, 2, 4096).err() != Some(errno::EFAULT) {
+        return TestResult::Fail("unanswered map not -EFAULT");
+    }
+    let _ = dev.cl_disconnect(other);
+    model.set_ignore_dma(false);
+    let model = wlan_model();
+    model.set_caps_grant(0);
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up without CD");
+    };
+    let Ok(h) = dev.cl_link(WLAN) else {
+        return TestResult::Fail("cl_link without CD");
+    };
+    if dev.cl_dma_map(h, 1, 4096).err() != Some(errno::EOPNOTSUPP) {
+        return TestResult::Fail("client DMA without the capability");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/mei", smoke_mei_cl_dma_map_refusals);
+
+/// `mei_cldev_recv_nonblock`: -EAGAIN with one credit outstanding, the
+/// message once firmware sends it.
+fn smoke_mei_cl_recv_nonblock() -> TestResult {
+    let model = wlan_model();
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up");
+    };
+    let Ok(h) = dev.cl_connect(WLAN) else {
+        return TestResult::Fail("connect");
+    };
+    model.clear_packets();
+    let mut buf = [0u8; 100];
+    if dev.cl_recv_nonblock(h, &mut buf) != Err(errno::EAGAIN)
+        || dev.cl_recv_nonblock(h, &mut buf) != Err(errno::EAGAIN)
+    {
+        return TestResult::Fail("no message is not -EAGAIN");
+    }
+    if hbm_sent(&model, MEI_FLOW_CONTROL_CMD).len() != 1 {
+        return TestResult::Fail("one credit for one outstanding read");
+    }
+    model.queue_reply(WLAN, h.host_addr, &[3, 0, 0, 0, 7, 0, 0, 0, 12, 0, 0, 0]);
+    match dev.cl_recv_nonblock(h, &mut buf) {
+        Ok(12) if buf[0] == 3 && buf[4] == 7 => {}
+        _ => return TestResult::Fail("queued message not returned"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/mei", smoke_mei_cl_recv_nonblock);
+
+/// `note_irq` raises the event `wait_event` waits on; without it the
+/// wait ends at its timeout. An event between two waits is not lost.
+fn smoke_mei_wait_event_irq_and_timeout() -> TestResult {
+    let model = wlan_model();
+    let Some(dev) = up(&model) else {
+        return TestResult::Fail("bring-up");
+    };
+    if narf_scheduler::block_on_spin(dev.wait_event(5)) {
+        return TestResult::Fail("an event without an interrupt");
+    }
+    dev.note_irq();
+    if !narf_scheduler::block_on_spin(dev.wait_event(1_000)) {
+        return TestResult::Fail("interrupt before the wait was lost");
+    }
+    if narf_scheduler::block_on_spin(dev.wait_event(5)) {
+        return TestResult::Fail("one interrupt woke two waits");
+    }
+    if dev.interrupts_enabled() {
+        return TestResult::Fail("a model device reads as interrupt-driven");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/mei", smoke_mei_wait_event_irq_and_timeout);

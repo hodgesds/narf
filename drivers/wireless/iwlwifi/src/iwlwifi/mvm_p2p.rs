@@ -43,8 +43,7 @@ impl Owner {
         request: Arc<super::super::p2p_host::Request>,
         channel: super::super::native_band::Channel,
         policy: &super::super::mld_policy::Source,
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: super::TxPowerSource,
     ) -> Result<Preparation, &'static str> {
         if self.phase != Phase::Configured
             || !self.p2p_capable()
@@ -53,11 +52,13 @@ impl Owner {
             return Err("MVM P2P native owner/channel unavailable");
         }
         let own = request.own();
-        if self.p2p_power_request(own, channel.number)?.binding != binding {
-            return Err("MVM P2P supplied tag8 child/channel binding is stale");
+        if let Some(binding) = source.binding() {
+            if self.p2p_power_request(own, channel.number)?.binding != binding {
+                return Err("MVM P2P supplied tag8 child/channel binding is stale");
+            }
         }
         let domain = policy.snapshot()?;
-        let plan = super::P2pPowerPlan::new(source, binding, own, channel.number, &domain)?;
+        let plan = super::P2pPowerPlan::new(source, own, channel.number, &domain)?;
         let power = plan.fence.clone();
         self.hardware.p2p_operation(request)?;
         self.hardware.clear_rf_policy();

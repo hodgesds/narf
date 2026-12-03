@@ -181,11 +181,13 @@ impl Hardware {
         }
         Ok(())
     }
-    #[cfg(feature = "builtin")]
+    /// Also the MLD-API monitor station (`monitor_session.rs`), which the
+    /// module build carries.
     pub(in crate::iwlwifi) async fn ap_peer(
         &mut self,
         peer: &[u8; 104],
     ) -> Result<(), &'static str> {
+        #[cfg(feature = "builtin")]
         if let Some(adapter) = &self.ap_gen2 {
             let (id, body) = adapter.peer(peer)?;
             let receipt = self.command(1, 0x18, &body).await?;
@@ -202,11 +204,12 @@ impl Hardware {
         }
         Ok(())
     }
-    #[cfg(feature = "builtin")]
+    /// Also the MLD-API monitor PHY context (`monitor_session.rs`).
     pub(in crate::iwlwifi) async fn ap_phy(
         &mut self,
         canonical: &[u8; 32],
     ) -> Result<(), &'static str> {
+        #[cfg(feature = "builtin")]
         if let Some(adapter) = &self.ap_gen2 {
             let (body, rlc) = adapter.phy(canonical)?;
             if !self.command(1, 8, &body).await?.payload.is_empty() {
@@ -278,13 +281,20 @@ impl Hardware {
             if rx_chains == 0 || rx_chains & !3 != 0 {
                 return Err("API89 invalid native RX chains");
             }
-            let count = rx_chains.count_ones();
-            let mut body = [0; 32];
-            boot_context::put32(
-                &mut body,
-                4,
-                (rx_chains << 1) | (count << 10) | (count << 12),
+            // A new channel context has 1/1 RX chains (chan.c); RX
+            // diversity only applies under CAM (iwl_mvm_rx_diversity_allowed).
+            let info = super::super::smps::rx_chain_info(
+                rx_chains,
+                1,
+                1,
+                super::super::smps::diversity_allowed(
+                    super::super::ps::POWER_SCHEME,
+                    rx_chains,
+                    false,
+                ),
             );
+            let body = super::super::smps::rlc_command(0, info);
+            self.station_rx_chains = rx_chains;
             let receipt = self.command_with_header_version(5, 8, &body, 2).await?;
             if !receipt.payload.is_empty() {
                 return Err("API89 RLC native receipt extent");
@@ -304,9 +314,16 @@ impl Hardware {
                 _ => 0,
             };
         let mut runtime = super::super::station_api::RuntimeConfiguration {
-            coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
             soc: [0; 8],
-            power: [0; 4],
+            // AX210/AX211 are mvm-driven: mvm/power.c iwl_mvm_power_update_device.
+            power: super::super::ps::device_power(
+                super::super::ps::OpMode::Mvm,
+                super::super::ps::POWER_SCHEME,
+                false,
+                false,
+                self.version(1, 0x77).map_or(0, |v| v.0),
+                false,
+            ),
         };
         boot_context::put32(&mut runtime.soc, 0, flags);
         boot_context::put32(&mut runtime.soc, 4, profile.xtal_latency_us);

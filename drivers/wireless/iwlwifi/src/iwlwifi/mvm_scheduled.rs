@@ -3,10 +3,9 @@
 //! native UID/command receipts; no host timer synthesizes scan iterations.
 use super::super::scheduled_wire as wire;
 use super::{
-    power::{self, Emission, ScanFence},
+    power::{self, Emission, ScanFence, TxPowerSource},
     Owner, Phase,
 };
-use crate::firmware_asset::Asset;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
 use alloc::{sync::Arc, vec::Vec};
@@ -100,6 +99,14 @@ fn invoke<T>(
         None => operation(),
     }
 }
+impl Scheduled {
+    /// `mvm->nd_channels` and `mvm->nd_match_sets` for net-detect reports.
+    pub(in crate::iwlwifi) fn net_detect_target(
+        &self,
+    ) -> (&[u8], &[narf_wireless::NetDetectMatch]) {
+        (&self.channels, &self.request.matches)
+    }
+}
 impl Owner {
     fn scheduled_mcc_current(&mut self) -> Result<(), &'static str> {
         self.hardware.poll()?;
@@ -130,7 +137,7 @@ impl Owner {
         &mut self,
         channels: &[u8],
         request: SchedScanRequest,
-        source: Option<(Asset, [u8; 32])>,
+        source: Option<TxPowerSource>,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<Scheduled, &'static str> {
         if self.phase != Phase::Configured || self.hardware.is_failed() {
@@ -176,10 +183,11 @@ impl Owner {
             phy,
             &request,
         )?;
+        // Boxed out of line: the 3.9 KiB power owner would otherwise sit
+        // in every scheduled/net-detect poll frame (build/frame-budget.txt).
         let prepared = match source {
-            Some((source, binding)) => Some(power::parse_for(
+            Some(source) => Some(power::parse_retained(
                 source,
-                binding,
                 local,
                 channels[0],
                 Emission::ActiveScan,
@@ -213,26 +221,30 @@ impl Owner {
                     &permitted,
                     &policy()?,
                 )?));
-                let chains = prepared.scan_chain_command();
-                let reply = checked(
-                    &schedule,
-                    &mut policy,
-                    self.hardware.command(1, 0x9f, &chains),
-                )
-                .await?;
-                if !reply.payload.is_empty() {
-                    return Err("MVM scheduled SAR reply malformed");
+                // A signed program's SAR and device limit; Linux sends
+                // neither before a scan (the BIOS SAR from boot stays).
+                if let Some(chains) = prepared.scan_chain_command() {
+                    let reply = checked(
+                        &schedule,
+                        &mut policy,
+                        self.hardware.command(1, 0x9f, &chains),
+                    )
+                    .await?;
+                    if !reply.payload.is_empty() {
+                        return Err("MVM scheduled SAR reply malformed");
+                    }
                 }
                 self.scheduled_mcc_current()?;
-                let device = schedule.qualification.as_ref().unwrap().device_command();
-                let reply = checked(
-                    &schedule,
-                    &mut policy,
-                    self.hardware.command(1, 0x9f, &device),
-                )
-                .await?;
-                if !reply.payload.is_empty() {
-                    return Err("MVM scheduled device power reply malformed");
+                if let Some(device) = schedule.qualification.as_ref().unwrap().device_command() {
+                    let reply = checked(
+                        &schedule,
+                        &mut policy,
+                        self.hardware.command(1, 0x9f, &device),
+                    )
+                    .await?;
+                    if !reply.payload.is_empty() {
+                        return Err("MVM scheduled device power reply malformed");
+                    }
                 }
                 self.scheduled_mcc_current()?;
             }
@@ -325,7 +337,7 @@ impl Owner {
                             .iter_mut()
                             .find(|old| old.bssid == beacon.bssid)
                         {
-                            *old = beacon.clone();
+                            old.update(beacon.clone());
                         } else if self.beacons.len() < 256 {
                             self.beacons.push(beacon.clone());
                         }

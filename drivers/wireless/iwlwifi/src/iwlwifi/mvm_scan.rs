@@ -430,7 +430,7 @@ impl Owner {
                             },
                         };
                         if let Some(i) = beacons.iter().position(|b| b.bssid == beacon.bssid) {
-                            beacons[i] = beacon;
+                            beacons[i].update(beacon);
                             results[i] = record;
                         } else if beacons.len() < 256 {
                             beacons.push(beacon);
@@ -547,6 +547,7 @@ fn observed_beacon(payload: &[u8], channels: &[u8], local: [u8; 6]) -> Option<(B
             privacy: capability & 16 != 0,
             capabilities: capability,
             information_elements: information_elements.to_vec(),
+            beacon_rate: (frame[0] == 0x80).then_some(mpdu.rate_n_flags),
         },
         mpdu.rssi,
     ))

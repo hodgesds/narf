@@ -95,6 +95,10 @@ pub(super) fn register_frame(
     let attrs = attributes(bytes)?;
     reject_unknown(&attrs, &[3, 153, 91, 101])?;
     let (iface, index) = interface(&attrs, context.net_ns_id)?;
+    if let Some(index) = index.filter(|_| super::mgmt_rx::supported(iface.as_ref())) {
+        source_authority(&context, iface.as_ref(), slot)?;
+        return super::mgmt_rx::register(iface.as_ref(), index, &attrs, &context);
+    }
     let supported = match index {
         Some(_) => netdev_management_supported(iface.as_ref(), false),
         None => iface.current_iftype() == 10 && iface.async_p2p_management_rx_control(),
@@ -137,6 +141,9 @@ pub(super) fn frame(
     let sent = attr(&attrs, 51).ok_or(EINVAL)?;
     if !(24..=4096).contains(&sent.len()) || sent[0] & 15 != 0 {
         return Err(EINVAL);
+    }
+    if index.is_some() && iface.current_iftype() == 2 {
+        super::mgmt_rx::station_tx_check(sent, iface.mac(), iface.connected_bssid())?;
     }
     let frequency = u32_attr(&attrs, 38)?;
     if let Some(frequency) = frequency {
@@ -300,6 +307,8 @@ pub(super) fn defer(
                             .mgmt_tx_radio_async(&call, cookie, request)
                             .await
                             .map_err(errno)?;
+                        // cfg80211_mgmt_tx_status_ext's tx_tstamp/ack_tstamp.
+                        let stamps = iface.take_mgmt_tx_timestamps(cookie);
                         call.check_for(iface.as_ref()).map_err(errno)?;
                         let wiphy = crate::registry::wiphy_index(iface.wiphy_id()).ok_or(ENODEV)?;
                         let mut attrs = Vec::new();
@@ -317,6 +326,22 @@ pub(super) fn defer(
                         push_attr(&mut attrs, 88, &cookie.to_ne_bytes());
                         if acked {
                             push_attr(&mut attrs, 92, &[]);
+                        }
+                        if let Some((tx, ack)) = stamps {
+                            if tx != 0 {
+                                push_attr(
+                                    &mut attrs,
+                                    super::mgmt_rx::ATTR_TX_HW_TIMESTAMP,
+                                    &tx.to_ne_bytes(),
+                                );
+                            }
+                            if ack != 0 {
+                                push_attr(
+                                    &mut attrs,
+                                    super::mgmt_rx::ATTR_RX_HW_TIMESTAMP,
+                                    &ack.to_ne_bytes(),
+                                );
+                            }
                         }
                         // Native ACK and packet retirement are already complete.
                         // Status is MLME multicast using the original netdev

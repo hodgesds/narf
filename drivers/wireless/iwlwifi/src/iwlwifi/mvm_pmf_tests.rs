@@ -878,7 +878,12 @@ fn smoke_gen2_pmf_not_granted_paths_refuse_and_wire_layouts() -> TestResult {
             }
         }
         // Linux iwl_mvm_send_sta_igtk v2 bytes, install and remove.
-        let install = igtk_command(Some(&IGTK), 5, 0x0a0b_0c0d_0e0f);
+        let install = igtk_command(
+            Some(&super::super::super::security::Key::cmac(IGTK)),
+            5,
+            0x0a0b_0c0d_0e0f,
+        )
+        .map_err(|_| "MGMT_MCAST_KEY refused AES-CMAC")?;
         let mut expected = [0u8; 52];
         expected[0] = 2;
         expected[4..20].copy_from_slice(&IGTK);
@@ -887,8 +892,26 @@ fn smoke_gen2_pmf_not_granted_paths_refuse_and_wire_layouts() -> TestResult {
         let mut removed = [0u8; 52];
         removed[1] = 8;
         removed[36] = 5;
-        if *install != expected || *igtk_command(None, 5, 9) != removed {
+        if *install != expected || igtk_command(None, 5, 9).map(|body| *body) != Ok(removed) {
             return Err("MGMT_MCAST_KEY v2 layout");
+        }
+        // iwl_mvm_send_sta_igtk: BIP-GMAC-128 is STA_KEY_FLG_GCMP, -256
+        // adds KEY_32BYTES with the whole 32-octet IGTK; BIP-CMAC-256 has
+        // no native form.
+        use super::super::super::security::Key;
+        use narf_wireless::rsn::{CIPHER_BIP_CMAC_256, CIPHER_BIP_GMAC_128, CIPHER_BIP_GMAC_256};
+        let gmac = igtk_command(Key::new(CIPHER_BIP_GMAC_128, &IGTK).as_ref(), 4, 1)
+            .map_err(|_| "MGMT_MCAST_KEY refused BIP-GMAC-128")?;
+        let wide = [0x3cu8; 32];
+        let gmac256 = igtk_command(Key::new(CIPHER_BIP_GMAC_256, &wide).as_ref(), 4, 1)
+            .map_err(|_| "MGMT_MCAST_KEY refused BIP-GMAC-256")?;
+        if gmac[..4] != [5, 0, 0, 0]
+            || gmac[4..20] != IGTK
+            || gmac256[..4] != [5, 0x10, 0, 0]
+            || gmac256[4..36] != wide
+            || igtk_command(Key::new(CIPHER_BIP_CMAC_256, &wide).as_ref(), 4, 1).is_ok()
+        {
+            return Err("MGMT_MCAST_KEY BIP-GMAC layout");
         }
         // Without PMF the legacy check stays: unprotected unicast only.
         let mut legacy = header(0xc0, OWN, AP, AP);

@@ -1709,6 +1709,7 @@ impl WirelessNetIface for Mt76Iface {
             time_busy_ms: None,
             time_rx_ms: None,
             time_tx_ms: None,
+            time_scan_ms: None,
         }]
     }
     fn supports_cqm_rssi_list(&self) -> bool {

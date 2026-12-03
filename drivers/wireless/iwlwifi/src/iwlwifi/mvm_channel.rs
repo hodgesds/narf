@@ -34,17 +34,41 @@ impl ChannelContext {
             span: None,
         }
     }
-    fn rlc_command(&self, nvm: &Nvm) -> Option<[u8; 32]> {
+    /// PHY_CONTEXT v1/v2 is the only consumer [`Self::command`] encodes.
+    pub(super) fn monitor_supported(&self) -> bool {
+        matches!(self.version, 1 | 2)
+    }
+    /// The monitor channel context (`iwl_mvm_phy_ctxt_add` for the monitor
+    /// chanctx) and its RLC v2 companion, as for a station context.
+    pub(super) fn monitor_commands(
+        &self,
+        primary: u8,
+        span: Option<super::phy::Span>,
+        nvm: &Nvm,
+    ) -> Result<(Vec<u8>, Option<[u8; 32]>), &'static str> {
+        Ok((self.command(1, primary, span, nvm)?, self.rlc_command(nvm)))
+    }
+    pub(super) fn rlc_command(&self, nvm: &Nvm) -> Option<[u8; 32]> {
         if self.rlc_version != 2 {
             // Linux mvm/phy-ctxt.c sends only v2. Earlier versions keep RX
             // chains in PHY; v3+ explicitly offloads RLC to firmware.
             return None;
         }
-        let mut body = [0; 32];
-        put32(&mut body, 4, receive_chains(nvm));
-        Some(body)
+        // A new station channel context has 1/1 RX chains; RX diversity
+        // only applies under CAM (smps.rs). Association updates them.
+        let info = super::super::smps::rx_chain_info(
+            nvm.rx_chains,
+            1,
+            1,
+            super::super::smps::diversity_allowed(
+                super::super::ps::POWER_SCHEME,
+                nvm.rx_chains,
+                false,
+            ),
+        );
+        Some(super::super::smps::rlc_command(0, info))
     }
-    fn command(
+    pub(super) fn command(
         &self,
         action: u32,
         channel: u8,
@@ -100,7 +124,7 @@ fn receive_chains(nvm: &Nvm) -> u32 {
     (nvm.rx_chains << 1) | (count << 10) | (count << 12)
 }
 
-fn inactive_binding(local: [u8; 6], bound: bool) -> [u8; 208] {
+pub(super) fn inactive_binding(local: [u8; 6], bound: bool) -> [u8; 208] {
     let mut body = [0; 208];
     put32(&mut body, 0, 2); // MODIFY link0 of MAC0
     put32(&mut body, 12, if bound { 0 } else { u32::MAX });

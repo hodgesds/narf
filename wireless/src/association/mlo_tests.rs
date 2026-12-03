@@ -826,3 +826,59 @@ smoke!(
     smoke_mld_native_owner_request_element_and_link_statuses,
     native_owner_links
 );
+
+/// parse.c keeps Multi-Link types apart: a beacon announcing a link
+/// removal carries a Reconfiguration MLE beside its Basic MLE.
+fn basic_beside_reconf() -> Result<(), &'static str> {
+    let mut ies = Vec::new();
+    let mut reconf = vec![107, 0x12, 0, 7];
+    reconf.extend_from_slice(&AP_MLD);
+    reconf.extend_from_slice(&[0, 5, 0x42, 0, 3, 5, 0]);
+    element(&mut ies, 255, &reconf);
+    element(&mut ies, 255, &mle());
+    let basic = mlo::BasicMultiLink::from_ies(&ies)
+        .map_err(|_| "Basic MLE beside a Reconfiguration MLE refused")?;
+    check!(
+        basic.address() == AP_MLD && basic.link_id() == Some(3),
+        "Basic MLE fields beside a Reconfiguration MLE"
+    );
+    let mut two = ies.clone();
+    element(&mut two, 255, &mle());
+    check!(
+        mlo::BasicMultiLink::from_ies(&two).is_err(),
+        "second Basic MLE accepted"
+    );
+    Ok(())
+}
+smoke!(
+    smoke_mld_basic_mle_beside_reconfiguration_mle,
+    basic_beside_reconf
+);
+
+/// mlme.c ieee80211_mgd_check_cross_link_csa reads another link's CSA from
+/// its per-STA profile in the Basic MLE (after the STA Info).
+fn cross_link_profile() -> Result<(), &'static str> {
+    let mut value = mle();
+    // Per-STA profile: link 5, STA Info length 1, then a CSA element.
+    value.extend_from_slice(&[0, 8, 0x05, 0x00, 1, 37, 3, 1, 44, 5]);
+    let mut ies = Vec::new();
+    element(&mut ies, 0, b"narf");
+    element(&mut ies, 255, &value);
+    check!(
+        mlo::basic_profile_elements(&ies, 5).as_deref() == Some(&[37, 3, 1, 44, 5][..]),
+        "per-STA profile elements of link 5"
+    );
+    check!(
+        mlo::basic_profile_elements(&ies, 3).is_none()
+            && mlo::basic_profile_elements(&ies, 15).is_none(),
+        "profile for a link the MLE does not carry"
+    );
+    let mut plain = Vec::new();
+    element(&mut plain, 255, &mle());
+    check!(
+        mlo::basic_profile_elements(&plain, 5).is_none(),
+        "profile from an MLE without per-STA profiles"
+    );
+    Ok(())
+}
+smoke!(smoke_mld_cross_link_profile_elements, cross_link_profile);

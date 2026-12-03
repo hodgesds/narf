@@ -24,6 +24,14 @@
 //! | `CONNECT_RESULT` | 802.11 status, BSSID, frequency ([`decode_connect_result`]) | empty |
 //! | `DISCONNECTED` | reason u16, locally-generated u8, reserved u8 | empty |
 //! | `CONTROL_PORT_RX` | src, proto, unencrypted, PDU (`FLAG_EXTERNAL_SME` only) | empty |
+//! | `CQM` | RSSI crossing (`ext::CQM_RSSI`) or beacon loss ([`crate::module_wire`]) | empty |
+//! | `CHANNEL_SWITCH` | the associated station's channel switch (announced / done) | empty |
+//! | `MICHAEL_MIC_FAILURE` | source, group, key index | empty |
+//! | `STATION_INFO` / `SURVEY` | the AP station record / survey (`ext::STATION_STATS`) | empty |
+//! | `TX_POWER` | the link's TX power in dBm (`ext::TX_POWER`) | empty |
+//! | `WOWLAN_SUPPORT` / `GTK_REKEY` | `wiphy->wowlan`; a D3 rekey's replay counter (`ext::WOWLAN`) | empty |
+//! | `RFKILL` | the radio's hardware kill state (`wiphy_rfkill_set_hw_state`) | empty |
+//! | `SCHED_SCAN_SUPPORT` / `SCHED_SCAN_RESULT` / `SCHED_SCAN_RESULTS` / `SCHED_SCAN_STOPPED` | the scheduled-scan limits; one found BSS; publish them (`cfg80211_sched_scan_results`); the module ended the scan (`ext::SCHED_SCAN`) | empty |
 //!
 //! Native → module, through the session's event callback (registered by
 //! `narf_wireless_open_with_event`; the callback's return is the module's
@@ -39,6 +47,15 @@
 //! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
 //! | `SET_POWER_SAVE` | enabled u8, reserved u8[3]; only with `FLAG_POWER_SAVE` |
 //! | `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED` / `CONTROL_PORT_TX` | key, key id, port and EAPOL records; only with `FLAG_EXTERNAL_SME` |
+//! | `SET_CQM_RSSI` | one RSSI threshold and its hysteresis, or disabled; only with `ext::CQM_RSSI` |
+//! | `SET_TX_POWER` | the user TX power limit in dBm, or automatic; only with `ext::TX_POWER` |
+//! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers, patterns and net-detect request; the GTK rekey material; only with `ext::WOWLAN` |
+//! | `ROAM` | [`encode_connect`] for another BSS of the associated ESS; only with `ext::ROAM` |
+//! | `SCHED_SCAN_START` / `SCHED_SCAN_STOP` | the parsed scheduled-scan request; empty; only with `ext::SCHED_SCAN` |
+//!
+//! The records from `CQM` on are [`crate::module_wire`]'s, which the
+//! kernel-free module build compiles too. Their capability bits ride the
+//! `REGISTER_WIPHY` extension word (`module_wire::FLAG_EXTENDED`).
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
 //! CONNECT hands a PSK (`NL80211_ATTR_PMK`) or SAE password straight to
@@ -83,7 +100,7 @@
 
 use crate::{
     iface::{HwCaps, WirelessBand, WirelessIfaceInfo, WirelessModes},
-    registry,
+    module_wire as wire, registry,
     scan::{BssInfo, BssSecurity, ScanRequest},
     AssociateRequest, InterfaceCombination, InterfaceTypeLimit, SecurityConfig, WirelessConfig,
     WirelessError, WirelessNetIface,
@@ -93,7 +110,7 @@ use async_trait::async_trait;
 use core::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 use narf_bus::{BusDevice, BusDeviceCap, ModuleWirelessEventFn};
@@ -184,12 +201,15 @@ pub const FLAG_POWER_SAVE: u8 = 0x10;
 /// connect-based driver; the frame-level userspace MLME
 /// (AUTHENTICATE/ASSOCIATE) is still not carried.
 pub const FLAG_EXTERNAL_SME: u8 = 0x20;
+/// An `ext_flags u32` ([`crate::module_wire::ext`]) follows the band list.
+pub const FLAG_EXTENDED: u8 = crate::module_wire::FLAG_EXTENDED;
 const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD
     | FLAG_SAE_OFFLOAD
     | FLAG_REPORTS_DISCONNECT
     | FLAG_SCAN_RANDOM_MAC
     | FLAG_POWER_SAVE
-    | FLAG_EXTERNAL_SME;
+    | FLAG_EXTERNAL_SME
+    | FLAG_EXTENDED;
 
 /// `SCAN_REQUEST` flag bits.
 /// Active scan (probe requests).
@@ -252,6 +272,9 @@ static REGISTER_GUARD: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Cipher suites a module may advertise.
 const KNOWN_CIPHERS: &[u32] = &[
+    // `WLAN_CIPHER_SUITE_WEP40` / `_WEP104` (iwlwifi lists both).
+    0x000f_ac01,
+    0x000f_ac05,
     crate::CIPHER_SUITE_TKIP,
     crate::CIPHER_SUITE_CCMP,
     crate::CIPHER_SUITE_AES_CMAC,
@@ -309,6 +332,13 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | EVENT_DEL_KEY
             | EVENT_SET_AUTHORIZED
             | EVENT_CONTROL_PORT_TX
+            | wire::EVENT_SET_CQM_RSSI
+            | wire::EVENT_SET_TX_POWER
+            | wire::EVENT_SET_WOWLAN
+            | wire::EVENT_SET_REKEY_DATA
+            | wire::EVENT_ROAM
+            | wire::EVENT_SCHED_SCAN_START
+            | wire::EVENT_SCHED_SCAN_STOP
     ) {
         return -95;
     }
@@ -401,6 +431,19 @@ fn session(id: u64) -> Result<Arc<Session>, i32> {
         .ok_or(-19)
 }
 
+/// The scheduled scan as the shell sees it (`rdev->sched_scan_req`, legacy
+/// request id 0 only).
+#[derive(Default)]
+struct SchedScan {
+    /// `SCHED_SCAN_SUPPORT`, reported once, and its pass-all flag.
+    support: Option<crate::SchedScanSupport>,
+    pass_all: bool,
+    /// A request the module accepted and has not ended.
+    running: bool,
+    /// BSSs reported since the last `SCHED_SCAN_RESULTS`.
+    results: Vec<(BssInfo, Vec<u8>)>,
+}
+
 /// One BSS the module reported, with its IEs for
 /// [`WirelessNetIface::scan_information_elements`].
 #[derive(Clone, Debug)]
@@ -459,6 +502,21 @@ pub struct ModuleWiphy {
     /// (one small slice per probe device for the process lifetime).
     ciphers: &'static [u32],
     connected: AtomicBool,
+    /// `REGISTER_WIPHY`'s extension word ([`wire::ext`]); 0 without
+    /// `FLAG_EXTENDED`.
+    ext: u32,
+    /// The module's last `STATION_INFO` and when it arrived (monotonic ms).
+    station: IrqSafeSpinLock<Option<(wire::StationRecord, u64)>>,
+    /// The module's last `SURVEY`.
+    survey: IrqSafeSpinLock<Vec<crate::SurveyInfo>>,
+    /// The module's last `TX_POWER` (dBm; `i32::MIN` none).
+    tx_power: AtomicI32,
+    /// The module's `WOWLAN_SUPPORT`, once reported.
+    wowlan: IrqSafeSpinLock<Option<wire::WowlanCapability>>,
+    /// The configuration the module accepted (`wiphy->wowlan_config`).
+    wowlan_config: IrqSafeSpinLock<Option<crate::WowlanConfig>>,
+    /// The scheduled scan (`ext::SCHED_SCAN`).
+    sched: IrqSafeSpinLock<SchedScan>,
     state: IrqSafeSpinLock<ShellState>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
@@ -535,12 +593,257 @@ impl ModuleWiphy {
             let was = state.bssid.take().is_some();
             (was, requested)
         };
+        *self.station.lock() = None;
+        self.tx_power.store(i32::MIN, Ordering::Release);
         self.set_carrier(false);
         // A link loss the SME did not ask for is reported to nl80211 the way
         // cfg80211_disconnected does; a requested one completes the SME's own
         // DISCONNECT, which nl80211 reports itself.
         if was_connected && !requested {
             crate::nl80211::notify_disconnect(&self.name, reason, !local);
+        }
+    }
+
+    /// The extension reports describe the current association: refused
+    /// (`-ENOTCONN`) without one.
+    fn associated(&self) -> Result<(), i32> {
+        if self.state.lock().bssid.is_some() {
+            Ok(())
+        } else {
+            Err(-107)
+        }
+    }
+
+    /// `ieee80211_cqm_rssi_notify` / `ieee80211_cqm_beacon_loss_notify`.
+    fn report_cqm(&self, cqm: wire::Cqm) -> Result<(), i32> {
+        self.associated()?;
+        match cqm {
+            wire::Cqm::Rssi { high, level_dbm } => {
+                if self.ext & wire::ext::CQM_RSSI == 0 {
+                    return Err(-95);
+                }
+                crate::nl80211::notify_cqm_rssi(&self.name, high, level_dbm);
+            }
+            wire::Cqm::BeaconLoss => crate::nl80211::notify_cqm_beacon_loss(&self.name),
+        }
+        Ok(())
+    }
+
+    /// `cfg80211_ch_switch_started_notify` / `cfg80211_ch_switch_notify`.
+    fn report_channel_switch(&self, event: wire::ChannelSwitch) -> Result<(), i32> {
+        self.associated()?;
+        if band_id_for(event.frequency_mhz).is_none() {
+            return Err(-22);
+        }
+        crate::nl80211::notify_channel_switch(
+            &self.name,
+            event.frequency_mhz,
+            event.width,
+            event.center1_mhz,
+            event.center2_mhz,
+            event.count,
+            event.block_tx,
+            event.started,
+        );
+        Ok(())
+    }
+
+    /// `cfg80211_michael_mic_failure`.
+    fn report_michael_failure(&self, failure: wire::MichaelFailure) -> Result<(), i32> {
+        self.associated()?;
+        crate::nl80211::notify_michael_mic_failure(
+            &self.name,
+            failure.source,
+            failure.group,
+            failure.key_idx,
+        );
+        Ok(())
+    }
+
+    /// The AP station's record, kept for GET_STATION while its BSSID is
+    /// the association's.
+    fn report_station(&self, record: wire::StationRecord) -> Result<(), i32> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return Err(-95);
+        }
+        if self.state.lock().bssid != Some(record.bssid) {
+            return Err(-107);
+        }
+        *self.station.lock() = Some((record, narf_time::wall::monotonic_ns() / 1_000_000));
+        Ok(())
+    }
+
+    fn report_survey(&self, survey: Vec<crate::SurveyInfo>) -> Result<(), i32> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return Err(-95);
+        }
+        if survey
+            .iter()
+            .any(|entry| band_id_for(entry.frequency_mhz).is_none())
+        {
+            return Err(-22);
+        }
+        *self.survey.lock() = survey;
+        Ok(())
+    }
+
+    fn report_tx_power(&self, dbm: Option<i32>) -> Result<(), i32> {
+        if self.ext & wire::ext::TX_POWER == 0 {
+            return Err(-95);
+        }
+        if dbm.is_some() {
+            self.associated()?;
+        }
+        self.tx_power
+            .store(dbm.unwrap_or(i32::MIN), Ordering::Release);
+        Ok(())
+    }
+
+    /// `wiphy->wowlan`, reported once (it is part of the wiphy).
+    fn report_wowlan_support(&self, capability: wire::WowlanCapability) -> Result<(), i32> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return Err(-95);
+        }
+        let mut wowlan = self.wowlan.lock();
+        if wowlan.is_some() {
+            return Err(-16);
+        }
+        *wowlan = Some(capability);
+        Ok(())
+    }
+
+    /// `cfg80211_gtk_rekey_notify` for the association.
+    fn report_gtk_rekey(&self, bssid: [u8; 6], replay: [u8; 8]) -> Result<(), i32> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return Err(-95);
+        }
+        if self.state.lock().bssid != Some(bssid) {
+            return Err(-107);
+        }
+        crate::nl80211::notify_gtk_rekey(&self.name, bssid, replay);
+        Ok(())
+    }
+
+    /// The scheduled-scan limits, reported once (part of the wiphy).
+    fn report_sched_support(
+        &self,
+        (support, pass_all): (crate::SchedScanSupport, bool),
+    ) -> Result<(), i32> {
+        if self.ext & wire::ext::SCHED_SCAN == 0 {
+            return Err(-95);
+        }
+        let mut sched = self.sched.lock();
+        if sched.support.is_some() {
+            return Err(-16);
+        }
+        sched.support = Some(support);
+        sched.pass_all = pass_all;
+        Ok(())
+    }
+
+    /// One BSS of the running scheduled scan, kept for the next
+    /// publication; it also feeds the CONNECT IE table, as a
+    /// driver-initiated scan's results do.
+    fn report_sched_result(&self, bss: Bss) -> Result<(), i32> {
+        {
+            let mut sched = self.sched.lock();
+            if self.ext & wire::ext::SCHED_SCAN == 0 || !sched.running {
+                return Err(-22);
+            }
+            let entry = (bss.info.clone(), bss.ies.clone());
+            if let Some(old) = sched.results.iter_mut().find(|old| {
+                old.0.bssid == entry.0.bssid && old.0.frequency_mhz == entry.0.frequency_mhz
+            }) {
+                *old = entry;
+            } else if sched.results.len() < MAX_SCAN_RESULTS {
+                sched.results.push(entry);
+            } else {
+                return Err(-28);
+            }
+        }
+        let mut state = self.state.lock();
+        state.bss.retain(|b| b.info.bssid != bss.info.bssid);
+        if state.bss.len() >= MAX_SCAN_RESULTS {
+            state.bss.remove(0);
+        }
+        state.bss.push(bss);
+        Ok(())
+    }
+
+    /// `cfg80211_sched_scan_results`: the kept BSSs go to GET_SCAN's cache
+    /// first, then `NL80211_CMD_SCHED_SCAN_RESULTS`.
+    fn report_sched_results(&self) -> Result<(), i32> {
+        let results = {
+            let mut sched = self.sched.lock();
+            if self.ext & wire::ext::SCHED_SCAN == 0 || !sched.running {
+                return Err(-22);
+            }
+            core::mem::take(&mut sched.results)
+        };
+        if results.is_empty() {
+            return Ok(());
+        }
+        let link = narf_net::iface::lookup(&self.name).ok_or(-19)?;
+        crate::nl80211::module_scheduled_results(&self.name, link.net_ns_id, link.ifindex, results)
+            .map_err(|_| -16)?;
+        crate::nl80211::notify_sched_scan_results(&self.name);
+        Ok(())
+    }
+
+    /// `cfg80211_sched_scan_stopped`: the module ended the running request.
+    /// A stop the shell asked for already notified; a late report is
+    /// accepted and ignored.
+    fn report_sched_stopped(&self) -> Result<(), i32> {
+        if self.ext & wire::ext::SCHED_SCAN == 0 {
+            return Err(-95);
+        }
+        let was_running = {
+            let mut sched = self.sched.lock();
+            sched.results.clear();
+            core::mem::replace(&mut sched.running, false)
+        };
+        if was_running {
+            crate::nl80211::notify_sched_scan_stopped(&self.name);
+        }
+        Ok(())
+    }
+
+    fn wowlan_capability(&self) -> Option<wire::WowlanCapability> {
+        if self.ext & wire::ext::WOWLAN == 0 {
+            return None;
+        }
+        *self.wowlan.lock()
+    }
+
+    /// `CONNECT` or `ROAM`: send the event, wait for `CONNECT_RESULT`.
+    async fn join(&self, event: u32, req: AssociateRequest) -> Result<(), WirelessError> {
+        let payload = encode_connect(&req, self.flags)?;
+        {
+            let mut state = self.state.lock();
+            if state.pending == Pending::Connect || state.pending == Pending::Disconnect {
+                return Err(WirelessError::Busy);
+            }
+            state.pending = Pending::Connect;
+        }
+        if let Err(error) = self.event(event, &payload) {
+            self.state.lock().pending = Pending::Idle;
+            return Err(error);
+        }
+        let reported = self
+            .wait_for(CONNECT_TIMEOUT_MS, |state| {
+                state.pending != Pending::Connect
+            })
+            .await;
+        let outcome = core::mem::replace(&mut self.state.lock().pending, Pending::Idle);
+        match outcome {
+            Pending::Connected => Ok(()),
+            Pending::Refused(_) => Err(WirelessError::Denied),
+            _ if !reported => {
+                // Abandon the attempt so the module does not finish it later.
+                let _ = self.event(EVENT_DISCONNECT, &encode_disconnect(3));
+                Err(WirelessError::Timeout)
+            }
+            _ => Err(WirelessError::HardwareError),
         }
     }
 
@@ -711,6 +1014,203 @@ impl WirelessNetIface for ModuleWiphy {
             rc => Err(rc),
         }
     }
+    /// `IEEE80211_VIF_SUPPORTS_CQM_RSSI` on the station vif
+    /// (`ext::CQM_RSSI`); one threshold only, as mac80211 takes it for a
+    /// `VIF_BEACON_FILTER` driver (no `NL80211_EXT_FEATURE_CQM_RSSI_LIST`).
+    fn supports_cqm_rssi(&self) -> bool {
+        self.ext & wire::ext::CQM_RSSI != 0 && self.current_iftype() == 2
+    }
+    fn set_cqm_rssi(&self, config: Option<crate::CqmRssiConfig>) -> Result<(), i32> {
+        if !self.supports_cqm_rssi() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let config = match config {
+            None => None,
+            Some(config) if config.thresholds_dbm.len() == 1 => {
+                Some((config.thresholds_dbm[0], config.hysteresis_db))
+            }
+            Some(_) => return Err(crate::EOPNOTSUPP),
+        };
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_CQM_RSSI,
+            &wire::encode_set_cqm_rssi(config),
+        ))
+    }
+    /// GET_STATION for the AP: the module's last record, its connected and
+    /// inactive times advanced to now (`sta_set_sinfo`).
+    fn station_info(&self) -> Option<crate::StationInfo> {
+        if self.ext & wire::ext::STATION_STATS == 0 {
+            return None;
+        }
+        let bssid = self.state.lock().bssid?;
+        let (record, at_ms) = (*self.station.lock())?;
+        if record.bssid != bssid {
+            return None;
+        }
+        let now_ms = narf_time::wall::monotonic_ns() / 1_000_000;
+        Some(record.at(now_ms.saturating_sub(at_ms)))
+    }
+    fn supports_survey(&self) -> bool {
+        self.ext & wire::ext::STATION_STATS != 0
+    }
+    fn survey_info(&self) -> Vec<crate::SurveyInfo> {
+        self.survey.lock().clone()
+    }
+    /// `ieee80211_set_tx_power`: the user level (whole dBm, the i8 range
+    /// the radio takes) goes to the module, which bounds its links by it.
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        if self.ext & wire::ext::TX_POWER == 0 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let level = crate::user_power_level(setting, mbm)?;
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_TX_POWER,
+            &wire::encode_power(level.map(|dbm| dbm.clamp(0, i32::from(i8::MAX)))),
+        ))
+    }
+    /// `ieee80211_get_tx_power`: the associated link's power.
+    fn tx_power_dbm(&self) -> Option<i32> {
+        if self.ext & wire::ext::TX_POWER == 0 || self.state.lock().bssid.is_none() {
+            return None;
+        }
+        match self.tx_power.load(Ordering::Acquire) {
+            i32::MIN => None,
+            dbm => Some(dbm),
+        }
+    }
+    /// `wiphy->max_sched_scan_*` as the module reported them (station
+    /// only; `ext::SCHED_SCAN`).
+    fn sched_scan_support(&self) -> Option<crate::SchedScanSupport> {
+        if self.ext & wire::ext::SCHED_SCAN == 0 || self.current_iftype() != 2 {
+            return None;
+        }
+        self.sched.lock().support
+    }
+    /// A request without match sets reports every BSS (the module said so).
+    fn sched_scan_pass_all(&self) -> bool {
+        self.sched_scan_support().is_some() && self.sched.lock().pass_all
+    }
+
+    /// `rdev_sched_scan_start`: the module validates the request in its
+    /// callback and starts the firmware scan afterwards; a later failure
+    /// comes back as `SCHED_SCAN_STOPPED`. Positive errno, as cfg80211's.
+    fn start_sched_scan(&self, request: crate::SchedScanRequest) -> Result<(), i32> {
+        if self.sched_scan_support().is_none() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let payload = wire::encode_sched_scan_request(&request).ok_or(22)?;
+        {
+            let mut sched = self.sched.lock();
+            if sched.running {
+                // cfg80211_sched_scan_req_possible: one legacy request.
+                return Err(115);
+            }
+            // Running before the module is called (no host lock is held
+            // across the call gate); a refusal reverts it.
+            sched.running = true;
+            sched.results.clear();
+        }
+        match deliver_event(self.session_id, wire::EVENT_SCHED_SCAN_START, &payload) {
+            0 => Ok(()),
+            rc => {
+                self.sched.lock().running = false;
+                Err(rc.checked_neg().filter(|&errno| errno > 0).unwrap_or(5))
+            }
+        }
+    }
+
+    /// `rdev_sched_scan_stop` (ENOENT when none runs). nl80211 notifies
+    /// SCHED_SCAN_STOPPED on success; the module's own report is then
+    /// ignored.
+    fn stop_sched_scan(&self) -> Result<(), i32> {
+        if self.ext & wire::ext::SCHED_SCAN == 0 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        {
+            let mut sched = self.sched.lock();
+            if !sched.running {
+                return Err(2);
+            }
+            sched.running = false;
+            sched.results.clear();
+        }
+        match deliver_event(self.session_id, wire::EVENT_SCHED_SCAN_STOP, &[]) {
+            0 => Ok(()),
+            rc => {
+                self.sched.lock().running = true;
+                Err(rc.checked_neg().filter(|&errno| errno > 0).unwrap_or(5))
+            }
+        }
+    }
+
+    /// `wiphy->wowlan` as the module reported it.
+    fn wowlan_support(&self) -> Option<crate::WowlanSupport> {
+        self.wowlan_capability()
+            .map(|capability| capability.support)
+    }
+    /// `nl80211_parse_sched_scan` for `nd_config` takes the wiphy's
+    /// scheduled-scan limits with `wowlan->max_nd_match_sets`: the module's
+    /// `SCHED_SCAN_SUPPORT` when it reported one, else the trait's
+    /// low-power profile.
+    fn wowlan_net_detect_limits(&self) -> Option<crate::SchedScanSupport> {
+        let support = self.wowlan_capability()?.support;
+        if support.net_detect_max_match_sets == 0 {
+            return None;
+        }
+        let base = (self.ext & wire::ext::SCHED_SCAN != 0)
+            .then(|| self.sched.lock().support)
+            .flatten()
+            .unwrap_or(crate::SchedScanSupport::NET_DETECT);
+        Some(crate::SchedScanSupport {
+            max_match_sets: support.net_detect_max_match_sets,
+            random_mac: support.net_detect_random_mac,
+            ..base
+        })
+    }
+    /// `nl80211_set_wowlan`: the module validates and keeps it (its
+    /// `.set_wakeup`); the shell keeps what the module accepted.
+    fn set_wowlan(&self, config: Option<crate::WowlanConfig>) -> Result<(), i32> {
+        if self.wowlan_capability().is_none() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let payload = wire::encode_set_wowlan(config.as_ref()).ok_or(22)?;
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_WOWLAN,
+            &payload,
+        ))?;
+        *self.wowlan_config.lock() = config;
+        Ok(())
+    }
+    fn wowlan_config(&self) -> Option<crate::WowlanConfig> {
+        self.wowlan_config.lock().clone()
+    }
+    fn supports_gtk_rekey_offload(&self) -> bool {
+        self.wowlan_capability()
+            .is_some_and(|capability| capability.support.gtk_rekey)
+    }
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.wowlan_capability()
+            .is_some_and(|capability| capability.ext_kek_kck)
+    }
+    fn set_gtk_rekey_data(&self, data: crate::GtkRekeyData) -> Result<(), i32> {
+        let material =
+            crate::GtkRekeyMaterial::new(&data.kek, &data.kck, data.replay_counter, data.akm)
+                .ok_or(22)?;
+        self.set_gtk_rekey_material(material)
+    }
+    fn set_gtk_rekey_material(&self, data: crate::GtkRekeyMaterial) -> Result<(), i32> {
+        if !self.supports_gtk_rekey_offload() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        event_errno(deliver_event(
+            self.session_id,
+            wire::EVENT_SET_REKEY_DATA,
+            &wire::encode_rekey_data(&data),
+        ))
+    }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.state.lock().bssid
     }
@@ -756,34 +1256,18 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     async fn associate(&self, req: AssociateRequest) -> Result<(), WirelessError> {
-        let payload = encode_connect(&req, self.flags)?;
-        {
-            let mut state = self.state.lock();
-            if state.pending == Pending::Connect || state.pending == Pending::Disconnect {
-                return Err(WirelessError::Busy);
-            }
-            state.pending = Pending::Connect;
+        self.join(EVENT_CONNECT, req).await
+    }
+
+    /// `ext::ROAM` on a station: the module reassociates (`roam_from`).
+    fn supports_roam(&self) -> bool {
+        self.ext & wire::ext::ROAM != 0 && self.current_iftype() == 2
+    }
+    async fn roam(&self, req: AssociateRequest) -> Result<(), WirelessError> {
+        if !self.supports_roam() {
+            return Err(WirelessError::NotSupported);
         }
-        if let Err(error) = self.event(EVENT_CONNECT, &payload) {
-            self.state.lock().pending = Pending::Idle;
-            return Err(error);
-        }
-        let reported = self
-            .wait_for(CONNECT_TIMEOUT_MS, |state| {
-                state.pending != Pending::Connect
-            })
-            .await;
-        let outcome = core::mem::replace(&mut self.state.lock().pending, Pending::Idle);
-        match outcome {
-            Pending::Connected => Ok(()),
-            Pending::Refused(_) => Err(WirelessError::Denied),
-            _ if !reported => {
-                // Abandon the attempt so the module does not finish it later.
-                let _ = self.event(EVENT_DISCONNECT, &encode_disconnect(3));
-                Err(WirelessError::Timeout)
-            }
-            _ => Err(WirelessError::HardwareError),
-        }
+        self.join(wire::EVENT_ROAM, req).await
     }
 
     async fn disassociate(&self) -> Result<(), WirelessError> {
@@ -820,8 +1304,17 @@ impl WirelessNetIface for ModuleWiphy {
     /// Any explicitly supplied MONITOR_FLAGS mask is refused — the built-in
     /// mt76 driver's trait default, so ACTIVE/injection, error-frame and
     /// cooked/control requests never reach the module. Absent flags select
-    /// the module's passive raw OTHER_BSS/CONTROL profile.
-    fn validate_monitor_flags(&self, _flags: u32) -> Result<(), WirelessError> {
+    /// the module's passive raw OTHER_BSS/CONTROL profile. A module with
+    /// `ext::MONITOR_FLAGS` (iwlwifi's fixed listener filter) also takes a
+    /// mask of only CONTROL / OTHER_BSS, as the built-in iwlwifi does; no
+    /// event is sent, the listener passes both anyway.
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        if self.ext & wire::ext::MONITOR_FLAGS != 0
+            && self.info.lock().modes.contains(WirelessModes::MONITOR)
+            && flags & !wire::ext::MONITOR_FLAGS_PASSIVE == 0
+        {
+            return Ok(());
+        }
         Err(WirelessError::NotSupported)
     }
 
@@ -916,6 +1409,8 @@ struct RegisterWiphy {
     max_scan_ssids: u8,
     max_scan_ie_len: u16,
     ciphers: Vec<u32>,
+    /// [`wire::ext`] bits (0 without [`FLAG_EXTENDED`]).
+    ext: u32,
 }
 
 fn take_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, i32> {
@@ -973,7 +1468,9 @@ fn band_id_for(freq_mhz: u32) -> Option<u32> {
 /// are HT=1, VHT=2, HE=4, EHT=8; `flags` are the `FLAG_*` SME offloads.
 /// Reserved bytes must be zero, lengths must match exactly, every cipher must
 /// be a known suite, band frequencies must map to distinct wiphy bands, and
-/// channel numbers must be 1..=233, unique within their band.
+/// channel numbers must be 1..=233, unique within their band. With
+/// [`FLAG_EXTENDED`] an `ext_flags u32` of known [`wire::ext`] bits ends
+/// the record.
 fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
     let mut cursor = 0;
     let ifindex = take_u32(request, &mut cursor)?;
@@ -1035,7 +1532,12 @@ fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
         }
         bands.push(WirelessBand { freq_mhz, channels });
     }
-    if cursor != request.len() {
+    let ext = if flags & FLAG_EXTENDED != 0 {
+        take_u32(request, &mut cursor)?
+    } else {
+        0
+    };
+    if ext & !wire::ext::KNOWN != 0 || cursor != request.len() {
         return Err(-22);
     }
     Ok(RegisterWiphy {
@@ -1053,6 +1555,7 @@ fn decode_register_wiphy(request: &[u8]) -> Result<RegisterWiphy, i32> {
         max_scan_ssids,
         max_scan_ie_len,
         ciphers,
+        ext,
     })
 }
 
@@ -1333,6 +1836,19 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         OP_CONNECT_RESULT => decode_connect_result(request).map(|_| ()),
         OP_DISCONNECTED => decode_disconnected(request).map(|_| ()),
         OP_CONTROL_PORT_RX => decode_control_port_rx(request).map(|_| ()),
+        wire::OP_CQM => wire::decode_cqm(request).map(|_| ()),
+        wire::OP_CHANNEL_SWITCH => wire::decode_channel_switch(request).map(|_| ()),
+        wire::OP_MICHAEL_MIC_FAILURE => wire::decode_michael_failure(request).map(|_| ()),
+        wire::OP_STATION_INFO => wire::decode_station_record(request).map(|_| ()),
+        wire::OP_SURVEY => wire::decode_survey(request).map(|_| ()),
+        wire::OP_TX_POWER => wire::decode_power(request, false).map(|_| ()),
+        wire::OP_WOWLAN_SUPPORT => wire::decode_wowlan_support(request).map(|_| ()),
+        wire::OP_GTK_REKEY => wire::decode_gtk_rekey(request).map(|_| ()),
+        wire::OP_RFKILL => wire::decode_rfkill(request).map(|_| ()),
+        wire::OP_SCHED_SCAN_SUPPORT => wire::decode_sched_scan_support(request).map(|_| ()),
+        wire::OP_SCHED_SCAN_RESULT => decode_scan_result(request).map(|_| ()),
+        wire::OP_SCHED_SCAN_RESULTS | wire::OP_SCHED_SCAN_STOPPED if request.is_empty() => Ok(()),
+        wire::OP_SCHED_SCAN_RESULTS | wire::OP_SCHED_SCAN_STOPPED => Err(-22),
         _ => Err(-95),
     }
 }
@@ -1385,6 +1901,34 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
                 return Err(-19);
             }
         }
+        wire::OP_CQM => shell.report_cqm(wire::decode_cqm(request)?)?,
+        wire::OP_CHANNEL_SWITCH => {
+            shell.report_channel_switch(wire::decode_channel_switch(request)?)?
+        }
+        wire::OP_MICHAEL_MIC_FAILURE => {
+            shell.report_michael_failure(wire::decode_michael_failure(request)?)?
+        }
+        wire::OP_STATION_INFO => shell.report_station(wire::decode_station_record(request)?)?,
+        wire::OP_SURVEY => shell.report_survey(wire::decode_survey(request)?)?,
+        wire::OP_TX_POWER => shell.report_tx_power(wire::decode_power(request, false)?)?,
+        wire::OP_WOWLAN_SUPPORT => {
+            shell.report_wowlan_support(wire::decode_wowlan_support(request)?)?
+        }
+        wire::OP_GTK_REKEY => {
+            let (bssid, replay) = wire::decode_gtk_rekey(request)?;
+            shell.report_gtk_rekey(bssid, replay)?
+        }
+        // wiphy_rfkill_set_hw_state: the rfkill core is told and a newly
+        // blocked radio's interfaces go down.
+        wire::OP_RFKILL => {
+            crate::rfkill::set_hw_blocked(shell.wiphy_id, wire::decode_rfkill(request)?)
+        }
+        wire::OP_SCHED_SCAN_SUPPORT => {
+            shell.report_sched_support(wire::decode_sched_scan_support(request)?)?
+        }
+        wire::OP_SCHED_SCAN_RESULT => shell.report_sched_result(decode_scan_result(request)?)?,
+        wire::OP_SCHED_SCAN_RESULTS => shell.report_sched_results()?,
+        wire::OP_SCHED_SCAN_STOPPED => shell.report_sched_stopped()?,
         _ => return Err(-95),
     }
     Ok(Vec::new())
@@ -1427,6 +1971,13 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
         }),
         ciphers,
         connected: AtomicBool::new(false),
+        ext: decoded.ext,
+        station: IrqSafeSpinLock::new(None),
+        survey: IrqSafeSpinLock::new(Vec::new()),
+        tx_power: AtomicI32::new(i32::MIN),
+        wowlan: IrqSafeSpinLock::new(None),
+        wowlan_config: IrqSafeSpinLock::new(None),
+        sched: IrqSafeSpinLock::new(SchedScan::default()),
         state: IrqSafeSpinLock::new(ShellState {
             bssid: None,
             scan: None,

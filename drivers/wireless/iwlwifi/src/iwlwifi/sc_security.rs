@@ -17,6 +17,9 @@ use zeroize::Zeroizing;
 pub(super) struct Profile {
     pub akm: Option<security::Akm>,
     pub pmf: bool,
+    /// Negotiated pairwise/group/group-management suites (`JoinPlan::ciphers`;
+    /// CCMP-128/BIP-CMAC-128 for an open profile).
+    pub ciphers: narf_wireless::rsn::Ciphers,
     pub rsne: Option<Vec<u8>>,
     pub sae: Option<SaeJoin>,
     pub offer: Option<narf_wireless::association::phy::Offer>,
@@ -34,12 +37,12 @@ pub(super) struct KeyHistory {
     digests: Vec<[u8; 32]>,
 }
 impl KeyHistory {
-    pub fn reserve(&mut self, candidates: [Option<&[u8; 16]>; 3]) -> Result<(), &'static str> {
+    pub fn reserve(&mut self, candidates: [Option<&security::Key>; 3]) -> Result<(), &'static str> {
         let mut fresh = [[0; 32]; 3];
         let mut count = 0;
         for material in candidates.into_iter().flatten() {
             let mut hash = narf_crypto::sha256::Sha256::new();
-            hash.update(material);
+            hash.update(material.material());
             let digest = hash.finalize();
             if self.digests.contains(&digest) || fresh[..count].contains(&digest) {
                 return Err("MLD retired/cross-role key material cannot restart packet numbers");
@@ -139,6 +142,9 @@ impl Profile {
         auth: &AuthMethod,
         mut local: Local,
     ) -> Result<Self, &'static str> {
+        if let AuthMethod::External(join) = auth {
+            return Self::negotiate_external(beacon, own, join, local);
+        }
         let mode = match auth {
             AuthMethod::Open if !local.he && !local.supports160() => {
                 if beacon.privacy {
@@ -147,6 +153,7 @@ impl Profile {
                 return Ok(Self {
                     akm: None,
                     pmf: false,
+                    ciphers: narf_wireless::rsn::Ciphers::LEGACY,
                     rsne: None,
                     sae: None,
                     offer: None,
@@ -157,6 +164,7 @@ impl Profile {
             AuthMethod::Open => SecurityMode::Open,
             AuthMethod::Wpa2Psk(_) => SecurityMode::Wpa2Psk,
             AuthMethod::Wpa3Sae { .. } => SecurityMode::Wpa3Sae { pwe: SaePwe::Both },
+            AuthMethod::External(_) => return Err("external supplicant profile"),
         };
         let bss = bss(beacon);
         // Preserve the legacy no-PMF offer when the peer cannot negotiate
@@ -180,13 +188,22 @@ impl Profile {
             Err(reason) => return Err(reason),
         };
         let mld = super::sc_mlo::local(local.eht, &beacon.information_elements, own)?;
+        // The suites this firmware installs, chosen from the AP's offer
+        // (`select_ciphers`); an AP without a usable data suite keeps the
+        // shared plan's CCMP-128 default, which then refuses the offer.
+        let selected = beacon
+            .rsn
+            .as_deref()
+            .filter(|_| mode != SecurityMode::Open)
+            .and_then(|rsn| select_ciphers(rsn, peer_mfpc));
+        let pmf = selected.map_or(peer_mfpc, |(_, pmf)| pmf);
         let options = JoinOptions::default()
             .with_akms(AkmSet::ALL)
-            .with_pmf(if peer_mfpc {
-                Pmf::Optional
-            } else {
-                Pmf::Disabled
-            });
+            .with_pmf(if pmf { Pmf::Optional } else { Pmf::Disabled });
+        let options = match selected {
+            Some((ciphers, _)) => options.with_ciphers(ciphers),
+            None => options,
+        };
         let plan = if let Some(mld) = mld {
             JoinPlan::prepare_mld(
                 &bss,
@@ -215,6 +232,34 @@ impl Profile {
         Self::from_plan(&plan, mode)
     }
 
+    /// An external supplicant's association (mac80211 `ieee80211_mgd_assoc`
+    /// with `req->crypto`): the PHY/rate/HE offer is the same as an open
+    /// join's, negotiated from the beacon without its security elements;
+    /// the RSNE, its suites and MFP (`req->use_mfp`) are the supplicant's.
+    /// EHT and MLO stay with the SAE/PMF owner (`local.eht` above).
+    fn negotiate_external(
+        beacon: &Beacon,
+        own: [u8; 6],
+        join: &super::external_sme::Join,
+        mut local: Local,
+    ) -> Result<Self, &'static str> {
+        local.eht = false;
+        let mut open = beacon.clone();
+        open.privacy = false;
+        open.rsn = None;
+        open.capabilities &= !0x10;
+        open.information_elements = without_security_elements(&beacon.information_elements);
+        let mut profile = Self::negotiate(&open, own, &AuthMethod::Open, local)?;
+        profile.akm = None;
+        profile.pmf = join.security.use_mfp;
+        profile.ciphers = join.ciphers;
+        profile.rsne = join.rsne.clone();
+        profile.sae = None;
+        profile.mld = None;
+        profile.links = None;
+        Ok(profile)
+    }
+
     pub(super) fn from_plan(plan: &JoinPlan, mode: SecurityMode) -> Result<Self, &'static str> {
         use narf_wireless::eapol::KeyMgmt;
         let akm = match plan.akm() {
@@ -228,6 +273,7 @@ impl Profile {
         Ok(Self {
             akm,
             pmf: plan.pmf(),
+            ciphers: plan.ciphers(),
             rsne: plan.rsn_body(),
             sae: plan.sae().cloned(),
             offer: plan.offered_phy().copied(),
@@ -243,13 +289,15 @@ impl Profile {
     /// resulting multiple-link plan must reproduce this profile's
     /// association-link security and MLD context exactly. Candidates that
     /// cannot be prepared are not requested; if none remain the profile
-    /// stays single-link. Returns the requested candidates' indices.
+    /// stays single-link. A 6 GHz candidate carries its own selected
+    /// 6 GHz PHY (`sc_mlo_six.rs`). Returns the requested candidates'
+    /// indices.
     pub fn negotiate_links(
         &mut self,
         beacon: &Beacon,
         own: [u8; 6],
         local: Local,
-        further: &[(&Beacon, [u8; 6], Local)],
+        further: &[(&Beacon, [u8; 6], super::sc_mlo_assoc::FurtherPhy)],
     ) -> Result<Vec<usize>, &'static str> {
         use narf_wireless::association::{MldLinkPhy, MldLinkRequest};
         let Some(context) = self.mld.as_deref().copied() else {
@@ -266,18 +314,19 @@ impl Profile {
         }
         // mac80211 copies the station `wiphy_iftype_ext_capab` into every
         // MLD request; iwl mld publishes IWL_MLD_EMLSR_CAPA for an 11be NVM
-        // (admitted here: this path requires the native EHT PHY). Its
-        // TID-to-link negotiation and link reconfiguration capability bits
-        // are not advertised: neither negotiation is implemented.
+        // (admitted here: this path requires the native EHT PHY) and the
+        // TID-to-link mapping negotiation field of IWL_MLD_CAPA_OPS
+        // (connection_ttlm.rs). Link reconfiguration is not claimed.
         let mld = narf_wireless::association::mlo::Local::single_link(context.own_mld())
             .map_err(|_| "native MLD local address invalid")?
             .with_capabilities(
-                0,
+                super::sc_ttlm_neg::MLD_CAP_OP_TTLM_NEG_SAME,
                 narf_wireless::association::mlo::EmlCapabilities::INTEL_MLD_LOCAL,
             );
         let options = JoinOptions::default()
             .with_akms(AkmSet::ALL)
-            .with_pmf(Pmf::Optional);
+            .with_pmf(Pmf::Optional)
+            .with_ciphers(self.ciphers);
         let assoc_bss = bss(beacon);
         let assoc_phy = local_phy(local, beacon.channel)?.ok_or("native MLD EHT PHY absent")?;
         let assoc = MldLinkRequest {
@@ -289,14 +338,23 @@ impl Profile {
         let mut bsses = Vec::new();
         let mut phys = Vec::new();
         for (index, (candidate, own_link, local)) in further.iter().enumerate() {
-            let link_bss = bss(candidate);
-            let Ok(Some(phy)) = local_phy(*local, candidate.channel) else {
-                continue;
+            let mut link_bss = bss(candidate);
+            let phy = match local {
+                super::sc_mlo_assoc::FurtherPhy::Phy(local) => {
+                    let Ok(Some(phy)) = local_phy(*local, candidate.channel) else {
+                        continue;
+                    };
+                    MldLinkPhy::Phy(phy)
+                }
+                super::sc_mlo_assoc::FurtherPhy::Six(six) => {
+                    link_bss.band = Some(narf_wireless::association::channel::Band::Ghz6);
+                    MldLinkPhy::SixGhz(six)
+                }
             };
             let request = MldLinkRequest {
                 bss: &link_bss,
                 own_link: *own_link,
-                phy: MldLinkPhy::Phy(phy),
+                phy,
             };
             // Each candidate alone must form a valid request with the
             // association link before it joins the combined request.
@@ -317,7 +375,7 @@ impl Profile {
             .map(|((bss, own_link), phy)| MldLinkRequest {
                 bss,
                 own_link: *own_link,
-                phy: MldLinkPhy::Phy(*phy),
+                phy: *phy,
             })
             .collect();
         let plan = JoinPlan::prepare_mld_links(assoc, &requests, &beacon.ssid, mode, options, mld)
@@ -326,6 +384,7 @@ impl Profile {
         if same.akm != self.akm
             || same.pmf != self.pmf
             || same.rsne != self.rsne
+            || same.ciphers != self.ciphers
             || same.mld.as_deref() != Some(&context)
         {
             return Err("native MLD multiple-link plan changed the association link");
@@ -396,55 +455,289 @@ impl Profile {
     }
 }
 
+/// The data ciphers this firmware path installs (Linux mld/mac80211.c
+/// `mld_ciphers` and mvm/mac80211.c with the new RX API: CCMP, GCMP and
+/// GCMP-256; neither op-mode lists CCMP-256), as RSN suite types.
+pub(super) const DATA_CIPHERS: [u8; 3] = [
+    narf_wireless::rsn::CIPHER_CCMP_128,
+    narf_wireless::rsn::CIPHER_GCMP_128,
+    narf_wireless::rsn::CIPHER_GCMP_256,
+];
+/// The group management ciphers: AES-CMAC, BIP-GMAC-128 and BIP-GMAC-256
+/// (no BIP-CMAC-256 in either op-mode's list).
+pub(super) const MGMT_CIPHERS: [u8; 3] = [
+    narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+    narf_wireless::rsn::CIPHER_BIP_GMAC_128,
+    narf_wireless::rsn::CIPHER_BIP_GMAC_256,
+];
+/// Every station key suite (`drv_set_key` admission of an external key).
+pub(super) const STATION_KEY_CIPHERS: [u8; 6] = [
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+    MGMT_CIPHERS[0],
+    MGMT_CIPHERS[1],
+    MGMT_CIPHERS[2],
+];
+/// `WLAN_CIPHER_SUITE_WEP40` / `_WEP104`.
+pub(super) const CIPHER_SUITE_WEP40: u32 = 0x000f_ac01;
+pub(super) const CIPHER_SUITE_WEP104: u32 = 0x000f_ac05;
+/// The pre-RSNA and TKIP data ciphers an external supplicant installs
+/// (mvm: firmware TKIP and WEP for a station; mld: firmware TKIP, host WEP).
+pub(super) const LEGACY_CIPHERS: [u8; 3] = [
+    narf_wireless::rsn::CIPHER_WEP40,
+    narf_wireless::rsn::CIPHER_WEP104,
+    narf_wireless::rsn::CIPHER_TKIP,
+];
+/// The data ciphers of an external-supplicant association (`Join::new`).
+pub(super) const EXTERNAL_DATA_CIPHERS: [u8; 6] = [
+    LEGACY_CIPHERS[0],
+    LEGACY_CIPHERS[1],
+    LEGACY_CIPHERS[2],
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+];
+/// [`STATION_KEY_CIPHERS`] plus TKIP and WEP (external keys).
+pub(super) const EXTERNAL_KEY_CIPHERS: [u8; 9] = [
+    LEGACY_CIPHERS[0],
+    LEGACY_CIPHERS[1],
+    LEGACY_CIPHERS[2],
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+    MGMT_CIPHERS[0],
+    MGMT_CIPHERS[1],
+    MGMT_CIPHERS[2],
+];
+/// The nl80211 cipher suites, in Linux `mld_ciphers` order (mvm's list is
+/// the same with the new RX API).
+pub(super) const STATION_CIPHER_SUITES: [u32; 9] = [
+    CIPHER_SUITE_WEP40,
+    CIPHER_SUITE_WEP104,
+    narf_wireless::CIPHER_SUITE_TKIP,
+    narf_wireless::CIPHER_SUITE_CCMP,
+    narf_wireless::CIPHER_SUITE_GCMP,
+    narf_wireless::CIPHER_SUITE_GCMP_256,
+    narf_wireless::CIPHER_SUITE_AES_CMAC,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
+];
+
+/// The wiphy cipher suites: the full station list, or (mvm without the new
+/// RX API) WEP-40, WEP-104, TKIP, CCMP and AES-CMAC. `legacy` is false
+/// where the TKIP/WEP path is not wired (no external supplicant): the list
+/// then starts at CCMP.
+pub(super) fn station_cipher_suites(aead: bool, legacy: bool) -> &'static [u32] {
+    const NO_AEAD: [u32; 5] = [
+        CIPHER_SUITE_WEP40,
+        CIPHER_SUITE_WEP104,
+        narf_wireless::CIPHER_SUITE_TKIP,
+        narf_wireless::CIPHER_SUITE_CCMP,
+        narf_wireless::CIPHER_SUITE_AES_CMAC,
+    ];
+    match (aead, legacy) {
+        (true, true) => &STATION_CIPHER_SUITES,
+        (true, false) => &STATION_CIPHER_SUITES[3..],
+        (false, true) => &NO_AEAD,
+        (false, false) => &NO_AEAD[3..],
+    }
+}
+
+/// The station key suites of [`station_cipher_suites`]: TKIP/WEP only with
+/// `legacy`.
+pub(super) fn station_key_ciphers(legacy: bool) -> &'static [u8] {
+    if legacy {
+        &EXTERNAL_KEY_CIPHERS
+    } else {
+        &STATION_KEY_CIPHERS
+    }
+}
+
+/// The suites a station negotiates with this AP RSNE body under `pmf`
+/// (`Ciphers::select` over [`DATA_CIPHERS`] / [`MGMT_CIPHERS`]). An optional
+/// PMF offer whose management cipher is unsupported falls back to no PMF
+/// (wpa_supplicant `pmf=1` ignores an unusable group management cipher);
+/// `None` when no supported data suite is offered.
+pub(super) fn select_ciphers(
+    ap_rsn: &[u8],
+    pmf: bool,
+) -> Option<(narf_wireless::rsn::Ciphers, bool)> {
+    let rsn = narf_wireless::rsn::RsnIe::decode_body(ap_rsn)?;
+    if let Some(ciphers) =
+        narf_wireless::rsn::Ciphers::select(&rsn, &DATA_CIPHERS, &MGMT_CIPHERS, pmf)
+    {
+        return Some((ciphers, pmf));
+    }
+    let required = rsn.rsn_capabilities & narf_wireless::rsn::RSN_CAP_MFP_REQUIRED != 0;
+    (pmf && !required)
+        .then(|| narf_wireless::rsn::Ciphers::select(&rsn, &DATA_CIPHERS, &MGMT_CIPHERS, false))
+        .flatten()
+        .map(|ciphers| (ciphers, false))
+}
+
+/// Well-formed elements without the RSNE, RSNXE and WPA (00:50:F2:1)
+/// vendor element.
+fn without_security_elements(mut ies: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ies.len());
+    while let [id, len, rest @ ..] = ies {
+        let Some(body) = rest.get(..usize::from(*len)) else {
+            break;
+        };
+        if !(matches!(*id, 48 | 244) || *id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 1])) {
+            out.extend_from_slice(&ies[..2 + body.len()]);
+        }
+        ies = &rest[body.len()..];
+    }
+    out
+}
+
+/// The body of the first RSN element (48) of well-formed elements.
+pub(super) fn rsn_element(mut ies: &[u8]) -> Option<&[u8]> {
+    while let [id, len, rest @ ..] = ies {
+        let body = rest.get(..usize::from(*len))?;
+        if *id == 48 {
+            return Some(body);
+        }
+        ies = &rest[usize::from(*len)..];
+    }
+    None
+}
+
+/// The cipher bits of SEC_KEY_CMD key flags (Linux mld/key.c
+/// `iwl_mld_get_key_flags`, `IWL_SEC_KEY_FLAG_*`): CCMP and AES-CMAC use
+/// CIPHER_CCMP (2); GCMP and BIP-GMAC-128 CIPHER_GCMP (5); GCMP-256 and
+/// BIP-GMAC-256 add KEY_SIZE (0x10). Other suites have no native flags.
+/// TKIP is CIPHER_TKIP (3) and WEP CIPHER_WEP (1), WEP-104 with KEY_SIZE
+/// (`iwl_mvm_get_sec_flags`; mld installs no WEP key).
+pub(super) fn cipher_flags(cipher: u8) -> Option<u32> {
+    use narf_wireless::rsn::*;
+    match cipher {
+        CIPHER_CCMP_128 | CIPHER_BIP_CMAC_128 => Some(2),
+        CIPHER_GCMP_128 | CIPHER_BIP_GMAC_128 => Some(5),
+        CIPHER_GCMP_256 | CIPHER_BIP_GMAC_256 => Some(5 | 0x10),
+        CIPHER_TKIP => Some(3),
+        CIPHER_WEP40 => Some(1),
+        CIPHER_WEP104 => Some(1 | 0x10),
+        _ => None,
+    }
+}
+
+/// `IWL_SEC_WEP_KEY_OFFSET`: WEP material starts three octets into the key.
+const WEP_KEY_OFFSET: usize = 3;
+
+/// The WEP key's second (unicast) copy of mvm/mld-key.c
+/// `iwl_mvm_mld_send_key` ("the same key is used for multicast and
+/// unicast"): the group install's flags with MCAST_KEY toggled. `add`
+/// false is the matching REMOVE (`_iwl_mvm_sec_key_del`).
+pub(super) fn wep_unicast_command(
+    sta_mask: u32,
+    id: u8,
+    key: &super::security::Key,
+    add: bool,
+) -> Result<Zeroizing<[u8; 80]>, &'static str> {
+    if !super::security::wep_cipher(key.cipher()) || id > 3 || sta_mask == 0 {
+        return Err("invalid WEP unicast key identity");
+    }
+    let mut body = key_command_for(sta_mask, id, true, false, key, add, 0)?;
+    let flags = u32::from_le_bytes(body[12..16].try_into().unwrap()) ^ 0x40;
+    put32(&mut body[..], 12, flags);
+    Ok(body)
+}
+
 /// ADD/REMOVE SEC_KEY_CMD v1. CMAC IGTKs use the CCMP cipher selector;
 /// only pairwise PMF keys and IGTKs get MFP, while station group keys get
 /// NO_TX. RX sequence is the authenticated KDE replay floor (offset64).
+/// REMOVE (`add == false`) carries the installed key's flags and no
+/// material, like `iwl_mld_remove_key_from_fw`.
 pub(super) fn key_command(
     id: u8,
     group: bool,
     pmf: bool,
-    key: Option<&[u8; 16]>,
+    key: &super::security::Key,
+    add: bool,
     rx_pn: u64,
 ) -> Result<Zeroizing<[u8; 80]>, &'static str> {
     if group && id > 5 {
         return Err("invalid MLD native key identity/PN");
     }
-    key_command_for(1, id, group, pmf, key, rx_pn)
+    key_command_for(1, id, group, pmf, key, add, rx_pn)
 }
 
-/// Linux mld/key.c `iwl_mld_get_key_flags` for a station vif: CCMP/CMAC
-/// cipher, MCAST|NO_TX for group keys, MFP for IGTK (4/5) and an MFP
-/// station's pairwise key. BIGTK (6/7) is neither IGTK nor pairwise.
-pub(super) fn key_flags(id: u8, group: bool, pmf: bool) -> u32 {
+/// Linux mld/key.c `iwl_mld_get_key_flags` for a station vif: the cipher,
+/// MCAST|NO_TX for group keys, MFP for IGTK (4/5) and an MFP station's
+/// pairwise key. BIGTK (6/7) is neither IGTK nor pairwise.
+pub(super) fn key_flags(cipher: u8, id: u8, group: bool, pmf: bool) -> Option<u32> {
     let igtk = group && matches!(id, 4 | 5);
-    2 | if group { 0x48 } else { 0 } | if igtk || (!group && pmf) { 0x20 } else { 0 }
+    // A WEP key also transmits (mvm `iwl_mvm_get_sec_flags` sets no NO_TX).
+    let group_flags = if super::security::wep_cipher(cipher) {
+        0x40
+    } else {
+        0x48
+    };
+    Some(
+        cipher_flags(cipher)?
+            | if group { group_flags } else { 0 }
+            | if igtk || (!group && pmf) { 0x20 } else { 0 },
+    )
 }
 
 /// SEC_KEY_CMD v1 ADD/REMOVE for an explicit firmware STA mask. Linux
 /// `iwl_mld_get_key_sta_mask`: a pairwise key (link_id < 0) spans every
 /// link STA of the AP MLD; a station's per-link GTK/IGTK/BIGTK names only
-/// that link's STA.
+/// that link's STA. ADD copies the key into the zeroed 32-octet field.
 pub(super) fn key_command_for(
     sta_mask: u32,
     id: u8,
     group: bool,
     pmf: bool,
-    key: Option<&[u8; 16]>,
+    key: &super::security::Key,
+    add: bool,
     rx_pn: u64,
 ) -> Result<Zeroizing<[u8; 80]>, &'static str> {
     if (group && id > 7) || (!group && id != 0) || rx_pn >= 1 << 48 || sta_mask == 0 {
         return Err("invalid MLD native key identity/PN");
     }
+    let igtk = group && id >= 4;
+    let mgmt = narf_wireless::rsn::mgmt_cipher_key_len(key.cipher()).is_some();
+    if igtk != mgmt {
+        return Err("MLD native key cipher does not match its key identity");
+    }
+    let flags = key_flags(key.cipher(), id, group, pmf).ok_or("unsupported MLD key cipher")?;
     let mut body = Zeroizing::new([0; 80]);
-    put32(&mut body[..], 0, if key.is_some() { 1 } else { 3 });
+    put32(&mut body[..], 0, if add { 1 } else { 3 });
     put32(&mut body[..], 4, sta_mask);
     put32(&mut body[..], 8, u32::from(id));
-    put32(&mut body[..], 12, key_flags(id, group, pmf));
-    if let Some(key) = key {
-        body[16..32].copy_from_slice(key);
+    put32(&mut body[..], 12, flags);
+    if add {
+        let cipher = key.cipher();
+        if super::security::wep_cipher(cipher) {
+            // memcpy(cmd.u.add.key + IWL_SEC_WEP_KEY_OFFSET, ..).
+            let material = key.material();
+            body[16 + WEP_KEY_OFFSET..16 + WEP_KEY_OFFSET + material.len()]
+                .copy_from_slice(material);
+        } else {
+            body[16..48].copy_from_slice(key.field());
+        }
+        if cipher == narf_wireless::rsn::CIPHER_TKIP {
+            // tkip_mic_rx_key / tkip_mic_tx_key from the nl80211 key's
+            // NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY (24) / _TX_MIC_KEY (16).
+            body[48..56].copy_from_slice(&key.field()[24..32]);
+            body[56..64].copy_from_slice(&key.field()[16..24]);
+        }
         put64(&mut body[..], 64, rx_pn);
     }
     Ok(body)
+}
+
+/// `IWL_RX_MPDU_STATUS_SEC_*` with MIC_OK (`fw/api/rx.h`): CCM (2 << 8)
+/// for CCMP or GCM (5 << 8) for GCMP, decrypted by the installed key.
+/// Linux `iwl_mld_rx_crypto` / `iwl_mvm_rx_crypto` treat both alike (same
+/// 8-octet PN header, MIC verified and stripped by firmware). `masked` is
+/// the status under 0x740 (SEC type and MIC_OK) or 0x7c0 (also
+/// REPLAY_ERROR, which must be clear).
+pub(super) const fn rx_decrypted(masked: u32) -> bool {
+    matches!(masked, 0x240 | 0x540)
 }
 
 /// Validate firmware's unicast CCMP integrity result and the management
@@ -462,12 +755,12 @@ pub(super) fn robust_unicast_body<'a>(
     if !protected_required {
         return (f[1] & 0x40 == 0).then(|| mpdu.body(24, 0)).flatten();
     }
-    // MLD v3 status: CCM=2<<8, MIC_OK=bit6, REPLAY_ERROR=bit7.
-    // Linux iwl_mld_rx_crypto uses CCM+MIC rather than DEC_DONE. When
+    // MLD v3 status: CCM=2<<8 / GCM=5<<8, MIC_OK=bit6, REPLAY_ERROR=bit7.
+    // Linux iwl_mld_rx_crypto uses CCM/GCM+MIC rather than DEC_DONE. When
     // firmware supplied a station lookup, it must refer to our station0;
     // otherwise the caller's exact AP MAC binding is the lookup fallback.
     if f[1] & 0x40 == 0
-        || mpdu.status & 0x7c0 != 0x240
+        || !rx_decrypted(mpdu.status & 0x7c0)
         || mpdu.status & 4 != 0 && mpdu.status & 0x1f000000 != 0
     {
         return None;

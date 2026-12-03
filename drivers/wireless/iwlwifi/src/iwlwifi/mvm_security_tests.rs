@@ -286,6 +286,10 @@ impl Device {
     pub(in crate::iwlwifi) fn holding(&self) -> bool {
         !self.held.is_empty()
     }
+    /// The authenticator's KCK and KEK of the current PTK.
+    pub(in crate::iwlwifi) fn kck_kek(&self) -> Option<(&[u8], &[u8])> {
+        self.ptk.as_ref().map(|ptk| (&ptk.kck[..], &ptk.kek[..]))
+    }
     pub(in crate::iwlwifi) fn new(api: u8) -> Result<Self, &'static str> {
         let plan = NetworkPlan {
             station: OWN,
@@ -1925,7 +1929,7 @@ kernel_test_in!(
 
 fn history_key(group: bool, id: u8, peer: [u8; 6]) -> NativeKey {
     NativeKey {
-        material: Zeroizing::new([7; 16]),
+        material: Zeroizing::new(super::super::super::security::Key::ccmp([7; 16])),
         id,
         group,
         slot: if group { id + 1 } else { 0 },
@@ -2096,4 +2100,98 @@ fn smoke_gen2_key_history_ledger_crosses_native_owners_of_one_radio() -> TestRes
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/reconnect",
     smoke_gen2_key_history_ledger_crosses_native_owners_of_one_radio
+);
+
+/// Linux `iwl_mvm_send_sta_key`: GCMP is STA_KEY_FLG_GCMP (5), GCMP-256
+/// adds STA_KEY_FLG_KEY_32BYTES (bit 12); the key fills the 32-octet field
+/// and the REMOVE form keeps NOT_VALID with no cipher.
+fn smoke_gen2_sta_key_gcmp_flags_and_32_octet_key() -> TestResult {
+    use super::super::super::security::Key;
+    use narf_wireless::rsn::{CIPHER_CCMP_256, CIPHER_GCMP_128, CIPHER_GCMP_256, CIPHER_TKIP};
+    let mut ptk = history_key(false, 0, AP);
+    ptk.material = Zeroizing::new(Key::new(CIPHER_GCMP_256, &[0x5a; 32]).unwrap());
+    let body = key_command(&ptk, false, true);
+    let flags = u16::from_le_bytes([body[2], body[3]]);
+    if flags != 8 | 5 | 1 << 12 | 1 << 15 || body[4..36] != [0x5a; 32] {
+        return TestResult::Fail("ADD_STA_KEY GCMP-256 body differs from Linux");
+    }
+    let mut gtk = history_key(true, 2, AP);
+    gtk.material = Zeroizing::new(Key::new(CIPHER_GCMP_128, &[0x6b; 16]).unwrap());
+    let body = key_command(&gtk, false, false);
+    let flags = u16::from_le_bytes([body[2], body[3]]);
+    if flags != 8 | 5 | 2 << 8 | 1 << 14 || body[4..20] != [0x6b; 16] || body[20..36] != [0; 16] {
+        return TestResult::Fail("ADD_STA_KEY GCMP GTK body differs from Linux");
+    }
+    let removed = key_command(&gtk, true, false);
+    if u16::from_le_bytes([removed[2], removed[3]]) != 8 | 2 << 8 | 1 << 14 | 1 << 11
+        || removed[4..] != [0; 72]
+    {
+        return TestResult::Fail("ADD_STA_KEY GCMP REMOVE body differs from Linux");
+    }
+    if sta_key_cipher_flags(CIPHER_CCMP_256).is_some()
+        || sta_key_cipher_flags(CIPHER_TKIP) != Some(3)
+    {
+        return TestResult::Fail("ADD_STA_KEY suites differ from iwl_mvm_send_sta_key");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/security",
+    smoke_gen2_sta_key_gcmp_flags_and_32_octet_key
+);
+
+/// Linux `iwl_mvm_send_sta_key` (API v2/v3) for TKIP and WEP: TKIP is
+/// STA_KEY_FLG_TKIP (3) with the whole 32-octet key, tx_mic_key/rx_mic_key
+/// at 60/52 and the RX TSC low octet first (v2 hole at 2/3); WEP is
+/// STA_KEY_FLG_WEP (1, WEP_13BYTES for WEP-104) at key + 3, sent once as
+/// multicast and once as unicast at one key offset.
+fn smoke_gen2_sta_key_tkip_wep_layout_matches_linux() -> TestResult {
+    use super::super::super::security::Key;
+    use narf_wireless::rsn::{CIPHER_TKIP, CIPHER_WEP104, CIPHER_WEP40};
+    let mut material = [0x11; 32];
+    material[16..24].fill(0x22);
+    material[24..32].fill(0x33);
+    let mut gtk = history_key(true, 1, AP);
+    gtk.material = Zeroizing::new(Key::new(CIPHER_TKIP, &material).unwrap());
+    gtk.rsc = 0x0605_0403_0201;
+    gtk.api = 2;
+    let body = key_command(&gtk, false, false);
+    let flags = u16::from_le_bytes([body[2], body[3]]);
+    if flags != 8 | 3 | 1 << 8 | 1 << 14
+        || body[4..36] != material
+        || body[52..60] != [0x33; 8]
+        || body[60..68] != [0x22; 8]
+        || body[36..38] != [1, 2]
+        || body[38..40] != [0, 0]
+        || body[40..44] != [3, 4, 5, 6]
+    {
+        return TestResult::Fail("ADD_STA_KEY TKIP v2 body differs from Linux");
+    }
+    gtk.api = 3;
+    let body = key_command(&gtk, false, false);
+    if body[36..42] != [1, 2, 3, 4, 5, 6] {
+        return TestResult::Fail("ADD_STA_KEY TKIP v3 TSC layout");
+    }
+    let mut wep = history_key(true, 2, AP);
+    wep.material = Zeroizing::new(Key::new(CIPHER_WEP104, &[0x44; 13]).unwrap());
+    let multicast = key_command(&wep, false, false);
+    let unicast = key_command_cast(&wep, false, false, false);
+    let flags = |b: &[u8]| u16::from_le_bytes([b[2], b[3]]);
+    if flags(&multicast[..]) != 8 | 1 | 1 << 12 | 2 << 8 | 1 << 14
+        || flags(&unicast[..]) != 8 | 1 | 1 << 12 | 2 << 8
+        || multicast[4..7] != [0; 3]
+        || multicast[7..20] != [0x44; 13]
+        || multicast[20..] != [0; 56]
+        || multicast[1] != unicast[1]
+    {
+        return TestResult::Fail("ADD_STA_KEY WEP bodies differ from iwl_mvm_set_sta_key");
+    }
+    if sta_key_cipher_flags(CIPHER_WEP40) != Some(1) {
+        return TestResult::Fail("WEP-40 cipher flags");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/security",
+    smoke_gen2_sta_key_tkip_wep_layout_matches_linux
 );

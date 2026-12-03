@@ -559,7 +559,9 @@ impl Actor {
                     vec![]
                 }
                 (1, 0x9b) => {
-                    if b != [1, 0, 0, 0, 17, 0, 0, 0] {
+                    // coex.rs: SYNC2SCO | HIGH_BAND_RET; the model firmware
+                    // has no BT_MPLUT_SUPPORT.
+                    if b != [1, 0, 0, 0, 0x14, 0, 0, 0] {
                         return Err("MVM configure coexistence");
                     }
                     vec![]
@@ -570,9 +572,18 @@ impl Actor {
                     }
                     vec![]
                 }
-                (1, 0x77) => {
+                (1, 0x7e) => {
+                    // thermal.rs: host thermal management's minimal TX
+                    // backoff (no CT_KILL_BY_FW/TEMP_THS_REPORT capability).
                     if b != [0; 4] {
-                        return Err("MVM configure awake power");
+                        return Err("MVM configure thermal TX backoff");
+                    }
+                    vec![]
+                }
+                (1, 0x77) => {
+                    // mvm/power.c iwl_mvm_power_update_device under BPS.
+                    if b != [1, 0, 0, 0] {
+                        return Err("MVM configure device power save");
                     }
                     vec![]
                 }
@@ -593,7 +604,12 @@ impl Actor {
                     vec![]
                 }
                 (1, 0xd2) => {
-                    if b.len() != 60 || b.iter().any(|v| *v != 0) {
+                    // Disabled at scan preparation; enabled with the
+                    // IWL_BF_CMD_CONFIG_DEFAULTS once the port opens (ps.rs).
+                    let enabled = b.len() == 60
+                        && b[..12] == [5, 0, 0, 0, 1, 0, 0, 0, 72, 0, 0, 0]
+                        && b[24..28] == [1, 0, 0, 0];
+                    if b.len() != 60 || (b.iter().any(|v| *v != 0) && !enabled) {
                         return Err("MVM native beacon filter extent");
                     }
                     vec![]
@@ -894,6 +910,7 @@ impl Actor {
                 }
                 // WoWLAN/D3 (`mvm_d3`): exact API77 extents only.
                 (1, 0xe2) if b.len() == 200 => vec![],
+                (1, 0xe4) if b.len() == 96 => vec![],
                 (1, 0xe1) if b.len() == 28 => vec![],
                 (1, 0xe0) if b.len() >= 4 && b.len() == 4 + usize::from(b[0]) * 152 => vec![],
                 (1, 0xd4) if b.len() == 428 => vec![],
@@ -1540,6 +1557,9 @@ impl Harness {
         let ap_cap = ap_power.clone();
         let ap_staged = available.clone();
         let environment = Environment {
+            // These fixtures stage signed programs (§3.11); the Linux
+            // default is Environment::linux.
+            signed_power: true,
             p2p_power: Arc::new(move |request| {
                 if emission != 8 {
                     return Err("fixture has no staged tag8 P2P source");
@@ -1566,7 +1586,7 @@ impl Harness {
                 if !scan_staged.load(Ordering::Acquire) {
                     return Err("fixture measured scan power asset not staged");
                 }
-                Ok((
+                Ok(TxPowerSource::Signed(
                     Asset {
                         bytes: scan_signed.bytes.clone(),
                         cap: scan_signed.cap,
@@ -1596,7 +1616,7 @@ impl Harness {
                     let request = owner.station_power_request()?;
                     let mut record = bytes.to_vec();
                     record[8..40].copy_from_slice(&request.binding);
-                    return Ok((
+                    return Ok(TxPowerSource::Signed(
                         asset("narf-test/mvm-client/power-tag10", &record, true)?,
                         request.binding,
                     ));
@@ -1613,7 +1633,7 @@ impl Harness {
                 if emission == 5 {
                     owner.select_feature_power(&asset, BINDING, features)?;
                 }
-                Ok((asset, BINDING))
+                Ok(TxPowerSource::Signed(asset, BINDING))
             }),
         };
         let device = Device::configured(owner, source, environment)?;

@@ -21,8 +21,7 @@ impl Owner {
         proof: Arc<super::super::ap_owner::Owner>,
         request: Arc<super::super::ap_owner::Request>,
         history: Arc<IrqSafeSpinLock<super::super::sc_security::KeyHistory>>,
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: super::TxPowerSource,
     ) -> Result<super::super::ap_session::Session, &'static str> {
         if self.phase != Phase::Configured
             || self.hardware.is_failed()
@@ -43,18 +42,20 @@ impl Owner {
         let chains = nvm.tx_chains;
         let domain = policy.snapshot()?;
         let go = plan.go;
-        let actual = if let Some(identity) = go {
-            self.go_power_request(identity, plan.channel)?
-        } else {
-            self.transmit_power_request_for(super::power::Emission::ApLegacy)?
-        };
-        if actual.binding != binding {
-            return Err("MVM AP supplied qualification binding is stale");
+        if let Some(binding) = source.binding() {
+            let actual = if let Some(identity) = go {
+                self.go_power_request(identity, plan.channel)?
+            } else {
+                self.transmit_power_request_for(super::power::Emission::ApLegacy)?
+            };
+            if actual.binding != binding {
+                return Err("MVM AP supplied qualification binding is stale");
+            }
         }
         let power = Box::new(if go.is_some() {
-            super::ap_power::Plan::new_go(source, binding, own, plan.channel.number, &domain)?
+            super::ap_power::Plan::new_go(source, own, plan.channel.number, &domain)?
         } else {
-            super::ap_power::Plan::new(source, binding, own, plan.channel.number, &domain)?
+            super::ap_power::Plan::new(source, own, plan.channel.number, &domain)?
         });
         self.validate_scan_profile()?;
         proof.check()?;

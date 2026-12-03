@@ -1165,7 +1165,7 @@ pub(crate) fn module_device_authority(
 /// Non-reentrant copy publication only. Hold context presence and its exact
 /// current probe grant through the copy; never call a host or module callback
 /// from `publish`. Device removal cannot interleave this terminal copy.
-pub(crate) fn module_device_publish<T>(
+pub fn module_device_publish<T>(
     owner: u64,
     token: u64,
     expected: Cap<BusDeviceCap, Write>,
@@ -3290,6 +3290,19 @@ pub fn __install_module_netif_for_test(
 /// Test-only: tear down a context [`__install_module_netif_for_test`] made.
 pub fn __remove_module_device_for_test(token: u64) {
     remove_device_ctx(token);
+}
+
+/// Install an exact PCI endpoint and retained grant for native KABI fixtures.
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub fn __install_module_pci_device_for_test(
+    owner: u64,
+    token: u64,
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) {
+    assert!(matches!(device.kind, BusKind::Pcie { .. }));
+    install_device_ctx(owner, token, device, cap);
 }
 
 #[doc(hidden)]

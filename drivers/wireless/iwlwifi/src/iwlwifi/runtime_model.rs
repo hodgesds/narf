@@ -319,8 +319,10 @@ pub(in crate::iwlwifi) fn create_for_format(
                 prepare: None,
                 phy_config: 0,
                 _sections: Vec::new(),
+                paging: 0,
             },
             data: vec![queue],
+            debug: None,
         }),
         device: BusDevice {
             addr: BusAddr::Pcie(address),
@@ -345,7 +347,14 @@ pub(in crate::iwlwifi) fn create_for_format(
         versions: Vec::new(),
         band_in_rx: false,
         scan_fixed_antenna: false,
+        protected_twt: false,
         scan_six_capabilities: 0,
+        power_save_firmware: super::super::ps::Firmware::default(),
+        user_power_save: true,
+        user_tx_power: None,
+        user_tx_power_pending: false,
+        station_radio: alloc::boxed::Box::default(),
+        station_rx_chains: 0,
         six_tx_profile: None,
         ap_owner: None,
         p2p_go: None,
@@ -361,7 +370,9 @@ pub(in crate::iwlwifi) fn create_for_format(
         mld_link: None,
         eht_source: None,
         bios_versions: Vec::new(),
+        platform_facts: Default::default(),
         platform_power: platform_power::State::default(),
+        thermal: None,
         shared_memory: smem::State::default(),
         armed: false,
         failed: false,
@@ -398,9 +409,11 @@ pub(in crate::iwlwifi) unsafe fn destroy(hardware: Hardware) {
         core::ptr::drop_in_place(&mut hardware.notifications);
         core::ptr::drop_in_place(&mut hardware.responses);
         core::ptr::drop_in_place(&mut hardware.tx_completed);
+        core::ptr::drop_in_place(&mut hardware.station_radio);
         core::ptr::drop_in_place(&mut hardware.versions);
         core::ptr::drop_in_place(&mut hardware.bios_versions);
         core::ptr::drop_in_place(&mut hardware.platform_power);
+        core::ptr::drop_in_place(&mut hardware.thermal);
         core::ptr::drop_in_place(&mut hardware.shared_memory);
         core::ptr::drop_in_place(&mut hardware.receive_queues);
         core::ptr::drop_in_place(&mut hardware.ap_owner);
@@ -437,6 +450,7 @@ pub(in crate::iwlwifi) fn firmware_profile(
     hardware.scan_fixed_antenna = parsed.api.has_capability(111);
     hardware.scan_six_capabilities =
         u8::from(parsed.api.has_capability(59)) | (u8::from(parsed.api.has_capability(10)) << 1);
+    hardware.power_save_firmware = super::super::ps::Firmware::from_api(&parsed.api);
     // A metadata inventory alone is not a new ALIVE/PNVM source proof.
     hardware.eht_source = None;
     hardware.ap_gen2 = None;

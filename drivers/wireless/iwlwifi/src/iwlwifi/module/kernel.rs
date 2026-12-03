@@ -24,6 +24,11 @@
 
 use alloc::vec::Vec;
 
+/// Owned values decoded from the bounded PCI firmware KABI.
+pub mod narf_aml {
+    pub use crate::iwlwifi::bios_abi::Value;
+}
+
 use super::device;
 
 /// KABI exports the shim calls. Private, like every non-`narf_*` item here,
@@ -516,7 +521,7 @@ pub mod narf_capabilities {
     }
 
     /// The module's authority over the probed device (see the module docs).
-    pub struct Cap<T, R>(PhantomData<fn() -> (T, R)>);
+    pub struct Cap<T, R>(u64, PhantomData<fn() -> (T, R)>);
 
     impl<T, R> Clone for Cap<T, R> {
         fn clone(&self) -> Self {
@@ -532,10 +537,14 @@ pub mod narf_capabilities {
 
     impl<T, R> Cap<T, R> {
         /// The probed device's authority.
-        pub const fn device() -> Self {
-            Self(PhantomData)
+        pub fn device() -> Self {
+            Self(crate::iwlwifi::module::device(), PhantomData)
         }
-        /// A child authority: the same unit authority.
+        /// The original probe token, retained across device retirement.
+        pub fn device_token(&self) -> u64 {
+            self.0
+        }
+        /// A child authority retains the same probe token.
         pub fn derive(&self) -> Result<Self, CapError> {
             Ok(*self)
         }

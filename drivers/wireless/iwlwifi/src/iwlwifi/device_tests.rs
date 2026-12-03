@@ -46,8 +46,10 @@ impl Fixture {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable: false,
+            protected_twt: false,
             go_capable: false,
             ap_host: ap::Host::new(),
+            monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
             state: Mutex::new(State {
                 hardware,
@@ -63,11 +65,14 @@ impl Fixture {
                 producer: None,
                 receive_ipc: None,
                 receive_ap_data: None,
+                monitor: None,
+                ibss: None,
                 eapol: VecDeque::new(),
                 tx: consumers,
                 pending: core::array::from_fn(|_| None),
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
+                mlme: None,
             }),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
@@ -91,6 +96,20 @@ impl Fixture {
             up: AtomicBool::new(true),
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
+            power_save: AtomicBool::new(true),
+            cqm: IrqSafeSpinLock::new(None),
+            external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
+            mlme_link: core::sync::atomic::AtomicU8::new(0),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            scan_caps: super::super::scan_features::Caps::default(),
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
+            statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
+            wowlan: super::wowlan::Host::boxed(None),
+            tdls: alloc::boxed::Box::new(super::super::tdls::Control::new()),
+            tdls_capable: false,
+            mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
+            ftm: super::ftm::Ftm::absent(),
+            time_sync: None,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });
@@ -447,11 +466,10 @@ kernel_test_in!(
     smoke_iwl_device_current_policy_closes_queued_tx_copied_rx_and_retains_stop
 );
 
-fn smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf() -> TestResult {
-    // The station MLD Capabilities and Operations field claims neither
-    // negotiated TTLM nor link reconfiguration: `sc_ttlm_neg` has no
-    // Protected EHT Action transport or request path yet, and Linux
-    // mac80211 only advertises what it services. `supports_mlo` keys off
+fn smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only() -> TestResult {
+    // iwl mld's IWL_MLD_CAPA_OPS: the TID-to-link mapping negotiation
+    // field (SAME), serviced by connection_ttlm.rs. Link reconfiguration
+    // has no station path and stays unclaimed. `supports_mlo` keys off
     // `phy.eht`, so build the fixture device with an EHT PHY.
     let fixture = Fixture::new_with_eht(false);
     let device = fixture.device.as_ref().unwrap();
@@ -462,14 +480,39 @@ fn smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf() -> TestRes
         );
     }
     let cap = &caps[0];
-    if cap.iftype != 2 || cap.mld_capa_and_ops != 0 || cap.ext_mld_capa_and_ops != 0 {
-        return TestResult::Fail(
-            "station MLD capabilities claim TTLM negotiation or link reconfiguration",
-        );
+    if cap.iftype != 2 || cap.mld_capa_and_ops != 0x0020 || cap.ext_mld_capa_and_ops != 0 {
+        return TestResult::Fail("station MLD capabilities are not TTLM negotiation (SAME) only");
+    }
+    // ieee80211_req_neg_ttlm: -EINVAL without an MLD association.
+    let params = narf_wireless::TtlmParams {
+        dlink: [1; 8],
+        ulink: [1; 8],
+    };
+    if narf_wireless::WirelessNetIface::set_ttlm(&**device, params) != Err(22) {
+        return TestResult::Fail("SET_TID_TO_LINK_MAPPING accepted without an MLD association");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
-    smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf
+    smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only
+);
+
+/// SET_WIPHY RTS_THRESHOLD is retained as mac80211 keeps
+/// `wiphy->rts_threshold` (mvm/mld have no firmware effect on these
+/// families); GET_WIPHY reports it, starting from cfg80211's "off".
+fn smoke_iwl_device_rts_threshold_retained() -> TestResult {
+    let fixture = Fixture::new(false);
+    let device = fixture.device.as_ref().unwrap();
+    if device.rts_threshold() != Some(u32::MAX) {
+        return TestResult::Fail("RTS threshold does not start disabled");
+    }
+    if device.set_rts_threshold(2347).is_err() || device.rts_threshold() != Some(2347) {
+        return TestResult::Fail("RTS threshold not retained");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/rts",
+    smoke_iwl_device_rts_threshold_retained
 );

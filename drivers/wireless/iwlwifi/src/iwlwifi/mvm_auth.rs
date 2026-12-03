@@ -21,6 +21,9 @@ pub struct AuthenticationStatus {
     pub status: u16,
 }
 
+/// [`Owner::authentication_response`] saw no answer within its 2 s.
+pub(super) const AUTH_TIMED_OUT: &str = "MVM AP authentication response timed out";
+
 pub(super) fn disable_tx(disable: bool) -> [u8; 48] {
     let mut body = [0; 48];
     body[0] = 1; // STA_MODE_MODIFY; station0, MAC0/LMAC0
@@ -267,7 +270,7 @@ impl Owner {
                 return Ok((u16::from_le_bytes([body[4], body[5]]), response));
             }
             if deadline.expired() {
-                return Err("MVM AP authentication response timed out");
+                return Err(AUTH_TIMED_OUT);
             }
             activity.await;
         }

@@ -12,6 +12,10 @@ pub enum Phase {
     Configured,
     PreparingAp,
     ApActive,
+    PreparingMonitor,
+    MonitorActive,
+    PreparingIbss,
+    IbssActive,
     Scanning,
     ReadingSharedMemory,
     PreparingChannel,
@@ -65,11 +69,40 @@ impl core::fmt::Debug for Owner {
     }
 }
 impl Owner {
-    pub fn new(hardware: Hardware, firmware: &[u8]) -> Result<Self, &'static str> {
-        // Box the transport up front: the by-value `hardware` parameter
-        // and the returned `Owner` would otherwise both carry it on the
-        // stack, over the frame budget.
-        let mut hardware = Box::new(hardware);
+    /// `iwl_mvm_mei_host_associated`'s suites: the pairwise and AKM suite
+    /// types of the plan that associated (0/0 open); `None` for an
+    /// external supplicant, whose AKM this owner does not negotiate.
+    #[cfg(feature = "builtin")]
+    pub(in crate::iwlwifi) fn mei_suites(&self) -> Option<(u8, u8)> {
+        use narf_wireless::association::SecurityMode;
+        use narf_wireless::eapol::KeyMgmt;
+        let plan = self.power.prepared.as_ref()?.mlme.plan.as_ref()?;
+        match plan.security() {
+            SecurityMode::Open => Some((0, 0)),
+            SecurityMode::External { .. } => None,
+            _ => {
+                let akm = match plan.akm()? {
+                    KeyMgmt::Psk => 2,
+                    KeyMgmt::PskSha256 => 6,
+                    KeyMgmt::Sae => 8,
+                    KeyMgmt::SaeExtKey => 24,
+                    #[allow(unreachable_patterns)]
+                    _ => u8::MAX,
+                };
+                Some((plan.ciphers().pairwise, akm))
+            }
+        }
+    }
+    /// [`Self::new`] in a frame of its own, boxed: the several-KiB owner
+    /// must not be returned by value into the async boot chain
+    /// (build/frame-budget.txt).
+    #[inline(never)]
+    pub fn new_boxed(hardware: Box<Hardware>, firmware: &[u8]) -> Result<Box<Self>, &'static str> {
+        Self::new(hardware, firmware).map(Box::new)
+    }
+    /// The transport arrives boxed: a by-value parameter and the returned
+    /// `Owner` would otherwise both carry it on the stack.
+    pub fn new(mut hardware: Box<Hardware>, firmware: &[u8]) -> Result<Self, &'static str> {
         let parsed = super::parse_ucode(firmware).map_err(|_| "invalid MVM firmware image")?;
         if super::gen2_profile::firmware_api(&parsed) != 77 || !hardware.matches_firmware(&parsed) {
             return Err("MVM boot image/API differs from retained transport");
@@ -146,17 +179,49 @@ impl Owner {
         let nvm = Nvm::parse(4, &packet.payload)?;
         self.scan.nvm_lar = u32::from_le_bytes(packet.payload[20..24].try_into().unwrap()) != 0;
         let defaults = configuration(self.profile);
+        // mvm/ops.c reads the BIOS tables before iwl_mvm_up publishes them.
+        let power_flags = self.hardware.gen2_bios_acquire();
         self.hardware
             .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
             .await?;
-        self.hardware
-            .command(1, 0x9b, &defaults.coexistence)
-            .await?;
+        crate::future_heap::build(|| self.hardware.send_bt_init_conf()).await?;
         self.hardware.command(2, 1, &defaults.soc).await?;
+        // mvm/fw.c::iwl_mvm_lari_cfg follows SoC latency configuration.
+        crate::future_heap::build(|| {
+            self.hardware
+                .gen2_bios_publish(super::runtime::Gen2Bios::Lari)
+        })
+        .await?;
         // Context-v1 owns fallback0. Additional physical RFH rings/RSS
         // require their exact reported v1 contracts and retained receipts.
         self.hardware.prepare_receive_queues().await?;
-        self.hardware.command(1, 0x77, &[0; 4]).await?;
+        // mvm/fw.c iwl_mvm_up: temperature thresholds (or the minimal TX
+        // backoff) and cTDP START before device power (thermal.rs).
+        crate::future_heap::build(|| self.hardware.thermal_boot()).await?;
+        // mvm/power.c iwl_mvm_power_update_device (fw.c after INIT), with
+        // ECKV's DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK from the BIOS read.
+        self.hardware
+            .command(
+                1,
+                0x77,
+                &super::ps::device_power(
+                    super::ps::OpMode::Mvm,
+                    super::ps::POWER_SCHEME,
+                    false,
+                    false,
+                    6,
+                    power_flags & (1 << 12) != 0,
+                ),
+            )
+            .await?;
+        // iwl_mvm_up: PPAG, SAR, geographic SAR, SGOM and TAS from BIOS.
+        // The signed §3.11 qualification still governs transmit admission
+        // and its later SET_CHAINS replaces this BIOS SAR table.
+        crate::future_heap::build(|| {
+            self.hardware
+                .gen2_bios_publish(super::runtime::Gen2Bios::Power)
+        })
+        .await?;
         // DQA/LAR and the idle station MAC are owned by the scan preparation
         // transaction. SCAN_CFG is sent there after those prerequisites.
         self.power.nvm_permissions = Some(
@@ -180,19 +245,17 @@ impl Owner {
         if adopt {
             self.security.adopt_ledger(mac);
         }
+        // iwl_mvm_mac_start after iwl_mvm_up: POST_INIT, PERIODIC.
+        self.hardware.debug_post_init().await;
         self.phase = Phase::Configured;
         Ok(())
     }
 }
 struct Configuration {
-    coexistence: [u8; 8],
     soc: [u8; 8],
 }
 fn configuration(profile: Profile) -> Configuration {
-    let mut c = Configuration {
-        coexistence: [1, 0, 0, 0, 17, 0, 0, 0],
-        soc: [0; 8],
-    };
+    let mut c = Configuration { soc: [0; 8] };
     let flags = if !profile.integrated {
         1
     } else {
@@ -219,7 +282,8 @@ mod tests;
 
 #[path = "mvm_active_scan.rs"]
 mod active_scan;
-#[cfg(feature = "builtin")]
+#[path = "mvm_net_detect.rs"]
+mod net_detect;
 #[path = "mvm_scheduled.rs"]
 pub(super) mod scheduled;
 #[path = "mvm_smem.rs"]
@@ -275,6 +339,22 @@ pub type PowerStatus = power::PowerStatus;
 #[cfg(feature = "builtin")]
 pub(super) use power::feature as feature_bits;
 pub(super) use power::Emission as PowerEmission;
+pub(in crate::iwlwifi) use power::TxPowerSource;
+
+#[cfg(feature = "builtin")]
+#[path = "mvm_ibss.rs"]
+mod ibss;
+#[path = "mvm_monitor.rs"]
+pub(super) mod monitor;
+#[cfg(feature = "builtin")]
+#[path = "mvm_station_frames.rs"]
+mod station_mgmt;
+#[cfg(feature = "builtin")]
+#[path = "mvm_tdls.rs"]
+mod tdls_station;
+#[cfg(feature = "builtin")]
+#[path = "mvm_time_sync.rs"]
+mod time_sync_station;
 
 #[path = "mvm_link.rs"]
 mod link;
@@ -306,8 +386,19 @@ pub(super) type PowerFence = power::Fence;
 pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, channel: u8) -> bool {
     scan::passive_permitted(domain, channel)
 }
+#[path = "mvm_csa.rs"]
+mod csa_station;
+#[cfg(feature = "builtin")]
+#[path = "mvm_ftm.rs"]
+mod ftm;
+#[path = "mvm_mlme.rs"]
+mod mlme;
+#[path = "mvm_ps.rs"]
+mod ps_station;
 #[path = "mvm_station.rs"]
 mod station;
+#[path = "mvm_stats.rs"]
+mod station_statistics;
 #[path = "mvm_wowlan.rs"]
 mod wowlan;
 #[cfg(any(test, feature = "kernel-test"))]

@@ -263,3 +263,87 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/ap",
     smoke_iwl_native_ap_api77_closed_adapter_uses_status_phy_and_rfh48
 );
+
+/// ADD_STA v12 for the IBSS owner's stations against
+/// `struct iwl_mvm_add_sta_cmd` (add_modify@0, tid_disable_tx@2, addr@8,
+/// sta_id@16, modify_mask@17, station_flags_msk@24, station_type@35,
+/// assoc_id@36, sp_length@46, uapsd_acs@47): the multicast station at
+/// 03:00:00:00:00:00, the broadcast station at the IBSS BSSID
+/// (`iwl_mvm_mld_add_bcast_sta` for ADHOC) and peers with AID 0, with
+/// `STA_MODIFY_UAPSD_ACS` and SP 128 only for a WMM peer.
+fn smoke_iwl_mvm_ibss_station_layouts() -> TestResult {
+    use super::super::ibss_session as session;
+    let Ok(adapter) = Adapter::read(&api(false), &nvm()) else {
+        return TestResult::Fail("API77 adapter fixture refused");
+    };
+    let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let Ok((id, mcast)) = adapter.ibss_peer(&session::internal(0, 2, bssid)) else {
+        return TestResult::Fail("IBSS multicast station refused");
+    };
+    let mut expected = [0u8; 48];
+    expected[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+    expected[8] = 3;
+    expected[35] = 2;
+    if id != 0 || mcast != expected {
+        return TestResult::Fail("IBSS multicast ADD_STA differs from iwl_mvm_add_int_sta_common");
+    }
+    let Ok((id, bcast)) = adapter.ibss_peer(&session::internal(1, 1, bssid)) else {
+        return TestResult::Fail("IBSS BSSID broadcast station refused");
+    };
+    expected = [0; 48];
+    expected[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+    expected[8..14].copy_from_slice(&bssid);
+    expected[16] = 1;
+    expected[35] = 1;
+    if id != 1 || bcast != expected {
+        return TestResult::Fail("IBSS broadcast ADD_STA is not at the BSSID");
+    }
+    let member = [0x00, 0x16, 0x3e, 1, 2, 3];
+    let flags_msk = (3u32 << 26) | (3 << 28) | (1 << 17);
+    let Ok((id, plain)) = adapter.ibss_peer(&session::peer(2, member, false)) else {
+        return TestResult::Fail("IBSS non-WMM peer refused");
+    };
+    expected = [0; 48];
+    expected[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+    expected[8..14].copy_from_slice(&member);
+    expected[16] = 2;
+    expected[24..28].copy_from_slice(&flags_msk.to_le_bytes());
+    if id != 2 || plain != expected {
+        return TestResult::Fail("IBSS non-WMM peer ADD_STA differs from iwl_mvm_sta_send_to_fw");
+    }
+    let Ok((_, wmm)) = adapter.ibss_peer(&session::peer(9, member, true)) else {
+        return TestResult::Fail("IBSS WMM peer refused");
+    };
+    expected[16] = 9;
+    expected[17] = 1 << 2;
+    expected[46] = 128;
+    if wmm != expected {
+        return TestResult::Fail("IBSS WMM peer lacks UAPSD modify mask / SP 128");
+    }
+    // Outside the IBSS station shapes: a tenth peer id, a group address,
+    // an associated AID, and the AP's ff:ff:ff:ff:ff:ff broadcast as kind 1
+    // under another id.
+    let mut aid = session::peer(3, member, true);
+    aid[28] = 1;
+    if adapter.ibss_peer(&session::peer(10, member, false)).is_ok()
+        || adapter
+            .ibss_peer(&session::peer(3, [1, 0, 0, 0, 0, 1], false))
+            .is_ok()
+        || adapter.ibss_peer(&aid).is_ok()
+        || adapter.ibss_peer(&session::internal(2, 1, bssid)).is_ok()
+        || adapter
+            .ibss_peer(&super::super::ap_wire::internal(1, 1))
+            .is_ok()
+    {
+        return TestResult::Fail("IBSS ADD_STA admitted a non-IBSS station shape");
+    }
+    // The AP's own peer contract still refuses an IBSS member (AID 0).
+    if adapter.peer(&session::peer(2, member, true)).is_ok() {
+        return TestResult::Fail("API77 AP peer contract admitted AID 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/ibss",
+    smoke_iwl_mvm_ibss_station_layouts
+);

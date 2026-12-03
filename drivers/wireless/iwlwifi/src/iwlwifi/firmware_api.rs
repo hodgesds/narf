@@ -20,6 +20,10 @@ pub struct FirmwareApi<'a> {
     /// Optional role consumers must separately require their needed slots.
     pub num_stations: Option<u8>,
     pub num_links: Option<u8>,
+    /// SRAM error-table addresses named by the file (fw_dump.rs).
+    pub(in crate::iwlwifi) error_tables: super::fw_dump::ErrorTables,
+    /// The ini debug TLVs in file order (debug_ini.rs).
+    pub(in crate::iwlwifi) debug_tlvs: alloc::vec::Vec<(u32, &'a [u8])>,
 }
 
 impl<'a> FirmwareApi<'a> {
@@ -79,6 +83,17 @@ impl<'a> FirmwareApi<'a> {
                 }
                 *target = Some(value as u8);
             }
+            super::fw_dump::TLV_UMAC_DEBUG_ADDRS | super::fw_dump::TLV_LMAC_DEBUG_ADDRS => {
+                self.error_tables.debug_addrs_tlv(tag, data)?;
+            }
+            super::debug_ini::TLV_DEBUG_BASE..=super::debug_ini::TLV_CONF_SET => {
+                // iwl-drv.c: a REGIONS TLV names error tables first, then
+                // every debug TLV goes to iwl_dbg_tlv_alloc.
+                if tag == super::fw_dump::TLV_TYPE_REGIONS {
+                    self.error_tables.region_tlv(data);
+                }
+                self.debug_tlvs.push((tag, data));
+            }
             18 | 22 | 23 | 29 | 30 | 48 | 52 | 73 | 74 | 0x100 | 0x101 => {
                 return Err("malformed firmware API TLV")
             }
@@ -121,5 +136,49 @@ impl<'a> FirmwareApi<'a> {
             .chunks_exact(4)
             .find(|entry| entry[0] == command && entry[1] == group)
             .map_or(default, |entry| entry[usize::from(source) + 1])
+    }
+}
+
+/// Firmware TLV facts retained for BIOS/platform commands: the complete
+/// capability and API-change maps and `fw->ucode_ver` (image header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformFacts {
+    capabilities: [u32; 8],
+    api_changes: [u32; 8],
+    pub ucode_version: u32,
+}
+impl PlatformFacts {
+    pub fn new(api: &FirmwareApi<'_>, ucode_version: u32) -> Self {
+        Self {
+            capabilities: api.capabilities,
+            api_changes: api.api_changes,
+            ucode_version,
+        }
+    }
+    /// Explicit facts for RAM fixtures.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub fn with(capabilities: &[usize], api_changes: &[usize], ucode_version: u32) -> Self {
+        let mut facts = Self {
+            ucode_version,
+            ..Self::default()
+        };
+        for bit in capabilities {
+            facts.capabilities[bit / 32] |= 1 << (bit % 32);
+        }
+        for bit in api_changes {
+            facts.api_changes[bit / 32] |= 1 << (bit % 32);
+        }
+        facts
+    }
+    fn bit(words: &[u32; 8], bit: usize) -> bool {
+        words
+            .get(bit / 32)
+            .is_some_and(|word| word & (1 << (bit % 32)) != 0)
+    }
+    pub fn capa(&self, bit: usize) -> bool {
+        Self::bit(&self.capabilities, bit)
+    }
+    pub fn api(&self, bit: usize) -> bool {
+        Self::bit(&self.api_changes, bit)
     }
 }

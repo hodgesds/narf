@@ -23,6 +23,23 @@ pub struct Beacon {
     pub privacy: bool,
     pub capabilities: u16,
     pub information_elements: Vec<u8>,
+    /// `rate_n_flags` of the last scanned Beacon frame (cfg80211
+    /// `bss->beacon_ies`, mac80211 `bss->beacon_rate`); `None` when the scan
+    /// saw only probe responses from this BSS.
+    pub(super) beacon_rate: Option<u32>,
+}
+
+impl Beacon {
+    /// A newer scan observation of the same BSS. As cfg80211 keeps
+    /// `beacon_ies` apart from `proberesp_ies`, a probe response does not
+    /// forget the beacon already seen.
+    pub(super) fn update(&mut self, newer: Beacon) {
+        let beacon_rate = newer.beacon_rate.or(self.beacon_rate);
+        *self = Beacon {
+            beacon_rate,
+            ..newer
+        };
+    }
 }
 
 /// RSS selects a physical queue before CCMP/reorder admission. Linux keeps
@@ -48,14 +65,18 @@ pub struct Connection {
     data_queues: [Option<u16>; 4],
     qos: Option<super::qos::Parameters>,
     sequence: u16,
+    /// The host's last TID 0 data sequence number (connection_wowlan.rs).
+    wowlan_tid0: Option<u16>,
     security: Option<security::Session>,
     replay: frame_api::Replay,
     extra_rx: Vec<QueueRx>,
     receive_epoch: u64,
     pub authorized: bool,
     pub last_beacon: u64,
-    group_keys: [Option<[u8; 16]>; 4],
-    pairwise_key: Option<[u8; 16]>,
+    // Boxed: 4 x 34-byte keys; Connection is held across station awaits
+    // (build/frame-budget.txt).
+    group_keys: alloc::boxed::Box<[Option<security::Key>; 4]>,
+    pairwise_key: Option<security::Key>,
     tx_antenna: u32,
     rates: super::rates::Rates,
     phy: super::ht_vht::Negotiated,
@@ -66,9 +87,10 @@ pub struct Connection {
     power_inflight: bool,
     rx_ba: [Option<super::aggregation::Window>; super::aggregation::MAX_TIDS],
     actions: VecDeque<Vec<u8>>,
-    /// 802.11w IGTK store (BIP-CMAC-128), populated from message 3 on
-    /// negotiated PSK/SAE PMF. `mfp_active` records actual IGTK adoption.
-    mfp: narf_wireless::mfp::MfpKeyStore,
+    /// 802.11w IGTK store (the negotiated BIP suite), populated from
+    /// message 3 on negotiated PSK/SAE PMF. `mfp_active` records actual
+    /// IGTK adoption.
+    mfp: narf_wireless::mfp::BipKeyStore,
     mfp_active: bool,
     pmf_negotiated: bool,
     management_pn: u64,
@@ -93,15 +115,17 @@ pub struct Connection {
     /// Internal MLO scan, measurements and link-selection triggers.
     mlo_select: super::sc_emlsr::Selector,
     active_request: Option<u16>,
+    /// mld `bt_is_active` (runtime_coex.rs), an EMLSR grading input.
+    bt_active: bool,
     /// The association link's final PHY/LINK/STA/TLC bodies, retained so a
     /// primary-link switch can deactivate and later restore it.
     mld_association: Option<super::sc_mlo_assoc::AssociationBodies>,
     /// Advertised TID-to-link mapping and dormant links (mlme.c).
     ttlm: super::sc_emlsr::TtlmState,
-    /// Negotiated TID-to-link mapping and link reconfiguration
-    /// (`sc_ttlm_neg`): the pending/staged/active negotiated maps. The
-    /// advertised `ttlm` above still publishes the active/dormant masks
-    /// (the negotiated engine writes them there at apply time).
+    /// Negotiated TID-to-link mapping (`sc_ttlm_neg`, connection_ttlm.rs):
+    /// the mapping in effect, its suspended links (also dormant in `ttlm`),
+    /// the dialog token, the response timeout and the AP MLD's MLD
+    /// Capabilities and Operations.
     neg_ttlm: super::sc_ttlm_neg::NegotiatedTtlm,
     client: Option<alloc::sync::Arc<super::p2p_client::Native>>,
     mld_eapol: VecDeque<(u64, [u8; 32])>,
@@ -109,6 +133,25 @@ pub struct Connection {
     amsdu_memory: Option<super::Gen2SharedMemory>,
     amsdu_memory_attempted: bool,
     tlc_notification_version: Option<u8>,
+    /// Station power save and CQM RSSI (connection_ps.rs); absent for
+    /// model, P2P-client and unsupported-ABI owners.
+    ps: Option<Box<power_save::PowerSave>>,
+    /// The controlled port of an external-supplicant association
+    /// (`SecurityConfig::External`, connection_external.rs).
+    external: Option<Box<super::external_sme::Port>>,
+    /// Channel-switch following (connection_csa.rs); 2.4/5 GHz
+    /// single-link station owners only.
+    csa: Option<Box<channel_switch::Switch>>,
+    /// The frame `disconnect` sends the AP: subtype and reason
+    /// (Disassociation, reason 3, unless a userspace MLME request names
+    /// another or none).
+    leave: Option<(u8, u16)>,
+    /// The AP station's statistics (connection_stats.rs).
+    stats: Option<Box<super::station_stats::Counters>>,
+    /// TDLS firmware peers (connection_tdls.rs).
+    tdls: Option<Box<super::tdls::Links>>,
+    /// Declined management frames for cfg80211_rx_mgmt (connection_frames.rs).
+    management_rx: Option<Box<super::station_frames::Inbox>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -127,12 +170,7 @@ impl Drop for Connection {
         for key in self.group_keys.iter_mut().flatten() {
             key.zeroize();
         }
-        for key in [&mut self.mfp.active, &mut self.mfp.next]
-            .into_iter()
-            .flatten()
-        {
-            key.key.zeroize();
-        }
+        // BipKey material is Zeroizing and is cleared when the store drops.
     }
 }
 
@@ -142,7 +180,31 @@ impl Drop for Connection {
 pub enum AuthMethod {
     Open,
     Wpa2Psk([u8; 32]),
-    Wpa3Sae { password: Vec<u8> },
+    Wpa3Sae {
+        password: Vec<u8>,
+    },
+    /// The supplicant runs in userspace: open-system authentication, its
+    /// RSNE/elements in the association request, keys from `add_key`.
+    External(alloc::boxed::Box<super::external_sme::Join>),
+}
+
+/// An association between `Connection::prepare_links` and its response:
+/// the prepared native owner and the negotiation it was prepared with.
+/// Userspace MLME (connection_mlme.rs) holds it across AUTHENTICATE calls.
+pub(super) struct Prepared {
+    pub(super) this: Box<Connection>,
+    pub(super) profile: super::sc_security::Profile,
+    he_offer: Option<narf_wireless::association::phy::Offer>,
+    local_phy: super::ht_vht::Local,
+    permissions: super::mld_regulatory::Mcc,
+    max_power: i8,
+    /// The BSS is protected (`WLAN_CAPABILITY_PRIVACY` in the request).
+    pub(super) secure: bool,
+    /// The in-driver 4-way handshake runs after association.
+    handshake: bool,
+    snonce: Option<Zeroizing<[u8; 32]>>,
+    akm: Option<security::Akm>,
+    tx_chains: u32,
 }
 
 impl core::fmt::Debug for AuthMethod {
@@ -152,6 +214,7 @@ impl core::fmt::Debug for AuthMethod {
             AuthMethod::Open => "Open",
             AuthMethod::Wpa2Psk(_) => "Wpa2Psk",
             AuthMethod::Wpa3Sae { .. } => "Wpa3Sae",
+            AuthMethod::External(_) => "External",
         };
         f.debug_struct("AuthMethod").field("kind", &kind).finish()
     }
@@ -198,19 +261,21 @@ impl Connection {
                 privacy: false,
                 capabilities: 1,
                 information_elements: Vec::new(),
+                beacon_rate: None,
             },
             local: [2; 6],
             management_queue: 1,
             data_queues: [None, Some(17), None, None],
             qos: None,
             sequence: 0,
+            wowlan_tid0: None,
             security: None,
             replay: frame_api::Replay::default(),
             extra_rx: Vec::new(),
             receive_epoch: 0, // explicit post-association RAM fixture owner
             authorized: true,
             last_beacon: narf_time::now_cycles(),
-            group_keys: [None; 4],
+            group_keys: alloc::boxed::Box::new([None; 4]),
             pairwise_key: None,
             tx_antenna: 1,
             rates: super::rates::Rates::parse(&[1, 1, 0x82], 1).unwrap(),
@@ -222,7 +287,7 @@ impl Connection {
             power_inflight: false,
             rx_ba: core::array::from_fn(|_| None),
             actions: VecDeque::new(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             mfp_active: false,
             pmf_negotiated: false,
             management_pn: 0,
@@ -238,6 +303,7 @@ impl Connection {
             emlsr: super::sc_emlsr::Emlsr::default(),
             mlo_select: super::sc_emlsr::Selector::default(),
             active_request: None,
+            bt_active: false,
             mld_association: None,
             ttlm: Default::default(),
             neg_ttlm: Default::default(),
@@ -247,6 +313,13 @@ impl Connection {
             amsdu_memory: None,
             amsdu_memory_attempted: false,
             tlc_notification_version: None,
+            ps: None,
+            external: None,
+            csa: None,
+            leave: Some((0xa0, 3)),
+            stats: None,
+            tdls: None,
+            management_rx: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -414,12 +487,52 @@ impl Connection {
         beacon: Beacon,
         auth: AuthMethod,
         tx_chains: u32,
-        mut local_phy: super::ht_vht::Local,
+        local_phy: super::ht_vht::Local,
         roam_from: Option<[u8; 6]>,
         domain: &narf_wireless::reg::RegulatoryDomain,
         client: Option<(super::p2p_client::Plan, narf_net::native_emission::Lifetime)>,
         further: Vec<super::MldLinkCandidate>,
     ) -> Result<Box<Self>, &'static str> {
+        // Each phase is a large state machine of its own: keep them out of
+        // this poll frame (build/frame-budget.txt).
+        let mut prepared = crate::future_heap::build(|| {
+            Self::prepare_links(
+                hw, local, beacon, &auth, tx_chains, local_phy, roam_from, domain, client, &further,
+            )
+        })
+        .await?;
+        crate::future_heap::build(|| prepared.authenticate(hw, &auth)).await?;
+        let reply =
+            crate::future_heap::build(|| prepared.request_association(hw, &auth, roam_from, &[]))
+                .await?;
+        let response =
+            mlme::AssocResponseFields::decode(&reply).ok_or("invalid association response")?;
+        if !response.is_success() || !(1..=2007).contains(&response.aid) {
+            return Err("AP rejected association");
+        }
+        let aid = response.aid;
+        crate::future_heap::build(|| {
+            Self::complete_association(prepared, hw, &reply, aid, &auth, domain, &further)
+        })
+        .await
+    }
+
+    /// `ieee80211_prep_connection` + `drv_mgd_prepare_tx`: negotiate the
+    /// profile on the beacon and program MAC/LINK/PHY, TX power, the AP
+    /// STA, the queues and session protection. Nothing is sent to the AP.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_links(
+        hw: &mut Hardware,
+        local: [u8; 6],
+        beacon: Beacon,
+        auth: &AuthMethod,
+        tx_chains: u32,
+        mut local_phy: super::ht_vht::Local,
+        roam_from: Option<[u8; 6]>,
+        domain: &narf_wireless::reg::RegulatoryDomain,
+        client: Option<(super::p2p_client::Plan, narf_net::native_emission::Lifetime)>,
+        further: &[super::MldLinkCandidate],
+    ) -> Result<Box<Prepared>, &'static str> {
         if let Some((plan, _)) = &client {
             if !super::p2p_go::host_allows(domain, plan.channel) {
                 return Err("P2P client current host NO_P2P prohibits association");
@@ -428,6 +541,14 @@ impl Connection {
                 return Err("P2P client requires a fresh protected owner");
             }
             local_phy = super::ht_vht::Local::from_nvm(0, 1, 1);
+        }
+        // mlme.c ieee80211_mgd_assoc: a TKIP/WEP pairwise cipher associates
+        // without HT/VHT/HE/EHT (IEEE80211_CONN_MODE_LEGACY).
+        if matches!(auth, AuthMethod::External(join) if join.legacy()) {
+            local_phy.ht = false;
+            local_phy.vht = false;
+            local_phy.he = false;
+            local_phy.eht = false;
         }
         //6GHz admission precedes even receive-queue I/O. MVM API59 and
         // AP-power API1 are source facts, never inferred from the channel.
@@ -441,7 +562,7 @@ impl Connection {
                 return Err("6GHz native RX/HE/AP-power command contract absent");
             }
             Some(super::six_ghz_station::prepare(
-                &beacon, local, &auth, local_phy, domain, None,
+                &beacon, local, auth, local_phy, domain, None,
             )?)
         } else {
             None
@@ -457,7 +578,7 @@ impl Connection {
         let (mut profile, mut six) = match six_preflight {
             Some((profile, six)) => (profile, Some(six)),
             None => (
-                super::sc_security::Profile::negotiate(&beacon, local, &auth, local_phy)?,
+                super::sc_security::Profile::negotiate(&beacon, local, auth, local_phy)?,
                 None,
             ),
         };
@@ -467,7 +588,8 @@ impl Connection {
         }
         // Fail before station firmware changes if secure association cannot
         // obtain an unpredictable SNonce. Open networks do not sample entropy.
-        let snonce = if secure {
+        let handshake = secure && !matches!(auth, AuthMethod::External(_));
+        let snonce = if handshake {
             Some(Zeroizing::new(security::fresh_nonce()?))
         } else {
             None
@@ -481,7 +603,7 @@ impl Connection {
             let admitted = super::six_ghz_station::prepare(
                 &beacon,
                 local,
-                &auth,
+                auth,
                 local_phy,
                 domain,
                 Some(&permissions),
@@ -517,7 +639,7 @@ impl Connection {
         }
         local_phy.eht &= local_phy.he && permissions.eht_allowed && hw.eht_supported();
         if six.is_none() && local_phy != original_local {
-            profile = super::sc_security::Profile::negotiate(&beacon, local, &auth, local_phy)?;
+            profile = super::sc_security::Profile::negotiate(&beacon, local, auth, local_phy)?;
         }
         let phy = if let Some(six) = &six {
             let mut phy =
@@ -553,7 +675,7 @@ impl Connection {
             .filter(|offer| qos.is_some() && super::sc_he::matches_native(offer, &phy));
         if he_offer.is_none() && profile.offer.is_some_and(|offer| offer.he().is_some()) {
             local_phy.he = false;
-            profile = super::sc_security::Profile::negotiate(&beacon, local, &auth, local_phy)?;
+            profile = super::sc_security::Profile::negotiate(&beacon, local, auth, local_phy)?;
         }
         let mut rates = if six.is_some() {
             super::rates::Rates::parse_six_eht(
@@ -600,6 +722,10 @@ impl Connection {
             )?
         };
         let max_power = ap_power.map_or(max_power, |limit| i16::from(max_power).min(limit) as i8);
+        // __ieee80211_recalc_txpower: the user level bounds the link too.
+        let max_power = hw
+            .user_tx_power()
+            .map_or(max_power, |user| max_power.min(user));
         let qos = if six.is_some() {
             permissions.limit_qos_band(
                 domain,
@@ -662,19 +788,21 @@ impl Connection {
             local: local_phy,
         };
         // Further links only for a 2.4/5GHz MLD station owner on the Sc/Bz
-        // MLD ABI with a fresh (non-roaming, non-P2P) association.
+        // MLD ABI, for an association or a roam (mlme.c ieee80211_mgd_assoc
+        // reassociates an MLD with its links), never a P2P client. A 6GHz
+        // further link needs SAE hash-to-element (sc_mlo_six.rs).
         if mld.is_some()
             && six.is_none()
             && client.is_none()
-            && roam_from.is_none()
             && !hw.is_mvm89()
             && !further.is_empty()
         {
+            let h2e = profile.sae.as_ref().is_some_and(|join| join.h2e());
             let candidates: Vec<_> = further
                 .iter()
                 .filter_map(|candidate| {
                     admission
-                        .local_for(&candidate.beacon)
+                        .further_phy(hw, &candidate.beacon, candidate.own_link, h2e)
                         .map(|phy| (&candidate.beacon, candidate.own_link, phy))
                 })
                 .collect();
@@ -795,16 +923,18 @@ impl Connection {
         if started.payload.len() != 16 || started.payload[4..12] != [1, 0, 0, 0, 1, 0, 0, 0] {
             return Err("association channel residency rejected");
         }
+        let stats = Self::station_counters(hw, beacon.band == super::native_band::Band::Two);
         // Box the connection: it is several KiB (reorder windows, MLD
         // state, regulatory program) and holding it by value in this
         // future overflows the 8 KiB frame budget in the callers.
-        let mut this = alloc::boxed::Box::new(Self {
+        let this = boxed_in_own_frame(|| Self {
             beacon,
             local,
             management_queue,
             data_queues,
             qos,
             sequence: 0,
+            wowlan_tid0: None,
             // Set once the PMK is known (after SAE for WPA3).
             security: None,
             replay: frame_api::Replay::default(),
@@ -814,7 +944,7 @@ impl Connection {
             receive_epoch,
             authorized: false,
             last_beacon: narf_time::now_cycles(),
-            group_keys: [None; 4],
+            group_keys: alloc::boxed::Box::new([None; 4]),
             pairwise_key: None,
             tx_antenna: tx_chains & tx_chains.wrapping_neg(),
             rates,
@@ -826,7 +956,7 @@ impl Connection {
             power_inflight: false,
             rx_ba: core::array::from_fn(|_| None),
             actions: VecDeque::new(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             mfp_active: false,
             pmf_negotiated: profile.pmf,
             management_pn: 0,
@@ -842,6 +972,7 @@ impl Connection {
             emlsr: super::sc_emlsr::Emlsr::default(),
             mlo_select: super::sc_emlsr::Selector::default(),
             active_request: None,
+            bt_active: false,
             mld_association: None,
             ttlm: Default::default(),
             neg_ttlm: Default::default(),
@@ -851,12 +982,53 @@ impl Connection {
             amsdu_memory: None,
             amsdu_memory_attempted: false,
             tlc_notification_version: hw.version(5, 0xf7).map(|v| v.1),
+            ps: None,
+            external: None,
+            csa: None,
+            leave: Some((0xa0, 3)),
+            stats,
+            tdls: None,
+            management_rx: None,
         });
+        Ok(boxed_in_own_frame(|| Prepared {
+            this,
+            profile,
+            he_offer,
+            local_phy,
+            permissions,
+            max_power,
+            secure,
+            handshake,
+            snonce,
+            akm,
+            tx_chains,
+        }))
+    }
+}
+
+impl Prepared {
+    /// The authentication exchange of the in-driver SME: open system for
+    /// Open/WPA2-PSK/external supplicant, the SAE commit/confirm exchange for
+    /// WPA3 (which yields the PMK), then the 4-way handshake session.
+    pub(super) async fn authenticate(
+        &mut self,
+        hw: &mut Hardware,
+        auth: &AuthMethod,
+    ) -> Result<(), &'static str> {
+        let Prepared {
+            this,
+            profile,
+            snonce,
+            akm,
+            ..
+        } = self;
+        let local = this.local;
+        let management_queue = this.management_queue;
         // Authenticate: open-system auth for Open/WPA2-PSK; the SAE
         // commit/confirm exchange for WPA3, which also yields the PMK.
         this.check_six_pending(hw)?;
         let pmk: Option<[u8; 32]> = match &auth {
-            AuthMethod::Open | AuthMethod::Wpa2Psk(_) => {
+            AuthMethod::Open | AuthMethod::Wpa2Psk(_) | AuthMethod::External(_) => {
                 let frame = this.management(0xb0, &mlme::build_open_auth_body());
                 hw.transmit(management_queue, &frame, 24, this.rate())
                     .await?;
@@ -871,13 +1043,14 @@ impl Connection {
             }
             AuthMethod::Wpa3Sae { password } => {
                 let join = profile.sae.as_ref().ok_or("MLD SAE negotiation missing")?;
-                let (pmk, pmkid) = this.sae_authenticate(hw, password, join).await?;
+                let (pmk, pmkid) =
+                    crate::future_heap::build(|| this.sae_authenticate(hw, password, join)).await?;
                 profile.rsne = Some(join.station_rsne(Some(pmkid)));
                 Some(pmk)
             }
         };
         // With the PMK in hand, arm the 4-way handshake session.
-        if let (Some(pmk), Some(akm)) = (pmk, akm) {
+        if let (Some(pmk), Some(akm)) = (pmk, *akm) {
             let (station_rsnxe, ap_rsnxe) =
                 profile.rsn_extensions(&this.beacon.information_elements)?;
             let session = security::Session::new(
@@ -889,6 +1062,7 @@ impl Connection {
                 this.beacon.rsn.clone().ok_or("AP has no RSN IE")?,
             )
             .with_pmf(profile.pmf)
+            .with_ciphers(profile.ciphers)?
             .with_station_rsn(profile.rsne.clone().ok_or("MLD station RSNE missing")?)
             .with_rsn_extensions(station_rsnxe, ap_rsnxe)?;
             this.security = Some(match &this.mld {
@@ -896,6 +1070,30 @@ impl Connection {
                 None => session,
             });
         }
+        Ok(())
+    }
+
+    /// Build, send and await the (Re)Association Request: the negotiated
+    /// elements, the supplicant's for an external join, then `extra`
+    /// (userspace MLME elements of an unprotected association). Returns the
+    /// response body (capability, status, AID, elements).
+    pub(super) async fn request_association(
+        &mut self,
+        hw: &mut Hardware,
+        auth: &AuthMethod,
+        roam_from: Option<[u8; 6]>,
+        extra: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let Prepared {
+            this,
+            profile,
+            he_offer,
+            local_phy,
+            secure,
+            ..
+        } = self;
+        let (local_phy, secure) = (*local_phy, *secure);
+        let management_queue = this.management_queue;
         let rsn = profile.rsne.clone();
         let rates = this.rates.elements();
         let params = mlme::AssocParamsRsn {
@@ -923,10 +1121,20 @@ impl Connection {
             request.extend_from_slice(&[244, rsnxe.len() as u8]);
             request.extend_from_slice(&rsnxe);
         }
+        if let Some(rsnxe) = Connection::external_join(auth).and_then(|join| join.rsnxe.as_ref()) {
+            request.extend_from_slice(&[244, rsnxe.len() as u8]);
+            request.extend_from_slice(rsnxe);
+        }
         if this.qos.is_some() {
             request.extend_from_slice(&super::qos::INFORMATION_IE);
         }
+        let ht_at = request.len();
         request.extend_from_slice(&this.phy.association_ies(local_phy, this.beacon.channel));
+        // mvm without RLC offload: mac80211 carries the link's SMPS mode in
+        // the HT SM Power Save field (smps.rs); mld keeps it disabled.
+        if let Some(smps) = this.station_smps(hw) {
+            super::smps::set_ht_sm_power_save(&mut request[ht_at..], smps.association_mode());
+        }
         if let Some(six) = &this.six {
             six.append_capabilities(&mut request);
         }
@@ -962,21 +1170,64 @@ impl Connection {
         if let Some(client) = &this.client {
             request.extend_from_slice(&client.plan.elements);
         }
+        if let Some(join) = Connection::external_join(auth) {
+            // ieee80211_send_assoc: the supplicant's remaining elements.
+            request.extend_from_slice(&join.elements);
+        }
+        request.extend_from_slice(extra);
         this.sequence = this.sequence.wrapping_add(1);
         this.check_six_pending(hw)?;
         hw.transmit(management_queue, &request, 24, this.rate())
             .await?;
-        let reply = this.wait_management(hw, response_subtype).await?;
-        let response =
-            mlme::AssocResponseFields::decode(&reply).ok_or("invalid association response")?;
-        if !response.is_success() || !(1..=2007).contains(&response.aid) {
-            return Err("AP rejected association");
+        this.wait_management(hw, response_subtype).await
+    }
+}
+
+impl Connection {
+    /// The association response's completion (`ieee80211_assoc_success`):
+    /// response-refined PHY/HE/EHT/QoS/power, the STA/LINK/MAC/TLC updates,
+    /// MLO links and, for the in-driver supplicant, the 4-way handshake.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_association(
+        prepared: Box<Prepared>,
+        hw: &mut Hardware,
+        reply: &[u8],
+        aid: u16,
+        auth: &AuthMethod,
+        domain: &narf_wireless::reg::RegulatoryDomain,
+        further: &[super::MldLinkCandidate],
+    ) -> Result<Box<Self>, &'static str> {
+        let Prepared {
+            mut this,
+            mut profile,
+            he_offer,
+            local_phy,
+            permissions,
+            max_power,
+            handshake,
+            tx_chains,
+            ..
+        } = *prepared;
+        let local = this.local;
+        let admission = super::sc_mlo_assoc::Admission {
+            domain,
+            permissions: &permissions,
+            local: local_phy,
+        };
+        match Self::external_join(auth) {
+            // The supplicant validates the AP's response RSNE itself; the
+            // controlled port retains EAPOL from the response onwards.
+            Some(join) => {
+                this.external = Some(Box::new(super::external_sme::Port::new(&join.security)))
+            }
+            None => profile.check_response(&reply[6..])?,
         }
-        profile.check_response(&reply[6..])?;
         if this.mld.is_some() {
             let mle = narf_wireless::association::mlo::BasicMultiLink::from_ies(&reply[6..]).ok();
             this.ap_eml = mle.and_then(|mle| mle.eml_capabilities());
             this.ap_med_sync = mle.and_then(|mle| mle.medium_sync_delay());
+            this.neg_ttlm
+                .associated(mle.and_then(|mle| mle.mld_capabilities()).unwrap_or(0));
         }
         let mut valid_links = Vec::new();
         let mut rejected = Vec::new();
@@ -990,7 +1241,7 @@ impl Connection {
             })
             .collect();
         if let Some(plan) = profile.links.as_deref_mut() {
-            plan.accept_mld_links(&reply[6..], response.aid)
+            plan.accept_mld_links(&reply[6..], aid)
                 .map_err(|_| "native MLD per-link association response invalid")?;
             let h2e = profile.sae.as_ref().is_some_and(|join| join.h2e());
             // Every requested link, accepted or rejected, is named in M2
@@ -1031,7 +1282,7 @@ impl Connection {
                     &candidate.beacon,
                     link,
                     h2e,
-                    response.aid,
+                    aid,
                     tx_chains,
                     profile.pmf,
                 )?);
@@ -1250,7 +1501,7 @@ impl Connection {
             link
         };
         let mut peer = station_api::peer(this.beacon.bssid);
-        this.phy.apply_peer(&mut peer, response.aid);
+        this.phy.apply_peer(&mut peer, aid);
         if let Some(he) = this.he {
             he.apply_sta(&mut peer);
         }
@@ -1263,11 +1514,16 @@ impl Connection {
         }
         hw.station_peer(&peer).await?;
         let mut mac = match &this.client {
-            Some(client) => client.mac(2, Some(response.aid), client.desired())?,
-            None => station_api::mac(2, local, Some(response.aid)),
+            Some(client) => client.mac(2, Some(aid), client.desired())?,
+            None => station_api::mac(2, local, Some(aid)),
         };
         if let Some(he) = this.he {
             he.apply_mac(&mut mac);
+            // HE client data_policy TWT bits (twt.rs).
+            super::twt::apply(
+                &mut mac,
+                super::twt::data_policy(&reply[6..], hw.protected_twt(), true),
+            );
         }
         if let Some(eht) = &this.eht {
             eht.apply_mac(&mut mac);
@@ -1281,7 +1537,7 @@ impl Connection {
         }
         hw.command(3, 8, &mac).await?;
         if let Some(client) = &this.client {
-            client.associated(response.aid)?;
+            client.associated(aid)?;
             client.commit_window(
                 u32::from_le_bytes(mac[48..52].try_into().unwrap()),
                 u32::from_le_bytes(mac[20..24].try_into().unwrap()) & 32 != 0,
@@ -1306,6 +1562,7 @@ impl Connection {
             eht.apply_tlc(&mut tlc);
         }
         hw.station_tlc(&tlc).await?;
+        this.start_channel_switch(hw, phy_command, association_link, mac, tlc);
         if this.mld.is_some() {
             this.mld_association = Some(super::sc_mlo_assoc::AssociationBodies {
                 phy: phy_command,
@@ -1350,7 +1607,12 @@ impl Connection {
             Some(client) => regulatory.with_client(client.plan.binding())?,
             None => regulatory,
         };
-        if secure {
+        // mvm/mld BSS_CHANGED_ASSOC: the vif's MAC power (its awake form
+        // while the port is closed), beacon filter and statistics request
+        // precede the 802.1X handshake (connection_ps.rs).
+        this.start_power_save(hw);
+        crate::future_heap::build(|| this.service_power_save(hw)).await?;
+        if handshake {
             let deadline = narf_time::Deadline::after_ms(8000);
             while !this.security.as_ref().unwrap().complete() {
                 let activity = hw.activity();
@@ -1366,7 +1628,10 @@ impl Connection {
                     let Some(mpdu) = scan_api::mpdu(&packet.payload) else {
                         continue;
                     };
-                    this.receive(hw, &mpdu).await?;
+                    // Heap-held: this is the association future's largest
+                    // suspend state (build/frame-budget.txt).
+                    let receive = crate::future_heap::build(|| this.receive(hw, &mpdu));
+                    receive.await?;
                 }
                 if deadline.expired() {
                     return Err("WPA2 handshake timed out");
@@ -1379,6 +1644,12 @@ impl Connection {
         }
         hw.poll()?;
         this.authorized = true;
+        // IEEE80211_STA_AUTHORIZED -> ieee80211_recalc_ps_vif: the PS form of
+        // MAC power (and mvm's beacon filter at authorization) goes out
+        // inside the association, before the carrier (connection_ps.rs).
+        let authorized = this.port_authorized();
+        this.set_power_authorized(authorized);
+        crate::future_heap::build(|| this.service_power_save(hw)).await?;
         Ok(this)
     }
 
@@ -1648,8 +1919,10 @@ impl Connection {
         if !self.authorized {
             return Err("controlled port closed");
         }
-        self.send_ethernet(hw, ethernet, self.security.is_some())
-            .await
+        let protected = self
+            .tx_protection(ethernet, false)
+            .ok_or("controlled port closed")?;
+        self.send_ethernet(hw, ethernet, protected).await
     }
 
     pub fn enqueue(&mut self, hw: &mut Hardware, ethernet: &[u8]) -> Result<(), &'static str> {
@@ -1696,17 +1969,29 @@ impl Connection {
         if self.power_pending {
             return Ok(false);
         }
-        let (queue, frame, header) = self.ethernet_frame(ethernet, self.security.is_some(), ac)?;
+        // tx.c ieee80211_lookup_ra_sta: a TDLS peer's frame (connection_tdls.rs).
+        if let Some(sent) = self.tdls_enqueue(hw, ethernet, ac, assist)? {
+            return Ok(sent);
+        }
+        // tx.c ieee80211_build_hdr: a closed external port drops the frame.
+        let Some(protected) = self.tx_protection(ethernet, false) else {
+            return Ok(true);
+        };
+        let (queue, mut frame, header) = self.ethernet_frame(ethernet, protected, ac)?;
         if !hw.transmit_space(queue)? {
             return Ok(false);
         }
+        let assist = assist | self.protect_tx(&mut frame, header);
         match hw.enqueue_transmit_assisted(queue, &frame, header, None, assist) {
             Err(super::six_ghz_station::UPDATE_REQUIRED | super::p2p_client::UPDATE_REQUIRED) => {
                 return Ok(false)
             }
             result => result?,
         }
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
+        self.low_latency_tx(&frame);
+        self.stats_tx(&frame);
         Ok(true)
     }
 
@@ -1749,12 +2034,24 @@ impl Connection {
         windows.next().is_some_and(|first| first.expired(now))
             && windows.all(|window| window.expired(now))
     }
+    /// BSS_CHANGED_TXPOWER (the user level changed): `service_power`
+    /// re-sends the link power (mld/power.c `iwl_mld_set_tx_power`).
+    pub(in crate::iwlwifi) fn request_power_update(&mut self) {
+        self.power_pending = true;
+    }
+    /// The committed link power in dBm (`bss_conf.txpower`).
+    pub(in crate::iwlwifi) fn link_power_dbm(&self) -> i8 {
+        self.regulatory.power()
+    }
     pub(super) fn maintenance_pending(&self) -> bool {
         self.power_pending
+            || self.power_save_pending()
+            || self.channel_switch_pending()
             || self.six.as_ref().is_some_and(|six| six.pending())
             || self.client.as_ref().is_some_and(|client| client.pending())
             || self.amsdu_memory_pending()
             || self.active_request.is_some()
+            || self.ttlm_maintenance_due()
             || !self.actions.is_empty()
             || (0..super::aggregation::MAX_TIDS)
                 .any(|tid| self.ba_expired(tid, narf_time::now_cycles()))
@@ -1804,9 +2101,12 @@ impl Connection {
         protected: bool,
     ) -> Result<(), &'static str> {
         self.service_power(hw).await?;
-        let (queue, frame, header) = self.ethernet_frame(ethernet, protected, None)?;
+        let (queue, mut frame, header) = self.ethernet_frame(ethernet, protected, None)?;
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
-        hw.transmit(queue, &frame, header, None).await
+        let assist = self.protect_tx(&mut frame, header);
+        hw.transmit_assisted(queue, &frame, header, None, assist)
+            .await
     }
 
     pub async fn receive(
@@ -1832,7 +2132,7 @@ impl Connection {
                 mpdu,
                 local,
                 peer,
-                self.security.is_some(),
+                self.rx_secure(),
                 &mut self.replay.clone(),
             ) else {
                 return Ok(None);
@@ -1881,10 +2181,17 @@ impl Connection {
             return Ok(output);
         }
         self.amsdu_feedback(packet);
+        self.power_save_notification(packet);
         if packet.header.group_id != 0 {
+            self.wowlan_rsc_notification(packet);
+            self.channel_switch_notification(packet)?;
             if self.mld.is_some() {
                 self.mlo_notification(packet)?;
             }
+            return Ok(output);
+        }
+        // time-sync.c measurement / confirmation (connection_frames.rs).
+        if self.time_sync_notification(packet) {
             return Ok(output);
         }
         if self.mlo_select.scan_running
@@ -1912,7 +2219,9 @@ impl Connection {
         let now = narf_time::now_cycles();
         match packet.header.cmd {
             0xc1 => {
-                let Some(mpdu) = scan_api::mpdu(&packet.payload) else {
+                let Some(mpdu) = scan_api::mpdu(&packet.payload)
+                    .map(|mpdu| mpdu.with_packet_flags(packet.header.len_n_flags))
+                else {
                     return Ok(output);
                 };
                 if self.mlo_select.scan_running {
@@ -1921,9 +2230,15 @@ impl Connection {
                 if !self.admits_channel(&mpdu) {
                     return Ok(output);
                 }
+                // rx.c: no-DS data from a TDLS peer (connection_tdls.rs).
+                if let Some(frame) = self.tdls_receive(&mpdu, queue) {
+                    output.extend(frame.map(|frame| (frame, narf_net::RxMeta::default())));
+                    return Ok(output);
+                }
                 let Some((local, peer)) = self.data_addresses(&mpdu) else {
                     return Ok(output);
                 };
+                self.stats_rx(&mpdu, peer);
                 let frame = mpdu.frame;
                 if queue != 0 {
                     // The configured RSS classes hash IP flows. Multicast,
@@ -1933,13 +2248,9 @@ impl Connection {
                         return Ok(output);
                     }
                     let mut replay = self.replay_for(queue).clone();
-                    let Some(ethernet) = frame_api::receive(
-                        &mpdu,
-                        local,
-                        peer,
-                        self.security.is_some(),
-                        &mut replay,
-                    ) else {
+                    let Some(ethernet) =
+                        frame_api::receive(&mpdu, local, peer, self.rx_secure(), &mut replay)
+                    else {
                         return Ok(output);
                     };
                     if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
@@ -1951,6 +2262,13 @@ impl Connection {
                 }
                 if frame.len() >= 24 && frame[0] & 12 == 8 {
                     self.count_mpdu(queue, mpdu.raw_fw_link, false);
+                    if frame[4] & 1 == 0 {
+                        self.low_latency_rx(frame);
+                    }
+                }
+                // cfg80211_rx_mgmt: another transmitter (connection_frames.rs).
+                if self.queue_foreign_management_rx(&mpdu, local, peer) {
+                    return Ok(output);
                 }
                 if frame.len() >= 24
                     && frame[0] == 0xd0
@@ -1961,18 +2279,39 @@ impl Connection {
                     && frame[16..22] == peer
                     && self.authorized
                 {
+                    // mlme.c ieee80211_sta_rx_queued_mgmt: a public ECSA is
+                    // not robust and arrives unprotected even under MFP.
+                    if frame[1] & 0x40 == 0 {
+                        if let Some(body) = mpdu.body(24, 0).filter(|b| b.first() == Some(&4)) {
+                            if self.channel_switch_action(&mpdu, body, false)? {
+                                return Ok(output);
+                            }
+                        }
+                    }
                     if let Some(body) = super::sc_security::robust_unicast_body(
                         &mpdu,
                         self.pmf_negotiated || self.mfp_active,
                         &mut self.management_pn,
                     ) {
+                        if self.channel_switch_action(&mpdu, body, frame[1] & 0x40 != 0)? {
+                            return Ok(output);
+                        }
+                        // rx.c WLAN_CATEGORY_PROTECTED_EHT (connection_ttlm.rs).
+                        if self.queue_prot_eht(body) {
+                            return Ok(output);
+                        }
                         let block_ack =
                             self.phy.mode != 0 && super::aggregation::action(body).is_some();
                         let sa_query =
                             self.pmf_negotiated && body.len() == 4 && body[..2] == [8, 0];
                         if (block_ack || sa_query) && self.actions.len() < 16 {
                             self.actions.push_back(body.to_vec());
+                        } else if !block_ack && !sa_query {
+                            // rx.c ieee80211_rx_h_userspace_mgmt.
+                            self.queue_management_rx(&mpdu, body);
                         }
+                    } else {
+                        self.queue_unprotected_management_rx(&mpdu);
                     }
                     return Ok(output);
                 }
@@ -1981,12 +2320,12 @@ impl Connection {
                     if baid != 127 && self.phy.mode != 0 {
                         // An unauthenticated frame cannot advance the BA window
                         // on a secured BSS. Replay state stays unchanged here.
-                        if (self.security.is_some() && frame[1] & 0x40 == 0)
+                        if (self.rx_secure() && frame[1] & 0x40 == 0)
                             || frame_api::receive(
                                 &mpdu,
                                 local,
                                 peer,
-                                self.security.is_some(),
+                                self.rx_secure(),
                                 &mut self.replay_for(queue).clone(),
                             )
                             .is_none()
@@ -2120,10 +2459,15 @@ impl Connection {
         }
         let domain = hw.current_policy_domain()?;
         let ceiling = self.regulatory.ceiling(&domain)?;
-        let power = i16::from(ceiling).min(
-            self.ap_power_limit
-                .ok_or("MLD AP power update has no bound")?,
-        ) as i8;
+        // __ieee80211_recalc_txpower: min(channel, AP, user) levels.
+        let mut power = i16::from(ceiling);
+        if let Some(limit) = self.ap_power_limit {
+            power = power.min(limit);
+        }
+        if let Some(user) = hw.user_tx_power() {
+            power = power.min(i16::from(user));
+        }
+        let power = power as i8;
         if power == self.regulatory.power() {
             self.power_pending = false;
             return Ok(());
@@ -2163,10 +2507,16 @@ impl Connection {
             self.active_request = None;
             return Ok(());
         }
+        self.service_channel_switch(hw).await?;
+        self.service_power_save(hw).await?;
         self.service_link_selection(hw).await?;
         self.service_active_links(hw).await?;
         self.prepare_amsdu_memory(hw).await?;
         while let Some(body) = self.actions.pop_front() {
+            if body.first() == Some(&super::sc_ttlm_neg::PROT_EHT_CATEGORY) {
+                crate::future_heap::build(|| self.service_prot_eht(hw, &body)).await?;
+                continue;
+            }
             // 802.11w SA Query Request: echo the authenticated transaction
             // identifier in a protected response under the live pairwise key
             // (mac80211 rx.c ieee80211_process_sa_query_req).
@@ -2376,6 +2726,10 @@ impl Connection {
                 ) {
                     let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
                     self.emlsr.update_bss_param(link, ies, valid);
+                    // mlme.c per-link and cross-link CSA (connection_mlo_csa.rs).
+                    self.mlo_csa_beacon(link, ies)?;
+                    // mlme.c ieee80211_ml_reconfiguration (connection_ml_reconf.rs).
+                    self.ml_reconf_beacon(ies, valid);
                     // mlme.c ieee80211_process_adv_ttlm with the beacon TSF.
                     let tsf = u64::from_le_bytes(
                         mpdu.body(24, 0)
@@ -2430,7 +2784,13 @@ impl Connection {
                             // already programmed restriction (Linux's no-change).
                         }
                     }
-                    if self.phy.mode != 0 {
+                    // mlme.c ieee80211_rx_mgmt_beacon ->
+                    // ieee80211_sta_process_chanswitch (connection_csa.rs).
+                    let switching = match mpdu.body(24, 0).and_then(|body| body.get(12..)) {
+                        Some(ies) => self.channel_switch_beacon(ies)?,
+                        None => false,
+                    };
+                    if self.phy.mode != 0 && !switching {
                         let body = mpdu.body(24, 0).ok_or("invalid associated beacon")?;
                         let ies = body.get(12..).ok_or("short associated beacon")?;
                         // Live channel/PHY changes require reassociation. Stop TX
@@ -2456,6 +2816,7 @@ impl Connection {
                         }
                     }
                 }
+                self.power_save_beacon(mpdu);
                 self.last_beacon = narf_time::now_cycles();
             }
             if matches!(frame[0], 0xa0 | 0xc0)
@@ -2471,7 +2832,12 @@ impl Connection {
                         if frame[1] & 0xc7 != 0 || frame[22] & 15 != 0 || mpdu.amsdu {
                             return Ok(None);
                         }
-                        let Some(body) = mpdu.body(24, 0).filter(|body| body.len() == 20) else {
+                        // Reason code plus the MMIE: 18 octets for an
+                        // 8-octet BIP-CMAC-128 MIC, 26 for a 16-octet one.
+                        let Some(body) = mpdu
+                            .body(24, 0)
+                            .filter(|body| matches!(body.len(), 20 | 28))
+                        else {
                             return Ok(None);
                         };
                         // A further link's group management uses that
@@ -2480,7 +2846,9 @@ impl Connection {
                             Some(index) => &mut self.mld_links[index].mfp,
                             None => &mut self.mfp,
                         };
-                        if narf_wireless::mfp::verify_inbound(store, &frame[..24], body).is_err() {
+                        if !narf_wireless::mfp::bip_verify(store, &frame[..24], body)
+                            .is_ok_and(|reason| reason.len() == 2)
+                        {
                             return Ok(None);
                         }
                     } else if super::sc_security::robust_unicast_body(
@@ -2507,7 +2875,7 @@ impl Connection {
                 return Err("AP disconnected");
             }
         }
-        let secure = self.security.is_some();
+        let secure = self.rx_secure();
         let received = match self.further_group_link(mpdu, queue) {
             Some(index) => {
                 self.replay
@@ -2533,6 +2901,10 @@ impl Connection {
             self.mld_eapol
                 .push_back((self.receive_epoch, hash.finalize()));
         }
+        if self.external.is_some() {
+            // rx.c ieee80211_frame_allowed: the controlled port.
+            return Ok(self.external_receive(ethernet, frame[1] & 0x40 != 0));
+        }
         Ok(Some(ethernet))
     }
 
@@ -2552,6 +2924,14 @@ impl Connection {
         self.mld_links
             .iter()
             .position(|valid| valid.link_id() == link && valid.active.is_some())
+    }
+
+    /// The installed pairwise key's cipher and MFP flag, for the SEC_KEY
+    /// MODIFY that moves it to a new STA mask.
+    fn pairwise_pmf(&self) -> Option<(u8, bool)> {
+        self.pairwise_key
+            .as_ref()
+            .map(|key| (key.cipher(), self.pmf_negotiated))
     }
 
     /// Pairwise SEC_KEY STA mask: every active link STA.
@@ -2687,12 +3067,10 @@ impl Connection {
                 .ok()
                 .flatten()
         } else if key == sc_emlsr::STATISTICS_OPER_NOTIF {
-            // stats.c iwl_mld_process_per_phy_stats over existing PHYs.
-            if let Ok(loads) = sc_emlsr::per_phy_loads(payload) {
-                let phys = self.active_phy_ids();
-                self.mlo_select.measure.update_phys(&loads, &phys);
-            }
-            None
+            // stats.c iwl_mld_handle_stats_oper_notif: per-link stats, then
+            // per-PHY channel load (connection_mlo_signal.rs).
+            let signal = self.link_signals(&mut emlsr, payload, now_ms);
+            self.phy_loads(&mut emlsr, payload, now_ms).or(signal)
         } else if key == sc_emlsr::EMLSR_TRANS_FAIL_NOTIF {
             match emlsr.transition_failure(payload, |fw| self.spec_of_fw_link(fw), now_ms) {
                 Ok(TransitionFailure::Disconnect) => return Err("MLD EMLSR transition failure"),
@@ -2787,6 +3165,11 @@ impl Connection {
             .body(24, 0)
             .and_then(|body| body.get(12..))
             .and_then(super::sc_emlsr::bss_load_channel_util);
+        if frame[0] == 0x80 {
+            if let Some(slot) = self.mlo_select.bss_load.get_mut(usize::from(spec_link)) {
+                *slot = Some(util);
+            }
+        }
         self.mlo_select.observe(super::sc_emlsr::Seen {
             spec_link,
             signal_dbm: mpdu.rssi,
@@ -2800,6 +3183,7 @@ impl Connection {
     /// and request it (`ieee80211_set_active_links_async`).
     fn select_links(&mut self, now: u64) {
         use super::sc_emlsr::{self, Candidate};
+        self.clear_stale_chan_load();
         if !self.authorized || !self.multi_link() || !self.mlo_select.fresh(now) {
             return;
         }
@@ -2814,8 +3198,8 @@ impl Connection {
             if self.ttlm.dormant & (1 << seen.spec_link) != 0 {
                 continue;
             }
-            let (channel, phy, phy_id) = if seen.spec_link == association.spec_link {
-                (association.channel, &self.phy, association_phy)
+            let (channel, phy, phy_id, adjust) = if seen.spec_link == association.spec_link {
+                (association.channel, &self.phy, association_phy, 0)
             } else if let Some(valid) = self
                 .mld_links
                 .iter()
@@ -2825,11 +3209,12 @@ impl Connection {
                     valid.channel(),
                     valid.negotiated_phy(),
                     valid.active.map(|(_, phy)| phy),
+                    valid.grade_adjust(),
                 )
             } else {
                 continue;
             };
-            let width_mhz = 20u32 << phy.width.min(3);
+            let width_mhz = 20u32 << phy.width.min(4);
             let center = if phy.center == 0 {
                 channel
             } else {
@@ -2843,13 +3228,12 @@ impl Connection {
             let chan_load = sc_emlsr::chan_load(channel.band, seen.util, by_us);
             // Punctured EHT operation is refused at admission (shared
             // association/eht.rs), so no accepted link is punctured.
-            let Some(grade) = sc_emlsr::link_grade(
-                channel.band,
-                width_mhz,
-                i32::from(seen.signal_dbm),
-                chan_load,
-                0,
-            ) else {
+            // link.c iwl_mld_get_link_grade: a 6GHz beacon RSSI is raised
+            // before grading (six_ghz_grade.rs); zero stays "no RSSI".
+            let signal = i32::from(seen.signal_dbm);
+            let graded = if signal == 0 { 0 } else { signal + adjust };
+            let Some(grade) = sc_emlsr::link_grade(channel.band, width_mhz, graded, chan_load, 0)
+            else {
                 continue;
             };
             candidates.push(Candidate {
@@ -2859,18 +3243,20 @@ impl Connection {
                 center_mhz: center.frequency(),
                 width_mhz,
                 signal_dbm: seen.signal_dbm,
-                // Channel switch announcements are not followed natively.
-                csa_active: false,
+                csa_active: self.link_csa_active(seen.spec_link),
                 grade,
                 chan_load,
                 active: active & (1 << seen.spec_link) != 0,
                 load_not_by_us: phy_id.map_or(0, |p| measure.avg_not_by_us[usize::from(p)]),
             });
         }
-        // BT coexistence notifications are not consumed and no low-latency
-        // classification exists: BT is treated as inactive.
+        // iwl_mld_vif_low_latency (traffic) relaxes the channel-load rule.
         let capable = self.emlsr_capable();
-        if let Some(selection) = self.emlsr.select(&candidates, capable, false, false) {
+        let low_latency = self.traffic_low_latency();
+        if let Some(selection) =
+            self.emlsr
+                .select(&candidates, capable, self.bt_active, low_latency)
+        {
             self.active_request = Some(selection.active);
         }
     }
@@ -3022,49 +3408,34 @@ impl Connection {
     /// mlme.c `ieee80211_tid_to_link_map_work`/`ieee80211_ttlm_set_links`
     /// when an advertised mapping's switch time arrives: links outside the
     /// map become dormant; active links keep only mapped ones, else the
-    /// lowest usable link serves. No mapped valid link disconnects.
+    /// lowest usable link serves, and a negotiated mapping in effect is
+    /// discarded. No mapped valid link disconnects. Also the negotiated
+    /// TTLM response timeout (connection_ttlm.rs).
     fn service_ttlm(&mut self) -> Result<(), &'static str> {
         let Some(mld) = &self.mld else {
             return Ok(());
         };
         let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
+        self.check_neg_ttlm_timeout()?;
+        self.service_ml_reconf()?;
         if let Some((active, dormant)) = self.ttlm.due(now_ms(), valid) {
-            if active == 0 {
-                self.authorized = false;
-                return Err("advertised TID-to-link mapping maps no valid link");
+            let current = self.mld_active_links();
+            match self
+                .neg_ttlm
+                .ttlm_set_links(&mut self.ttlm, active, dormant, 0, valid, current)
+            {
+                Ok(request) => {
+                    if request.is_some() {
+                        self.active_request = request;
+                    }
+                }
+                Err(()) => {
+                    self.authorized = false;
+                    return Err("advertised TID-to-link mapping maps no valid link");
+                }
             }
-            self.apply_ttlm_switch(active, dormant, valid);
-        }
-        // A negotiated staged map whose switch time arrived: publish the
-        // per-TID map's union mask and dormant set, then drive the same
-        // link-activation request as an advertised switch.
-        if let Some((_, active, dormant)) = self.neg_ttlm.due(now_ms(), valid) {
-            if active == 0 {
-                self.authorized = false;
-                return Err("negotiated TID-to-link mapping maps no valid link");
-            }
-            self.ttlm.info.map = active;
-            self.ttlm.info.switch_time = 0;
-            self.ttlm.active = true;
-            self.ttlm.negotiated = true;
-            self.ttlm.dormant = dormant;
-            self.apply_ttlm_switch(active, dormant, valid);
         }
         Ok(())
-    }
-
-    /// Drive the link-activation request for a TTLM switch's
-    /// (active, dormant) masks: keep the mapped current links, else the
-    /// lowest usable link serves.
-    fn apply_ttlm_switch(&mut self, active: u16, dormant: u16, valid: u16) {
-        let current = self.mld_active_links();
-        if current != active {
-            let mut keep = active & current;
-            if keep == 0 {
-                keep = 1 << (valid & !dormant).trailing_zeros();
-            }
-            self.active_request = Some(keep);
-        }
     }
 
     async fn remove_links(&mut self, hw: &mut Hardware, remove: u16) -> Result<(), &'static str> {
@@ -3113,6 +3484,7 @@ impl Connection {
                 link: bodies.link,
                 peer: bodies.peer,
                 power,
+                six_power: None,
             },
             tlc,
         ))
@@ -3121,24 +3493,26 @@ impl Connection {
     /// The association link's group keys (GTK 1..3 at their current RX PN
     /// floor, IGTKs at their BIP floor) for its link STA only
     /// (`iwl_mld_get_key_sta_mask`, installed by `ieee80211_key_switch_links`).
-    fn association_group_keys(&self) -> Vec<super::sc_mlo::LinkKey<'_>> {
+    fn association_group_keys(&self) -> Vec<super::sc_mlo::LinkKey> {
         let mut keys = Vec::new();
         for (id, key) in self.group_keys.iter().enumerate().skip(1) {
             if let Some(key) = key {
                 keys.push(super::sc_mlo::LinkKey {
                     id: id as u8,
-                    key,
+                    key: *key,
                     rx_pn: self.replay.group[id].iter().copied().max().unwrap_or(0),
                 });
             }
         }
         if self.mfp_active {
             for igtk in [&self.mfp.active, &self.mfp.next].into_iter().flatten() {
-                keys.push(super::sc_mlo::LinkKey {
-                    id: igtk.key_id as u8,
-                    key: &igtk.key,
-                    rx_pn: igtk.rx_pn,
-                });
+                if let Some(key) = security::Key::new(igtk.cipher(), igtk.material()) {
+                    keys.push(super::sc_mlo::LinkKey {
+                        id: igtk.key_id as u8,
+                        key,
+                        rx_pn: igtk.rx_ipn,
+                    });
+                }
             }
         }
         keys
@@ -3171,12 +3545,13 @@ impl Connection {
             return Err("native MLD association link cannot be deactivated now");
         }
         let (further, _) = self.association_further(hw)?;
-        let group_ids: Vec<u8> = self.association_group_keys().iter().map(|k| k.id).collect();
+        let group_ids = self.association_group_keys();
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
+        let silent = self.take_silent_deactivation(further.owner.spec_link);
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
-            hw, &binding, &further, pairwise, &baid_tids, &group_ids,
+            hw, &binding, &further, pairwise, &baid_tids, &group_ids, silent,
         )
         .await?;
         hw.install_mld_link(next.clone())?;
@@ -3210,7 +3585,7 @@ impl Connection {
             return Err("native MLD association PHY0 is owned by another link");
         }
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::activate_further_link(
             hw,
@@ -3285,7 +3660,8 @@ impl Connection {
                     id,
                     true,
                     false,
-                    Some(key),
+                    key,
+                    true,
                     pn,
                 )?;
                 if !hw.command(5, 0x18, &body[..]).await?.payload.is_empty() {
@@ -3315,12 +3691,10 @@ impl Connection {
                 .and_then(|old| old.igtk.as_ref())
                 .is_none_or(|(old, old_id, _)| old != igtk || old_id != id)
             {
-                link.mfp
-                    .install_active(*igtk, *id)
-                    .map_err(|_| "invalid MLD further-link IGTK")?;
-                if let Some(active) = link.mfp.active.as_mut() {
-                    active.rx_pn = *ipn;
-                }
+                let key =
+                    narf_wireless::mfp::BipKey::new(igtk.cipher(), igtk.material(), *id, *ipn)
+                        .map_err(|_| "invalid MLD further-link IGTK")?;
+                link.mfp.install_active(key);
             }
         }
         self.mld_links[index].keys = Some(keys);
@@ -3378,7 +3752,7 @@ impl Connection {
         let further = valid.further_link(hw, owner, phy_id)?;
         let tlc = valid.tlc(hw, station)?;
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
         hw.drain_transmits().await?;
         let next = super::sc_mlo::activate_further_link(
             hw,
@@ -3419,12 +3793,13 @@ impl Connection {
         let valid = &self.mld_links[index];
         let (owner, phy_id) = valid.active.ok_or("native MLD link is not active")?;
         let further = valid.further_link(hw, owner, phy_id)?;
-        let group_ids: Vec<u8> = valid.group_keys().iter().map(|key| key.id).collect();
+        let group_ids = valid.group_keys();
         let baid_tids = self.baid_tids();
-        let pairwise = self.pairwise_key.is_some().then_some(self.pmf_negotiated);
+        let pairwise = self.pairwise_pmf();
+        let silent = self.take_silent_deactivation(link_id);
         hw.drain_transmits().await?;
         let next = super::sc_mlo::deactivate_further_link(
-            hw, &binding, &further, pairwise, &baid_tids, &group_ids,
+            hw, &binding, &further, pairwise, &baid_tids, &group_ids, silent,
         )
         .await?;
         hw.install_mld_link(next.clone())?;
@@ -3485,9 +3860,9 @@ impl Connection {
             .as_ref()
             .and_then(|keys| keys.igtk.as_ref())
             .is_some_and(|(material, id, _)| {
-                self.mfp
-                    .find_by_key_id(*id)
-                    .is_none_or(|old| old.key != *material)
+                self.mfp.find(*id).is_none_or(|old| {
+                    old.cipher() != material.cipher() || old.material() != material.material()
+                })
             });
         if let Some(keys) = &response.keys {
             let validated = (|| {
@@ -3582,8 +3957,16 @@ impl Connection {
             if let Some(pairwise) = keys.pairwise.as_ref() {
                 if self.pairwise_key.as_ref() != Some(pairwise) {
                     hw.drain_transmits().await?;
-                    if self.pairwise_key.is_some() {
-                        remove_key(hw, self.pairwise_mask(), 0, false, self.pmf_negotiated).await?;
+                    if let Some(old) = self.pairwise_key {
+                        remove_key(
+                            hw,
+                            self.pairwise_mask(),
+                            0,
+                            false,
+                            self.pmf_negotiated,
+                            &old,
+                        )
+                        .await?;
                     }
                     install_key(
                         hw,
@@ -3615,8 +3998,9 @@ impl Connection {
                 // An association link a primary-link switch deactivated
                 // keeps its new GTK for its restoration.
                 if let Some(mask) = self.association_key_mask() {
-                    if self.group_keys[id].is_some() {
-                        remove_key(hw, mask, keys.group_id, true, self.pmf_negotiated).await?;
+                    if let Some(old) = self.group_keys[id] {
+                        remove_key(hw, mask, keys.group_id, true, self.pmf_negotiated, &old)
+                            .await?;
                     }
                     install_key(
                         hw,
@@ -3651,8 +4035,12 @@ impl Connection {
                     return Err("invalid IGTK key index");
                 }
                 if let Some(mask) = self.association_key_mask() {
-                    if self.mfp.find_by_key_id(key_id).is_some() {
-                        remove_key(hw, mask, key_id as u8, true, true).await?;
+                    if let Some(old) = self
+                        .mfp
+                        .find(key_id)
+                        .and_then(|old| security::Key::new(old.cipher(), old.material()))
+                    {
+                        remove_key(hw, mask, key_id as u8, true, true, &old).await?;
                     }
                     install_key(hw, mask, key_id as u8, true, true, &material, ipn).await?;
                 }
@@ -3663,16 +4051,16 @@ impl Connection {
             self.open_receive_epoch(hw).await?;
         }
         if let Some((material, key_id, ipn)) = pending_igtk {
-            // This slot is about to be replaced by the previous active key.
-            // The shared BIP store has plain arrays, so retire its old bytes
-            // explicitly before rotating the two native station slots.
-            if let Some(old) = &mut self.mfp.next {
-                old.key.zeroize();
-            }
-            self.mfp
-                .install_active(*material, key_id)
-                .map_err(|_| "invalid IGTK key index")?;
-            self.mfp.active.as_mut().unwrap().rx_pn = ipn;
+            // The shared BIP store keeps Zeroizing material; the rotated-out
+            // key is cleared when it drops.
+            let key = narf_wireless::mfp::BipKey::new(
+                material.cipher(),
+                material.material(),
+                key_id,
+                ipn,
+            )
+            .map_err(|_| "invalid IGTK key index")?;
+            self.mfp.install_active(key);
             self.mfp_active = true;
             // Key adoption and controlled-port publication are separate
             // boundaries. Close capture again before held M4 TX so ordinary
@@ -3702,7 +4090,7 @@ impl Connection {
         hw.commit_receive_epoch(self.receive_epoch)
     }
 
-    /// Append a BIP-CMAC-128 MMIE to a group-addressed robust management
+    /// Append the negotiated BIP suite's MMIE to a group-addressed robust management
     /// frame body and stamp its MIC/IPN under the active IGTK (802.11w TX,
     /// §12.5.4). This is the transmit counterpart to the inbound MMIE
     /// verification in `receive_frame`. A station never emits group-addressed
@@ -3718,7 +4106,7 @@ impl Connection {
             return Err("management-frame protection is not active");
         }
         let igtk = self.mfp.active.as_mut().ok_or("no active IGTK installed")?;
-        narf_wireless::mfp::protect_outbound(igtk, hdr_24, body).map_err(|_| "BIP protect failed")
+        narf_wireless::mfp::bip_protect(igtk, hdr_24, body).map_err(|_| "BIP protect failed")
     }
 
     #[cfg(feature = "builtin")]
@@ -3762,18 +4150,22 @@ impl Connection {
             self.stop_rx_ba(hw, tid as u8).await?;
         }
         hw.drain_transmits().await?;
+        #[cfg(feature = "builtin")]
+        self.remove_tdls_peers(hw).await?;
         self.service_power(hw).await?;
         let mfp_active = self.mfp_active;
-        let mut frame = self.management(0xa0, &3u16.to_le_bytes());
-        if mfp_active {
-            // 802.11w: the individually-addressed disassoc is a robust mgmt
-            // frame — set the Protected bit so firmware CCMP-encrypts it
-            // under the installed pairwise key before transmit.
-            frame[1] |= 0x40;
+        if let Some((subtype, reason)) = self.leave {
+            let mut frame = self.management(subtype, &reason.to_le_bytes());
+            if mfp_active {
+                // 802.11w: the individually-addressed disassoc/deauth is a
+                // robust mgmt frame — set the Protected bit so firmware
+                // encrypts it under the installed pairwise key.
+                frame[1] |= 0x40;
+            }
+            let _ = hw
+                .transmit(self.management_queue, &frame, 24, self.rate())
+                .await;
         }
-        let _ = hw
-            .transmit(self.management_queue, &frame, 24, self.rate())
-            .await;
         let mac = match &self.client {
             Some(client) => client.mac(2, None, client.desired())?,
             None => station_api::mac(2, self.local, None),
@@ -3870,15 +4262,24 @@ fn extract_anti_clogging_token(body: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 
 /// `sta_mask`: the pairwise key spans every active link STA; the
 /// association link's group keys name only STA0 (`iwl_mld_get_key_sta_mask`).
+/// Construct `T` in a frame of its own, then box it: a several-KiB literal
+/// built inline in an async fn occupies the caller's poll frame
+/// (build/frame-budget.txt) even though the value ends up on the heap.
+#[inline(never)]
+fn boxed_in_own_frame<T>(make: impl FnOnce() -> T) -> alloc::boxed::Box<T> {
+    alloc::boxed::Box::new(make())
+}
+
 async fn remove_key(
     hw: &mut Hardware,
     sta_mask: u32,
     id: u8,
     group: bool,
     pmf: bool,
+    key: &security::Key,
 ) -> Result<(), &'static str> {
-    super::sc_security::key_command(id, group, pmf, None, 0)?;
-    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, None, 0)?;
+    super::sc_security::key_command(id, group, pmf, key, false, 0)?;
+    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, key, false, 0)?;
     let receipt = hw.command(5, 0x18, &body[..]).await?;
     if !receipt.payload.is_empty() {
         return Err("unexpected native key-removal receipt");
@@ -3892,14 +4293,14 @@ async fn install_key(
     id: u8,
     group: bool,
     pmf: bool,
-    key: &[u8; 16],
+    key: &security::Key,
     rx_pn: u64,
 ) -> Result<(), &'static str> {
     if hw.version(5, 0x18).map(|v| v.0) != Some(1) {
         return Err("unsupported security key command");
     }
-    super::sc_security::key_command(id, group, pmf, None, 0)?;
-    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, Some(key), rx_pn)?;
+    super::sc_security::key_command(id, group, pmf, key, true, rx_pn)?;
+    let body = super::sc_security::key_command_for(sta_mask, id, group, pmf, key, true, rx_pn)?;
     let receipt = hw.command(5, 0x18, &body[..]).await?;
     if !receipt.payload.is_empty() {
         return Err("unexpected native key-install receipt");
@@ -3923,10 +4324,29 @@ pub(super) async fn regulatory_channels_in_domain(
     put16(&mut body, 0, u16::from_be_bytes(domain.country_code));
     body[2] = 2; // MCC_SOURCE_BIOS
     let response = hw.command(1, 0xc8, &body).await?;
-    if version == 8 {
+    let mcc = if version == 8 {
         super::mld_regulatory::Mcc::parse(&response.payload)
     } else {
         super::mld_regulatory::Mcc::parse_version(version, &response.payload)
+    };
+    // iwl_mvm_update_mcc: iwl_mei_set_country_code (mvm firmware only).
+    #[cfg(feature = "builtin")]
+    if let (Ok(applied), true) = (&mcc, hw.is_mvm89()) {
+        super::mei::set_country(applied.country);
+    }
+    mcc
+}
+
+impl Connection {
+    /// `iwl_mvm_mei_host_associated`'s inputs: the negotiated pairwise
+    /// suite type and AKM suite type, 0/0 for an open network; `None` when
+    /// the AKM is not known here (an external supplicant's keys).
+    pub(super) fn mei_suites(&self) -> Option<(u8, u8)> {
+        match (&self.security, &self.pairwise_key) {
+            (Some(session), _) => Some((session.pairwise_suite(), session.akm_suite())),
+            (None, None) => Some((0, 0)),
+            (None, Some(_)) => None,
+        }
     }
 }
 
@@ -4098,8 +4518,39 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
     domain.map_err(|_| "wireless regulatory domain is not configured")
 }
 
+#[path = "connection_csa.rs"]
+pub(super) mod channel_switch;
+#[path = "connection_external.rs"]
+mod external;
+#[cfg(feature = "builtin")]
+#[path = "connection_ftm.rs"]
+mod ftm_view;
+#[path = "connection_frames.rs"]
+mod management_frames;
+#[path = "connection_ml_reconf.rs"]
+mod ml_reconf;
+#[path = "connection_mlo_coex.rs"]
+mod mlo_coex;
+#[path = "connection_mlo_csa.rs"]
+mod mlo_csa;
+#[path = "connection_mlo_signal.rs"]
+mod mlo_signal;
+#[path = "connection_mlo_wowlan.rs"]
+mod mlo_wowlan;
+#[path = "connection_ttlm.rs"]
+pub(super) mod negotiated_ttlm;
+#[path = "connection_ps.rs"]
+mod power_save;
+#[path = "connection_stats.rs"]
+mod station_statistics;
+#[path = "connection_tdls.rs"]
+mod tdls_peers;
 #[path = "connection_tx_amsdu.rs"]
 pub(super) mod tx_amsdu;
+#[path = "connection_mlme.rs"]
+pub(super) mod userspace;
+#[path = "connection_wowlan.rs"]
+pub(in crate::iwlwifi) mod wowlan;
 
 /// Boot-time monotonic milliseconds for EMLSR timing.
 fn now_ms() -> u64 {

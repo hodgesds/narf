@@ -1,8 +1,8 @@
 //! Composed legacy station lifecycle for the native API77 interface.
 use super::{Owner, Phase};
+use crate::future_heap;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
-use crate::{firmware_asset::Asset, future_heap};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 use narf_wireless::{
@@ -18,6 +18,9 @@ pub(in crate::iwlwifi) enum Credential {
     Psk(Zeroizing<[u8; 32]>),
     /// WPA3-Personal password for host SAE (sae_pwe 2) plus PMF.
     Sae(Zeroizing<Vec<u8>>),
+    /// An external supplicant: its elements (RSNE first) are the join's
+    /// `elements`; keys and the port come from `add_key`/SET_STATION.
+    External(alloc::boxed::Box<narf_wireless::ExternalSecurity>),
 }
 impl Credential {
     pub(in crate::iwlwifi) fn mode(&self) -> SecurityMode {
@@ -26,6 +29,9 @@ impl Credential {
             Credential::Psk(_) => SecurityMode::Wpa2Psk,
             Credential::Sae(_) => SecurityMode::Wpa3Sae {
                 pwe: narf_wireless::association::SaePwe::Both,
+            },
+            Credential::External(security) => SecurityMode::External {
+                mfp: security.use_mfp,
             },
         }
     }
@@ -273,6 +279,9 @@ impl Owner {
             || self.hardware.client_filter_pending()
             || !self.power.phy.actions.is_empty()
             || self.power.phy.ba.needs_work()
+            || self.power_save_pending()
+            || self.user_tx_power_pending()
+            || self.channel_switch_pending()
     }
     pub(in crate::iwlwifi) fn station_defer_packet(&mut self, frame: Vec<u8>) {
         self.power
@@ -342,10 +351,14 @@ impl Owner {
             }
         }
         if self.security.needs_service() {
-            self.service_security_using(nonce, &mut policy).await
-        } else {
-            Ok(())
+            self.service_security_using(nonce, &mut policy).await?;
         }
+        // The followed channel switch (mvm_csa.rs), the user TX power
+        // limit, then mvm/power.c iwl_mvm_power_update_mac once the port or
+        // PS state changed.
+        self.service_channel_switch(&mut policy).await?;
+        self.service_user_tx_power(&mut policy).await?;
+        self.service_power_save(&mut policy).await
     }
 
     pub(in crate::iwlwifi) fn select_client(
@@ -380,77 +393,22 @@ impl Owner {
         channel: u8,
         elements: &[u8],
         credential: Credential,
-        source: Asset,
-        binding: [u8; 32],
+        source: super::power::TxPowerSource,
         stop: Arc<AtomicBool>,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
         mut nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
     ) -> Result<(), &'static str> {
-        if self.phase != Phase::Configured {
-            return Err("MVM station requires configured scan owner");
-        }
         let mode = credential.mode();
-        let beacon = self
-            .beacons
-            .iter()
-            .find(|b| b.bssid == bssid && b.channel == channel && b.ssid == ssid)
-            .ok_or("MVM station BSS not observed")?;
-        let bss = Bss {
+        self.station_prepare(
             bssid,
-            ssid: beacon.ssid.clone(),
+            ssid,
             channel,
-            band: None,
-            signal_dbm: None,
-            capability: beacon.capabilities,
-            beacon_interval: beacon.interval,
-            information_elements: beacon.information_elements.clone(),
-        };
-        self.station_plan(&bss, ssid, mode, elements, self.power.phy.offered.is_some())?;
-        if let Some(client) = self.hardware.p2p_client_native() {
-            if self.client_power_request(&client.plan)?.binding != binding {
-                return Err("MVM client signed source differs from actual original program");
-            }
-        }
-        // Decode and bind the exact signed input BEFORE the first PHY/queue
-        // publication. No missing/malformed board asset consumes a lifecycle.
-        let probe = Asset {
-            bytes: source.bytes.clone(),
-            cap: source.cap,
-            signer: source.signer,
-            digest: source.digest,
-        };
-        {
-            let mut prepared = super::power::parse_retained(
-                probe,
-                binding,
-                self.mac.unwrap(),
-                channel,
-                self.power.phy.emission(),
-            )?;
-            prepared.bind_span(self.power.phy.span());
-            prepared.bind_client(self.hardware.p2p_client_native())?;
-            prepared.host_ceiling(&policy()?)?;
-        }
-        if self.hardware.p2p_client_native().is_some() {
-            let epoch = self.hardware.close_receive_epoch()?;
-            future_heap::build(|| self.hardware.prepare_p2p_client()).await?;
-            self.hardware.commit_receive_epoch(epoch)?;
-        }
-        // Each original child future retains its own source/receipt and
-        // cancellation rules. Keep those large state machines out of this
-        // orchestration poll rather than storing all variants inline.
-        {
-            let domain = policy()?;
-            future_heap::build(|| self.prepare_channel_in_domain(channel, &domain)).await?;
-        }
-        {
-            let domain = policy()?;
-            future_heap::build(|| self.prepare_peer_in_domain(bssid, &domain)).await?;
-        }
-        future_heap::build(|| self.prepare_management_queue()).await?;
-        future_heap::build(|| self.prepare_power_using(source, binding, &mut policy)).await?;
-        self.power.prepared.as_mut().unwrap().stop = Some(stop);
-        future_heap::build(|| self.activate_link_using(&mut policy)).await?;
+            Some((mode, elements)),
+            source,
+            stop,
+            &mut policy,
+        )
+        .await?;
         let authenticated = match &credential {
             Credential::Sae(password) => {
                 let ssid_owned = ssid.to_vec();
@@ -482,11 +440,95 @@ impl Owner {
             Credential::Sae(_) => {
                 future_heap::build(|| self.secure_sae_using(&mut nonce, &mut policy)).await?
             }
+            Credential::External(security) => {
+                future_heap::build(|| self.secure_external_using(&security, &mut policy)).await?
+            }
             Credential::Open => {}
         }
         if !self.data_port_using(&mut policy) {
             return Err("MVM station native controlled port not completed");
         }
+        // The power state of the authorized station belongs to the join, not
+        // to later maintenance (mvm_ps.rs).
+        future_heap::build(|| self.authorize_power_save(&mut policy)).await
+    }
+
+    /// The join up to the active link (`ieee80211_prep_connection`: PHY
+    /// context, AP station, management queue, link power, MAC/link
+    /// activation), before any frame goes to the AP. `security` is the
+    /// join's admission check; userspace MLME (mvm_mlme.rs) prepares at
+    /// AUTHENTICATE without it, before userspace names its security.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::iwlwifi) async fn station_prepare(
+        &mut self,
+        bssid: [u8; 6],
+        ssid: &[u8],
+        channel: u8,
+        security: Option<(SecurityMode, &[u8])>,
+        source: super::power::TxPowerSource,
+        stop: Arc<AtomicBool>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.phase != Phase::Configured {
+            return Err("MVM station requires configured scan owner");
+        }
+        let beacon = self
+            .beacons
+            .iter()
+            .find(|b| b.bssid == bssid && b.channel == channel && b.ssid == ssid)
+            .ok_or("MVM station BSS not observed")?;
+        let bss = Bss {
+            bssid,
+            ssid: beacon.ssid.clone(),
+            channel,
+            band: None,
+            signal_dbm: None,
+            capability: beacon.capabilities,
+            beacon_interval: beacon.interval,
+            information_elements: beacon.information_elements.clone(),
+        };
+        if let Some((mode, elements)) = security {
+            self.station_plan(&bss, ssid, mode, elements, self.power.phy.offered.is_some())?;
+        }
+        if let (Some(client), Some(binding)) = (self.hardware.p2p_client_native(), source.binding())
+        {
+            if self.client_power_request(&client.plan)?.binding != binding {
+                return Err("MVM client signed source differs from actual original program");
+            }
+        }
+        // Decode and bind the power input BEFORE the first PHY/queue
+        // publication. No missing/malformed board asset consumes a lifecycle.
+        {
+            let mut prepared = super::power::parse_retained(
+                source.probe(),
+                self.mac.unwrap(),
+                channel,
+                self.power.phy.emission(),
+            )?;
+            prepared.bind_span(self.power.phy.span());
+            prepared.bind_client(self.hardware.p2p_client_native())?;
+            prepared.host_ceiling(&policy()?)?;
+        }
+        if self.hardware.p2p_client_native().is_some() {
+            let epoch = self.hardware.close_receive_epoch()?;
+            future_heap::build(|| self.hardware.prepare_p2p_client()).await?;
+            self.hardware.commit_receive_epoch(epoch)?;
+        }
+        // Each original child future retains its own source/receipt and
+        // cancellation rules. Keep those large state machines out of this
+        // orchestration poll rather than storing all variants inline.
+        {
+            let domain = policy()?;
+            future_heap::build(|| self.prepare_channel_in_domain(channel, &domain)).await?;
+        }
+        {
+            let domain = policy()?;
+            future_heap::build(|| self.prepare_peer_in_domain(bssid, &domain)).await?;
+        }
+        future_heap::build(|| self.prepare_management_queue()).await?;
+        future_heap::build(|| self.prepare_power_using(source, &mut policy)).await?;
+        self.power.prepared.as_mut().unwrap().stop = Some(stop);
+        future_heap::build(|| self.activate_link_using(&mut policy)).await?;
         Ok(())
     }
 
@@ -499,8 +541,20 @@ impl Owner {
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
         if self.phase == Phase::DataPrepared {
-            self.deauthenticate_using(super::assoc::DEAUTH_LEAVING, &mut policy)
-                .await?;
+            // A userspace DEAUTHENTICATE/DISASSOCIATE names its own frame
+            // (mvm_mlme.rs); CONNECT leaves with reason 3.
+            let leave = self
+                .power
+                .prepared
+                .as_mut()
+                .and_then(|prepared| prepared.mlme.leave.take())
+                .unwrap_or(Some((
+                    super::assoc::DEAUTHENTICATION,
+                    super::assoc::DEAUTH_LEAVING,
+                )));
+            if let Some((subtype, reason)) = leave {
+                self.leave_using(subtype, reason, &mut policy).await?;
+            }
             self.release_legacy_data().await?;
         }
         if self.phase == Phase::Associated {

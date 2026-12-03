@@ -13636,7 +13636,11 @@ fn without_kernel_test_features(features: &str) -> String {
             !feature.is_empty()
                 && !matches!(
                     *feature,
-                    "kernel-test" | "user-mode-e2e" | "user-mode-testbin" | "narf-libc-validate"
+                    "kernel-test"
+                        | "user-mode-e2e"
+                        | "user-mode-testbin"
+                        | "narf-libc-validate"
+                        | "narf-modules/firmware-test"
                 )
         })
         .collect::<Vec<_>>()
@@ -13655,7 +13659,7 @@ mod kernel_test_feature_tests {
     fn boot_smoke_drops_direct_and_transitive_kernel_test_features() {
         assert_eq!(
             without_kernel_test_features(
-                "mte,user-mode-e2e,kernel-test,user-mode-testbin,narf-libc-validate,boot-init"
+                "mte,user-mode-e2e,kernel-test,user-mode-testbin,narf-libc-validate,narf-modules/firmware-test,boot-init"
             ),
             "mte,boot-init"
         );
@@ -16876,6 +16880,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                     smoke_args.features.push_str(",kernel-test");
                 }
                 ensure_feature(&mut smoke_args.features, "module-allow-unsigned");
+                ensure_feature(&mut smoke_args.features, "narf-modules/firmware-test");
                 // Gate on the kernel-test runner's exit status: a failing
                 // smoke makes the runner exit_kernel(1), which this fails on.
                 // Split mode boots once per subsystem group instead, so a

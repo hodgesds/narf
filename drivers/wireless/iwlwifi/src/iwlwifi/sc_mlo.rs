@@ -267,6 +267,22 @@ impl Binding {
         }
         Ok(Arc::new(next))
     }
+    /// A copy with `spec_link`'s owner (active, or the association link's
+    /// fixed identity) on `channel` after that link's channel switch
+    /// (mac80211 `ieee80211_csa_switch_work` replacing `link->conf->chanreq`):
+    /// RX admission then expects the new channel.
+    pub fn with_link_channel(&self, spec_link: u8, channel: Channel) -> Arc<Self> {
+        let mut next = self.clone();
+        for owner in [&mut next.association, &mut next.primary]
+            .into_iter()
+            .chain(next.secondary.iter_mut().flatten())
+        {
+            if owner.spec_link == spec_link {
+                owner.channel = channel;
+            }
+        }
+        Arc::new(next)
+    }
     fn owner_of(&self, mpdu: &Mpdu<'_>) -> Option<&LinkOwner> {
         self.owners().find(|link| link.owns(mpdu))
     }
@@ -440,26 +456,113 @@ pub(super) struct FurtherLink {
     /// REDUCE_TX_POWER (SET_LINK) body for this link's FW id, from its own
     /// host/AP power limit (Linux mld/power.c `iwl_mld_set_tx_power`).
     pub power: Vec<u8>,
+    /// AP_TX_POWER_CONSTRAINTS_CMD (4:0xc v1) for a 6 GHz link, naming its
+    /// FW link id (power.c `iwl_mld_send_ap_tx_power_constraint_cmd`).
+    pub six_power: Option<[u8; 28]>,
+}
+
+/// `iwl_link_config_cmd.block_tx` (LINK_CONTEXT_CONFIG_CMD v5+).
+pub(super) const LINK_BLOCK_TX: usize = 32;
+
+/// LINK MODIFY (ACTIVE, active = 0) for `further`'s owner on its PHY,
+/// `block_tx` set for a silent deactivation.
+pub(super) fn deactivation(further: &FurtherLink, silent: bool) -> [u8; 208] {
+    let mut link = further.link;
+    apply_link_owner(&further.owner, &mut link);
+    put32(&mut link, 0, 2);
+    put32(&mut link, 12, u32::from(further.phy_id));
+    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
+    put32(&mut link, 28, 0);
+    link[LINK_BLOCK_TX] = u8::from(silent);
+    link
+}
+
+/// An active link's firmware-timed channel switch, mld
+/// `iwl_mld_switch_vif_chanctx_swap` for one station link: unassign
+/// (`iwl_mld_deactivate_link`), PHY REMOVE of the old channel context,
+/// PHY ADD of the new one on the same id, the link's TX power for the new
+/// channel, assign (LINK MODIFY RATES_INFO with the PHY, then
+/// `iwl_mld_activate_link`) and the link STA's TLC for the new width
+/// (`iwl_mld_tlc_update_phy`). `old`/`new` are the link's bodies before
+/// and after the switch, for the same owner ids and PHY id. A failure
+/// fails the device.
+pub(super) async fn switch_link_channel(
+    hw: &mut Hardware,
+    old: &FurtherLink,
+    new: &FurtherLink,
+    tlc: &[u8; 44],
+) -> Result<(), &'static str> {
+    let result = switch_link_commands(hw, old, new, tlc).await;
+    if result.is_err() {
+        hw.fail();
+    }
+    result
+}
+
+async fn switch_link_commands(
+    hw: &mut Hardware,
+    old: &FurtherLink,
+    new: &FurtherLink,
+    tlc: &[u8; 44],
+) -> Result<(), &'static str> {
+    let owner = &new.owner;
+    if old.phy_id != new.phy_id
+        || old.owner.fw_link != owner.fw_link
+        || old.owner.station != owner.station
+        || new.power.get(4..8) != Some(&u32::from(owner.fw_link).to_le_bytes()[..])
+    {
+        return Err("native MLD link switch changes its firmware identity");
+    }
+    hw.command(3, 9, &deactivation(old, false)).await?;
+    let mut phy = old.phy;
+    put32(&mut phy, 0, u32::from(old.phy_id));
+    put32(&mut phy, 4, 3); // FW_CTXT_ACTION_REMOVE
+    hw.station_phy(&phy, old.owner.channel.number).await?;
+    let mut phy = new.phy;
+    put32(&mut phy, 0, u32::from(new.phy_id));
+    put32(&mut phy, 4, 1);
+    hw.station_phy(&phy, owner.channel.number).await?;
+    hw.command(1, 0x9f, &new.power).await?;
+    let mut link = new.link;
+    apply_link_owner(owner, &mut link);
+    put32(&mut link, 0, 2);
+    put32(&mut link, 12, u32::from(new.phy_id));
+    put32(&mut link, 24, LINK_MODIFY_RATES_INFO);
+    put32(&mut link, 28, 0);
+    hw.command(3, 9, &link).await?;
+    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
+    put32(&mut link, 28, 1);
+    hw.command(3, 9, &link).await?;
+    hw.station_tlc(tlc).await
 }
 
 /// A per-link group key delivered for that link by the MLO 4-way/group
 /// handshake (GTK 1..3, IGTK 4/5, BIGTK 6/7) and its RX PN floor.
-pub(super) struct LinkKey<'a> {
+pub(super) struct LinkKey {
     pub id: u8,
-    pub key: &'a [u8; 16],
+    pub key: super::security::Key,
     pub rx_pn: u64,
 }
 
 /// SEC_KEY_CMD v1 MODIFY (Linux mld/key.c `iwl_mld_update_sta_key_iter`):
-/// only the pairwise key (link_id < 0) follows the STA mask.
-pub(super) fn pairwise_key_modify(old: u32, new: u32, pmf: bool) -> [u8; 80] {
+/// only the pairwise key (link_id < 0) follows the STA mask, with its own
+/// `iwl_mld_get_key_flags` (pairwise `cipher`, MFP).
+pub(super) fn pairwise_key_modify(
+    old: u32,
+    new: u32,
+    (cipher, pmf): (u8, bool),
+) -> Result<[u8; 80], &'static str> {
     let mut body = [0; 80];
     put32(&mut body, 0, 2); // FW_CTXT_ACTION_MODIFY
     put32(&mut body, 4, old);
     put32(&mut body, 8, new);
     put32(&mut body, 12, 0);
-    put32(&mut body, 16, super::sc_security::key_flags(0, false, pmf));
-    body
+    put32(
+        &mut body,
+        16,
+        super::sc_security::key_flags(cipher, 0, false, pmf).ok_or("unsupported MLD key cipher")?,
+    );
+    Ok(body)
 }
 
 /// RX_BAID_ALLOCATION_CONFIG v2 MODIFY (Linux mld/agg.c
@@ -489,9 +592,9 @@ pub(super) async fn activate_further_link(
     hw: &mut Hardware,
     binding: &Binding,
     further: &FurtherLink,
-    pairwise_pmf: Option<bool>,
+    pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
-    group: &[LinkKey<'_>],
+    group: &[LinkKey],
 ) -> Result<Arc<Binding>, &'static str> {
     let next = binding.with_secondary(further.owner)?;
     if further.phy_id >= NUM_PHY_CTX
@@ -513,9 +616,9 @@ async fn further_link_commands(
     binding: &Binding,
     next: &Binding,
     further: &FurtherLink,
-    pairwise_pmf: Option<bool>,
+    pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
-    group: &[LinkKey<'_>],
+    group: &[LinkKey],
 ) -> Result<(), &'static str> {
     let owner = &further.owner;
     let (old, new) = (binding.sta_mask(), next.sta_mask());
@@ -544,8 +647,8 @@ async fn further_link_commands(
     apply_peer_owner(&binding.context, owner, &mut peer);
     hw.station_peer(&peer).await?;
     hw.modify_tx_station_mask(old, new).await?;
-    if let Some(pmf) = pairwise_pmf {
-        hw.command(5, 0x18, &pairwise_key_modify(old, new, pmf))
+    if let Some(pairwise) = pairwise_pmf {
+        hw.command(5, 0x18, &pairwise_key_modify(old, new, pairwise)?)
             .await?;
     }
     for &tid in baid_tids {
@@ -554,13 +657,24 @@ async fn further_link_commands(
     put32(&mut link, 24, LINK_MODIFY_ACTIVE);
     put32(&mut link, 28, 1);
     hw.command(3, 9, &link).await?;
+    // mac80211.c iwl_mld_assign_vif_chanctx: firmware takes a station's
+    // AP_TX_POWER_CONSTRAINTS_CMD only after the link is active.
+    if let Some(power) = &further.six_power {
+        if power[..2] != u16::from(owner.fw_link).to_le_bytes() {
+            return Err("native MLD 6GHz constraints name another link");
+        }
+        if !hw.command(4, 0xc, power).await?.payload.is_empty() {
+            return Err("invalid 6GHz further link AP power receipt");
+        }
+    }
     for key in group {
         let body = super::sc_security::key_command_for(
             1 << owner.station,
             key.id,
             true,
             false,
-            Some(key.key),
+            &key.key,
+            true,
             key.rx_pn,
         )?;
         if !hw.command(5, 0x18, &body[..]).await?.payload.is_empty() {
@@ -577,16 +691,21 @@ async fn further_link_commands(
 /// removes that link's group keys -> `iwl_mld_update_link_stas` narrows
 /// queues/pairwise key/BAIDs before STA_REMOVE -> `iwl_mld_remove_link`
 /// LINK REMOVE. TX must be quiesced; a failure fails the device.
+/// `silent` is mld `silent_deactivation` (a link leaving EMLSR under a
+/// quiet CSA): the deactivating LINK MODIFY sets `block_tx`
+/// (link.c `iwl_mld_change_link_in_fw`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn deactivate_further_link(
     hw: &mut Hardware,
     binding: &Binding,
     further: &FurtherLink,
-    pairwise_pmf: Option<bool>,
+    pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
-    group_ids: &[u8],
+    group_ids: &[LinkKey],
+    silent: bool,
 ) -> Result<Arc<Binding>, &'static str> {
     if !binding.owners().any(|owner| *owner == further.owner)
-        || group_ids.iter().any(|id| !(1..=7).contains(id))
+        || group_ids.iter().any(|key| !(1..=7).contains(&key.id))
     {
         return Err("native MLD further link removal does not name the active owner");
     }
@@ -599,6 +718,7 @@ pub(super) async fn deactivate_further_link(
         pairwise_pmf,
         baid_tids,
         group_ids,
+        silent,
     )
     .await;
     if result.is_err() {
@@ -607,38 +727,41 @@ pub(super) async fn deactivate_further_link(
     result.map(|()| next)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remove_link_commands(
     hw: &mut Hardware,
     binding: &Binding,
     next: &Binding,
     further: &FurtherLink,
-    pairwise_pmf: Option<bool>,
+    pairwise_pmf: Option<(u8, bool)>,
     baid_tids: &[u8],
-    group_ids: &[u8],
+    group_ids: &[LinkKey],
+    silent: bool,
 ) -> Result<(), &'static str> {
     let owner = &further.owner;
     let (old, new) = (binding.sta_mask(), next.sta_mask());
-    let mut link = further.link;
-    apply_link_owner(owner, &mut link);
-    put32(&mut link, 0, 2);
-    put32(&mut link, 12, u32::from(further.phy_id));
-    put32(&mut link, 24, LINK_MODIFY_ACTIVE);
-    put32(&mut link, 28, 0);
-    hw.command(3, 9, &link).await?;
+    hw.command(3, 9, &deactivation(further, silent)).await?;
     let mut phy = further.phy;
     put32(&mut phy, 0, u32::from(further.phy_id));
     put32(&mut phy, 4, 3); // FW_CTXT_ACTION_REMOVE
     hw.station_phy(&phy, owner.channel.number).await?;
-    for &id in group_ids {
-        let body =
-            super::sc_security::key_command_for(1 << owner.station, id, true, false, None, 0)?;
+    for key in group_ids {
+        let body = super::sc_security::key_command_for(
+            1 << owner.station,
+            key.id,
+            true,
+            false,
+            &key.key,
+            false,
+            0,
+        )?;
         if !hw.command(5, 0x18, &body[..]).await?.payload.is_empty() {
             return Err("unexpected native per-link key-removal receipt");
         }
     }
     hw.modify_tx_station_mask(old, new).await?;
-    if let Some(pmf) = pairwise_pmf {
-        hw.command(5, 0x18, &pairwise_key_modify(old, new, pmf))
+    if let Some(pairwise) = pairwise_pmf {
+        hw.command(5, 0x18, &pairwise_key_modify(old, new, pairwise)?)
             .await?;
     }
     for &tid in baid_tids {

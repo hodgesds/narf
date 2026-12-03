@@ -16,6 +16,12 @@ use super::{
 
 pub const DEPTH: usize = 128;
 
+/// Driver-private `assist` marker (never a firmware `offload_assist` bit):
+/// the host already protected this frame (software WEP, mld
+/// `iwl_mld_set_key_add` -EOPNOTSUPP), so it goes out with
+/// `IWL_TX_FLAGS_ENCRYPT_DIS` as mvm/mld TX does for `control.hw_key == NULL`.
+pub(in crate::iwlwifi) const HOST_PROTECTED: u32 = 1 << 31;
+
 #[derive(Debug)]
 pub struct DataQueue {
     pre_ax210: bool,
@@ -272,7 +278,8 @@ impl DataQueue {
 
     /// `assist` carries the checksum `offload_assist` bits prepared by
     /// [`super::csum::prepare_tx`]; the MAC-header size and pad bits are
-    /// always derived here from the actual header geometry.
+    /// always derived here from the actual header geometry. With
+    /// [`HOST_PROTECTED`] the frame is already protected by the host.
     pub fn send_assisted(
         &mut self,
         mmio: &mut impl IwlMmio,
@@ -281,7 +288,21 @@ impl DataQueue {
         rate: Option<u32>,
         assist: u32,
     ) -> Result<u16, &'static str> {
-        self.send_inner(mmio, frame, header_len, rate, assist, None)
+        if assist & HOST_PROTECTED != 0 {
+            if frame.get(1).is_none_or(|fc| fc & 0x40 == 0) {
+                return Err("host-protected frame without Protected");
+            }
+            return self.send_inner(
+                mmio,
+                frame,
+                header_len,
+                rate,
+                assist & !HOST_PROTECTED,
+                Some(false),
+                false,
+            );
+        }
+        self.send_inner(mmio, frame, header_len, rate, assist, None, false)
     }
     /// AP key authority chooses encryption independently of Protected FC:
     /// native BIP group management can have that bit clear. Existing station
@@ -312,7 +333,7 @@ impl DataQueue {
         if !encrypt && frame.get(1).is_some_and(|fc| fc & 0x40 != 0) {
             return Err("AP protected frame lacks native key owner");
         }
-        self.send_inner(mmio, frame, header_len, rate, assist, Some(encrypt))
+        self.send_inner(mmio, frame, header_len, rate, assist, Some(encrypt), false)
     }
     /// Linux mvm/tx.c and mld/tx.c set ENCRYPT_DIS when mac80211 supplies
     /// actual host crypto (`control.hw_key == NULL`). Retain that distinction:
@@ -333,7 +354,23 @@ impl DataQueue {
             return Err("GO host group requires its exact multicast queue");
         }
         session.protect_go_group(frame, header)?;
-        self.send_inner(mmio, frame, header, rate, 0, Some(false))
+        self.send_inner(mmio, frame, header, rate, 0, Some(false), false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    /// A monitor-injected MPDU on the monitor station queue
+    /// (`iwl_mvm_tx_skb_non_sta`, `iwl_mld_tx_skb`): ENCRYPT_DIS (mac80211
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`, so a Protected body is sent as
+    /// injected), the host rate, and the frame's own MAC header, including
+    /// the 10/16-octet control headers `ieee80211_hdrlen` allows.
+    #[cfg(feature = "builtin")]
+    pub(super) fn send_injected(
+        &mut self,
+        mmio: &mut impl IwlMmio,
+        frame: &[u8],
+        header_len: usize,
+        rate: u32,
+    ) -> Result<u16, &'static str> {
+        self.send_inner(mmio, frame, header_len, Some(rate), 0, Some(false), true)
     }
     #[allow(clippy::too_many_arguments)]
     fn send_inner(
@@ -344,6 +381,7 @@ impl DataQueue {
         rate: Option<u32>,
         assist: u32,
         encrypt: Option<bool>,
+        injected: bool,
     ) -> Result<u16, &'static str> {
         use super::csum::{OFFLD_IP_HDR, OFFLD_L4_EN};
         let amsdu = assist & (1 << 14) != 0;
@@ -365,7 +403,7 @@ impl DataQueue {
         let id = self.id.ok_or("TX queue not activated")?;
         if frame.len() < header_len
             || frame.len() > 4095
-            || !(24..=36).contains(&header_len)
+            || !((24..=36).contains(&header_len) || injected && matches!(header_len, 10 | 16))
             || header_len % 2 != 0
         {
             return Err("invalid TX frame geometry");

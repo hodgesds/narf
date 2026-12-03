@@ -3,7 +3,10 @@
 //! shuts the radio's interfaces down (`cfg80211_rfkill_block_work` ->
 //! `cfg80211_shutdown_all_interfaces`): a connected station disconnects
 //! with a locally generated event, and nl80211 refuses new scans and
-//! connections with -ERFKILL until the block is cleared.
+//! connections with -ERFKILL until the block is cleared. A driver reports
+//! the radio's hardware block (kill switch, thermal shutdown) with
+//! [`set_hw_blocked`] (`wiphy_rfkill_set_hw_state`); software cannot clear
+//! it.
 //!
 //! The rfkill core and `/dev/rfkill` are a separate subsystem; the kernel
 //! links this module to it with [`install`]. Without a backend no radio is
@@ -18,13 +21,18 @@ pub struct Backend {
     pub register: fn(name: &str) -> usize,
     /// The radio is gone (its last interface unregistered).
     pub unregister: fn(index: usize),
+    /// The radio's hardware block changed (`rfkill_set_hw_state`).
+    pub set_hard: fn(index: usize, blocked: bool),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Phy {
     wiphy: u64,
     handle: Option<usize>,
+    /// The rfkill core's soft block.
     blocked: bool,
+    /// The driver-reported hardware block.
+    hard: bool,
 }
 
 static BACKEND: IrqSafeSpinLock<Option<Backend>> = IrqSafeSpinLock::new(None);
@@ -50,8 +58,18 @@ fn register_with(backend: Backend, wiphy: u64) {
         crate::registry::wiphy_index(wiphy).unwrap_or_default()
     );
     let handle = (backend.register)(&name);
-    if let Some(phy) = PHYS.lock().iter_mut().find(|phy| phy.wiphy == wiphy) {
-        phy.handle = Some(handle);
+    let hard = {
+        let mut phys = PHYS.lock();
+        let phy = phys.iter_mut().find(|phy| phy.wiphy == wiphy);
+        phy.map(|phy| {
+            phy.handle = Some(handle);
+            phy.hard
+        })
+    };
+    // A hardware state reported before registration (Linux keeps it in the
+    // rfkill allocated by `wiphy_new`).
+    if hard == Some(true) {
+        (backend.set_hard)(handle, true);
     }
 }
 
@@ -60,14 +78,18 @@ fn register_with(backend: Backend, wiphy: u64) {
 pub(crate) fn wiphy_added(wiphy: u64) {
     {
         let mut phys = PHYS.lock();
-        if phys.iter().any(|phy| phy.wiphy == wiphy) {
-            return;
+        match phys.iter().find(|phy| phy.wiphy == wiphy) {
+            // Already registered, or waiting for the core.
+            Some(phy) if phy.handle.is_some() => return,
+            // Known only from an early hardware report.
+            Some(_) => {}
+            None => phys.push(Phy {
+                wiphy,
+                handle: None,
+                blocked: false,
+                hard: false,
+            }),
         }
-        phys.push(Phy {
-            wiphy,
-            handle: None,
-            blocked: false,
-        });
     }
     let backend = *BACKEND.lock();
     if let Some(backend) = backend {
@@ -108,11 +130,53 @@ pub fn set_soft_blocked(handle: usize, blocked: bool) -> bool {
     true
 }
 
-/// Whether the wiphy is rfkill-blocked.
+/// `wiphy_rfkill_set_hw_state`: the driver reports its radio's hardware
+/// block (RF-kill switch, thermal CT-kill). The rfkill core is told, and a
+/// newly blocked radio shuts its interfaces down
+/// (`cfg80211_rfkill_block_work`); clearing it brings nothing up. A report
+/// before the wiphy's first interface registers is kept for registration.
+pub fn set_hw_blocked(wiphy: u64, blocked: bool) {
+    let (handle, shut) = {
+        let mut phys = PHYS.lock();
+        let index = match phys.iter().position(|phy| phy.wiphy == wiphy) {
+            Some(index) => index,
+            None => {
+                phys.push(Phy {
+                    wiphy,
+                    handle: None,
+                    blocked: false,
+                    hard: false,
+                });
+                phys.len() - 1
+            }
+        };
+        let phy = &mut phys[index];
+        if phy.hard == blocked {
+            return;
+        }
+        phy.hard = blocked;
+        (phy.handle, blocked)
+    };
+    let backend = *BACKEND.lock();
+    if let (Some(handle), Some(backend)) = (handle, backend) {
+        (backend.set_hard)(handle, blocked);
+    }
+    if shut {
+        narf_console::klog!("rfkill: wiphy {wiphy} hardware-blocked");
+        shut_down(wiphy);
+    }
+}
+
+/// Whether the wiphy is rfkill-blocked (soft or hard).
 pub fn blocked(wiphy: u64) -> bool {
     PHYS.lock()
         .iter()
-        .any(|phy| phy.wiphy == wiphy && phy.blocked)
+        .any(|phy| phy.wiphy == wiphy && (phy.blocked || phy.hard))
+}
+
+/// Whether the driver reports a hardware block for the wiphy.
+pub fn hw_blocked(wiphy: u64) -> bool {
+    PHYS.lock().iter().any(|phy| phy.wiphy == wiphy && phy.hard)
 }
 
 /// `cfg80211_shutdown_all_interfaces` for a station: disconnect each

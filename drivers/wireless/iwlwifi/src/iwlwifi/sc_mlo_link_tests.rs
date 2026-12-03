@@ -124,7 +124,16 @@ kernel_test_in!(
 
 fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
     // Pairwise MODIFY: old/new mask, key 0, CCMP|MFP for an MFP station.
-    let key = pairwise_key_modify(1, 3, true);
+    let Ok(key) = pairwise_key_modify(1, 3, (narf_wireless::rsn::CIPHER_CCMP_128, true)) else {
+        return TestResult::Fail("SEC_KEY MODIFY refused CCMP");
+    };
+    // GCMP-256 adds CIPHER_GCMP | KEY_SIZE (iwl_mld_get_key_flags).
+    if pairwise_key_modify(1, 3, (narf_wireless::rsn::CIPHER_GCMP_256, true))
+        .map(|body| get32(&body, 16))
+        != Ok(0x35)
+    {
+        return TestResult::Fail("SEC_KEY MODIFY GCMP-256 flags differ from Linux");
+    }
     if get32(&key, 0) != 2
         || get32(&key, 4) != 1
         || get32(&key, 8) != 3
@@ -140,10 +149,12 @@ fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
     }
     // Per-link group keys name only that link STA: GTK MCAST|NO_TX,
     // IGTK adds MFP, BIGTK does not.
-    let material = [7; 16];
+    let data = super::super::security::Key::ccmp([7; 16]);
+    let mgmt = super::super::security::Key::cmac([7; 16]);
     for (id, flags) in [(1u8, 0x4a), (4, 0x6a), (6, 0x4a)] {
+        let key = if id >= 4 { &mgmt } else { &data };
         let Ok(body) =
-            super::super::sc_security::key_command_for(1 << 1, id, true, false, Some(&material), 9)
+            super::super::sc_security::key_command_for(1 << 1, id, true, false, key, true, 9)
         else {
             return TestResult::Fail("per-link group key refused");
         };
@@ -154,7 +165,7 @@ fn smoke_iwl_mld_further_link_key_queue_baid_bodies() -> TestResult {
             return TestResult::Fail("per-link group key mask/flags differ from Linux");
         }
     }
-    if super::super::sc_security::key_command(6, true, false, Some(&material), 0).is_ok() {
+    if super::super::sc_security::key_command(6, true, false, &mgmt, true, 0).is_ok() {
         return TestResult::Fail("association-link key path widened to BIGTK");
     }
     let mut ids = PhyIds::station();
@@ -241,6 +252,7 @@ fn mld_beacon(bssid: [u8; 6], channel: u8, mld: [u8; 6], link: Option<u8>, eml: 
         privacy: true,
         capabilities: 0x11,
         information_elements: ies,
+        beacon_rate: None,
     }
 }
 
@@ -292,4 +304,59 @@ fn smoke_iwl_mld_scan_candidates_same_ap_mld_fresh_links() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_scan_candidates_same_ap_mld_fresh_links
+);
+
+/// link.c `iwl_mld_change_link_in_fw`: deactivating a link under a quiet
+/// CSA in EMLSR (`silent_deactivation`) sets `block_tx`; a link's channel
+/// switch moves only that owner's channel in the binding.
+fn smoke_iwl_mld_silent_deactivation_and_link_channel() -> TestResult {
+    let one = binding();
+    let Ok(two) = one.with_secondary(further(2, 1, 1)) else {
+        return TestResult::Fail("distinct further link refused");
+    };
+    let link = FurtherLink {
+        owner: further(2, 1, 1),
+        phy_id: 1,
+        phy: [0; 32],
+        link: [0xff; 208],
+        peer: [0; 104],
+        power: alloc::vec![0; 12],
+        six_power: None,
+    };
+    let silent = deactivation(&link, true);
+    let loud = deactivation(&link, false);
+    if get32(&silent, 0) != 2
+        || get32(&silent, 4) != 1
+        || get32(&silent, 12) != 1
+        || get32(&silent, 24) != LINK_MODIFY_ACTIVE
+        || get32(&silent, 28) != 0
+        || silent[LINK_BLOCK_TX] != 1
+        || loud[LINK_BLOCK_TX] != 0
+        || silent[166] != 2
+    {
+        return TestResult::Fail("LINK MODIFY ACTIVE=0 / block_tx body");
+    }
+    let channel = Channel {
+        band: Band::Five,
+        number: 44,
+    };
+    let moved = two.with_link_channel(1, channel);
+    if moved.association().channel != channel
+        || moved.primary().channel != channel
+        || moved.secondary().map(|owner| owner.channel)
+            != two.secondary().map(|owner| owner.channel)
+    {
+        return TestResult::Fail("association link channel switch moved another owner");
+    }
+    let moved = two.with_link_channel(2, channel);
+    if moved.secondary().map(|owner| owner.channel) != Some(channel)
+        || moved.association().channel != two.association().channel
+    {
+        return TestResult::Fail("further link channel switch not applied to its owner only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_silent_deactivation_and_link_channel
 );

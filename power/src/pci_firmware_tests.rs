@@ -71,6 +71,8 @@ fn firmware() -> Vec<u8> {
     endpoint.extend_from_slice(&package(&[0x14], &wrds));
     endpoint.extend_from_slice(&package(&[0x14], b"EWRD\x00\x70\x01SEEN\xa4\x0a\x4d"));
     endpoint.extend_from_slice(&package(&[0x14], b"WGDS\x00\x5b\x34"));
+    // Method(_DSM, 4) { Return (Arg2) }: the selected function index.
+    endpoint.extend_from_slice(&package(&[0x14], b"_DSM\x04\xa4\x6a"));
     let mut port = b"RP01\x08_ADR\x0c\x00\x00\x01\x00\x08WRDS\x0a\x63".to_vec();
     port.extend_from_slice(&package(&[0x5b, 0x82], &endpoint));
     let mut root = b"ZMD0\x08_HID\x0dPNP0A08\x00\x08_SEG\x0b\x33\x7f\x08_BBN\x00".to_vec();
@@ -126,13 +128,18 @@ fn native_metadata() -> Result<(), &'static str> {
         || absent.endpoint_path().is_some()
         || absent.object(PciMetadataKey::Wrds) != Ok(None)
         || metadata.object(PciMetadataKey::Ewrd) != Ok(Some(Value::Integer(77)))
+        || metadata.object(PciMetadataKey::Wtas) != Ok(None)
+        || metadata.dsm(PciDsm::IntelWifi, 7) != Ok(Some(Value::Integer(7)))
+        || absent.dsm(PciDsm::IntelWifi, 7) != Ok(None)
         || narf_aml::eval::strict::evaluate_object("\\ZMD0.RP01.EP00.SEEN", &[])
             != Ok(Value::Integer(1))
     {
         return Err("typed metadata lost exact identity, absence, real method effects or failure");
     }
     cap.revoke();
-    if metadata.object(PciMetadataKey::Wrds) != Err(MetadataError::Authority) {
+    if metadata.object(PciMetadataKey::Wrds) != Err(MetadataError::Authority)
+        || metadata.dsm(PciDsm::IntelWifi, 0) != Err(MetadataError::Authority)
+    {
         return Err("revoked endpoint still executed metadata firmware");
     }
     power.revoke();

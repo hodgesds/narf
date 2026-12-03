@@ -247,6 +247,11 @@ impl Owner {
             );
             identity.check(&mut io)?;
         }
+        // CSME link sharing (mvm families): a device CSME keeps stays
+        // parked, so its start is retried (mei.rs `wait_for_owner`).
+        if format != CompletionFormat::Bz {
+            alloc::boxed::Box::pin(super::mei::before_start(self.device.addr)).await?;
+        }
         self.phase
             .store(ProvisionState::Starting as u8, Ordering::Release);
         let _attempt = Attempt(self);
@@ -254,7 +259,7 @@ impl Owner {
             Some(region) => region,
             None => super::mmio::map(&self.device, &self.cap)?,
         };
-        let mut hardware = super::runtime::Hardware::new(
+        let mut hardware = super::runtime::Hardware::new_boxed(
             self.device,
             self.cap,
             region,
@@ -303,10 +308,13 @@ impl Owner {
         {
             return Err("MVM discovered identity changed");
         }
+        // CSME link sharing: a device CSME keeps stays parked, so its start
+        // is retried (mei.rs `wait_for_owner`).
+        alloc::boxed::Box::pin(super::mei::before_start(self.device.addr)).await?;
         self.phase
             .store(ProvisionState::Starting as u8, Ordering::Release);
         let _attempt = Attempt(self);
-        let mut hardware = super::runtime::Hardware::new(
+        let mut hardware = super::runtime::Hardware::new_boxed(
             self.device,
             self.cap,
             region,
@@ -410,10 +418,29 @@ pub(super) fn schedule(owner: Arc<Owner>) {
     // The scheduler then retains only this pinned heap owner by value.
     narf_scheduler::spawn(alloc::boxed::Box::pin(async move {
         let phase_owner = owner.clone();
+        let retry_owner = owner.clone();
         if let Err(reason) = drive_scheduled(
             120,
             || phase_owner.phase(),
-            || owner.provision(),
+            || {
+                let owner = retry_owner.clone();
+                async move {
+                    // `iwl_op_mode_mvm_start` with `trans->csme_own`: the
+                    // device registers when SAP connects or CSME hands it
+                    // over (`sap_connected_wk`); no attempt is consumed
+                    // while CSME keeps it.
+                    loop {
+                        match owner.provision().await {
+                            Err(super::mei::NOT_OWNER)
+                                if owner.phase() == ProvisionState::Parked =>
+                            {
+                                super::mei::wait_for_owner().await
+                            }
+                            result => return result,
+                        }
+                    }
+                }
+            },
             || narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(500_000_000)),
         )
         .await

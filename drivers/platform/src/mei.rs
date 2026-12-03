@@ -91,16 +91,34 @@
 //! both directions, and teardown on device loss, protocol error and
 //! power-down ([`MeiDevice::power_down`]). The `/dev/mei0` character
 //! device is **not** implemented; the consumers are the GSC proxy
-//! client and the HDCP client (`crate::mei_hdcp`).
+//! client, the HDCP client (`crate::mei_hdcp`) and the client drivers of
+//! the MEI client bus (`crate::mei_bus`, `bus.c`), which bind by
+//! firmware-client UUID — the iwlwifi WLAN client is one.
 //!
-//! ## Polling instead of interrupts
+//! From HBM 2.2 the bring-up sends `MEI_HBM_CAPABILITIES_REQ_CMD`
+//! between the start and the enumeration (`mei_hbm_config_features`,
+//! `mei_hbm_capabilities_req`), asking for client DMA only; when
+//! firmware grants `HBM_CAP_CD` ([`MeiDevice::client_dma`]) a linked,
+//! unconnected host client ([`MeiDevice::cl_link`]) may map one coherent
+//! buffer (`mei_cldev_dma_map`, [`MeiDevice::cl_dma_map`]) before it
+//! connects ([`MeiDevice::cl_connect_linked`]); `mei_cldev_disable`
+//! keeps a mapped client linked and [`MeiDevice::cl_dma_unmap`] unlinks
+//! it. [`MeiDevice::cl_recv_nonblock`] is `mei_cldev_recv_nonblock`.
 //!
-//! The driver keeps `H_IE` clear and runs polled, the way Linux's
-//! `mei_me_hw_use_polling` path does. `mei_me_irq_thread_handler`'s
-//! work — drain the firmware buffer, dispatch each message, then
-//! write whatever the host owes firmware once the host buffer is
-//! empty — runs as [`MeiDevice`]'s service step, called under the
-//! link lock from every bounded wait. No lock is held across a wait.
+//! ## Interrupts and polling
+//!
+//! `mei_me_irq_thread_handler`'s work — drain the firmware buffer,
+//! dispatch each message, then write whatever the host owes firmware
+//! once the host buffer is empty — runs as [`MeiDevice`]'s service step,
+//! called under the link lock from every bounded wait and client call.
+//! No lock is held across a wait. The synchronous waits poll, as
+//! Linux's `mei_me_hw_use_polling` path does. Probe routes one MSI
+//! vector when the function has MSI and sets `H_IE` / `H_D0I3C_IE`
+//! (`mei_me_intr_enable`); its handler acknowledges `H_IS` and raises
+//! the event async client tasks wait on ([`MeiDevice::wait_event`]),
+//! the event half of the threaded handler. Without MSI (INTx stays
+//! disabled) those tasks poll at `mei_me_polling_thread`'s cadence
+//! ([`MEI_POLLING_TIMEOUT_ACTIVE_MS`] .. [`MEI_POLLING_TIMEOUT_IDLE_MS`]).
 //!
 //! ## Threat assumptions and what is refused
 //!
@@ -109,13 +127,14 @@
 //! and state-checked before it changes host state, and anything the
 //! driver has not reasoned about is refused rather than guessed at:
 //!
-//! - **HBM features never negotiated** — `MEI_HBM_CAPABILITIES`, the
-//!   DMA ring, vtags, the GSC extended header, power-gating isolation,
-//!   notifications, client DMA, dynamic client add. NARF never sends
-//!   their requests (Linux sends the capability and DMA-setup requests
-//!   for HBM ≥ 2.1/2.2), so a header with `extended` or `dma_ring` set
-//!   or a bus message for any of them is a protocol violation: the link
-//!   goes [`MeiDevState::Lost`]. Linux answers its protocol errors
+//! - **HBM features never negotiated** — the DMA ring, vtags, the GSC
+//!   extended header, power-gating isolation, notifications, dynamic
+//!   client add. NARF never sends their requests (Linux requests vtags
+//!   and the GSC header in the capability message and sends the
+//!   DMA-setup request for HBM ≥ 2.1), so a header with `extended` or
+//!   `dma_ring` set or a bus message for any of them is a protocol
+//!   violation: the link goes [`MeiDevState::Lost`]. A client DMA
+//!   response without `HBM_CAP_CD` granted is one too. Linux answers its protocol errors
 //!   with a link reset; NARF does not re-run bring-up on its own (see
 //!   [`MeiDevice::restart`]).
 //! - **Fixed-address clients** are refused (`-EOPNOTSUPP`): they skip
@@ -138,10 +157,13 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::future::Future;
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::task::{Context, Poll};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── PCI device IDs ──────────────────────────────────────────────────
@@ -161,6 +183,8 @@ pub const MEI_DEV_CNP_H: u16 = 0xA360;
 pub const MEI_DEV_CMP_LP: u16 = 0x02E0;
 /// Comet Lake Point H.
 pub const MEI_DEV_CMP_H: u16 = 0x06E0;
+/// Comet Lake Point V (`MEI_ME_PCH12_CFG`).
+pub const MEI_DEV_CMP_V: u16 = 0xA3BA;
 /// Tiger Lake Point LP.
 pub const MEI_DEV_TGP_LP: u16 = 0xA0E0;
 /// Tiger Lake Point H.
@@ -189,6 +213,9 @@ pub const MEI_DEV_PTL_H: u16 = 0xE370;
 pub const MEI_DEV_PTL_P: u16 = 0xE470;
 /// Wildcat Lake P.
 pub const MEI_DEV_WCL_P: u16 = 0x4D70;
+/// Nova Lake Point H (`MEI_ME_PCH15_CFG`). Nova Lake S
+/// (`0x6E68`) needs `MEI_ME_PCH22_IOE_CFG`'s quirk and is not claimed.
+pub const MEI_DEV_NVL_H: u16 = 0xD370;
 /// Sunrise Point (LP).
 pub const MEI_DEV_SPT: u16 = 0x9D3A;
 /// Sunrise Point H.
@@ -212,6 +239,7 @@ pub const SUPPORTED_DEVICE_IDS: &[u16] = &[
     MEI_DEV_CNP_H,
     MEI_DEV_CMP_LP,
     MEI_DEV_CMP_H,
+    MEI_DEV_CMP_V,
     MEI_DEV_TGP_LP,
     MEI_DEV_TGP_H,
     MEI_DEV_ADP_S,
@@ -226,6 +254,7 @@ pub const SUPPORTED_DEVICE_IDS: &[u16] = &[
     MEI_DEV_PTL_H,
     MEI_DEV_PTL_P,
     MEI_DEV_WCL_P,
+    MEI_DEV_NVL_H,
 ];
 
 /// `true` iff this driver claims `did` on every boot.
@@ -436,6 +465,39 @@ pub const CLIENT_DISCONNECT_RES_CMD: u8 = 0x87;
 /// `MEI_FLOW_CONTROL_CMD` — one credit for one message, either
 /// direction.
 pub const MEI_FLOW_CONTROL_CMD: u8 = 0x08;
+/// `MEI_HBM_CAPABILITIES_REQ_CMD` (HBM >= 2.2).
+pub const MEI_HBM_CAPABILITIES_REQ_CMD: u8 = 0x13;
+/// `MEI_HBM_CAPABILITIES_RES_CMD`.
+pub const MEI_HBM_CAPABILITIES_RES_CMD: u8 = 0x93;
+/// `MEI_HBM_CLIENT_DMA_MAP_REQ_CMD` (client DMA, HBM >= 2.2 with
+/// [`HBM_CAP_CD`] granted).
+pub const MEI_HBM_CLIENT_DMA_MAP_REQ_CMD: u8 = 0x14;
+/// `MEI_HBM_CLIENT_DMA_MAP_RES_CMD`.
+pub const MEI_HBM_CLIENT_DMA_MAP_RES_CMD: u8 = 0x94;
+/// `MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD`.
+pub const MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD: u8 = 0x15;
+/// `MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD`.
+pub const MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD: u8 = 0x95;
+
+/// `HBM_CAP_VT`: virtual tags. Never requested here (extended headers
+/// are refused).
+pub const HBM_CAP_VT: u8 = 1 << 0;
+/// `HBM_CAP_GSC`: GSC extended header. Never requested here.
+pub const HBM_CAP_GSC: u8 = 1 << 1;
+/// `HBM_CAP_CD`: client DMA.
+pub const HBM_CAP_CD: u8 = 1 << 2;
+/// `HBM_{MAJOR,MINOR}_VERSION_CAP` and `_CD`: both 2.2.
+pub const HBM_VERSION_CAP: (u8, u8) = (2, 2);
+/// `MEI_FW_PAGE_SIZE`: a client DMA buffer is a whole number of these.
+pub const MEI_FW_PAGE_SIZE: usize = 4096;
+/// `sizeof(struct hbm_capability_request)` (and the response).
+pub const HBM_CAPABILITY_LEN: usize = 4;
+/// `sizeof(struct hbm_client_dma_map_request)`.
+pub const HBM_CLIENT_DMA_MAP_LEN: usize = 16;
+/// `sizeof(struct hbm_client_dma_unmap_request)`.
+pub const HBM_CLIENT_DMA_UNMAP_LEN: usize = 4;
+/// `sizeof(struct hbm_client_dma_response)`.
+pub const HBM_CLIENT_DMA_RES_LEN: usize = 2;
 
 /// `DRIVER_STOP_REQUEST` (`enum mei_stop_reason_types`).
 pub const DRIVER_STOP_REQUEST: u8 = 0x00;
@@ -788,6 +850,8 @@ pub mod errno {
     pub const EOVERFLOW: i32 = -(e::EOVERFLOW as i32);
     pub const EMSGSIZE: i32 = -(e::EMSGSIZE as i32);
     pub const EOPNOTSUPP: i32 = -(e::EOPNOTSUPP as i32);
+    pub const EPROTO: i32 = -(e::EPROTO as i32);
+    pub const EAGAIN: i32 = -(e::EAGAIN as i32);
 }
 
 /// `hbm.c::mei_cl_conn_status_to_errno`.
@@ -817,6 +881,13 @@ pub const HBUF_DRAIN_TIMEOUT_MS: u64 = 100;
 /// `timer_count` is `MEI_CONNECT_TIMEOUT` (3) ticks of the stall timer,
 /// which runs every `MEI_STALL_TIMER_FREQ` (2 s).
 pub const CONNECT_TIMEOUT_MS: u64 = 3 * 2_000;
+/// `MEI_POLLING_TIMEOUT_ACTIVE` / `_IDLE` (`hw-me.c`): the cadence of
+/// Linux's register polling thread for a device without an interrupt,
+/// 100 ms after an event, growing by 100 ms per idle round to 500 ms.
+/// [`MeiDevice::wait_event`] callers use it when no MSI vector is routed;
+/// with one, the idle bound is only a safety net.
+pub const MEI_POLLING_TIMEOUT_ACTIVE_MS: u64 = 100;
+pub const MEI_POLLING_TIMEOUT_IDLE_MS: u64 = 500;
 /// NARF's bound on one blocking client send or receive. Linux's
 /// `mei_cldev_send` / `mei_cldev_recv` have none; this is
 /// `MKHI_RCV_TIMEOUT_SLOW` (`hw.h`), Linux's longest bounded wait for
@@ -1049,6 +1120,15 @@ struct HostCl {
     rd_pending: Option<ReadCb>,
     rd_completed: Option<ReadCb>,
     write: Option<WriteCb>,
+    /// `cl->dma`: the client DMA buffer, while allocated.
+    dma: Option<Arc<MeiDmaBuffer>>,
+    /// `cl->dma_mapped`.
+    dma_mapped: bool,
+    // ctrl_wr_list / ctrl_rd_list entries of MEI_FOP_DMA_MAP / _UNMAP.
+    send_dma_map: bool,
+    send_dma_unmap: bool,
+    await_dma_map: bool,
+    await_dma_unmap: bool,
 }
 
 impl HostCl {
@@ -1070,6 +1150,12 @@ impl HostCl {
             rd_pending: None,
             rd_completed: None,
             write: None,
+            dma: None,
+            dma_mapped: false,
+            send_dma_map: false,
+            send_dma_unmap: false,
+            await_dma_map: false,
+            await_dma_unmap: false,
         }
     }
 
@@ -1084,6 +1170,10 @@ impl HostCl {
         self.await_connect = false;
         self.await_disconnect = false;
         self.rd_queued = None;
+        self.send_dma_map = false;
+        self.send_dma_unmap = false;
+        self.await_dma_map = false;
+        self.await_dma_unmap = false;
     }
 }
 
@@ -1247,8 +1337,158 @@ impl Link {
 
 /// One packet the host owes firmware.
 enum Outbound {
-    Hbm([u8; HBM_FLOW_CONTROL_LEN], usize),
+    Hbm([u8; HBM_CLIENT_DMA_MAP_LEN], usize),
     Data { client: usize },
+}
+
+// ── Client DMA buffers ──────────────────────────────────────────────
+
+/// A client DMA buffer (`cl->dma`): coherent memory firmware reads and
+/// writes at [`MeiDmaBuffer::dma_addr`] while it is mapped. Firmware
+/// writes it concurrently, so the CPU side never forms a Rust reference
+/// into it: every access is a bounds-checked raw copy, and the 32-bit
+/// accessors are volatile (`READ_ONCE` / `WRITE_ONCE`).
+pub struct MeiDmaBuffer {
+    buffer_id: u8,
+    len: usize,
+    buf: narf_io::DmaBuffer,
+}
+
+impl core::fmt::Debug for MeiDmaBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MeiDmaBuffer")
+            .field("buffer_id", &self.buffer_id)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the buffer is an owned coherent allocation; the CPU view is only
+// touched through the raw, bounds-checked accesses below, which are sound
+// from any thread (firmware writes the same memory concurrently anyway).
+unsafe impl Send for MeiDmaBuffer {}
+// SAFETY: as above; no method hands out a reference into the memory.
+unsafe impl Sync for MeiDmaBuffer {}
+
+impl MeiDmaBuffer {
+    /// `mei_cl_dma_alloc` (`dmam_alloc_coherent`), zeroed.
+    fn alloc(buffer_id: u8, len: usize) -> Result<Self, i32> {
+        let buf = narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0)
+            .map_err(|_| errno::ENOMEM)?;
+        if buf.len() < len {
+            return Err(errno::ENOMEM);
+        }
+        // SAFETY: `buf` is a fresh allocation of at least `len` bytes that
+        // firmware does not know about yet.
+        unsafe { core::ptr::write_bytes(buf.cpu_mut_ptr::<u8>(), 0, len) };
+        Ok(Self {
+            buffer_id,
+            len,
+            buf,
+        })
+    }
+
+    /// `cl->dma.buffer_id`.
+    pub fn buffer_id(&self) -> u8 {
+        self.buffer_id
+    }
+
+    /// `cl->dma.size`.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Never true: a zero-sized buffer is refused at map time.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `cl->dma.daddr`: the bus address the map request carries.
+    pub fn dma_addr(&self) -> u64 {
+        self.buf.dma_addr().raw()
+    }
+
+    fn range_ok(&self, offset: usize, len: usize) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len)
+    }
+
+    /// `READ_ONCE` of the little-endian word at `offset` (4-aligned).
+    pub fn read_u32(&self, offset: usize) -> Option<u32> {
+        if offset % 4 != 0 || !self.range_ok(offset, 4) {
+            return None;
+        }
+        // SAFETY: in bounds and aligned; volatile because firmware writes it.
+        let v = unsafe {
+            core::ptr::read_volatile(self.buf.cpu_mut_ptr::<u8>().add(offset).cast::<u32>())
+        };
+        Some(u32::from_le(v))
+    }
+
+    /// `WRITE_ONCE` of the little-endian word at `offset` (4-aligned).
+    pub fn write_u32(&self, offset: usize, value: u32) -> bool {
+        if offset % 4 != 0 || !self.range_ok(offset, 4) {
+            return false;
+        }
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: in bounds and aligned.
+        unsafe {
+            core::ptr::write_volatile(
+                self.buf.cpu_mut_ptr::<u8>().add(offset).cast::<u32>(),
+                value.to_le(),
+            )
+        };
+        compiler_fence(Ordering::SeqCst);
+        true
+    }
+
+    /// `memcpy` out of the buffer.
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> bool {
+        if !self.range_ok(offset, out.len()) {
+            return false;
+        }
+        // SAFETY: in bounds; `out` is host memory disjoint from the buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.buf.cpu_mut_ptr::<u8>().add(offset),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        true
+    }
+
+    /// `memcpy` into the buffer.
+    pub fn write(&self, offset: usize, data: &[u8]) -> bool {
+        if !self.range_ok(offset, data.len()) {
+            return false;
+        }
+        // SAFETY: in bounds; `data` is host memory disjoint from the buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.buf.cpu_mut_ptr::<u8>().add(offset),
+                data.len(),
+            )
+        };
+        true
+    }
+}
+
+/// The [`Readiness`] bit the HECI interrupt raises.
+const EVENT_IRQ: u32 = 1;
+/// Waiter ids for [`MeiDevice::wait_event`].
+static NEXT_EVENT_WAITER: AtomicU64 = AtomicU64::new(1);
+
+/// Disarms an event waiter however its wait ends.
+struct EventDisarm<'a> {
+    events: &'a Readiness,
+    id: u64,
+}
+
+impl Drop for EventDisarm<'_> {
+    fn drop(&mut self) {
+        self.events.disarm(self.id);
+    }
 }
 
 // ── Live driver state ───────────────────────────────────────────────
@@ -1281,6 +1521,14 @@ pub struct MeiDevice<R: HeciRegs = BarRegs> {
     pub props_error: Option<MeiError>,
     /// Wait budgets.
     pub timeouts: MeiTimeouts,
+    /// `dev->hbm_f_cd_supported`: firmware granted [`HBM_CAP_CD`] in the
+    /// capabilities response, so client DMA buffers may be mapped.
+    pub client_dma: bool,
+    /// Raised by the HECI interrupt ([`MeiDevice::note_irq`]); the async
+    /// waiters of [`MeiDevice::event`] arm on it.
+    events: Readiness,
+    /// An MSI vector delivers this device's interrupts (`H_IE` set).
+    irq_routed: AtomicBool,
 }
 
 impl<R: HeciRegs> core::fmt::Debug for MeiDevice<R> {
@@ -1369,10 +1617,22 @@ impl<R: HeciRegs> MeiDevice<R> {
             clients: [0; HBM_CLIENT_BITMAP_BYTES],
             props_error: None,
             timeouts,
+            client_dma: false,
+            events: Readiness::new(0),
+            irq_routed: AtomicBool::new(false),
         };
 
         dev.link_reset()?;
         dev.hbm_start()?;
+        // mei_hbm_config_features: the capability message exists from HBM
+        // 2.2 on; client DMA additionally needs HBM_CAP_CD granted.
+        if dev
+            .hbm_version
+            .negotiated()
+            .is_some_and(|v| v >= HBM_VERSION_CAP)
+        {
+            dev.hbm_capabilities()?;
+        }
         dev.hbm_enumerate_clients()?;
         // A failed walk leaves no clients to connect to, but the link
         // itself is up: report it rather than failing the probe.
@@ -1541,6 +1801,22 @@ impl<R: HeciRegs> MeiDevice<R> {
             });
         }
         self.hbm_version = v;
+        Ok(())
+    }
+
+    /// `mei_hbm_capabilities_req` and the `MEI_HBM_CAPABILITIES_RES_CMD`
+    /// arm of `mei_hbm_dispatch`. Linux requests VT, CD and GSC; NARF
+    /// refuses extended headers, so it requests client DMA only, and
+    /// [`MeiDevice::client_dma`] is whatever firmware grants.
+    fn hbm_capabilities(&mut self) -> Result<(), MeiError> {
+        // struct hbm_capability_request: { hbm_cmd, capability_requested[3] }
+        let req = [MEI_HBM_CAPABILITIES_REQ_CMD, HBM_CAP_CD, 0, 0];
+        let mut resp = Vec::new();
+        self.hbm_exchange(&req, MEI_HBM_CAPABILITIES_RES_CMD, &mut resp)?;
+        if resp.len() < HBM_CAPABILITY_LEN {
+            return Err(MeiError::HbmMalformed(MEI_HBM_CAPABILITIES_RES_CMD));
+        }
+        self.client_dma = resp[1] & HBM_CAP_CD != 0;
         Ok(())
     }
 
@@ -1856,6 +2132,11 @@ impl<R: HeciRegs> MeiDevice<R> {
             | CLIENT_DISCONNECT_REQ_CMD
             | HOST_STOP_RES_CMD
             | ME_STOP_REQ_CMD => HBM_CLIENT_CONNECT_LEN,
+            MEI_HBM_CLIENT_DMA_MAP_RES_CMD | MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD
+                if self.client_dma =>
+            {
+                HBM_CLIENT_DMA_RES_LEN
+            }
             _ => usize::MAX,
         };
         // Linux reads whatever length firmware claims into a fixed
@@ -1863,6 +2144,13 @@ impl<R: HeciRegs> MeiDevice<R> {
         // as is every command NARF never asked for.
         if data.len() < need || need == usize::MAX {
             link.teardown(MeiDevState::Lost);
+            return;
+        }
+        if matches!(
+            cmd,
+            MEI_HBM_CLIENT_DMA_MAP_RES_CMD | MEI_HBM_CLIENT_DMA_UNMAP_RES_CMD
+        ) {
+            Self::cl_dma_res(link, cmd == MEI_HBM_CLIENT_DMA_MAP_RES_CMD, data[1]);
             return;
         }
         let (me_addr, host_addr) = (data[1], data[2]);
@@ -1955,6 +2243,34 @@ impl<R: HeciRegs> MeiDevice<R> {
         }
     }
 
+    /// `mei_hbm_cl_dma_map_res` / `mei_hbm_cl_dma_unmap_res`: the response
+    /// names no client, so it goes to the first host client waiting for
+    /// one (the first `MEI_FOP_DMA_MAP` / `_UNMAP` cb on `ctrl_rd_list`
+    /// whose client has a buffer id and is not yet / still mapped).
+    fn cl_dma_res(link: &mut Link, map: bool, status: u8) {
+        let Some(cl) = link.hosts.iter_mut().find(|c| {
+            let waiting = if map {
+                c.await_dma_map
+            } else {
+                c.await_dma_unmap
+            };
+            waiting && c.dma.is_some() && c.dma_mapped != map
+        }) else {
+            return;
+        };
+        if map {
+            cl.await_dma_map = false;
+        } else {
+            cl.await_dma_unmap = false;
+        }
+        if status != 0 {
+            cl.status = errno::EFAULT;
+        } else {
+            cl.dma_mapped = map;
+            cl.status = 0;
+        }
+    }
+
     /// `mei_irq_write_handler`: only an empty host buffer is written
     /// to (`mei_hbuf_acquire`), control messages before data.
     fn write_pending(&self, link: &mut Link) {
@@ -2006,13 +2322,39 @@ impl<R: HeciRegs> MeiDevice<R> {
     fn next_outbound(&self, link: &mut Link) -> Option<(Option<usize>, Outbound)> {
         if link.stop == StopState::Pending {
             link.stop = StopState::Sent;
-            let mut b = [0u8; HBM_FLOW_CONTROL_LEN];
+            let mut b = [0u8; HBM_CLIENT_DMA_MAP_LEN];
             b[..4].copy_from_slice(&[HOST_STOP_REQ_CMD, DRIVER_STOP_REQUEST, 0, 0]);
             return Some((None, Outbound::Hbm(b, 4)));
         }
         for i in 0..link.hosts.len() {
             let (me, host) = (link.hosts[i].me_addr, link.hosts[i].id);
-            let mut b = [0u8; HBM_FLOW_CONTROL_LEN];
+            let mut b = [0u8; HBM_CLIENT_DMA_MAP_LEN];
+            if link.hosts[i].send_dma_map {
+                // mei_hbm_cl_dma_map_req: { hbm_cmd, client_buffer_id,
+                // reserved[2], address_lsb, address_msb, size }.
+                let cl = &mut link.hosts[i];
+                cl.send_dma_map = false;
+                cl.await_dma_map = true;
+                if let Some(dma) = cl.dma.as_ref() {
+                    let addr = dma.dma_addr();
+                    b[0] = MEI_HBM_CLIENT_DMA_MAP_REQ_CMD;
+                    b[1] = dma.buffer_id();
+                    b[4..8].copy_from_slice(&(addr as u32).to_le_bytes());
+                    b[8..12].copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
+                    b[12..16].copy_from_slice(&(dma.len() as u32).to_le_bytes());
+                    return Some((Some(i), Outbound::Hbm(b, HBM_CLIENT_DMA_MAP_LEN)));
+                }
+            }
+            if link.hosts[i].send_dma_unmap {
+                // mei_hbm_cl_dma_unmap_req: { hbm_cmd, status,
+                // client_buffer_id, reserved }.
+                let cl = &mut link.hosts[i];
+                cl.send_dma_unmap = false;
+                cl.await_dma_unmap = true;
+                b[0] = MEI_HBM_CLIENT_DMA_UNMAP_REQ_CMD;
+                b[2] = cl.dma.as_ref().map_or(0, |d| d.buffer_id());
+                return Some((Some(i), Outbound::Hbm(b, HBM_CLIENT_DMA_UNMAP_LEN)));
+            }
             b[1] = me;
             b[2] = host;
             if link.hosts[i].send_connect {
@@ -2154,39 +2496,85 @@ impl<R: HeciRegs> MeiDevice<R> {
     /// or `-EFAULT` when firmware never answered and the connection
     /// was disconnected (`MEI_FILE_DISCONNECT_REQUIRED`).
     pub fn cl_connect(&self, me_addr: u8) -> Result<MeiClHandle, i32> {
-        let handle = {
+        let handle = self.cl_link(me_addr)?;
+        match self.cl_connect_linked(handle) {
+            Ok(()) => Ok(handle),
+            Err(e) => {
+                let mut link = self.io.lock();
+                if let Some(i) = link.host_index(handle) {
+                    link.set_disconnected(i);
+                    link.unlink(i);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// `mei_cl_link` for the firmware client at `me_addr`: a host client
+    /// in `MEI_FILE_INITIALIZING`, linked but not connected. This is the
+    /// state `mei_cldev_dma_map` maps a client DMA buffer in, before
+    /// `mei_cldev_enable` connects the same host client
+    /// ([`MeiDevice::cl_connect_linked`]). [`MeiDevice::cl_disconnect`]
+    /// unlinks it again. Errors as [`MeiDevice::cl_connect`].
+    pub fn cl_link(&self, me_addr: u8) -> Result<MeiClHandle, i32> {
+        let mut link = self.io.lock();
+        self.service(&mut link);
+        let Some(me) = link.me_client(me_addr) else {
+            return Err(errno::ENOTTY);
+        };
+        if me.props.fixed_address != 0 {
+            return Err(errno::EOPNOTSUPP);
+        }
+        if link.state != MeiDevState::Enabled {
+            return Err(errno::ENODEV);
+        }
+        let Some(id) = (1..=u8::MAX).find(|&id| !link.map_test(id)) else {
+            return Err(errno::EMFILE);
+        };
+        link.next_generation = link.next_generation.wrapping_add(1);
+        let generation = link.next_generation;
+        link.map_set(id, true);
+        link.hosts.push(HostCl::new(id, generation, me_addr));
+        Ok(MeiClHandle {
+            host_addr: id,
+            me_addr,
+            generation,
+        })
+    }
+
+    /// `mei_cldev_enable` on a host client [`MeiDevice::cl_link`] made
+    /// (`mei_cl_connect`). Connecting an already connected client is
+    /// `Ok`. On failure the client stays linked and disconnected.
+    /// Errors as [`MeiDevice::cl_connect`]; `-EBUSY` while a connect or
+    /// disconnect of this host client is in flight.
+    pub fn cl_connect_linked(&self, handle: MeiClHandle) -> Result<(), i32> {
+        {
             let mut link = self.io.lock();
             self.service(&mut link);
-            let Some(me) = link.me_client(me_addr) else {
-                return Err(errno::ENOTTY);
-            };
-            if me.props.fixed_address != 0 {
-                return Err(errno::EOPNOTSUPP);
-            }
             if link.state != MeiDevState::Enabled {
                 return Err(errno::ENODEV);
             }
-            let Some(id) = (1..=u8::MAX).find(|&id| !link.map_test(id)) else {
-                return Err(errno::EMFILE);
+            let Some(i) = link.host_index(handle) else {
+                return Err(errno::ENODEV);
             };
-            link.next_generation = link.next_generation.wrapping_add(1);
-            let generation = link.next_generation;
-            link.map_set(id, true);
-            let mut cl = HostCl::new(id, generation, me_addr);
+            if link.me_client(handle.me_addr).is_none() {
+                return Err(errno::ENOTTY);
+            }
+            match link.hosts[i].state {
+                ClState::Connected => return Ok(()),
+                ClState::Initializing | ClState::Disconnected => {}
+                _ => return Err(errno::EBUSY),
+            }
             // mei_cl_set_connecting
+            let cl = &mut link.hosts[i];
             cl.state = ClState::Connecting;
+            cl.status = 0;
             cl.send_connect = true;
-            link.hosts.push(cl);
-            if let Some(me) = link.me_client_mut(me_addr) {
+            if let Some(me) = link.me_client_mut(handle.me_addr) {
                 me.connect_count = me.connect_count.saturating_add(1);
             }
             self.service(&mut link);
-            MeiClHandle {
-                host_addr: id,
-                me_addr,
-                generation,
-            }
-        };
+        }
 
         let answered = self.wait_link(self.timeouts.connect_ms, |link| {
             link.host_index(handle).is_none_or(|i| {
@@ -2209,7 +2597,7 @@ impl<R: HeciRegs> MeiDevice<R> {
             link.hosts[i].state = ClState::DisconnectRequired;
         }
         if link.hosts[i].state == ClState::Connected {
-            return Ok(handle);
+            return Ok(());
         }
         let ret = if link.hosts[i].state == ClState::DisconnectRequired {
             link.hosts[i].flush_ctrl();
@@ -2225,7 +2613,6 @@ impl<R: HeciRegs> MeiDevice<R> {
         };
         if let Some(i) = link.host_index(handle) {
             link.set_disconnected(i);
-            link.unlink(i);
         }
         Err(ret)
     }
@@ -2284,20 +2671,251 @@ impl<R: HeciRegs> MeiDevice<R> {
             // don't bother with disconnection".
             if link.hosts[i].state != ClState::Connected || link.state != MeiDevState::Enabled {
                 link.set_disconnected(i);
-                link.unlink(i);
+                // "Flush queues and remove any pending read unless we
+                // have mapped DMA": a mapped client stays linked for
+                // `mei_cldev_dma_unmap`.
+                if !link.hosts[i].dma_mapped {
+                    link.unlink(i);
+                }
                 return Ok(());
             }
         }
         let ret = self.disconnect_inner(handle);
         let mut link = self.io.lock();
         if let Some(i) = link.host_index(handle) {
-            // mei_cl_flush_queues + mei_cl_unlink
-            link.hosts[i].rd_pending = None;
-            link.hosts[i].rd_completed = None;
             link.set_disconnected(i);
-            link.unlink(i);
+            if !link.hosts[i].dma_mapped {
+                // mei_cl_flush_queues + mei_cl_unlink
+                link.hosts[i].rd_pending = None;
+                link.hosts[i].rd_completed = None;
+                link.unlink(i);
+            }
         }
         ret
+    }
+
+    /// `mei_cldev_dma_map` (`mei_cl_dma_alloc_and_map`) on a host client
+    /// [`MeiDevice::cl_link`] made and has not connected: allocate a
+    /// coherent buffer of `size` bytes, hand firmware its bus address
+    /// under `buffer_id`, and wait (the connect budget) for the answer.
+    /// Returns the shared buffer, zeroed.
+    ///
+    /// Errors: `-EINVAL` a zero id or size, or a size that is not a whole
+    /// number of [`MEI_FW_PAGE_SIZE`] pages; `-EOPNOTSUPP` firmware did not
+    /// grant client DMA; `-ENODEV` the link is down or the handle is
+    /// stale; `-EPROTO` the client is connected or already mapped, or
+    /// another host client holds `buffer_id`; `-ENOMEM`; `-EFAULT`
+    /// firmware refused the map or never answered. On failure the
+    /// buffer is freed and the client stays linked (`mei_cldev_dma_map`'s
+    /// unlink is the caller's [`MeiDevice::cl_disconnect`]).
+    pub fn cl_dma_map(
+        &self,
+        handle: MeiClHandle,
+        buffer_id: u8,
+        size: usize,
+    ) -> Result<Arc<MeiDmaBuffer>, i32> {
+        if buffer_id == 0 || size == 0 || size % MEI_FW_PAGE_SIZE != 0 {
+            return Err(errno::EINVAL);
+        }
+        {
+            let mut link = self.io.lock();
+            self.service(&mut link);
+            if !self.client_dma {
+                return Err(errno::EOPNOTSUPP);
+            }
+            let Some(i) = link.host_index(handle) else {
+                return Err(errno::ENODEV);
+            };
+            let cl = &link.hosts[i];
+            if cl.state == ClState::Connected || cl.dma_mapped || cl.dma.is_some() {
+                return Err(errno::EPROTO);
+            }
+            // mei_cl_dma_map_find
+            if link
+                .hosts
+                .iter()
+                .any(|c| c.dma.as_ref().is_some_and(|d| d.buffer_id() == buffer_id))
+            {
+                return Err(errno::EPROTO);
+            }
+            if link.state != MeiDevState::Enabled {
+                return Err(errno::ENODEV);
+            }
+        }
+        // mei_cl_dma_alloc: allocated outside the link lock.
+        let buffer = Arc::new(MeiDmaBuffer::alloc(buffer_id, size)?);
+        {
+            let mut link = self.io.lock();
+            let Some(i) = link.host_index(handle) else {
+                return Err(errno::ENODEV);
+            };
+            let cl = &mut link.hosts[i];
+            cl.dma = Some(buffer.clone());
+            cl.status = 0;
+            cl.send_dma_map = true;
+            self.service(&mut link);
+        }
+        self.wait_link(self.timeouts.connect_ms, |link| {
+            link.state != MeiDevState::Enabled
+                || link.host_index(handle).is_none_or(|i| {
+                    let cl = &link.hosts[i];
+                    cl.dma_mapped || cl.status != 0
+                })
+        });
+        let mut link = self.io.lock();
+        let Some(i) = link.host_index(handle) else {
+            return Err(errno::ENODEV);
+        };
+        let cl = &mut link.hosts[i];
+        if !cl.dma_mapped && cl.status == 0 {
+            cl.status = errno::EFAULT;
+        }
+        if cl.dma_mapped {
+            cl.status = 0;
+            return Ok(buffer);
+        }
+        let ret = cl.status;
+        cl.send_dma_map = false;
+        cl.await_dma_map = false;
+        cl.dma = None;
+        Err(ret)
+    }
+
+    /// `mei_cldev_dma_unmap` (`mei_cl_dma_unmap`, then
+    /// `mei_cl_flush_queues` + `mei_cl_unlink`): withdraw the buffer from
+    /// firmware and unlink the host client, which must not be connected.
+    ///
+    /// Errors: `-EOPNOTSUPP` no client DMA; `-ENODEV` stale handle or the
+    /// link is down; `-EPROTO` connected or not mapped; `-EFAULT`
+    /// firmware refused or never answered. The client is unlinked either
+    /// way. A buffer firmware may still be writing (any failure after the
+    /// map) is never returned to the allocator: Linux keeps such a
+    /// buffer as a device-managed allocation until the device goes away.
+    pub fn cl_dma_unmap(&self, handle: MeiClHandle) -> Result<(), i32> {
+        {
+            let mut link = self.io.lock();
+            self.service(&mut link);
+            if !self.client_dma {
+                return Err(errno::EOPNOTSUPP);
+            }
+            let Some(i) = link.host_index(handle) else {
+                return Err(errno::ENODEV);
+            };
+            let cl = &link.hosts[i];
+            if cl.state == ClState::Connected {
+                return Err(errno::EPROTO);
+            }
+            if !cl.dma_mapped {
+                link.unlink(i);
+                return Err(errno::EPROTO);
+            }
+            if link.state != MeiDevState::Enabled {
+                let cl = &mut link.hosts[i];
+                core::mem::forget(cl.dma.take());
+                link.unlink(i);
+                return Err(errno::ENODEV);
+            }
+            let cl = &mut link.hosts[i];
+            cl.status = 0;
+            cl.send_dma_unmap = true;
+            self.service(&mut link);
+        }
+        self.wait_link(self.timeouts.connect_ms, |link| {
+            link.state != MeiDevState::Enabled
+                || link.host_index(handle).is_none_or(|i| {
+                    let cl = &link.hosts[i];
+                    !cl.dma_mapped || cl.status != 0
+                })
+        });
+        let mut link = self.io.lock();
+        let Some(i) = link.host_index(handle) else {
+            return Err(errno::ENODEV);
+        };
+        let cl = &mut link.hosts[i];
+        if cl.dma_mapped && cl.status == 0 {
+            cl.status = errno::EFAULT;
+        }
+        let ret = if cl.dma_mapped { cl.status } else { 0 };
+        if ret == 0 {
+            // mei_cl_dma_free
+            cl.dma = None;
+        } else {
+            core::mem::forget(cl.dma.take());
+        }
+        cl.dma_mapped = false;
+        link.unlink(i);
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(ret)
+        }
+    }
+
+    // ── Interrupts and async waits ──────────────────────────────────
+
+    /// The HECI interrupt (`mei_me_irq_quick_handler` with
+    /// `mei_me_intr_clear`): acknowledge `H_IS` / `H_D0I3C_IS`
+    /// (write-1-to-clear, `H_CSR` written back as read, as Linux does) and
+    /// raise the event every [`MeiDevice::wait_event`] waits on. The
+    /// work itself — `mei_me_irq_thread_handler`'s drain and dispatch —
+    /// runs in the waiter's task through the service step. The vector is
+    /// this device's own MSI, so the interrupt is always claimed.
+    pub fn note_irq(&self) {
+        let hcsr = self.regs.read32(REG_H_CSR);
+        if hcsr != u32::MAX && hcsr & H_CSR_IS_MASK != 0 {
+            self.regs.write32(REG_H_CSR, hcsr);
+        }
+        self.events.set(EVENT_IRQ, 0);
+    }
+
+    /// `mei_me_intr_enable`: set `H_IE` and `H_D0I3C_IE` (status bits
+    /// masked so pending interrupts stay pending) once an MSI vector
+    /// delivers [`MeiDevice::note_irq`].
+    pub fn enable_interrupts(&self) {
+        let _g = self.io.lock();
+        let hcsr = self.regs.read32(REG_H_CSR);
+        if hcsr == u32::MAX {
+            return;
+        }
+        self.regs
+            .write32(REG_H_CSR, (hcsr | H_CSR_IE_MASK) & !H_CSR_IS_MASK);
+        compiler_fence(Ordering::SeqCst);
+        self.irq_routed.store(true, Ordering::Release);
+    }
+
+    /// `true` once [`MeiDevice::enable_interrupts`] ran: waits end on the
+    /// interrupt instead of the polling cadence.
+    pub fn interrupts_enabled(&self) -> bool {
+        self.irq_routed.load(Ordering::Acquire)
+    }
+
+    /// Wait until the HECI interrupt fires or `timeout_ms` passes;
+    /// `true` for the interrupt. Callers then service the link (any
+    /// client call does) — this is the event half of Linux's threaded
+    /// interrupt handler, and of `mei_me_polling_thread` without a
+    /// vector. Lost-wake-free: an interrupt between two waits is seen by
+    /// the next one.
+    pub async fn wait_event(&self, timeout_ms: u64) -> bool {
+        let id = NEXT_EVENT_WAITER.fetch_add(1, Ordering::Relaxed);
+        let _disarm = EventDisarm {
+            events: &self.events,
+            id,
+        };
+        let mut sleep = core::pin::pin!(narf_time::sleep_ms(timeout_ms));
+        let fired = core::future::poll_fn(|cx: &mut Context<'_>| {
+            if self.events.arm(id, EVENT_IRQ, cx.waker()).is_ready() {
+                return Poll::Ready(true);
+            }
+            if Future::poll(sleep.as_mut(), cx).is_ready() {
+                return Poll::Ready(false);
+            }
+            Poll::Pending
+        })
+        .await;
+        if fired {
+            self.events.set(0, EVENT_IRQ);
+        }
+        fired
     }
 
     /// `mei_cldev_enabled`.
@@ -2411,6 +3029,59 @@ impl<R: HeciRegs> MeiDevice<R> {
     /// read buffer, `-ETIME` nothing within [`MeiTimeouts::cl_io_ms`]
     /// (NARF bound; the credit stays outstanding, as in Linux).
     pub fn cl_recv(&self, handle: MeiClHandle, buffer: &mut [u8]) -> Result<usize, i32> {
+        if let Some(n) = self.recv_start(handle, buffer)? {
+            return Ok(n);
+        }
+        let arrived = self.wait_link(self.timeouts.cl_io_ms, |link| {
+            link.host_index(handle).is_none_or(|i| {
+                let cl = &link.hosts[i];
+                cl.rd_completed.is_some() || cl.state != ClState::Connected
+            })
+        });
+        if !arrived {
+            return Err(errno::ETIME);
+        }
+        let mut link = self.io.lock();
+        let Some(i) = link.host_index(handle) else {
+            return Err(errno::ENODEV);
+        };
+        if link.hosts[i].state != ClState::Connected {
+            return Err(errno::ENODEV);
+        }
+        match link.hosts[i].rd_completed.take() {
+            Some(cb) => Self::copy_read(cb, buffer),
+            None => Ok(0),
+        }
+    }
+
+    /// `mei_cldev_recv_nonblock` (`__mei_cl_recv` with
+    /// `MEI_CL_IO_RX_NONBLOCK`): the next completed message, or `-EAGAIN`
+    /// with a read (one flow-control credit) left outstanding. The
+    /// async receivers of a client driver call this after each
+    /// [`MeiDevice::wait_event`]. Errors otherwise as
+    /// [`MeiDevice::cl_recv`].
+    pub fn cl_recv_nonblock(&self, handle: MeiClHandle, buffer: &mut [u8]) -> Result<usize, i32> {
+        if let Some(n) = self.recv_start(handle, buffer)? {
+            return Ok(n);
+        }
+        let mut link = self.io.lock();
+        self.service(&mut link);
+        let Some(i) = link.host_index(handle) else {
+            return Err(errno::ENODEV);
+        };
+        if let Some(cb) = link.hosts[i].rd_completed.take() {
+            return Self::copy_read(cb, buffer);
+        }
+        if link.state != MeiDevState::Enabled || link.hosts[i].state != ClState::Connected {
+            return Err(errno::ENODEV);
+        }
+        Err(errno::EAGAIN)
+    }
+
+    /// The common head of `__mei_cl_recv`: a completed read, if one is
+    /// waiting, else `mei_cl_read_start` (grant one credit unless a read
+    /// is outstanding).
+    fn recv_start(&self, handle: MeiClHandle, buffer: &mut [u8]) -> Result<Option<usize>, i32> {
         {
             let mut link = self.io.lock();
             self.service(&mut link);
@@ -2421,7 +3092,7 @@ impl<R: HeciRegs> MeiDevice<R> {
                 return Err(errno::ENODEV);
             };
             if let Some(cb) = link.hosts[i].rd_completed.take() {
-                return Self::copy_read(cb, buffer);
+                return Self::copy_read(cb, buffer).map(Some);
             }
             // mei_cl_read_start
             if link.hosts[i].state != ClState::Connected {
@@ -2451,26 +3122,7 @@ impl<R: HeciRegs> MeiDevice<R> {
             }
             self.service(&mut link);
         }
-        let arrived = self.wait_link(self.timeouts.cl_io_ms, |link| {
-            link.host_index(handle).is_none_or(|i| {
-                let cl = &link.hosts[i];
-                cl.rd_completed.is_some() || cl.state != ClState::Connected
-            })
-        });
-        if !arrived {
-            return Err(errno::ETIME);
-        }
-        let mut link = self.io.lock();
-        let Some(i) = link.host_index(handle) else {
-            return Err(errno::ENODEV);
-        };
-        if link.hosts[i].state != ClState::Connected {
-            return Err(errno::ENODEV);
-        }
-        match link.hosts[i].rd_completed.take() {
-            Some(cb) => Self::copy_read(cb, buffer),
-            None => Ok(0),
-        }
+        Ok(None)
     }
 
     fn copy_read(cb: ReadCb, buffer: &mut [u8]) -> Result<usize, i32> {
@@ -2489,6 +3141,7 @@ impl<R: HeciRegs> MeiDevice<R> {
     pub fn power_down(&self) {
         let mut link = self.io.lock();
         link.teardown(MeiDevState::PowerDown);
+        self.irq_routed.store(false, Ordering::Release);
         let hcsr = self.regs.read32(REG_H_CSR);
         if hcsr == u32::MAX {
             return;
@@ -2556,6 +3209,50 @@ fn read_cfg32(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, offset: u16) -
 // ── Driver-match registration ───────────────────────────────────────
 
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<MeiDevice>>> = IrqSafeSpinLock::new(None);
+/// The MSI vector the HECI interrupt arrives on; 0 until one is routed.
+static IRQ_VECTOR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The vector's handler: [`MeiDevice::note_irq`] on the current device
+/// (resume swaps the device, not the vector).
+fn irq_handler(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    if let Some(dev) = CONTROLLER.lock().as_ref() {
+        dev.note_irq();
+    }
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
+/// `mei_me_probe`'s `pci_alloc_irq_vectors(pdev, 1, 1,
+/// PCI_IRQ_ALL_TYPES)`, MSI only: allocate (once) a vector for
+/// [`irq_handler`] and program the function's MSI capability with it.
+/// `false` leaves the device polled (`mei_me_hw_use_polling`'s path).
+/// INTx is not used: probe disables it.
+fn route_msi(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> bool {
+    use narf_interrupts::{dispatch, vector};
+    let mut v = IRQ_VECTOR.load(Ordering::Acquire);
+    if v == 0 {
+        let Ok(new) = vector::alloc() else {
+            return false;
+        };
+        dispatch::install_handler_named(new, "mei-me", 0, irq_handler);
+        IRQ_VECTOR.store(new, Ordering::Release);
+        v = new;
+    }
+    // SAFETY: interrupt controller bring-up precedes PCI probing.
+    let target = unsafe { narf_interrupts::current_cpu_target_id() };
+    let Ok(mut msi) = narf_bus::msi::enable_msi(cap, device, 1) else {
+        return false;
+    };
+    // SAFETY: the probe owns this function's config space; the handler
+    // is installed before delivery is enabled.
+    unsafe { narf_bus::msi::program_msi(&mut msi, target, v) }.is_ok()
+        // SAFETY: as above.
+        && unsafe { narf_bus::msi::enable(&msi) }.is_ok()
+}
+
+/// The PCI function the interface was probed on, for MSI re-programming
+/// after resume.
+static PROBED: IrqSafeSpinLock<Option<(BusDevice, Cap<BusDeviceCap, Write>)>> =
+    IrqSafeSpinLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -2644,8 +3341,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
     let dev = Arc::new(dev);
     *CONTROLLER.lock() = Some(dev.clone());
+    if route_msi(&device, &cap) {
+        dev.enable_interrupts();
+    }
+    *PROBED.lock() = Some((device, cap));
     crate::mei_gsc_proxy::bind(&dev);
     crate::mei_hdcp::bind(&dev);
+    crate::mei_bus::rescan(&dev);
     narf_power::device_pm::register_device_pm("mei-me", pm_suspend, pm_resume);
     Ok(())
 }
@@ -2656,6 +3358,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     let dev = CONTROLLER.lock().clone();
     if let Some(dev) = dev {
+        // mei_stop: the client devices go first, while the link is up.
+        crate::mei_bus::remove_all();
         dev.power_down();
         crate::mei_gsc_proxy::unbind();
         crate::mei_hdcp::unbind();
@@ -2674,8 +3378,15 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
         Ok(dev) => {
             let dev = Arc::new(dev);
             *CONTROLLER.lock() = Some(dev.clone());
+            let probed = *PROBED.lock();
+            if let Some((device, cap)) = probed {
+                if IRQ_VECTOR.load(Ordering::Acquire) != 0 && route_msi(&device, &cap) {
+                    dev.enable_interrupts();
+                }
+            }
             crate::mei_gsc_proxy::bind(&dev);
             crate::mei_hdcp::bind(&dev);
+            crate::mei_bus::rescan(&dev);
             Ok(())
         }
         Err(e) => {

@@ -60,6 +60,7 @@ impl Fixture {
                     privacy: false,
                     capabilities: 1,
                     information_elements: vec![0, 3, b'n', b'e', b't', 1, 1, 0x82, 3, 1, 1],
+                    beacon_rate: None,
                 }],
                 scan,
                 channel,

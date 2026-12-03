@@ -5,6 +5,8 @@
 //! `iwl_mvm_wowlan_config`, `iwl_mvm_wowlan_config_rsc_tsc`,
 //! `iwl_mvm_send_patterns`, `iwl_mvm_wait_d3_notif`,
 //! `iwl_mvm_parse_wowlan_info_notif_v1`, `iwl_mvm_query_wakeup_reasons`),
+//! `iwl_mvm_wowlan_config_key_params` (KEK/KCK material),
+//! `iwl_mvm_setup_connection_keep` (firmware GTK rekeys),
 //! `mvm/offloading.c::iwl_mvm_send_proto_offload`, `fw/api/d3.h` and
 //! `fw/api/offload.h`. Only the exact command/notification versions that the
 //! installed 22000/API77 images advertise are admitted; every other version
@@ -27,6 +29,8 @@ pub(super) const PROT_OFFLOAD_CONFIG_CMD: u8 = 0xd4;
 pub(super) const WOWLAN_PATTERNS: u8 = 0xe0;
 pub(super) const WOWLAN_CONFIGURATION: u8 = 0xe1;
 pub(super) const WOWLAN_TSC_RSC_PARAM: u8 = 0xe2;
+pub(super) const WOWLAN_KEK_KCK_MATERIAL: u8 = 0xe4;
+pub(super) const SCAN_OFFLOAD_UPDATE_PROFILES_CMD: u8 = 0x6e;
 pub(super) const D0I3_END_CMD: u8 = 0xed;
 /// `PROT_OFFLOAD_GROUP` notifications (`fw/api/offload.h`).
 pub(super) const PROT_OFFLOAD_GROUP: u8 = 0xb;
@@ -52,6 +56,7 @@ pub(super) mod filter {
     pub const PATTERN_MATCH: u32 = 1 << 1;
     pub const BEACON_MISS: u32 = 1 << 2;
     pub const LINK_CHANGE: u32 = 1 << 3;
+    pub const GTK_REKEY_FAIL: u32 = 1 << 4;
 }
 /// `enum iwl_wowlan_flags`.
 mod flags {
@@ -87,6 +92,14 @@ pub(super) struct D3Api {
     /// `IWL_UCODE_TLV_CAPA_OFFLOAD_BTM_SUPPORT`: Linux sets
     /// `IWL_D3_PROTO_OFFLOAD_BTM` whenever firmware advertises it.
     pub btm: bool,
+    /// WOWLAN_KEK_KCK_MATERIAL v4 (`iwl_wowlan_kek_kck_material_cmd_v4`):
+    /// GTK rekey offload. Linux also sends v2/v3; NARF admits only the
+    /// version every installed API77 image advertises. Version >= 3 is
+    /// Linux's `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK` condition.
+    pub rekey: bool,
+    /// `iwl_umac_scan_get_max_profiles`: 8 with SCAN_OFFLOAD_UPDATE_PROFILES
+    /// v3+, else 11; also `wowlan.max_nd_match_sets` (net-detect).
+    pub nd_profiles: u8,
 }
 
 impl D3Api {
@@ -139,27 +152,36 @@ impl D3Api {
         }
         Ok(Self {
             btm: api.has_capability(CAPA_OFFLOAD_BTM_SUPPORT),
+            rekey: exact(WOWLAN_KEK_KCK_MATERIAL, 4),
+            nd_profiles: match api.command_version(0, SCAN_OFFLOAD_UPDATE_PROFILES_CMD) {
+                Some(version) if version != 99 && version >= 3 => 8,
+                _ => 11,
+            },
         })
     }
 }
 
 /// `mvm/mac80211.c::iwl_mvm_mac_setup_register` limits, narrowed to the
-/// triggers whose complete NARF path exists: disconnect, magic packet and
-/// bitmask patterns. Linux's `max_pkt_offset` stays zero. GTK rekey offload
-/// (`WOWLAN_KEK_KCK_MATERIAL`), EAP/4-way/RF-kill triggers and NET_DETECT are
-/// not advertised.
-pub(super) const fn support() -> WowlanSupport {
+/// triggers whose complete NARF path exists: disconnect, magic packet,
+/// bitmask patterns and, with KEK/KCK v4, GTK rekey offload
+/// (`WIPHY_WOWLAN_SUPPORTS_GTK_REKEY`) and its failure trigger. Linux's
+/// `max_pkt_offset` stays zero. Net-detect advertises
+/// `max_nd_match_sets = iwl_umac_scan_get_max_profiles` and
+/// `NL80211_FEATURE_ND_RANDOM_MAC_ADDR` (set unconditionally by mvm). The
+/// EAP-identity, 4-way and RF-kill triggers have no field in the shared
+/// WoWLAN contract and stay unadvertised.
+pub(super) const fn support(api: &D3Api) -> WowlanSupport {
     WowlanSupport {
         disconnect: true,
         magic_packet: true,
-        gtk_rekey: false,
-        gtk_rekey_failure: false,
+        gtk_rekey: api.rekey,
+        gtk_rekey_failure: api.rekey,
         max_patterns: MAX_PATTERNS as u8,
         min_pattern_len: MIN_PATTERN_LEN as u8,
         max_pattern_len: MAX_PATTERN_LEN as u16,
         max_packet_offset: 0,
-        net_detect_max_match_sets: 0,
-        net_detect_random_mac: false,
+        net_detect_max_match_sets: api.nd_profiles,
+        net_detect_random_mac: true,
     }
 }
 
@@ -175,15 +197,82 @@ pub(super) struct Pattern {
 pub(super) struct Wake {
     pub disconnect: bool,
     pub magic_packet: bool,
+    pub gtk_rekey_failure: bool,
     pub patterns: Vec<Pattern>,
+    /// An external supplicant's `set_rekey_data` material for the current
+    /// BSS; the in-driver supplicant supplies its own PTK instead.
+    pub rekey: Option<alloc::boxed::Box<RekeyMaterial>>,
+    /// The interface addresses for ARP/NS offload at suspend time.
+    pub addresses: HostAddresses,
+    /// `wowlan->nd_config`, used only when no AP station exists.
+    pub net_detect: Option<alloc::boxed::Box<narf_wireless::NetDetectConfig>>,
+}
+
+/// The addresses mac80211 hands mvm for protocol offload:
+/// `vif->cfg.arp_addr_list` (the netdev's IPv4 addresses, `ieee80211_ifa_changed`)
+/// and `iwl_mvm_ipv6_addr_change` (the inet6 device's addresses with their
+/// `IFA_F_TENTATIVE` bit, at most `IWL_PROTO_OFFLOAD_NUM_IPV6_ADDRS_MAX`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct HostAddresses {
+    /// `arp_addr_list[0]`, network byte order.
+    pub ipv4: Option<[u8; 4]>,
+    /// Address and tentative (DAD not complete, or failed).
+    pub ipv6: Vec<([u8; 16], bool)>,
+}
+
+impl HostAddresses {
+    /// The current narf_net addresses of `name`: the primary IPv4 address
+    /// (the interface record, else the first `ifaddr` entry), then its IPv6
+    /// registry in order. A DAD-failed (`Invalid`) address is tentative, as
+    /// Linux keeps `IFA_F_TENTATIVE | IFA_F_DADFAILED` set.
+    #[cfg(feature = "builtin")]
+    pub(super) fn of_interface(name: &str) -> Self {
+        let primary = narf_net::iface::lookup(name)
+            .map(|entry| entry.ipv4)
+            .filter(|ip| *ip != [0; 4]);
+        let ipv4 =
+            primary.or_else(|| narf_net::ifaddr::iface_primary_addr(name).map(|addr| addr.addr.0));
+        let ipv6 = narf_net::ipv6::addrs::list_iface(name)
+            .into_iter()
+            .take(PROTO_OFFLOAD_IPV6_MAX)
+            .map(|addr| {
+                use narf_net::ipv6::addrs::AddrState;
+                let tentative = matches!(addr.state, AddrState::Tentative | AddrState::Invalid);
+                (addr.addr, tentative)
+            })
+            .collect();
+        Self { ipv4, ipv6 }
+    }
+}
+
+/// `IWL_PROTO_OFFLOAD_NUM_IPV6_ADDRS_MAX` (= `_V3L`) and `_NUM_NS_CONFIG_V3L`.
+const PROTO_OFFLOAD_IPV6_MAX: usize = 12;
+const PROTO_OFFLOAD_NS_CONFIGS: usize = 4;
+/// `enum iwl_proto_offloads`.
+mod proto {
+    pub const OFFLOAD_ARP: u32 = 1 << 0;
+    pub const OFFLOAD_NS: u32 = 1 << 1;
+    pub const IPV4_VALID: u32 = 1 << 2;
+    pub const IPV6_VALID: u32 = 1 << 3;
+    pub const OFFLOAD_BTM: u32 = 1 << 4;
 }
 
 impl Wake {
     /// Re-validate a shared configuration against [`support`]; nl80211
     /// already applied the same limits, but the driver never trusts them.
-    pub(super) fn from_config(config: &WowlanConfig) -> Result<Self, &'static str> {
-        if config.gtk_rekey_failure || config.net_detect.is_some() {
+    pub(super) fn from_config(config: &WowlanConfig, api: &D3Api) -> Result<Self, &'static str> {
+        if config.gtk_rekey_failure && !api.rekey {
             return Err("MVM WoWLAN trigger not advertised");
+        }
+        if let Some(detect) = &config.net_detect {
+            // No net-detect profiles: `WIPHY_WOWLAN_NET_DETECT` unset.
+            if api.nd_profiles == 0
+                || detect.matches.len() > usize::from(api.nd_profiles)
+                || detect.plans.is_empty()
+                || detect.plans.len() > 2
+            {
+                return Err("MVM WoWLAN net-detect outside firmware limits");
+            }
         }
         if config.patterns.len() > MAX_PATTERNS {
             return Err("MVM WoWLAN pattern count exceeds firmware limit");
@@ -202,13 +291,22 @@ impl Wake {
                 bytes: pattern.pattern.clone(),
             });
         }
-        if !config.disconnect && !config.magic_packet && patterns.is_empty() {
+        if !config.disconnect
+            && !config.magic_packet
+            && !config.gtk_rekey_failure
+            && config.net_detect.is_none()
+            && patterns.is_empty()
+        {
             return Err("MVM WoWLAN configuration has no trigger");
         }
         Ok(Self {
             disconnect: config.disconnect,
             magic_packet: config.magic_packet,
+            gtk_rekey_failure: config.gtk_rekey_failure,
             patterns,
+            rekey: None,
+            addresses: HostAddresses::default(),
+            net_detect: config.net_detect.clone().map(alloc::boxed::Box::new),
         })
     }
 
@@ -220,6 +318,9 @@ impl Wake {
         }
         if self.magic_packet {
             value |= filter::MAGIC_PACKET;
+        }
+        if self.gtk_rekey_failure {
+            value |= filter::GTK_REKEY_FAIL;
         }
         if !self.patterns.is_empty() {
             value |= filter::PATTERN_MATCH;
@@ -324,16 +425,158 @@ pub(super) fn rsc_tsc_v5(
     Ok(Some(bytes))
 }
 
-/// `struct iwl_proto_offload_cmd_v4` (PROT_OFFLOAD_CONFIG_CMD_DB_S_VER_4):
-/// sta_id, common (20), num_valid_ipv6_addrs, 12 target addresses (20
-/// each) and 4 NS configurations (40 each). NARF publishes no ARP/IPv6
-/// address list to the driver, so like Linux with `arp_addr_cnt == 0` and no
-/// IPv6 targets only the BTM bit can be enabled.
-pub(super) fn proto_offload_v4(sta_id: u8, api: &D3Api) -> Vec<u8> {
-    let mut bytes = alloc::vec![0; 4 + 20 + 4 + 12 * 20 + 4 * 40];
+/// `iwl_mvm_send_proto_offload(disable_offloading = false, offload_ns =
+/// true)` with `struct iwl_proto_offload_cmd_v4`
+/// (PROT_OFFLOAD_CONFIG_CMD_DB_S_VER_4, the NEW_NSOFFL_LARGE layout): sta_id,
+/// common {enabled, remote_ipv4, host_ipv4 (BE), arp_mac, reserved},
+/// num_valid_ipv6_addrs, 12 `iwl_targ_addr` {addr, config_num} and 4
+/// `iwl_ns_config` {source, dest (solicited-node), target_mac, reserved}.
+/// Tentative addresses are skipped (RFC 4862) but, exactly as Linux, keep
+/// their target slot index; addresses sharing a solicited-node group share
+/// one NS configuration.
+pub(super) fn proto_offload_v4(
+    sta_id: u8,
+    api: &D3Api,
+    mac: [u8; 6],
+    addresses: &HostAddresses,
+) -> Vec<u8> {
+    const TARGETS: usize = 28;
+    const NS: usize = TARGETS + PROTO_OFFLOAD_IPV6_MAX * 20;
+    let mut bytes = alloc::vec![0; NS + PROTO_OFFLOAD_NS_CONFIGS * 40];
     put32(&mut bytes, 0, u32::from(sta_id));
-    // IWL_D3_PROTO_OFFLOAD_BTM
-    put32(&mut bytes, 4, if api.btm { 1 << 4 } else { 0 });
+    let mut enabled = 0;
+    let (mut index, mut configs, mut skipped) = (0, 0, 0);
+    while index < addresses.ipv6.len()
+        && index < PROTO_OFFLOAD_IPV6_MAX
+        && configs < PROTO_OFFLOAD_NS_CONFIGS
+    {
+        let (address, tentative) = addresses.ipv6[index];
+        if tentative {
+            skipped += 1;
+            index += 1;
+            continue;
+        }
+        // addrconf_addr_solict_mult: ff02::1:ffXX:XXXX.
+        let mut solicited = [0; 16];
+        solicited[..2].copy_from_slice(&[0xff, 0x02]);
+        solicited[11..13].copy_from_slice(&[0x01, 0xff]);
+        solicited[13..].copy_from_slice(&address[13..]);
+        let config = (0..configs)
+            .find(|&j| bytes[NS + j * 40 + 16..NS + j * 40 + 32] == solicited)
+            .unwrap_or(configs);
+        if config == configs {
+            configs += 1;
+        }
+        let target = TARGETS + index * 20;
+        bytes[target..target + 16].copy_from_slice(&address);
+        put32(&mut bytes, target + 16, config as u32);
+        let ns = NS + config * 40;
+        bytes[ns + 16..ns + 32].copy_from_slice(&solicited);
+        bytes[ns + 32..ns + 38].copy_from_slice(&mac);
+        index += 1;
+    }
+    if addresses.ipv6.len() > skipped {
+        enabled |= proto::IPV6_VALID | proto::OFFLOAD_NS;
+    }
+    put32(&mut bytes, 24, (index - skipped) as u32);
+    if let Some(ipv4) = addresses.ipv4 {
+        enabled |= proto::OFFLOAD_ARP | proto::IPV4_VALID;
+        bytes[12..16].copy_from_slice(&ipv4);
+        bytes[16..22].copy_from_slice(&mac);
+    }
+    if api.btm {
+        enabled |= proto::OFFLOAD_BTM;
+    }
+    put32(&mut bytes, 4, enabled);
+    bytes
+}
+
+/// `mvmvif->rekey_data` (`iwl_mvm_set_rekey_data`) plus the installed key
+/// ciphers `iwl_mvm_wowlan_gtk_type_iter` reports: everything
+/// WOWLAN_KEK_KCK_MATERIAL carries. Never printed; zeroized on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RekeyMaterial {
+    kck: Zeroizing<[u8; 32]>,
+    kck_len: u8,
+    kek: Zeroizing<[u8; 32]>,
+    kek_len: u8,
+    /// Last accepted EAPOL-Key replay counter (host order; firmware LE64).
+    pub replay: u64,
+    /// `data->akm & 0xff` (AKM suite type, 0 when unknown).
+    pub akm: u8,
+    /// `STA_KEY_FLG_*` cipher of the installed GTK, IGTK (0: none).
+    pub gtk_cipher: u32,
+    pub igtk_cipher: u32,
+}
+
+impl core::fmt::Debug for RekeyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RekeyMaterial")
+            .field("kck_len", &self.kck_len)
+            .field("kek_len", &self.kek_len)
+            .field("akm", &self.akm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RekeyMaterial {
+    /// KEK 16/32 and KCK 16/24/32 octets (`IWL_K{C,E}K_MAX_SIZE` = 32).
+    pub(super) fn new(kck: &[u8], kek: &[u8], replay: u64, akm: u8) -> Option<Self> {
+        if !matches!(kck.len(), 16 | 24 | 32) || !matches!(kek.len(), 16 | 32) {
+            return None;
+        }
+        let mut material = Self {
+            kck: Zeroizing::new([0; 32]),
+            kck_len: kck.len() as u8,
+            kek: Zeroizing::new([0; 32]),
+            kek_len: kek.len() as u8,
+            replay,
+            akm,
+            gtk_cipher: 0,
+            igtk_cipher: 0,
+        };
+        material.kck[..kck.len()].copy_from_slice(kck);
+        material.kek[..kek.len()].copy_from_slice(kek);
+        Some(material)
+    }
+    /// An external supplicant's `cfg80211_gtk_rekey_data`: the replay
+    /// counter arrives big-endian (`be64_to_cpup`), the AKM as a suite.
+    pub(super) fn from_nl80211(data: &narf_wireless::GtkRekeyMaterial) -> Option<Self> {
+        Self::new(
+            data.kck(),
+            data.kek(),
+            u64::from_be_bytes(data.replay_counter),
+            data.akm.map_or(0, |akm| akm as u8),
+        )
+    }
+}
+
+/// `STA_KEY_FLG_*` for `iwl_mvm_wowlan_gtk_type_iter`: CCMP and AES-CMAC are
+/// CCM (2), GCMP/GCMP-256 and BIP-GMAC-128/256 GCMP (5); others none.
+pub(super) fn key_type_cipher(suite: u8) -> u32 {
+    use narf_wireless::rsn::*;
+    match suite {
+        CIPHER_CCMP_128 | CIPHER_BIP_CMAC_128 | CIPHER_BIP_CMAC_256 => 2,
+        CIPHER_GCMP_128 | CIPHER_GCMP_256 | CIPHER_BIP_GMAC_128 | CIPHER_BIP_GMAC_256 => 5,
+        CIPHER_TKIP => 3,
+        _ => 0,
+    }
+}
+
+/// `struct iwl_wowlan_kek_kck_material_cmd_v4` (KEK_KCK_MATERIAL_API_S_VER_4,
+/// 96 octets): sta_id, kck[32], kek[32], kck_len, kek_len, replay_ctr (LE64),
+/// akm, gtk_cipher, igtk_cipher, bigtk_cipher (no BIGTK: zero).
+pub(super) fn kek_kck_material_v4(sta_id: u8, material: &RekeyMaterial) -> Zeroizing<[u8; 96]> {
+    let mut bytes = Zeroizing::new([0; 96]);
+    put32(&mut bytes[..], 0, u32::from(sta_id));
+    bytes[4..36].copy_from_slice(&material.kck[..]);
+    bytes[36..68].copy_from_slice(&material.kek[..]);
+    put16(&mut bytes[..], 68, u16::from(material.kck_len));
+    put16(&mut bytes[..], 70, u16::from(material.kek_len));
+    put64(&mut bytes[..], 72, material.replay);
+    put32(&mut bytes[..], 80, u32::from(material.akm));
+    put32(&mut bytes[..], 84, material.gtk_cipher);
+    put32(&mut bytes[..], 88, material.igtk_cipher);
     bytes
 }
 
@@ -381,6 +624,59 @@ pub(super) struct WakeStatus {
     /// GTK RX PN per TID, keyed by AP key index (`mcast_key_id_map`).
     pub gtk_rx: Vec<(u8, [u64; 8])>,
     pub gtks: Vec<ReportedGtk>,
+    /// `iwl_mvm_convert_igtk` of `igtk[0]`.
+    pub igtk: Option<ReportedIgtk>,
+    /// WOWLAN_INFO v5+: the TID firmware transmitted on (`qos_seq[tid]`
+    /// is then the only valid counter); 0 for older versions.
+    pub tid_offloaded_tx: u8,
+    /// A BIGTK with key material was reported (v3+).
+    pub new_bigtk: bool,
+    /// `num_mlo_link_keys` (v5+).
+    pub mlo_keys: u8,
+    /// The `mlo_gtks` entries (mld `iwl_mld_convert_mlo_keys`, at most
+    /// `WOWLAN_MAX_MLO_KEYS`).
+    pub mlo_gtks: Vec<MloGtk>,
+}
+
+/// One `struct iwl_wowlan_mlo_gtk`: a further link's rekeyed group key
+/// (`enum iwl_wowlan_mlo_gtk_flag`: key id, spec link id, key type).
+pub(super) struct MloGtk {
+    pub link_id: u8,
+    /// `enum iwl_wowlan_mlo_gtk_type`: GTK 0, IGTK 1, BIGTK 2.
+    pub kind: u8,
+    pub id: u8,
+    pub key: Zeroizing<[u8; 32]>,
+    /// The little-endian six-octet PN.
+    pub pn: u64,
+}
+
+impl core::fmt::Debug for MloGtk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MloGtk")
+            .field("link_id", &self.link_id)
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The IGTK firmware reports (`struct iwl_multicast_key_data`): key index
+/// 4/5 and the IPN converted from its little-endian six octets.
+pub(super) struct ReportedIgtk {
+    pub id: u16,
+    pub len: u8,
+    pub ipn: u64,
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+impl core::fmt::Debug for ReportedIgtk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReportedIgtk")
+            .field("id", &self.id)
+            .field("len", &self.len)
+            .field("key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// `sizeof(struct iwl_wowlan_info_notif_v1)`.
@@ -425,6 +721,24 @@ pub(super) fn parse_info_v1(bytes: &[u8]) -> Result<WakeStatus, &'static str> {
             key,
         });
     }
+    // igtk[0] (`struct iwl_wowlan_igtk_status_v1`): key[32] ipn[6] len flags.
+    let igtk = &bytes[2 * GTK_STATUS_V3..2 * GTK_STATUS_V3 + 40];
+    if igtk[38] != 0 {
+        if usize::from(igtk[38]) > 32 {
+            return Err("MVM WoWLAN reported IGTK length invalid");
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&igtk[..32]);
+        let mut ipn = [0; 8];
+        ipn[..6].copy_from_slice(&igtk[32..38]);
+        status.igtk = Some(ReportedIgtk {
+            // IWL_WOWLAN_IGTK_BIGTK_IDX_MASK + WOWLAN_IGTK_MIN_INDEX.
+            id: u16::from(igtk[39] & 1) + 4,
+            len: igtk[38],
+            ipn: u64::from_le_bytes(ipn),
+            key,
+        });
+    }
     status.replay_counter = get64(bytes, 568);
     status.pattern_number = get16(bytes, 576);
     for (tid, seq) in status.qos_seq.iter_mut().enumerate() {
@@ -459,11 +773,13 @@ pub(super) fn parse_d3_end(bytes: &[u8]) -> Result<bool, &'static str> {
 }
 
 /// `iwl_mvm_setup_connection_keep`: a disconnection wake ends the session.
-/// NARF does not offload GTK rekeying, so a reported rekey is also a reason
-/// to drop the connection instead of installing unseen material.
-pub(super) fn keeps_connection(status: &WakeStatus) -> bool {
+/// A reported GTK rekey is installed only when this suspend handed firmware
+/// KEK/KCK material (`rekey_offloaded`); otherwise firmware could not have
+/// rekeyed and the report fails closed. A firmware error (Linux
+/// `iwl_mvm_check_rt_status`) also restarts.
+pub(super) fn keeps_connection(status: &WakeStatus, rekey_offloaded: bool) -> bool {
     status.reasons & (reason::MISSED_BEACON | reason::DEAUTH | reason::UCODE_ERROR) == 0
-        && status.gtk_rekeys == 0
+        && (status.gtk_rekeys == 0 || rekey_offloaded)
 }
 
 /// cfg80211 `struct cfg80211_wowlan_wakeup` subset this driver reports
@@ -480,6 +796,9 @@ pub struct WakeReport {
     pub four_way_handshake: bool,
     pub unprotected_deauth_disassoc: bool,
     pub packet: Vec<u8>,
+    /// `cfg80211_wowlan_nd_info`: the matched SSIDs and the frequencies
+    /// each was found on.
+    pub net_detect: Option<Vec<(Vec<u8>, Vec<u32>)>>,
 }
 
 /// `iwl_mvm_report_wakeup_reasons` mapping.
@@ -495,18 +814,93 @@ pub(super) fn report(status: &WakeStatus, packet: Vec<u8>) -> WakeReport {
         non_wireless: false,
         magic_packet: reasons & reason::MAGIC_PACKET != 0,
         pattern_index: (reasons & reason::PATTERN != 0).then_some(status.pattern_number),
-        disconnect: reasons & (reason::MISSED_BEACON | reason::DEAUTH) != 0,
+        disconnect: reasons & (reason::MISSED_BEACON | reason::DEAUTH | reason::GTK_REKEY_FAILURE)
+            != 0,
         gtk_rekey_failure: reasons & reason::GTK_REKEY_FAILURE != 0,
         rfkill_release: reasons & reason::RFKILL_DEASSERTED != 0,
         eap_identity_request: reasons & reason::EAPOL_REQUEST != 0,
         four_way_handshake: reasons & reason::FOUR_WAY_HANDSHAKE != 0,
         unprotected_deauth_disassoc: reasons & reason::UNPROTECTED_DEAUTH != 0,
+        net_detect: None,
         packet: if reasons & reason::HAS_WAKE_PACKET != 0 {
             packet
         } else {
             Vec::new()
         },
     }
+}
+
+/// `struct iwl_scan_offload_match_info` (SCAN_OFFLOAD_MATCH_INFO_NOTIFICATION
+/// v1): the matched-profile bitmap and, per profile, the 56-bit matching
+/// channel bitmap of `struct iwl_scan_offload_profile_match` (v2, 18 octets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MatchInfo {
+    pub matched_profiles: u32,
+    pub channels: Vec<[u8; 7]>,
+}
+
+/// `iwl_mvm_nd_match_info_handler`: a notification shorter than the header
+/// plus `max_profiles` matches is invalid.
+pub(super) fn parse_match_info(bytes: &[u8], profiles: usize) -> Result<MatchInfo, &'static str> {
+    if bytes.len() < 24 + profiles * 18 {
+        return Err("Invalid scan match info notification");
+    }
+    Ok(MatchInfo {
+        matched_profiles: get32(bytes, 0),
+        channels: (0..profiles)
+            .map(|index| {
+                let at = 24 + index * 18 + 11;
+                bytes[at..at + 7].try_into().unwrap()
+            })
+            .collect(),
+    })
+}
+
+/// `iwl_mvm_query_netdetect_reasons`: any firmware reason other than
+/// none reports only itself (RF-kill release); no reason and no valid match
+/// is a non-wireless wake. Profile `i` holds match set `n - i - 1` (the
+/// scan request inverted the SSID order); its channel bits index the scan's
+/// channel list, given here as `frequencies` (`nd_channels`).
+pub(super) fn report_net_detect(
+    status: &WakeStatus,
+    info: Option<&MatchInfo>,
+    matches: &[narf_wireless::NetDetectMatch],
+    frequencies: &[u32],
+) -> WakeReport {
+    let mut report = WakeReport {
+        rfkill_release: status.reasons & reason::RFKILL_DEASSERTED != 0,
+        ..WakeReport::default()
+    };
+    if status.reasons != 0 {
+        return report;
+    }
+    let Some(info) = info.filter(|info| info.matched_profiles != 0) else {
+        report.non_wireless = true;
+        return report;
+    };
+    let count = matches.len().min(info.channels.len());
+    let found = (0..count)
+        .filter(|index| info.matched_profiles & (1 << index) != 0)
+        .map(|index| {
+            let bits = &info.channels[index];
+            let channels = (0..56)
+                .filter(|bit| bits[bit / 8] & (1 << (bit % 8)) != 0)
+                .collect::<Vec<usize>>();
+            // "if (mvm->n_nd_channels < n_channels) continue": keep the SSID
+            // without frequencies.
+            let frequencies = if frequencies.len() < channels.len() {
+                Vec::new()
+            } else {
+                channels
+                    .into_iter()
+                    .filter_map(|bit| frequencies.get(bit).copied())
+                    .collect()
+            };
+            (matches[matches.len() - index - 1].ssid.clone(), frequencies)
+        })
+        .collect();
+    report.net_detect = Some(found);
+    report
 }
 
 fn put64(bytes: &mut [u8], offset: usize, value: u64) {

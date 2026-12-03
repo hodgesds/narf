@@ -1629,10 +1629,67 @@ copy-mode host services").
   `nl80211::rx_control_port`. This is the cfg80211 SME + mac80211 split
   for a connect-based driver: WPA2/WPA3-Enterprise, FT and OWE run in
   wpa_supplicant.
+- **Station extensions.** A module that sets `FLAG_EXTENDED` (0x80)
+  appends `ext_flags u32` after its band list; unknown bits are refused.
+  The records are `narf_wireless::module_wire`'s, compiled by the host and
+  by kernel-free modules alike (little-endian, exact-length, reserved and
+  absent-field bytes zero). Module → native opcodes, each refused with
+  `-ENOTCONN` without an association: `CQM` (0x07: an RSSI crossing,
+  `ext::CQM_RSSI` only, or beacon loss → `notify_cqm_rssi` /
+  `notify_cqm_beacon_loss`), `CHANNEL_SWITCH` (0x08: chandef, count,
+  block-TX, started → `notify_channel_switch`), `MICHAEL_MIC_FAILURE`
+  (0x09 → `notify_michael_mic_failure`), `STATION_INFO` (0x0a: the AP's
+  `StationInfo` with the association's age; the shell answers
+  GET_STATION from it while its BSSID is the association's, advancing the
+  connected and inactive times to the query) and `SURVEY` (0x0b), both
+  `ext::STATION_STATS`, and `TX_POWER` (0x0c: the link's dBm,
+  `ext::TX_POWER`, for `tx_power_dbm`). Native → module events:
+  `SET_CQM_RSSI` (0x0c: one threshold and hysteresis, or off; the shell
+  reports `supports_cqm_rssi` on a station iftype and refuses threshold
+  lists) and `SET_TX_POWER` (0x0d: the `user_power_level` in dBm, clamped
+  to 0..=127, or automatic). Link loss forgets the station record and the
+  power. `KNOWN_CIPHERS` also admits WEP-40 and WEP-104. With
+  `ext::WOWLAN` (bit 3) the module reports `wiphy->wowlan` once as
+  `WOWLAN_SUPPORT` (0x0d: triggers, pattern limits, GTK rekey and
+  extended KEK/KCK, and the net-detect match sets and random-address flag
+  in what was a reserved zero byte and a free flag bit), and the shell
+  answers `wowlan_support`, `supports_gtk_rekey_offload` and
+  `supports_ext_kek_kck` from it. With net-detect match sets,
+  `wowlan_net_detect_limits` is the module's `SCHED_SCAN_SUPPORT` (or the
+  trait's low-power profile without one) with that match count, for
+  `nl80211_parse_sched_scan` of `nd_config`. `set_wowlan` becomes
+  `SET_WOWLAN` (0x0e: triggers and patterns, mask `(len + 7) / 8` bytes,
+  then with the net-detect trigger 0x08 its request as the
+  `SCHED_SCAN_START` record). The module's acceptance is the nl80211 result,
+  and the shell keeps the accepted configuration for `wowlan_config`.
+  `set_gtk_rekey_material` becomes `SET_REKEY_DATA` (0x0f), and a D3 rekey
+  comes back as `GTK_REKEY` (0x0e: BSSID and big-endian replay counter →
+  `notify_gtk_rekey`, the association's BSSID only). With `ext::ROAM`
+  (bit 4) the shell reports `supports_roam` on a station, and a roam
+  (nl80211 CONNECT to another BSS of the ESS) becomes `ROAM` (0x10, the
+  `CONNECT` record). The module answers with `CONNECT_RESULT`, followed by
+  `DISCONNECTED` when a failed reassociation also lost the old link.
+  Any registered module may report its hardware kill state as `RFKILL`
+  (0x0f, `blocked u8 | reserved u8[3]`), which the shell passes to
+  `rfkill::set_hw_blocked` (`wiphy_rfkill_set_hw_state`). With
+  `ext::MONITOR_FLAGS` (bit 5) on a MONITOR-capable wiphy the shell's
+  `validate_monitor_flags` admits a mask of only CONTROL / OTHER_BSS (none
+  included): the module's listener passes both whatever the mask
+  (iwlwifi.ko). No event is sent; without the bit every explicit mask is
+  refused. With `ext::SCHED_SCAN` (bit 6) the module reports its limits
+  once as `SCHED_SCAN_SUPPORT` (0x10: match sets, SSIDs, IE length, plans,
+  plan interval/iterations, frequencies, flags random address / pass-all),
+  and the shell answers `sched_scan_support` on a station. START_SCHED_SCAN
+  becomes `SCHED_SCAN_START` (event 0x11, the `nl80211_parse_sched_scan`
+  request record) and STOP_SCHED_SCAN `SCHED_SCAN_STOP` (0x12); the
+  callback's return is the module's validation. While a request runs, found
+  BSSs come back as `SCHED_SCAN_RESULT` (0x11, the `SCAN_RESULT` record) and
+  `SCHED_SCAN_RESULTS` (0x12) publishes them to the GET_SCAN cache and
+  notifies; `SCHED_SCAN_STOPPED` (0x13) ends the request
+  (`cfg80211_sched_scan_stopped`).
 - **Not carried (version 2).** The frame-level userspace MLME
-  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P/monitor roles and
-  station statistics. Those are a later
-  protocol version. Station power save is carried for a module that sets
+  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
+  interfaces. Those are a later protocol version. Station power save is carried for a module that sets
   `FLAG_POWER_SAVE` (0x10). For it, nl80211 `SET/GET_POWER_SAVE` work with
   the default on, and a change arrives as `SET_POWER_SAVE` (event 0x07,
   enabled u8, reserved u8[3]). Without the flag, the trait default stays:

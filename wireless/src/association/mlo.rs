@@ -490,6 +490,19 @@ impl BasicMultiLink {
     }
 }
 
+/// mlme.c `ieee80211_mgd_check_cross_link_csa`: the elements of `link_id`'s
+/// per-STA profile in the Basic MLE of a beacon's element stream (after its
+/// STA Info), reassembled from Fragment subelements. `None` when the MLE is
+/// absent or invalid or carries no profile for that link.
+pub fn basic_profile_elements(ies: &[u8], link_id: u8) -> Option<Vec<u8>> {
+    let body = basic_body(ies).ok()?;
+    let mle = BasicMultiLink::parse(&body).ok()?;
+    if link_id >= MAX_LINKS || mle.profile_links() & (1u16 << link_id) == 0 {
+        return None;
+    }
+    sta_profile(&body, link_id).map(|(_, _, content)| content)
+}
+
 /// One affiliated per-STA profile header (Linux ieee80211-eht.h
 /// IEEE80211_MLE_STA_CONTROL_*). Only bounded header facts are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,10 +612,15 @@ impl LinkResponse {
 
 /// The single Basic MLE body (after the extension id), reassembled from
 /// any Fragment elements that immediately follow a255-octet MLE. Fragment
-/// elements anywhere else, or a second Basic MLE, are refused.
+/// elements anywhere else, or a second Basic MLE, are refused. Multi-Link
+/// elements of another type (a Reconfiguration MLE beside the Basic one in
+/// a beacon) and their fragments are skipped, as parse.c keeps each type
+/// apart (`ml_basic`, `ml_reconf`, `ml_epcs`).
 fn basic_body(mut bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut found: Option<Vec<u8>> = None;
-    let mut continuing = false;
+    // The element a following Fragment continues: Some(true) for the
+    // Basic MLE, Some(false) for another Multi-Link type.
+    let mut continuing: Option<bool> = None;
     while !bytes.is_empty() {
         let (id, length) = match bytes {
             [id, length, ..] => (*id, usize::from(*length)),
@@ -611,20 +629,28 @@ fn basic_body(mut bytes: &[u8]) -> Result<Vec<u8>, Error> {
         let body = bytes.get(2..2 + length).ok_or(Error::InvalidBss)?;
         bytes = &bytes[2 + length..];
         if id == ELEMENT_FRAGMENT {
-            let Some(mle) = found.as_mut().filter(|_| continuing) else {
-                return Err(Error::InvalidBss);
-            };
-            mle.extend_from_slice(body);
-            continuing = length == 255;
+            match continuing {
+                Some(true) => found
+                    .as_mut()
+                    .ok_or(Error::InvalidBss)?
+                    .extend_from_slice(body),
+                Some(false) => {}
+                None => return Err(Error::InvalidBss),
+            }
+            continuing = continuing.filter(|_| length == 255);
             continue;
         }
-        continuing = false;
+        continuing = None;
         if id == 255 && body.first() == Some(&EXT_MULTI_LINK) {
-            if found.is_some() {
-                return Err(Error::InvalidBss);
+            // IEEE80211_ML_CONTROL_TYPE in the control field's low bits.
+            let basic = body.get(1).is_none_or(|control| control & 7 == 0);
+            if basic {
+                if found.is_some() {
+                    return Err(Error::InvalidBss);
+                }
+                found = Some(body[1..].to_vec());
             }
-            found = Some(body[1..].to_vec());
-            continuing = length == 255;
+            continuing = (length == 255).then_some(basic);
         }
     }
     found.ok_or(Error::InvalidBss)

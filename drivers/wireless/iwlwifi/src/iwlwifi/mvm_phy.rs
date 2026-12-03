@@ -157,6 +157,7 @@ impl Context {
             ampdu_exp: 0,
             density: 0,
             operation: [0; 22],
+            twt_policy: 0,
         };
         if let Some(phy) = plan.negotiated_phy() {
             let ht = phy.ht();
@@ -295,6 +296,8 @@ pub(super) struct Profile {
     pub ampdu_exp: u8,
     pub density: u8,
     pub operation: [u8; 22],
+    /// HE client MAC_CONFIG data_policy TWT bits (twt.rs).
+    pub twt_policy: u16,
 }
 /// The native Gen2 HT20/SISO capability: SGI20, RX LDPC and one RX STBC
 /// stream (Linux iwl-nvm-utils.c::iwl_init_ht_hw_capab with rf-hr/rf-jf
@@ -500,7 +503,7 @@ impl Profile {
         if self.vht {
             // rs_fw_vht_set_enabled_rates: per stream BIT(highest + 1) - 1,
             // from the (intersected) peer receive map; MCS9 is invalid at
-            // 20MHz only, and this program is always 80MHz.
+            // 20MHz only (associations are 80MHz; a switch may narrow).
             // The 160MHz entry (IWL_TLC_MCS_PER_BW_160) repeats the 80MHz one
             // when the peer supports 160MHz at that NSS (no Extended NSS BW
             // here, so ieee80211_get_vht_max_nss gives every stream).
@@ -516,9 +519,15 @@ impl Profile {
                         continue;
                     }
                 };
-                put16(&mut out, at, (1u16 << (highest + 1)) - 1);
+                let mut supported = (1u16 << (highest + 1)) - 1;
+                // A followed channel switch can leave VHT at 20MHz, where
+                // MCS9 is invalid (IEEE80211_STA_RX_BW_20).
+                if !self.width40 {
+                    supported &= !(1 << 9);
+                }
+                put16(&mut out, at, supported);
                 if self.width160 {
-                    put16(&mut out, at + 2, (1u16 << (highest + 1)) - 1);
+                    put16(&mut out, at + 2, supported);
                 }
             }
         }
@@ -754,13 +763,43 @@ impl super::Owner {
             ies = &ies[end..];
         }
         use narf_wireless::association::{AkmSet, JoinOptions, Pmf};
+        let pmf = security.is_wpa2() && peer_mfp && self.station_sae_supported();
+        // The data and BIP suites this firmware installs, chosen from the
+        // AP's offer as the in-driver supplicant (`Ciphers::select`); an
+        // optional PMF offer with an unusable BIP suite drops PMF.
+        let (data, mgmt) = self.security.ciphers();
+        let rsn = super::super::sc_security::rsn_element(&bss.information_elements)
+            .and_then(narf_wireless::rsn::RsnIe::decode_body);
+        let chosen = rsn.as_ref().filter(|_| security.is_wpa2()).and_then(|rsn| {
+            narf_wireless::rsn::Ciphers::select(rsn, data, mgmt, pmf)
+                .map(|ciphers| (ciphers, pmf))
+                .or_else(|| {
+                    (pmf && rsn.rsn_capabilities & narf_wireless::rsn::RSN_CAP_MFP_REQUIRED == 0)
+                        .then(|| narf_wireless::rsn::Ciphers::select(rsn, data, mgmt, false))
+                        .flatten()
+                        .map(|ciphers| (ciphers, false))
+                })
+        });
         let options = JoinOptions::default().with_akms(AkmSet::ALL).with_pmf(
-            if security.is_wpa2() && peer_mfp && self.station_sae_supported() {
+            if chosen.map_or(pmf, |(_, pmf)| pmf) {
                 Pmf::Optional
             } else {
                 Pmf::Disabled
             },
         );
+        // An external supplicant chose its suites in its own RSNE or WPA
+        // element, or WEP by Privacy alone (`cfg80211_crypto_settings`);
+        // they must be installable here.
+        let external = match security {
+            SecurityMode::External { .. } => {
+                Some(self.external_station_ciphers(security, elements)?)
+            }
+            _ => None,
+        };
+        let options = match chosen.map(|(ciphers, _)| ciphers).or(external) {
+            Some(ciphers) => options.with_ciphers(ciphers),
+            None => options,
+        };
         let mut plan = JoinPlan::prepare_with_options(
             bss,
             local,
@@ -778,6 +817,35 @@ impl super::Owner {
             .map_err(|_| "unsupported MVM native SME elements")?;
         Ok(plan)
     }
+    /// The suites of an external supplicant's association elements, among
+    /// those this firmware installs (TKIP/WEP included).
+    fn external_station_ciphers(
+        &self,
+        security: SecurityMode,
+        elements: &[u8],
+    ) -> Result<narf_wireless::rsn::Ciphers, &'static str> {
+        let (data, mgmt) = self.security.external_ciphers();
+        super::super::external_sme::station_ciphers(
+            true,
+            security_mfp(security),
+            elements,
+            data,
+            mgmt,
+        )
+        .map_err(|_| "MVM external cipher not installable")
+    }
+    /// mlme.c ieee80211_mgd_assoc: a TKIP/WEP pairwise cipher associates
+    /// without HT/VHT/HE ("disabling HT/VHT/HE due to WEP/TKIP use").
+    pub(in crate::iwlwifi) fn external_legacy(
+        &self,
+        security: SecurityMode,
+        elements: &[u8],
+    ) -> bool {
+        matches!(security, SecurityMode::External { .. })
+            && self
+                .external_station_ciphers(security, elements)
+                .is_ok_and(|c| super::super::security::legacy_cipher(c.pairwise))
+    }
     pub(in crate::iwlwifi) fn select_station_offer(
         &mut self,
         bssid: [u8; 6],
@@ -785,6 +853,26 @@ impl super::Owner {
         channel: u8,
         elements: &[u8],
         mode: SecurityMode,
+    ) -> Result<(), &'static str> {
+        self.select_offer(bssid, ssid, channel, Some((mode, elements)))
+    }
+    /// The PHY offer of a userspace-MLME AUTHENTICATE (mvm_mlme.rs), before
+    /// userspace names its security: a TKIP/WEP ASSOCIATE after an HT
+    /// selection is refused there.
+    pub(in crate::iwlwifi) fn select_mlme_offer(
+        &mut self,
+        bssid: [u8; 6],
+        ssid: &[u8],
+        channel: u8,
+    ) -> Result<(), &'static str> {
+        self.select_offer(bssid, ssid, channel, None)
+    }
+    fn select_offer(
+        &mut self,
+        bssid: [u8; 6],
+        ssid: &[u8],
+        channel: u8,
+        security: Option<(SecurityMode, &[u8])>,
     ) -> Result<(), &'static str> {
         if self.phase != super::Phase::Configured {
             return Err("MVM offer requires configured owner");
@@ -806,8 +894,14 @@ impl super::Owner {
         };
         let wmm = parameters(&bss.information_elements)?;
         let client = self.hardware.p2p_client_native().is_some();
-        let selected = !client && wmm.is_some() && channel != 14 && self.supports_native_ht20();
-        self.station_plan(&bss, ssid, mode, elements, selected)?;
+        let selected = !client
+            && wmm.is_some()
+            && channel != 14
+            && self.supports_native_ht20()
+            && security.is_none_or(|(mode, elements)| !self.external_legacy(mode, elements));
+        if let Some((mode, elements)) = security {
+            self.station_plan(&bss, ssid, mode, elements, selected)?;
+        }
         let ba = selected
             && narf_wireless::association::phy::ApElements::parse(&bss.information_elements)
                 .is_ok_and(|p| p.ht_capability().is_some())
@@ -1114,6 +1208,16 @@ impl super::Owner {
         sets.sort_by_key(|bits| core::cmp::Reverse(bits.count_ones()));
         sets
     }
+    /// Linux power (§3.11): mac80211 uses every capability both sides
+    /// offer, so take the widest feature set, else the nested-BA profile,
+    /// in the signed loader's preference order; no signed program is read.
+    pub(in crate::iwlwifi) fn select_linux_features(&mut self) {
+        if let Some(bits) = self.feature_offers().into_iter().next() {
+            self.power.phy.features = bits & !(feature::BA | feature::NESTED_BA);
+        } else if self.nested_ba_offer() {
+            self.power.phy.ba.nested_selected = true;
+        }
+    }
     /// Selection requires the actual signed tag5 asset for exactly `bits`.
     pub(in crate::iwlwifi) fn select_feature_power(
         &mut self,
@@ -1152,4 +1256,9 @@ impl super::Owner {
                 .is_some_and(|v| matches!(v.0, 2..=4))
             && super::super::parse_ucode(&self.firmware).is_ok_and(|p| p.api.has_capability(43))
     }
+}
+
+/// `NL80211_ATTR_USE_MFP` of an external-supplicant join.
+fn security_mfp(security: SecurityMode) -> bool {
+    matches!(security, SecurityMode::External { mfp: true })
 }

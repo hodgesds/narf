@@ -99,6 +99,10 @@ enum MvmPower {
     Go(Arc<super::mvm_boot::ApPower>),
     P2p(Arc<super::mvm_boot::P2pPower>),
     Client(Arc<super::mvm_boot::PowerFence>),
+    /// API77 monitor injection (mvm/tx.c `iwl_mvm_tx_skb_non_sta`).
+    Monitor(Arc<super::mvm_boot::ApPower>),
+    /// API77 IBSS (mvm/mld-mac80211.c `iwl_mvm_mld_start_ibss`).
+    Ibss(Arc<super::mvm_boot::ApPower>),
 }
 impl MvmPower {
     fn check(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
@@ -113,11 +117,21 @@ impl MvmPower {
             }
             Self::P2p(power) => power.check(domain),
             Self::Client(power) => power.invoke(domain, || Ok(())),
+            Self::Monitor(power) => {
+                power.check_monitor()?;
+                power.check(domain)
+            }
+            Self::Ibss(power) => {
+                power.check_ibss()?;
+                power.check(domain)
+            }
         }
     }
     fn ready(&self) -> Result<(), &'static str> {
         match self {
-            Self::Ap(power) | Self::Go(power) => power.ready(),
+            Self::Ap(power) | Self::Go(power) | Self::Monitor(power) | Self::Ibss(power) => {
+                power.ready()
+            }
             Self::P2p(power) => power.ready(),
             // This concrete fence can only be constructed from the actual
             // acknowledged station power owner, never a planned ceiling.
@@ -126,7 +140,9 @@ impl MvmPower {
     }
     fn radiated_dbm(&self) -> Result<i8, &'static str> {
         match self {
-            Self::Ap(power) | Self::Go(power) => power.radiated_dbm(),
+            Self::Ap(power) | Self::Go(power) | Self::Monitor(power) | Self::Ibss(power) => {
+                power.radiated_dbm()
+            }
             Self::P2p(power) => power.radiated_dbm(),
             Self::Client(power) => power.radiated_dbm(),
         }
@@ -148,6 +164,24 @@ impl Transaction {
         power.check_role(true)?;
         power.check(&self.initial)?;
         self.mvm_ap = Some(MvmPower::Go(power));
+        Ok(self)
+    }
+    pub fn with_mvm_monitor(
+        mut self,
+        power: Arc<super::mvm_boot::ApPower>,
+    ) -> Result<Self, &'static str> {
+        power.check_monitor()?;
+        power.check(&self.initial)?;
+        self.mvm_ap = Some(MvmPower::Monitor(power));
+        Ok(self)
+    }
+    pub fn with_mvm_ibss(
+        mut self,
+        power: Arc<super::mvm_boot::ApPower>,
+    ) -> Result<Self, &'static str> {
+        power.check_ibss()?;
+        power.check(&self.initial)?;
+        self.mvm_ap = Some(MvmPower::Ibss(power));
         Ok(self)
     }
     pub fn with_mvm_p2p(
@@ -463,6 +497,44 @@ impl Program {
             validity,
         )
     }
+    /// The API77 monitor injection program on the chandef primary.
+    pub fn new_mvm_monitor(
+        domain: &RegulatoryDomain,
+        firmware: super::mld_regulatory::Mcc,
+        primary: u8,
+        power: Arc<super::mvm_boot::ApPower>,
+        ibss: bool,
+        validity: Validity,
+    ) -> Result<Self, &'static str> {
+        power.check_monitor()?;
+        Self::new_mvm_initiator(
+            domain,
+            firmware,
+            primary,
+            MvmPower::Monitor(power),
+            ibss,
+            validity,
+        )
+    }
+    /// The API77 IBSS beacon/data program on its legacy20 channel.
+    pub fn new_mvm_ibss(
+        domain: &RegulatoryDomain,
+        firmware: super::mld_regulatory::Mcc,
+        primary: u8,
+        power: Arc<super::mvm_boot::ApPower>,
+        ibss: bool,
+        validity: Validity,
+    ) -> Result<Self, &'static str> {
+        power.check_ibss()?;
+        Self::new_mvm_initiator(
+            domain,
+            firmware,
+            primary,
+            MvmPower::Ibss(power),
+            ibss,
+            validity,
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new_mvm_client_management(
         domain: &RegulatoryDomain,
@@ -536,6 +608,61 @@ impl Program {
     }
     pub fn power(&self) -> i8 {
         self.applied_dbm.load(Ordering::Acquire)
+    }
+    /// This 2.4/5 GHz station program after a channel switch to the
+    /// `primary`/`width`/`center` span (mlme.c
+    /// `ieee80211_sta_process_chanswitch` -> `cfg80211_chandef_usable`),
+    /// applying at most `limit` dBm (the AP's constraint). Returns the new
+    /// program and the power it applies; the current policy must permit it.
+    pub fn switched(
+        &self,
+        domain: &RegulatoryDomain,
+        primary: u8,
+        width: u8,
+        center: u8,
+        limit: Option<i16>,
+    ) -> Result<(Self, i8), &'static str> {
+        if self.six.is_some()
+            || self.ap
+            || self.go.is_some()
+            || self.client.is_some()
+            || self.mvm_ap.is_some()
+        {
+            return Err("Intel channel switch outside a 2.4/5GHz station program");
+        }
+        let band = super::native_band::Channel::legacy(primary)
+            .ok_or("Intel channel switch target absent")?
+            .band;
+        if band != self.band {
+            return Err("Intel channel switch changes band");
+        }
+        let mut program = self.clone();
+        program.primary = primary;
+        program.width = width;
+        program.center = center;
+        let ceiling = {
+            let firmware = self.firmware.lock();
+            program
+                .allowed_power(domain, &firmware)
+                .ok_or("Intel current policy forbids the channel switch target")?
+        };
+        let power = limit.map_or(ceiling, |limit| i16::from(ceiling).min(limit) as i8);
+        program.applied_dbm = Arc::new(AtomicI8::new(power));
+        program.check(domain)?;
+        Ok((program, power))
+    }
+    /// The host/firmware station power of another span under this
+    /// program's current MCC facts (an MLD further link's channel switch
+    /// target; `cfg80211_chandef_usable`), `None` when it is prohibited.
+    pub fn span_power(
+        &self,
+        domain: &RegulatoryDomain,
+        primary: u8,
+        width: u8,
+        center: u8,
+    ) -> Option<i8> {
+        let firmware = self.firmware.lock();
+        super::connection::channel_power_width(domain, primary, width, center, &firmware.channels)
     }
     pub fn ceiling(&self, domain: &RegulatoryDomain) -> Result<i8, &'static str> {
         let firmware = self.firmware.lock();

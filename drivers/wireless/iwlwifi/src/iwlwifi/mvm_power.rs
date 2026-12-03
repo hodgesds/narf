@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
-//! API77 v5 SAR + host TX-power preparation behind the inactive/disabled peer.
-//! Linux mvm/{fw,mac80211}.c and fw/{regulatory.c,api/power.h}. Real platform
-//! limits come only from a signed, identity-bound qualification; no absent-BIOS
-//! fallback or inferred table grants transmit authority.
+//! API77 v5 host TX-power preparation behind the inactive/disabled peer.
+//! Linux mvm/{fw,mac80211}.c and fw/{regulatory.c,api/power.h}.
+//!
+//! By default this follows mvm ([`TxPowerSource::Linux`]): the firmware/NVM
+//! calibration and the BIOS SAR/geo/PPAG/TAS tables published at boot
+//! (§3.101) bound the radio, and each role's link power is the host
+//! regulatory limit capped at the NVM default (`iwl_mvm_set_tx_power`). The
+//! optional signed, identity-bound NIPW qualification ([`TxPowerSource::Signed`])
+//! is required only with the `signed-tx-qualification` crate feature.
 use super::super::{
     boot_context::{put16, put32},
     firmware_api::FirmwareApi,
@@ -18,6 +23,51 @@ use narf_wireless::reg::RegulatoryDomain;
 
 const RECORD_LEN: usize = 64;
 const REDUCE_TX_POWER: u8 = 0x9f;
+/// mvm's NVM channel ceiling (iwl-config.h `IWL_DEFAULT_MAX_TX_POWER`,
+/// 22 dBm) in the firmware's 1/8 dBm units.
+const LINUX_MAX_EIGHTH_DBM: i16 = 22 * 8;
+/// fw/api/power.h `IWL_DEV_MAX_TX_POWER`: no link restriction, which
+/// `iwl_mvm_set_tx_power` sends when the link power equals the NVM ceiling.
+const DEV_MAX_TX_POWER: i16 = 0x7fff;
+
+/// Where Gen2 transmit power comes from (spec §3.11).
+///
+/// `Linux` is the default and mvm's model: no per-role or per-scan
+/// SET_CHAINS/SET_DEVICE is sent, so the BIOS SAR table published at boot
+/// stays in force, and SET_LINK carries the host regulatory limit capped at
+/// 22 dBm. `Signed` is NARF's exact-platform qualification: its record's SAR
+/// replaces the BIOS table for the role and its maximum/gain bound the link.
+pub(in crate::iwlwifi) enum TxPowerSource {
+    Linux,
+    Signed(Asset, [u8; 32]),
+}
+impl TxPowerSource {
+    /// Whether the production loaders require a signed qualification
+    /// (crate feature `signed-tx-qualification`); otherwise they use Linux.
+    pub(in crate::iwlwifi) const REQUIRED: bool = cfg!(feature = "signed-tx-qualification");
+    /// A second handle for validation before publication.
+    pub(in crate::iwlwifi) fn probe(&self) -> Self {
+        match self {
+            Self::Linux => Self::Linux,
+            Self::Signed(source, binding) => Self::Signed(
+                Asset {
+                    bytes: source.bytes.clone(),
+                    cap: source.cap,
+                    signer: source.signer,
+                    digest: source.digest,
+                },
+                *binding,
+            ),
+        }
+    }
+    /// The signed program's binding; `None` for Linux.
+    pub(in crate::iwlwifi) fn binding(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Linux => None,
+            Self::Signed(_, binding) => Some(*binding),
+        }
+    }
+}
 
 /// Distinct externally qualified emission programs. Profile2 includes the
 /// legacy management/EAPOL program and HT20/SISO/MCS0..7/SGI20 with WMM BE.
@@ -51,6 +101,15 @@ pub(in crate::iwlwifi) enum Emission {
     /// Ordinary tag7 AP and tag8 DEVICE qualifications cannot substitute.
     P2pGo,
     P2pClient,
+    /// NL80211_IFTYPE_MONITOR frame injection on the sniffer station's TID-8
+    /// queue (mvm/tx.c `iwl_mvm_tx_skb_non_sta`): host-rate legacy/HT/VHT
+    /// frames on the monitor chandef, with the monitor MAC's link power.
+    MonitorInject,
+    /// NL80211_IFTYPE_ADHOC legacy20 IBSS (mvm/mld-mac.c
+    /// `iwl_mvm_mld_mac_ctxt_cmd_ibss`): autonomous beacons without TIM,
+    /// multicast and BSSID broadcast stations, up to eight peers on four
+    /// ACs. No AP/GO/monitor program qualifies it, nor it them.
+    Ibss,
 }
 
 /// Emitting-feature bits of a tag5 program.
@@ -113,6 +172,8 @@ impl Emission {
             Emission::P2pDevice => 8,
             Emission::P2pGo => 9,
             Emission::P2pClient => 10,
+            Emission::MonitorInject => 11,
+            Emission::Ibss => 12,
         }
     }
     /// Feature bits granted by this program (tag3/4 imply their BA bits).
@@ -124,7 +185,9 @@ impl Emission {
             | Emission::ApLegacy
             | Emission::P2pDevice
             | Emission::P2pGo
-            | Emission::P2pClient => 0,
+            | Emission::P2pClient
+            | Emission::MonitorInject
+            | Emission::Ibss => 0,
             Emission::Ht20Ba => feature::BA,
             Emission::Ht20NestedBa => feature::BA | feature::NESTED_BA,
             Emission::Features(bits) => bits,
@@ -168,8 +231,10 @@ impl Context {
 pub(in crate::iwlwifi) struct Prepared {
     pub(super) emission: Emission,
     client: Option<Arc<super::super::p2p_client::Native>>,
-    source: Asset,
-    sar: [[u8; 5]; 2],
+    /// The signed qualification; `None` for [`TxPowerSource::Linux`].
+    source: Option<Asset>,
+    /// The qualification's SET_CHAINS table; `None` keeps the BIOS SAR.
+    sar: Option<[[u8; 5]; 2]>,
     maximum: i16,
     gain: i16,
     channel: u8,
@@ -246,23 +311,54 @@ impl Prepared {
     pub(super) fn ap_source(
         &self,
     ) -> (
-        narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
+        Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
         i16,
         i16,
     ) {
-        (self.source.cap, self.maximum, self.gain)
+        (self.source.as_ref().map(|s| s.cap), self.maximum, self.gain)
     }
-    pub(super) fn ap_commands(&self, planned: i16) -> ([u8; 44], [u8; 44]) {
-        (chain_command(self.sar), link_command(planned))
+    /// The role's REDUCE_TX_POWER commands: the signed SET_CHAINS table, if
+    /// any, then SET_LINK.
+    pub(super) fn ap_commands(&self, planned: i16) -> (Option<[u8; 44]>, [u8; 44]) {
+        (self.sar.map(chain_command), self.link_command(planned))
+    }
+    /// Whether the signed source, if any, is still current.
+    fn source_current(&self) -> bool {
+        self.source.as_ref().is_none_or(Asset::current)
+    }
+    /// SET_LINK for `power` (1/8 dBm). A Linux source sends
+    /// `IWL_DEV_MAX_TX_POWER` at the 22 dBm NVM ceiling, as
+    /// `iwl_mvm_set_tx_power` does.
+    pub(super) fn link_command(&self, power: i16) -> [u8; 44] {
+        if self.source.is_none() && power == LINUX_MAX_EIGHTH_DBM {
+            link_command(DEV_MAX_TX_POWER)
+        } else {
+            link_command(power)
+        }
     }
     pub(super) fn ap_acknowledge(&mut self, planned: i16) {
         self.applied = Some(planned);
+    }
+    /// Move the station's power owner to a channel-switch target
+    /// (mvm_csa.rs); the caller programs and acknowledges its new SET_LINK.
+    pub(super) fn rebind_channel(&mut self, channel: u8, span: Option<Span>) {
+        self.channel = channel;
+        self.span = span;
     }
     /// Bind the span of a granted HT40/VHT program.
     pub(super) fn bind_span(&mut self, span: Option<Span>) {
         self.span = span;
     }
     pub(super) fn host_ceiling(&self, domain: &RegulatoryDomain) -> Result<i16, &'static str> {
+        self.host_ceiling_for(domain, self.channel, self.span)
+    }
+    /// [`Self::host_ceiling`] on `channel`/`span` (a channel-switch target).
+    pub(super) fn host_ceiling_for(
+        &self,
+        domain: &RegulatoryDomain,
+        channel: u8,
+        span: Option<Span>,
+    ) -> Result<i16, &'static str> {
         if self.emission == Emission::P2pClient {
             let client = self
                 .client
@@ -273,10 +369,10 @@ impl Prepared {
                 return Err("MVM client current host NO_P2P prohibits role");
             }
         }
-        if !self.source.current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
+        if !self.source_current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
             return Err("MVM platform power authority or host policy is no longer valid");
         }
-        let power = span_power(domain, self.channel, self.span)
+        let power = span_power(domain, channel, span)
             .ok_or("MVM current host channel prohibits initial transmit-power preparation")?;
         let applied = (i16::from(power) * 8)
             .checked_sub(self.gain)
@@ -313,6 +409,8 @@ fn request(binding: [u8; 32], mac: [u8; 6], emission: Emission) -> PowerRequest 
         Emission::P2pDevice => "mvm-api77-p2p-device-power-v8",
         Emission::P2pGo => "mvm-api77-p2p-go-power-v9",
         Emission::P2pClient => "mvm-api77-p2p-client-power-v10",
+        Emission::MonitorInject => "mvm-api77-monitor-inject-power-v11",
+        Emission::Ibss => "mvm-api77-legacy20-ibss-power-v12",
         Emission::Features(bits) => {
             features = format!("mvm-api77-ht20-siso-wmm-features-{bits:04x}-power-v5");
             &features
@@ -359,8 +457,8 @@ pub(super) fn parse_for(
     Ok(Prepared {
         emission,
         client: None,
-        source,
-        sar: values.sar,
+        source: Some(source),
+        sar: Some(values.sar),
         maximum: values.maximum,
         gain: values.gain,
         channel,
@@ -372,21 +470,50 @@ pub(super) fn parse_for(
     })
 }
 
+/// mvm's power owner for `emission`: no signed record, the 22 dBm NVM
+/// ceiling and no antenna-gain adjustment (mac80211 link txpower is
+/// min(chan->max_power, regulatory)).
+pub(super) fn linux_for(channel: u8, emission: Emission) -> Prepared {
+    Prepared {
+        emission,
+        client: None,
+        source: None,
+        sar: None,
+        maximum: LINUX_MAX_EIGHTH_DBM,
+        gain: 0,
+        channel,
+        span: None,
+        applied: None,
+        active_link: None,
+        mlme: super::assoc::Context::default(),
+        stop: None,
+    }
+}
+/// The power owner for `source`: Linux, or a validated signed record.
+pub(super) fn prepare_for(
+    source: TxPowerSource,
+    mac: [u8; 6],
+    channel: u8,
+    emission: Emission,
+) -> Result<Prepared, &'static str> {
+    match source {
+        TxPowerSource::Linux => Ok(linux_for(channel, emission)),
+        TxPowerSource::Signed(source, binding) => {
+            parse_for(source, binding, mac, channel, emission)
+        }
+    }
+}
+
 // Parsing produces a large MLME-capable owner. Keep its return place out
 // of async orchestration frames and configure the retained allocation in place.
 #[inline(never)]
 pub(super) fn parse_retained(
-    source: Asset,
-    binding: [u8; 32],
+    source: TxPowerSource,
     mac: [u8; 6],
     channel: u8,
     emission: Emission,
 ) -> Result<Box<Prepared>, &'static str> {
-    if emission == Emission::Legacy {
-        parse(source, binding, mac, channel).map(Box::new)
-    } else {
-        parse_for(source, binding, mac, channel, emission).map(Box::new)
-    }
+    prepare_for(source, mac, channel, emission).map(Box::new)
 }
 
 pub(super) struct Values {
@@ -399,7 +526,8 @@ pub(super) struct Values {
 /// A command/future is polled inside current capability invocation; neither
 /// an earlier power receipt nor a copied policy can authorize later probes.
 pub(super) struct ScanFence {
-    cap: narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
+    /// The signed qualification's capability; `None` for a Linux source.
+    cap: Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
     channels: Vec<u8>,
     active: Vec<bool>,
     maximum: i16,
@@ -433,6 +561,13 @@ impl ScanFence {
         operation: impl FnOnce() -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         use narf_capabilities::{Cap, CapError, CapOp, Read};
+        let Some(cap) = self.cap else {
+            // Linux source: no signed capability; the host checks still apply.
+            if self.ceiling(domain)? < self.applied {
+                return Err("MVM active-scan ceiling tightened below applied power");
+            }
+            return operation();
+        };
         struct Live<'a, F> {
             fence: &'a ScanFence,
             domain: &'a RegulatoryDomain,
@@ -454,19 +589,21 @@ impl ScanFence {
                 })())
             }
         }
-        self.cap
-            .invoke(Live {
-                fence: self,
-                domain,
-                operation,
-            })
-            .map_err(|_| "MVM active-scan qualification revoked")?
+        cap.invoke(Live {
+            fence: self,
+            domain,
+            operation,
+        })
+        .map_err(|_| "MVM active-scan qualification revoked")?
     }
-    pub(super) fn device_command(&self) -> [u8; 44] {
+    /// The signed program's pre-scan SET_DEVICE limit. Linux sends no
+    /// REDUCE_TX_POWER before a scan, so a Linux source has none.
+    pub(super) fn device_command(&self) -> Option<[u8; 44]> {
+        self.cap?;
         let mut body = [0; 44];
         put32(&mut body, 0, 1); // IWL_TX_POWER_MODE_SET_DEVICE, no PHY/link.
         body[8..10].copy_from_slice(&self.applied.to_le_bytes());
-        body
+        Some(body)
     }
 }
 impl Prepared {
@@ -483,7 +620,7 @@ impl Prepared {
             return Err("MVM active-scan has no qualified probe channel");
         }
         let mut fence = ScanFence {
-            cap: self.source.cap,
+            cap: self.source.as_ref().map(|s| s.cap),
             channels: channels.to_vec(),
             active: active.to_vec(),
             maximum: self.maximum,
@@ -494,8 +631,9 @@ impl Prepared {
         fence.invoke(domain, || Ok(()))?;
         Ok(fence)
     }
-    pub(super) fn scan_chain_command(&self) -> [u8; 44] {
-        chain_command(self.sar)
+    /// The signed program's SET_CHAINS table; none keeps the BIOS SAR.
+    pub(super) fn scan_chain_command(&self) -> Option<[u8; 44]> {
+        self.sar.map(chain_command)
     }
 }
 pub(super) fn validate_record(
@@ -549,7 +687,8 @@ pub(super) fn validate_record(
 #[derive(Clone)]
 pub(in crate::iwlwifi) struct Fence {
     client: Option<Arc<super::super::p2p_client::Native>>,
-    cap: narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
+    /// The signed qualification's capability; `None` for a Linux source.
+    cap: Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
     maximum: i16,
     gain: i16,
     channel: u8,
@@ -565,12 +704,44 @@ impl Fence {
         )
         .map_err(|_| "MVM actual radiated bound exceeds supported range")
     }
+    /// The current host checks every publication repeats.
+    fn check(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
+        if let Some(client) = &self.client {
+            client.current()?;
+            if !super::super::p2p_go::host_allows(domain, client.plan.channel) {
+                return Err("MVM client current NO_P2P publication prohibited");
+            }
+        }
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+            || !domain.country_code.iter().all(u8::is_ascii_uppercase)
+        {
+            return Err("MVM current station publication is closed");
+        }
+        let power = span_power(domain, self.channel, self.span)
+            .ok_or("MVM current publication channel prohibited")?;
+        let ceiling = (i16::from(power) * 8)
+            .checked_sub(self.gain)
+            .ok_or("MVM current publication power overflow")?
+            .min(self.maximum);
+        if ceiling < self.applied {
+            return Err("MVM current publication ceiling tightened");
+        }
+        Ok(())
+    }
     pub(in crate::iwlwifi) fn invoke<T>(
         &self,
         domain: &RegulatoryDomain,
         operation: impl FnOnce() -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         use narf_capabilities::{Cap, CapError, CapOp, Read};
+        let Some(cap) = self.cap else {
+            // Linux source: no signed capability; the host checks still apply.
+            self.check(domain)?;
+            return operation();
+        };
         struct Live<'a, F> {
             fence: &'a Fence,
             domain: &'a RegulatoryDomain,
@@ -584,46 +755,25 @@ impl Fence {
                 self,
                 _: &Cap<narf_firmware::FirmwareBlob, Read>,
             ) -> Result<Self::Output, CapError> {
-                Ok((|| {
-                    let f = self.fence;
-                    if let Some(client) = &f.client {
-                        client.current()?;
-                        if !super::super::p2p_go::host_allows(self.domain, client.plan.channel) {
-                            return Err("MVM client current NO_P2P publication prohibited");
-                        }
-                    }
-                    if f.stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire))
-                        || !self.domain.country_code.iter().all(u8::is_ascii_uppercase)
-                    {
-                        return Err("MVM current station publication is closed");
-                    }
-                    let power = span_power(self.domain, f.channel, f.span)
-                        .ok_or("MVM current publication channel prohibited")?;
-                    let ceiling = (i16::from(power) * 8)
-                        .checked_sub(f.gain)
-                        .ok_or("MVM current publication power overflow")?
-                        .min(f.maximum);
-                    if ceiling < f.applied {
-                        return Err("MVM current publication ceiling tightened");
-                    }
-                    (self.operation)()
-                })())
+                Ok(self
+                    .fence
+                    .check(self.domain)
+                    .and_then(|()| (self.operation)()))
             }
         }
-        self.cap
-            .invoke(Live {
-                fence: self,
-                domain,
-                operation,
-            })
-            .map_err(|_| "MVM publication power source revoked")?
+        cap.invoke(Live {
+            fence: self,
+            domain,
+            operation,
+        })
+        .map_err(|_| "MVM publication power source revoked")?
     }
 }
 impl Prepared {
     pub(super) fn fence(&self) -> Result<Fence, &'static str> {
         Ok(Fence {
             client: self.client.clone(),
-            cap: self.source.cap,
+            cap: self.source.as_ref().map(|s| s.cap),
             maximum: self.maximum,
             gain: self.gain,
             channel: self.channel,
@@ -752,6 +902,12 @@ impl Owner {
             Emission::P2pClient => {
                 &b"NARF Intel MVM API77 qualified P2P CLIENT8 MAC0 STA7 PHY0 OFDM-only legacy20 protected RSNA peer-NoA CTWindow original-role source-bound public-P2P FRAME native-ACK program power v10-public1"[..]
             }
+            Emission::MonitorInject => {
+                &b"NARF Intel MVM API77 qualified monitor LISTENER MAC0 snif-station TID8 host-rate injection legacy/HT/VHT program power v11"[..]
+            }
+            Emission::Ibss => {
+                &b"NARF Intel MVM API77 qualified legacy20 IBSS MAC0 beacon no-TIM mcast+BSSID-bcast eight-peer four-AC open program power v12"[..]
+            }
         });
         if let Emission::Features(bits) = emission {
             hash.update(&bits.to_le_bytes());
@@ -842,27 +998,33 @@ impl Owner {
             return None;
         }
         let prepared = self.power.prepared.as_ref()?;
-        if !prepared.source.current() {
+        if !prepared.source_current() {
             return None;
         }
         Some(PowerStatus {
             channel: prepared.channel,
             conducted_eighth_dbm: prepared.applied?,
-            qualification_digest: prepared.source.digest,
+            // Zero for a Linux source: no qualification is in force.
+            qualification_digest: prepared.source.as_ref().map_or([0; 32], |s| s.digest),
         })
     }
 
-    /// Load only the signed exact-platform qualification. It must certify
-    /// actual conservative SAR limits and the radiated-gain envelope across
-    /// every platform posture/state; this driver invents no absent-BIOS policy.
+    /// Prepare the legacy station's link power. By default this is Linux's
+    /// model; with `signed-tx-qualification` it loads the signed
+    /// exact-platform qualification instead, which must then exist.
     pub async fn prepare_transmit_power(&mut self) -> Result<(), &'static str> {
-        let request = self.transmit_power_request()?;
-        let authority = narf_firmware::trusted_loader_authority()
-            .and_then(|cap| cap.derive().ok())
-            .ok_or("MVM platform power firmware authority unavailable")?;
-        let source = crate::firmware_asset::load(&authority, &request.name, RECORD_LEN, true)
-            .map_err(|_| "MVM signed platform power qualification unavailable")?;
-        self.prepare_power_using(source, request.binding, || {
+        let source = if TxPowerSource::REQUIRED {
+            let request = self.transmit_power_request()?;
+            let authority = narf_firmware::trusted_loader_authority()
+                .and_then(|cap| cap.derive().ok())
+                .ok_or("MVM platform power firmware authority unavailable")?;
+            let source = crate::firmware_asset::load(&authority, &request.name, RECORD_LEN, true)
+                .map_err(|_| "MVM signed platform power qualification unavailable")?;
+            TxPowerSource::Signed(source, request.binding)
+        } else {
+            TxPowerSource::Linux
+        };
+        self.prepare_power_using(source, || {
             crate::iwlwifi::reg_source::get_domain()
                 .ok_or("MVM current host transmit policy unavailable")
         })
@@ -871,8 +1033,7 @@ impl Owner {
 
     pub(super) async fn prepare_power_using(
         &mut self,
-        source: Asset,
-        binding: [u8; 32],
+        source: TxPowerSource,
         mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::ManagementQueuePrepared
@@ -895,7 +1056,6 @@ impl Owner {
         }
         let mut prepared = parse_retained(
             source,
-            binding,
             self.mac.ok_or("MVM power MAC unavailable")?,
             channel,
             self.power.phy.emission(),
@@ -934,10 +1094,26 @@ impl Owner {
             .prepared
             .as_ref()
             .ok_or("MVM power input was not retained")?;
-        if !prepared.source.current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
+        self.channel_power(domain, prepared.channel, prepared.span)
+    }
+
+    /// [`Self::current_power`] for `channel`/`span`: the firmware channel
+    /// permissions and the host ceiling there (a channel-switch target).
+    pub(super) fn channel_power(
+        &self,
+        domain: &RegulatoryDomain,
+        channel: u8,
+        span: Option<Span>,
+    ) -> Result<i16, &'static str> {
+        let prepared = self
+            .power
+            .prepared
+            .as_ref()
+            .ok_or("MVM power input was not retained")?;
+        if !prepared.source_current() || !domain.country_code.iter().all(u8::is_ascii_uppercase) {
             return Err("MVM platform power authority or host policy is no longer valid");
         }
-        let index = super::super::station_api::channel_index(prepared.channel)
+        let index = super::super::station_api::channel_index(channel)
             .ok_or("MVM power channel has no firmware index")?;
         let (permissions, ibss_required) = if let Some(current) = self.scan.permissions.as_ref() {
             (current, false)
@@ -962,7 +1138,7 @@ impl Owner {
                 "MVM current firmware channel prohibits initial transmit-power preparation",
             );
         }
-        if let Some(span) = prepared.span {
+        if let Some(span) = span {
             // NVM_CHANNEL_40MHZ (bit 9) / 80MHZ (bit 10) on every
             // subchannel, each with the same transmit permissions.
             let required = required | (1 << (8 + span.width));
@@ -975,7 +1151,7 @@ impl Owner {
                 }
             }
         }
-        prepared.host_ceiling(domain)
+        prepared.host_ceiling_for(domain, channel, span)
     }
 
     async fn prepare_power_inner(
@@ -983,21 +1159,24 @@ impl Owner {
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<i16, &'static str> {
         // A prior successful scan grants no permanent country/channel right.
-        if !self.power.prepared.as_ref().unwrap().source.current() {
+        if !self.power.prepared.as_ref().unwrap().source_current() {
             return Err("MVM platform power authority revoked before MCC query");
         }
         self.refresh_mcc().await?;
         self.current_power(&policy()?)?;
-        let chains = chain_command(self.power.prepared.as_ref().unwrap().sar);
-        let reply = self.hardware.command(1, REDUCE_TX_POWER, &chains).await?;
-        if !reply.payload.is_empty() {
-            return Err("invalid MVM SAR command receipt");
+        // A signed program replaces the BIOS SAR for this role. Linux keeps
+        // the boot-time BIOS table and sends only SET_LINK.
+        if let Some(chains) = self.power.prepared.as_ref().unwrap().sar.map(chain_command) {
+            let reply = self.hardware.command(1, REDUCE_TX_POWER, &chains).await?;
+            if !reply.payload.is_empty() {
+                return Err("invalid MVM SAR command receipt");
+            }
         }
-        let applied = self.current_power(&policy()?)?;
-        let reply = self
-            .hardware
-            .command(1, REDUCE_TX_POWER, &link_command(applied))
-            .await?;
+        // bss_conf.txpower: the user level bounds the link (mvm_txpower.rs).
+        self.hardware.take_user_tx_power_pending();
+        let applied = self.user_bounded_power(self.current_power(&policy()?)?);
+        let link = self.power.prepared.as_ref().unwrap().link_command(applied);
+        let reply = self.hardware.command(1, REDUCE_TX_POWER, &link).await?;
         if !reply.payload.is_empty() {
             return Err("invalid MVM link power command receipt");
         }
@@ -1031,3 +1210,5 @@ impl Owner {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "mvm_power_tests.rs"]
 pub(super) mod tests;
+#[path = "mvm_txpower.rs"]
+mod user_power;

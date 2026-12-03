@@ -10,7 +10,7 @@ type Start = (
     Box<super::super::ap_wire::Plan>,
     Arc<super::super::ap_owner::Owner>,
     host::early::Prepared,
-    (Asset, [u8; 32]),
+    super::super::mvm_boot::TxPowerSource,
 );
 
 impl Device {
@@ -292,7 +292,10 @@ impl Device {
         }
         // The actual provider runs outside State and the retained Work slot.
         // Its returned record is re-bound to original hardware before I/O.
-        let power = if matches!(operation, Operation::Start(..)) {
+        let power = if matches!(operation, Operation::Start(..)) && !self.environment.signed_power {
+            // Linux (default): no signed tag7/tag9 program to load.
+            Some(super::super::mvm_boot::TxPowerSource::Linux)
+        } else if matches!(operation, Operation::Start(..)) {
             let request = if self.current_iftype() == 9 {
                 let Operation::Start(config, settings) = &operation else {
                     return Err(22);
@@ -311,7 +314,10 @@ impl Device {
                 self.ap_power_request().await.map_err(|_| 5)?
             };
             let source = (self.environment.ap_power)(&request).map_err(|_| 95)?;
-            Some((source, request.binding))
+            Some(super::super::mvm_boot::TxPowerSource::Signed(
+                source,
+                request.binding,
+            ))
         } else {
             None
         };
@@ -431,7 +437,7 @@ impl Device {
         }
         let request = request.ok_or(1)?;
         request.check().map_err(|_| 1)?;
-        if let Some((plan, proof, early, (source, binding))) = start {
+        if let Some((plan, proof, early, source)) = start {
             if state.ap.is_some() || state.scheduled.is_some() {
                 return Err(16);
             }
@@ -439,6 +445,10 @@ impl Device {
             if owner.phase() != Phase::Configured || owner.station_failed() {
                 return Err(16);
             }
+            owner
+                .ap_hardware()
+                .set_user_tx_power(self.ap_user_tx_limit());
+            owner.ap_hardware().take_user_tx_power_pending();
             let settings = match operation {
                 Operation::Start(_, settings) => *settings,
                 _ => return Err(22),
@@ -453,7 +463,6 @@ impl Device {
                     request.clone(),
                     self.ap_host.history.clone(),
                     source,
-                    binding,
                 )
             })
             .await;
@@ -473,6 +482,12 @@ impl Device {
                 let _ = self.stop_ap_locked(state).await;
                 return Err(5);
             }
+            // iwl_mvm_ftm_restart_responder at the end of AP start.
+            let firmware = self.ftm_responder_firmware();
+            crate::future_heap::build(|| {
+                super::super::ftm_responder::start(&mut *hw, firmware, &ap.plan, self.mac, None)
+            })
+            .await;
             self.ap_host.early.lock().clear();
             state.ap = Some(ap);
             *self.ap_host.active.lock() = Some(proof);
@@ -534,6 +549,19 @@ impl Device {
                 }
                 Operation::Control(frame) => return ap.control(hw, &frame).await,
                 Operation::Management(frame) => return ap.management(hw, &frame).await,
+                Operation::FtmResponder(config) => {
+                    let firmware = self.ftm_responder_firmware();
+                    crate::future_heap::build(|| {
+                        super::super::ftm_responder::start(
+                            &mut *hw,
+                            firmware,
+                            &ap.plan,
+                            self.mac,
+                            Some(&config),
+                        )
+                    })
+                    .await
+                }
                 Operation::Start(..) | Operation::Stop => {
                     return Err("MVM AP invalid native operation state")
                 }
@@ -610,6 +638,11 @@ impl Device {
             let hw = owner.ap_hardware();
             let ap = ap.as_mut().unwrap();
             ap.current()?;
+            // SET_WIPHY TX power: BSS_CHANGED_TXPOWER for the AP/GO link.
+            hw.set_user_tx_power(self.ap_user_tx_limit());
+            if hw.take_user_tx_power_pending() {
+                ap.request_power_update();
+            }
             let data_epoch = ap.data_publication();
             hw.poll()?;
             hw.retire_transmits();
@@ -722,7 +755,11 @@ impl Device {
                 }
             }
         }
+        let power_pending = state.ap.as_ref().is_some_and(|ap| ap.power_pending());
         drop(state);
+        if power_pending {
+            self.ap_start_power();
+        }
         for event in events {
             event.publish();
         }
@@ -730,6 +767,40 @@ impl Device {
             .into_iter()
             .map(|bytes| (bytes, publication.clone()))
             .collect()
+    }
+    /// `local->user_power_level` as a dBm limit (`None`: AUTOMATIC).
+    fn ap_user_tx_limit(&self) -> Option<i8> {
+        match self.user_tx_power.load(Ordering::Acquire) {
+            i32::MIN => None,
+            dbm => Some(dbm.clamp(0, 127) as i8),
+        }
+    }
+    /// The AP/GO link power after a user-level change, on the retained
+    /// control slot (`ap_session::Session::service_power`).
+    fn ap_start_power(&self) {
+        let Some(mut slot) = self.control.try_lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let Some(device) = self.me.upgrade() else {
+            return;
+        };
+        *slot = Some(Work::new(async move {
+            let mut state = device.state.lock().await;
+            let State { owner, ap, .. } = &mut *state;
+            let (Some(owner), Some(ap)) = (owner.as_mut(), ap.as_mut()) else {
+                return;
+            };
+            let failed = crate::future_heap::build(|| ap.service_power(owner.ap_hardware()))
+                .await
+                .is_err();
+            drop(state);
+            if failed {
+                device.ap_request_stop();
+            }
+        }));
     }
     pub(super) fn ap_publications(
         &self,

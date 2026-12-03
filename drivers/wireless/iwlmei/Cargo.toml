@@ -1,0 +1,40 @@
+# iwlmei — CSME (Intel AMT) Wi-Fi link sharing for iwlwifi: the SAP client
+# of the CSME WLAN firmware client (Linux drivers/net/wireless/intel/iwlwifi/mei/).
+#
+# A plain rlib the built-in iwlwifi driver depends on, as Linux's iwlwifi
+# depends on iwlmei. The SAP protocol, the shared area and the netdev
+# filters build on every architecture; the MEI binding (`src/bind.rs`) is
+# x86_64-only, gated with `cfg(target_arch = "x86_64")` and a target-specific
+# dependency on `narf-drivers-platform`, whose MEI host driver is x86_64-only
+# too. Elsewhere nothing binds and the API behaves as Linux's stubs without
+# CONFIG_IWLMEI. The loadable iwlwifi.ko does not link this crate.
+
+[package]
+name         = "narf-drivers-wireless-iwlmei"
+description  = "Intel iwlwifi CSME/AMT link sharing (SAP over the MEI WLAN client)."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_wireless_iwlmei"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Register the crate's smokes (unexecuted until a kernel-test run).
+kernel-test = ["dep:narf-kernel-test"]
+
+[dependencies]
+narf-lib          = { path = "../../../lib" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+narf-drivers-platform = { path = "../../platform" }
+
+[lints]
+workspace = true

@@ -8,6 +8,9 @@ use narf_wireless::eapol::*;
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(any(test, feature = "kernel-test"))]
+#[path = "security_cipher_tests.rs"]
+mod cipher_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 #[path = "security_mlo_tests.rs"]
 mod mlo_tests;
 
@@ -26,15 +29,109 @@ fn fresh_nonce_with(
     Ok(*bytes)
 }
 
+/// One temporal or integrity key as both firmware key ABIs carry it: the
+/// 32-octet key field of SEC_KEY_CMD v1 (`iwl_sec_key_cmd.u.add.key`) and of
+/// ADD_STA_KEY v2/v3 (`iwl_mvm_add_sta_key_common.key`), zero beyond the
+/// cipher's own length (Linux copies `key->keylen` octets into a zeroed
+/// command), with its standard RSN cipher suite type. Equality compares
+/// the cipher and material; Debug never renders material.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    bytes: [u8; 32],
+    len: u8,
+    cipher: u8,
+}
+
+impl Key {
+    /// `material` must be exactly the data (CCMP/GCMP), BIP, TKIP (32: TK,
+    /// TX and RX Michael keys in nl80211 order) or WEP (5/13) cipher's key
+    /// length (`wpa_cipher_key_len`). Only an external supplicant installs
+    /// TKIP/WEP keys; the in-driver handshake never negotiates them.
+    pub fn new(cipher: u8, material: &[u8]) -> Option<Self> {
+        let len = narf_wireless::rsn::data_cipher_key_len(cipher)
+            .or(narf_wireless::rsn::mgmt_cipher_key_len(cipher))
+            .or(legacy_cipher_key_len(cipher))?;
+        if material.len() != len {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        bytes[..len].copy_from_slice(material);
+        Some(Self {
+            bytes,
+            len: len as u8,
+            cipher,
+        })
+    }
+    /// A CCMP-128 PTK/GTK.
+    pub fn ccmp(material: [u8; 16]) -> Self {
+        Self::new(narf_wireless::rsn::CIPHER_CCMP_128, &material).unwrap()
+    }
+    /// A BIP-CMAC-128 IGTK.
+    pub fn cmac(material: [u8; 16]) -> Self {
+        Self::new(narf_wireless::rsn::CIPHER_BIP_CMAC_128, &material).unwrap()
+    }
+    /// The key's own octets.
+    pub fn material(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+    /// The zero-padded 32-octet firmware key field.
+    pub fn field(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+    /// The standard RSN cipher suite type (00-0F-AC:n).
+    pub fn cipher(&self) -> u8 {
+        self.cipher
+    }
+}
+
+/// The key length of a pre-RSNA or TKIP data cipher (`WLAN_KEY_LEN_*`).
+pub const fn legacy_cipher_key_len(cipher: u8) -> Option<usize> {
+    use narf_wireless::rsn::{CIPHER_TKIP, CIPHER_WEP104, CIPHER_WEP40};
+    match cipher {
+        CIPHER_WEP40 => Some(5),
+        CIPHER_TKIP => Some(32),
+        CIPHER_WEP104 => Some(13),
+        _ => None,
+    }
+}
+
+/// TKIP or WEP: mac80211 associates without HT/VHT/HE/EHT when the
+/// pairwise cipher is one of these (`ieee80211_mgd_assoc`).
+pub const fn legacy_cipher(cipher: u8) -> bool {
+    legacy_cipher_key_len(cipher).is_some()
+}
+
+/// WEP-40 or WEP-104.
+pub const fn wep_cipher(cipher: u8) -> bool {
+    matches!(
+        cipher,
+        narf_wireless::rsn::CIPHER_WEP40 | narf_wireless::rsn::CIPHER_WEP104
+    )
+}
+
+impl Zeroize for Key {
+    fn zeroize(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+impl core::fmt::Debug for Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Key")
+            .field("cipher", &self.cipher)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct KeyUpdate {
-    pub pairwise: Option<[u8; 16]>,
-    pub group: [u8; 16],
+    pub pairwise: Option<Key>,
+    pub group: Key,
     pub group_id: u8,
     pub group_rx_pn: u64,
-    /// 802.11w Integrity GTK (BIP-CMAC-128) + its key index, present only
-    /// when management-frame protection was negotiated (PSK or SAE).
+    /// 802.11w Integrity GTK + its key index, present only when
+    /// management-frame protection was negotiated (PSK or SAE).
     /// IGTK material, key index and the KDE IPN (receive replay floor).
-    pub igtk: Option<([u8; 16], u16, u64)>,
+    pub igtk: Option<(Key, u16, u64)>,
     /// Each accepted further MLD link's own GTK/IGTK from its MLO GTK/IGTK
     /// KDEs, in `Session::with_further_links` order. Empty otherwise.
     pub links: Vec<LinkGroupKeys>,
@@ -44,10 +141,10 @@ pub struct KeyUpdate {
 /// installed only on that link's firmware STA (`iwl_mld_get_key_sta_mask`).
 pub struct LinkGroupKeys {
     pub link_id: u8,
-    pub group: [u8; 16],
+    pub group: Key,
     pub group_id: u8,
     pub group_rx_pn: u64,
-    pub igtk: Option<([u8; 16], u16, u64)>,
+    pub igtk: Option<(Key, u16, u64)>,
 }
 
 impl core::fmt::Debug for LinkGroupKeys {
@@ -236,9 +333,9 @@ mod tests {
         let reply = session.process(&m3).unwrap();
         let keys = reply.keys.unwrap();
         if !session.complete()
-            || keys.group != [0x44; 16]
+            || keys.group.material() != [0x44; 16]
             || keys.group_id != 1
-            || keys.pairwise.unwrap().as_slice() != hex("f54200ef831912972fc8f81c95b606a7")
+            || keys.pairwise.unwrap().material() != hex("f54200ef831912972fc8f81c95b606a7")
         {
             return TestResult::Fail("independent PTK/GTK vector mismatch");
         }
@@ -297,7 +394,7 @@ mod tests {
                 .keys
                 .as_ref()
                 .and_then(|keys| keys.pairwise)
-                .is_none_or(|key| key.as_slice() != hex("f54200ef831912972fc8f81c95b606a7"))
+                .is_none_or(|key| key.material() != hex("f54200ef831912972fc8f81c95b606a7"))
         {
             return TestResult::Fail("independent EAPOL3 key-install vector mismatch");
         }
@@ -459,7 +556,7 @@ mod tests {
             return TestResult::Fail("bad rekey MIC changed active PTK/replay");
         }
         let m4 = session.process(&rekey3).unwrap();
-        if m4.keys.as_ref().unwrap().pairwise.unwrap().as_slice()
+        if m4.keys.as_ref().unwrap().pairwise.unwrap().material()
             != hex("fbf6cf6105dcc23f7ef544dcb168dbb4")
             || session.pending_rekey.is_some()
             || session.replay != 4
@@ -609,6 +706,9 @@ pub(super) type RsnExtensions = (Option<Vec<u8>>, Option<Vec<u8>>);
 pub struct Session {
     akm: Akm,
     pmf: bool,
+    /// Negotiated pairwise, group and group-management suites: the TK,
+    /// GTK and IGTK lengths and the cipher each installed key carries.
+    ciphers: narf_wireless::rsn::Ciphers,
     pmk: [u8; 32],
     ap: [u8; 6],
     local: [u8; 6],
@@ -656,6 +756,21 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// The negotiated pairwise cipher suite type (00-0F-AC:n).
+    pub(super) fn pairwise_suite(&self) -> u8 {
+        self.ciphers.pairwise
+    }
+
+    /// The negotiated AKM suite type (00-0F-AC:n).
+    pub(super) fn akm_suite(&self) -> u8 {
+        match self.akm {
+            Akm::Wpa2Psk => 2,
+            Akm::Wpa2PskSha256 => 6,
+            Akm::Wpa3Sae => 8,
+            Akm::Wpa3SaeExtKey => 24,
+        }
+    }
+
     pub fn new(
         akm: Akm,
         pmk: [u8; 32],
@@ -667,6 +782,7 @@ impl Session {
         Self {
             akm,
             pmf: matches!(akm, Akm::Wpa3Sae | Akm::Wpa3SaeExtKey),
+            ciphers: narf_wireless::rsn::Ciphers::LEGACY,
             pmk,
             ap,
             local,
@@ -690,10 +806,45 @@ impl Session {
     pub fn complete(&self) -> bool {
         self.complete
     }
+    /// KCK, KEK, last accepted replay counter and AKM suite type of the
+    /// current PTK: the `cfg80211_gtk_rekey_data` wpa_supplicant hands to
+    /// `NL80211_CMD_SET_REKEY_OFFLOAD` after each completed handshake.
+    pub(super) fn rekey_offload(&self) -> Option<(&[u8], &[u8], u64, u8)> {
+        let ptk = self.ptk.as_ref().filter(|_| self.complete)?;
+        let akm = match self.akm {
+            Akm::Wpa2Psk => 2,
+            Akm::Wpa2PskSha256 => 6,
+            Akm::Wpa3Sae => 8,
+            Akm::Wpa3SaeExtKey => 24,
+        };
+        Some((&ptk.kck, &ptk.kek, self.replay, akm))
+    }
+    /// Firmware completed Group Key Handshakes in D3 up to replay counter
+    /// `counter` (`ieee80211_gtk_rekey_notify`): later EAPOL-Key frames must
+    /// exceed it. The counter never moves backwards.
+    pub(super) fn advance_replay(&mut self, counter: u64) {
+        self.replay = self.replay.max(counter);
+    }
     /// PMF is negotiated by the RSNE, independently of the PSK/SAE AKM.
     pub(super) fn with_pmf(mut self, pmf: bool) -> Self {
         self.pmf = pmf;
         self
+    }
+
+    /// The association plan's negotiated suites (`JoinPlan::ciphers`):
+    /// the PTK carries a TK of the pairwise cipher's length, M1/M3 name
+    /// that Key Length, and GTK/IGTK KDEs must have the group and group
+    /// management ciphers' lengths (hostap `wpa_supplicant_send_2_of_4`,
+    /// `wpa_supplicant_check_group_cipher`, `wpa_supplicant_install_igtk`).
+    pub(super) fn with_ciphers(
+        mut self,
+        ciphers: narf_wireless::rsn::Ciphers,
+    ) -> Result<Self, &'static str> {
+        if !ciphers.valid() || self.ptk.is_some() || !self.last_request.is_empty() {
+            return Err("invalid negotiated RSNA cipher suites");
+        }
+        self.ciphers = ciphers;
+        Ok(self)
     }
 
     pub(super) fn with_mld(
@@ -743,6 +894,16 @@ impl Session {
         }
         self.further = links;
         Ok(())
+    }
+
+    /// Links the AP MLD removed (ML reconfiguration) no longer receive
+    /// group keys: their MLO GTK/IGTK KDEs are not required any more.
+    pub(super) fn remove_further_links(&mut self, links: u16) {
+        for link in &mut self.further {
+            if links & (1 << link.context.link_id()) != 0 {
+                link.accepted = false;
+            }
+        }
     }
 
     /// Echo `rsn` (the exact association-request RSNE body) in message 2
@@ -815,6 +976,7 @@ impl Session {
                 candidate.sta_rsn = self.sta_rsn.clone();
                 candidate.rsn_extensions = self.rsn_extensions.clone();
                 candidate.pmf = self.pmf;
+                candidate.ciphers = self.ciphers;
                 candidate.mld = self.mld.clone();
                 candidate.further = self.further.clone();
                 let reply = candidate.process_inner(pdu, true)?;
@@ -854,7 +1016,7 @@ impl Session {
         if pdu.len() != 99 + key.key_data.len()
             || key.descriptor_type != KEY_DESCRIPTOR_RSN
             || key.key_information & 7 != self.akm.ki_version()
-            || key.key_length != 16
+            || usize::from(key.key_length) != self.ciphers.pairwise_key_len()
         {
             return Err("unsupported EAPOL key format");
         }
@@ -880,9 +1042,14 @@ impl Session {
                 .map_or((self.ap, self.local), |context| {
                     (context.peer_mld(), context.own_mld())
                 });
-            let ptk = self
-                .akm
-                .derive_ptk(&self.pmk, &ap, &local, &key.key_nonce, &self.snonce, 16);
+            let ptk = self.akm.derive_ptk(
+                &self.pmk,
+                &ap,
+                &local,
+                &key.key_nonce,
+                &self.snonce,
+                self.ciphers.pairwise_key_len(),
+            );
             let mut reply = KeyFrame::empty(16);
             // hostap wpa_supplicant_send_2_of_4 sets Secure when the
             // current PTK remains installed. A fresh candidate must retain
@@ -1008,8 +1175,8 @@ impl Session {
                                 mlo::Profile {
                                     rsne,
                                     rsnxe: rsnxe.as_deref(),
-                                    gtk_len: 16,
-                                    igtk_len: Some(16),
+                                    gtk_len: self.ciphers.group_key_len(),
+                                    igtk_len: Some(self.ciphers.mgmt_key_len()),
                                 },
                             )
                         })
@@ -1030,8 +1197,8 @@ impl Session {
                     mlo::Profile {
                         rsne: &rsne,
                         rsnxe: rsnxe.as_deref(),
-                        gtk_len: 16,
-                        igtk_len: Some(16),
+                        gtk_len: self.ciphers.group_key_len(),
+                        igtk_len: Some(self.ciphers.mgmt_key_len()),
                     },
                 )
                 .map_err(|_| "native MLD authenticated per-link key data invalid")?
@@ -1039,10 +1206,11 @@ impl Session {
                 let selected = keys
                     .next()
                     .ok_or("native MLD association-link keys absent")?;
-                let (group, group_id, pn, igtk) = mld_link_material(selected)?;
+                let (group, group_id, pn, igtk) = mld_link_material(selected, self.ciphers)?;
                 for link in keys {
                     let link_id = link.link_id;
-                    let (group, group_id, group_rx_pn, igtk) = mld_link_material(link)?;
+                    let (group, group_id, group_rx_pn, igtk) =
+                        mld_link_material(link, self.ciphers)?;
                     if group_rx_pn >> 48 != 0 {
                         return Err("invalid further-link GTK replay counter");
                     }
@@ -1062,22 +1230,23 @@ impl Session {
                 let gtk = rekey::parse_gtk_kde(&clear).ok_or("message lacks GTK")?;
                 let group_id = gtk.key_id;
                 let gtk = Zeroizing::new(gtk.gtk);
-                let group = gtk
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid CCMP GTK length")?;
-                let igtk = rekey::parse_igtk_kde(&clear).map(|key| (key.igtk, key.key_id, key.ipn));
+                let group = Key::new(self.ciphers.group, &gtk).ok_or("invalid GTK length")?;
+                // Without PMF an IGTK KDE is ignored, as before.
+                let igtk = rekey::parse_igtk_kde(&clear)
+                    .filter(|_| self.pmf)
+                    .map(|key| {
+                        let material = Zeroizing::new(key.igtk.clone());
+                        Key::new(self.ciphers.group_mgmt, &material)
+                            .map(|igtk| (igtk, key.key_id, key.ipn))
+                            .ok_or("invalid IGTK length")
+                    })
+                    .transpose()?;
                 (group, group_id, u64::from_le_bytes(key.key_rsc), igtk)
             };
             let pairwise = if self.complete {
                 None
             } else {
-                Some(
-                    ptk.tk
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "invalid TK length")?,
-                )
+                Some(Key::new(self.ciphers.pairwise, &ptk.tk).ok_or("invalid TK length")?)
             };
             if pn >> 48 != 0 {
                 return Err("invalid GTK replay counter");
@@ -1180,23 +1349,21 @@ fn matches_rsnxe(mut bytes: &[u8], expected: Option<&[u8]>) -> bool {
 }
 
 /// One link's authenticated MLO GTK/IGTK as native key material.
-type LinkMaterial = ([u8; 16], u8, u64, Option<([u8; 16], u16, u64)>);
-fn mld_link_material(keys: mlo::Keys) -> Result<LinkMaterial, &'static str> {
+type LinkMaterial = (Key, u8, u64, Option<(Key, u16, u64)>);
+fn mld_link_material(
+    keys: mlo::Keys,
+    ciphers: narf_wireless::rsn::Ciphers,
+) -> Result<LinkMaterial, &'static str> {
     let group_id = keys.gtk.key_id;
     let pn = u64::from_le_bytes(keys.gtk.rsc);
     let gtk = Zeroizing::new(keys.gtk.key);
-    let group = gtk
-        .as_slice()
-        .try_into()
-        .map_err(|_| "invalid native MLD GTK length")?;
+    let group = Key::new(ciphers.group, &gtk).ok_or("invalid native MLD GTK length")?;
     let igtk = keys
         .igtk
-        .map(|key| -> Result<([u8; 16], u16, u64), &'static str> {
+        .map(|key| -> Result<(Key, u16, u64), &'static str> {
             let material = Zeroizing::new(key.key);
-            let material = material
-                .as_slice()
-                .try_into()
-                .map_err(|_| "invalid native MLD IGTK length")?;
+            let material =
+                Key::new(ciphers.group_mgmt, &material).ok_or("invalid native MLD IGTK length")?;
             let mut ipn = [0; 8];
             ipn[..6].copy_from_slice(&key.ipn);
             Ok((material, key.key_id, u64::from_le_bytes(ipn)))

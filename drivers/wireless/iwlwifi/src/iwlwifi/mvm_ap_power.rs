@@ -1,5 +1,8 @@
-//! Tag7 AP qualification: a planned ceiling is not an installed receipt.
-//! Only the native two-command transaction marks this power owner ready.
+//! AP/GO/monitor transmit power: a planned ceiling is not an installed
+//! receipt. Only the native REDUCE_TX_POWER transaction marks this power
+//! owner ready. A Linux source sends SET_LINK alone (iwl_mvm_set_tx_power at
+//! start_ap, or BSS_CHANGED_TXPOWER on a monitor/IBSS vif's chanctx); a
+//! signed tag7/tag9/tag11/tag12 program also sends its SET_CHAINS table.
 use super::power;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
@@ -9,16 +12,45 @@ use narf_wireless::reg::RegulatoryDomain;
 
 pub(in crate::iwlwifi) struct Fence {
     emission: power::Emission,
-    cap: narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
+    /// The signed program's capability; `None` for a Linux source.
+    cap: Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
     maximum: i16,
     gain: i16,
     channel: u8,
+    /// A monitor chandef's 40/80/160MHz span: every host decision then
+    /// covers each of its subchannels.
+    span: Option<super::phy::Span>,
     planned: i16,
     ready: AtomicBool,
 }
 impl Fence {
+    /// The current host checks.
+    fn host(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
+        if !domain.country_code.iter().all(u8::is_ascii_uppercase) {
+            return Err("MVM AP current host country unavailable");
+        }
+        if self.emission == power::Emission::P2pGo
+            && !super::super::p2p_go::host_allows(
+                domain,
+                super::super::native_band::Channel::legacy(self.channel)
+                    .ok_or("MVM GO native channel absent")?,
+            )
+        {
+            return Err("MVM GO current host NO_P2P prohibits initiation");
+        }
+        let power = power::span_power(domain, self.channel, self.span)
+            .ok_or("MVM AP current host initiation/power prohibited")?;
+        let ceiling = (i16::from(power) * 8 - self.gain).min(self.maximum);
+        if ceiling < self.planned {
+            return Err("MVM AP qualified/current ceiling tightened");
+        }
+        Ok(())
+    }
     pub(in crate::iwlwifi) fn check(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
         use narf_capabilities::{Cap, CapError, CapOp, Read};
+        let Some(cap) = self.cap else {
+            return self.host(domain);
+        };
         struct Check<'a>(&'a Fence, &'a RegulatoryDomain);
         impl CapOp<narf_firmware::FirmwareBlob, Read> for Check<'_> {
             type Output = Result<(), &'static str>;
@@ -26,32 +58,10 @@ impl Fence {
                 self,
                 _: &Cap<narf_firmware::FirmwareBlob, Read>,
             ) -> Result<Self::Output, CapError> {
-                Ok((|| {
-                    if !self.1.country_code.iter().all(u8::is_ascii_uppercase) {
-                        return Err("MVM AP current host country unavailable");
-                    }
-                    if self.0.emission == power::Emission::P2pGo
-                        && !super::super::p2p_go::host_allows(
-                            self.1,
-                            super::super::native_band::Channel::legacy(self.0.channel)
-                                .ok_or("MVM GO native channel absent")?,
-                        )
-                    {
-                        return Err("MVM GO current host NO_P2P prohibits initiation");
-                    }
-                    let power =
-                        super::super::connection::host_channel_power(self.1, self.0.channel, true)
-                            .ok_or("MVM AP current host initiation/power prohibited")?;
-                    let ceiling = (i16::from(power) * 8 - self.0.gain).min(self.0.maximum);
-                    if ceiling < self.0.planned {
-                        return Err("MVM AP qualified/current ceiling tightened");
-                    }
-                    Ok(())
-                })())
+                Ok(self.0.host(self.1))
             }
         }
-        self.cap
-            .invoke(Check(self, domain))
+        cap.invoke(Check(self, domain))
             .map_err(|_| "MVM AP signed tag7 source retired")?
     }
     pub(in crate::iwlwifi) fn check_role(&self, go: bool) -> Result<(), &'static str> {
@@ -63,6 +73,20 @@ impl Fence {
             }
         {
             return Err("MVM AP/GO signed emission purpose differs from actual role");
+        }
+        Ok(())
+    }
+    /// A monitor injection program; an AP/GO program never qualifies it.
+    pub(in crate::iwlwifi) fn check_monitor(&self) -> Result<(), &'static str> {
+        if self.emission != power::Emission::MonitorInject {
+            return Err("MVM monitor injection emission purpose differs from actual role");
+        }
+        Ok(())
+    }
+    /// An IBSS program; no AP/GO/monitor program qualifies an IBSS.
+    pub(in crate::iwlwifi) fn check_ibss(&self) -> Result<(), &'static str> {
+        if self.emission != power::Emission::Ibss {
+            return Err("MVM IBSS emission purpose differs from actual role");
         }
         Ok(())
     }
@@ -88,26 +112,55 @@ pub(in crate::iwlwifi) struct Plan {
 }
 impl Plan {
     pub(super) fn new(
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: power::TxPowerSource,
         own: [u8; 6],
         channel: u8,
         domain: &RegulatoryDomain,
     ) -> Result<Self, &'static str> {
-        Self::new_role(source, binding, own, channel, domain, false)
+        Self::new_role(source, own, channel, domain, false)
     }
     pub(super) fn new_go(
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: power::TxPowerSource,
         own: [u8; 6],
         channel: u8,
         domain: &RegulatoryDomain,
     ) -> Result<Self, &'static str> {
-        Self::new_role(source, binding, own, channel, domain, true)
+        Self::new_role(source, own, channel, domain, true)
+    }
+    /// Monitor injection on `channel` (the chandef primary) over `span`:
+    /// the monitor MAC's link power is the lowest host ceiling of every
+    /// subchannel, capped at the NVM default (mac80211 recalculates a
+    /// monitor vif's txpower on chanctx assignment; mvm sends it through
+    /// `iwl_mvm_set_tx_power`).
+    pub(super) fn new_monitor(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        span: Option<super::phy::Span>,
+        domain: &RegulatoryDomain,
+    ) -> Result<Self, &'static str> {
+        Self::new_emission(
+            source,
+            own,
+            channel,
+            span,
+            domain,
+            power::Emission::MonitorInject,
+        )
+    }
+    /// A legacy20 IBSS on `channel`: the IBSS MAC's link power is the host
+    /// ceiling capped at the NVM default, as mac80211 sets the vif txpower
+    /// on chanctx assignment and mvm sends it (`iwl_mvm_set_tx_power`).
+    pub(super) fn new_ibss(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        domain: &RegulatoryDomain,
+    ) -> Result<Self, &'static str> {
+        Self::new_emission(source, own, channel, None, domain, power::Emission::Ibss)
     }
     fn new_role(
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: power::TxPowerSource,
         own: [u8; 6],
         channel: u8,
         domain: &RegulatoryDomain,
@@ -118,7 +171,18 @@ impl Plan {
         } else {
             power::Emission::ApLegacy
         };
-        let prepared = power::parse_retained(source, binding, own, channel, emission)?;
+        Self::new_emission(source, own, channel, None, domain, emission)
+    }
+    fn new_emission(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        span: Option<super::phy::Span>,
+        domain: &RegulatoryDomain,
+        emission: power::Emission,
+    ) -> Result<Self, &'static str> {
+        let mut prepared = power::parse_retained(source, own, channel, emission)?;
+        prepared.bind_span(span);
         let planned = prepared.host_ceiling(domain)?;
         let (cap, maximum, gain) = prepared.ap_source();
         let fence = Arc::new(Fence {
@@ -127,6 +191,7 @@ impl Plan {
             maximum,
             gain,
             channel,
+            span,
             planned,
             ready: AtomicBool::new(false),
         });
@@ -137,8 +202,12 @@ impl Plan {
         self,
         hw: &mut super::super::runtime::Hardware,
     ) -> Result<Box<power::Prepared>, &'static str> {
-        let (chains, link) = self.prepared.ap_commands(self.fence.planned);
-        for body in [chains, link] {
+        // bss_conf.txpower: the user level bounds the AP/GO link (§3.182).
+        let (chains, link) = self.prepared.ap_commands(power::Prepared::ap_user_power(
+            self.fence.planned,
+            hw.user_tx_power(),
+        ));
+        for body in chains.into_iter().chain([link]) {
             let response = hw.command(1, 0x9f, &body).await?;
             if !response.payload.is_empty() {
                 return Err("MVM AP SAR/link native receipt invalid");

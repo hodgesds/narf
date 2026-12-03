@@ -9,7 +9,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_wireless::reg::RegulatoryDomain;
 
 pub(in crate::iwlwifi) struct Fence {
-    cap: narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
+    /// The signed tag8 program's capability; `None` for a Linux source.
+    cap: Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
     maximum: i16,
     gain: i16,
     channel: u8,
@@ -17,8 +18,23 @@ pub(in crate::iwlwifi) struct Fence {
     ready: AtomicBool,
 }
 impl Fence {
+    /// The current host checks.
+    fn host(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
+        if !domain.country_code.iter().all(u8::is_ascii_uppercase) {
+            return Err("MVM P2P current host country unavailable");
+        }
+        let host = super::super::connection::host_channel_power(domain, self.channel, true)
+            .ok_or("MVM P2P current host initiation prohibited")?;
+        if (i16::from(host) * 8 - self.gain).min(self.maximum) < self.planned {
+            return Err("MVM P2P qualified/current power ceiling tightened");
+        }
+        Ok(())
+    }
     pub(in crate::iwlwifi) fn check(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
         use narf_capabilities::{Cap, CapError, CapOp, Read};
+        let Some(cap) = self.cap else {
+            return self.host(domain);
+        };
         struct Check<'a>(&'a Fence, &'a RegulatoryDomain);
         impl CapOp<narf_firmware::FirmwareBlob, Read> for Check<'_> {
             type Output = Result<(), &'static str>;
@@ -26,22 +42,10 @@ impl Fence {
                 self,
                 _: &Cap<narf_firmware::FirmwareBlob, Read>,
             ) -> Result<Self::Output, CapError> {
-                Ok((|| {
-                    if !self.1.country_code.iter().all(u8::is_ascii_uppercase) {
-                        return Err("MVM P2P current host country unavailable");
-                    }
-                    let host =
-                        super::super::connection::host_channel_power(self.1, self.0.channel, true)
-                            .ok_or("MVM P2P current host initiation prohibited")?;
-                    if (i16::from(host) * 8 - self.0.gain).min(self.0.maximum) < self.0.planned {
-                        return Err("MVM P2P qualified/current power ceiling tightened");
-                    }
-                    Ok(())
-                })())
+                Ok(self.0.host(self.1))
             }
         }
-        self.cap
-            .invoke(Check(self, domain))
+        cap.invoke(Check(self, domain))
             .map_err(|_| "MVM P2P original signed tag8 source retired")?
     }
     pub(in crate::iwlwifi) fn ready(&self) -> Result<(), &'static str> {
@@ -64,13 +68,12 @@ pub(in crate::iwlwifi) struct Plan {
 }
 impl Plan {
     pub(in crate::iwlwifi) fn new(
-        source: crate::firmware_asset::Asset,
-        binding: [u8; 32],
+        source: power::TxPowerSource,
         own: [u8; 6],
         channel: u8,
         domain: &RegulatoryDomain,
     ) -> Result<Self, &'static str> {
-        let prepared = power::parse_for(source, binding, own, channel, power::Emission::P2pDevice)?;
+        let prepared = power::prepare_for(source, own, channel, power::Emission::P2pDevice)?;
         let planned = prepared.host_ceiling(domain)?;
         let (cap, maximum, gain) = prepared.ap_source();
         let fence = Arc::new(Fence {
@@ -88,13 +91,16 @@ impl Plan {
         self,
         hw: &mut super::super::runtime::Hardware,
     ) -> Result<(), &'static str> {
-        let chains = self.prepared.scan_chain_command();
-        let mut device = [0; 44];
-        super::super::boot_context::put32(&mut device, 0, 1);
-        device[8..10].copy_from_slice(&self.fence.planned.to_le_bytes());
-        for body in [chains, device] {
-            if !hw.command(1, 0x9f, &body).await?.payload.is_empty() {
-                return Err("MVM P2P SAR/device native receipt extent invalid");
+        // A signed tag8 program sends its SAR and device limit. Linux sends
+        // no REDUCE_TX_POWER for a P2P DEVICE vif (the BIOS SAR stays).
+        if let Some(chains) = self.prepared.scan_chain_command() {
+            let mut device = [0; 44];
+            super::super::boot_context::put32(&mut device, 0, 1);
+            device[8..10].copy_from_slice(&self.fence.planned.to_le_bytes());
+            for body in [chains, device] {
+                if !hw.command(1, 0x9f, &body).await?.payload.is_empty() {
+                    return Err("MVM P2P SAR/device native receipt extent invalid");
+                }
             }
         }
         hw.source_fence()?.invoke(|| Ok(()))?;

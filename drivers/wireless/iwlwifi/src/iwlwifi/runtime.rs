@@ -425,9 +425,17 @@ pub struct BootImage {
     prepare: Option<super::gen2_prepare::Owner>,
     phy_config: u32,
     _sections: Vec<DmaBuffer>,
+    /// The trailing `_sections` after the paging separator
+    /// (`trans->init_dram.paging`, CSS block first).
+    paging: usize,
 }
 
 impl BootImage {
+    /// `trans->init_dram.paging` for the ini paging region.
+    pub(super) fn paging_blocks(&self) -> &[DmaBuffer] {
+        &self._sections[self._sections.len() - self.paging..]
+    }
+
     pub fn set_pnvm(&mut self, chunks: &[&[u8]], fragmented: bool) -> Result<(), &'static str> {
         if chunks.is_empty() || chunks.len() > 64 {
             return Err("invalid PNVM chunks");
@@ -492,6 +500,12 @@ impl BootImage {
         let context = dma_alloc(boot_context::CONTEXT_BYTES)?;
         let mut scratch_bytes = boot_context::scratch(hw_rev, rx.free.dma_addr().raw());
         let mut sections = Vec::with_capacity(map.len());
+        // The paging map follows the UMAC and LMAC maps.
+        let paging_map = boot_context::DRAM_MAP_OFFSET + 2 * boot_context::DRAM_ENTRIES * 8;
+        let paging = map
+            .iter()
+            .filter(|(_, offset)| *offset >= paging_map)
+            .count();
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
             let buffer = dma_alloc(payload.len())?;
@@ -522,6 +536,7 @@ impl BootImage {
             prepare: None,
             phy_config: parsed.api.phy_config,
             _sections: sections,
+            paging,
         })
     }
     fn gen2(
@@ -544,6 +559,11 @@ impl BootImage {
         let mut bytes =
             super::context_v1::header(hw_rev, queues).map_err(|_| "invalid Gen2 boot queues")?;
         let map = super::context_v1::section_map(parsed).map_err(|_| "invalid Gen2 sections")?;
+        let paging_map = super::context_v1::DRAM_OFFSET + 2 * super::context_v1::DRAM_ENTRIES * 8;
+        let paging = map
+            .iter()
+            .filter(|(_, offset)| *offset >= paging_map)
+            .count();
         let mut sections = Vec::with_capacity(map.len());
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
@@ -575,6 +595,7 @@ impl BootImage {
             prepare: Some(super::gen2_prepare::Owner::default()),
             phy_config: parsed.api.phy_config,
             _sections: sections,
+            paging,
         })
     }
 }
@@ -586,6 +607,8 @@ struct Resources {
     commands: CommandQueue,
     boot: BootImage,
     data: Vec<super::data_queue::DataQueue>,
+    /// The ini debug TLVs and DRAM monitor (runtime_debug_ini.rs).
+    debug: Option<alloc::boxed::Box<debug_owner::DebugIni>>,
 }
 
 /// Serialized by an async mutex in the interface. Command waits drive
@@ -635,9 +658,27 @@ pub struct Hardware {
     versions: Vec<u8>,
     band_in_rx: bool,
     scan_fixed_antenna: bool,
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (twt.rs).
+    protected_twt: bool,
     /// Actual TLV capabilities59(hidden6GHz) and10(TPC report), separate
     /// from API59(BAND_IN_RX_DATA) and from the native MLD consumer.
     scan_six_capabilities: u8,
+    /// The station power-save gates of the running image (ps.rs): TLV18
+    /// flag UAPSD_SUPPORT, API BEACON_FILTER_V4, CAPA P2P_SCM_UAPSD and
+    /// SHORT_PM_TIMEOUTS, as `iwl_fw_has_{api,capa}` reads them.
+    power_save_firmware: super::ps::Firmware,
+    /// `sdata->u.mgd.powersave` for the next association (smps.rs) and the
+    /// station PHY's valid RX antennas as last programmed through RLC.
+    user_power_save: bool,
+    /// The nl80211 user TX power limit in dBm (`link->user_power_level`;
+    /// `None` = NL80211_TX_POWER_AUTOMATIC), a further bound on link power.
+    user_tx_power: Option<i8>,
+    /// The user limit changed since the station owner last serviced it.
+    user_tx_power_pending: bool,
+    /// TX status counters and radio times for GET_STATION/GET_SURVEY
+    /// (station_stats.rs).
+    station_radio: alloc::boxed::Box<super::station_stats::Radio>,
+    station_rx_chains: u32,
     /// The actual installed6GHz AP power/HE snapshot. This constraint
     /// gate is checked after native credit waits at every TX publication.
     six_tx_profile: Option<alloc::sync::Arc<super::six_ghz_station::Profile>>,
@@ -663,10 +704,18 @@ pub struct Hardware {
     p2p: p2p::State,
     #[cfg(feature = "builtin")]
     ap_gen2: Option<super::ap_gen2_wire::Adapter>,
+    /// Module build: the API77 legacy station/PHY ABI facts read (the
+    /// adapter itself is not retained: the module carries no AP role).
+    #[cfg(feature = "module")]
+    gen2_listener_abi: bool,
     mld_link: Option<alloc::sync::Arc<super::sc_mlo::Binding>>,
     eht_source: Option<super::sc_eht::Source>,
     bios_versions: Vec<u8>,
+    /// Capability/API maps and ucode version for BIOS platform commands.
+    platform_facts: super::firmware_api::PlatformFacts,
     platform_power: platform_power::State,
+    /// Thermal management and hardware-kill reporting (thermal.rs).
+    thermal: Option<alloc::boxed::Box<thermal_owner::Thermal>>,
     shared_memory: smem::State,
     armed: bool,
     failed: bool,
@@ -715,6 +764,21 @@ impl Hardware {
             master,
             native,
         }
+    }
+    /// [`Self::new`] in a frame of its own, boxed: the several-KiB transport
+    /// must not pass through the async boot chain by value
+    /// (build/frame-budget.txt).
+    #[cfg(feature = "builtin")]
+    #[inline(never)]
+    pub(super) fn new_boxed(
+        device: narf_bus::BusDevice,
+        cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+        region: narf_bus::MmioRegion,
+        parsed: &ParsedUcode<'_>,
+        format: rx_rfh::CompletionFormat,
+        sc_identity: Option<super::firmware_identity::Sc>,
+    ) -> Result<alloc::boxed::Box<Self>, &'static str> {
+        Self::new(device, cap, region, parsed, format, sc_identity).map(alloc::boxed::Box::new)
     }
     pub(super) fn new(
         device: narf_bus::BusDevice,
@@ -769,6 +833,7 @@ impl Hardware {
                 commands,
                 boot,
                 data: Vec::new(),
+                debug: None,
             }),
             device,
             cap,
@@ -781,8 +846,15 @@ impl Hardware {
             versions: parsed.api.commands.to_vec(),
             band_in_rx: parsed.api.api_changes[1] & (1 << 27) != 0,
             scan_fixed_antenna: parsed.api.has_capability(111),
+            protected_twt: parsed.api.has_capability(super::twt::CAPA_PROTECTED_TWT),
             scan_six_capabilities: u8::from(parsed.api.has_capability(59))
                 | (u8::from(parsed.api.has_capability(10)) << 1),
+            power_save_firmware: super::ps::Firmware::from_api(&parsed.api),
+            user_power_save: super::ps::ps_on_by_default(super::ps::POWER_SCHEME),
+            user_tx_power: None,
+            user_tx_power_pending: false,
+            station_radio: alloc::boxed::Box::default(),
+            station_rx_chains: 0,
             six_tx_profile: None,
             #[cfg(feature = "builtin")]
             ap_owner: None,
@@ -806,10 +878,17 @@ impl Hardware {
             p2p: p2p::State::new(&parsed.api),
             #[cfg(feature = "builtin")]
             ap_gen2: None,
+            #[cfg(feature = "module")]
+            gen2_listener_abi: false,
             mld_link: None,
             eht_source: None,
             bios_versions: parsed.api.bios_commands.unwrap_or(&[]).to_vec(),
+            platform_facts: super::firmware_api::PlatformFacts::new(
+                &parsed.api,
+                parsed.header.version,
+            ),
             platform_power: platform_power::State::default(),
+            thermal: None,
             shared_memory: smem::State::new(parsed),
             armed: false,
             failed: false,
@@ -825,6 +904,28 @@ impl Hardware {
             bz: None,
             mld_station: sc,
         })
+    }
+
+    /// The API77 listener's ABI tuple (`ap_gen2_wire::Adapter`: STA_TYPE,
+    /// ADD_STA v12, the legacy PHY), which the Gen2 monitor requires. Built
+    /// in it is the retained AP consumer itself.
+    pub(in crate::iwlwifi) fn gen2_listener_abi(&self) -> bool {
+        #[cfg(feature = "builtin")]
+        return self.ap_legacy_selected();
+        #[cfg(feature = "module")]
+        return self.gen2_listener_abi;
+    }
+
+    /// Module build: record the API77 listener ABI facts at NVM time
+    /// (`retain_gen2_ap_adapter`'s read, without retaining an AP consumer,
+    /// so the station paths still see `ap_legacy_selected() == false`).
+    #[cfg(feature = "module")]
+    pub(in crate::iwlwifi) fn read_gen2_listener_abi(
+        &mut self,
+        api: &super::firmware_api::FirmwareApi<'_>,
+        nvm: &super::station_api::Nvm,
+    ) {
+        self.gen2_listener_abi = super::ap_gen2_wire::Adapter::read(api, nvm).is_ok();
     }
 
     pub(super) fn gen2_profile(&mut self) -> Result<super::gen2_profile::Profile, &'static str> {
@@ -898,6 +999,64 @@ impl Hardware {
 
     /// Command payload lookup normalizes a narrow ID like Linux. Keep raw
     /// notification lookup and data TX header encoding separate.
+    /// Station power-save firmware gates plus the command versions they
+    /// select (`iwl_fw_lookup_cmd_ver(MAC_PM_POWER_TABLE / POWER_TABLE_CMD)`).
+    /// `IWL_UCODE_TLV_CAPA_PROTECTED_TWT`: NL80211_EXT_FEATURE_PROTECTED_TWT.
+    pub(in crate::iwlwifi) fn protected_twt(&self) -> bool {
+        self.protected_twt
+    }
+    pub(in crate::iwlwifi) fn power_save_firmware(&self) -> super::ps::Firmware {
+        super::ps::Firmware {
+            mac_pm_version: self.version(1, 0xa9).map_or(0, |v| v.0),
+            device_power_version: self.version(1, 0x77).map_or(0, |v| v.0),
+            ..self.power_save_firmware
+        }
+    }
+
+    /// `ieee80211_set_power_mgmt` state the next association's SMPS mode
+    /// resolves from (smps.rs).
+    pub(in crate::iwlwifi) fn set_user_power_save(&mut self, enabled: bool) {
+        self.user_power_save = enabled;
+    }
+    pub(in crate::iwlwifi) fn user_power_save(&self) -> bool {
+        self.user_power_save
+    }
+    /// Record the user TX power limit; a change is pending until taken.
+    pub(in crate::iwlwifi) fn set_user_tx_power(&mut self, limit: Option<i8>) {
+        if core::mem::replace(&mut self.user_tx_power, limit) != limit {
+            self.user_tx_power_pending = true;
+        }
+    }
+    /// Whether the user limit changed since the last call.
+    pub(in crate::iwlwifi) fn take_user_tx_power_pending(&mut self) -> bool {
+        core::mem::take(&mut self.user_tx_power_pending)
+    }
+    pub(in crate::iwlwifi) fn user_tx_power_pending(&self) -> bool {
+        self.user_tx_power_pending
+    }
+    /// The radio-wide station statistics (station_stats.rs).
+    pub(in crate::iwlwifi) fn station_radio(&self) -> &super::station_stats::Radio {
+        &self.station_radio
+    }
+    pub(in crate::iwlwifi) fn station_radio_mut(&mut self) -> &mut super::station_stats::Radio {
+        &mut self.station_radio
+    }
+    /// `fw_has_capa(&fw->ucode_capa, bit)` for the running image.
+    pub(in crate::iwlwifi) fn firmware_capa(&self, bit: usize) -> bool {
+        self.platform_facts.capa(bit)
+    }
+    /// `fw_has_api(&fw->ucode_capa, bit)` for the running image.
+    pub(in crate::iwlwifi) fn firmware_api(&self, bit: usize) -> bool {
+        self.platform_facts.api(bit)
+    }
+    pub(in crate::iwlwifi) fn user_tx_power(&self) -> Option<i8> {
+        self.user_tx_power
+    }
+    /// The NVM RX antenna mask the station RLC was programmed with.
+    pub(in crate::iwlwifi) fn station_rx_chains(&self) -> u32 {
+        self.station_rx_chains
+    }
+
     pub(super) fn command_version(&self, group: u8, command: u8) -> Option<u8> {
         self.version(if group == 0 { 1 } else { group }, command)
             .map(|entry| entry.0)
@@ -976,6 +1135,13 @@ impl Hardware {
         #[cfg(feature = "builtin")]
         self.p2p.metadata(&parsed.api)?;
         self.prepare_station_profile(parsed)?;
+        // iwl_mvm_mac_start: iwl_mvm_mei_get_ownership before the firmware
+        // loads (mvm families only; mld has no iwlmei). Heap-held so the
+        // boot futures that embed this one do not grow.
+        #[cfg(feature = "builtin")]
+        if self.format != rx_rfh::CompletionFormat::Bz {
+            alloc::boxed::Box::pin(super::mei::before_start(self.device.addr)).await?;
+        }
         use core::{
             future::{poll_fn, Future},
             pin::pin,
@@ -996,6 +1162,10 @@ impl Hardware {
         };
         if result.is_err() {
             self.fail();
+        }
+        #[cfg(feature = "builtin")]
+        if let (Ok(mac), false) = (&result, self.format == rx_rfh::CompletionFormat::Bz) {
+            super::mei::started(self.device.addr, *mac, self.radio_killed());
         }
         result
     }
@@ -1032,12 +1202,27 @@ impl Hardware {
                     .prepare(&mut io, profile, hw_rev, parsed.api.phy_config)
                     .await
             }
-            .map_err(|_| "Gen2 APM/NIC preparation failed")?;
+            .map_err(|e| match e {
+                // iwl_pcie_prepare_card_hw: trans->csme_own, -EBUSY.
+                super::gen2_prepare::Error::CsmeOwned => "Wi-Fi device owned by CSME",
+                _ => "Gen2 APM/NIC preparation failed",
+            })?;
         } else {
             let control = self.mmio.read(CSR_HW_IF_CONFIG_REG);
             self.mmio.write(CSR_HW_IF_CONFIG_REG, control | (1 << 22));
-            self.poll_register(CSR_HW_IF_CONFIG_REG, 1 << 22, 1 << 22, 50)
-                .await?;
+            let ready = self
+                .poll_register(CSR_HW_IF_CONFIG_REG, 1 << 22, 1 << 22, 50)
+                .await;
+            // iwl_pcie_prepare_card_hw: a NIC that does not become ready
+            // while SAP is connected is CSME's (trans->csme_own).
+            #[cfg(feature = "builtin")]
+            if ready.is_err()
+                && self.format == rx_rfh::CompletionFormat::Ax210
+                && super::mei::is_connected()
+            {
+                return Err("Wi-Fi device owned by CSME");
+            }
+            ready?;
             self.mmio.write(0x88, 1 << 5); // OS_ALIVE mailbox
                                            // Reset before publishing DMA addresses, then retake ownership.
                                            // Bz reset lives in GP_CNTRL; older devices use CSR_RESET.
@@ -1102,6 +1287,10 @@ impl Hardware {
         self.armed = true;
         self.resources.rx.publish(&mut self.mmio)?;
         dma_barrier();
+        self.debug_early(parsed);
+        if self.format != rx_rfh::CompletionFormat::Qu {
+            self.write_scratch_bios();
+        }
         let boot = &self.resources.boot;
         if self.format == rx_rfh::CompletionFormat::Qu {
             super::context_v1::publish(&mut self.mmio, boot.context.dma_addr().raw())
@@ -1131,10 +1320,39 @@ impl Hardware {
         }
         self.finish_boot(parsed).await
     }
+    /// `iwl_pcie_ctxt_info_v2_alloc`'s BIOS fields: `control_flags_ext`
+    /// (DSBR URM bits, ECKV 32K clock) and `step_cfg` (UEFI STEP).
+    #[inline(never)]
+    fn write_scratch_bios(&mut self) {
+        let config = self.bios_boot_config();
+        let mut step = [0; 8];
+        boot_context::put32(&mut step, 0, config.step[0]);
+        boot_context::put32(&mut step, 4, config.step[1]);
+        if let Some(scratch) = self.resources.boot.scratch.as_ref() {
+            write_dma(
+                scratch,
+                boot_context::SCRATCH_CONTROL_FLAGS_EXT,
+                &config.control_flags_ext().to_le_bytes(),
+            );
+            write_dma(scratch, boot_context::SCRATCH_STEP_CFG, &step);
+            dma_barrier();
+        }
+    }
+
     async fn finish_boot(&mut self, parsed: &ParsedUcode<'_>) -> Result<[u8; 6], &'static str> {
         use super::regs::*;
         self.eht_source = None;
-        let alive = self.wait_notification(0, 1, 2000).await?;
+        let alive = match self.wait_notification(0, 1, 2000).await {
+            // iwl_m{vm,ld}: an ALIVE timeout collects HOST_ALIVE_TIMEOUT.
+            Err(e) if e == "firmware notification timed out" => {
+                self.debug_sync_time_point(super::debug_ini::tp::HOST_ALIVE_TIMEOUT);
+                return Err(e);
+            }
+            other => other?,
+        };
+        // iwl_pcie_check_hw_rf_kill at firmware start. Unified images run
+        // in RF-kill (`run_in_rfkill`); the state goes to cfg80211.
+        self.read_hw_rfkill();
         let alive_version = self
             .version(0, 1)
             .or_else(|| self.version(1, 1))
@@ -1150,6 +1368,7 @@ impl Hardware {
         if alive.payload.len() != expected || alive.payload[..2] != 0xcafeu16.to_le_bytes() {
             return Err("invalid firmware ALIVE notification");
         }
+        self.record_error_tables(parsed.api.error_tables, parsed.fw_version, &alive.payload);
         let sku = core::array::from_fn(|i| {
             u32::from_le_bytes(alive.payload[116 + i * 4..120 + i * 4].try_into().unwrap())
         });
@@ -1175,6 +1394,12 @@ impl Hardware {
             }
         }
         self.retain_eht_boot(parsed, &alive.payload)?;
+        // iwl_m{vm,ld}: IWL_FW_INI_TIME_POINT_AFTER_ALIVE after ALIVE and
+        // the PNVM, before the init sequence.
+        let after_alive = super::debug_ini::tp::AFTER_ALIVE;
+        if self.debug_time_point_due(after_alive) {
+            crate::future_heap::build(|| self.debug_time_point(after_alive)).await;
+        }
         if self.format == rx_rfh::CompletionFormat::Qu || self.is_mvm89() {
             // MVM unified image: allow firmware to populate NVM, then signal
             // completion. Do not send MLD's separate PHY configuration flow.
@@ -1193,6 +1418,14 @@ impl Hardware {
             boot_context::put32(&mut phy, 0, parsed.api.phy_config);
             boot_context::put32(&mut phy, 4, parsed.api.calibration[0]);
             boot_context::put32(&mut phy, 8, parsed.api.calibration[1]);
+            if size == 28 {
+                // iwl_mld_send_phy_cfg_cmd: phy_specific_cfg = the BIOS
+                // phy filters (WPFC).
+                let filters = self.bios_boot_config().phy_filters;
+                for (index, filter) in filters.iter().enumerate() {
+                    boot_context::put32(&mut phy, 12 + 4 * index, *filter);
+                }
+            }
             self.command(1, 0x6a, &phy).await?;
             self.wait_notification(0, 4, 2000).await?;
         }
@@ -1236,12 +1469,26 @@ impl Hardware {
         if let Some(interrupts) = &self.interrupts {
             let causes = interrupts.take_causes();
             if causes.fatal(self.format == rx_rfh::CompletionFormat::Bz) {
+                // iwl_m{vm,ld}_nic_error -> iwl_fwrt_dump_error_logs,
+                // unless the device is gone (iwl_trans_is_dead).
+                if causes.fh != u32::MAX && causes.hw != u32::MAX {
+                    self.dump_error_logs();
+                    // iwl_fw_error_collect: MSIX_HW_INT_CAUSES_REG_HW_ERR
+                    // selects the HW-error time point.
+                    self.debug_error_time_point(causes.hw & (1 << 29) != 0);
+                }
                 return Err("Wi-Fi firmware/device error");
             }
-            if causes.hw & (1 << 7) != 0
-                && self.mmio.read(super::regs::CSR_GP_CNTRL) & (1 << 27) == 0
-            {
-                return Err("Wi-Fi hardware radio disabled");
+            // MSIX_HW_INT_CAUSES_REG_RF_KILL: iwl_pcie_handle_rfkill_irq.
+            // The switch's hardware block reaches cfg80211, which takes the
+            // device down (the transport stops here); its release is
+            // reported and the next operation restarts firmware.
+            if causes.hw & (1 << 7) != 0 {
+                let killed = self.mmio.read(super::regs::CSR_GP_CNTRL) & (1 << 27) == 0;
+                self.set_hw_rfkill(killed);
+                if killed {
+                    return Err("Wi-Fi hardware radio disabled");
+                }
             }
         }
         // Fixed original source/provider observations only. A closed probe
@@ -1283,7 +1530,9 @@ impl Hardware {
             packet.receive_epoch = capture;
             if packet.receive_queue != 0
                 && !(packet.header.group_id == 0 && matches!(packet.header.cmd, 0xc1..=0xc3)
-                    || packet.header.group_id == 5 && packet.header.cmd == 0xff)
+                    || packet.header.group_id == 5 && packet.header.cmd == 0xff
+                    // RSC_NOTIF reports each queue's own counters after D3.
+                    || packet.header.group_id == 5 && packet.header.cmd == 0xf1)
             {
                 // Command/control ownership belongs to fallback0. A payload
                 // copied from another physical ring cannot complete its DMA.
@@ -1345,6 +1594,8 @@ impl Hardware {
                     super::aggregation::validate_gen2_tx_ba(&packet.payload)?;
                 }
                 super::aggregation::complete_tx_ba(&mut self.resources.data, &packet.payload)?;
+                self.station_radio
+                    .block_ack(narf_time::wall::monotonic_ns() / 1_000_000);
                 continue;
             }
             if packet.header.group_id == 0 && packet.header.cmd == 0x1c {
@@ -1360,6 +1611,12 @@ impl Hardware {
                     .ok_or("TX completion for unknown queue")?;
                 let first = queue.next_completion();
                 let (ssn, success) = queue.complete(&packet.payload)?;
+                // iwl_tx_resp.failure_frame (offset 3).
+                self.station_radio.tx_response(
+                    packet.payload[3],
+                    success,
+                    narf_time::wall::monotonic_ns() / 1_000_000,
+                );
                 if self.tx_completed.len() == 256 {
                     return Err("unconsumed TX completion overflow");
                 }
@@ -1373,6 +1630,12 @@ impl Hardware {
                 }
                 self.responses.push_back(packet);
             } else {
+                if self.thermal_notification(&packet)?
+                    || self.rfi_notification(&packet)
+                    || self.coex_notification(&packet)
+                {
+                    continue;
+                }
                 if self.notifications.len() == 256 {
                     return Err("native Intel notification ownership overflow");
                 }
@@ -1602,8 +1865,10 @@ impl Hardware {
         }
     }
 
-    fn count_protected(&mut self, frame: &[u8]) {
-        if frame.get(1).is_some_and(|fc| fc & 0x40 != 0) {
+    fn count_protected(&mut self, frame: &[u8], assist: u32) {
+        if assist & super::data_queue::HOST_PROTECTED == 0
+            && frame.get(1).is_some_and(|fc| fc & 0x40 != 0)
+        {
             self.protected_tx = self.protected_tx.saturating_add(1);
         }
     }
@@ -1658,6 +1923,11 @@ impl Hardware {
     }
 
     pub fn fail(&mut self) {
+        // __iwl_mvm_mac_stop: iwl_mvm_mei_device_state(false).
+        #[cfg(feature = "builtin")]
+        if self.format != rx_rfh::CompletionFormat::Bz {
+            super::mei::stopped(self.device.addr);
+        }
         self.failed = true;
         self.rx_epoch.deny();
         #[cfg(feature = "builtin")]
@@ -1725,100 +1995,6 @@ impl Hardware {
             self.scan_mcc_watch = false;
         }
         result
-    }
-
-    /// WoWLAN transport half of `pcie/gen1_2/trans.c::iwl_trans_pcie_d3_suspend`
-    /// for a unified image (`reset == false`) on the 22000 family: set
-    /// `CSR_HW_IF_CONFIG_REG_PERSISTENCE`, then `iwl_pcie_d3_complete_suspend`
-    /// masks interrupts and clears `MAC_ACCESS_REQ` and `INIT_DONE`. 22000 has
-    /// no D3 doorbell handshake (`iwl_pcie_d3_handshake` starts at AX210) and
-    /// `iwl_pcie_set_pwr` is a no-op without APMG. Firmware stays alive and
-    /// every DMA allocation stays published for it; nothing is released.
-    pub(in crate::iwlwifi) fn d3_suspend(&mut self) -> Result<(), &'static str> {
-        if self.failed || self.in_d3 || !self.d3_transport_supported() {
-            return Err("MVM D3 suspend without a live 22000 transport");
-        }
-        // The RAM fixture never arms a physical transport.
-        #[cfg(any(test, feature = "kernel-test"))]
-        if model::is_model(self) {
-            self.in_d3 = true;
-            return Ok(());
-        }
-        if !self.armed {
-            return Err("MVM D3 suspend without a live transport");
-        }
-        let value = self.mmio.read(super::regs::CSR_HW_IF_CONFIG_REG);
-        self.mmio
-            .write(super::regs::CSR_HW_IF_CONFIG_REG, value | D3_PERSISTENCE);
-        if let Some(interrupts) = &mut self.interrupts {
-            interrupts.mask();
-        }
-        self.mmio.write(super::regs::CSR_INT_MASK, 0);
-        let value = self.mmio.read(super::regs::CSR_GP_CNTRL);
-        self.mmio.write(
-            super::regs::CSR_GP_CNTRL,
-            value & !(GP_CNTRL_MAC_ACCESS_REQ | super::regs::csr_gp_cntrl::MAC_INIT),
-        );
-        self.in_d3 = true;
-        Ok(())
-    }
-
-    /// `iwl_trans_pcie_d3_resume(trans, reset = false)` for 22000: request MAC
-    /// access, `iwl_trans_activate_nic` (INIT_DONE then MAC_CLOCK_READY),
-    /// reprogram MSI-X and re-enable interrupts, release MAC access, and
-    /// treat `CSR_RESET_REG_FLAG_NEVO_RESET` ("device was reset during
-    /// suspend") as failure so the caller performs the full restart.
-    pub(in crate::iwlwifi) async fn d3_resume(&mut self) -> Result<(), &'static str> {
-        if !self.in_d3 {
-            return Err("MVM D3 resume without D3 suspend");
-        }
-        self.in_d3 = false;
-        #[cfg(any(test, feature = "kernel-test"))]
-        if model::is_model(self) {
-            return if self.failed {
-                Err("MVM device was reset during suspend")
-            } else {
-                Ok(())
-            };
-        }
-        let value = self.mmio.read(super::regs::CSR_GP_CNTRL);
-        self.mmio
-            .write(super::regs::CSR_GP_CNTRL, value | GP_CNTRL_MAC_ACCESS_REQ);
-        let value = self.mmio.read(super::regs::CSR_GP_CNTRL);
-        self.mmio.write(
-            super::regs::CSR_GP_CNTRL,
-            value | super::regs::csr_gp_cntrl::MAC_INIT,
-        );
-        let ready = super::regs::csr_gp_cntrl::MAC_CLOCK_READY;
-        if let Err(error) = self
-            .poll_register(super::regs::CSR_GP_CNTRL, ready, ready, 25)
-            .await
-        {
-            self.fail();
-            return Err(error);
-        }
-        let queues = self.receive_queue_count();
-        if let Some(interrupts) = &mut self.interrupts {
-            let enabled = interrupts.enable(false).and_then(|()| {
-                if queues > 1 {
-                    interrupts.receive_queues(queues)
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(error) = enabled {
-                self.fail();
-                return Err(error);
-            }
-        }
-        let value = self.mmio.read(super::regs::CSR_GP_CNTRL);
-        self.mmio
-            .write(super::regs::CSR_GP_CNTRL, value & !GP_CNTRL_MAC_ACCESS_REQ);
-        if self.mmio.read(super::regs::CSR_RESET) & super::regs::csr_reset::NEVO_RESET != 0 {
-            self.fail();
-            return Err("MVM device was reset during suspend");
-        }
-        Ok(())
     }
 
     /// `iwl_trans_set_q_ptrs` on the WoWLAN offload TID queue.
@@ -1896,12 +2072,15 @@ impl Hardware {
             &rx,
             &commands,
         )?;
+        // The DRAM monitor outlives restarts (iwl_dbg_tlv_init_cfg clears it).
+        let debug = self.resources.debug.take();
         let resources = Resources {
             rx,
             extra_rx: Vec::new(),
             commands,
             boot,
             data: Vec::new(),
+            debug,
         };
         // SAFETY: DMA stop was acknowledged and PCI BME is clear.
         // All fallible allocations precede this replacement.
@@ -2013,7 +2192,7 @@ impl Hardware {
         sources.invoke_packet(|| {
             queue.send_assisted(&mut self.mmio, frame, header_len, rate, assist)
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, assist);
         Ok(())
     }
 
@@ -2166,7 +2345,7 @@ impl Hardware {
             Some(encrypt) => queue.send_ap(&mut self.mmio, frame, header_len, rate, encrypt),
             None => queue.send_assisted(&mut self.mmio, frame, header_len, rate, assist),
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, assist);
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {
             let activity = self.activity();
@@ -2321,6 +2500,24 @@ impl Authority {
         })
         .map_err(|_| "MVM PCI authority revoked")?
     }
+    /// `iwl_mvm_set_wakeup` -> `device_set_wakeup_enable(trans->dev, ..)`:
+    /// the PCI PM layer arms PME in D3 from `device_may_wakeup`. Linux
+    /// ignores the result (-EINVAL on a device without PM wake capability).
+    #[cfg(feature = "builtin")]
+    pub(super) fn set_wakeup(&self, enabled: bool) {
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(&self.cap, &self.device, enabled);
+    }
+    /// `device_may_wakeup(trans->dev)`.
+    #[cfg(feature = "builtin")]
+    pub(super) fn may_wakeup(&self) -> bool {
+        narf_bus::wakeup::device_may_wakeup(&self.device)
+    }
+    /// The PCI core's `device_set_wakeup_capable` from the PM capability
+    /// (fixtures have no PM capability scan).
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn model_wakeup_capable(&self, capable: bool) {
+        let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, capable);
+    }
 }
 
 impl Drop for Hardware {
@@ -2397,14 +2594,21 @@ pub(super) mod source;
 #[path = "module/source.rs"]
 pub(super) mod source;
 
-#[cfg(feature = "builtin")]
+#[path = "runtime_thermal.rs"]
+mod thermal_owner;
+
+#[path = "runtime_coex.rs"]
+mod coex_owner;
+
+#[path = "runtime_fw_dump.rs"]
+mod fw_dump_owner;
+
+#[path = "runtime_debug_ini.rs"]
+mod debug_owner;
+
 #[path = "runtime_mld_power.rs"]
 mod platform_power;
-/// The module build's platform-power owner: no ACPI tables, so nothing to
-/// publish (`module/platform_power.rs`).
-#[cfg(feature = "module")]
-#[path = "module/platform_power.rs"]
-mod platform_power;
+pub(in crate::iwlwifi) use platform_power::Gen2Bios;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "runtime_stop_tests.rs"]
@@ -2413,6 +2617,9 @@ mod stop_tests;
 #[path = "runtime_smem.rs"]
 mod smem;
 
+#[cfg(feature = "builtin")]
+#[path = "runtime_ptp.rs"]
+mod ptp_clock;
 #[path = "runtime_profile.rs"]
 mod station_profile;
 
@@ -2422,6 +2629,9 @@ mod gen3_tests;
 
 #[path = "runtime_bz.rs"]
 mod bz_profile;
+
+#[path = "runtime_d3.rs"]
+mod d3_transport;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "runtime_bz_tests.rs"]

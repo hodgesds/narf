@@ -1,7 +1,11 @@
 //! Ethernet/802.11 conversion and receive admission for one BSS.
 
 use super::scan_api::Mpdu;
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
+
+/// TKIP and WEP frames of an external-supplicant association.
+#[path = "frame_api_legacy.rs"]
+pub mod legacy;
 
 pub fn management(subtype: u8, local: [u8; 6], ap: [u8; 6], sequence: u16, body: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; 24];
@@ -64,6 +68,9 @@ pub struct Replay {
     // 0 = plaintext, 1 = pairwise, 2..5 = GTK index. A continuation may
     // reuse a PN only within the same key's authenticated aggregate.
     amsdu_key: [u8; 17],
+    /// TKIP Michael RX keys, software WEP keys and the pending Michael MIC
+    /// failure, once a TKIP/WEP key is installed.
+    pub legacy: Option<Box<legacy::LegacyRx>>,
 }
 
 /// One further MLD link's group-key receive floors, per key index and TID.
@@ -92,6 +99,16 @@ impl Replay {
     pub fn swap_group(&mut self, link: &mut GroupReplay) {
         core::mem::swap(&mut self.group, &mut link.group);
         core::mem::swap(&mut self.group_valid, &mut link.valid);
+    }
+
+    /// The TKIP/WEP receive state, created on first use.
+    pub fn legacy_mut(&mut self) -> &mut legacy::LegacyRx {
+        self.legacy.get_or_insert_with(Default::default)
+    }
+
+    /// A pending Michael MIC failure (`cfg80211_michael_mic_failure`).
+    pub fn take_michael_failure(&mut self) -> Option<legacy::MichaelFailure> {
+        self.legacy.as_mut()?.take_failure()
     }
 
     pub fn reset_pairwise(&mut self) {
@@ -156,35 +173,62 @@ pub fn receive(
     let encrypted = frame[1] & 0x40 != 0;
     let mut update = None;
     let mut key_context = 0;
+    let owned_body;
     let body = if encrypted {
-        // Hardware authenticates CCM; the host maintains replay state
-        // per key and TID. Never advance PN before MIC validation.
-        if !secure || mpdu.status & 0x740 != 0x240 {
+        if !secure {
             return None;
         }
-        let iv: &[u8; 8] = frame.get(header_len..header_len + 8)?.try_into().ok()?;
-        let (pn, key_id) = narf_wireless::ccmp::decode_ccmp_header(iv).ok()?;
+        // TKIP/WEP (firmware or host WEP) first; otherwise hardware
+        // authenticates CCM/GCM. The host maintains replay state per key and
+        // TID and never advances a PN/TSC before MIC validation.
+        let opened = match legacy::open_for(mpdu, header_len, replay.legacy.as_deref()) {
+            legacy::Open::Drop => return None,
+            legacy::Open::Legacy(opened) => Some(opened),
+            legacy::Open::NotLegacy => None,
+        };
+        let (pn, key_id) = match &opened {
+            Some(opened) => (opened.pn, opened.key_id),
+            None => {
+                if !super::sc_security::rx_decrypted(mpdu.status & 0x740) {
+                    return None;
+                }
+                let iv: &[u8; 8] = frame.get(header_len..header_len + 8)?.try_into().ok()?;
+                let (pn, key_id) = narf_wireless::ccmp::decode_ccmp_header(iv).ok()?;
+                (Some(pn), key_id)
+            }
+        };
         let multicast = frame[4] & 1 != 0;
         key_context = if multicast { 2 + key_id } else { 1 };
-        let previous = if multicast {
-            if !replay.group_valid[key_id as usize] {
+        // WEP has no sequence counter (and a unicast frame may use any
+        // default key index); TKIP and CCMP/GCMP have one per key and TID.
+        if let Some(pn) = pn {
+            let previous = if multicast {
+                if !replay.group_valid[key_id as usize] {
+                    return None;
+                }
+                replay.group[key_id as usize][tid]
+            } else {
+                if key_id != 0 {
+                    return None;
+                }
+                replay.pairwise[tid]
+            };
+            if pn < previous
+                || (pn == previous && !continuation)
+                || (continuation && (pn != previous || replay.amsdu_key[tid] != key_context))
+            {
                 return None;
             }
-            replay.group[key_id as usize][tid]
-        } else {
-            if key_id != 0 {
-                return None;
-            }
-            replay.pairwise[tid]
-        };
-        if pn < previous
-            || (pn == previous && !continuation)
-            || (continuation && (pn != previous || replay.amsdu_key[tid] != key_context))
-        {
-            return None;
+            update = Some((pn, key_id as usize, multicast));
         }
-        update = Some((pn, key_id as usize, multicast));
-        mpdu.body(header_len, 8)?
+        match opened {
+            Some(opened) => {
+                let keys = replay.legacy_mut();
+                owned_body = opened.finish(frame, if qos { tid as u8 } else { 0 }, keys)?;
+                &owned_body[..]
+            }
+            None => mpdu.body(header_len, 8)?,
+        }
     } else {
         if continuation && replay.amsdu_key[tid] != key_context {
             return None;

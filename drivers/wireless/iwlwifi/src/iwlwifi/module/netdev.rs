@@ -31,13 +31,32 @@
 //!   and policy-loss detection (reported as `DISCONNECTED`), and a transport
 //!   stop with firmware restart before the next operation on any failure.
 //! - **disconnect** — `DISCONNECT` runs `Device::close_locked`.
+//! - **roam** — `ROAM` (`ext::ROAM`) runs `Device::roam`: leave the current
+//!   AP, then reassociate to another BSS of the last scan with `roam_from`.
+//! - **system sleep** (`module/system_pm.rs`) — `Device::system_suspend` /
+//!   `system_resume`: an associated station with a WoWLAN configuration
+//!   enters D3 (`mld_wowlan_device.rs`'s branches, module `wowlan.rs`), an
+//!   idle one with `nd_config` runs net-detect (`module/net_detect.rs`);
+//!   otherwise leave the BSS, stop the transport, restart the firmware on
+//!   resume.
+//! - **station extensions** (`module/station_ext.rs`) — CQM, channel
+//!   switch and Michael MIC failure events, station statistics and survey,
+//!   the user TX power, as the built-in service step raises and applies
+//!   them.
+//! - **scheduled scan** (`module/scheduled.rs`) — `sc_scheduled.rs`'s
+//!   firmware owner for an idle station (`ext::SCHED_SCAN`): START/STOP
+//!   events, the match/complete notifications reported as results and
+//!   stops.
+//! - **monitor** (`module/monitor.rs`) — `monitor_device.rs`'s down-only
+//!   role switch and channel, and on administrative UP the receive-only
+//!   `monitor_session` listener with its captures published to AF_PACKET.
 //!
-//! Not carried (built-in only): AP, P2P, monitor and virtual interfaces;
-//! scheduled scan; MLO (the v2 `CONNECT` has no MLO request); roaming
-//! between BSSes of one ESS; WoWLAN and system PM; CQM beacon-loss events;
-//! checksum offload (the bridge carries no frame metadata); BIOS SAR/PPAG
-//! (`module/platform_power.rs`).
+//! Not carried (built-in only): AP, P2P, monitor injection and virtual
+//! interfaces; the scheduled scan beside an association; MLO (the v2
+//! `CONNECT` has no MLO request); checksum offload (the bridge carries no
+//! frame metadata); BIOS SAR/PPAG (`module/platform_power.rs`).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -45,21 +64,31 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_wireless::scan::{BssSecurity, ColocatedAp};
-use narf_wireless::{BssInfo, ScanRequest, WirelessError};
+use narf_wireless::{BssInfo, ScanRequest, SchedScanRequest, WirelessError};
 
+use super::super::connection::wowlan::Handoff;
 use super::super::connection::{AuthMethod, Beacon, Connection};
+use super::super::mld_d3;
 use super::super::mld_policy::{self, Fence};
 use super::super::native_band::{Band, Channel};
 use super::super::progress::{PendingTx, Transmit};
 use super::super::runtime::Hardware;
 use super::super::{
-    boot_context, ht_vht, mld_start, mlme, parse_ucode, scan_api, six_ghz_scan, station_api,
+    boot_context, ht_vht, mld_start, mlme, monitor_session, monitor_wire, parse_ucode, scan_api,
+    six_ghz_scan, station_api,
 };
 use super::kernel::narf_console::Writer;
 use super::kernel::narf_lib::mutex::Mutex;
 use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
+use super::monitor;
 use super::regulatory;
+use super::scheduled;
+use super::station_ext;
+use super::wowlan;
+
+#[path = "net_detect.rs"]
+mod net_detect;
 
 /// KABI exports the netdev glue calls.
 pub(super) mod ffi {
@@ -106,16 +135,29 @@ pub(super) mod wifi {
     pub const OP_SCAN_DONE: u32 = 0x03;
     pub const OP_CONNECT_RESULT: u32 = 0x04;
     pub const OP_DISCONNECTED: u32 = 0x05;
+    /// Received control-port frame (`FLAG_EXTERNAL_SME` only).
+    pub const OP_CONTROL_PORT_RX: u32 = 0x06;
     pub const EVENT_SCAN_REQUEST: u32 = 0x01;
     pub const EVENT_CONNECT: u32 = 0x02;
     pub const EVENT_DISCONNECT: u32 = 0x03;
     pub const EVENT_SCAN_ABORT: u32 = 0x04;
+    pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
+    pub const EVENT_ADD_KEY: u32 = 0x08;
+    pub const EVENT_DEL_KEY: u32 = 0x09;
+    pub const EVENT_SET_AUTHORIZED: u32 = 0x0a;
+    pub const EVENT_CONTROL_PORT_TX: u32 = 0x0b;
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
+    /// `SUPPORTS_PS`: the host serves SET/GET_POWER_SAVE (default on).
+    pub const FLAG_POWER_SAVE: u8 = 0x10;
+    /// A `CONNECT` without a module handshake (external supplicant): keys,
+    /// authorization and control-port frames arrive as events.
+    pub const FLAG_EXTERNAL_SME: u8 = 0x20;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
+    pub const SECURITY_EXTERNAL: u8 = 3;
     /// `WirelessModes::STATION`.
     pub const MODE_STATION: u32 = 1;
     /// IEEE 802.11 status: unspecified failure.
@@ -169,6 +211,12 @@ struct State {
     needs_reset: bool,
     /// The transport stop after a failure already ran.
     stop_completed: bool,
+    /// The running monitor listener (`monitor_device.rs`).
+    monitor: Option<Box<monitor_session::Session>>,
+    /// The running scheduled scan (`sc_scheduled.rs`'s owner).
+    scheduled: Option<Box<scheduled::Owner>>,
+    /// The net-detect scan firmware runs in D3 (`Host::net_detect` built in).
+    net_detect: Option<Box<super::super::mld_net_detect_d3::NetDetect>>,
 }
 
 impl State {
@@ -202,10 +250,28 @@ struct Radio {
     dead: AtomicBool,
     /// The host aborted the running scan.
     abort: AtomicBool,
+    /// System sleep stopped the transport (system_pm.rs); scan and connect
+    /// wait for resume.
+    suspended: AtomicBool,
+    /// `wdev->ps` from the host's SET_POWER_SAVE (ps.rs).
+    power_save: AtomicBool,
+    /// External-supplicant key/port/control-port requests (external_sme.rs).
+    external: Box<super::super::external_sme::Requests>,
+    /// The host's CQM and TX power requests (station_ext.rs).
+    ext: Box<station_ext::Settings>,
+    /// `wiphy->wowlan` (`Device::wowlan_admit`) and the WoWLAN host state.
+    wowlan_api: Option<mld_d3::Api>,
+    wowlan: Box<wowlan::Host>,
+    /// What the last D3 entry handed firmware (`Host::handoff` built in).
+    handoff: IrqSafeSpinLock<Option<Handoff>>,
     /// Ethernet frames from the stack, for the TX publication.
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's results, for a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
+    /// Monitor mode (`monitor_device.rs`'s netdev state).
+    monitor: Box<monitor::Host>,
+    /// The host's scheduled-scan request (`ext::SCHED_SCAN`).
+    sched: Box<scheduled::Host>,
 }
 
 /// The radio callbacks find.
@@ -246,10 +312,14 @@ pub(super) struct ConnectRequest {
 struct Step {
     /// Ethernet frames for the stack.
     output: Vec<Vec<u8>>,
+    /// Control-port frames for the owner (`CONTROL_PORT_RX`).
+    control: Vec<super::super::external_sme::ControlRx>,
     /// Carrier went down: report `DISCONNECTED`.
     lost: bool,
     /// More work is ready without waiting.
     progress: bool,
+    /// Station-extension reports (station_ext.rs), sent after the step.
+    reports: Vec<station_ext::Report>,
 }
 
 impl Radio {
@@ -305,6 +375,8 @@ impl Radio {
     /// when carrier was up (the caller reports the loss).
     fn link_down(&self) -> bool {
         self.bssid.store(0, Ordering::Release);
+        self.external.end();
+        self.ext.link_down();
         self.up.swap(false, Ordering::AcqRel)
     }
 
@@ -349,6 +421,12 @@ impl Radio {
     /// uncertain DMA. `true` when carrier was up.
     async fn stop_locked(&self, state: &mut State) -> bool {
         let lost = self.link_down();
+        // The stop ends a running scheduled scan (`cfg80211_sched_scan_stopped`).
+        if let Some(owner) = state.scheduled.take() {
+            self.sched.end_epoch(owner.epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
         state.needs_reset = true;
         state.clear_transmit(&self.tx);
         state.eapol.clear();
@@ -488,6 +566,10 @@ impl Radio {
             .filter(|ch| ch.band == Band::Six)
             .collect();
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
+        // `Device::scan`: no host scan beside the scheduled one.
+        if state.scheduled.is_some() {
+            return Err(WirelessError::Busy.into());
+        }
         self.ready(&mut state).await?;
         if state.connection.is_some() {
             return Err(WirelessError::Busy.into());
@@ -610,6 +692,7 @@ impl Radio {
                                 tpc: hw.scan_tpc_supported(),
                                 fixed: hw.scan_fixed_antenna_supported(),
                                 extra_ies: &request.extra_ies,
+                                min_content: false,
                             },
                         )
                         .map_err(|_| WirelessError::InvalidArgs)?;
@@ -626,6 +709,12 @@ impl Radio {
                         .map_err(|_| WirelessError::InvalidArgs)?;
                         scan_api::with_phy_capabilities(version, &mut body, phy)
                             .map_err(|_| WirelessError::InvalidArgs)?;
+                        super::super::scan_features::with_extra_ies(
+                            version,
+                            &mut body,
+                            &request.extra_ies,
+                        )
+                        .map_err(|_| WirelessError::InvalidArgs)?;
                     }
                 }
             }
@@ -705,13 +794,14 @@ impl Radio {
                         privacy: body[10] & 0x10 != 0,
                         capabilities: u16::from_le_bytes([body[10], body[11]]),
                         information_elements: body[12..].to_vec(),
+                        beacon_rate: (mpdu.frame[0] == 0x80).then_some(mpdu.rate_n_flags),
                     };
                     if let Some(old) = beacons.iter_mut().find(|old| {
                         old.bssid == bssid
                             && old.band == channel.band
                             && old.channel == channel.number
                     }) {
-                        *old = record;
+                        old.update(record);
                     } else if beacons.len() < SCAN_RESULTS_MAX {
                         beacons.push(record);
                     }
@@ -794,6 +884,7 @@ impl Radio {
                     AuthMethod::Wpa3Sae { .. } => {
                         matches!(bss.security, BssSecurity::Wpa2 | BssSecurity::Wpa3)
                     }
+                    AuthMethod::External(_) => !matches!(bss.security, BssSecurity::Open),
                 }
         };
         let bss = scan.iter().filter(fits).max_by_key(|bss| bss.rssi)?;
@@ -811,6 +902,10 @@ impl Radio {
             .request_snapshot()
             .map_err(|_| WirelessError::HardwareError)?;
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
+        // `Device::associate_links`: not beside a scheduled scan.
+        if state.scheduled.is_some() {
+            return Err(WirelessError::Busy);
+        }
         self.ready(&mut state).await?;
         if state.connection.is_some() {
             return Err(WirelessError::Busy);
@@ -843,6 +938,15 @@ impl Radio {
             ))
             .map_err(|_| WirelessError::HardwareError)?;
         let bssid = request.bssid;
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
+        self.external.end();
+        let control_port = match &request.auth {
+            AuthMethod::External(join) => Some(join.security.control_port),
+            _ => None,
+        };
         match Connection::associate_links_in_domain(
             &mut state.hardware,
             self.mac,
@@ -858,6 +962,9 @@ impl Radio {
         .await
         {
             Ok(connection) => {
+                if let Some(port) = &control_port {
+                    self.external.begin(bssid, port);
+                }
                 state.connection = Some(*connection);
                 if self.install_station_policy(&mut state).is_err() {
                     let _ = self.stop_locked(&mut state).await;
@@ -874,6 +981,123 @@ impl Radio {
                 log(format_args!("association failed: {}", error));
                 let _ = self.stop_locked(&mut state).await;
                 Err(WirelessError::HardwareError)
+            }
+        }
+    }
+
+    /// `Device::roam`: reassociate to `request`'s BSS of the current ESS
+    /// (Reassociation Request with the current AP, `roam_from`). The old
+    /// association is left first; any failure after that stops the
+    /// transport and loses the station (`Err(true)`), while a refusal
+    /// before it keeps the current link (`Err(false)`).
+    async fn roam(&self, request: ConnectRequest) -> Result<[u8; 6], (WirelessError, bool)> {
+        let refuse = |error| Err((error, false));
+        if request.ssid.len() > 32 || request.bssid[0] & 1 != 0 {
+            return refuse(WirelessError::InvalidArgs);
+        }
+        // The MLD firmware path runs the handshake itself (no external
+        // supplicant on a roam, as built in).
+        if matches!(request.auth, AuthMethod::External(_)) {
+            return refuse(WirelessError::NotSupported);
+        }
+        let mut state = match self.state.try_lock() {
+            Some(state) => state,
+            None => return refuse(WirelessError::Busy),
+        };
+        let Some(current_ap) = state
+            .connection
+            .as_ref()
+            .filter(|connection| connection.authorized)
+            .map(|connection| connection.beacon.bssid)
+        else {
+            return refuse(WirelessError::InvalidArgs);
+        };
+        if current_ap == request.bssid {
+            return Ok(current_ap);
+        }
+        let Some(beacon) = state
+            .beacons
+            .iter()
+            .find(|b| {
+                b.bssid == request.bssid
+                    && b.ssid == request.ssid
+                    && Channel {
+                        band: b.band,
+                        number: b.channel,
+                    }
+                    .frequency()
+                        == request.frequency_mhz
+            })
+            .cloned()
+        else {
+            // Target not in the scan cache: keep the current link.
+            return refuse(WirelessError::InvalidArgs);
+        };
+        // Close the carrier before replacing peer/queue/key authority.
+        let _ = self.link_down();
+        state.clear_transmit(&self.tx);
+        state.eapol.clear();
+        state.needs_reset = true;
+        state.stop_completed = false;
+        let old = state.connection.take();
+        if let Some(old) = old {
+            if old.disconnect(&mut state.hardware).await.is_err() {
+                let _ = self.stop_locked(&mut state).await;
+                return Err((WirelessError::HardwareError, true));
+            }
+        }
+        state.hardware.clear_rf_policy();
+        *self.policy_fence.lock() = None;
+        let lost = |error| Err((error, true));
+        let Ok(domain) = self.policy.snapshot() else {
+            let _ = self.stop_locked(&mut state).await;
+            return lost(WirelessError::HardwareError);
+        };
+        let installed = match self.policy.transaction(&domain) {
+            Ok(transaction) => state
+                .hardware
+                .install_rf_policy(mld_policy::Authority::Transaction(transaction))
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !installed {
+            let _ = self.stop_locked(&mut state).await;
+            return lost(WirelessError::HardwareError);
+        }
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
+        let bssid = request.bssid;
+        match Connection::associate_links_in_domain(
+            &mut state.hardware,
+            self.mac,
+            beacon,
+            request.auth,
+            self.tx_chains,
+            self.phy,
+            Some(current_ap),
+            &domain,
+            None,
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(connection) => {
+                state.connection = Some(*connection);
+                if self.install_station_policy(&mut state).is_err()
+                    || self.publish_link(bssid).is_err()
+                {
+                    let _ = self.stop_locked(&mut state).await;
+                    return lost(WirelessError::HardwareError);
+                }
+                state.needs_reset = false;
+                Ok(bssid)
+            }
+            Err(error) => {
+                log(format_args!("roam failed: {}", error));
+                let _ = self.stop_locked(&mut state).await;
+                lost(WirelessError::HardwareError)
             }
         }
     }
@@ -905,11 +1129,199 @@ impl Radio {
         Ok(())
     }
 
+    // ── System sleep (`Device::system_suspend` / `system_resume`) ─────
+
+    /// Linux non-WoWLAN suspend (`iwl_mld_suspend` without WoWLAN):
+    /// mac80211 quiesces the station with the ordinary disconnect (cfg80211
+    /// reports it as locally generated), then `iwl_mld_mac80211_stop`
+    /// stops the transport.
+    async fn system_suspend(&self) -> Result<(), WirelessError> {
+        if self.suspended.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // WoWLAN: an associated station enters D3.
+        match self.wowlan_system_suspend().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                self.suspended.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
+        self.abort.store(true, Ordering::Release);
+        let associated = self.connected().is_some();
+        let left = self.disassociate().await;
+        if associated {
+            let _ = self.report(
+                wifi::OP_DISCONNECTED,
+                &encode_disconnected(wifi::REASON_DEAUTH_LEAVING, true),
+            );
+        }
+        let mut state = self.state.lock().await;
+        state.beacons.clear();
+        self.retire_monitor(&mut state);
+        // `iwl_mvm_suspend`: a running scheduled scan stops with the device.
+        if let Some(owner) = state.scheduled.take() {
+            self.sched.end_epoch(owner.epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
+        let _ = self.stop_locked(&mut state).await;
+        if left.is_err() || self.dead.load(Ordering::Acquire) {
+            // A failed suspend is not resumed: leave the radio usable.
+            self.suspended.store(false, Ordering::Release);
+            return Err(WirelessError::HardwareError);
+        }
+        Ok(())
+    }
+
+    /// Resume: `iwl_mld_mac80211_start` -> firmware restart and the runtime
+    /// configuration through the recovery owner. The station starts
+    /// unassociated. A failed restart is retried by the next scan or
+    /// connect (`ready`).
+    async fn system_resume(&self) -> Result<(), WirelessError> {
+        if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut state = self.state.lock().await;
+        if self.wowlan.in_d3() {
+            if self.wowlan_system_resume(&mut state).await {
+                self.suspended.store(false, Ordering::Release);
+                return Ok(());
+            }
+            // ieee80211_resume_disconnect, then the restart below.
+            if self.link_down() {
+                self.report_loss();
+            }
+        }
+        let result = self.recover(&mut state).await;
+        self.suspended.store(false, Ordering::Release);
+        result
+    }
+
+    /// `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN configuration
+    /// (`Device::wowlan_system_suspend`). `Ok(false)`: no associated
+    /// eligible station, so the ordinary suspend runs. `Err`: D3 entry
+    /// failed; the suspend aborts and the station is lost.
+    async fn wowlan_system_suspend(&self) -> Result<bool, WirelessError> {
+        let Some(api) = self.wowlan_api else {
+            return Ok(false);
+        };
+        let Some(mut wake) = self.wowlan.wake(self.connected()) else {
+            return Ok(false);
+        };
+        if !self.link_up() {
+            // "if we're not associated, this must be netdetect".
+            return match wake.net_detect.take() {
+                Some(request) if !self.dead.load(Ordering::Acquire) => {
+                    crate::future_heap::build(|| self.net_detect_suspend(&api, *request)).await
+                }
+                _ => Ok(false),
+            };
+        }
+        let external = wake.rekey.take();
+        let mut state = self.state.lock().await;
+        if state.needs_reset
+            || state.hardware.is_failed()
+            || !state
+                .connection
+                .as_ref()
+                .is_some_and(Connection::wowlan_eligible)
+        {
+            return Ok(false);
+        }
+        let entered = {
+            let State {
+                hardware,
+                connection,
+                ..
+            } = &mut *state;
+            match connection.as_mut() {
+                Some(connection) => {
+                    connection
+                        .wowlan_suspend(hardware, &wake, &api, external.as_deref(), self.mac)
+                        .await
+                }
+                None => Err("Gen3 WoWLAN without its association"),
+            }
+        };
+        match entered {
+            Ok(handoff) => {
+                *self.handoff.lock() = Some(handoff);
+                self.wowlan.set_in_d3(true);
+                Ok(true)
+            }
+            Err(_) => {
+                state.hardware.fail();
+                if self.stop_locked(&mut state).await {
+                    self.report_loss();
+                }
+                Err(WirelessError::HardwareError)
+            }
+        }
+    }
+
+    /// `iwl_mvm_resume` / `iwl_mld_resume` (`Device::wowlan_system_resume`).
+    /// `true`: the connection was kept; `false`: the caller restarts and
+    /// reports the disconnection.
+    async fn wowlan_system_resume(&self, state: &mut State) -> bool {
+        if let Some(detect) = state.net_detect.take() {
+            return crate::future_heap::build(|| self.net_detect_resume(state, detect)).await;
+        }
+        let handoff = self.handoff.lock().take();
+        let resumed = {
+            let State {
+                hardware,
+                connection,
+                ..
+            } = &mut *state;
+            match (self.wowlan_api, handoff, connection.as_mut()) {
+                (Some(api), Some(handoff), Some(connection)) => {
+                    connection.wowlan_resume(hardware, &api, handoff).await
+                }
+                _ => Err("Gen3 WoWLAN resume without its suspend"),
+            }
+        };
+        self.wowlan.set_in_d3(false);
+        let resumed = match resumed {
+            Ok(resumed) => resumed,
+            Err(_) => {
+                self.wowlan.set_wakeup_report(None);
+                state.hardware.fail();
+                return false;
+            }
+        };
+        let replay = resumed.rekey_replay;
+        self.wowlan.set_wakeup_report(Some(resumed.report));
+        if !resumed.keep {
+            state.hardware.fail();
+            return false;
+        }
+        // ieee80211_gtk_rekey_notify -> cfg80211_gtk_rekey_notify.
+        if let Some((replay, bssid)) = replay.zip(self.connected()) {
+            let (opcode, record) = wowlan::gtk_rekey(bssid, replay);
+            let _ = self.report(opcode, &record);
+        }
+        true
+    }
+
     // ── Service (`Device::step_owned`, station branch) ───────────────
 
     async fn step(&self, state: &mut State) -> Step {
         let mut step = Step::default();
-        if self.dead.load(Ordering::Acquire) {
+        // Nothing touches the transport while suspended (in D3 firmware
+        // owns the device).
+        if self.dead.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+            return step;
+        }
+        // CT-kill / RF-kill reach cfg80211 even while the device is down
+        // (the built-in `platform_step`).
+        if let Some(killed) = state.hardware.radio_kill_changed() {
+            step.reports.push(station_ext::rfkill(killed));
+        }
+        // Monitor mode runs the listener only: no station work.
+        if self.monitor.active() {
+            crate::future_heap::build(|| self.monitor_step(state)).await;
             return step;
         }
         if self.link_up() && self.policy_current().is_err() {
@@ -929,11 +1341,14 @@ impl Radio {
             return step;
         }
         let mut receive_failed = false;
+        let mut sched_pass = None;
         {
             let State {
                 hardware,
                 connection,
                 eapol,
+                scheduled,
+                beacons,
                 ..
             } = &mut *state;
             hardware.retire_transmits();
@@ -957,9 +1372,49 @@ impl Radio {
                         }
                     }
                 }
-                // The WIFI v2 host has no CQM event; the loss itself is
+                for rx in connection.take_control_port_rx() {
+                    if rx.to_owner {
+                        step.control.push(rx);
+                    } else {
+                        step.output.push(rx.ethernet);
+                    }
+                }
+                // link.c iwl_mld_handle_missed_beacon_notif ->
+                // ieee80211_cqm_beacon_loss_notify; the loss itself is
                 // reported below once the beacon bound expires.
-                let _ = connection.take_cqm_beacon_loss();
+                if connection.take_cqm_beacon_loss() {
+                    step.reports.push(station_ext::beacon_loss());
+                }
+                // wpa.c ieee80211_rx_h_michael_mic_verify (TKIP, §3.89).
+                if let Some((source, failure)) = connection.take_michael_failure() {
+                    step.reports
+                        .push(station_ext::michael_failure(source, &failure));
+                }
+                // mvm/rx.c iwl_mvm_update_link_sig, mld/stats.c
+                // iwl_mld_update_link_sig -> ieee80211_cqm_rssi_notify.
+                if let Some((high, level)) = connection.take_cqm_rssi() {
+                    step.reports.push(station_ext::cqm_rssi(high, level));
+                }
+                // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+                while let Some(event) = connection.take_channel_switch_event() {
+                    step.reports.push(station_ext::channel_switch(&event));
+                }
+                // The built-in `publish_statistics`, at the report period.
+                let now_ms = narf_time::wall::monotonic_ns() / 1_000_000;
+                if connection.authorized && self.ext.stats_due(now_ms) {
+                    if let Some(snapshot) = connection.station_snapshot(hardware) {
+                        step.reports.push(station_ext::station(&snapshot, now_ms));
+                    }
+                    if hardware.is_mvm89() {
+                        if let Some(survey) =
+                            hardware.station_radio().survey(hardware.firmware_capa(
+                                super::super::station_stats::CAPA_RADIO_BEACON_STATS,
+                            ))
+                        {
+                            step.reports.push(station_ext::survey(survey));
+                        }
+                    }
+                }
                 match connection.reorder_tick() {
                     Ok(frames) => {
                         for bytes in frames {
@@ -977,9 +1432,21 @@ impl Radio {
                     connection.authorized = false;
                     receive_failed = true;
                 }
+            } else if let Some(owner) = scheduled.as_deref_mut() {
+                sched_pass = Some(super::super::scheduled_start::drain(
+                    hardware,
+                    false,
+                    &owner.channels,
+                    &owner.request,
+                    beacons,
+                    &mut owner.results,
+                ));
             } else {
                 hardware.notifications.clear();
             }
+        }
+        if let Some(pass) = sched_pass {
+            self.scheduled_pass(state, pass, &mut step).await;
         }
         if receive_failed {
             // Closing carrier alone leaves firmware's autonomous station and
@@ -988,8 +1455,30 @@ impl Radio {
             step.lost = self.stop_locked(state).await;
             return step;
         }
+        state
+            .hardware
+            .set_user_power_save(self.power_save.load(Ordering::Acquire));
+        state.hardware.set_user_tx_power(self.ext.user_tx_limit());
+        let user_power = state.hardware.take_user_tx_power_pending();
+        if let Some(connection) = state.connection.as_mut() {
+            connection.set_station_power(self.power_save.load(Ordering::Acquire), self.ext.cqm());
+            if user_power {
+                // BSS_CHANGED_TXPOWER: re-send the link power.
+                connection.request_power_update();
+            }
+            // ieee80211_get_tx_power: the associated link's power.
+            let power = connection
+                .authorized
+                .then(|| i32::from(connection.link_power_dbm()));
+            if let Some(report) = self.ext.power_report(power) {
+                step.reports.push(report);
+            }
+        }
         let maintenance = state.connection.as_ref().is_some_and(|connection| {
-            connection.authorized && (!state.eapol.is_empty() || connection.maintenance_pending())
+            connection.authorized
+                && (!state.eapol.is_empty()
+                    || connection.maintenance_pending()
+                    || connection.external() && self.external.pending())
         });
         if maintenance {
             // `Device::start_control`'s work, inline: this task owns State.
@@ -1007,6 +1496,13 @@ impl Radio {
                             break;
                         };
                         connection.handle_eapol(hardware, &frame).await?;
+                    }
+                    if connection.external() {
+                        // The WIFI v2 host carries no control-port TX
+                        // status (no cookie reaches the module).
+                        for request in self.external.take(16) {
+                            let _ = connection.apply_external(hardware, request).await?;
+                        }
                     }
                     connection.service_aggregation(hardware).await?;
                 } else {
@@ -1048,6 +1544,7 @@ impl Radio {
             && self.policy_current().is_ok();
         if !current {
             step.output.clear();
+            step.control.clear();
         }
         step.progress |=
             state.hardware.has_pending_rx() || !state.hardware.notifications.is_empty();
@@ -1069,6 +1566,10 @@ impl Radio {
             self.tx.lock().clear();
             return Ok(false);
         };
+        // iface.c ieee80211_vif_block_queues_csa: frames wait in the queue.
+        if connection.channel_switch_blocks_tx() {
+            return Ok(false);
+        }
         let mut sent = false;
         for _ in 0..64 {
             if pending.is_none() {
@@ -1133,10 +1634,18 @@ impl Radio {
             };
             let Step {
                 output,
+                control,
                 lost,
                 progress,
+                reports,
             } = step;
             self.deliver(output);
+            for rx in control {
+                self.report_control_port(&rx);
+            }
+            for (opcode, record) in reports {
+                let _ = self.report(opcode, &record);
+            }
             if lost {
                 self.report_loss();
             }
@@ -1147,6 +1656,309 @@ impl Radio {
             match activity {
                 Some(activity) => activity.await,
                 None => narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await,
+            }
+        }
+    }
+
+    /// `CONTROL_PORT_RX`: `src[6] | proto u16 (BE) | unencrypted u8 |
+    /// reserved u8 | pdu` (`cfg80211_rx_control_port`).
+    fn report_control_port(&self, rx: &super::super::external_sme::ControlRx) {
+        if let Some(record) = encode_control_port_rx(rx) {
+            let _ = self.report(wifi::OP_CONTROL_PORT_RX, &record);
+        }
+    }
+
+    // ── Scheduled scan (`sc_scheduled.rs`) ────────────────────────────
+
+    /// `start_scheduled`'s checks that need no firmware: an idle station
+    /// (the module carries the idle-only owner), no monitor, no running or
+    /// pending request, the channels and match profiles, and the
+    /// SCAN_REQ_UMAC preflight. `Ok` is the request's epoch.
+    fn scheduled_admit(&self, request: &SchedScanRequest) -> Result<u64, i32> {
+        if self.monitor.active()
+            || self.suspended.load(Ordering::Acquire)
+            || self.dead.load(Ordering::Acquire)
+            || self.link_up()
+            || self.connected().is_some()
+        {
+            return Err(EBUSY);
+        }
+        let state = self.state.try_lock().ok_or(EBUSY)?;
+        if state.connection.is_some() || state.scheduled.is_some() {
+            return Err(EBUSY);
+        }
+        let channels =
+            super::super::scheduled_start::channels(&self.channels, &self.six_channels, request)
+                .map_err(|errno| -errno)?;
+        super::super::scheduled_wire::profiles(&request.matches).map_err(|_| EINVAL)?;
+        let version = state.hardware.version(1, 0xd).ok_or(EOPNOTSUPP)?.0;
+        super::super::scheduled_wire::request_channels(
+            version,
+            &channels,
+            &alloc::vec![false; channels.len()],
+            self.mac,
+            self.phy,
+            request,
+        )
+        .map_err(|_| EINVAL)?;
+        drop(state);
+        self.sched.begin().ok_or(EBUSY)
+    }
+
+    /// `Device::start_scheduled` for an idle station: restart a stopped
+    /// transport, then the firmware start. A failure stops the transport
+    /// and ends the request (`SCHED_SCAN_STOPPED`); a request the host
+    /// already stopped is not started.
+    async fn scheduled_start(&self, epoch: u64, request: SchedScanRequest) {
+        let mut state = self.state.lock().await;
+        if !self.sched.current(epoch) {
+            return;
+        }
+        let started = self
+            .scheduled_start_locked(&mut state, epoch, request)
+            .await;
+        if !started && self.sched.current(epoch) {
+            self.sched.end_epoch(epoch);
+            let (opcode, record) = scheduled::stopped_report();
+            let _ = self.report(opcode, &record);
+        }
+    }
+
+    async fn scheduled_start_locked(
+        &self,
+        state: &mut State,
+        epoch: u64,
+        request: SchedScanRequest,
+    ) -> bool {
+        if state.connection.is_some()
+            || state.scheduled.is_some()
+            || state.monitor.is_some()
+            || self.monitor.active()
+            || self.suspended.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if (state.needs_reset || state.hardware.is_failed()) && self.recover(state).await.is_err() {
+            return false;
+        }
+        let Ok(channels) =
+            super::super::scheduled_start::channels(&self.channels, &self.six_channels, &request)
+        else {
+            return false;
+        };
+        let Ok(local) = super::super::scheduled_start::address(self.mac, &request) else {
+            return false;
+        };
+        let Ok(profile) = super::super::scheduled_wire::profiles(&request.matches) else {
+            return false;
+        };
+        let Some(version) = state.hardware.version(1, 0xd).map(|v| v.0) else {
+            return false;
+        };
+        state.needs_reset = true;
+        state.stop_completed = false;
+        let result = crate::future_heap::build(|| {
+            super::super::scheduled_start::firmware_start(
+                &mut state.hardware,
+                &self.policy,
+                self.phy,
+                &channels,
+                &request,
+                local,
+                &profile,
+                version,
+                None,
+            )
+        })
+        .await;
+        if result.is_err() {
+            log(format_args!("scheduled scan start failed"));
+            let _ = self.stop_locked(state).await;
+            return false;
+        }
+        state.needs_reset = false;
+        state.scheduled = Some(Box::new(scheduled::Owner {
+            epoch,
+            request,
+            channels,
+            results: Vec::new(),
+        }));
+        // A STOP during the firmware start: retire at once.
+        if !self.sched.current(epoch) {
+            self.retire_scheduled(state).await;
+        }
+        true
+    }
+
+    /// `Device::retire_scheduled` (idle owner): SCAN_ABORT_UMAC of the
+    /// scheduled UID; a failed abort runs the bounded transport stop.
+    async fn retire_scheduled(&self, state: &mut State) {
+        if state.scheduled.take().is_none() {
+            return;
+        }
+        state.hardware.clear_rf_policy();
+        let result = crate::future_heap::build(|| {
+            super::super::scheduled_start::abort(&mut state.hardware, false)
+        })
+        .await;
+        if result.is_err() {
+            let _ = self.stop_locked(state).await;
+        }
+    }
+
+    /// The step's scheduled-scan outcome (`scheduled_step_with_budget`):
+    /// a request the host dropped is retired; a malformed notification
+    /// stops the transport and ends the request; matches are published;
+    /// a firmware completion ends the request.
+    async fn scheduled_pass(
+        &self,
+        state: &mut State,
+        pass: super::super::scheduled_start::Pass,
+        step: &mut Step,
+    ) {
+        let Some(epoch) = state.scheduled.as_ref().map(|owner| owner.epoch) else {
+            return;
+        };
+        if !self.sched.current(epoch) {
+            self.retire_scheduled(state).await;
+            return;
+        }
+        if pass.malformed {
+            state.scheduled = None;
+            state.hardware.clear_rf_policy();
+            let _ = self.stop_locked(state).await;
+            self.sched.end_epoch(epoch);
+            step.reports.push(scheduled::stopped_report());
+            return;
+        }
+        if let Some(owner) = state.scheduled.as_ref() {
+            if pass.publish && !owner.results.is_empty() && !pass.stopped {
+                step.reports
+                    .extend(scheduled::results_reports(&owner.results));
+            }
+        }
+        if pass.stopped {
+            state.scheduled = None;
+            state.hardware.clear_rf_policy();
+            self.sched.end_epoch(epoch);
+            step.reports.push(scheduled::stopped_report());
+        }
+    }
+
+    // ── Monitor (`monitor_device.rs`) ─────────────────────────────────
+
+    fn monitor_plan(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<monitor_wire::Plan, WirelessError> {
+        monitor_wire::Plan::new(channel, self.phy, &self.channels, &self.six_channels)
+    }
+
+    /// `Device::retire_monitor`: drop the capture token and the listener;
+    /// the caller's transport stop or restart retires the firmware contexts.
+    fn retire_monitor(&self, state: &mut State) {
+        self.monitor.end();
+        state.monitor = None;
+    }
+
+    /// `Device::monitor_start_locked`, receive-only: restart a stopped
+    /// transport, run the listener's firmware sequence, and only after its
+    /// receipts begin the capture.
+    async fn monitor_start(&self, state: &mut State) {
+        let Some(plan) = self
+            .monitor
+            .channel()
+            .and_then(|channel| self.monitor_plan(channel).ok())
+        else {
+            self.monitor.refuse();
+            return;
+        };
+        if (state.needs_reset || state.hardware.is_failed()) && self.recover(state).await.is_err() {
+            self.monitor.refuse();
+            return;
+        }
+        let result = crate::future_heap::build(|| {
+            monitor_session::Session::start_listener(&mut state.hardware, plan, self.mac, None)
+        })
+        .await;
+        let Ok(session) = result else {
+            log(format_args!("monitor listener start failed"));
+            self.monitor.refuse();
+            let _ = self.stop_locked(state).await;
+            return;
+        };
+        if !self.monitor.begin() {
+            let _ = self.stop_locked(state).await;
+            return;
+        }
+        state.monitor = Some(Box::new(session));
+    }
+
+    /// `Device::monitor_step`: follow administrative UP/DOWN, then copy
+    /// REPLY_RX_MPDU_CMD (and mvm RX_NO_DATA_NOTIF) captures as radiotap to
+    /// AF_PACKET.
+    async fn monitor_step(&self, state: &mut State) {
+        let want = self.monitor.wanted();
+        let running = state.monitor.is_some();
+        if want != running {
+            if !want {
+                self.retire_monitor(state);
+                let _ = self.stop_locked(state).await;
+            } else if !self.monitor.refused() {
+                self.monitor_start(state).await;
+            }
+            return;
+        }
+        if !running {
+            if !state.needs_reset && !state.stop_completed && !state.hardware.is_failed() {
+                let _ = state.hardware.poll();
+            }
+            state.hardware.notifications.clear();
+            return;
+        }
+        let frames = {
+            let State {
+                hardware, monitor, ..
+            } = &mut *state;
+            let Some(session) = monitor.as_mut() else {
+                return;
+            };
+            if hardware.poll().is_err() {
+                None
+            } else {
+                hardware.retire_transmits();
+                let mut frames = Vec::new();
+                for _ in 0..RECEIVE_BUDGET {
+                    let Some(packet) = hardware.notifications.pop_front() else {
+                        break;
+                    };
+                    let frame = match (packet.header.group_id, packet.header.cmd) {
+                        (0, 0xc1) => session
+                            .capture
+                            .capture(&packet.payload, packet.receive_queue),
+                        // mvm RX_NO_DATA_NOTIF, default queue only
+                        // (iwl_mvm_rx_mq); the MLD decoder refuses it.
+                        (5, 0xf5) if packet.receive_queue == 0 => {
+                            session.capture.no_data(&packet.payload)
+                        }
+                        _ => None,
+                    };
+                    frames.extend(frame);
+                }
+                Some(frames)
+            }
+        };
+        match frames.map(|frames| self.monitor.publish(frames)) {
+            Some(true) => {}
+            // A stale token: stop; the next pass restarts while still UP.
+            Some(false) => {
+                self.retire_monitor(state);
+                let _ = self.stop_locked(state).await;
+            }
+            None => {
+                self.monitor.refuse();
+                self.retire_monitor(state);
+                let _ = self.stop_locked(state).await;
             }
         }
     }
@@ -1208,7 +2020,54 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
         // SAFETY: the gate lends `len` readable bytes for the call.
         unsafe { core::slice::from_raw_parts(payload, len) }.to_vec()
     };
+    // A monitor netdev scans and joins nothing (`Device::scan` built in).
+    if (radio.suspended.load(Ordering::Acquire) || radio.monitor.active())
+        && matches!(
+            event,
+            wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT | narf_wireless::module_wire::EVENT_ROAM
+        )
+    {
+        return EBUSY;
+    }
     match event {
+        monitor::EVENT_SET_IFTYPE => {
+            let busy = radio.link_up()
+                || radio.connected().is_some()
+                || radio.suspended.load(Ordering::Acquire)
+                || radio.dead.load(Ordering::Acquire)
+                || radio
+                    .state
+                    .try_lock()
+                    .is_none_or(|state| state.connection.is_some() || state.monitor.is_some());
+            radio
+                .monitor
+                .set_mode(&bytes, busy, monitor::default_channel(&radio.channels))
+        }
+        monitor::EVENT_SET_MONITOR_CHANNEL => radio
+            .monitor
+            .set_channel(&bytes, |channel| radio.monitor_plan(channel)),
+        narf_wireless::module_wire::EVENT_SCHED_SCAN_START => {
+            let Ok(request) = narf_wireless::module_wire::decode_sched_scan_request(&bytes) else {
+                return EINVAL;
+            };
+            match radio.scheduled_admit(&request) {
+                Ok(epoch) => {
+                    let _ = super::EXEC.spawn(async move {
+                        radio.scheduled_start(epoch, request).await;
+                    });
+                    0
+                }
+                Err(errno) => errno,
+            }
+        }
+        narf_wireless::module_wire::EVENT_SCHED_SCAN_STOP => {
+            radio.sched.end();
+            let _ = super::EXEC.spawn(async move {
+                let mut state = radio.state.lock().await;
+                radio.retire_scheduled(&mut state).await;
+            });
+            0
+        }
         wifi::EVENT_SCAN_REQUEST => {
             let Some(request) = decode_scan_request(&bytes) else {
                 return EINVAL;
@@ -1221,6 +2080,13 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
                 return EINVAL;
             };
             let _ = super::EXEC.spawn(async move { connect_and_report(&radio, request).await });
+            0
+        }
+        narf_wireless::module_wire::EVENT_ROAM => {
+            let Some(request) = decode_connect(&bytes) else {
+                return EINVAL;
+            };
+            let _ = super::EXEC.spawn(async move { roam_and_report(&radio, request).await });
             0
         }
         wifi::EVENT_DISCONNECT => {
@@ -1241,7 +2107,29 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
             radio.abort.store(true, Ordering::Release);
             0
         }
-        _ => EOPNOTSUPP,
+        // ieee80211_set_power_mgmt: the next worker step applies it.
+        wifi::EVENT_SET_POWER_SAVE if bytes.len() == 4 && bytes[0] <= 1 => {
+            radio.power_save.store(bytes[0] == 1, Ordering::Release);
+            0
+        }
+        wifi::EVENT_SET_POWER_SAVE => EINVAL,
+        // The built-in `add_key` list: WEP and TKIP keys through the
+        // external supplicant (§3.89).
+        wifi::EVENT_ADD_KEY
+        | wifi::EVENT_DEL_KEY
+        | wifi::EVENT_SET_AUTHORIZED
+        | wifi::EVENT_CONTROL_PORT_TX => external_event(
+            &radio.external,
+            radio.mac,
+            super::super::sc_security::station_key_ciphers(true),
+            event,
+            &bytes,
+        ),
+        _ => radio
+            .ext
+            .event(event, &bytes)
+            .or_else(|| radio.wowlan.event(event, &bytes, radio.connected()))
+            .unwrap_or(EOPNOTSUPP),
     }
 }
 
@@ -1288,6 +2176,31 @@ async fn connect_and_report(radio: &Radio, request: ConnectRequest) {
                 wifi::OP_CONNECT_RESULT,
                 &encode_connect_result(wifi::STATUS_UNSPECIFIED_FAILURE, bssid, frequency),
             );
+        }
+    }
+}
+
+/// `ROAM`: `CONNECT_RESULT`, then `DISCONNECTED` when the failed
+/// reassociation had already left the old AP (cfg80211 reports the lost
+/// connection).
+async fn roam_and_report(radio: &Radio, request: ConnectRequest) {
+    let (bssid, frequency) = (request.bssid, request.frequency_mhz);
+    match radio.roam(request).await {
+        Ok(bssid) => {
+            let _ = radio.report(
+                wifi::OP_CONNECT_RESULT,
+                &encode_connect_result(0, bssid, frequency),
+            );
+        }
+        Err((error, lost)) => {
+            log(format_args!("roam failed: {:?}", error));
+            let _ = radio.report(
+                wifi::OP_CONNECT_RESULT,
+                &encode_connect_result(wifi::STATUS_UNSPECIFIED_FAILURE, bssid, frequency),
+            );
+            if lost {
+                radio.report_loss();
+            }
         }
     }
 }
@@ -1397,6 +2310,15 @@ pub(super) fn decode_connect(b: &[u8]) -> Option<ConnectRequest> {
         wifi::SECURITY_SAE if !secret.is_empty() => AuthMethod::Wpa3Sae {
             password: secret.to_vec(),
         },
+        wifi::SECURITY_EXTERNAL => AuthMethod::External(Box::new(
+            super::super::external_sme::Join::new(
+                decode_external_security(secret)?,
+                &ie,
+                &super::super::sc_security::EXTERNAL_DATA_CIPHERS,
+                &super::super::sc_security::MGMT_CIPHERS,
+            )
+            .ok()?,
+        )),
         _ => return None,
     };
     Some(ConnectRequest {
@@ -1408,9 +2330,110 @@ pub(super) fn decode_connect(b: &[u8]) -> Option<ConnectRequest> {
     })
 }
 
+/// `SECURITY_EXTERNAL`'s secret (`module_host::encode_external_security`):
+/// `use_mfp | privacy | control_port | no_encrypt | over_nl80211 |
+/// no_preauth | ethertype u16 (LE)`, each flag 0 or 1.
+pub(super) fn decode_external_security(b: &[u8]) -> Option<narf_wireless::ExternalSecurity> {
+    let b: &[u8; 8] = b.try_into().ok()?;
+    if b[..6].iter().any(|&flag| flag > 1) {
+        return None;
+    }
+    Some(narf_wireless::ExternalSecurity {
+        use_mfp: b[0] == 1,
+        privacy: b[1] == 1,
+        control_port: narf_wireless::ControlPort {
+            enabled: b[2] == 1,
+            no_encrypt: b[3] == 1,
+            over_nl80211: b[4] == 1,
+            no_preauth: b[5] == 1,
+            ethertype: u16::from_le_bytes([b[6], b[7]]),
+        },
+    })
+}
+
+/// `ADD_KEY` (`module_host::encode_add_key`): `idx | pairwise | has_peer |
+/// default_mgmt | cipher u32 | peer[6] | key_len | seq_len | key | seq`.
+pub(super) fn decode_add_key(b: &[u8]) -> Option<narf_wireless::KeyParams> {
+    if b.len() < 16 || b[1] > 1 || b[2] > 1 || b[3] > 1 {
+        return None;
+    }
+    let (key_len, seq_len) = (usize::from(b[14]), usize::from(b[15]));
+    if key_len > 32 || seq_len > 16 || b.len() != 16 + key_len + seq_len {
+        return None;
+    }
+    let mut peer = [0u8; 6];
+    peer.copy_from_slice(&b[8..14]);
+    Some(narf_wireless::KeyParams {
+        idx: b[0],
+        pairwise: b[1] == 1,
+        peer: (b[2] == 1).then_some(peer),
+        cipher: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        key: b[16..16 + key_len].to_vec(),
+        seq: b[16 + key_len..].to_vec(),
+        default_mgmt: b[3] == 1,
+    })
+}
+
+/// `CONTROL_PORT_RX`: `src[6] | proto u16 (BE) | unencrypted u8 |
+/// reserved u8 | pdu` (`cfg80211_rx_control_port`), from the 802.3 frame.
+pub(super) fn encode_control_port_rx(
+    rx: &super::super::external_sme::ControlRx,
+) -> Option<Vec<u8>> {
+    if rx.ethernet.len() < 14 {
+        return None;
+    }
+    let mut record = Vec::with_capacity(rx.ethernet.len() - 4);
+    record.extend_from_slice(&rx.ethernet[6..14]);
+    record.push(u8::from(rx.unencrypted));
+    record.push(0);
+    record.extend_from_slice(&rx.ethernet[14..]);
+    Some(record)
+}
+
+/// External-supplicant events (`FLAG_EXTERNAL_SME`): the same synchronous
+/// admission as the built-in device, applied by the service in order.
+/// `ciphers` are the RSN suite types the radio's firmware installs; `mac`
+/// is the station address control-port frames are sent from. Returns 0 or
+/// a negative errno.
+pub(super) fn external_event(
+    requests: &super::super::external_sme::Requests,
+    mac: [u8; 6],
+    ciphers: &[u8],
+    event: u32,
+    b: &[u8],
+) -> i32 {
+    let result = match event {
+        wifi::EVENT_ADD_KEY => match decode_add_key(b) {
+            Some(key) => requests.add_key(key, ciphers),
+            None => return EINVAL,
+        },
+        wifi::EVENT_DEL_KEY if b.len() == 10 && b[1] <= 1 && b[2] <= 1 && b[3] == 0 => {
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&b[4..10]);
+            requests.del_key(b[0], b[1] == 1, (b[2] == 1).then_some(peer))
+        }
+        wifi::EVENT_SET_AUTHORIZED if b.len() == 8 && b[6] <= 1 && b[7] == 0 => {
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&b[..6]);
+            requests.authorize(peer, b[6] == 1)
+        }
+        wifi::EVENT_CONTROL_PORT_TX if b.len() >= 10 && b[8] <= 1 && b[9] == 0 => {
+            let mut dest = [0u8; 6];
+            dest.copy_from_slice(&b[..6]);
+            let proto = u16::from_be_bytes([b[6], b[7]]);
+            requests.transmit(mac, dest, proto, b[10..].to_vec(), b[8] == 1, None)
+        }
+        _ => return EINVAL,
+    };
+    match result {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
+}
+
 /// `REGISTER_WIPHY` from the NVM (the built-in `get_wireless_info`, station
-/// subset): station mode, the NVM's channels per band, HT/VHT/HE/EHT, CCMP
-/// (the built-in station's suite) and the in-driver SME.
+/// subset): station mode, the NVM's channels per band, HT/VHT/HE/EHT, the
+/// built-in cipher list, the in-driver SME and the station extensions.
 fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let (mut b2, mut b5, mut b6) = (Vec::new(), Vec::new(), Vec::new());
     for &ch in &radio.channels {
@@ -1427,7 +2450,9 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let phy = radio.phy;
     let hw =
         u8::from(phy.ht) | u8::from(phy.vht) << 1 | u8::from(phy.he) << 2 | u8::from(phy.eht) << 3;
-    let ciphers = [narf_wireless::CIPHER_SUITE_CCMP];
+    // The built-in wiphy's list (mld/mac80211.c `mld_ciphers`): WEP and
+    // TKIP need the Michael MIC failure report (station_ext.rs).
+    let ciphers = super::super::sc_security::station_cipher_suites(true, true);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5), (5955, &b6)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -1435,11 +2460,23 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&radio.ifindex.to_le_bytes());
     out.extend_from_slice(&radio.mac);
-    out.extend_from_slice(&wifi::MODE_STATION.to_le_bytes());
+    let modes = if radio.monitor.capable {
+        wifi::MODE_STATION | monitor::MODE_MONITOR
+    } else {
+        wifi::MODE_STATION
+    };
+    out.extend_from_slice(&modes.to_le_bytes());
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
-    out.push(wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT);
+    out.push(
+        wifi::FLAG_PSK_OFFLOAD
+            | wifi::FLAG_SAE_OFFLOAD
+            | wifi::FLAG_REPORTS_DISCONNECT
+            | wifi::FLAG_POWER_SAVE
+            | wifi::FLAG_EXTERNAL_SME
+            | narf_wireless::module_wire::FLAG_EXTENDED,
+    );
     out.push(wifi::MAX_SCAN_SSIDS);
     out.push(0);
     out.extend_from_slice(&wifi::MAX_SCAN_IE_LEN.to_le_bytes());
@@ -1452,7 +2489,35 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         out.push(0);
         out.extend_from_slice(list);
     }
+    // `Device::supports_roam` (station iftype).
+    let mut ext = station_ext::EXT
+        | narf_wireless::module_wire::ext::ROAM
+        | narf_wireless::module_wire::ext::SCHED_SCAN;
+    if radio.wowlan_api.is_some() {
+        ext |= narf_wireless::module_wire::ext::WOWLAN;
+    }
+    // `monitor_wire::flags_supported`: CONTROL and OTHER_BSS.
+    if radio.monitor.capable {
+        ext |= narf_wireless::module_wire::ext::MONITOR_FLAGS;
+    }
+    out.extend_from_slice(&ext.to_le_bytes());
     out
+}
+
+/// `wiphy->wowlan` registration (`Device::wowlan_admit`): the exact D3
+/// surface of the image on an AX210+ D3 transport, with the op-mode Linux
+/// drives it with.
+fn wowlan_admit(hardware: &Hardware, executable: &[u8]) -> Option<mld_d3::Api> {
+    if !hardware.gen3_d3_transport() {
+        return None;
+    }
+    let parsed = parse_ucode(executable).ok()?;
+    let op = if hardware.is_mvm89() {
+        mld_d3::OpMode::Mvm
+    } else {
+        mld_d3::OpMode::Mld
+    };
+    mld_d3::Api::admit(&parsed.api, op).ok()
 }
 
 /// Open the device's `WIFI` session (before the netdev, so the bridge names
@@ -1503,6 +2568,11 @@ pub(crate) fn publish(
         log(format_args!("netdev registration refused ({rc})"));
         return;
     }
+    let wowlan_api = wowlan_admit(&hardware, &firmware.executable);
+    let monitor_capable = monitor_session::supported(&hardware);
+    let sched = scheduled::Host::boxed(Some(scheduled::gen3_support(
+        nvm.channels.len() + nvm.six_channels.len(),
+    )));
     let radio = Arc::new(Radio {
         mac,
         ifindex,
@@ -1521,6 +2591,9 @@ pub(crate) fn publish(
             pending: None,
             needs_reset: false,
             stop_completed: false,
+            monitor: None,
+            scheduled: None,
+            net_detect: None,
         }),
         policy: mld_policy::Source::native(),
         policy_fence: IrqSafeSpinLock::new(None),
@@ -1528,10 +2601,31 @@ pub(crate) fn publish(
         bssid: AtomicU64::new(0),
         dead: AtomicBool::new(false),
         abort: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
+        power_save: AtomicBool::new(super::super::ps::ps_on_by_default(
+            super::super::ps::POWER_SCHEME,
+        )),
+        external: Box::new(super::super::external_sme::Requests::new()),
+        ext: Box::new(station_ext::Settings::new()),
+        wowlan_api,
+        wowlan: wowlan::Host::boxed(wowlan_api.map(|api| api.base)),
+        handoff: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
+        monitor: monitor::Host::boxed(monitor_capable, ifindex),
+        sched,
     });
     let rc = radio.report(wifi::OP_REGISTER_WIPHY, &encode_register_wiphy(&radio));
+    if let Some((opcode, record)) = radio
+        .wowlan
+        .support_report(wowlan_api.map(|api| api.support()))
+        .filter(|_| rc == 0)
+    {
+        let _ = radio.report(opcode, &record);
+    }
+    if let Some((opcode, record)) = radio.sched.support_report().filter(|_| rc == 0) {
+        let _ = radio.report(opcode, &record);
+    }
     if rc != 0 {
         log(format_args!("wiphy registration refused ({rc})"));
     } else {
@@ -1539,6 +2633,25 @@ pub(crate) fn publish(
     }
     *RADIO.lock() = Some(radio.clone());
     let _ = super::EXEC.spawn(radio.service());
+}
+
+/// System suspend of a Gen3 radio: `None` when none is bound.
+pub(super) async fn system_suspend() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_suspend().await {
+        Ok(()) => 0,
+        Err(WirelessError::Busy) => EBUSY,
+        Err(_) => EIO,
+    })
+}
+
+/// System resume of a Gen3 radio: `None` when none is bound.
+pub(super) async fn system_resume() -> Option<i32> {
+    let radio = radio()?;
+    Some(match radio.system_resume().await {
+        Ok(()) => 0,
+        Err(_) => EIO,
+    })
 }
 
 /// The associated BSSID, for diagnostics.

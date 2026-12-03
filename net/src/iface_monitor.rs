@@ -37,6 +37,92 @@ pub struct MonitorRxToken {
     epoch: u64,
 }
 
+/// A retained driver's radiotap injection entry: `(cookie, radiotap+MPDU)`,
+/// the frame mac80211 hands `ieee80211_monitor_start_xmit`. The driver
+/// parses the radiotap header and applies its own emission policy.
+pub type MonitorTxFn = fn(u64, &[u8]) -> Result<(), ()>;
+
+/// The injection hook bound to one capture generation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MonitorTx {
+    epoch: u64,
+    cookie: u64,
+    send: MonitorTxFn,
+}
+
+/// Accept radiotap transmit while `token`'s capture generation is current.
+/// Any retirement of that generation (DOWN, mode, MAC, namespace, rebind,
+/// `end_monitor_rx`) also retires the hook: a new generation starts with
+/// none.
+pub fn enable_monitor_tx(token: MonitorRxToken, cookie: u64, send: MonitorTxFn) -> bool {
+    let _publish = PUBLISH.lock();
+    let mut interfaces = IFACES.lock();
+    let Some(entry) = interfaces.as_mut().and_then(|all| {
+        all.iter_mut()
+            .find(|e| current(e, token) && e.link_up && e.carrier)
+    }) else {
+        return false;
+    };
+    entry.monitor_tx = Some(MonitorTx {
+        epoch: token.epoch,
+        cookie,
+        send,
+    });
+    true
+}
+
+/// `ieee80211_monitor_start_xmit` at the netdev boundary: a version-0
+/// radiotap header whose length fits the frame
+/// (`ieee80211_validate_radiotap_len`), the outgoing packet taps
+/// (`dev_queue_xmit_nit`, unless `PACKET_QDISC_BYPASS`), then the current
+/// generation's hook. Without one the frame is dropped (`NET_XMIT_DROP`).
+/// No lock is held across the driver call.
+pub(super) fn xmit(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    protocol: u16,
+    origin: Option<&crate::raw_sock::PacketSock>,
+    taps: bool,
+) -> Result<(), ()> {
+    if frame.len() < 8 || frame[0] != 0 {
+        return Err(());
+    }
+    if usize::from(u16::from_le_bytes([frame[2], frame[3]])) > frame.len() {
+        return Err(());
+    }
+    let hook = {
+        let interfaces = IFACES.lock();
+        let entry = interfaces
+            .as_ref()
+            .and_then(|all| {
+                all.iter().find(|e| {
+                    e.ifindex == dev.ifindex
+                        && e.net_ns_id == dev.net_ns_id
+                        && e.registration_epoch == dev.registration_epoch
+                        && e.ownership_epoch == dev.ownership_epoch
+                })
+            })
+            .ok_or(())?;
+        if !entry.link_up
+            || !entry.carrier
+            || entry.link_layer != LinkLayer::Ieee80211Radiotap
+            || entry.monitor_epoch == 0
+        {
+            return Err(());
+        }
+        entry
+            .monitor_tx
+            .filter(|tx| tx.epoch == entry.monitor_epoch)
+            .ok_or(())?
+    };
+    if taps {
+        crate::raw_sock::dev_queue_xmit_nit(dev, frame, protocol, origin);
+    }
+    let result = (hook.send)(hook.cookie, frame);
+    record_tx_result_dev(dev, frame.len(), result.is_ok());
+    result
+}
+
 /// Switch a down, carrier-free interface's link representation. The caller
 /// owns live interface-control authority. A real change invalidates bound
 /// packet hooks, requiring an explicit bind for the new representation.

@@ -55,6 +55,10 @@ impl Transport {
                 0,
             ],
         );
+        // AX210 runs Linux's mvm op-mode: PPAG needs capability52 and
+        // geographic SAR needs iwl_sar_geo_support (ucode serial >= 38).
+        hw.platform_facts =
+            super::super::super::firmware_api::PlatformFacts::with(&[52], &[], 0x4d);
         Self {
             hw: Some(hw),
             firmware,
@@ -273,7 +277,11 @@ fn smoke_iwl_mld_native_bios_source_and_power_receipts_precede_ready() -> TestRe
             let mut input = input.clone();
             input.ppag_approved = super::super::super::mld_power::ppag_approved(b"HP", b"");
             {
-                let mut future = pin!(t.hw.as_mut().unwrap().prepare_platform_power_using(input));
+                let mut future = pin!(t
+                    .hw
+                    .as_mut()
+                    .unwrap()
+                    .prepare_platform_power_using(alloc::boxed::Box::new(input)));
                 for expected in [(4, 7), (1, 0x9f), (4, 5)] {
                     if !poll(future.as_mut()).is_pending() {
                         return Err("BIOS power skipped its native receipt");
@@ -303,9 +311,9 @@ fn smoke_iwl_mld_native_bios_source_and_power_receipts_precede_ready() -> TestRe
             }
             if !matches!(
                 poll(
-                    pin!(
-                        hw.prepare_platform_power_using(Inputs::unavailable(InputStatus::Firmware))
-                    )
+                    pin!(hw.prepare_platform_power_using(alloc::boxed::Box::new(
+                        Inputs::unavailable(InputStatus::Firmware)
+                    )))
                     .as_mut()
                 ),
                 Poll::Ready(Err(_))
@@ -329,7 +337,11 @@ fn smoke_iwl_mld_native_bios_cancellation_pins_pending_and_never_defaults() -> T
         input.ppag_approved = false;
         let mut t = Transport::new(10);
         {
-            let mut future = pin!(t.hw.as_mut().unwrap().prepare_platform_power_using(input));
+            let mut future = pin!(t
+                .hw
+                .as_mut()
+                .unwrap()
+                .prepare_platform_power_using(alloc::boxed::Box::new(input)));
             if !poll(future.as_mut()).is_pending() {
                 return Err("SAR did not await native receipt");
             }
@@ -390,7 +402,14 @@ fn smoke_iwl_mld_optional_bios_absent_disabled_and_invalid_do_not_invent_command
         ] {
             let mut t = Transport::new(10);
             if !matches!(
-                poll(pin!(t.hw.as_mut().unwrap().prepare_platform_power_using(input)).as_mut()),
+                poll(
+                    pin!(t
+                        .hw
+                        .as_mut()
+                        .unwrap()
+                        .prepare_platform_power_using(alloc::boxed::Box::new(input)))
+                    .as_mut()
+                ),
                 Poll::Ready(Ok(()))
             ) || t.trace.take().is_some()
                 || !t.hw.as_ref().unwrap().platform_power.receipts.is_empty()

@@ -33,6 +33,13 @@ impl State {
     }
 }
 impl Hardware {
+    /// The AP/GO key path installs GCMP/GCMP-256 and BIP-GMAC-128/256:
+    /// always on the MLD-API (Gen3) firmware, on API77 only with the new RX
+    /// API (`iwl_mvm_has_new_rx_api`, the station's §3.81 gate).
+    #[cfg(feature = "builtin")]
+    pub(in crate::iwlwifi) fn ap_aead_ciphers(&self) -> bool {
+        self.ap_gen2.is_none() || self.receive_queues.mq_api
+    }
     pub(in crate::iwlwifi) fn receive_queue_count(&self) -> u8 {
         1 + self.resources.extra_rx.len() as u8
     }

@@ -122,6 +122,7 @@ enum Call {
     Tx([u8; 6], u16, Vec<u8>, bool),
     Ps(bool),
     Rekey([u8; 8], Option<u32>),
+    RekeyExt(usize, usize),
     Disassociate,
 }
 
@@ -131,6 +132,7 @@ struct ExtStub {
     connected: AtomicBool,
     disconnect_ready: AtomicBool,
     calls: IrqSafeSpinLock<Vec<Call>>,
+    ext_kek_kck: AtomicBool,
 }
 
 impl Interface for ExtStub {
@@ -177,6 +179,23 @@ impl crate::WirelessNetIface for ExtStub {
         self.calls
             .lock()
             .push(Call::Rekey(data.replay_counter, data.akm));
+        Ok(())
+    }
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.ext_kek_kck.load(Ordering::SeqCst)
+    }
+    fn set_gtk_rekey_material(&self, data: crate::GtkRekeyMaterial) -> Result<(), i32> {
+        if data.kek().len() == 16 && data.kck().len() == 16 {
+            return self.set_gtk_rekey_data(crate::GtkRekeyData {
+                kek: data.kek().try_into().unwrap(),
+                kck: data.kck().try_into().unwrap(),
+                replay_counter: data.replay_counter,
+                akm: data.akm,
+            });
+        }
+        self.calls
+            .lock()
+            .push(Call::RekeyExt(data.kek().len(), data.kck().len()));
         Ok(())
     }
     fn get_wireless_info(&self) -> crate::WirelessIfaceInfo {
@@ -302,6 +321,14 @@ impl crate::WirelessNetIface for ExtStub {
             tx_failed: Some(2),
             tx_duration_us: Some(0x1_0000_0001),
             rx_duration_us: Some(0x2_0000_0002),
+            rx_bytes: Some(0x1_0000_0010),
+            tx_bytes: Some(4096),
+            connected_time_s: Some(12),
+            inactive_time_ms: Some(340),
+            beacon_loss_count: Some(1),
+            expected_throughput_kbps: Some(58576),
+            beacon_rx: Some(77),
+            beacon_signal_avg_dbm: Some(-51),
             ..Default::default()
         })
     }
@@ -337,6 +364,7 @@ fn ext_stub() -> Arc<ExtStub> {
         connected: AtomicBool::new(false),
         disconnect_ready: AtomicBool::new(true),
         calls: IrqSafeSpinLock::new(Vec::new()),
+        ext_kek_kck: AtomicBool::new(false),
     })
 }
 
@@ -428,6 +456,28 @@ fn smoke_nl80211_gtk_rekey_offload() -> TestResult {
         || run(&request(true, &[0; 7])) != Err(station::ERANGE)
     {
         return TestResult::Fail("SET_REKEY_OFFLOAD nested validation");
+    }
+    // WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK: 32-octet KEK / 24-octet KCK only when
+    // the driver advertises it; a 32-octet KCK needs EXT_KCK_32 (never set).
+    let ext = |kek_len: usize, kck_len: usize| {
+        let mut nested = Vec::new();
+        push_attr(&mut nested, 1, &alloc::vec![0x11; kek_len]);
+        push_attr(&mut nested, 2, &alloc::vec![0x22; kck_len]);
+        push_attr(&mut nested, 3, &replay);
+        let mut outer = base(&r);
+        push_attr(&mut outer, 122 | NLA_F_NESTED, &nested);
+        outer
+    };
+    r.stub.calls.lock().clear();
+    if run(&ext(32, 24)) != Err(station::ERANGE) || run(&ext(16, 24)) != Err(station::ERANGE) {
+        return TestResult::Fail("SET_REKEY_OFFLOAD admitted extended material unadvertised");
+    }
+    r.stub.ext_kek_kck.store(true, Ordering::SeqCst);
+    if run(&ext(32, 24)).is_err()
+        || run(&ext(16, 32)) != Err(station::ERANGE)
+        || *r.stub.calls.lock() != [Call::RekeyExt(32, 24)]
+    {
+        return TestResult::Fail("SET_REKEY_OFFLOAD extended KEK/KCK not passed through");
     }
     TestResult::Pass
 }
@@ -1002,6 +1052,17 @@ fn smoke_nl80211_ext_power_reg_interface_station() -> TestResult {
         || find_attr(&info, 12) != Some(&2u32.to_ne_bytes()[..])
         || find_attr(&info, 39) != Some(&0x1_0000_0001u64.to_ne_bytes()[..])
         || find_attr(&info, 32) != Some(&0x2_0000_0002u64.to_ne_bytes()[..])
+        // nl80211_send_station: truncated u32 RX/TX_BYTES beside the u64s.
+        || find_attr(&info, 2) != Some(&0x10u32.to_ne_bytes()[..])
+        || find_attr(&info, 23) != Some(&0x1_0000_0010u64.to_ne_bytes()[..])
+        || find_attr(&info, 3) != Some(&4096u32.to_ne_bytes()[..])
+        || find_attr(&info, 24) != Some(&4096u64.to_ne_bytes()[..])
+        || find_attr(&info, 16) != Some(&12u32.to_ne_bytes()[..])
+        || find_attr(&info, 1) != Some(&340u32.to_ne_bytes()[..])
+        || find_attr(&info, 18) != Some(&1u32.to_ne_bytes()[..])
+        || find_attr(&info, 27) != Some(&58576u32.to_ne_bytes()[..])
+        || find_attr(&info, 29) != Some(&77u64.to_ne_bytes()[..])
+        || find_attr(&info, 30) != Some(&[(-51i8) as u8][..])
         || !chain_signal.is_some_and(|chains| {
             find_attr(chains, 0) == Some(&[(-42i8) as u8][..])
                 && find_attr(chains, 1) == Some(&[(-47i8) as u8][..])
@@ -1090,6 +1151,7 @@ fn smoke_nl80211_ext_connect_owner_release() -> TestResult {
         max_scan_ssids: 0,
         max_scan_ie_len: 512,
         scan_random_sn: false,
+        scan_features: crate::ScanFeatures::default(),
     };
     let parse = |a: &[u8]| parse_operation_caps(CONNECT, &attributes(a).unwrap(), caps, OWNER);
     let ok = matches!(

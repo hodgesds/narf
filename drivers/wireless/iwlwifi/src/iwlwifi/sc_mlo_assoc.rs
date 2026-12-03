@@ -17,6 +17,10 @@ use super::{
 use alloc::sync::Arc;
 use narf_wireless::association::{mlo::Context, MldLink};
 
+#[path = "sc_mlo_six.rs"]
+mod six;
+pub(super) use six::FurtherPhy;
+
 /// One further link the caller asks to request: another affiliated AP of
 /// the same AP MLD, by its actual received beacon, and the local link
 /// address this station uses on it.
@@ -134,9 +138,11 @@ pub(super) struct ValidLink {
     pub group_replay: super::frame_api::GroupReplay,
     /// This link's own IGTK and BIP replay floor (`rx->link` IGTK in
     /// mac80211 rx.c `ieee80211_rx_h_decrypt` for group management).
-    pub mfp: narf_wireless::mfp::MfpKeyStore,
+    pub mfp: narf_wireless::mfp::BipKeyStore,
     /// Firmware ownership (link/STA ids and PHY id) while active.
     pub active: Option<(LinkOwner, u8)>,
+    /// A 6 GHz link's span, power type and TPE (`sc_mlo_six.rs`).
+    six: Option<Arc<super::six_ghz_station::Profile>>,
 }
 
 /// The native per-link facts a further-link candidate must have before it
@@ -150,7 +156,7 @@ pub(super) struct Admission<'a> {
 impl Admission<'_> {
     /// The native local PHY for `beacon`'s channel: 160MHz only where this
     /// channel has a permitted 160MHz span, as for the association link.
-    /// 6GHz further links are not admitted by this native path.
+    /// 6GHz further links are admitted by `further_phy` (`sc_mlo_six.rs`).
     pub fn local_for(&self, beacon: &Beacon) -> Option<super::ht_vht::Local> {
         if beacon.band == super::native_band::Band::Six || beacon.channel == 0 {
             return None;
@@ -190,6 +196,9 @@ impl Admission<'_> {
         tx_chains: u32,
         pmf: bool,
     ) -> Result<ValidLink, &'static str> {
+        if beacon.band == super::native_band::Band::Six {
+            return self.accept_six(hw, beacon, link, h2e, aid, tx_chains, pmf);
+        }
         let local = self
             .local_for(beacon)
             .ok_or("native MLD further link band not admitted")?;
@@ -286,8 +295,9 @@ impl Admission<'_> {
             max_power,
             keys: None,
             group_replay: Default::default(),
-            mfp: narf_wireless::mfp::MfpKeyStore::new(),
+            mfp: narf_wireless::mfp::BipKeyStore::new(),
             active: None,
+            six: None,
         })
     }
 }
@@ -378,6 +388,10 @@ impl ValidLink {
             link,
             peer,
             power,
+            six_power: self
+                .six
+                .as_ref()
+                .map(|six| six.link_constraints(owner.fw_link)),
         })
     }
     /// Linux mld/tlc.c `iwl_mld_config_tlc_link`: TLC_MNG_CONFIG for the
@@ -396,19 +410,54 @@ impl ValidLink {
         put32(&mut tlc, 0, 1 << station);
         Ok(tlc)
     }
+    /// The link's chandef in the csa.rs width encoding.
+    pub fn chandef(&self) -> super::csa::Chandef {
+        super::csa::Chandef {
+            primary: self.beacon.channel,
+            width: self.phy.width,
+            center: self.phy.center,
+        }
+    }
+    /// mlme.c `ieee80211_csa_switch_work` for this link (mac80211 replaces
+    /// `link->conf->chanreq` with the CSA's): it moves to `oper`, a
+    /// 2.4/5 GHz target of its announcement. The PHY is re-derived from the
+    /// AP's old-channel elements `ies` retargeted to `oper`
+    /// (`Negotiated::switched`, as the association link), with `host` the
+    /// new span's host/firmware power (`None`: `cfg80211_chandef_usable`
+    /// fails) and the AP's own limit from its elements, as at acceptance.
+    /// A 6 GHz link is not followed.
+    pub fn switch_channel(
+        &mut self,
+        local: super::ht_vht::Local,
+        ies: &[u8],
+        oper: super::csa::Chandef,
+        host: Option<i8>,
+    ) -> Result<(), &'static str> {
+        if self.six.is_some() || self.beacon.band == super::native_band::Band::Six {
+            return Err("native MLD 6GHz link channel switch is not followed");
+        }
+        let host = host.ok_or("AP switches an MLD link to an unusable channel")?;
+        let phy = self.phy.switched(local, ies, oper, self.qos.is_some())?;
+        let ap =
+            super::ap_power_limit::ap_limit_in_ies(ies, self.beacon.capabilities, oper.primary)?;
+        self.max_power = ap.map_or(host, |limit| i16::from(host).min(limit) as i8);
+        self.phy = phy;
+        self.beacon.channel = oper.primary;
+        Ok(())
+    }
     /// This link's group keys for its link STA only.
-    pub fn group_keys(&self) -> alloc::vec::Vec<LinkKey<'_>> {
+    pub fn group_keys(&self) -> alloc::vec::Vec<LinkKey> {
         let mut keys = alloc::vec::Vec::new();
         if let Some(group) = &self.keys {
             keys.push(LinkKey {
                 id: group.group_id,
-                key: &group.group,
+                key: group.group,
                 rx_pn: group.group_rx_pn,
             });
             if let Some((igtk, id, ipn)) = &group.igtk {
                 keys.push(LinkKey {
                     id: *id as u8,
-                    key: igtk,
+                    key: *igtk,
                     rx_pn: *ipn,
                 });
             }

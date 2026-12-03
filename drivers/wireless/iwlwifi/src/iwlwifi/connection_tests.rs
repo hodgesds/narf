@@ -15,12 +15,14 @@ fn connection() -> Connection {
             privacy: true,
             capabilities: 1,
             information_elements: Vec::new(),
+            beacon_rate: None,
         },
         local: [2; 6],
         management_queue: 1,
         data_queues: [None; 4],
         qos: None,
         sequence: 0,
+        wowlan_tid0: None,
         security: Some(security::Session::new(
             security::Akm::Wpa2Psk,
             [0; 32],
@@ -34,7 +36,7 @@ fn connection() -> Connection {
         receive_epoch: 0,
         authorized: true,
         last_beacon: 0,
-        group_keys: [None; 4],
+        group_keys: alloc::boxed::Box::new([None; 4]),
         pairwise_key: None,
         tx_antenna: 1,
         rates: super::super::rates::Rates::parse(&[1, 3, 0x8c, 0x98, 0xb0], 36).unwrap(),
@@ -52,7 +54,7 @@ fn connection() -> Connection {
             (tid == 0).then(|| Window::new(3, 0, 1, 100, 64, 0, 0).unwrap())
         }),
         actions: VecDeque::new(),
-        mfp: narf_wireless::mfp::MfpKeyStore::new(),
+        mfp: narf_wireless::mfp::BipKeyStore::new(),
         mfp_active: false,
         pmf_negotiated: false,
         management_pn: 0,
@@ -68,6 +70,7 @@ fn connection() -> Connection {
         emlsr: super::super::sc_emlsr::Emlsr::default(),
         mlo_select: super::super::sc_emlsr::Selector::default(),
         active_request: None,
+        bt_active: false,
         mld_association: None,
         ttlm: Default::default(),
         neg_ttlm: Default::default(),
@@ -77,6 +80,13 @@ fn connection() -> Connection {
         amsdu_memory: None,
         amsdu_memory_attempted: false,
         tlc_notification_version: None,
+        ps: None,
+        external: None,
+        csa: None,
+        leave: Some((0xa0, 3)),
+        stats: None,
+        tdls: None,
+        management_rx: None,
     }
 }
 
@@ -278,7 +288,8 @@ fn smoke_connection_mfp_drops_forged_deauth() -> TestResult {
 
     // Valid MMIE → honored (link torn down).
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     let payload = mgmt_mpdu_payload(&signed);
     let mpdu = scan_api::mpdu(&payload).unwrap();
@@ -289,7 +300,8 @@ fn smoke_connection_mfp_drops_forged_deauth() -> TestResult {
 
     // Tampered MIC → dropped, link preserved.
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     let mut forged = signed.clone();
     let last = forged.len() - 1;
@@ -364,7 +376,8 @@ kernel_test_in!(
 fn smoke_connection_protect_group_mgmt_roundtrips() -> TestResult {
     let key = [0x3c; 16];
     let mut c = connection();
-    c.mfp.install_active(key, 4).unwrap();
+    c.mfp
+        .install_active(narf_wireless::mfp::BipKey::new(6, &key, 4, 0).unwrap());
     c.mfp_active = true;
     // Group-addressed deauth we (as an AP) would emit: A1 broadcast.
     let mut hdr = [0u8; 24];

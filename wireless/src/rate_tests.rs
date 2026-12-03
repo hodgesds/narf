@@ -33,3 +33,80 @@ fn smoke_rate_cfg80211_bitrates_and_bounds() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/rate", smoke_rate_cfg80211_bitrates_and_bounds);
+
+/// mac80211 `sta_estimate_expected_throughput` (airtime.c tables) for
+/// legacy, HT, VHT and HE rates; RU and out-of-table rates give no estimate.
+fn smoke_rate_expected_throughput_mac80211_airtime() -> TestResult {
+    let rate = |bitrate: u32| crate::RateInfo {
+        bitrate_100kbps: bitrate,
+        width_mhz: 20,
+        ..Default::default()
+    };
+    let ht = |mcs: u8, width: u16, sgi: bool| crate::RateInfo {
+        ht_mcs: Some(mcs),
+        width_mhz: width,
+        short_gi: sgi,
+        ..Default::default()
+    };
+    let vht = |mcs: u8, nss: u8, width: u16, sgi: bool| crate::RateInfo {
+        vht_mcs: Some((mcs, nss)),
+        width_mhz: width,
+        short_gi: sgi,
+        ..Default::default()
+    };
+    let he = |mcs: u8, nss: u8, gi: u8, width: u16| crate::RateInfo {
+        he_mcs: Some((mcs, nss, gi)),
+        width_mhz: width,
+        ..Default::default()
+    };
+    // Reference values from the airtime.c macros (C integer arithmetic).
+    let known = [
+        (expected_throughput_kbps(&rate(540), false), Some(40264)),
+        (expected_throughput_kbps(&rate(10), true), Some(896)),
+        (expected_throughput_kbps(&rate(10), false), None),
+        (
+            expected_throughput_kbps(&ht(7, 20, false), true),
+            Some(58576),
+        ),
+        (
+            expected_throughput_kbps(&ht(15, 40, true), false),
+            Some(262536),
+        ),
+        (
+            expected_throughput_kbps(&vht(9, 2, 80, true), false),
+            Some(695352),
+        ),
+        (
+            expected_throughput_kbps(&vht(0, 1, 20, false), false),
+            Some(5880),
+        ),
+        (
+            expected_throughput_kbps(&he(11, 2, 0, 80), false),
+            Some(1002200),
+        ),
+        (
+            expected_throughput_kbps(&he(7, 2, 1, 160), false),
+            Some(1122800),
+        ),
+        (expected_throughput_kbps(&vht(9, 5, 80, false), false), None),
+        (expected_throughput_kbps(&he(12, 1, 0, 20), false), None),
+        (
+            expected_throughput_kbps(
+                &crate::RateInfo {
+                    he_ru_alloc: Some(2),
+                    ..he(7, 1, 0, 20)
+                },
+                false,
+            ),
+            None,
+        ),
+    ];
+    if known.iter().any(|(got, want)| got != want) {
+        return TestResult::Fail("expected throughput differs from mac80211's estimate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/rate",
+    smoke_rate_expected_throughput_mac80211_airtime
+);

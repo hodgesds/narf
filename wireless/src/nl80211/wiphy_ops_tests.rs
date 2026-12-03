@@ -15,6 +15,8 @@ struct OpsIface {
     sched_started: AtomicU32,
     sched_match_sets: AtomicU32,
     sched_stopped: AtomicU32,
+    /// The last user TX power level + 1 (0: AUTOMATIC).
+    txpower: AtomicU32,
 }
 impl Interface for OpsIface {
     fn name(&self) -> &str {
@@ -55,6 +57,12 @@ impl crate::WirelessNetIface for OpsIface {
     }
     async fn set_config(&self, _: crate::WirelessConfig) -> Result<(), crate::WirelessError> {
         Err(crate::WirelessError::NotSupported)
+    }
+    fn set_tx_power(&self, setting: u32, mbm: i32) -> Result<(), i32> {
+        let level = crate::user_power_level(setting, mbm)?;
+        self.txpower
+            .store(level.map_or(0, |dbm| dbm as u32 + 1), Ordering::Relaxed);
+        Ok(())
     }
     fn fragmentation_threshold(&self) -> Option<u32> {
         Some(self.frag.load(Ordering::Relaxed))
@@ -132,6 +140,7 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         sched_started: AtomicU32::new(0),
         sched_match_sets: AtomicU32::new(0),
         sched_stopped: AtomicU32::new(0),
+        txpower: AtomicU32::new(0),
     });
     let iface: Arc<dyn crate::WirelessNetIface> = ops.clone();
     narf_net::iface::register(NAME, iface.mac(), |_, _| Ok(()));
@@ -155,6 +164,33 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         || ops.frag.load(Ordering::Relaxed) != u32::MAX
     {
         return TestResult::Fail("disabling fragmentation failed");
+    }
+
+    // SET_WIPHY TX power (97 SETTING, 98 LEVEL mBm): LIMITED 15 dBm, a
+    // level required unless AUTOMATIC, mac80211's whole-dBm rule.
+    let limited = [
+        (97, &1u32.to_ne_bytes()[..]),
+        (98, &1500u32.to_ne_bytes()[..]),
+    ];
+    if send(2, &with_ifindex(ifindex, &limited)) != 0 || ops.txpower.load(Ordering::Relaxed) != 16 {
+        return TestResult::Fail("LIMITED TX power not delivered as 15 dBm");
+    }
+    if send(2, &with_ifindex(ifindex, &[(97, &2u32.to_ne_bytes())])) != EINVAL
+        || send(
+            2,
+            &with_ifindex(
+                ifindex,
+                &[(97, &1u32.to_ne_bytes()), (98, &1550u32.to_ne_bytes())],
+            ),
+        ) != EOPNOTSUPP
+        || ops.txpower.load(Ordering::Relaxed) != 16
+    {
+        return TestResult::Fail("TX power without a level or with a fractional dBm accepted");
+    }
+    if send(2, &with_ifindex(ifindex, &[(97, &0u32.to_ne_bytes())])) != 0
+        || ops.txpower.load(Ordering::Relaxed) != 0
+    {
+        return TestResult::Fail("AUTOMATIC TX power did not clear the limit");
     }
 
     // START_SCHED_SCAN: one SSID match set and one plan.
@@ -209,7 +245,10 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         parse_operation_caps(SCAN, &attributes(&attrs).unwrap(), caps(true), 0),
         Ok(Operation::ScanFlagged(
             _,
-            crate::ScanFlags { random_sn: true }
+            crate::ScanFlags {
+                random_sn: true,
+                ..
+            }
         ))
     ) {
         return TestResult::Fail("RANDOM_SN not carried to the driver");
@@ -219,6 +258,55 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         Ok(Operation::Scan(_))
     ) {
         return TestResult::Fail("flagless scan changed shape");
+    }
+    // LOW_PRIORITY and the OCE/FILS/MIN_PREQ_CONTENT bits need the wiphy's
+    // ScanFeatures (nl80211_check_scan_flags) and then reach the driver.
+    let oce = ((1u32 << 0) | (1 << 5) | (1 << 6) | (1 << 12)).to_ne_bytes();
+    let oce_scan = attributes_owned(&[(158u16, &oce[..])]);
+    let featured = |features| ConnectCaps {
+        max_scan_ssids: 16,
+        max_scan_ie_len: 512,
+        scan_features: features,
+        ..ConnectCaps::default()
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), caps(false), 0),
+        Err(EOPNOTSUPP)
+    ) {
+        return TestResult::Fail("OCE/low-priority flags accepted without the features");
+    }
+    let partial = crate::ScanFeatures {
+        low_priority: true,
+        accept_bcast_probe_resp: true,
+        oce_probe_req_high_tx_rate: true,
+        ..Default::default()
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), featured(partial), 0),
+        Err(EOPNOTSUPP)
+    ) {
+        return TestResult::Fail("MIN_PREQ_CONTENT accepted without its ext feature");
+    }
+    let all = crate::ScanFeatures {
+        min_preq_content: true,
+        ..partial
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), featured(all), 0),
+        Ok(Operation::ScanFlagged(
+            _,
+            crate::ScanFlags {
+                low_priority: true,
+                accept_bcast_probe_resp: true,
+                oce_probe_req_high_tx_rate: true,
+                min_preq_content: true,
+                fils_max_channel_time: false,
+                random_sn: false,
+                ..
+            }
+        ))
+    ) {
+        return TestResult::Fail("admitted scan flags not carried to the driver");
     }
     TestResult::Pass
 }

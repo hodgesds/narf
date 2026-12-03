@@ -30,6 +30,19 @@ impl Hardware {
             super::super::scan_api::mpdu(bytes)
         }
     }
+    /// An IBSS owner's station: ADD_STA v12 through the API77 adapter's
+    /// IBSS shapes, otherwise the MLD-API STA_CONFIG of `ap_peer`.
+    pub(in crate::iwlwifi) async fn ibss_peer(
+        &mut self,
+        peer: &[u8; 104],
+    ) -> Result<(), &'static str> {
+        let Some(adapter) = &self.ap_gen2 else {
+            return self.ap_peer(peer).await;
+        };
+        let (id, body) = adapter.ibss_peer(peer)?;
+        let receipt = self.command(1, 0x18, &body).await?;
+        self.ap_gen2.as_mut().unwrap().added(id, &receipt.payload)
+    }
     pub(in crate::iwlwifi) async fn ap_remove_peer(&mut self, id: u8) -> Result<(), &'static str> {
         if let Some(adapter) = &self.ap_gen2 {
             let body = adapter.remove(id)?;
@@ -163,7 +176,7 @@ impl Hardware {
             .find(|queue| queue.id() == Some(id))
             .ok_or("GO host group native queue absent")?;
         source.invoke(|| queue.send_go_group(&mut self.mmio, session, frame, header, rate))?;
-        self.count_protected(frame);
+        self.count_protected(frame, 0);
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -192,12 +205,42 @@ impl Hardware {
         source.invoke(|| {
             queue.send_ap_assisted(&mut self.mmio, frame, header, rate, encrypt, assist)
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, 0);
         Ok(())
     }
 }
 
 impl Hardware {
+    /// Publish one monitor-injected MPDU without waiting for its status.
+    /// Only an installed emission program admits it; every publication
+    /// re-checks that program, the device source and the 6GHz TPE state.
+    pub(in crate::iwlwifi) fn enqueue_injected(
+        &mut self,
+        id: u16,
+        frame: &[u8],
+        header: usize,
+        rate: u32,
+    ) -> Result<(), &'static str> {
+        if self.is_failed() {
+            return Err("monitor injection transport failed");
+        }
+        if !matches!(
+            self.rf_policy,
+            Some(super::super::mld_policy::Authority::Station(_))
+        ) {
+            return Err("monitor injection has no emission program");
+        }
+        let source = self.source_fence()?;
+        self.check_six_tx_publication()?;
+        let queue = self
+            .resources
+            .data
+            .iter_mut()
+            .find(|q| q.id() == Some(id))
+            .ok_or("monitor injection queue absent")?;
+        source.invoke_packet(|| queue.send_injected(&mut self.mmio, frame, header, rate))?;
+        Ok(())
+    }
     /// A native GO NoA update may sit beyond the64-descriptor poll budget.
     /// Hold the same owner across the actual completed fallback prefix and
     /// rewrite only a probe response at the final native send boundary.

@@ -411,11 +411,16 @@ BIP-CMAC-128). The AP's RSNE must offer them, the station RSNE names them
 (a non-default management cipher explicitly), `SaeJoin` does the same, and
 `JoinPlan::ciphers()` reports them. `rsn::Ciphers` gives the
 `wpa_cipher_key_len` of each suite (16 for CCMP-128/GCMP-128/BIP-*-128, 32
-for the 256-bit suites). `validate_sme_ies_for` accepts a supplicant RSNE
+for the 256-bit suites). `rsn::Ciphers::select(ap, data, mgmt, pmf)` is an
+in-driver supplicant's choice from an AP RSNE given the suites its hardware
+installs: CCMP-128 when offered, else CCMP-256, GCMP-256, GCMP-128 in
+`wpa_pick_pairwise_cipher` order, the AP's group cipher, and under PMF the
+AP's group management cipher. `validate_sme_ies_for` accepts a supplicant RSNE
 with any of CCMP-128/256 and GCMP-128/256. `mfp::{BipKey, BipKeyStore,
 bip_protect, bip_verify}` implement BIP-CMAC-128/256 and BIP-GMAC-128/256
 (MMIE with an 8- or 16-octet MIC; BIP-GMAC nonce A2 || IPN), alongside the
-CMAC-128-only `MfpKeyStore`. With `AkmSet::PSK_SHA256` the plan
+CMAC-128-only `MfpKeyStore`; `BipKey::material()` and `BipKeyStore::find(id)`
+let a driver that also installs the key in firmware re-read it. With `AkmSet::PSK_SHA256` the plan
 also negotiates AKM 6 (PSK-SHA256), so PMF-required WPA2 APs that offer only
 AKM 6 can be joined as Linux does. `JoinPlan::akm() -> Option<KeyMgmt>` and
 `JoinPlan::pmf() -> bool` (always true for SAE) report the outcome.
@@ -701,7 +706,19 @@ legacy SoftMAC management plan extracted from MT76. It validates bounded AP
 IEs, SSID, supported/basic rates and Open or WPA2-PSK/CCMP negotiation, builds
 open-authentication and association requests, and binds responses to the
 local/AP addresses, transaction phase, status and AID. `SecurityMode` carries
-no PMK. Fragmented responses (including a final fragment with nonzero
+no PMK. `SecurityMode::External { mfp }` is an external supplicant's RSNA
+(`SecurityConfig::External`): it requires a protected (Privacy) BSS,
+negotiates no AKM or RSNE of its own (`akm()`/`rsn_body()` are `None`),
+takes its suites from `JoinOptions::ciphers` and `pmf()` from `mfp`
+(`NL80211_ATTR_USE_MFP`); `append_sme_ies` (`SmeRsna::External`) admits at
+most one supplicant RSNE, its RSNXE and FT MDE/FTE/TIE, or a WPA (TKIP)
+vendor element, or no security element (WEP), and transmits them as
+given; the response RSNE is the supplicant's to validate.
+`JoinPlan::authenticated_externally` serves userspace MLME
+(`ieee80211_mgd_auth`): an Open or `External` plan whose owner ran
+userspace's own authentication frames (Open System, SAE, FT) skips its
+authentication and returns the association request; the in-driver PSK/SAE
+plans and multi-link plans refuse it (`UnsupportedSecurity`). Fragmented responses (including a final fragment with nonzero
 SequenceControl fragment number) leave the phase unchanged.
 `mgmt_defrag::Reassembler` is the admission path for them: it reassembles
 unprotected unicast management MPDUs per IEEE802.11-2020 10.6/10.7 with
@@ -749,6 +766,15 @@ facts still pass through `JoinPlan` security and association negotiation.
 `wireless::register_initcalls()` installs the bootstrap `trusted_net_authority` into `narf_net`
 and registers nl80211 during boot initialization, ensuring network interface registration authority
 is available before any device driver probes.
+
+`module_wire` (kernel-free) holds the `WIFI` family host's version-2
+extension records that loadable drivers and `module_host` share:
+`FLAG_EXTENDED` and the `ext` capability bits, the `CQM` /
+`CHANNEL_SWITCH` / `MICHAEL_MIC_FAILURE` / `STATION_INFO` / `SURVEY` /
+`TX_POWER` reports and the `SET_CQM_RSSI` / `SET_TX_POWER` events, each
+with its encoder and its strict decoder (`StationRecord::at` advances a
+reported record's connected and inactive times). The wire contract is
+`drivers/wireless/specification/spec.md` §4.1.
 
 ### 3.1 Interface Specialization
 
@@ -800,6 +826,11 @@ only on an associated, administratively-up interface; the driver retains it
 until its low-power lifecycle enables firmware offload. After firmware
 rekeying, `notify_gtk_rekey` multicasts the same command with only the AP MAC
 and nested `REKEY_DATA_REPLAY_CTR`, matching `cfg80211_gtk_rekey_notify`.
+`supports_ext_kek_kck()` is `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: nl80211 then
+also admits a 32-octet KEK and a 24-octet KCK. nl80211 always calls
+`set_gtk_rekey_material(GtkRekeyMaterial)` (KEK 16/32, KCK 16/24, zeroized on
+drop, never printed); its default converts 16-octet material to
+`set_gtk_rekey_data` and refuses longer material with -ERANGE.
 
 `ScanRequest::frequencies_mhz`, `BssInfo::frequency_mhz`,
 `AssociateRequest::frequency_mhz` and the userspace-SME
@@ -1337,6 +1368,147 @@ Radiotap formatting grants no device, mode or raw-socket authority. The
 consumable capture path is `narf_net::iface::on_monitor_frame_from` under its
 current monitor token; only already authorized AF_PACKET sockets can read.
 
+`monitor::encode_rx(frame, &RxStatus)` is the richer form for receivers that
+report PHY state: a field-for-field port of mac80211's
+`ieee80211_add_rx_radiotap_header` for a `SIGNAL_DBM` device. `RxStatus`
+mirrors `ieee80211_rx_status` (`Encoding::{Legacy, Ht, Vht, He, Eht}` with
+their rate fields, width, SGI/LDPC/STBC, per-chain signals, PLCP-start
+mactime, `Timestamp` = `hw->radiotap_timestamp`, `Ampdu` = `RX_FLAG_AMPDU_*`,
+`hw->radiotap_mcs_details`/`radiotap_vht_details`, driver-filled VHT/HE/
+HE-MU/L-SIG structures and pre-built TLVs). FLAGS, CHANNEL and RX_FLAGS are
+always present; per-chain antenna namespaces, TSFT (computed as
+`ieee80211_calculate_rx_timestamp` with the `rate` module; absent when that
+rate is not computable), RATE, MCS, A-MPDU, VHT/HE fills, TIMESTAMP and the
+TLV tail follow mac80211's order and alignment. `fcs` marks an MPDU that
+keeps its trailing FCS (`RX_INCLUDES_FCS`). `zero_length_psdu` is
+`RX_FLAG_NO_PSDU` with its `zero_length_psdu_type` (`ZERO_LEN_PSDU_SOUNDING`/
+`_NOT_CAPTURED`/`_VENDOR`): the frame must then be empty without FCS and the
+one-octet ZERO_LEN_PSDU field follows HE-MU; `failed_plcp`
+(`RX_FLAG_FAILED_PLCP_CRC`) sets RX_FLAGS `BADPLCP`. `monitor::tlv(type, data)`
+builds one padded `ieee80211_radiotap_tlv`. `encode` is unchanged.
+
+`monitor::parse_tx(frame, chandef_width_mhz) -> Result<TxInjection, Error>`
+is the transmit counterpart for radiotap injection (`narf_net`'s
+`MonitorTxFn` hook): mac80211 `ieee80211_monitor_start_xmit`'s extent
+checks (version-0 radiotap, `len_rthdr + 2` and `len_rthdr +
+ieee80211_hdrlen`) and `ieee80211_parse_tx_radiotap` over a port of
+net/wireless/radiotap.c's iterator without vendor namespaces (extended
+bitmaps, namespace resets, unknown vendor data skipped, an unknown
+radiotap field ending the parse). `TxInjection` carries the MPDU range
+(after an `F_FCS` trim), `DONT_ENCRYPT`/`DONTFRAG` (cleared by `F_WEP`/
+`F_FRAG`), `NO_ACK`/`NO_SEQNO`/`DONT_REORDER`, the antenna bitmap (reset
+when an HT/VHT rate needs more chains), LDPC/STBC and an injected
+`TxRate` (`Legacy(500kbps units)`, `Ht(mcs)`, `Vht{mcs,nss}` with SGI,
+width and `DATA_RETRIES + 1`); a rate wider than the chandef is refused
+(`ieee80211_rate_bw_usable`). `monitor::hdrlen` is `ieee80211_hdrlen`.
+Mapping a legacy rate onto the band's bitrates, the retry cap and every
+emission/regulatory decision stay with the driver; parsing grants no RF
+authority.
+
+**MU-MIMO air sniffer.** `supports_mu_mimo_air_sniffer()` advertises
+`NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER` (bit 2). SET_INTERFACE validates
+`NL80211_ATTR_MU_MIMO_GROUP_DATA` (exactly 24 octets, reserved bits 0 and
+63 clear as cfg80211 tests them) and `_FOLLOW_MAC_ADDR` (6 octets) as
+`nl80211_parse_mon_options` does. Both need the MONITOR type (-EINVAL) and
+the feature (-EOPNOTSUPP); they are applied after the type change through
+`set_monitor_mu_mimo(groups, follow)`.
+
+**IBSS (ad-hoc).** `WirelessModes::ADHOC` advertises
+`NL80211_IFTYPE_ADHOC`; `supports_ibss()` adds `JOIN_IBSS`/`LEAVE_IBSS`
+(43/44) to the supported commands, and `SET_INTERFACE` reaches
+`set_iftype(1)`. JOIN_IBSS decodes `ibss::IbssParams` as cfg80211
+`nl80211_join_ibss` does (SSID required, beacon interval 10..=10000
+defaulting to 100, unicast BSSID, `ieee80211_get_ratemask` basic rates
+defaulting to the band's mandatory set, `nl80211_parse_mcast_rate`, static
+WEP keys refused, CONTROL_PORT_OVER_NL80211 only with the ext feature); only
+20 MHz no-HT is accepted because neither `NL80211_FEATURE_HT_IBSS` nor
+`NL80211_EXT_FEATURE_VHT_IBSS` is advertised. The netdev must be up and of
+type ADHOC. `join_ibss(params)` / `leave_ibss()` run on a spawned task; the
+driver reports the join with `nl80211::notify_ibss_joined(name, bssid)`
+(`cfg80211_ibss_joined`) and peers with `nl80211::notify_station(name, mac,
+added)` (`cfg80211_new_sta`/`cfg80211_del_sta`). GET_STATION lists IBSS
+peers through `ap_station_macs`/`ap_station_info`. `ibss.rs` holds the
+mac80211 ibss.c rules a driver applies: `build_presp` (probe response and
+beacon template: rates with basic flags, DS on 2.4 GHz, IBSS Parameter
+Set, extra IEs, WMM Information), `create_bssid`, `Frame::parse`,
+`selectable` (`ieee80211_sta_find_ibss`), `merge_wanted`
+(`ieee80211_rx_bss_info`), `probe_reply` (`tx_last_beacon`),
+`peer_rates` and `rx_timestamp` (`ieee80211_calculate_rx_timestamp`,
+legacy). IBSS_RSN is not advertised.
+
+**TDLS (external setup).** `supports_tdls()` is `WIPHY_FLAG_SUPPORTS_TDLS`;
+the wiphy then also carries `NL80211_ATTR_TDLS_SUPPORT` and
+`NL80211_ATTR_TDLS_EXTERNAL_SETUP` (mac80211 sets the latter) and the
+`TDLS_OPER`/`TDLS_MGMT` commands (81/82; NEW/SET_STATION 19/18 too when the
+driver is not AP-capable). Requests reach `tdls(tdls::Request)` already
+validated as cfg80211 does: `TDLS_MGMT` (ACTION, STATUS_CODE,
+DIALOG_TOKEN, IE and MAC required; INITIATOR, PEER_CAPABILITY, link id
+optional), `TDLS_OPER` (OPERATION and MAC), NEW_STATION on a station or
+P2P-client interface (LISTEN_INTERVAL, SUPPORTED_RATES and STA_AID or
+PEER_AID 1..=2007 required, TDLS_PEER set, AUTHENTICATED/ASSOCIATED
+refused, AUTHORIZED dropped, HT/VHT dropped and HE refused without WME),
+SET_STATION naming a non-AP peer (TDLS_PEER required, only
+AUTHORIZED/WME may change, no listen interval), and NEW_KEY/DEL_KEY of a
+pairwise key whose MAC is not the connected AP (the TPK). Each netdev must
+be up. `nl80211::notify_tdls_oper_request(name, peer, oper, reason)` is
+`cfg80211_tdls_oper_request`. `tdls.rs` holds mac80211's rules for the
+driver (`tdls::Peers`: add/change/oper/expire/route/receives_from and
+`mgmt`, the tdls.c frame builder over a `tdls::Local` without PHY
+capability elements) plus `ie_split` and `operating_class`.
+
+**Peer measurement (FTM).** `pmsr_capabilities()` is `wiphy->pmsr_capa`
+(`pmsr::Capabilities`: max peers, AP TSF, random MAC, the FTM flags,
+preamble and bandwidth bitmaps, burst limits); GET_WIPHY then carries the
+`NL80211_ATTR_PEER_MEASUREMENTS` nest (`nl80211_send_pmsr_capa`) and lists
+`PEER_MEASUREMENT_START` (131). START is parsed as cfg80211 pmsr.c does
+(`nl80211/pmsr.rs`; PD, RSTA and per-role limits are refused, having no
+capability) on an up netdev named by IFINDEX or WDEV, assigned a nonzero
+cookie (returned in the extended ACK) and kept with the sender's port id
+before `start_pmsr(pmsr::Request)` runs; the ACK waits for that call
+(deferred request) and an error drops the request. The driver reports
+with `nl80211::pmsr_report(name, cookie, &PmsrResult)` and
+`nl80211::pmsr_complete(name, cookie)`, unicast to the requesting port
+(PEER_MEASUREMENT_RESULT 132 / _COMPLETE 133). A NETLINK_URELEASE of that
+port, NETDEV_GOING_DOWN / NETDEV_UNREGISTER or `nl80211::pmsr_wdev_down`
+call `abort_pmsr(cookie)` and free the request without a completion.
+On the native async AP path START_AP carries an enabled FTM responder in
+`ApConfig::ftm_responder` and SET_BEACON's `NL80211_ATTR_FTM_RESPONDER`
+reaches `set_ap_ftm_responder_async(authority, FtmResponderConfig)` after
+any beacon update of the same request (mac80211 BSS_CHANGED_FTM_RESPONDER).
+
+**cfg80211-owned management registrations (`nl80211/mgmt_rx.rs`).** A
+driver whose `mgmt_rx_stypes()` is nonzero (`wiphy->mgmt_stypes[iftype].rx`
+for the current type) lets nl80211 keep `wdev->mgmt_registrations`:
+REGISTER_FRAME by IFINDEX or WDEV needs no administrative UP and follows
+`cfg80211_mlme_register_mgmt` (FRAME_TYPE defaults to Action; a non-mgmt or
+unadvertised subtype, or a station Authentication registration with a match
+shorter than the 2-octet algorithm, is -EINVAL; an overlapping prefix of the
+same type -EALREADY; RECEIVE_MULTICAST -EOPNOTSUPP). Registrations end with
+their socket (NETLINK_URELEASE), an interface type change (SET_INTERFACE) or
+NETDEV_UNREGISTER. The driver hands each received management frame its own
+handlers declined to `nl80211::rx_mgmt(name, &RxMgmt)`: the newest matching
+registration of the current type gets NL80211_CMD_FRAME unicast to its port
+(`nl80211_send_mgmt`: WIPHY, IFINDEX, WDEV, WIPHY_FREQ, WIPHY_FREQ_OFFSET,
+RX_SIGNAL_DBM, FRAME, MLO_LINK_ID, RX_/TX_HW_TIMESTAMP), and the call returns
+whether a socket took it. GET_WIPHY lists REGISTER_FRAME for such a driver.
+FRAME on a station IFINDEX runs `cfg80211_mlme_mgmt_tx`'s station checks
+before the native path (a non-Public Action frame only to the connected AP,
+-ENOTCONN otherwise; the own source address; no +HTC). FRAME_WAIT_CANCEL
+(67) reaches `mgmt_tx_cancel_wait(cookie)` on an up interface when
+`supports_mgmt_tx_cancel_wait()`, which also lists it in GET_WIPHY.
+
+**Hardware timestamps (`nl80211/hw_timestamp.rs`).** `hw_timestamp_max_peers()`
+is `wiphy->hw_timestamp_max_peers` (GET_WIPHY NL80211_ATTR_MAX_HW_TIMESTAMP_PEERS
+when nonzero; `nl80211::ALL_HW_TIMESTAMP_PEERS` = 0xffff). NL80211_CMD_SET_HW_TIMESTAMP
+(153, `GENL_UNS_ADMIN_PERM`, up netdev) follows `nl80211_set_hw_timestamp`:
+-EOPNOTSUPP without peers, or without NL80211_ATTR_MAC unless every peer is
+supported; NL80211_ATTR_HW_TIMESTAMP_ENABLED selects enable. The ACK waits for
+the driver's `set_hw_timestamp(peer, enable)` (deferred). A received Timing
+Measurement / FTM frame carries its RX and ACK TX times in `RxMgmt`
+(NL80211_ATTR_RX_HW_TIMESTAMP / TX_HW_TIMESTAMP); a native FRAME's
+FRAME_TX_STATUS adds TX_HW_TIMESTAMP (frame TX) and RX_HW_TIMESTAMP (ACK RX)
+from `take_mgmt_tx_timestamps(cookie)` (`cfg80211_mgmt_tx_status_ext`).
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
@@ -1457,11 +1629,22 @@ leaves unavailable TX or RX measurements absent rather than inferring them.
 neither is a packet-count-derived estimate. `chain_signal_dbm` is the indexed
 eight-chain `NL80211_STA_INFO_CHAIN_SIGNAL` nested array; unavailable chains
 remain absent rather than being fabricated from combined signal.
+`rx_bytes`/`tx_bytes` emit `RX/TX_BYTES64` plus the truncated u32
+`RX/TX_BYTES` (as `nl80211_send_station`); `connected_time_s`,
+`inactive_time_ms`, `beacon_loss_count`, `expected_throughput_kbps`,
+`beacon_rx` and `beacon_signal_avg_dbm` map to `CONNECTED_TIME`,
+`INACTIVE_TIME`, `BEACON_LOSS`, `EXPECTED_THROUGHPUT`, `BEACON_RX` and
+`BEACON_SIGNAL_AVG`. `rate::expected_throughput_kbps(rate, two_ghz)` is
+mac80211's `sta_estimate_expected_throughput` (airtime.c tables, A-MPDU,
+1024-octet frames, +1/16 error allowance) for drivers with hardware rate
+control and no `get_expected_throughput`.
 
 `WirelessNetIface::supports_survey()` and `survey_info() -> Vec<SurveyInfo>`
 opt a physical radio into dump-only `GET_SURVEY`.  Each `SurveyInfo` describes
 one enabled channel and may provide its signed dBm noise floor plus the
-monotonic millisecond `TIME`, `TIME_BUSY`, `TIME_RX`, and `TIME_TX` counters;
+monotonic millisecond `TIME`, `TIME_BUSY`, `TIME_RX`, `TIME_TX` and
+`TIME_SCAN` counters (a zero `frequency_mhz` is a radio-wide record without
+a channel, emitted without `FREQUENCY` as `nl80211_send_survey` does);
 the generic layer emits only measurements the driver supplied.  It marks
 `IN_USE` from the physical radio's current channel context, rather than from a
 cached sample, so a record remains useful before its first hardware update.
@@ -1477,6 +1660,12 @@ for later virtual-interface creation. `SET_WIPHY`'s
 `WirelessNetIface::set_fragmentation_threshold(u32) -> Result<(), i32>` after
 `nl80211_set_wiphy`'s validation: values below 256 are `-EINVAL`, `u32::MAX`
 disables fragmentation, and other values are rounded down to an even length.
+`NL80211_ATTR_WIPHY_TX_POWER_SETTING` (with `_LEVEL` in mBm, required unless
+AUTOMATIC) goes to `WirelessNetIface::set_tx_power(setting, mbm) -> Result<(),
+i32>` (default `-EOPNOTSUPP`); `narf_wireless::user_power_level` maps it as
+mac80211 `ieee80211_set_tx_power` does (AUTOMATIC clears the limit,
+LIMITED/FIXED cap every link at whole dBm, a negative or non-dBm level is
+`-EOPNOTSUPP`).
 The default is `-EOPNOTSUPP` (ath11k keeps it because its target firmware
 cannot transmit More Fragments frames). A driver that implements the setter
 reports the retained value through `fragmentation_threshold()`, and a wiphy
@@ -1647,7 +1836,7 @@ network namespace. The socket layer supplies both verdicts in
 | GET_WIPHY, GET_INTERFACE, GET_SCAN, GET_STATION, GET_PROTOCOL_FEATURES, GET_REG, GET_POWER_SAVE | none | none |
 | TRIGGER_SCAN, CONNECT, DISCONNECT, SET_INTERFACE | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | SET_KEY, NEW_KEY, DEL_KEY, SET_PMKSA, DEL_PMKSA, FLUSH_PMKSA, CONTROL_PORT_FRAME, SET_POWER_SAVE, SET_REKEY_OFFLOAD | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
-| AUTHENTICATE, ASSOCIATE, DEAUTHENTICATE, DISASSOCIATE, REGISTER_FRAME, FRAME | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
+| AUTHENTICATE, ASSOCIATE, DEAUTHENTICATE, DISASSOCIATE, REGISTER_FRAME, FRAME, FRAME_WAIT_CANCEL | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | SET_BEACON, START_AP, STOP_AP, NEW/SET/DEL_STATION | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | EXTERNAL_AUTH | `GENL_ADMIN_PERM` | `init_net_admin` or delegated handle |
 
@@ -1688,7 +1877,13 @@ the request reaches the driver as
 `scan_with_flags(ScanRequest, scan::ScanFlags { random_sn })`. The default
 implementation forwards to `scan`. Requests without a flag still call `scan`.
 `ScanFlags` sits beside `ScanRequest` rather than inside it, so the many
-existing request literals stay valid. `CONNECT` accepts the attributes wpa_supplicant and NetworkManager
+existing request literals stay valid. `WirelessNetIface::scan_features() ->
+ScanFeatures` admits LOW_PRIORITY (bit 0, advertised as
+`NL80211_FEATURE_LOW_PRIORITY_SCAN`), FILS_MAX_CHANNEL_TIME (4),
+ACCEPT_BCAST_PROBE_RESP (5), OCE_PROBE_REQ_HIGH_TX_RATE (6),
+OCE_PROBE_REQ_DEFERRAL_SUPPRESSION (7) and MIN_PREQ_CONTENT (12), each with
+its `NL80211_EXT_FEATURE_*` (17, 18, 19, 20, 30); admitted flags reach the
+driver as the `ScanFlags` booleans of the same names. `CONNECT` accepts the attributes wpa_supplicant and NetworkManager
 always send (`MAC_HINT`, `WIPHY_FREQ_HINT`, `BG_SCAN_PERIOD`, `PREV_BSSID`,
 HT/VHT capability + mask, `CONTROL_PORT`, `CONTROL_PORT_ETHERTYPE` = ETH_P_PAE,
 `CONTROL_PORT_NO_ENCRYPT`, `SOCKET_OWNER`, `EXTERNAL_AUTH_SUPPORT`, `SAE_PWE`,
@@ -1787,12 +1982,18 @@ userspace over AUTHENTICATE as on Linux. The external mode is:
   `nl80211_key_allowed` (-ENOLINK unless connected), no MLO link
   (-EINVAL), then `WirelessNetIface::add_key` / `del_key` (mac80211:
   -ENOENT for a peer that is not the associated AP or a key that is not
-  installed; a group key with a MAC -ENOENT). SET_KEY records a default key;
-  a default-management IGTK additionally calls
+  installed; a group key with a MAC -ENOENT). SET_KEY with a default data
+  key calls `WirelessNetIface::set_default_key(idx, unicast, multicast)`
+  (`rdev_set_default_key`; it selects a station's WEP transmit key, default
+  no-op); a default-management IGTK calls
   `WirelessNetIface::set_default_mgmt_key` so an AP selects the BIP transmit
-  key. `KEY_MODE = SET_TX` is -EINVAL (no Extended Key ID).
-- **GTK low-power rekey.** `SET_REKEY_OFFLOAD` takes nested KEK (16 bytes),
-  KCK (16 bytes), replay counter (8 bytes) and optional AKM exactly as
+  key. `KEY_MODE = SET_TX` is -EINVAL (no Extended Key ID). AUTHENTICATE
+  validates a WEP key as `nl80211_authenticate` does (group type, index
+  0..=3, 5/13 octets, a listed WEP suite; -EINVAL otherwise) and does not
+  pass it on (no Shared Key authentication owner).
+- **GTK low-power rekey.** `SET_REKEY_OFFLOAD` takes nested KEK (16 bytes,
+  or 32 with `supports_ext_kek_kck`), KCK (16 bytes, or 24 with
+  `supports_ext_kek_kck`), replay counter (8 bytes) and optional AKM exactly as
   `nl80211_set_rekey_data` does; missing required material is -EINVAL and a
   wrong fixed length is -ERANGE. It requires an up, connected station and a
   driver that advertises the command, otherwise -ENETDOWN, -ENOTCONN or
@@ -2074,6 +2275,11 @@ ACK_SIGNAL_SUPPORT and `GET_STATION` may carry the last successful TX ACK's
 signal in `NL80211_STA_INFO_ACK_SIGNAL`; it remains absent until a valid
 completion provides it.
 
+When `supports_protected_twt()` is true, `EXT_FEATURES` carries
+PROTECTED_TWT (bit 43): the device protects TWT action frames under MFP, so
+an AP whose RSNXE advertises Protected TWT Operations counts as
+`twt_protected` for the driver's station MAC policy.
+
 When `supports_scan_dwell()` is true, `EXT_FEATURES` carries SET_SCAN_DWELL.
 `TRIGGER_SCAN` accepts native-endian `MEASUREMENT_DURATION` (u16 TUs) and its
 zero-length `_MANDATORY` flag. The request retains both; ath11k applies a
@@ -2123,7 +2329,8 @@ them. CONNECT's `NL80211_ATTR_MLO_SUPPORT` is an empty flag (a payload is
 -EINVAL) decoded as `CONNECT_REQ_MLO_SUPPORT`: on an MLO wiphy a fresh
 connect calls `associate_mlo(AssociateRequest)` (default: `associate`),
 otherwise `associate` — the driver "shall disable MLO features" then. A
-roam stays `roam`. As in Linux, CONNECT does not take `NL80211_ATTR_MLO_LINKS`
+roam with the flag calls `roam_mlo(AssociateRequest)` (default: `roam`),
+otherwise `roam`. As in Linux, CONNECT does not take `NL80211_ATTR_MLO_LINKS`
 (the SME-offload driver selects the links itself and applies
 `cfg80211_mlme_check_mlo`'s same-AP-MLD/EML/MLD-capability checks);
 `AUTHENTICATE`/`ASSOCIATE` keep rejecting `MLO_LINKS`/`MLO_LINK_ID`
@@ -2145,6 +2352,28 @@ and appends `MLO_LINK_ID` (association link) and `MLD_ADDR`
 (`sinfo->mlo_params_valid`). Per-link station statistics
 (`NL80211_ATTR_STA_DUMP_LINK_STATS`), per-link TX power and MLO ROAM events
 are not provided.
+
+`NL80211_CMD_SET_TID_TO_LINK_MAPPING` (155, `nl80211_set_ttlm`) takes
+`NL80211_ATTR_MLO_TTLM_DLINK`/`_ULINK` (328/329, exactly 16 bytes each:
+eight host-order u16 link masks, else -ERANGE) on an up station or
+P2P-client netdev (-EOPNOTSUPP otherwise), connected (-ENOLINK), both
+required (-EINVAL), and calls `set_ttlm(TtlmParams { dlink, ulink })`
+(default -EOPNOTSUPP, `rdev_set_ttlm`). The command is not listed in the
+wiphy command set (nl80211.c does not list it either).
+`nl80211::notify_links_removed(name, links)` is `cfg80211_links_removed`:
+NL80211_CMD_LINKS_REMOVED (154) on the MLME group with WIPHY, IFINDEX and
+`NL80211_ATTR_MLO_LINKS` nesting entry `link_id + 1` per removed link with
+its `MLO_LINK_ID`. `nl80211::notify_link_channel_switch(name, link_id, ...)`
+is `nl80211_ch_switch_notify` for one link of a multi-link interface:
+`NL80211_ATTR_MLO_LINK_ID` follows IFINDEX when `link_id` is `Some`;
+`notify_channel_switch` is the same with `None`.
+`association::mlo::basic_profile_elements(ies, link_id)` returns the
+elements of `link_id`'s per-STA profile in an element stream's Basic MLE
+(after its STA Info, reassembled from Fragment subelements), the input of
+mlme.c `ieee80211_mgd_check_cross_link_csa`.
+`association::mlo::BasicMultiLink::from_ies` reads only
+the Basic Multi-Link element: elements of another Multi-Link type and
+their fragments are skipped (parse.c), a second Basic element is refused.
 
 `wiphy_mac_addresses()` supplies a multi-vdev radio's preallocated address
 pool; a pool with more than one member is emitted as nested
@@ -2238,17 +2467,26 @@ radio named `phyN`:
 
 - It is registered when the wiphy's first interface registers and
   unregistered when the last one leaves. A wiphy seen before the core is
-  connected is registered on `install(Backend { register, unregister })`.
+  connected is registered on `install(Backend { register, unregister,
+  set_hard })`.
 - `narf-drivers-wireless` connects it to the platform rfkill core
   (`register_radio_indexed`), so `/dev/rfkill`, `/sys/class/rfkill` and
   the airplane key drive it.
 - `set_soft_blocked(index, true)` is `cfg80211_rfkill_set_block`. Every
   connected interface of the wiphy disassociates from its own task and
   reports a locally generated DISCONNECT (reason 3).
+- `set_hw_blocked(wiphy, blocked)` is `wiphy_rfkill_set_hw_state`: the
+  driver's hardware block (RF-kill switch, thermal CT-kill) goes to the
+  core through `Backend::set_hard` (platform `set_hard_block`), and a newly
+  blocked wiphy shuts its interfaces down as above. Software cannot clear
+  it; clearing it brings nothing up. A report before the wiphy's first
+  interface registers is kept and sent at registration. `blocked(wiphy)`
+  is soft OR hard; `hw_blocked(wiphy)` the hardware part.
 - While the wiphy is blocked, every nl80211 do-operation on its netdevs
   other than DISCONNECT is -ERFKILL: that radio's interfaces are shut down
   (`cfg80211_rfkill_block_work`).
-- Tests: `wireless/rfkill` and
+- Tests: `wireless/rfkill` (`smoke_wiphy_rfkill_hardware_block` for the
+  hardware block) and
   `smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect`.
 
 ### 3.4.1 CCMP packet helpers (`ccmp.rs`)

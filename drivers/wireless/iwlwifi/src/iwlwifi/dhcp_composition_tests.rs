@@ -46,6 +46,9 @@ mod scheduled_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "six_ghz_native_tests.rs"]
 mod six_ghz_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "mld_wowlan_tests.rs"]
+mod wowlan_tests;
 
 type R<T = ()> = Result<T, &'static str>;
 const OWN: [u8; 6] = [2, 0x71, 2, 3, 4, 5];
@@ -778,12 +781,13 @@ impl Wire {
             (5, 8) if self.api89.is_some() => require(
                 body.len() == 32
                     && body[..4] == [0; 4]
-                    && word(body, 4)
-                        == if self.phy.map_or(1, PhyModel::chains) == 3 {
-                            0x2806
-                        } else {
-                            0x1402
-                        }
+                    // smps.rs: 1/1 before association (no RX diversity under
+                    // BPS), then dynamic-SMPS 1/2 or SMPS-off 2/2 chains.
+                    && if self.phy.map_or(1, PhyModel::chains) == 3 {
+                        matches!(word(body, 4), 0x1406 | 0x2406 | 0x2806)
+                    } else {
+                        word(body, 4) == 0x1402
+                    }
                     && body[8..].iter().all(|b| *b == 0),
                 "API89 literal RLC2 profile",
             )?,
@@ -844,7 +848,17 @@ impl Wire {
                 body == self.phy.map_or(1, PhyModel::chains).to_le_bytes(),
                 "Sc NVM chain identity",
             )?,
-            (1, 0x9b) => require(body == [1, 0, 0, 0, 17, 0, 0, 0], "Sc coexistence defaults")?,
+            // BT_CONFIG: AX210 API89 runs Linux mvm (HIGH_BAND_RET |
+            // SYNC2SCO, MPLUT with capability 67); Bz/Sc run mld
+            // (MPLUT | HIGH_BAND_RET = 17). coex_tests pin each exactly.
+            (1, 0x9b) => require(
+                if self.api89.is_some() {
+                    matches!(body, [1, 0, 0, 0, 0x14 | 0x15, 0, 0, 0])
+                } else {
+                    body == [1, 0, 0, 0, 17, 0, 0, 0]
+                },
+                "Sc coexistence defaults",
+            )?,
             (2, 1) => require(
                 body == self.bz.map_or_else(
                     || {
@@ -866,7 +880,29 @@ impl Wire {
                 .collect::<Vec<_>>(),
                 "Sc scan chain defaults",
             )?,
-            (1, 0x77) => require(body == [0; 4], "Sc continuously awake defaults")?,
+            (1, 0x77) => require(body == [1, 0, 0, 0], "Sc device power-save defaults")?,
+            // thermal.rs: mld (and API89 mvm with firmware thermal
+            // management) sends the empty temperature thresholds and cTDP
+            // START; API89 without it the minimal TX backoff.
+            (4, 4) => require(body == [0; 20], "thermal report thresholds")?,
+            (4, 3) => require(
+                body.len() == 12 && word(body, 0) == 1 && word(body, 8) == 0,
+                "thermal cTDP start",
+            )?,
+            (1, 0x7e) => require(body == [0; 4], "thermal minimal TX backoff")?,
+            // ps.rs: station MAC power and beacon filter once the port opens.
+            (1, 0xa9) => require(
+                matches!(body.len(), 20 | 40) && body[4] & 1 == 1,
+                "Sc station MAC power",
+            )?,
+            (1, 0xd2) => require(
+                matches!(body.len(), 44 | 60) && word(body, 24) == 1,
+                "Sc station beacon filter",
+            )?,
+            // connection_ps.rs: clear + periodic statistics at association.
+            (2, 0xf) => require(body.len() == 12, "Sc station statistics request")?,
+            // WoWLAN D3 commands (mld_wowlan_tests.rs) answer empty.
+            (1, 0xd3 | 0xd4 | 0xe0 | 0xe1 | 0xe2 | 0xe4) => {}
             _ => return Err("unexpected command in Sc composition"),
         }
         if (group, cmd) == (5, 0x0d) && self.fault == Fault::HoldRfh {
@@ -1903,11 +1939,14 @@ impl Guard {
             producer: Some(rx_producer),
             receive_ipc: None,
             receive_ap_data: None,
+            monitor: None,
+            ibss: None,
             eapol: VecDeque::new(),
             tx: core::array::from_fn(|_| None),
             pending: core::array::from_fn(|_| None),
             pending_next: core::array::from_fn(|_| None),
             tx_progress: false,
+            mlme: None,
         };
         let tx = core::array::from_fn(|category| {
             let (producer, consumer) = narf_ipc::channel();
@@ -1916,6 +1955,7 @@ impl Guard {
         });
         let source = state.hardware.source_fence()?;
         let ap_capable = super::super::ap_session::supported(&state.hardware);
+        let protected_twt = state.hardware.protected_twt();
         let go_capable = ap_capable
             && matches!(
                 state.hardware.version(3, 0xfc).map(|version| version.1),
@@ -1944,8 +1984,10 @@ impl Guard {
             mode: AtomicU32::new(2),
             mode_generation: AtomicU64::new(1),
             ap_capable,
+            protected_twt,
             go_capable,
             ap_host: ap::Host::new(),
+            monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
             state: Mutex::new(state),
             control: Mutex::new(None),
@@ -1974,6 +2016,20 @@ impl Guard {
             up: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             mlo_report: IrqSafeSpinLock::new(None),
+            power_save: AtomicBool::new(true),
+            cqm: IrqSafeSpinLock::new(None),
+            external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
+            mlme_link: core::sync::atomic::AtomicU8::new(0),
+            user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            scan_caps: super::super::scan_features::Caps::default(),
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
+            statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
+            wowlan: super::wowlan::Host::boxed(None),
+            tdls: alloc::boxed::Box::new(super::super::tdls::Control::new()),
+            tdls_capable: false,
+            mlo_requests: alloc::boxed::Box::new(super::super::mlo_requests::Requests::new()),
+            ftm: super::ftm::Ftm::absent(),
+            time_sync: None,
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

@@ -401,7 +401,13 @@ pub(super) fn set_rekey_offload(
     else {
         return Err(EINVAL);
     };
-    if kek.len() != 16 || kck.len() != 16 || replay_counter.len() != 8 {
+    // NL80211_KEK_LEN / NL80211_KCK_LEN, or the extended lengths with
+    // WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK (no driver sets EXT_KCK_32).
+    let ext = iface.supports_ext_kek_kck();
+    if !(kek.len() == 16 || ext && kek.len() == 32)
+        || !(kck.len() == 16 || ext && kck.len() == 24)
+        || replay_counter.len() != 8
+    {
         return Err(ERANGE);
     }
     let akm = attr(&data, AKM)
@@ -416,12 +422,9 @@ pub(super) fn set_rekey_offload(
     if !iface.supports_gtk_rekey_offload() {
         return Err(EOPNOTSUPP);
     }
-    iface.set_gtk_rekey_data(crate::GtkRekeyData {
-        kek: kek.try_into().unwrap(),
-        kck: kck.try_into().unwrap(),
-        replay_counter: replay_counter.try_into().unwrap(),
-        akm,
-    })?;
+    let material = crate::GtkRekeyMaterial::new(kek, kck, replay_counter.try_into().unwrap(), akm)
+        .ok_or(ERANGE)?;
+    iface.set_gtk_rekey_material(material)?;
     Ok(Vec::new())
 }
 
@@ -800,6 +803,33 @@ pub(super) fn native_ap_key(
     }
 }
 
+/// `nl80211_authenticate`'s key: a WEP key (index 0..=3, group type) for
+/// Shared Key authentication, whose cipher the wiphy must list
+/// (-EINVAL otherwise). wpa_supplicant's SME also attaches the static WEP TX
+/// key to an Open System AUTHENTICATE; mac80211 uses it only for Shared Key.
+/// Returns whether a key was given.
+pub(super) fn authenticate_key(
+    iface: &dyn crate::WirelessNetIface,
+    attrs: &[(u16, &[u8])],
+) -> Result<bool, i32> {
+    let k = parse_key(attrs)?;
+    if k.idx < 0 {
+        return Ok(false);
+    }
+    const WEP40: u32 = 0x000f_ac01;
+    const WEP104: u32 = 0x000f_ac05;
+    let len = k.key.as_ref().map_or(0, Vec::len);
+    if k.ktype != -1 && k.ktype != 0
+        || len == 0
+        || !(k.cipher == WEP40 && len == 5 || k.cipher == WEP104 && len == 13)
+        || k.idx > 3
+        || !cipher_suites(iface).contains(&k.cipher)
+    {
+        return Err(EINVAL);
+    }
+    Ok(true)
+}
+
 /// `nl80211_new_key`.
 pub(super) fn new_key(
     iface: Arc<dyn crate::WirelessNetIface>,
@@ -833,6 +863,14 @@ pub(super) fn new_key(
         seq: k.seq.take().unwrap_or_default(),
         default_mgmt: k.defmgmt,
     };
+    // ieee80211_add_key: a pairwise key naming a TDLS peer (the TPK).
+    if pairwise
+        && iface.supports_tdls()
+        && mac.is_some_and(|peer| Some(peer) != iface.connected_bssid())
+    {
+        iface.tdls(crate::tdls::Request::AddKey(params))?;
+        return Ok(Vec::new());
+    }
     iface.add_key(params).map_err(errno_of)?;
     Ok(Vec::new())
 }
@@ -858,6 +896,10 @@ pub(super) fn set_key(
         }
         key_allowed(iface.as_ref())?;
         no_link_id(attrs)?;
+        // rdev_set_default_key(.., key.def_uni, key.def_multi).
+        iface
+            .set_default_key(k.idx as u8, k.def_uni, k.def_multi)
+            .map_err(errno_of)?;
         return Ok(Vec::new());
     }
     if k.defmgmt || k.defbeacon {
@@ -903,6 +945,15 @@ pub(super) fn del_key(
         return Err(ENOENT);
     }
     no_link_id(attrs)?;
+    if let Some(peer) = mac
+        .filter(|peer| pairwise && iface.supports_tdls() && Some(*peer) != iface.connected_bssid())
+    {
+        iface.tdls(crate::tdls::Request::DelKey {
+            peer,
+            idx: k.idx as u8,
+        })?;
+        return Ok(Vec::new());
+    }
     iface
         .del_key(k.idx as u8, pairwise, mac)
         .map_err(errno_of)?;
@@ -985,8 +1036,12 @@ pub(super) fn set_station(
     } else {
         (0, 0)
     };
-    // ieee80211_change_station: sta_info_get_bss.
+    // ieee80211_change_station: sta_info_get_bss. A non-AP entry of a
+    // TDLS-capable station is a TDLS peer (tdls.rs).
     let ap = iface.connected_bssid();
+    if ap != Some(mac) && iface.supports_tdls() {
+        return super::tdls::set_station(iface.as_ref(), attrs, mac);
+    }
     if ap != Some(mac) {
         return Err(ENOENT);
     }

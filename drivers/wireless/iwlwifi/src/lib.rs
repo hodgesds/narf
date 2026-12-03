@@ -13,8 +13,10 @@
 //! `narf-module-rt` and the KABI ([`iwlwifi::module`]): firmware boot, the
 //! Gen3 MLD and Gen2 MVM configuration, scan, association with the in-driver
 //! WPA2/WPA3 supplicant and the data path, with one `wlan%d` netdev and wiphy
-//! through the netif bridge and the `WIFI` family host. AP/P2P, scheduled
-//! scan, MLO, WoWLAN and BIOS SAR/PPAG stay built in.
+//! through the netif bridge and the `WIFI` family host. The module also
+//! carries receive-only monitor mode, idle scheduled scan, Gen3 roaming,
+//! system PM and WoWLAN/net-detect. AP/P2P, associated scheduled scan,
+//! MLO further links and BIOS SAR/PPAG stay built in.
 //!
 //! ## Hardware validation is gated
 //!

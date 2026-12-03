@@ -429,9 +429,26 @@ fn pm_entry(owner: u64, dev: u64) -> Option<(Arc<narf_power::pci_pm::PciDevPm>, 
 
 /// One PCI PM operation on the registered function: `pci_set_power_state`
 /// (`arg` 0 = D0 .. 3 = D3hot, 4 = D3cold), `pci_restore_state`,
-/// `pci_wake_from_d3(arg)`, `device_set_wakeup_enable(arg)`,
-/// `pci_save_state`. Returns the PCI core's result.
+/// `pci_wake_from_d3(arg)`, `pci_save_state`; `device_set_wakeup_enable(arg)`
+/// on any bound function. Returns the PCI core's result.
 pub(crate) fn pm_op(owner: u64, dev: u64, op: u32, arg: u32) -> i32 {
+    // `device_set_wakeup_enable` is a device property, not a `dev_pm_ops`
+    // phase: a driver with no PCI PM callbacks (iwlwifi's `.set_wakeup`)
+    // needs it too, so it takes only the module's bound function.
+    if op == PM_OP_SET_WAKEUP_ENABLE {
+        if arg > 1 {
+            return EINVAL;
+        }
+        let Some((device, cap)) = narf_bus::driver_match::module_pci_device(owner, dev) else {
+            return ENODEV;
+        };
+        return match narf_bus::wakeup::device_set_wakeup_enable(&cap, &device, arg != 0) {
+            Ok(()) => 0,
+            Err(narf_bus::wakeup::WakeupError::NotCapable) => EINVAL,
+            Err(narf_bus::wakeup::WakeupError::Exists) => -17,
+            Err(narf_bus::wakeup::WakeupError::AuthorityRevoked) => -1,
+        };
+    }
     let Some((pci, _)) = pm_entry(owner, dev) else {
         return ENODEV;
     };
@@ -452,17 +469,6 @@ pub(crate) fn pm_op(owner: u64, dev: u64, op: u32, arg: u32) -> i32 {
             0
         }
         PM_OP_WAKE_FROM_D3 if arg <= 1 => pci.pci_wake_from_d3(arg != 0),
-        PM_OP_SET_WAKEUP_ENABLE if arg <= 1 => {
-            let Some((device, cap)) = narf_bus::driver_match::module_pci_device(owner, dev) else {
-                return ENODEV;
-            };
-            match narf_bus::wakeup::device_set_wakeup_enable(&cap, &device, arg != 0) {
-                Ok(()) => 0,
-                Err(narf_bus::wakeup::WakeupError::NotCapable) => EINVAL,
-                Err(narf_bus::wakeup::WakeupError::Exists) => -17,
-                Err(narf_bus::wakeup::WakeupError::AuthorityRevoked) => -1,
-            }
-        }
         PM_OP_SAVE_STATE => pci.pci_save_state(),
         _ => EINVAL,
     }

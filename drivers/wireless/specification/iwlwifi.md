@@ -70,7 +70,9 @@ validation. Reference: Linux
 After `INIT_COMPLETE` and NVM/antenna discovery, the live station runtime
 sends Linux's BT coexistence defaults (`BT_CONFIG` v6: network coexistence,
 MPLUT and high-band retention), the PCI-profile-specific
-`SOC_CONFIGURATION` v2, and `POWER_TABLE` v7 with continuously awake mode.
+`SOC_CONFIGURATION` v2, the thermal init commands (§3.102), and
+`POWER_TABLE` v7 with device power save
+enabled under the default balanced power scheme (§3.90).
 Sc uses integrated-device flags, low-latency XTAL, a 12,000 µs stabilization
 latency and 2,500 µs LTR delay; the discrete BE200 configuration keeps the
 discrete flag and has no integrated LTR delay. Unknown PCI profiles or
@@ -558,6 +560,27 @@ events. Disconnect/failure clears carrier and peer identity while preserving an
 operator-UP interface; a later physical carrier sample cannot undo operator DOWN.
 
 ### 3.11 Retained API77 platform and host power preparation
+
+**Default (Linux mvm).** Gen2 transmit power follows Linux: the firmware/NVM
+calibration and the BIOS SAR/geo/PPAG/SGOM/TAS tables published at boot
+(§3.101) bound the radio, and each role's link power is SET_LINK with the host
+regulatory limit capped at the NVM default (`IWL_DEFAULT_MAX_TX_POWER`, 22
+dBm; `IWL_DEV_MAX_TX_POWER` at that cap), as `iwl_mvm_set_tx_power` sends it.
+No per-role or per-scan SET_CHAINS/SET_DEVICE is sent, so the BIOS SAR stays in
+force; P2P DEVICE sends no REDUCE_TX_POWER. A station takes the widest feature
+set both sides offer (HT/VHT/HE widths, BA, per-TID QoS), else the nested-BA
+profile (`Owner::select_linux_features`). The NVM/MCC/host channel admission,
+NO_IR/NO_P2P and stop checks below still apply to every publication
+(`mvm_power.rs` `TxPowerSource::Linux`; the fences run them without a signed
+capability).
+
+**Optional signed qualification.** The rest of this section, and every later
+Gen2 section that names a signed emission program ("tag1"–"tag10",
+"qualified", "signed source"), describes NARF's exact-platform NIPW
+qualification. With the `signed-tx-qualification` crate feature the production
+loaders require it for every Gen2 emission program, and its SAR replaces the
+BIOS table for the role (`TxPowerSource::Signed`). Without the feature they
+never read it. The signed paths stay compiled and fixture-tested either way.
 
 `mvm_boot::Owner::transmit_power_request(&mut self)` returns a `PowerRequest`
 containing the exact asset name
@@ -2169,11 +2192,12 @@ software-validated, leaving physical qualification.
 - **mlo (implemented; validation pending).** §3.66 carries the single-link
   native MLD baseline plus multiple active links: further links through
   `associate_mlo`, EMLSR, advertised TTLM (dormant links and switch) and the
-  public `mlo_connection()` report. MLD Capabilities/Operations stay 0:
-  negotiated TTLM and link reconfiguration have a frame engine
-  (`sc_ttlm_neg`) but no Protected EHT Action transport or request path, so
-  they are not advertised. MLO,320MHz and EHT do not apply to AX200/AX201
-  hardware.
+  public `mlo_connection()` report. §3.160 adds negotiated TTLM through
+  Protected EHT Actions and advertises MLD Capabilities/Operations 0x0020.
+  AP-initiated link removal is §3.161; station-initiated link addition by
+  reconfiguration remains unadvertised. §§3.163–3.168 add 6 GHz further
+  links, CSA, roaming, WoWLAN and EMLSR signal/load triggers, with the
+  limits stated there. MLO,320MHz and EHT do not apply to AX200/AX201.
 - **six_ghz (closed).** §§3.63–3.67 implement
   explicit actual NVM/UMAC/RFH/cache/policy band identity, v4/v5 channel
   tails, active PSC/RNR and native PSC/passive periodic discovery, shared
@@ -2231,8 +2255,9 @@ software-validated, leaving physical qualification.
   22000 WoWLAN on the unified image (no separate D3 image is needed or
   loaded): exact-version `D3_CONFIG_CMD`/WOWLAN command admission, current
   PTK/GTK replay-floor handoff, D3 transport entry/exit, notification-based
-  wake reasons and counter restoration or full restart. GTK-rekey offload,
-  net-detect, API89/AX210 and MLD Sc/Bz WoWLAN stay unadvertised.
+  wake reasons and counter restoration or full restart. §§3.120–3.125 and
+  §3.181 add GTK-rekey and protocol offloads, net-detect and API89/MLD
+  WoWLAN; MLO is §3.166 and the module owners are §§3.172, 3.178.
 - **ml_baid** is implemented for source-advertised API77
   RX_BAID_ALLOCATION_CONFIG v1/v2 (§3.41), retaining the existing host
   reorder and RX-marker retirement contract.
@@ -2951,9 +2976,8 @@ another failed lookup cannot default-clear an already programmed limit.
 revision records. Malformed or duplicate records, including duplicate
 empty tables, fail parsing. `bios_revision` distinguishes ACPI and UEFI
 revision support and uses Linux's caller-provided fallback when no matching
-record exists. UEFI WRDS/WGDS/PPAG payload decoders describe already
-verified values; they do not provide UEFI variable acquisition or verify a
-variable. The current native acquisition path uses the actual AML facade.
+record exists. Table acquisition, including the UEFI variables and the
+remaining BIOS commands, is §3.100.
 
 The initial station scalar intersects current host/MCC power with the
 applicable legacy AP Country/Power Constraint and Cisco DTPC bound, and
@@ -2967,8 +2991,8 @@ the possible higher value before command publication, and a decrease
 becomes visible only after its native receipt and current-authority proof.
 
 Ten native BIOS source/receipt/cancellation and complete Sc AP-power
-conversations cover this owner. No additional chip-specific station ABI,
-physical RF measurement or UEFI provider follows from these tests.
+conversations cover this owner. No additional chip-specific station ABI or
+physical RF measurement follows from these tests.
 
 
 ### 3.48 Native Sc negotiated PMF and SAE-EXT-KEY
@@ -4132,11 +4156,8 @@ requested. Extended MLD capabilities are not compared (not parsed).
 
 A multiple-link request carries Intel's `IWL_MLD_EMLSR_CAPA`
 (`EmlCapabilities::INTEL_MLD_LOCAL`) as mac80211 copies the station
-`wiphy_iftype_ext_capab`; MLD Capabilities/Operations stay 0 because
-TID-to-link mapping negotiation and link reconfiguration (Linux
-`IWL_MLD_CAPA_OPS`) have a frame engine in `sc_ttlm_neg` (wire values
-verified #1553) but no action-frame transport or request path (see the
-negotiated TTLM paragraph below), so no negotiation bit is claimed. A
+`wiphy_iftype_ext_capab`, and MLD Capabilities/Operations 0x0020 (TTLM
+negotiation SAME, §3.160); link reconfiguration is not claimed. A
 single-link MLD request is
 unchanged. The AP MLD's response Basic MLE EML capabilities and medium
 sync delay (mlme.c `vif->cfg.eml_cap`/`eml_med_sync_delay`, default
@@ -4174,9 +4195,8 @@ RSSI taking the lowest line, scaled by the available channel load and
 `iwl_mld_apply_puncturing_penalty` (punctured EHT operation is refused at
 admission, so accepted links pass 0). Channel load is
 `iwl_mld_get_chan_load`: the beacon's five-byte BSS Load utilisation minus
-our own PHY load, else the 30/15/0 percent band default. 6GHz links are not
-graded (duplicated-beacon and TPE PSD/EIRP RSSI adjustments not kept; no
-6GHz further link is requested).
+our own PHY load, else the 30/15/0 percent band default. A 6GHz link
+grades on the 5GHz column after its RSSI adjustment (§3.163).
 
 A multiple-link station, once authorized, sends SYSTEM_STATISTICS_CMD
 (group 2, 0xf) clear and periodic-5s bodies (mac80211.c
@@ -4277,21 +4297,8 @@ switch the primary link); no mapped valid link disconnects
 default (no dormant link); a withdrawn planned one is cancelled; an invalid
 advertised element disconnects. Dormant links are not usable: they are
 never activated, graded or scanned (`ieee80211_vif_usable_links`).
-Negotiated TTLM is implemented in `sc_ttlm_neg` (Protected EHT Action
-frames: TTLM Request/Response/Teardown and ML Reconfiguration
-Request/Response; per-TID maps, dialog-token matching, switch-time
-staging through the same safety-buffered TSF rule as the advertised
-path, teardown back to default; a staged mapping's switch is applied by
-`Connection::service_ttlm`, and an accepted mapping cancels any planned
-advertised switch). The Protected EHT Action values (TTLM 0..2, ML
-reconfiguration 11/12, category 37) and the MLD Capabilities bits (TTLM
-negotiation SAME 0x0020, LINK_RECONF_SUPPORT 0x2000) are verified against
-Linux (#1553), but no negotiation or reconfiguration support is advertised
-(MLD Capabilities stay 0, `smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf`):
-the MLME action-frame receive/transmit transport (Linux
-`ieee80211_process_neg_ttlm_req`/`ieee80211_process_ml_reconf_resp`) and a
-`set_ttlm`/`assoc_ml_reconf` request path in `narf_wireless` are still
-missing. The expected-duration field is parsed only, as in Linux.
+Negotiated TTLM is §3.160; ML reconfiguration is §3.161.
+The expected-duration field is parsed only, as in Linux.
 Case: `smoke_iwl_mld_advertised_ttlm_dormant_links_and_switch`.
 The single-link MLD FakeAp fixture (`sc_mlo_native_tests.rs`) requires
 the associated MAC_CONFIG to carry esr_transition_timeout 0 and the
@@ -4305,11 +4312,10 @@ native EHT PHY already requires the NVM/TLV 11be facts). Its station
 `IftypeExtendedCapability` record then advertises IWL_MLD_EMLSR_CAPA
 (`EmlCapabilities::INTEL_MLD_LOCAL`, 0x0033: EMLSR, 32us padding, 64us
 transition delay) — exactly the EML Capabilities its multiple-link request
-carries. Linux's IWL_MLD_CAPA_OPS (TTLM negotiation, link reconfiguration)
-and the UHR ML power-management EXT_MLD bit are advertised as 0: TTLM
-negotiation and link reconfiguration have a frame engine in `sc_ttlm_neg`
-but no action-frame transport or request path (see above), and UHR
-ML power management is not implemented, and no `ext_capa_base` Extended Capabilities bit is
+carries, and from IWL_MLD_CAPA_OPS the TTLM negotiation field (SAME,
+0x0020, §3.160). Link reconfiguration support and the UHR ML
+power-management EXT_MLD bit are not advertised (§3.161; UHR ML power
+management is not implemented), and no `ext_capa_base` Extended Capabilities bit is
 claimed (the native request carries no Extended Capabilities element), so
 the record's EXT_CAPA/mask are empty. Further links are requested only
 through `associate_mlo` (CONNECT with `NL80211_ATTR_MLO_SUPPORT`,
@@ -4328,7 +4334,7 @@ Cases: `smoke_nl80211_mlo_wiphy_connect_and_link_reporting`
 `smoke_iwl_mld_mlo_report_and_link_chandef` (connection_tests.rs).
 
 Documented gaps (not part of the `mlo` row's public surface): 6GHz further
-links, BT-coex, low-latency classification, CSA on links, negotiated TTLM,
+links, BT-coex, low-latency classification, CSA on links,
 per-link station statistics (STA_DUMP_LINK_STATS), MLO roaming and
 userspace-MLME `ASSOCIATE` with `NL80211_ATTR_MLO_LINKS` (this device is
 SME-offload only, so it has no ASSOCIATE path; Linux's CONNECT likewise never
@@ -4430,8 +4436,8 @@ Primary source pin: Linux7.3-rc7 `iwl-nvm-parse.{c,h}`,
 `net/wireless/{util,scan}.c` and `net/mac80211/{mlme,util}.c`; exact hashes
 and contracts are retained in the immutable implementation evidence.
 The admitted single-link6GHz source contract is complete independently of
-the multiple-active-link `mlo` scope (§3.66), which requests no 6GHz further
-link.
+the multiple-active-link `mlo` scope (§3.66); a 6GHz further link is
+§3.163.
 
 ### 3.68 Native AP common owner and Sc/Bz/API89 adapters (software-validated)
 
@@ -5273,15 +5279,16 @@ only for non-unified images. API89 (WOWLAN_INFO v3), Sc/Bz (Linux
 **Advertisement and configuration.** `WirelessNetIface::wowlan_support`
 returns `mvm_d3::support()` only for that admitted owner: disconnect, magic
 packet and up to 20 bitmask patterns of 16..128 bytes at offset 0
-(`mvm/mac80211.c`, `IWL_WOWLAN_*`). GTK-rekey offload
-(`WOWLAN_KEK_KCK_MATERIAL`), the GTK-failure/EAP/4-way/RF-kill triggers and
-net-detect are not advertised; nl80211 refuses them and `set_wowlan`
-re-validates every configuration before retaining it.
+(`mvm/mac80211.c`, `IWL_WOWLAN_*`), plus GTK-rekey offload and the
+GTK-failure trigger (§3.120). The EAP/4-way/RF-kill triggers have no field
+in the shared contract and stay unadvertised; nl80211 refuses them and
+`set_wowlan` re-validates every configuration before retaining it.
 
 **Suspend (`__iwl_mvm_suspend`).** `mvm_device.rs::system_suspend` with a
 retained configuration and an open controlled port runs the retained
 `Operation::WowlanSuspend`; an idle station falls through to the ordinary
-§3.29 suspend exactly as `__iwl_mvm_suspend` returns 1 without net-detect.
+§3.29 suspend exactly as `__iwl_mvm_suspend` returns 1 without net-detect
+(with net-detect, §3.122).
 `mvm_wowlan.rs::Owner::wowlan_suspend` drains TX completions (mac80211
 `ieee80211_flush_queues`), then sends `WOWLAN_TSC_RSC_PARAM` v5 with the
 host's current PTK and up to two GTK per-TID replay floors (merged across
@@ -5309,8 +5316,8 @@ for `WOWLAN_INFO`, the wake packet when a packet reason is set, and
 `D3_END`. The report follows `iwl_mvm_report_wakeup_reasons` and is
 retained as `Device::wowlan_wakeup` (`mvm_d3::WakeReport`). The connection
 is kept only without `IWL_D0I3_RESET_REQUIRE`, missed-beacon/deauth/ucode
-error reasons or a reported GTK rekey (NARF does not offload rekeying), for
-the expected station id. Keeping raises host PTK/GTK replay floors to the
+error reasons or a GTK rekey firmware could not have performed (no KEK/KCK
+handed, §3.120), for the expected station id. Keeping raises host PTK/GTK replay floors to the
 firmware's counters (never lowers them), continues QoS sequence numbers
 after firmware's last-used values and advances the drained TID0 queue by
 the frames firmware sent (`iwl_trans_set_q_ptrs`, relative because the host
@@ -5320,9 +5327,8 @@ or notification failure, fails the owner and runs the §3.29 full restart,
 leaving the station disconnected for a new SME join, as Linux's
 `IWL_MVM_STATUS_HW_RESTART_REQUESTED` + `ieee80211_reconfig`.
 
-**Deliberate differences and remaining gaps.** NARF has no ARP/IPv6
-address notifier into the driver, so `PROT_OFFLOAD_CONFIG_CMD` carries no
-ARP/NS address (Linux's behaviour with `arp_addr_cnt == 0`), plus BTM when
+**Deliberate differences and remaining gaps.** `PROT_OFFLOAD_CONFIG_CMD`
+carries the interface's ARP/NS addresses (§3.121), plus BTM when
 capability 113 is set. The D3 MAC/device power-table re-send
 (`iwl_mvm_power_update_device/mac` with `IWL_MVM_STATUS_IN_D3`) is not
 performed: the already-qualified awake power program stays in force, so
@@ -5339,6 +5345,3204 @@ reset-required restart. The `wow` row in
 `research/implemented-pending-validation.tsv` records that they pass on
 x86_64; aarch64 execution and physical D3 entry/exit on silicon remain
 unvalidated.
+
+### 3.81 Station cipher suites: GCMP-128/256 and BIP-GMAC-128/256
+
+**Linux source.** `mld/mac80211.c::iwl_mld_hw_set_security` (`mld_ciphers`),
+`mld/key.c::{iwl_mld_get_key_flags,iwl_mld_add_key_to_fw}`,
+`mvm/mac80211.c::{iwl_mvm_mac_setup_register,__iwl_mvm_mac_set_key}`,
+`mvm/sta.c::{iwl_mvm_send_sta_key,iwl_mvm_send_sta_igtk}`,
+`mvm/rxmq.c::iwl_mvm_rx_crypto`, `mld/rx.c::iwl_mld_rx_crypto`.
+
+**Advertised.** Both families list CCMP, GCMP, GCMP-256, AES-CMAC,
+BIP-GMAC-128 and BIP-GMAC-256, after WEP-40/104 and TKIP where the
+external supplicant installs those (§3.89); neither op-mode lists
+CCMP-256 or BIP-CMAC-256. Gen2 lists GCMP/GMAC only with
+`IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT` (68, `iwl_mvm_has_new_rx_api`),
+else CCMP and AES-CMAC. The module wiphys report the same lists.
+
+**Selection.** The in-driver supplicant picks from the AP RSNE
+(`rsn::Ciphers::select`): CCMP-128 when offered, else GCMP-256 or GCMP-128;
+the AP's group cipher; under PMF the AP's group management cipher. An
+optional-PMF AP with an unsupported BIP suite is joined without PMF; a
+PMF-required one is refused. Gen3 (`sc_security::Profile`, 6 GHz plan, MLO
+further links) and Gen2 (`station_plan`) pass the choice to the shared
+JoinPlan; `security::Session::with_ciphers` then expects the pairwise Key
+Length in M1/M3, derives a TK of that length and requires GTK/IGTK KDEs of
+the group and management ciphers' lengths (16 or 32 octets).
+
+**Firmware keys.** `security::Key` is the zero-padded 32-octet key field of
+both ABIs with its cipher. SEC_KEY_CMD v1 flags: CCMP/AES-CMAC CIPHER_CCMP
+(2), GCMP/BIP-GMAC-128 CIPHER_GCMP (5), GCMP-256/BIP-GMAC-256 also KEY_SIZE
+(0x10); REMOVE and the MLO pairwise MODIFY carry the installed key's flags.
+A data key at an IGTK/BIGTK index (or the reverse) is refused. Gen2
+ADD_STA_KEY: CCM (2), GCMP (5), GCMP-256 adds KEY_32BYTES (bit 12); the
+MGMT_MCAST_KEY IGTK uses CCM for AES-CMAC and GCMP (+KEY_32BYTES) for
+BIP-GMAC. Firmware inserts the 8-octet IV on TX (new TX API, no
+PUT_IV_SPACE).
+
+**Receive.** Data and robust unicast management frames accept SEC_CCM or
+SEC_GCM with MIC_OK like Linux; the PN header and per-key/TID replay
+checks are shared (GCMP and CCMP headers are identical). Group-addressed
+robust management frames are verified on the host with
+`mfp::BipKeyStore` for the negotiated BIP suite (18- or 26-octet MMIE).
+
+**Not covered.** (AP and P2P GO key suites: §3.84.)
+The CONNECT RSNE's cipher choice is not followed; the driver picks from
+the AP offer. WEP and TKIP are separate. Tests (unexecuted):
+`smoke_iwl_sec_gcmp256_session_installs_32_octet_keys`,
+`smoke_iwl_sec_key_cmd_gcmp_flags_match_linux`,
+`smoke_iwl_sec_cipher_selection_follows_ap_offer`,
+`smoke_gen2_sta_key_gcmp_flags_and_32_octet_key`, and extended
+`smoke_iwlwifi_rekey_igtk_kde_parse`, MGMT_MCAST_KEY and SEC_KEY MODIFY
+layout checks.
+
+### 3.82 External supplicant over CONNECT (B7a)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_assoc,ieee80211_send_assoc,ieee80211_assoc_success}`,
+`cfg.c::{ieee80211_add_key,ieee80211_del_key,ieee80211_change_station}`,
+`rx.c::{ieee80211_frame_allowed,ieee80211_deliver_skb_to_local_stack}`,
+`tx.c::{ieee80211_build_hdr,ieee80211_tx_h_check_control_port_protocol,ieee80211_tx_control_port}`;
+the driver side is `mld/key.c::iwl_mld_add_key`/`iwl_mld_remove_key`
+(Bz/Sc), the API89 mvm path's SEC_KEY_CMD (AX210) and, for AX200/AX201,
+`mvm/sta.c::{iwl_mvm_send_sta_key,iwl_mvm_send_sta_igtk}`. Code:
+`external_sme.rs`, `connection_external.rs` + `device.rs` (Gen3),
+`mvm_external.rs` + `mvm_device.rs` (Gen2), `module/netdev.rs` (Gen3
+iwlwifi.ko), `module/mvm_netdev.rs` (Gen2 iwlwifi.ko).
+
+**Advertised.** The Gen3 device, and the Gen2 device when its firmware
+has the station key path (`wpa2`: ADD_STA_KEY v2/v3 with TKIP_MIC_KEYS
+API, RX sync v1), return true from `supports_external_supplicant` (nl80211 NEW_KEY/DEL_KEY/SET_STATION,
+CONTROL_PORT_FRAME, `CONTROL_PORT_OVER_NL80211`), `supports_control_port_tx_status`
+and `supports_control_port_no_preauth`, as mac80211 does for every driver.
+The PSK/SAE offloads stay: a CONNECT with a PMK or SAE password keeps the
+in-driver owner, one without (802.1X, FT, OWE, a supplicant-run PSK
+handshake) is `SecurityConfig::External`.
+
+**Association.** Open System authentication, then the association request
+with the supplicant's RSNE and RSNXE in place of the driver's and its
+remaining elements appended (MDE, FTE, OWE DH, Extended Capabilities,
+vendor elements); the elements the owner builds itself (rates, HT, VHT,
+WMM, HE/EHT capabilities, Basic MLE) are dropped from the request copy.
+The PHY/HE offer is negotiated as for an open join on the beacon without
+its security elements; the RSNE's suites (`rsn::Ciphers::of_station`)
+must be firmware-installable and MFP follows `NL80211_ATTR_USE_MFP`
+(`sta->mfp`, firmware STA MFP flag). The response RSNE is the
+supplicant's to validate. Without `NL80211_ATTR_CONTROL_PORT` the port is
+authorized at association.
+
+**Controlled port.** The control port protocol to the station or the PAE
+group address passes a closed port, everything else needs authorization;
+control-port frames go to the owner (`rx_control_port`, with the MPDU's
+real decryption state) under `control_port_over_nl80211` (pre-auth too
+unless `no_preauth`), otherwise to the netdev. TX drops all but the
+control protocol from the station's own address while closed, protects
+with the PTK once installed, and sends the control protocol unencrypted
+under `control_port_no_encrypt` or a request's `no_encrypt`.
+
+**Requests.** `add_key`/`del_key`/`set_port_authorized`/`tx_control_port`
+validate synchronously (mac80211 errnos: -ENOENT for another peer or a
+missing key, -EINVAL for an index/length mismatch or authorizing before
+association, -EOPNOTSUPP for an uninstallable suite) and queue in order;
+the maintenance worker applies them on the native owner: SEC_KEY_CMD v1
+ADD/REMOVE for PTK (index 0), GTK (1..3) and IGTK (4..5) with the RSC as
+the RX replay floor, an identical key never reinstalled
+(`ieee80211_key_identical`), RX key epochs closed/reopened around each
+change; control-port TX completes with `CONTROL_PORT_FRAME_TX_STATUS`
+for a cookie. Link loss or a new CONNECT drops queued requests.
+
+**Gen2 (API77).** `Credential::External`: the shared JoinPlan's
+`SecurityMode::External { mfp }` builds the request with the supplicant's
+elements (RSNE first, as given) and the RSNE's suites; the RSNA owner
+starts without a session (`disable_tx(false)` after association) and its
+readiness is the port. Keys: ADD_STA_KEY (PTK slot 0, GTK slot id+1) with
+TX held by `disable_tx` around the change, BA retired and the RX epoch
+resynchronized; IGTK through MGMT_MCAST_KEY and host BIP; every key
+fingerprint enters the retired-key ledger, so reused material (which
+mac80211 would accept) fails closed. Control-port frames are sent on the
+management queue like the native EAPOL replies; the netdev may also send
+the control port protocol. BA/A-MSDU batching is not used while the port
+is closed or for the control protocol.
+
+**iwlwifi.ko.** The module registers `FLAG_EXTERNAL_SME` (Gen2:
+`mvm_netdev.rs`, under the same `wpa2` gate as built in), decodes
+`SECURITY_EXTERNAL` CONNECTs (Gen2: `Credential::External`) and takes
+`ADD_KEY`/`DEL_KEY`/`SET_AUTHORIZED`/`CONTROL_PORT_TX` events through the
+same admission (Gen2: the built-in key-suite list, AEAD only under the new
+RX API), applied by the service's maintenance step; received control-port
+frames return as `CONTROL_PORT_RX`, and the Gen2 netdev admits the control
+port protocol. The WIFI v2 host carries no control-port TX status, so the
+module wiphy does not report it.
+
+**Not covered.** Roaming (CONNECT while connected) with an external
+supplicant returns -EOPNOTSUPP; P2P client, 6 GHz (SAE-H2E only), EHT and
+MLO keep the in-driver owner; extended key ID and BIGTK are not
+advertised; WPA1/TKIP/WEP: §3.89. Tests (unexecuted):
+`smoke_iwl_ext_join_keeps_supplicant_elements`,
+`smoke_iwl_ext_join_rejects_unsupported_requests`,
+`smoke_iwl_ext_port_rx_follows_frame_allowed`,
+`smoke_iwl_ext_port_tx_follows_build_hdr`,
+`smoke_iwl_ext_requests_mirror_mac80211_errors`,
+`smoke_iwl_ext_key_sequence_and_suite_decoding`,
+`smoke_iwl_ext_connection_rx_retains_eapol`,
+`smoke_iwl_ext_connection_tx_follows_port`,
+`smoke_iwl_ext_gen2_ready_follows_port`, and in narf-wireless
+`smoke_shared_join_external_rsna_goes_out_as_given`,
+`smoke_shared_join_external_rsna_admission`.
+
+### 3.90 Station power save (B8)
+
+Linux mvm/power.c (AX200/AX201/AX210), mld/power.c (Bz/Sc),
+fw/api/power.h and mac80211 mlme.c `ieee80211_powersave_allowed`; code in
+`ps.rs`, `connection_ps.rs` (Gen3) and `mvm_ps.rs` (Gen2).
+
+- **Policy.** `power_scheme` is Linux's default BPS, so
+  `power_save_default()` is `Some(true)` (`WIPHY_FLAG_PS_ON_BY_DEFAULT`)
+  and `set_power_save` updates `wdev->ps`. Both op-modes set
+  `SUPPORTS_PS`/`SUPPORTS_DYNAMIC_PS`: no host dynamic-PS timer; the
+  firmware enforces the RX/TX data timeouts. `vif->cfg.ps` is user PS AND
+  associated AND authorized (802.1X port open, so EAPOL completes awake)
+  AND a beacon seen (skipped on an MLO-capable mld wiphy). Scan, ROC and BA
+  sessions need no driver PS change in Linux; firmware handles them.
+- **Device power.** `POWER_TABLE_CMD` (v6 Gen2, v7 Gen3) carries
+  `POWER_SAVE_ENA` at init. mvm clears it while `ps_disabled` and adds
+  `NO_SLEEP_TILL_D3` only at v7; ECKV (`32K_CLK_VALID`) is BIOS data and
+  is not acquired.
+- **MAC power.** `MAC_PM_POWER_TABLE`: mvm always sends the 40-byte v2
+  layout (`ENABLE_SMPS` at v2+), mld the 20-byte v3 layout at version 3,
+  else v2. Keep-alive is max(3*DTIM*BI, 25 s); PM, LPRX (threshold 75 for a
+  1/6 Mbps beacon, rate decoded from the beacon's `rate_n_flags` in the
+  firmware's rate format), skip-DTIM (mvm LP scheme; D3 rule), the
+  100 ms / D3 10 ms / P2P low-latency short timeouts and the uAPSD block
+  (ACs, QNDP TID, snooze, heavy thresholds, misbehaving flag) follow the
+  Linux builders exactly. Unknown command versions (99) leave the owner
+  absent.
+- **Beacon filter / abort.** `REPLY_BEACON_FILTERING_CMD` with
+  `IWL_BF_CMD_CONFIG_DEFAULTS`, 60 bytes with `BEACON_FILTER_V4` else 44.
+  mvm enables it from BEACON_INFO/AUTHORIZED with beacon abort only while
+  PM is active; mld enables it on BEACON_INFO or CQM with abort always on.
+  CQM threshold/hysteresis map to `bf_roaming_state`/`bf_energy_delta`.
+- **U-APSD.** `IEEE80211_VIF_SUPPORTS_UAPSD` follows `uapsd_disable`
+  (default BSS|P2P_CLIENT: off) and, on mvm, `UAPSD_SUPPORT`/
+  `P2P_SCM_UAPSD`. mvm's `PSM_UAPSD_AP_MISBEHAVING_NOTIFICATION` records
+  the AP and drops the uAPSD block until association elsewhere.
+- **Ordering.** Device → MAC → filter, one command per receipt on the
+  ordered maintenance worker (Gen3 `service_aggregation`, Gen2
+  `Operation::Maintain` under the link qualification). A failed receipt
+  leaves the slot unknown for resend. The iwlwifi.ko netdevs advertise
+  `FLAG_POWER_SAVE` and apply `SET_POWER_SAVE`.
+- **Port.** Gen3 installs the power-save owner when the association is
+  programmed, before the 802.1X handshake (mac80211 BSS_CHANGED_ASSOC): the
+  MAC power goes out in its awake form (the station is not yet
+  `IEEE80211_STA_AUTHORIZED`) with the beacon filter (after BEACON_INFO)
+  and the statistics request, and authorization then switches it to the
+  PS form. Gen2 installs it with the data owner after association, and its
+  first maintenance step sends the awake form before the port opens.
+- **Not covered.** P2P-client PS on Gen3; D3 power (WoWLAN rounds); explicit
+  beacon-filter disable at deauthorization (the MAC is removed);
+  mvm U-APSD no-aggregation TCM detection (only with non-default
+  `uapsd_disable`); the CSA/low-latency inputs (§§3.93–3.94).
+
+### 3.91 CQM RSSI (B9)
+
+Linux mvm/power.c `iwl_mvm_beacon_filter_set_cqm_params`, mvm/rx.c
+`iwl_mvm_update_link_sig` (via `iwl_mvm_stats_ver_15` /
+`iwl_mvm_handle_rx_system_oper_stats`), mld/power.c
+`iwl_mld_enable_beacon_filter` and mld/stats.c `iwl_mld_update_link_sig`.
+
+- **Advertisement.** `supports_cqm_rssi` on the station iftype only (the
+  non-P2P station vif sets `VIF_BEACON_FILTER | VIF_SUPPORTS_CQM_RSSI`).
+  `supports_cqm_rssi_list` is false, as in Linux: iwlwifi does not set
+  `CQM_RSSI_LIST` and mac80211 refuses range configuration on a
+  beacon-filter vif.
+- **Configuration.** `set_cqm_rssi` stores the single threshold and
+  hysteresis; the worker applies it as BSS_CHANGED_CQM: the beacon filter
+  (§3.90) is resent with `bf_energy_delta = hyst` and
+  `bf_roaming_state = -thold`; mvm also forgets the last event.
+- **Measurement.** Gen2 API77 consumes `STATISTICS_NOTIFICATION` TLV v15
+  (480 bytes, operational header checked) `per_mac[0]`; Gen3 requests
+  periodic statistics at association (`SYSTEM_STATISTICS_CMD` clear, then
+  5 s periodic, unless the MLO link-selection owner already did) and
+  consumes `STATISTICS_OPER_NOTIF` `per_link[0]` (mvm: v3 only; mld: v3/v4).
+  `sig = -beacon_filter_average_energy`; zero is skipped; LOW/HIGH with
+  hysteresis exactly as the Linux iterators.
+- **Delivery.** `NL80211_CMD_NOTIFY_CQM` (`notify_cqm_rssi`) from the
+  Gen2/Gen3 workers; CQM beacon loss (existing) is unchanged.
+- **Not covered.** (iwlwifi.ko carries CQM since §3.170.) Pre-v15 legacy statistics layouts (not used by the claimed firmware).
+  mvm's synchronous wait for the clear-statistics notifications. BT-coex
+  RSSI events from the same iterator (lane plat, B20).
+
+### 3.92 SMPS toward the AP (B10)
+
+Linux mvm/mac80211.c (`NL80211_FEATURE_STATIC_SMPS | DYNAMIC_SMPS` unless
+`iwl_mvm_has_rlc_offload`), mvm/utils.c `iwl_mvm_update_smps` /
+`iwl_mvm_rx_diversity_allowed`, mvm/phy-ctxt.c `iwl_mvm_phy_send_rlc`, and
+mac80211 cfg.c `__ieee80211_request_smps_mgd`, mlme.c association and
+`ieee80211_max_rx_chains`, chan.c `ieee80211_recalc_smps_chanctx`, ht.c
+`ieee80211_send_smps_action`, status.c `ieee80211_handle_smps_status`; code
+in `smps.rs`, hooks in `connection_ps.rs` and `mvm_ps.rs`.
+
+- **Who.** Every claimed AX200/AX201/AX210 image has `RLC_CONFIG_CMD` v2,
+  so mvm leaves SMPS to mac80211: `req_smps` AUTOMATIC resolves to DYNAMIC
+  under power save, OFF otherwise. Bz/Sc (mld) have no driver SMPS; firmware
+  does it under `POWER_FLAGS_ENABLE_SMPS` (§3.90) and the HT field stays
+  "disabled". Wiphy HT capabilities keep SM PS disabled in both.
+- **Association.** The (re)association request's HT SM Power Save field is
+  rewritten from the resolved mode (Gen2 frame, Gen3 API89 element list).
+- **Changes.** `set_power_save` re-requests AUTOMATIC; on an HT association
+  an HT SM Power Save action (category 7, action 1, control 0/1/3) is sent
+  on the management queue and the mode changes only once it was
+  transmitted successfully (Gen3 TX status; Gen2 through the ordered PHY
+  action transmitter, whose failure fails the station).
+- **RX chains.** A new station channel context is 1/1; associated chains
+  are needed/needed (OFF), 1/needed (DYNAMIC) or 1/1 (STATIC), with needed
+  from the AP's HT/VHT/HE TX capabilities limited to the local chains. RX
+  diversity (2/2) only in CAM, so under the default scheme the init RLC is
+  now 1/1 (`0x1406` on two chains) and the post-association RLC v2 is sent
+  from maintenance when the chain info changes.
+- **Requesters.** BT coex / thermal / P2P-protection / firmware-dual-chain
+  requests aggregate STATIC > DYNAMIC > AUTOMATIC and are ignored with one
+  RX antenna. Thermal and firmware dual-chain are wired (§3.102); BT coex
+  (B20) and the P2P client DYNAMIC request are not.
+- **Not covered.** The Gen2 PHY command's own rxchain field is unchanged
+  (Linux leaves it zero with RLC v2); P2P DEVICE/GO PHY RLC still uses the
+  CAM diversity value (AP/GO keep full chains as Linux).
+
+### 3.93 Station channel switch following (B11, Gen3)
+
+Linux mac80211 spectmgmt.c `ieee80211_parse_ch_switch_ie`, mlme.c
+`ieee80211_sta_process_chanswitch` / `ieee80211_csa_switch_work` /
+`ieee80211_chswitch_post_beacon` / `ieee80211_sta_abort_chanswitch`,
+mvm/mac80211.c `iwl_mvm_{pre,post,abort}_channel_switch`,
+mvm/mac-ctxt.c `iwl_mvm_channel_switch_{start,error}_notif`,
+mvm/mld-mac80211.c and mld/mac80211.c `switch_vif_chanctx`, mld/notif.c;
+code in `csa.rs` (elements, chandef, state machine, firmware encodings)
+and `connection_csa.rs` (Gen3 owner).
+
+- **Flow.** Every claimed firmware advertises `CHANNEL_SWITCH_ERROR_NOTIF`
+  (cc-a0-77 v1, API89/c103 v2), so mvm uses the firmware-timed "new
+  flow": no `CHANNEL_SWITCH_TIME_EVENT_CMD`, no CSA session protection or
+  beacon-filter disable, `channel_switch_rx_beacon` and
+  `abort_channel_switch` return early. CHANCTX_STA_CSA semantics: the
+  switch stays inside the association.
+- **Elements.** CSA (37) or ECSA (60, operating class 81-84/112/115-130
+  wins), Secondary Channel Offset (62), Wide Bandwidth Channel Switch (194,
+  bare or in the Channel Switch Wrapper 196) and the operating-class
+  chandef, downgraded to the association's width and checked for
+  compatibility; an invalid switch on a beacon or protected action drops
+  the link. Spectrum-management CSA actions (robust) and public /
+  protected-dual ECSA actions from the AP are handled as mac80211's
+  PROT/UNPROT sources (an unprotected public ECSA only blocks quiet TX
+  until a beacon decides). Same-channel switches are ignored unless a
+  quiet beacon CSA; band changes and targets the current regulatory
+  program forbids disconnect.
+- **Switch.** Start: mvm (AX210) sets `ps_disabled` (`ps::Station::
+  set_vif_ps_disabled`; device/MAC power resent); quiet CSA blocks host TX
+  on mvm (no `HANDLES_QUIET_CSA` without an MLO wiphy) while mld leaves it
+  to firmware; nl80211 `CH_SWITCH_STARTED_NOTIFY`. `CHANNEL_SWITCH_START_NOTIF`
+  (v3 link id 0) runs the SWAP_CONTEXTS reassignment on PHY 0: LINK
+  MODIFY active=0, PHY REMOVE, PHY ADD on the new chandef, TX power for the
+  new channel's ceiling (min AP constraint), LINK bind then activate, TLC
+  width update when it changed, MAC power resend and (mvm) RLC resend. A
+  start without a known CSA sends `CANCEL_CHANNEL_SWITCH_CMD` (3:6). The
+  first beacon on the new channel posts the switch (mvm: MAC_CONFIG
+  modify, `ps_disabled` cleared; nl80211 `CH_SWITCH_NOTIFY`); a CSA that
+  disappears before the switch aborts it (as Linux, mvm keeps
+  `ps_disabled` then). `CHANNEL_SWITCH_ERROR_NOTIF` COUNT_ERROR /
+  LONG_DELAY_AFTER_CS / TX_BLOCK_TIMER_EXPIRED disconnects. The post-switch
+  PHY is the AP's last operation elements re-encoded for the target and
+  parsed by the ordinary beacon parser; later beacons are confirmed
+  against it.
+- **Not covered.** Gen2 AX200/AX201 is §3.95. 6 GHz and
+  P2P-client owners keep "reassociation required"; the Sc/Bz MLD
+  association follows per-link switches since §3.164. Linux uses a second
+  PHY context (REASSIGN_VIF) when one is free; NARF keeps PHY 0
+  (SWAP_CONTEXTS order). A switch never widens past the current width
+  (a 160 MHz association keeps its 160 MHz VHT capability on another 160
+  block, but one narrowed to 80 does not widen back), the EHT
+  Bandwidth Indication element and an EHT Operation Information that names
+  the old channel are not re-derived (the next beacon then fails the PHY
+  confirmation as before), and broadcast CSA action frames are not
+  consumed. AP-side `channel_switch`/`max_csa_counters`, CSA countdown in
+  beacon templates and BSS color change are not implemented. iwlwifi.ko
+  reports the switch through the host since §3.170.
+
+### 3.94 Traffic-driven low latency (B13)
+
+Linux mvm/utils.c TCM (`iwl_mvm_rx_handle_tcm`, `iwl_mvm_tx_pkt_queued`,
+`iwl_mvm_calc_tcm_stats`, `iwl_mvm_tcm_iter`,
+`iwl_mvm_update_low_latency`, `iwl_mvm_send_low_latency_cmd`) and
+mld/low_latency.c; code in `low_latency.rs`, hooks in `connection_ps.rs`
+(Gen3) and `mvm_ps.rs` (Gen2).
+
+- **Detection.** More than 100 VO/VI (TID 4-7) packets inside the 10 s
+  window turn the vif's `LOW_LATENCY_TRAFFIC` cause on at the next 500 ms
+  evaluation; a window that ends at or below the threshold turns it off.
+  mvm counts unicast data RX from the AP and every queued data MPDU (TX,
+  A-MSDU batches count once); mld counts unicast QoS data RX only.
+- **Firmware.** `LOW_LATENCY_CMD` (MAC_CONF_GROUP 0x3, `mac_id` 0,
+  rx = tx = 1 or 0) on a change: mvm only with
+  `IWL_UCODE_TLV_CAPA_DYNAMIC_QUOTA` (all claimed images have it, so no
+  TIME_QUOTA update; a failed receipt is only logged), mld always (a
+  failure reverts the cause). Then the MAC power update: `ps::Station`
+  `low_latency` (mvm drops beacon abort; P2P short timeouts).
+- **Not covered.** Low-latency scan type/dwell selection (NARF scans have
+  no scan-type selection yet; lane sec owns scan flags), BT-coex vif change
+  (lane plat), mld EMLSR retry, the P2P-client owners' low latency, the
+  AP `LOW_LATENCY_VIF_TYPE` cause (mvm/mld start_ap for a non-P2P AP) and
+  the debugfs/vendor-command causes. mvm's uAPSD non-aggregation TCM and
+  airtime load classes are not consumed.
+
+### 3.100 BIOS platform tables: ACPI/UEFI acquisition and commands
+
+Linux `fw/regulatory.c`, `fw/acpi.c`, `fw/uefi.c`, `mvm/fw.c` and
+`mld/regulatory.c`. `bios::acquire` (`bios.rs`) reads every table in the
+op-mode's Linux order: `iwl_mld_get_bios_tables` for Bz/Sc (`mld/`),
+`iwl_mvm_get_bios_tables` plus `ops.c`'s SGOM/STEP for AX200/AX201/AX210
+(`mvm/`), then the per-command reads (DSM, WBEM, TAS, WRDD, SPLC) and the
+transport reads (ECKV, DSBR for integrated Bz+, STEP for AX210+).
+
+Sources. ACPI objects (WRDS, EWRD, WGDS, PPAG, WTAS, WRDD, SPLC, ECKV, WBEM,
+DSBR, GLAI, WPFC) and the Intel Wi-Fi `_DSM` run through
+`narf_power::pci_firmware::PciMetadata` (`object`, `dsm`; power §3.3a) at the
+exact endpoint. UEFI variables (`UefiCnvWlan*`/`UefiCnvCommon*`, the
+`CnvUefiWlanUATS/UNEB` maps, `WPFC`) come from `narf_efi::runtime::
+get_variable` under the Wi-Fi or Wi-Fi/BT vendor GUIDs. `GET_BIOS_TABLE`
+order holds: UEFI first only when ACPI GLAI reports a locked table status
+(1..2), ACPI otherwise or on UEFI failure. Revision/extent validation is
+Linux's per table, including the UEFI PPAG minimum-size classes, EWRD
+profile count < 4, WGDS 3..8 profiles, WTAS revisions (ACPI 0..2, UEFI
+1..2) and <= 16 blocked MCCs, DSM (ACPI function-0 bitmap with u8/u32
+sizes, function 5 skipped; UEFI revision 4), WRDD China only, WBEM masked
+to bits 0..1, and ACPI SPLC's literal Linux check (`value ==
+ACPI_TYPE_INTEGER`). SGOM requires WGDS and clears group nibbles beyond the
+valid profile count. The DMI PPAG and TAS allowlists use SMBIOS vendors.
+
+Commands, in Linux order. LARI (after SoC configuration): MLD
+LARI_CONFIG_CHANGE v12..v15 with raw-DSM handling and BIOS headers; MVM
+LARI_CONFIG_EXTENSION then LARI_CONFIG_CHANGE (v1/v6/v8/v12 extents, the
+Indonesia/SRD/China-2022 bitmap and per-version masks). Then PPAG (MLD
+v7/v8 with TLV73 BIOS-revision check; MVM v1/v5/v7 behind capability 52,
+v1 needing non-zero modes, in-range gains and capability 112 for China),
+REDUCE_TX_POWER profile 1/1 (MLD v10/v11; MVM v3/v4/v5/v8/v9/v10 chosen as
+`iwl_mvm_sar_select_profile` does), PER_CHAIN_LIMIT_OFFSET (MLD v5/v6; MVM
+v1..v5 behind `iwl_sar_geo_support`), SAR_OFFSET_MAPPING_TABLE (MVM v2),
+TAS_CONFIG (MVM v2..v5, MLD v5; US/Canada added to the block list off the
+DMI list) and MCC_ALLOWED_AP_TYPE (MVM v1 on AX210+, MLD v1/v2). All-zero
+LARI and unknown versions are not sent. Gen3 publishes them through the
+§3.47 owner before the first emission (not at `config_fw` time); PPAG/SAR/geo
+keep their empty-ACK requirement, the others accept any ACK as Linux does.
+
+Not covered here: Gen2 publication (§3.101); ECKV/DSBR/STEP in the boot
+context scratch and the MVM POWER_TABLE 32 kHz bit; WRDD as a regulatory
+hint; WPFC in PHY_CONFIGURATION; UEFI OEM PNVM and reduced-power images;
+puncturing applied to channel admission; profile selection beyond 1/1; the
+module build, which has no KABI for ACPI objects, `_DSM` or GetVariable.
+Tests are RAM BIOS scripts only (`drivers/wireless/iwlwifi/bios`).
+
+### 3.101 Gen2 BIOS command publication
+
+Linux `mvm/ops.c` (`iwl_mvm_get_bios_tables`) and `mvm/fw.c::iwl_mvm_up`.
+The AX200/AX201 boot owner (`mvm_boot::Owner::configure`) acquires the
+§3.100 tables with `mvm/` semantics before its first command, publishes
+LARI_CONFIG_EXTENSION/LARI_CONFIG_CHANGE after SOC_CONFIGURATION, sets
+`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` in POWER_TABLE when ECKV reports a
+valid external clock, and publishes PPAG, REDUCE_TX_POWER profile 1/1,
+PER_CHAIN_LIMIT_OFFSET, SAR_OFFSET_MAPPING_TABLE and TAS_CONFIG after
+device power. Linux sends these without reading a response payload; any
+transport failure fails boot. Without BIOS data nothing extra is sent.
+
+By default the BIOS tables are the Gen2 transmit-power authority, as in
+Linux; the §3.11 signed qualification, and its SET_CHAINS replacing the BIOS
+SAR, apply only with the `signed-tx-qualification` crate feature (user
+decision, 2026-12-02). LED sync, UATS (AX210+ only) and RFI from
+`iwl_mvm_up` are outside this step.
+
+### 3.102 Thermal management: CT-kill, throttling, zone and cooling (B19)
+
+Linux mvm/tt.c (AX200/AX201/AX210), mld/thermal.c (Bz/Sc), fw/api/phy.h;
+code in `thermal.rs` (logic, layouts) and `runtime_thermal.rs` (transport
+owner), hooks in `mvm_boot.rs`, `mld_start.rs`, `device.rs` and
+`mvm_device.rs`.
+
+- **Gating.** Firmware thermal management is `iwl_mvm_is_tt_in_fw`
+  (capabilities 74 `CT_KILL_BY_FW` and 75 `TEMP_THS_REPORT_SUPPORT`) on mvm
+  and always on mld. cTDP is capability 76 on mvm, always on mld. The phy
+  commands are sent only at version 1 or unversioned; Linux sends any
+  version.
+- **Init.** After SoC configuration (Gen2: after the receive queues,
+  before device power, as `iwl_mvm_up` orders it): the empty 20-byte
+  `TEMP_REPORTING_THRESHOLDS_CMD` (4,0x04), which hands CT-kill and TX
+  backoff to firmware. Without firmware thermal management, mvm instead
+  sends the minimal `REPLY_THERMAL_MNG_BACKOFF` (0x7e, value 0: these
+  families have no `pwr_tx_backoffs`). Then `CTDP_CONFIG_CMD` (4,0x03)
+  START with the current cooling state's budget.
+- **Budget.** The maximum depends on the RF type (`CSR_HW_RF_ID`): mvm
+  JF 2000 and HR 2400 mW; GF 2880 (CDB 5200); FM 3450; otherwise 5550 (mld
+  has no JF/HR case). The BIOS SPLC limit replaces it when it lies in
+  [150, default] and is not 0xffff/0xffffffff. Gen2 takes it from the
+  §3.101 acquisition and Gen3 from a direct SPLC read. Twenty states scale
+  linearly down to 150 mW.
+- **Notifications** are consumed on the receive path. `CT_KILL_NOTIFICATION`
+  (4,0xFE) enters CT-kill. The transport stops as a failure would, and the
+  device step reports the hardware block
+  (`narf_wireless::rfkill::set_hw_blocked`, `iwl_m{vm,ld}_set_ctkill`), so
+  cfg80211 shuts the interfaces down and refuses UP/scan/connect. After
+  5 s the block clears and nothing restarts until the next operation.
+  `DTS_MEASUREMENT_NOTIF_WIDE` (4,0xFF; mvm also the legacy 0xDD) is
+  ignored by mvm during CT-kill. With firmware thermal management it only
+  records the temperature. Without it, mvm runs `iwl_mvm_tt_handler` with
+  the default parameters on each changed temperature: host CT-kill at
+  118 °C (exit at 96 °C ends further handling), dynamic SMPS at 114/110 °C,
+  and TX backoff steps 112..117 °C (200..10000), sent as
+  `REPLY_THERMAL_MNG_BACKOFF` on the ordered worker. TX protection is a
+  no-op under firmware rate scaling, as in Linux. mvm's
+  `THERMAL_DUAL_CHAIN_REQUEST` (5,0xF6) is ignored with RLC offload.
+- **SMPS.** The §3.92 owner gets `Requester::Thermal` (DYNAMIC while the
+  host handler throttles) and `Requester::Firmware` (STATIC while firmware
+  disables dual-chain on a 160 MHz HE link) on every worker step, Gen2 and
+  AX210.
+- **Zone and cooling device** (built in). The cooling device `iwlwifi`
+  (mvm only with cTDP) maps NARF's 0..255 level to the nearest of the 20
+  states. The ordered control slot sends the change as cTDP START (Gen3
+  `start_thermal`, Gen2 `Operation::Thermal`). Without running firmware the
+  change is dropped (Linux `-EIO`). The zone `iwlwifi_<n>` (mvm only with
+  firmware thermal management) has no trips, matching Linux's
+  `THERMAL_TEMP_INVALID` trips: it never crosses a band. It records every
+  firmware-reported temperature (DTS, CT-kill); Linux reads
+  `CMD_DTS_MEASUREMENT_TRIGGER_WIDE` on demand. The cooling device is
+  unregistered when the transport is dropped.
+- **Not covered.** NARF zones have no writable trips, so
+  TEMP_REPORTING_THRESHOLDS stays empty, and they cannot be unregistered.
+  NARF's governor drives every registered cooling device on any zone's band
+  crossing; Linux binds the iwlwifi device only to zones that list it.
+  Without firmware thermal management, Linux restarts firmware to measure
+  before leaving CT-kill (`check_exit_ctkill`); NARF leaves after the
+  duration, and the next boot's DTS notifications re-enter it if still hot.
+  No on-demand DTS measurement or debugfs temperature test mode. In the
+  iwlwifi.ko module: init commands and notification intake, and the
+  CT-kill hard block (§3.174); no zone, cooling device or runtime commands.
+
+### 3.103 Hardware RF-kill (B21)
+
+Linux pcie/gen1_2 `iwl_pcie_handle_rfkill_irq` / `iwl_pcie_check_hw_rf_kill`
+(`iwl_is_rfkill_set`: CSR_GP_CNTRL `HW_RF_KILL_SW`, bit 27, reads 0), mvm
+`iwl_mvm_set_hw_rfkill_state` and mld `iwl_mld_set_hwkill`; code in
+`runtime_thermal.rs` (the transport's hardware-kill owner, shared with
+CT-kill, §3.102).
+
+- **Detection.** The MSI-X `RF_KILL` hardware cause samples bit 27 and
+  records the switch. After ALIVE the switch is read once
+  (`iwl_pcie_check_hw_rf_kill` at firmware start; unified images run in
+  RF-kill). While the transport is stopped its interrupts are masked, so the
+  device step samples bit 27 under the source fence until the switch is
+  released (Linux keeps only the RF-kill interrupt enabled while the device
+  is down). An all-ones read (device gone) is ignored. The RAM model has no
+  switch.
+- **Reporting.** `radio_killed()` is CT-kill OR the switch
+  (`iwl_mvm_is_radio_killed`, mld `radio_kill.hw || radio_kill.ct`). Each
+  change goes to `narf_wireless::rfkill::set_hw_blocked` from the Gen3
+  (`device.rs`) and Gen2 (`mvm_device.rs`) steps, even while the station is
+  down (`wiphy_rfkill_set_hw_state`). cfg80211 then shuts the interfaces
+  down and refuses UP/scan/connect.
+- **Stop/start.** With unified images, mvm and mld do not stop the
+  transport themselves; cfg80211's shutdown brings the device down. NARF
+  stops the transport on the kill edge (the existing failure path). On
+  release the block clears and nothing restarts until the next station
+  operation, which recovers the firmware, as a user's UP does in Linux.
+- **Not covered.** A switch that is already killed at probe is reported, but
+  the probe-time firmware keeps running idle (Linux stops it after the NVM
+  read). The soft rfkill block still only disconnects (`rfkill.rs`); the
+  iwlwifi firmware keeps running under it. Commands are not refused with
+  `-ERFKILL`. iwlwifi.ko reports the hardware block too (§3.174).
+
+### 3.104 RFI mitigation (B22)
+
+Linux mvm/rfi.c, fw/api/rfi.h, fw/regulatory.c `iwl_rfi_is_enabled_in_bios`.
+mvm sends `RFI_CONFIG_CMD` (SYSTEM_GROUP 0x0B, the default DDR/DLVR
+lookup table) from `iwl_mvm_up` only when `iwl_rfi_supported()` holds and
+the `_DSM` RFI function (11) enables it. `iwl_rfi_supported()` is hard-wired
+to false ("depends on a platform bugfix"), so Linux never sends
+`RFI_CONFIG_CMD` or `RFI_GET_FREQ_TABLE_CMD`. mld has no RFI code beyond
+command names and an unused EMLSR exit reason. NARF matches: no RFI command
+is sent on any family, and the §3.100 `_DSM` read of function 11 stays
+unused.
+
+The one active Linux path, mvm's `iwl_rfi_deactivate_notif_handler`, is
+ported: a SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF` (0xFF, at least the 4-byte
+`reason`) is consumed on the receive path and its reason logged
+(`runtime_thermal.rs::rfi_notification`), on mvm firmware only. Not covered:
+the debugfs RFI table read and the RFI configuration itself, which Linux
+also keeps disabled.
+
+### 3.105 Radio LED (B21)
+
+Linux mvm/led.c, mld/led.c and mac80211 led.c (`ieee80211_led_radio`); code
+in `led.rs` and `runtime_thermal.rs` (the transport's platform owner, shared
+with thermal and RF-kill, §§3.102–3.103). Linux registers the LED on every
+family (no device gating beyond `CONFIG_IWLWIFI_LEDS`); `led_mode`
+defaults to `IWL_LED_RF_STATE` and NARF has no `led_mode` parameter.
+
+- **Class device.** Built in, each radio registers one on/off LED
+  (`max_brightness` 1) named `phyN-led` with `narf_drivers_leds`, once the
+  wiphy has its index (`iwl_m{vm,ld}_leds_init`), and unregisters it when
+  the transport's owner drops (`iwl_m{vm,ld}_leds_exit`).
+- **Default trigger.** mac80211's `phyNradio` trigger lights the LED while
+  the device is started and clears it when it stops. NARF's LED class has
+  no mac80211 radio trigger, so the driver applies it from the device step
+  (armed and not failed) while it is still selected. A user trigger, or a
+  brightness write of 0 (`led_trigger_remove`), replaces it, as in Linux.
+- **Device path.** A brightness change reaches the device once per change.
+  mld always, and mvm with `IWL_UCODE_TLV_CAPA_LED_CMD_SUPPORT` (88), send
+  `LEDS_CMD` (`WIDE_ID(LONG_GROUP, 0x48)`, `struct iwl_led_cmd` v2: `__le32
+  status`) from the runtime command slot, only with running firmware;
+  without it the change is dropped, as Linux returns. mvm without the
+  capability writes `CSR_LED_REG` (0x094) with `CSR_LED_REG_TURN_ON` 0x60 /
+  `_TURN_OFF` 0x20, also with firmware down. After each firmware start the
+  current state is sent again (`iwl_mvm_leds_sync`, `iwl_mld_led_config_fw`).
+- **Not covered.** The resync after boot goes through the runtime command
+  slot rather than at its exact place in `iwl_mvm_up` / `iwl_mld_config_fw`.
+  `led_mode` (blink, disable) is not configurable. iwlwifi.ko registers no
+  LED (no LED class KABI).
+
+### 3.106 BT coexistence runtime (B20)
+
+Linux mvm/coex.c (AX200/AX201 and AX210, which mvm drives), mld/coex.c and
+mld/mlo.c (Bz/Sc), fw/api/coex.h; code in `coex.rs` (decisions and
+layouts) and `runtime_coex.rs` (the transport's coexistence owner, kept in
+the boxed platform owner of §3.102).
+
+- **Init.** `BT_CONFIG` (v6, `struct iwl_bt_coex_cmd`) at each firmware
+  start: mode `BT_COEX_NW`; mvm enables `SYNC2SCO`, `MPLUT` only with
+  `IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT` (67) and `HIGH_BAND_RET`
+  (`iwl_mvm_send_bt_init_conf`); mld always `MPLUT | HIGH_BAND_RET`.
+  Sending it clears the last notification, the last `BT_COEX_CI` and mld's
+  `bt_is_active`. (NARF previously sent the mld body to mvm firmware.)
+- **Intake.** mvm: `BT_PROFILE_NOTIFICATION` (legacy 0xCE, at least the
+  40-byte `iwl_bt_coex_prof_old_notif`) is consumed on the receive path and
+  re-evaluated (`iwl_mvm_bt_coex_notif_handle`). mld: `BT_COEX_GROUP`
+  `PROFILE_NOTIF` is consumed; it is applied only when firmware advertises
+  notification version 1 and the body has 12 bytes; all zero means BT off.
+- **Station SMPS (mvm).** The station link's `IWL_MVM_SMPS_REQ_BT_COEX`
+  request (smps.rs, §3.92): STATIC from `BT_VERY_HIGH_TRAFFIC` with
+  `COEX_SCHEMA_2` (45), else from `BT_HIGH_TRAFFIC`; DYNAMIC from
+  `BT_LOW_TRAFFIC`; AUTOMATIC off 2.4GHz, before association, or with the
+  PHY's `rrc_status` bit. Gen2 (`mvm_ps.rs`) and AX210 (`connection_ps.rs`)
+  feed it each step; mld has no driver SMPS.
+- **Before AX210 only (AX200/AX201).** On a notification or a station link
+  change (`iwl_mvm_bt_coex_vif_change`: association, channel, width) the
+  2.4GHz station channel becomes the primary channel inhibition
+  (`iwl_ci_mask`, 20 / 40 below / 40 above) and `BT_COEX_CI` (24 bytes) is
+  sent when it differs from the last one. The station's reduced TX power
+  (`BT_COEX_UPDATE_REDUCED_TXP`, `sta_id | BIT(7)`) follows the averaged
+  beacon signal against -62/-65 dBm, off under the LOOSE LUT
+  (`iwl_get_coex_type`), with BT off or unassociated, with the RSSI-event
+  hysteresis of `iwl_mvm_update_link_sig` / `iwl_mvm_bt_rssi_event`. Both
+  commands go out from the runtime command slot (built in) and from the
+  station's power-save maintenance (both builds), without a version lookup,
+  as Linux sends them.
+- **EMLSR input (mld).** `bt_is_active` reaches link selection
+  (`iwl_mld_emlsr_disallowed_with_link`: `EXIT_BT_COEX` on a 2.4GHz link).
+- **Not covered.** (mld `iwl_mld_emlsr_check_bt` is §3.162.) The channel
+  inhibition covers the one station vif: an AP/GO on 2.4GHz is not made
+  primary, so no secondary channel or 10 s TCM swap
+  exists. A station that left keeps the last inhibition until the next
+  notification, as Linux. The 2.4GHz non-shared-antenna choice for
+  host-rate frames (`iwl_mvm_get_tx_ant` with
+  `iwl_mvm_bt_coex_is_shared_ant_avail`) is not applied. The rs.c inputs
+  (`coex_agg_time_limit`, `is_mimo_allowed`, `is_ant_avail`,
+  `is_tpc_allowed`, `ttc_status`) and the TX-command `tx_prio` do not apply:
+  these firmware-TLC families use the new TX API and beacon template v9.
+  The debugfs `bt_force_ant` and `bt_tx_prio` overrides are not offered.
+  iwlwifi.ko: intake, `BT_CONFIG`, the Gen2 SMPS request and the Gen2
+  commands through station maintenance; no runtime slot.
+
+### 3.107 Firmware error logs (B28)
+
+Linux fw/dump.c `iwl_fwrt_dump_error_logs` (run by mvm `iwl_mvm_nic_error`
+and mld `iwl_mld_nic_error` before anything else), fw/img.c
+`iwl_fw_lookup_assert_desc`, iwl-drv.c (`UMAC_DEBUG_ADDRS` /
+`LMAC_DEBUG_ADDRS`, `iwl_parse_dbg_tlv_assert_tables`) and the
+`iwl_m{vm,ld}_alive_fn` table pointers; code in `fw_dump.rs` (sources,
+layouts, lines) and `runtime_fw_dump.rs` (SRAM and peripheral reads).
+
+- **Table addresses.** The firmware file's TLV 54 (8 bytes) and 55 (32
+  bytes; another length fails the load, as `invalid_tlv_len`) and each ini
+  `REGIONS` TLV of type `SPECIAL_DEVICE_MEMORY` (sub types 5/7/10/14/16/18/20:
+  UMAC, LMAC1/2, TCM1/2, RCM1/2; `base_addr + offset`, cache-control bits
+  masked) name tables first. ALIVE (v6/v7/v8) then supplies LMAC1 and UMAC
+  unless a TLV did, and LMAC2 always; mvm ignores a zero UMAC pointer.
+- **Dump.** On a fatal MSI-X cause (not an all-ones read: the device is
+  gone) the transport prints, in Linux's order and line format: each LMAC
+  table (`Loaded firmware version`, error id with its assert description,
+  interruptlink2, data1-3; an absent LMAC1 pointer is reported, a hardware
+  error value aborts that table), the UMAC table (with the PNVM-missing
+  hint), TCM1/RCM1/TCM2/RCM2 when a TLV named them, IML/ROM
+  (`UMAG_SB_CPU_{2,1}_STATUS`, `SB_MODIFY_CFG_FLAG` in UMAC peripheral
+  space), the 16 FSEQ registers and, on Bz/Sc, `CSR_FUNC_SCRATCH`. SRAM is
+  read through `HBUS_TARG_MEM_RADDR/RDAT` under NIC access
+  (`MAC_ACCESS_REQ`, Bz `BZ_MAC_ACCESS_REQ`, a 15 000-read bounded poll);
+  peripheral registers with Linux's 20-bit (pre-AX210) or 24-bit mask.
+  Both builds (no KABI needed).
+- **Not covered.** The "Transport status" word (NARF has no `trans->status`
+  bitmap; only `valid` is printed), the firmware file name in the version
+  line, Linux's device reset before reading after a hardware-error value,
+  `INIT_ERRLOG_PTR` / `RUNT_ERRLOG_PTR` fallbacks (ALIVE always supplies
+  LMAC1 on these families), the `CURRENT_PC` TLV PC registers, the
+  ini debug TLVs (`DEBUG_INFO`, `BUFFER_ALLOCATION`, `HCMD`, `TRIGGERS`,
+  `CONF_SET`) with the DRAM monitor buffer, region collection into a crash
+  dump record and devcoredump (NARF has no generic devcoredump; the GPU
+  drivers keep self-contained FileOps dumps), debugfs, testmode and vendor
+  commands.
+
+### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
+
+Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with
+another interface. mld/mac80211.c and mvm/mld-mac80211.c add the vif as
+`FW_MAC_TYPE_LISTENER` with `MAC_CFG_FILTER_PROMISC | ACCEPT_CONTROL_AND_MGMT
+| ACCEPT_GRP | ACCEPT_BEACON | ACCEPT_PROBE_REQ`, activate its link on the
+monitor chanctx and add the `STATION_TYPE_BCAST_MGMT` monitor/sniffer
+station with its TID-8 queue (`iwl_mld_add_mon_sta`,
+`iwl_mvm_mld_add_snif_sta`); RX sets `RX_INCLUDES_FCS`.
+
+**NARF.** The Gen3 netdev (`device.rs`, `monitor_device.rs`) switches its
+single role into and out of `NL80211_IFTYPE_MONITOR` only while down
+(`set_iftype`), moving the netdev to the radiotap link layer.
+`set_monitor_channel` validates the chandef as `cfg80211_chandef_usable`
+does against the actual NVM (every subchannel valid, 2.4/5 GHz HT40
+direction, NVM 40/80/160 MHz flags, 6 GHz width bitmaps); 20/20NOHT/40/80/
+160 MHz are accepted, 80+80 and 320 MHz are refused. The default channel is
+cfg80211's first channel of the first band. `MNTR_FLAGS` CONTROL and
+OTHER_BSS are accepted (they only move mac80211 FIF totals the fixed
+listener filter already passes); FCSFAIL, PLCPFAIL, COOK, ACTIVE and
+SKIP_TX are refused. On administrative UP the pump starts
+`monitor_session::Session` (default link/MAC replacement, LISTENER
+`MAC_CONFIG` with MLD-op-mode HE/EHT support, `LINK_CONFIG` add,
+`PHY_CONTEXT` with width/`iwl_mvm_get_ctrl_pos`, link activation, monitor
+`STA_CONFIG`, `SCD_QUEUE_CONFIG` TID 8) and only after those receipts
+begins the `narf_net` monitor RX generation. DOWN, mode change, suspend or
+failure ends the generation and runs the ordinary transport stop; the next
+UP or station operation restarts the firmware. Gating: MAC_CONFIG 3 /
+LINK 8 / PHY 6 (MLD) or MAC 2 / LINK 2 / PHY 4 (API89), queue config v3
+and rates format v2/v3; `WirelessModes::MONITOR` is advertised only then.
+
+**RX metadata** (`monitor_rx.rs`). Each `REPLY_RX_MPDU_CMD` (v1 48-octet
+or v3 64-octet descriptor) becomes mac80211's `ieee80211_rx_status`:
+mvm/rxmq.c for API89/Gen2 (PLCP-start TSF unless TSF_OVERLOAD, HE common/
+SU/MU/MU-EXT/TB/TB-EXT descriptor PHY data, RU allocation, HE-MU SIG-B,
+L-SIG length, default-queue A-MPDU reference and EOF) and mld/rx.c for
+Sc/Bz (rate_n_flags-only HE, EHT TLV with GI/LTF and one user_info word,
+HE/EHT single-frame EOF). Signal/chains, short preamble, legacy rate,
+HT/VHT/HE rate fields, GP2 TIMESTAMP (us, PLCP signal acquisition, 22 us
+accuracy) and the retained FCS follow Linux. `narf_wireless::monitor::
+encode_rx` is a field-for-field port of `ieee80211_add_rx_radiotap_header`
+(including per-chain namespaces, mac80211's VHT/HE fill and TLVs at the
+end). CRC/overrun failures are dropped (no FCSFAIL); a high-band CCK rate
+or an unknown TSFT rate leaves RATE/TSFT absent instead of Linux's index-0
+or zero value.
+
+**Not covered.** Frame injection (now §3.112/§3.113),
+`PHY_AIR_SNIFFER_NOTIF` (MLD U-SIG/EHT/VHT/HE-MU details), `RX_NO_DATA_NOTIF`
+no-PSDU captures (now §3.114 for mvm), `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`
+and the debugfs sniffer AID/PTP timestamps, transmit-status monitor copies,
+the Gen2 (API77) listener (now §3.111) and the `iwlwifi.ko` module. Kernel tests
+(`drivers/wireless/iwlwifi/monitor`, `wireless/monitor`) cover the radiotap
+layouts and descriptor decoding only and are not yet executed.
+
+
+### 3.111 Gen2 (API77) monitor listener (implementation, validation pending)
+
+Linux: the 22000 firmware runs mvm with the MLD-API MAC/LINK commands
+(`iwl_mvm_mld_mac_ctxt_cmd_listener`, `__iwl_mvm_mld_assign_vif_chanctx`).
+Its captured API77 tables carry no `STA_CONFIG_CMD`, so the sniffer station
+is mvm/sta.c `iwl_mvm_add_snif_sta` → `iwl_mvm_add_int_sta_common`:
+ADD_STA v12, STA_MODE_ADD, MAC 0, no address, `IWL_STA_GENERAL_PURPOSE`
+(STATION_TYPE_BCAST_MGMT), all TIDs TX-disabled, then its TID-8 queue
+(`iwl_mvm_tvqm_enable_txq`, `IWL_MAX_TID_COUNT`).
+
+**NARF.** `mvm_monitor.rs` (retained `Owner`) and `mvm_monitor_device.rs`
+(netdev) mirror the Gen3 owner of §3.110: down-only role switch with the
+radiotap link layer, cfg80211's default chandef, `set_monitor_channel`
+validated by the shared `monitor_wire::Plan` against the actual NVM, and on
+administrative UP: the inactive MAC/link/DQA/awake preparation and MCC
+receipt (`prepare_scan`), every subchannel valid with its NVM 40/80/160 MHz
+flag in the current MCC (or non-LAR NVM) map, default link/MAC removal,
+LISTENER `MAC_CONFIG` v1 (no link-less HE), `LINK_CONFIG` add, legacy
+`PHY_CONTEXT` v1/v2 with width and `iwl_mvm_get_ctrl_pos` plus RLC v2,
+link activation, the ADD_STA sniffer station (ADD_STA_SUCCESS required) and
+`SCD_QUEUE_CONFIG` TID 8. Only after those receipts does the `narf_net`
+capture generation begin (`Phase::MonitorActive`). DOWN, role change,
+failure or system suspend (held until resume) retire the generation and run
+the AP owner's transport stop; the next listener or station operation
+restarts the firmware through `Operation::Recover`. Captures use the
+`iwl_rx_mpdu_desc_v1` (48-octet) geometry with mvm/rxmq.c metadata and rate
+format v2 (`mvm->fw_rates_ver` from mvm/ops.c, `sc_he::mvm_rates_version`).
+Gating: the validated legacy station/PHY tuple (`ap_gen2_wire::Adapter`),
+PHY_CONTEXT v1/v2, queue config v3 and rates v2; `WirelessModes::MONITOR`
+is advertised only then. 6 GHz does not exist on these parts.
+
+**Not covered.** As in §3.110 (injection is §3.112), plus `iwlwifi.ko`.
+Tests (`drivers/wireless/iwlwifi/monitor`, unexecuted):
+`smoke_iwl_mvm_monitor_snif_station_layout`,
+`smoke_iwl_mvm_monitor_span_matches_ctrl_pos`.
+
+### 3.83 Userspace MLME: AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE (B7b)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_auth,ieee80211_prep_connection,ieee80211_auth,ieee80211_send_auth,ieee80211_rx_mgmt_auth,ieee80211_mark_sta_auth,ieee80211_mgd_assoc,ieee80211_do_assoc,ieee80211_assoc_success,ieee80211_mgd_deauth,ieee80211_mgd_disassoc,ieee80211_set_disassoc,ieee80211_report_disconnect}`;
+the driver side is the station add at prep (mld/sta.c `iwl_mld_add_sta`,
+mvm `iwl_mvm_mac_sta_state` NOTEXIST→NONE), `mgd_prepare_tx` session
+protection and the AUTH→ASSOC update. Code: `connection.rs`
+(`prepare_links`, `Prepared::{authenticate,request_association}`,
+`complete_association`: the in-driver association is now these phases in
+order), `connection_mlme.rs` (frames, response classification, security
+adoption), `device_mlme.rs` (authentication state and the nl80211 calls).
+
+**Advertised.** Gen3 (AX210 mvm API89, Bz/Sc mld) returns true from
+`supports_userspace_mlme` when the wiphy is not MLO-capable (no admitted
+EHT PHY): NARF's nl80211 has no MLO AUTHENTICATE/ASSOCIATE, so an
+MLO-capable wiphy keeps CONNECT with in-driver further links. With it
+nl80211 advertises AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE and
+`NL80211_FEATURE_SAE`, and (as for every mac80211 driver) no longer the
+PSK/SAE handshake offloads, so wpa_supplicant runs its own SME; CONNECT
+keeps the in-driver owner for other callers.
+
+**Authentication.** `NL80211_AUTHTYPE_OPEN_SYSTEM`, `FT` and `SAE` map to
+WLAN_AUTH 0/2/3; SAE takes transaction and status from AUTH_DATA. Shared
+key and Network-EAP (WEP/LEAP) and FILS are refused. The first AUTHENTICATE
+for a BSS prepares the native owner (`prepare_links` on the beacon without
+its security elements, as for an external join; 6 GHz is refused), then
+sends up to `IEEE80211_AUTH_MAX_TRIES` frames; the response is classified
+as `ieee80211_rx_mgmt_auth` does (expected algorithm/transaction, SAE
+anti-clogging/H2E/PK status waiting for userspace, SAE commit then
+confirm) and returned as the received frame; every try timing out reports
+`cfg80211_auth_timeout`. Another AUTHENTICATE to the same BSS continues on
+the prepared owner; another BSS, a denial or a timeout destroys the state
+(stop and repair of the partially configured owner). The state expires
+5 s after authentication (`IEEE80211_AUTH_WAIT_ASSOC`), 2 s after an SAE
+step (`IEEE80211_AUTH_WAIT_SAE_RETRY`) and at the end of the 10.24 s
+session protection armed at prep. A current association is left first
+without a frame on air (`ieee80211_set_disassoc(.., tx = false)`) and
+reported as a local deauthentication.
+
+**Association.** Only on the authenticated state of the same BSS. A
+supplicant RSNE makes the external-supplicant association of §3.82
+(`external_sme::Join`, USE_MFP, the control port); without one an
+unprotected BSS associates with the supplicant's other elements appended
+(the driver-built ones dropped); privacy without an RSNE (WEP) is refused.
+`prev_bssid` sends a Reassociation Request naming it. Up to
+`IEEE80211_ASSOC_MAX_TRIES` requests; a rejection returns the response
+frame and destroys the state; success runs `complete_association` and
+publishes the link. Keys, authorization and control-port frames then
+follow §3.82.
+
+**Leaving.** DEAUTHENTICATE of the authenticating BSS sends the frame and
+destroys the state (DEAUTHENTICATE event); of the current AP, and
+DISASSOCIATE, the owner's teardown sends the requested subtype and reason
+(none for a local state change) and reports DEAUTHENTICATE/DISASSOCIATE
+plus DISCONNECT. Carrier loss of a userspace-SME association is reported as
+a local deauthentication (wpa_supplicant ignores DISCONNECT with its own
+SME).
+
+**Not covered.** Gen2 (AX200/AX201) is §3.180; the iwlwifi.ko module (the
+WIFI v2 host has no MLME events) keeps CONNECT only; MLO and 6 GHz over MLME; FT
+over the DS and SA Query (no station REGISTER_FRAME/FRAME); association
+comeback (status 30) is treated as a rejection; an AP Deauthentication
+received while authenticating ends the state without forwarding the frame,
+and an AP-initiated disconnect is reported with reason 1, not the AP's.
+Tests (unexecuted): `smoke_iwl_mlme_auth_frame_matches_mac80211`,
+`smoke_iwl_mlme_auth_response_states`, `smoke_iwl_mlme_assoc_security_choice`,
+`smoke_iwl_mlme_frame_layouts`.
+
+### 3.112 Monitor frame injection (Gen3; implementation, validation pending)
+
+Linux: a packet socket on the monitor netdev reaches mac80211
+`ieee80211_monitor_start_xmit`, which validates the radiotap/802.11 extents,
+refuses the frame unless `cfg80211_reg_can_beacon` holds for the monitor
+chandef, parses `ieee80211_parse_tx_radiotap` and transmits through the
+monitor vif. iwlwifi sends it on the monitor station queue
+(`iwl_mvm_tx_skb_non_sta` → `snif_queue`; mld `mon_sta`) with
+`IWL_TX_FLAGS_ENCRYPT_DIS` (no hardware key) and `IWL_TX_FLAGS_CMD_RATE`
+(no station): `iwl_mvm_get_inject_tx_rate` / `iwl_mld_get_inject_tx_rate`
+for an injected rate, otherwise the lowest rate of a vif without basic rates
+(1 Mbps CCK on 2.4 GHz, 6 Mbps OFDM elsewhere) on the management antenna
+(`iwl_mvm_next_antenna(valid, 0)`), converted to rate format v2 on mvm
+(`iwl_mvm_v3_rate_to_fw`).
+
+**NARF.** `narf_net` routes every transmit on a radiotap netdev to the hook
+the driver binds to its capture generation (`enable_monitor_tx`, net spec
+§3.1a); `narf_wireless::monitor::parse_tx` is mac80211's parser. When the
+Gen3 listener starts (`monitor_session::Session::start`), it installs an
+emission program only if the host policy and the firmware MCC permit
+ACTIVE, non-radar operation on every subchannel of the monitor chandef
+(`host_channel_power`/`channel_power` with `probe`); the program is the AP
+owner's initiating `Program::new(..).with_ap()` on the primary at the lowest
+subchannel ceiling, followed by the platform power and `TX_POWER` command at
+that ceiling. Otherwise the listener stays receive-only and no hook is
+bound (transmits fail, as mac80211's refusal drops them). The hook buffers
+up to 32 frames (`monitor_session::Host`); the pump parses each frame,
+computes `rate_n_flags` (`monitor_inject.rs`) and publishes it without
+waiting (`Hardware::enqueue_injected` → `DataQueue::send_injected`), each
+publication re-checking the program, device source and 6 GHz TPE state.
+Control frames with 10/16-octet headers are accepted on this path only; a
+Protected body is sent as injected. A frame mac80211 would drop, or one the
+program refuses, is dropped; a failed transport stops the listener.
+
+Deliberate differences: a legacy radiotap rate is mapped onto the IWL rate
+table by bitrate (Linux passes the band-relative mac80211 index unconverted,
+which on 5 GHz selects a CCK index); a VHT NSS is encoded as the 0-based
+field (Linux passes the 1-based count to `u32_encode_bits`, swapping one and
+two streams); the management antenna is not toggled on failed TX status.
+
+**Not covered.** Gen2 (API77) injection is §3.113. 6 GHz
+injection, injected-frame TX status and its antenna toggle, A-MSDU
+injection (`OFFLD_AMSDU`), the per-frame retry count, mac80211's
+local-address vif selection, the `iwlwifi.ko` module, and per-subchannel
+re-validation after start (the program re-checks the primary). Tests
+(unexecuted): `net/monitor` `monitor_injection_needs_the_current_generation_hook`;
+`wireless/monitor` `smoke_monitor_parse_tx_legacy_flags`,
+`smoke_monitor_parse_tx_ht_vht`, `smoke_monitor_parse_tx_iterator_namespaces`;
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_inject_legacy_rates`,
+`smoke_iwl_monitor_inject_ht_vht_rates`.
+
+
+### 3.84 AP/GO key suites: GCMP-128/256 and BIP-GMAC-128/256
+
+**Linux source.** mvm/mac80211.c `__iwl_mvm_mac_set_key` and
+mld/mac80211.c `iwl_mld_mac80211_set_key` on an AP vif (CCMP, GCMP,
+GCMP-256 hardware keys; AES-CMAC/BIP-GMAC IGTKs, in software on an AP
+without beacon protection), mac80211 wpa.c `ieee80211_crypto_gcmp_encrypt`
+/ `gcmp_special_blocks` and `ieee80211_crypto_aes_gmac_encrypt`. Code:
+`ap_wire.rs` (`rsn_ciphers_native`, `Plan::{ciphers_installable,key_cipher_allowed}`),
+`ap_session.rs` key admission, `p2p_go_key.rs` (host GCMP), `ap_bip.rs`
+(host BIP-GMAC), `runtime_rx_multi.rs` (`ap_aead_ciphers`).
+
+**Admission.** The AP plan accepts an RSNE whose group and pairwise suites
+are CCMP-128, GCMP-128 or GCMP-256 and whose group management suite is
+AES-CMAC, BIP-GMAC-128 or BIP-GMAC-256, with START_AP's crypto settings
+naming the same suites; the AEAD suites need the new RX API on API77 (the
+station's §3.81 gate) and are always available on the MLD-API firmware.
+CCMP-256, BIP-CMAC-256, TKIP and WEP stay refused (neither op-mode lists
+them for an AP). NEW_KEY installs a PTK with one of the RSNE's pairwise
+suites, a GTK with its group suite and an IGTK (index 4/5) with its group
+management suite (BIP-CMAC-128 when omitted), each with the suite's key
+length; SEC_KEY_CMD v1 carries the suite's flags (§3.81).
+
+**Host keys.** The GO's host group key encrypts with CCMP or GCMP (nonce
+A2 ‖ PN5..PN0, the CCMP AAD and header, a 16-octet MIC); the host BIP
+(API77 AP without BIGTK TX, and the GO) protects with AES-CMAC or
+BIP-GMAC-128/256 (`narf_crypto::bip`, the same key ID and 48-bit IPN).
+`GET_KEY` sequence reports name the key's real suite. AP RX accepts
+firmware-decrypted CCM or GCM status (`rx_decrypted`).
+
+**Not covered.** No hardware validation; BIP-CMAC-256/CCMP-256 (not in
+Linux iwlwifi). Tests (unexecuted): `smoke_iwl_ap_aead_cipher_admission`,
+`smoke_iwl_go_host_gcmp_group_round_trip`, `smoke_iwl_ap_host_bip_gmac_mmie`.
+
+### 3.85 User TX power limit (B16, part)
+
+**Linux source.** mac80211 `cfg.c::ieee80211_set_tx_power` /
+`ieee80211_get_tx_power`, `iface.c::__ieee80211_recalc_txpower` (link power
+= min(channel, user, AP)), BSS_CHANGED_TXPOWER into mvm/mac80211.c
+`iwl_mvm_set_tx_power` and mld/power.c `iwl_mld_set_tx_power`
+(REDUCE_TX_POWER SET_LINK, 1/8 dBm). Code: narf-wireless
+`WirelessNetIface::set_tx_power` + `user_power_level` (SET_WIPHY
+`NL80211_ATTR_WIPHY_TX_POWER_SETTING`/`_LEVEL`), `runtime.rs`
+(`Hardware::{set_user_tx_power,take_user_tx_power_pending}`),
+`connection.rs` (`prepare_links`, `service_power`), `device.rs`,
+`mvm_txpower.rs`, `mvm_power.rs` (`prepare_power_inner`), `mvm_device.rs`.
+
+**Behaviour.** AUTOMATIC clears the limit; LIMITED and FIXED cap at whole
+dBm (a negative or non-dBm level is -EOPNOTSUPP, as mac80211). Gen3: the
+association's first REDUCE_TX_POWER and `service_power` take
+min(regulatory ceiling, AP limit, user level); a change re-sends the link
+power from the maintenance worker. Gen2: the Linux or signed link power
+from `current_power` (signed maximum/gain unchanged) is further bounded by
+the user level at preparation, and a change re-sends SET_LINK from
+`station_security` maintenance (`IWL_DEV_MAX_TX_POWER` still only at the
+22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
+link's committed power.
+
+**Not covered.** AP and P2P GO link power: §3.182
+(iwlwifi.ko: §3.170); per-vif power (NL80211_FEATURE_VIF_TXPOWER
+is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
+antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
+not done. Tests (unexecuted): `smoke_iwl_user_tx_power_bounds_link`,
+narf-wireless `smoke_nl80211_frag_threshold_sched_scan_and_random_sn`
+(extended with SET_WIPHY TX power).
+
+### 3.95 Station channel switch following on Gen2 (B11, AX200/AX201)
+
+Linux mvm/mac80211.c `iwl_mvm_{pre,post,abort}_channel_switch` and
+`iwl_mvm_channel_switch` (dummy op), mvm/mac-ctxt.c
+`iwl_mvm_channel_switch_{start,error}_notif`, mvm/sta.c
+`iwl_mvm_csa_client_absent` / `iwl_mvm_sta_modify_disable_tx`,
+mvm/mld-mac80211.c `__iwl_mvm_mld_{un,}assign_vif_chanctx` (SWAP_CONTEXTS),
+rs-fw.c `rs_fw_vht_set_enabled_rates`; mac80211 as in §3.93 (csa.rs). Code
+in `mvm_csa.rs`, owned by the prepared data owner.
+
+- **Flow.** cc-a0-77 advertises `CHANNEL_SWITCH_ERROR_NOTIF` (v1), so mvm's
+  firmware-timed new flow applies; without it no owner is installed and the
+  old "changed WMM/HT profile" drop stays. P2P-client owners keep it too.
+  Beacons, spectrum-management CSA actions (robust: under PMF only when the
+  firmware decrypted them with the station key and the management PN
+  advances) and public / protected-dual ECSA actions run the csa.rs state
+  machine with the association's width as `conn->bw_limit` (a later switch
+  may widen back to it). A target the Gen2 PHY/power owner cannot use (NVM
+  or current MCC permission for each subchannel, host power) drops the
+  link; this includes radar and NO_IR channels, which the Gen2 power stage
+  never transmits on (Linux follows the AP there).
+- **Switch.** Pre: `ps_disabled` (MAC power resent); a quiet CSA holds host
+  TX (no `HANDLES_QUIET_CSA`). `CHANNEL_SWITCH_START_NOTIF` (unlisted on
+  cc-a0-77, so v1 `id_and_color`, MAC 0): ADD_STA modify DISABLE_TX
+  (no NO_HOST_DISABLE_TX API; only for an open port, NARF's ADD_STA
+  station encoding rather than STA_DISABLE_TX_CMD), then LINK_CONFIG
+  ACTIVE=0, PHY_CONTEXT REMOVE/ADD on the new chandef with RLC v2,
+  REDUCE_TX_POWER SET_LINK for the new channel from the §3.11 source,
+  LINK_CONFIG bind (mask 0) and ACTIVE|RATES_INFO, TLC (5:15) when the
+  width changed (VHT at 20 MHz drops MCS9), MAC power and SMPS RLC resend.
+  Every channel-bound record moves (PHY, power owner, link, association
+  and data status, AP peer, BSS entry). A start without a known CSA sends
+  `CANCEL_CHANNEL_SWITCH_CMD` (3:6, as Linux, unversioned); error
+  COUNT/LONG_DELAY/TX_BLOCK_TIMER disconnects. Post (first beacon on the
+  new channel): ADD_STA DISABLE_TX cleared for an open port, MAC_CONFIG
+  modify, `ps_disabled` cleared, nl80211 `CH_SWITCH_NOTIFY`; host TX
+  resumes. The retained profile then takes that beacon's HT/VHT operation
+  when it describes the programmed chandef with unchanged HT protection;
+  anything else is the existing profile-change drop.
+- **Not covered.** The HE operation, BSS color and MU EDCA stay as
+  associated (a change drops the link as before); no ADD_STA width flag
+  update (Linux sends none either). iwlwifi.ko reports the switch since
+  §3.170.
+
+### 3.96 HE station TWT, MU EDCA, UL OFDMA and MU-MIMO (B12)
+
+Linux iwl-nvm-parse.c `iwl_iftype_cap` (station HE capabilities),
+mvm/mac80211.c `he_if_types_ext_capa_sta` / `tm_if_types_ext_capa_sta`
+and the PROTECTED_TWT ext feature, mvm/mac-ctxt.c
+`iwl_mvm_mac_ctxt_cmd_sta_get_twt_policy` (mvm/mld-mac.c, HE only),
+mld/iface.c `iwl_mld_fill_mac_cmd_sta`, mld/mac80211.c `ext_capa_base`;
+mac80211 mlme.c `ieee80211_assoc_config_link` /
+`ieee80211_twt_req_supported` / `ieee80211_twt_bcast_support`; code in
+`twt.rs`.
+
+- **Protected TWT.** cc-a0-77, API89 and c103 set
+  `IWL_UCODE_TLV_CAPA_PROTECTED_TWT` (56): Gen2 and Gen3 advertise
+  `NL80211_EXT_FEATURE_PROTECTED_TWT` (narf-wireless
+  `supports_protected_twt`). An HE association whose association response
+  RSNXE sets Protected TWT Operations puts `PROTECTED_TWT_SUPPORTED` (bit 3)
+  in the MAC_CONFIG client `data_policy` (offset 44) on the association
+  MAC (Gen3 mvm/mld; Gen2, also re-sent after a channel switch).
+- **TWT requester / broadcast TWT.** iwlwifi's station HE capabilities set
+  neither HE MAC CAP0 TWT_REQ nor CAP2 BCAST_TWT, so mac80211 never sets
+  `twt_requester`/`twt_broadcast` and `TWT_SUPPORTED` / `BROADCAST_TWT_SUPPORTED`
+  are never sent; NARF matches this (no TWT bit claimed). mvm's Extended
+  Capabilities TWT Requester bit only accompanies the timing-measurement
+  entry (`WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD`, B18); mld has none.
+- **MU EDCA / UL OFDMA.** MU EDCA parameters are already applied
+  (sc_he.rs / mvm_he.rs link `trig_based_txf`). Trigger-based UL OFDMA and
+  UORA are firmware functions (no driver command beyond the HE link and
+  station contexts).
+- **Not covered.** VHT MU-MIMO: Linux advertises VHT SU beamformee (4 STS)
+  and MU beamformee on these RFs (`vht_mu_mimo_supported`), so mac80211
+  sets `mu_mimo_owner` and records `MU_GROUP_MGMT_NOTIF` (DATA_PATH 0xFE)
+  through `ieee80211_update_mu_groups`; the firmware tracks the groups
+  itself and `UPDATE_MU_GROUPS_CMD` is only re-sent on a hardware restart
+  or for a monitor. NARF advertises no VHT or HE beamformee role (the
+  Gen2/Gen3 receive-rate filters would first have to admit beamformed and
+  MU PPDUs), so no AP adds it to an MU group and the notification is not
+  consumed. The wider Linux HE MAC/PHY capability set (multi-TID
+  aggregation, OMI, HE beamformee, MCS 8-11) stays outside the bounded
+  local HE profile. The `COEX_HIGH_PRIORITY_ENABLE` data-policy bit is BT
+  coex (B20).
+
+### 3.113 Gen2 (API77) monitor frame injection (implementation, validation pending)
+
+Linux: mvm/tx.c `iwl_mvm_tx_skb_non_sta` sends a monitor vif's frame on
+`mvm->snif_queue` with `snif_sta.sta_id` through `iwl_mvm_set_tx_params`
+(22000: `iwl_tx_cmd_v9`, `IWL_TX_FLAGS_ENCRYPT_DIS | IWL_TX_FLAGS_CMD_RATE`,
+`iwl_mvm_get_tx_rate_n_flags` → `iwl_mvm_v3_rate_to_fw` for
+`fw_rates_ver` 2). mac80211 recalculates the monitor vif's txpower on
+chanctx assignment and mvm/mld-mac80211.c `iwl_mvm_mld_link_info_changed`
+sends it as REDUCE_TX_POWER SET_LINK (`iwl_mvm_set_tx_power`).
+
+**NARF.** When the API77 listener of §3.111 has started, the owner
+(`mvm_monitor.rs` `monitor_emission`) installs an injection program only if
+the host policy permits initiation without DFS on every subchannel of the
+monitor chandef and the current firmware MCC (LAR MCC_UPDATE reply, or the
+non-LAR NVM map with NVM_CHANNEL_IBSS) has VALID/ACTIVE/20MHz without RADAR
+on each, as the API77 AP program requires on its channel. The program is a
+new emission class, `Emission::MonitorInject` (NIPW tag 11), used in both
+§3.11 modes: with `TxPowerSource::Linux` (default) its link power is the
+lowest host ceiling over the span capped at the 22 dBm NVM default
+(`IWL_DEV_MAX_TX_POWER` at the cap), sent as SET_LINK on MAC 0; with
+`signed-tx-qualification` the netdev loads
+`iwlwifi/mvm-api77-monitor-inject-power-v11-<mac>.bin` and its SAR table is
+sent first. Its fence (`mvm_ap_power.rs` `Plan::new_monitor`) re-checks
+every subchannel against the host policy; the `mld_policy` dispatch
+(`MvmPower::Monitor`, `Program::new_mvm_monitor`) refuses AP/GO fences and
+vice versa. Otherwise the listener stays receive-only. With the program
+installed the netdev binds the `narf_net` hook (cookies are unique across
+Gen2/Gen3 hosts; a static registry maps them to the netdev) and the pump
+drains up to 32 buffered frames per step onto the sniffer queue with the
+§3.112 `Injector` (rate format v2) and `iwl_tx_cmd_v9`.
+
+**Not covered.** As in §3.112 (TX status and antenna toggle, A-MSDU,
+retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
+firmware MCC flags of the primary only after start. Test (unexecuted):
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
+
+### 3.114 Monitor no-PSDU captures: RX_NO_DATA_NOTIF (mvm; implementation, validation pending)
+
+Linux: mvm/ops.c dispatches `RX_NO_DATA_NOTIF` (DATA_PATH_GROUP 0xf5) from
+the default RX queue to mvm/rxmq.c `iwl_mvm_rx_monitor_no_data`: the
+notification (`iwl_rx_no_data`, 40 octets; `_ver_3`, 48 octets, from
+notification version 3) is decoded as a TSF_OVERLOAD descriptor (PHY words
+d0/d1, on-air-rise GP2, chain energies and channel from `rssi`, band from
+channel > 14) through `iwl_mvm_rx_fill_status`, with `RX_FLAG_NO_PSDU` and
+`zero_length_psdu_type` SOUNDING (NDP), NOT_CAPTURED (unmatched HE-MU/TB)
+or VENDOR, `RX_FLAG_FAILED_PLCP_CRC` for any RX error, and the VHT/HE NSS
+from the RX vector's NSTS. mac80211 writes `IEEE80211_RADIOTAP_ZERO_LEN_PSDU`
+and RX_FLAGS `BADPLCP` and delivers the radiotap-only frame to monitors.
+
+**NARF.** `narf_wireless::monitor::RxStatus` gains `zero_length_psdu` and
+`failed_plcp`; `encode_rx` then requires an empty frame without FCS and
+writes the one-octet field (bit 26, after HE-MU) and BADPLCP. The mvm
+decoder (`monitor_rx.rs` `Capture::no_data`, version from the firmware's
+notification table) feeds the same fill as REPLY_RX_MPDU_CMD, and both the
+Gen2 (§3.111) and the API89 Gen3 listener pumps publish these captures from
+RX queue 0. Linux mld registers no RX_NO_DATA handler: the MLD decoder
+refuses it. Deviations: Linux decodes HE-MU d2..d4 from uninitialized stack
+words for a no-data PPDU; NARF uses zero (no MU-EXT RU/SIG-B data); EHT
+no-data notifications are dropped (no mvm EHT part is driven).
+
+**Not covered.** The debugfs HE sniffer AID filter
+(`HE_AIR_SNIFFER_CONFIG_CMD`, `iwl_mvm_add_rtap_sniffer_config`), mac80211's
+per-monitor chandef frequency filter and rate validation, MLD
+`PHY_AIR_SNIFFER_NOTIF`, and `iwlwifi.ko`. Tests (unexecuted):
+`wireless/monitor` `smoke_monitor_rx_zero_length_psdu`;
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_no_data_capture`.
+
+
+### 3.86 Station statistics and survey (B14)
+
+**Linux source.** mac80211 sta_info.c `sta_set_sinfo` (counters, signal,
+RX rate, `sta_estimate_expected_throughput` over airtime.c
+`ieee80211_rate_expected_tx_airtime`), status.c TX status accounting;
+mvm/mac80211.c `iwl_mvm_mac_sta_statistics`, `iwl_mvm_set_sta_rate`,
+`iwl_mvm_mac_get_survey`; mvm/rx.c `iwl_mvm_handle_rx_statistics_tlv`,
+`iwl_mvm_handle_rx_system_oper_stats`,
+`iwl_mvm_handle_rx_system_oper_part1_stats`; mld/stats.c
+`iwl_mld_mac80211_sta_statistics`, `iwl_mld_process_per_link_stats`,
+`iwl_mld_process_per_sta_stats`; mld/scan.c `iwl_mld_mac80211_get_survey`.
+Code: `station_stats.rs` (shared), `connection_stats.rs` (Gen3),
+`mvm_stats.rs` (Gen2), `runtime.rs` (TX status / radio counters),
+narf-wireless `rate::expected_throughput_kbps`.
+
+**GET_STATION.** Per association: RX bytes/packets, last signal and chain
+signals (`iwl_mvm_get_signal_strength`) for every MPDU whose transmitter
+is the AP, the last unicast data RX rate, TX bytes/packets per queued
+frame, TX retries (`failure_frame`) and failures (no SUCCESS/DIRECT_DONE)
+from TX_CMD responses since the station was added, connected and
+inactive time (last RX or ACK, compressed BA included), BEACON_LOSS 0
+(CONNECTION_MONITOR: mac80211 never counts one here). Op-mode fields:
+the TLC_MNG_UPDATE_NOTIF TX rate (station 0, FLAG_RATE; rate format v2
+converted to v3), the firmware average energy of station 0
+(SIGNAL_AVG), the beacon average signal and, mvm only, BEACON_RX
+(`num_beacons + accu_num_beacons`; the accumulation follows the CLEAR
+flag on v15 and mvm's sticky `statistics_clear` after the association's
+clear request on API89). Sources: Gen2 STATISTICS_NOTIFICATION TLV v15
+(480 octets) unless SYSTEM_STATISTICS_CMD exists; Gen3 the periodic
+STATISTICS_OPER_NOTIF (mvm v3 only, mld v3/v4). mld while EMLSR runs two
+links adds no driver fields; an MLD station gets no top-level RX rate or
+expected throughput (mac80211 `valid_links`). EXPECTED_THROUGHPUT is
+mac80211's estimate from the TX rate (no `get_expected_throughput` op).
+The worker publishes a snapshot after each receive batch; GET_STATION
+reads it for the current BSSID.
+
+**GET_SURVEY.** `supports_survey` on both op-modes. mvm with
+`IWL_UCODE_TLV_CAPA_RADIO_BEACON_STATS` reports the radio-wide record
+(no frequency): TIME_RX/TIME_TX, and on API77 (legacy statistics) also
+TIME and TIME_SCAN; API89 takes the PART1 v4 per-link sums (`accu` grows
+at the association's clear). mld reports nothing (its channel survey
+needs an AP ACS scan).
+
+**Not covered.** Values only refresh from periodic notifications (Linux
+requests statistics synchronously per query); before the first one the
+average/beacon fields are absent. EHT and 320 MHz rates (not in
+`RateInfo`); HE RU allocation beyond the 106-tone flag on RX; per-TID
+stats, BSS_PARAM, STA_FLAGS, RX_DROP_MISC, management-frame TX bytes;
+the ACS channel survey (CHANNEL_SURVEY_NOTIF) of AP scans (iwlwifi.ko:
+§3.170). Tests (unexecuted):
+`drivers/wireless/iwlwifi/stats` `smoke_iwl_station_rate_n_flags_to_rate_info`,
+`smoke_iwl_station_rx_tx_accounting`,
+`smoke_iwl_station_statistics_notifications`,
+`smoke_iwl_station_published_record`; `wireless/rate`
+`smoke_rate_expected_throughput_mac80211_airtime`; the extended
+`smoke_nl80211_ext_power_reg_interface_station`.
+
+### 3.87 Scan features (B15)
+
+**Linux source.** mvm/mac80211.c `iwl_mvm_mac_setup_register` and mld/mac80211.c
+(wiphy features and scan ext features), mvm/scan.c
+`iwl_mvm_build_scan_probe`, `iwl_mvm_max_scan_ie_fw_cmd_room`,
+`iwl_mvm_scan_umac_flags_v2`; mld/scan.c `iwl_mld_scan_build_probe_req`,
+`iwl_mld_scan_max_template_size`, `iwl_mld_scan_get_cmd_gen_flags`; mac80211
+main.c `scan_ies_len`, util.c `ieee80211_put_preq_ies` (MIN_CONTENT). Code:
+`scan_features.rs`, `device.rs` (`scan_with_flags`), `six_ghz_scan.rs`
+(`Active::min_content`), `mvm_device.rs`, `module/netdev.rs`; narf-wireless
+`ScanFeatures`, `ScanFlags`, `scan_features()`.
+
+**Advertised.** Both op-modes: `NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR`
+(SCHED_SCAN_RANDOM_MAC was already set by the scheduled owners),
+`LOW_PRIORITY_SCAN` and `SCAN_MIN_PREQ_CONTENT`; ACCEPT_BCAST_PROBE_RESP,
+FILS_MAX_CHANNEL_TIME and OCE_PROBE_REQ_HIGH_TX_RATE on mld always and on
+AX210 mvm with `IWL_UCODE_TLV_API_OCE` (33); OCE_PROBE_REQ_DEFERRAL_SUPPRESSION
+on mvm only before SCAN_REQ_UMAC v15. `max_scan_ie_len` is the driver template
+room (mvm 512 - 35, - 3 with `CAPA_DS_PARAM_SET_IE_SUPPORT`; mld 474) less
+mac80211's own IEs (19 + HT 28 + VHT 14 + HE 57, + 5 with a 6 GHz band, + 55
+with EHT). `max_scan_ssids` stays 20 (PROBE_OPTION_MAX). SET_SCAN_DWELL stays
+unadvertised (Linux iwlwifi does not set it).
+
+**Behaviour (Gen3).** A RANDOM_ADDR request randomizes the probe source with
+the request's address/mask (`get_random_mask_addr`) in the 2.4/5 GHz and 6 GHz
+templates. The caller's probe elements follow the band segments in the common
+segment of the 2.4/5 GHz template (the 6 GHz template already did); elements
+the driver generates (SSID, rates, DS, HT/VHT, HE/EHT) are refused and an
+overflowing template is -EINVAL. MIN_PREQ_CONTENT leaves only the rates in the
+band segments. ACCEPT_BCAST_PROBE_RESP / OCE_PROBE_REQ_HIGH_TX_RATE /
+FILS_MAX_CHANNEL_TIME set `IWL_UMAC_SCAN_GEN_FLAGS_V2_OCE`. LOW_PRIORITY and
+DEFERRAL_SUPPRESSION change nothing in the v2 command, as in Linux (mac80211
+uses low priority only for software scans). iwlwifi.ko now places the KABI's
+probe elements in the 2.4/5 GHz template too.
+
+**Behaviour (Gen2).** The AX200/AX201 owner scans passively (no SSIDs are
+admitted), so a random source and caller elements are accepted and have no
+probe to change; the OCE ext features stay unadvertised.
+
+**Not covered.** SCAN_START_TIME / BSS_PARENT_TSF (no scan start TSF or parent
+TSF in narf-wireless scan results); the low-latency scan type
+(`iwl_mvm_get_scan_type`, mld scan type): NARF refuses triggered scans while
+associated, so every scan is the unassociated type; ND_RANDOM_MAC_ADDR (no
+net-detect); the WFA TPC and DS parameter elements Linux adds to legacy
+templates; scheduled-scan probe elements and flags; the P2P device's scans;
+iwlwifi.ko random MAC / flags (not in the WIFI v2 KABI) and its 512
+`MAX_SCAN_IE_LEN`. Tests (unexecuted): `drivers/wireless/iwlwifi/scan`
+`smoke_iwl_scan_random_source_and_ie_room`,
+`smoke_iwl_scan_common_probe_elements`; extended `wireless/nl80211`
+`smoke_nl80211_frag_threshold_sched_scan_and_random_sn`.
+
+### 3.88 RTS threshold and the remaining wiphy settings (B16)
+
+**Linux source.** mvm/mac80211.c `iwl_mvm_mac_set_rts_threshold` (stores
+`mvm->rts_threshold`, consumed only by the pre-22000 `iwl_mvm_set_tx_cmd`
+TX_CMD_FLG_PROT_REQUIRE), mld/mac80211.c `iwl_mld_mac80211_set_rts_threshold`
+(returns 0); `iwl_mvm_op_{get,set}_antenna`, `iwl_mld_{get,set}_antenna`;
+mac80211 cfg.c `ieee80211_set_wiphy_params`, `ieee80211_set_antenna`,
+`ieee80211_set_bitrate_mask`.
+
+**Implemented.** SET_WIPHY RTS_THRESHOLD is accepted and retained on Gen2 and
+Gen3 (`rts_threshold()` starts at `u32::MAX`, cfg80211's off); it has no
+firmware effect on the claimed families, as in Linux.
+
+**Linux parity without code.** TX bitrate mask: neither op-mode has
+`set_bitrate_mask` and both set HAS_RATE_CONTROL, so mac80211 returns
+-EOPNOTSUPP (NARF does not list the command). ACK signal: iwlwifi never sets
+`NL80211_EXT_FEATURE_ACK_SIGNAL_SUPPORT`.
+
+**Not covered.** Fragmentation threshold (mac80211 fragments in software for
+these drivers; NARF has no TX fragmentation, so SET_WIPHY FRAG_THRESHOLD stays
+-EOPNOTSUPP: a stack gap, not a driver one); antennas (Linux
+`iwl_mvm_op_set_antenna` for 22000/AX210 and `iwl_mld_set_antenna` store the
+masks while mac80211 is stopped, re-derive the NVM band capabilities through
+`iwl_reinit_cab` and apply them at the next start, whose `iwl_send_tx_ant_cfg`
+and PHY configuration use `iwl_mvm_get_valid_tx_ant`; NARF boots the firmware
+once at registration, sends TX_ANT_CONFIGURATION then and fixes chains and PHY
+capabilities in the device, so neither `antenna_info` nor `set_antenna` is
+reported); TX power insertion (mvm advertises
+`NL80211_FEATURE_TX_POWER_INSERTION` with
+`IWL_UCODE_TLV_CAPA_TXPOWER_INSERTION_SUPPORT`, mld always; it needs station
+mgmt-frame TX with TX_CMD_FLG_WRITE_TX_POWER for TPC action frames, which NARF
+lacks); the user TX power level on the AP/GO link power (§3.85 gap: the AP/GO
+power owners' qualified REDUCE_TX_POWER/SET_LINK receipts do not take it). Test (unexecuted):
+`drivers/wireless/iwlwifi/rts` `smoke_iwl_device_rts_threshold_retained`.
+
+### 3.120 Gen2 GTK rekey offload in D3 (B25)
+
+**Linux source.** `mvm/d3.c::{iwl_mvm_set_rekey_data,
+iwl_mvm_wowlan_config_key_params, iwl_mvm_wowlan_gtk_type_iter,
+iwl_mvm_setup_connection_keep, iwl_mvm_gtk_rekey,
+iwl_mvm_d3_igtk_bigtk_rekey_add, iwl_mvm_convert_igtk,
+iwl_mvm_report_wakeup_reasons}`, `mvm/mac80211.c::iwl_mvm_mac_setup_register`
+(`WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`, `WIPHY_WOWLAN_SUPPORTS_GTK_REKEY |
+GTK_REKEY_FAILURE`), mac80211 `key.c::ieee80211_gtk_rekey_add`, nl80211
+`nl80211_set_rekey_data`. Code: `mvm_d3.rs` (wire), `mvm_d3_keys.rs`
+(RSNA handoff/adoption), `mvm_wowlan.rs`, `mvm_device.rs`; shared
+`narf_wireless::GtkRekeyMaterial`, `supports_ext_kek_kck`,
+`set_gtk_rekey_material`.
+
+**Gating and advertisement.** `D3Api::rekey` requires LONG_GROUP
+`WOWLAN_KEK_KCK_MATERIAL` version 4 (every installed API77 image; v2/v3 are
+not implemented). With it the Gen2 device advertises
+`supports_gtk_rekey_offload` (`SET_REKEY_OFFLOAD`), `supports_ext_kek_kck`
+(Linux: version >= 3; nl80211 then admits a 32-octet KEK / 24-octet KCK),
+and WoWLAN `gtk_rekey` + `gtk_rekey_failure`.
+
+**Suspend.** After `WOWLAN_TSC_RSC_PARAM` and before `WOWLAN_CONFIGURATION`
+(Linux order) the owner sends `iwl_wowlan_kek_kck_material_cmd_v4`
+(96 octets: sta_id, KCK/KEK in 32-octet fields with their lengths, replay
+counter LE64, AKM suite type, `STA_KEY_FLG_*` GTK and IGTK ciphers, no
+BIGTK) when material exists (`rekey_data.valid`): the in-driver
+supplicant's own PTK KCK/KEK and last accepted replay counter (what
+wpa_supplicant hands to `SET_REKEY_OFFLOAD`), or for an external
+supplicant the `set_gtk_rekey_material` data, used only for the BSS it was
+set on. An open BSS sends none. `gtk_rekey_failure` sets
+`IWL_WOWLAN_WAKEUP_GTK_REKEY_FAIL`.
+
+**Resume.** `WOWLAN_INFO` v1 GTKs and `igtk[0]` are parsed
+(`iwl_mvm_convert_gtk_v3`/`convert_igtk`, IPN from its LE six octets). When
+KEK/KCK was handed and firmware reports rekeys, the kept connection adopts
+each reported key exactly as `ieee80211_gtk_rekey_add`: cipher and length
+from the key at that index (else any GTK; for an IGTK the other index),
+identical material skipped (-EALREADY), the GTK's host RX floors from
+firmware's per-TID counters for that index, the IGTK into host BIP at its
+IPN. No key command is sent (firmware holds the keys; `iwl_mvm_mac_set_key`
+returns early in D3). The replaced key's ledger entry stays unretired; new
+material already in the retired-key ledger, a missing previous key or
+missing counters fail closed into the §3.29 restart. The in-driver
+session's replay counter rises to firmware's and
+`notify_gtk_rekey` (`cfg80211_gtk_rekey_notify`) reports it. A rekey report
+without handed material restarts. A GTK-failure wake reports
+`disconnect` + `gtk_rekey_failure` and, as in Linux, keeps the association.
+
+**Not covered.** BIGTK (no beacon protection on Gen2), TKIP
+(`WOWLAN_TKIP_PARAM`), KCK_32 (`WIPHY_FLAG_SUPPORTS_EXT_KCK_32` is not set by
+Linux either), the EAP-identity/4-way/RF-kill triggers (no shared-contract
+fields), iwlwifi.ko (no D3, B29). Tests (unexecuted):
+`smoke_mvm_d3_kek_kck_v4_and_reported_igtk_layouts`,
+`smoke_mvm_gen2_wowlan_rekey_offload_hands_ptk_and_adopts_firmware_gtk`,
+`smoke_mvm_gen2_wowlan_rekey_report_fails_closed_without_offload_or_on_reuse`,
+the updated `smoke_mvm_d3_*` admission/limits/info tests, and in
+narf-wireless `smoke_nl80211_gtk_rekey_offload` (extended lengths).
+
+### 3.115 IBSS / ad-hoc (B2; Gen3 MLD-API owners, implementation, validation pending)
+
+Linux: mld/iface.c (`FW_MAC_TYPE_IBSS`, `iwl_mld_fill_mac_cmd_ibss`),
+mld/link.c (`ibss_bssid_addr`), mld/ap.c (`iwl_mld_start_ap_ibss`),
+mld/sta.c (broadcast station at the BSSID, multicast station),
+mld/tx.c (`iwl_mld_get_tx_queue_id` for ADHOC), mld/notif.c and
+mvm/mac-ctxt.c (`ibss_manager` from BEACON_NOTIFICATION v5/v6,
+`tx_last_beacon`), mvm/mld-mac.c (`iwl_mvm_mld_mac_ctxt_cmd_ibss`);
+mac80211 ibss.c through `narf_wireless::ibss`.
+
+The Sc/Bz MLD and API89 netdev (`ibss_device.rs`) advertises ADHOC when
+the retained AP command consumers are present (`ap_session::supported`).
+ADHOC is an alternative role switched while down, like AP and monitor;
+it never runs beside another role. JOIN_IBSS selects a matching IBSS from
+the scan cache, else creates one (random locally administered BSSID, or
+the fixed BSSID). The owner (`ibss_session.rs`) installs the AP-class
+emission program (signed host policy plus firmware MCC ACTIVE/non-radar),
+replaces the default station MAC/LINK and adds MAC_CONFIG type IBSS with
+the GRP|BEACON|PROBE_REQ filter, LINK_CONFIG with the IBSS BSSID, the BSS
+basic rates, long slot on 2.4 GHz and non-QoS default EDCA (AIFSN 2). Then
+come PHY, link activation, TX power, a BEACON_TEMPLATE built by
+`ibss::build_presp` (no TIM), the multicast station and the broadcast
+station at the BSSID, each with a queue and a firmware receipt. RX accepts
+DATA with no DS bits for our BSSID (or broadcast) and own/group DA, and
+delivers it as Ethernet. A frame or beacon from an unknown member queues a
+peer (`ieee80211_ibss_rx_no_sta`): STA_CONFIG PEER (AID 0), four AC queues
+and TLC. Peers expire after 60 s of silence with a DEAUTH (reason 3), and
+leave on a received DEAUTH. Probe Requests are answered only as beacon
+sender (BEACON_NOTIFICATION `ibss_mgr_status`; v6 on MLD or with
+`IWL_UCODE_TLV_API_SHORT_BEACON_NOTIF`, else v5). Open-system AUTH seq 1
+gets seq 2. A beacon of another BSSID with our SSID and a TSF later than
+the local descriptor TSF (`tsf_on_air_rise`, rate_n_flags v2/v3) is merged
+into by a transport restart and rejoin. TX: unicast to a peer on its AC
+queue (QoS for WMM peers), group frames on the multicast queue at the
+lowest basic rate, unknown unicast on the broadcast queue. Leave, DOWN,
+source/policy loss and firmware failure use the ordinary transport stop.
+GET_STATION lists peers; NEW/DEL_STATION events follow peer add/remove.
+
+Not covered: IBSS_RSN (privacy/control port refused), static WEP,
+HT/VHT IBSS (`NL80211_FEATURE_HT_IBSS`/`VHT_IBSS` unadvertised), merge
+scans off the joined channel, IBSS CSA/DFS, more than 8 peers, and
+`iwlwifi.ko` (built-in only, like AP). Gen2/API77 is §3.151. Tests (unexecuted):
+`drivers/wireless/iwlwifi/ibss` layouts, `wireless/ibss` protocol and
+JOIN_IBSS contract.
+
+### 3.116 PTP hardware clock over GP2 (B18, part; Gen2 and Gen3; implementation, validation pending)
+
+Linux: mld/ptp.c and mvm/ptp.c (`iwl_*_ptp_init`, `_gettime`, `_adjtime`,
+`_adjfine`, `_get_adj_time`, `_update_new_read`, the hourly wrap work), and
+`iwl_base_params.gp2_reg_addr` (cfg/22000.c 0xa02c68; ax210/bz/sc 0xd02c68).
+
+Every published Gen2 (AX200/AX201) and Gen3 (AX210/AX211/AX411, Bz, Sc)
+netdev registers one `narf_time::phc` clock ("iwlwifi-PTP"), as Linux does
+unconditionally at op-mode start. `read_ns` reads GP2 through
+`iwl_read_prph`: the family's MAC access request (Bz-family
+BZ_MAC_ACCESS_REQ/MAC_STATUS, otherwise MAC_ACCESS_REQ with
+MAC_CLOCK_READY and !GOING_TO_SLEEP), a bounded wake poll, the 20-bit
+(22000) or 24-bit (AX210+) PRPH address mask, and release of only the
+driver's own request. A 0x5a5a5a5a read is refused. The µs value goes
+through Linux's arithmetic: a backwards step under 5 ms is a stale read,
+otherwise a wrap of 2^32 µs. `adjtime` accumulates a delta. `adjfine`
+folds the delta, the wraps and the old rate into a new scale origin and
+sets `scaled_freq = 65536 * 10^6 + scaled_ppm`. `settime` is EOPNOTSUPP;
+`max_adj` is 0x7fffffff. A task samples GP2 hourly so a wrap is never
+missed.
+
+A read needs the native State owner. When State is busy, the transport is
+stopped, the device is suspended or in D3, or firmware has failed, gettime
+returns EIO and adjfine returns EBUSY.
+
+Not covered: `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD; NARF's
+`HardwareClock` has no cross-timestamp hook). `set_hw_timestamp` and the
+TM/FTM hardware frame timestamps are §3.154. The module (`iwlwifi.ko`)
+registers no clock. Tests (unexecuted):
+`drivers/wireless/iwlwifi/ptp`.
+
+### 3.117 MU-MIMO air sniffer (B1; Gen2 and Gen3 monitor, implementation, validation pending)
+
+Linux: mvm/mac80211.c and mld/mac80211.c set
+`NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`. mvm does so for every
+`vht_mu_mimo_supported` RF, which in 7.3 includes hr (AX200/AX201) and gf
+(AX210/AX211/AX411); mld does so unconditionally (Bz/Sc). On
+BSS_CHANGED_MU_GROUPS for a monitor vif the drivers send
+UPDATE_MU_GROUPS_CMD (DATA_PATH_GROUP 0x1, `iwl_mu_group_mgmt_cmd`, VER_1:
+reserved, membership_status[2], user_position[4]) via
+`iwl_mvm_update_mu_groups` / `iwl_mld_update_mu_groups`. mac80211's rules
+come from cfg.c `ieee80211_set_mu_mimo_follow`, rx.c
+`ieee80211_handle_mu_mimo_mon` and vht.c `ieee80211_process_mu_groups`.
+
+Every monitor-capable netdev advertises the ext feature. SET_INTERFACE
+MU_MIMO_GROUP_DATA programs explicit groups and clears following; a group
+set with empty membership leaves the vif no longer the MU-MIMO owner.
+MU_MIMO_FOLLOW_MAC_ADDR clears membership until a VHT Group ID Management
+action frame (category 21, action 1) to that address is captured, then
+adopts its membership/position (`monitor_mu.rs`). A changed owned set is
+sent on the ordered control slot while the listener runs, and again for
+each new listener. Validation is `nl80211_parse_mon_options`: exact
+24/6-octet lengths, MONITOR type, ext feature, and reserved bits (byte 0
+bit 0, byte 23 bit 7).
+
+Not covered: MU-MIMO group notifications from firmware in station mode
+(`iwl_mvm_mu_mimo_grp_notif`; NARF advertises no VHT MU beamformee, B32).
+Tests (unexecuted): `drivers/wireless/iwlwifi/monitor`
+smoke_iwl_monitor_mu_groups_configure / _follow_frame; `wireless/nl80211`
+monitor control case extended.
+
+### 3.121 Gen2 ARP and IPv6 NS offload in D3 (B25)
+
+**Linux source.** `mvm/offloading.c::iwl_mvm_send_proto_offload`
+(`disable_offloading = false`, `offload_ns = true` from
+`iwl_mvm_wowlan_config`), `mvm/d3.c::iwl_mvm_ipv6_addr_change`, mac80211
+`main.c::ieee80211_ifa_changed` (`vif->cfg.arp_addr_list`),
+`addrconf_addr_solict_mult`, `fw/api/d3.h` (`iwl_proto_offload_cmd_v4`,
+`enum iwl_proto_offloads`). Code: `mvm_d3.rs` (`HostAddresses`,
+`proto_offload_v4`), `mvm_wowlan.rs`, `mvm_device.rs::system_suspend`.
+
+**Addresses.** At WoWLAN suspend the Gen2 interface snapshots its
+narf_net addresses, as mac80211's notifiers would have recorded them: the
+primary IPv4 address (the interface record, else the first `ifaddr`
+entry; `arp_addr_list[0]`) and up to 12 IPv6 addresses from the IPv6
+registry, each with its tentative state (`Tentative`, and DAD-failed
+`Invalid`, as Linux keeps `IFA_F_TENTATIVE` on a DAD failure).
+
+**Command.** PROT_OFFLOAD_CONFIG_CMD v4 (the NEW_NSOFFL_LARGE layout §3.80
+already admits, 428 octets): with an IPv4 address `ARP | IPV4_VALID`, the
+host address big-endian and the station MAC as ARP MAC; per non-tentative
+IPv6 address a target slot (address, NS configuration index) and up to four
+NS configurations keyed by solicited-node multicast address
+(ff02::1:ffXX:XXXX) with the station MAC as target MAC, addresses sharing a
+group sharing one configuration; `IPV6_VALID | NS` when any address is not
+tentative; `num_valid_ipv6_addrs` counts the filled slots. As in Linux a
+skipped tentative address keeps its slot index, and filling stops at the
+fourth distinct solicited-node group. BTM stays as §3.80.
+
+**Not covered.** The source IPv6 address of an NS configuration stays zero
+(Linux does not set it); there is no awake-time offload (Linux sends the
+command only in D3); iwlwifi.ko (B29). Tests (unexecuted):
+`smoke_mvm_d3_proto_offload_v4_arp_and_ns_layout`,
+`smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses`, and the
+updated `smoke_mvm_d3_rsc_offload_and_d3_config_layouts`.
+
+### 3.122 Gen2 WoWLAN net-detect (B25)
+
+**Linux source.** `mvm/d3.c::{__iwl_mvm_suspend, iwl_mvm_netdetect_config,
+iwl_mvm_nd_match_info_handler, iwl_mvm_query_netdetect_reasons,
+iwl_mvm_query_num_match_chans, iwl_mvm_query_set_freqs, __iwl_mvm_resume}`,
+`mvm/mac80211.c::iwl_mvm_mac_setup_register` (`WIPHY_WOWLAN_NET_DETECT`,
+`max_nd_match_sets = iwl_umac_scan_get_max_profiles`,
+`NL80211_FEATURE_ND_RANDOM_MAC_ADDR`), `mvm/scan.c` (NETDETECT uses the
+scheduled-scan command with the same flags), `fw/api/scan.h`
+(`iwl_scan_offload_match_info`, `iwl_scan_offload_profile_match` v2). Code:
+`mvm_net_detect.rs` (owner), `mvm_d3_device.rs` (interface glue),
+`mvm_d3.rs` (`parse_match_info`, `report_net_detect`), `mvm_wowlan.rs`.
+
+**Advertisement.** With the §3.80 D3 surface the Gen2 interface advertises
+net-detect with `D3Api::nd_profiles` match sets (8 with
+SCAN_OFFLOAD_UPDATE_PROFILES v3, else Linux's 11) and the ND random-address
+feature; `wowlan_net_detect_limits` returns the wiphy's scheduled-scan
+limits (20 SSIDs, 256-octet IEs, two plans, 65535 s / 254 iterations, NVM
+frequencies; cfg80211 parses `nd_config` with them) with that match count.
+
+**Suspend.** `system_suspend` with a retained configuration and no AP
+station: with `nd_config`, the station leaves any BSS state, a running
+scheduled scan is stopped (`iwl_mvm_scan_stop(SCHED)`), and the retained
+Work runs the §3.55 scheduled-scan owner with the request (channels from
+its frequencies, else every NVM channel the host policy permits; probes
+under the same qualification), then D3_CONFIG_CMD and the 22000 D3
+transport. No WOWLAN_CONFIGURATION, patterns or offload command is sent
+(Linux sends none for net-detect). Without `nd_config` the ordinary
+suspend runs (`__iwl_mvm_suspend` returns 1).
+
+**Resume.** D0I3_END, WOWLAN_INFO, D3_END as §3.80; an
+OFFLOAD_MATCH_INFO_NOTIF (SCAN_GROUP 0xfc) received by then gives the
+results (notification-based, WOWLAN_INFO v1). Unless a reset is required
+the scan is stopped (`iwl_mvm_scan_stop(NETDETECT)`); success leaves the
+idle station Configured without a restart, anything else runs the §3.29
+restart. The report follows `iwl_mvm_query_netdetect_reasons`: a firmware
+reason reports only itself (RF-kill release); no reason and no valid match
+is a non-wireless wake; otherwise each matched profile `i` reports match
+set `n - i - 1` (the request inverted the SSID order) with the
+frequencies its channel bits select from the scan's channel list (none
+when the bits outnumber the channels). The report is `WakeReport::
+net_detect` (no shared `cfg80211_wowlan_nd_info` event exists).
+
+**Not covered.** Query-based results (`SCAN_OFFLOAD_PROFILES_QUERY_CMD`,
+only without WOWLAN_INFO notifications), 6 GHz, iwlwifi.ko (B29). Tests
+(unexecuted): `smoke_mvm_d3_net_detect_config_match_info_and_report`,
+`smoke_mvm_gen2_wowlan_net_detect_runs_scheduled_scan_in_d3_and_reports_match`,
+and the updated `smoke_mvm_d3_*` admission/limits tests.
+
+### 3.123 Gen2 WoWLAN device wakeup / PME (B25)
+
+**Linux source.** `mvm/d3.c::iwl_mvm_set_wakeup` (`.set_wakeup`, mld the
+same in `mld/mac80211.c`), cfg80211 `nl80211_set_wowlan` (`rdev_set_wakeup`
+when the configuration turns on or off), `drivers/base/power/wakeup.c`
+and the PCI PM layer (`pci_prepare_to_sleep` -> `pci_enable_wake` from
+`device_may_wakeup`). Code: `mvm_device.rs::set_wowlan`,
+`runtime.rs::Authority::set_wakeup`.
+
+**Behaviour.** A SET_WOWLAN that enables or clears the retained
+configuration calls `narf_bus::wakeup::device_set_wakeup_enable` on the
+function's current PCI authority, ignoring the result as Linux does
+(-EINVAL without the PM capability's wake support). The PCI core then arms
+PME for the D3 the WoWLAN suspend enters; the driver itself writes no PM
+register.
+
+**Deliberate difference.** Linux registers `wiphy->wowlan` only when
+`device_can_wakeup(trans->dev)`; NARF keeps the §3.80 firmware/transport
+gate alone, so a function without PM wake capability still advertises
+WoWLAN (the wake is then not armed by the PCI layer). Linux's
+`iwl_pcie_set_pwr` VAUX selection for D3cold PME is not ported. Test
+(unexecuted): `smoke_mvm_gen2_wowlan_set_wakeup_follows_configuration`.
+
+
+### 3.124 Gen3 WoWLAN D3 transport: Sx doorbell handshake (B26)
+
+**Linux source.** `pcie/gen1_2/trans.c::{iwl_trans_pcie_d3_suspend,
+iwl_trans_pcie_d3_resume, iwl_pcie_d3_handshake,
+iwl_pcie_d3_complete_suspend, iwl_pcie_gen1_2_activate_nic,
+iwl_pcie_conf_msix_hw}`, `pcie/gen1_2/rx.c::iwl_pcie_irq_msix_handler`
+(Sx branch), `iwl-prph.h`/`iwl-csr.h`. Code: `runtime_d3.rs`.
+
+**Behaviour.** `Hardware::d3_suspend`/`d3_resume` (now async) serve the
+22000 path of §3.80 unchanged and add AX210 and Bz/Sc
+(`gen3_d3_transport`). Suspend sets `CSR_HW_IF_CONFIG_REG_PERSISTENCE`, runs
+the Sx handshake, then masks interrupts and clears MAC_ACCESS_REQ/INIT_DONE
+(Bz: BZ_MAC_ACCESS_REQ bit 21 and MAC_INIT bit 6). Resume sets the access
+request, activates the NIC (INIT_DONE then MAC_CLOCK_READY; Bz:
+BZ_MAC_ACCESS_REQ|MAC_INIT then MAC_STATUS, 25 ms), rewrites
+`UREG_CHICK_MSIX_ENABLE` and the MSI-X cause tables, fails on
+`CSR_RESET_REG_FLAG_NEVO_RESET`, and ends with the resume handshake. The
+handshake writes `UREG_DOORBELL_TO_ISR6` (UMAC offset 0x300000, SUSPEND bit
+18 / RESUME bit 19) on AX210 or `CSR_IPC_SLEEP_CONTROL` (3 / 0) on Bz and
+later, then waits up to 2 s for `MSIX_HW_INT_CAUSES_REG_WAKEUP` with
+`prph_info->sleep_notif` 0xD3 or 0xD0 (either completes, as in Linux); a
+firmware-error cause is `IWL_SX_ERROR`, a missing answer a timeout, and both
+fail the transport. RX keeps draining during the wait and RF-kill causes
+are still reported. `iwl_pcie_set_pwr` is a no-op without APMG on these
+families.
+
+**Deliberate difference.** Linux releases `CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ`
+at the end of resume because its runtime takes MAC access on demand; this
+transport holds the request while it runs (`Hardware::start`), so AX210+
+keeps it after resume (22000 keeps the Linux release of §3.80).
+
+**Not covered.** `reset == true` (non-unified images) and the MSI (non-MSI-X)
+ICT path. No family advertises WoWLAN from this section alone (§3.125).
+Tests (unexecuted): `smoke_iwl_d3_ax210_doorbell_suspend_and_resume`,
+`smoke_iwl_d3_bz_sleep_control_suspend_and_resume`,
+`smoke_iwl_d3_handshake_errors_fail_the_transport`
+(`drivers/wireless/iwlwifi/d3`).
+
+### 3.130 CSME/AMT link sharing: MEI host stack (B24)
+
+Linux `drivers/misc/mei/` (hw-me.c, hbm.c, client.c, bus.c, init.c). The
+HECI driver predates this work (`narf-drivers-platform` `mei.rs`: link
+reset, HBM 2.2, enumeration, connect, flow control, framed send/receive,
+GSC proxy and HDCP clients). Added for iwlmei: the capability message
+between start and enumeration from HBM 2.2 on (client DMA requested; VT and
+GSC headers are never requested because NARF refuses extended headers),
+`MEI_HBM_CLIENT_DMA_MAP/UNMAP` on a linked, unconnected host client
+(`cl_link` / `cl_dma_map` / `cl_connect_linked` / `cl_dma_unmap`, with
+`mei_cldev_disable` keeping a mapped client linked),
+`mei_cldev_recv_nonblock`, an MSI vector whose handler acknowledges `H_IS`
+and wakes async waiters (`wait_event`; without MSI the Linux polling
+cadence 100..500 ms), and an MEI client bus (`mei_bus.rs`: drivers bind
+by UUID, removed before suspend, re-probed after resume). New IDs: CMP-V
+`a3ba` (PCH12) and NVL-H `d370` (PCH15). x86_64 only (`cfg(target_arch)`
+on the module, as before).
+
+- **Not covered.** Nova Lake S `6e68` (needs `MEI_ME_PCH22_IOE_CFG`'s
+  quirk). The display 9-11 PCHs (Ice Lake `34e0`, Jasper Lake `4de0`, ...)
+  stay claimed only under `narf.intel.hdcp=1`, so AX201-on-Ice-Lake CSME
+  sharing needs that option. Synchronous client waits still poll; the
+  GSC proxy and HDCP clients keep their direct bind calls. Suspend removes
+  the client drivers with the link still enabled (Linux marks it powering
+  down first). D0i3 is not used.
+
+### 3.131 CSME/AMT link sharing: the iwlmei SAP client (B24)
+
+Linux `iwlwifi/mei/` (main.c, net.c, sap.h, iwl-mei.h), as the new crate
+`narf-drivers-wireless-iwlmei` (its own spec). The MEI WLAN client
+(`13280904-7792-4fcb-a1aa-5e70cbb1e865`) maps the shared area with buffer
+id 1 (SAP v4 size first, then v3, three tries 100 ms apart), connects,
+sends `SAP_ME_MSG_START`; `START_OK` of the exact size and version brings
+SAP up. All `main.c` CSME notifications and host messages, the
+CHECK_SHARED_AREA throttle (100 ms), the 60 s ownership retake, PLDR
+request/ack/end, NVM, the `net.c` RX filters (Ethernet, ARP, IPv4
+TCP/UDP flex, ICMP, ICMPv6-in-IPv4; IPv6 passes as in Linux) and the
+DHCP TX copy (`SAP_MSG_CB_DATA_PACKET`, filter bit 30) are ported. One
+task per bind receives (`iwl_mei_rx`) and runs the delayed work; it wakes
+on the HECI interrupt or on work the RX filter queued.
+
+- **Not covered.** debugfs; tracepoints. Linux's `compare_ether_header`
+  in the multicast Ethernet filter compares 14 bytes and is kept as is.
+
+### 3.132 CSME/AMT link sharing: iwlwifi hooks (B24, Gen2 and AX210)
+
+Linux mvm's `iwl_mvm_mei_*` call sites, in `iwlwifi/mei.rs` (built-in
+only). mvm families only: every transport hook is skipped for the Bz
+completion format (Linux mld has no iwlmei). One device registers
+(`iwl_mei_register` before its first start; `mvm->mei_registered`).
+
+- **Start / stop.** `Hardware::start` asks for ownership first
+  (`iwl_mvm_mei_get_ownership`, 500 ms; a refusal fails the start, as
+  `iwl_mvm_mac_start` does), then reports the device up with its MAC
+  (`iwl_mei_set_nic_info`, `iwl_mvm_mei_device_state(true)`, radio state);
+  `Hardware::fail` (every stop and suspend) reports it down, which confirms
+  a pending CSME takeover.
+- **Prepare card.** Gen2's WAKE_ME loop and AX210's NIC_READY wait fail
+  with "owned by CSME" while SAP is connected (`trans->csme_own`).
+- **RF-kill.** CSME's "not owner" block (`iwl_mvm_mei_rfkill`, also on
+  `nic_stolen`) is ORed into the wiphy hard block; switch changes go to
+  CSME (`iwl_mvm_mei_set_sw_rfkill_state`, software state reported clear).
+- **Netdev and data.** Station netdev registration sets CSME's netdev
+  (frames CSME sends enter the station TX path); each received Ethernet
+  frame passes `iwl_mei_rx_handler` before the stack (Consumed frames are
+  dropped); each transmitted frame is offered to the DHCP copy.
+- **Association.** Carrier up after association or roam (Gen3) and port
+  admission (Gen2) send `HOST_LINK_UP` with SSID, BSSID, channel, pairwise
+  cipher and AKM mapped as `iwl_mvm_mei_host_associated` maps them (no
+  message for unsupported suites or an external supplicant); carrier
+  loss / port retirement sends `HOST_LINK_DOWN`.
+- **Regulatory.** AX210 MCC_UPDATE results go to CSME
+  (`iwl_mei_set_country_code`); an enabled BIOS SAR profile's first ten
+  per-chain values go with `iwl_mei_set_power_limit` (mvm layout).
+- **Not covered.** Booting while CSME owns the NIC: §3.183 (deferred
+  start; registration from CSME's NVM is not done). The
+  CSME-limited scan (`iwl_mvm_mei_limited_scan`, scan-result filter), the
+  roaming-forbidden vendor event and `get_csme_conn_info` vendor command
+  (NARF has no vendor commands), product reset / PLDR (NARF has no
+  product-reset path, so `iwl_mei_pldr_req` / `alive_notif` are unused),
+  Gen2 MCC (the Gen2 station queries `ZZ` only), user SW RF-kill to CSME,
+  and the loadable `iwlwifi.ko` (no iwlmei, Linux `!CONFIG_IWLMEI`).
+  Untested on hardware with AMT.
+
+### 3.89 TKIP and WEP through the external supplicant (B6)
+
+**Linux source.** mvm/mac80211.c `__iwl_mvm_mac_set_key` (station TKIP:
+`PUT_MIC_SPACE` on gen2; station WEP in firmware), mvm/sta.c
+`iwl_mvm_set_sta_key`/`iwl_mvm_send_sta_key` (ADD_STA_KEY TKIP and WEP,
+WEP installed as multicast and unicast at one offset), mvm/mld-key.c
+`iwl_mvm_mld_send_key`/`iwl_mvm_get_sec_flags` (AX210 SEC_KEY_CMD),
+mld/mac80211.c `iwl_mld_set_key_add` (Bz/Sc: TKIP in firmware, WEP
+-EOPNOTSUPP so mac80211 runs it), mld/key.c `iwl_mld_add_key_to_fw`,
+mvm/rxmq.c `iwl_mvm_rx_crypto`, mld/rx.c `iwl_mld_rx_crypto`; mac80211
+mlme.c `ieee80211_mgd_assoc` (legacy connection for TKIP/WEP), tkip.c
+`ieee80211_tkip_decrypt_data`, wpa.c `ieee80211_tx_h_michael_mic_add` /
+`ieee80211_rx_h_michael_mic_verify`, wep.c, cfg.c
+`ieee80211_config_default_key`. Code: `frame_api_legacy.rs`,
+`external_sme.rs`, `connection_external.rs` (Gen3), `mvm_external.rs` and
+`mvm_security.rs` (Gen2), `sc_security.rs`.
+
+**Advertised.** With the external-supplicant path (§3.82: Gen3; Gen2 with
+the `wpa2` key contract) the wiphy lists WEP-40, WEP-104 and TKIP ahead of
+CCMP in Linux order. The in-driver PSK/SAE owner still never negotiates
+them. iwlwifi.ko lists them the same way since §3.170.
+
+**Association.** The supplicant's RSNE may name TKIP (pairwise and/or
+group); a WPA vendor element (WPA1) or Privacy alone (WEP) also make an
+external join, the element going out as given (shared
+`SmeRsna::External` admits them). MFP needs an RSNE. A TKIP or WEP
+pairwise cipher associates without HT/VHT/HE/EHT, as mac80211 does: Gen3
+`prepare_links` clears the local HT/VHT/HE/EHT PHY, Gen2 does not select
+its HT offer. Over userspace MLME (§3.83) the owner was prepared at
+AUTHENTICATE; a TKIP/WEP ASSOCIATE after a non-legacy prep is
+-EOPNOTSUPP (mac80211 re-preps). A mixed BSS (CCMP pairwise, TKIP group)
+keeps HT.
+
+**Keys.** NEW_KEY TKIP (32 octets, nl80211 order: TK, TX and RX Michael
+keys) at PTK index 0 or GTK 1..=3; WEP-40/104 at group index 0..=3 or as a
+pairwise key at 0. SET_KEY's default key (new
+`WirelessNetIface::set_default_key`) selects the WEP TX key. Gen3
+SEC_KEY_CMD: TKIP CIPHER_TKIP (3) with the key and the RX/TX Michael keys
+at 48/56; WEP (AX210) CIPHER_WEP (1, KEY_SIZE for WEP-104) at key + 3,
+multicast without NO_TX then MCAST toggled for the unicast copy (REMOVE
+both); Bz/Sc keep WEP on the host. Gen2 ADD_STA_KEY v2/v3: TKIP (3) with
+tx/rx Michael keys at 60/52 and the RX TSC low octet first (v2 hole);
+WEP (1, WEP_13BYTES) at key + 3, multicast and unicast at one offset. WEP
+keys bypass the retired-key ledger (static, no packet number).
+
+**Transmit.** A TKIP TX key appends the 8-octet Michael MIC space
+(firmware inserts IV and MIC). Firmware WEP needs nothing on the new TX
+API. Bz/Sc host WEP inserts the IV (`ieee80211_wep_get_iv`, weak IVs
+skipped) and RC4-encrypts body and CRC-32 ICV, sent with
+`IWL_TX_FLAGS_ENCRYPT_DIS`. No A-MSDU under a TKIP/WEP TX key.
+
+**Receive.** SEC_TKIP needs ICV_OK (and TTAK_OK before
+`IWL_UCODE_TLV_API_DEPRECATE_TTAK`, Gen2); the TSC from the IV is checked
+per key and TID like a PN and updated only after the Michael check;
+`!MIC_OK` is a Michael MIC failure; without `FH_RSCSR_RADA_EN` the host
+strips the ICV and verifies Michael with the RX key. A failure drops the
+frame and is reported as NL80211_CMD_MICHAEL_MIC_FAILURE (group for a
+group-addressed A1, with the key index); countermeasures are the
+supplicant's. SEC_WEP needs ICV_OK (ICV stripped unless RADA). An
+undecrypted Protected frame whose index has a host WEP key is RC4/CRC-32
+decrypted (Bz/Sc).
+
+**Not covered.** Software TKIP (Linux falls back to it before
+DEPRECATE_TTAK; such frames are dropped), TKIP/WEP on AP, P2P GO and
+IBSS, Shared Key authentication (AUTHENTICATE validates and ignores the
+WEP key), WEP pairwise keys at an index other than 0, the BA-released
+Gen2 copy's RADA bit (assumed set), iwlwifi.ko. Tests (unexecuted):
+`smoke_iwl_tkip_rx_firmware_mic_and_tsc_replay`,
+`smoke_iwl_tkip_rx_host_michael_without_rada`,
+`smoke_iwl_wep_host_crypto_and_firmware_rx`,
+`smoke_iwl_ext_tkip_and_wep_joins_and_keys`,
+`smoke_iwl_sec_key_cmd_tkip_wep_layout_matches_linux`,
+`smoke_gen2_sta_key_tkip_wep_layout_matches_linux`, narf-wireless
+`smoke_shared_join_external_wep_and_wpa`.
+
+### 3.118 TDLS (B3; Gen3 MLD-API station owner, implementation, validation pending)
+
+Linux: mac80211 tdls.c (`ieee80211_tdls_mgmt`, `ieee80211_tdls_oper`,
+`ieee80211_tdls_build_mgmt_packet_data` and its IE helpers,
+`ieee80211_tdls_peer_del_work`), cfg.c (`ieee80211_add_station` /
+`ieee80211_change_station` for `WLAN_STA_TDLS_PEER`), tx.c
+(`ieee80211_lookup_ra_sta`, `ieee80211_build_hdr`), rx.c (no-DS data of
+a TDLS peer); cfg80211 nl80211.c (`nl80211_tdls_mgmt`,
+`nl80211_tdls_oper`, `nl80211_new_station` / `nl80211_set_station_tdls`,
+`cfg80211_check_station_change`, `cfg80211_tdls_oper_request`);
+mld/mac80211.c (`iwl_mld_move_sta_state_up/_down` with `sta->tdls`,
+`IWL_TDLS_STA_COUNT`, `iwl_mld_mac80211_mgd_protect_tdls_discover`),
+mld/sta.c (`iwl_mld_add_modify_sta_cmd`), mvm/mac80211.c
+(`IWL_UCODE_TLV_CAPA_TDLS_SUPPORT`), mvm/tdls.c
+(`iwl_mvm_recalc_tdls_state`, `iwl_mvm_mac_mgd_protect_tdls_discover`).
+
+`narf_wireless::tdls` holds the mac80211 rules: the peer table (add:
+associated, unicast, not our address, -EEXIST, the driver bound; change:
+only AUTHORIZED/WME while in setup, rates required to authorize, an
+authorized peer refuses changes), the single concurrent setup peer with
+the 15 s `TDLS_PEER_SETUP_TIMEOUT`, ENABLE/DISABLE_LINK, the initiator
+inference, and the frame builder: setup request/response/confirm,
+teardown and discovery request as ETH_P_TDLS Ethernet frames (setup at
+AC_BK, others AC_VI; the direct path only to an enabled link), the
+discovery response as a public action frame. Elements follow mac80211's
+order with wpa_supplicant's IEs split in (`ieee80211_ie_split`): rates,
+extended rates, Supported Channels (regulatory active 20 MHz channels plus
+the BSS channel), Extended Capabilities (TDLS support only), WMM info,
+Supported Operating Classes, Link Identifier; the confirm carries the BSS
+EDCA as a WMM Parameter element for a WMM peer. nl80211 advertises
+`NL80211_ATTR_TDLS_SUPPORT` + `TDLS_EXTERNAL_SETUP` and TDLS_MGMT/TDLS_OPER
+(plus NEW/SET_STATION) when the driver's `supports_tdls()` is true, routes
+TDLS-peer NEW_STATION/SET_STATION of a station interface and a NEW_KEY /
+DEL_KEY naming a non-AP peer (the TPK) to `WirelessNetIface::tdls`.
+
+The Gen3 netdev (Sc/Bz unconditionally, AX210 API89 with TDLS_SUPPORT)
+answers requests synchronously (`tdls.rs` `Control`) and its worker
+applies the ordered actions on the connection (`connection_tdls.rs`):
+NEW_STATION adds STA_CONFIG STATION_TYPE_PEER on link 0 (MFP until
+authorized, ids 1..4) with four AC queues; authorization re-sends
+STA_CONFIG with the AID and TLC with the peer's legacy rates; the TPK is
+SEC_KEY_CMD for that station's mask; DISABLE_LINK, the setup timeout and
+disassociation flush and remove queues, key and station. A discovery
+request first sends SESSION_PROTECTION_CMD for 2 x DTIM x beacon interval
+TU. Data to an enabled peer is sent directly (DA SA BSSID, QoS for a WMM
+peer, protected once keyed); non-setup frames to a peer in setup are
+dropped. No-DS data from an authorized peer to us is delivered with a
+per-TID, per-RX-queue PN check. While a peer exists, MAC power drops PM
+and SMPS resolves to off.
+
+Not covered: HT/VHT/HE/EHT TDLS links (no PHY capability elements are
+built, links run legacy rates; `TDLS_WIDER_BW` is not claimed), BA
+sessions with a peer, TDLS channel switch (`NL80211_FEATURE_TDLS_CHANNEL_SWITCH`
+unadvertised), buffer STA / peer PSM, U-APSD toward a peer, TDLS beside MLO
+links or on a P2P client, a teardown re-sent through the AP after a missing
+ACK, discovery responses to non-peers (dropped, as mvm/mld have no queue
+for them), waiting for the session-protection start notification, and `iwlwifi.ko`.
+Gen2/API77 is §3.152. The discovery protection duration is
+`MSEC_TO_TU(2 * dtim_period * beacon_int)`, as both op-modes convert it. Tests (unexecuted):
+`wireless/tdls` (frame layouts, peer state machine, IE split / operating
+class, SET_STATION contract), `drivers/wireless/iwlwifi/tdls` (STA_CONFIG and
+session protection, admission/action order, direct data path).
+
+### 3.125 Gen3 WoWLAN: AX210 API89 (mvm) and Bz/Sc (mld) (B26)
+
+**Linux source.** `mvm/d3.c` (shared with AX200, §3.80) for AX210/AX211/AX411
+API89: `__iwl_mvm_suspend`, `iwl_mvm_wowlan_config`,
+`iwl_mvm_wowlan_config_key_params`, `iwl_mvm_parse_wowlan_info_notif_v3`,
+`iwl_mvm_resume_firmware` (no D0I3_END above 22000),
+`iwl_mvm_query_wakeup_reasons`, `iwl_mvm_setup_connection_keep`,
+`iwl_mvm_gtk_rekey`; `mld/d3.c` for Bz/BE200 and Sc/BE211:
+`iwl_mld_wowlan_suspend/config`, `iwl_mld_set_wowlan_config_cmd`,
+`iwl_mld_suspend_send_security_cmds`, `iwl_mld_send_proto_offload` (BTM
+always), `iwl_mld_handle_wowlan_info_notif` (v5 converted, v6),
+`iwl_mld_handle_rsc_notif`/`iwl_mld_process_rsc_notification`,
+`iwl_mld_wowlan_resume`, `iwl_mld_process_wowlan_status`,
+`iwl_mld_add_all_rekeys`; `mld/mac80211.c::iwl_mld_suspend/resume`,
+`iwl_mld_set_wakeup`. Code: `mld_d3.rs` (wire), `connection_wowlan.rs`
+(conversation), `mld_wowlan_device.rs` (interface glue), §3.124 transport;
+reuses the `mvm_d3.rs` helpers.
+
+**Admission and advertisement.** `mld_d3::Api::admit` runs at registration on
+an AX210+ D3 transport, with the op-mode Linux uses (`is_mvm89`: mvm, else
+mld). Both require capability 17, WOWLAN_PATTERNS 3 with API 53,
+WOWLAN_TSC_RSC_PARAM 5, PROT_OFFLOAD_CONFIG 4 with NEW_NSOFFL_LARGE,
+D3_CONFIG 4, WAKE_PKT 1 and D3_END 1 notifications. mvm requires
+WOWLAN_CONFIGURATION 6 and WOWLAN_INFO 3 (ty/so/ma -89); mld requires
+WOWLAN_CONFIGURATION 7, WOWLAN_INFO 5 (bz c103) or 6 (sc c107) and admits
+RSC_NOTIF (DATA_PATH_GROUP 0xf1) version 1. Anything else leaves WoWLAN
+unadvertised. With KEK/KCK v4 the interface advertises GTK rekey offload and
+`EXT_KEK_KCK`. `wowlan_support` is the §3.80 surface (disconnect, magic
+packet, 20 patterns of 16..128 octets, GTK rekey + failure) without
+net-detect; SET_WOWLAN re-validates (net-detect refused) and a change of
+enablement calls `device_set_wakeup_enable` (§3.123).
+
+**Suspend.** `Device::system_suspend` with a configuration and an authorized
+station (an MLD association only on its association link, §3.166; no P2P
+client, at most two GTKs, no scheduled scan) drains TX, then sends (mvm) RSC/TSC v5, KEK/KCK v4,
+WOWLAN_CONFIGURATION v6 with the host QoS sequence for every TID, or (mld)
+WOWLAN_CONFIGURATION v7 first, RSC/TSC, KEK/KCK; then patterns, protocol
+offload (ARP/NS as §3.121; mld always sets BTM) and D3_CONFIG (mvm: 10 s
+minimum sleep; mld: zeroed). PTK floors are the maximum over all RX queues,
+the non-QoS slot folded into TID 0. The transport enters D3; the pump stops
+touching it, the carrier and BSSID stay. Otherwise the ordinary suspend runs
+(Linux returns 1); a failure aborts the suspend and repairs the transport.
+
+**Resume.** The transport resumes with the doorbell (no D0I3_END), then
+WOWLAN_INFO, the wake packet when a packet reason is set, and D3_END within
+333 ms. Counters: mvm raises every RX queue's PTK/GTK floors from
+`gtk[0].sc`; mld takes each RSC_NOTIF on the queue it arrived on (also
+handled whenever one arrives later); floors only rise. The TID 0 sequence
+continues after firmware's last-used value (v5+: `qos_seq` of
+`tid_offloaded_tx`, which must be 0) and the TID 0 queue advances by the
+frames firmware sent (`iwl_trans_set_q_ptrs`, relative; mvm counts from the
+handed sequence, mld from the host's last TID 0 frame, tracked per frame
+because v7 carries no sequence). The connection is kept unless D3_END
+requires a reset, a missed-beacon/deauth/ucode-error reason (mld: also GTK
+rekey failure) is set, the station id differs, a counter or move is not
+representable, or a rekey cannot be adopted. Firmware rekeys are adopted
+without key commands (firmware holds them; `iwl_mvm_mac_set_key` returns in
+D3): the cipher/length of the key at that index, identical material skipped,
+the key history refusing reused material, GTK floors from firmware's counters
+(mvm required; mld from queue 0's RSC_NOTIF, else zero as Linux), the IGTK
+into host BIP at its IPN (v6 OLD_KEY only raises the IPN), under a closed
+and reopened receive epoch; the supplicant replay counter rises and
+`notify_gtk_rekey` reports it. A kept station restarts its beacon monitor;
+anything else runs the full restart and reports the disconnection.
+
+**Not covered.** Net-detect is §3.181; MLO WoWLAN is §3.166, BIGTK (beacon protection is not supported; a reported BIGTK rekey
+restarts), mld fast resume without WoWLAN (`iwl_mld_no_wowlan_suspend`),
+the D3 power/beacon-filter updates (as §3.80), RF-kill/EAP/4-way triggers,
+`device_can_wakeup` gating (§3.123), iwlwifi.ko (no D3: B29). The mld TID 0
+continuation assumes firmware continues the sequence of the host's last TID 0
+frame; a value outside the TX ring restarts. Reset-required D3_END restarts
+(Linux keeps unified d0i3-first images without restart). Tests (unexecuted):
+`smoke_mld_d3_admits_exact_api89_bz_and_sc_versions`,
+`smoke_mld_d3_configuration_v7_layout`, `smoke_mld_d3_info_v3_v5_v6_layouts`,
+`smoke_mld_d3_rsc_notification_layout` (`drivers/wireless/iwlwifi/d3`);
+`smoke_gen3_wowlan_api89_magic_wake_keeps_association_and_counters`,
+`smoke_gen3_wowlan_bz_mld_order_rsc_notif_and_keep`,
+`smoke_gen3_wowlan_disconnect_wake_restarts`,
+`smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend`
+(`drivers/wireless/iwlwifi/gen3/wowlan`).
+
+
+### 3.119 Peer measurement / FTM initiator (B17; AX200/AX201 API77 and AX210 API89, implementation, validation pending)
+
+Linux: cfg80211 pmsr.c (`nl80211_pmsr_start`, `pmsr_parse_peer`,
+`pmsr_parse_ftm`, `cfg80211_pmsr_report`, `cfg80211_pmsr_complete`,
+`cfg80211_release_pmsr`, `cfg80211_pmsr_wdev_down`), nl80211.c
+(`nl80211_send_pmsr_capa`, the PMSR policies, `nl80211_parse_random_mac`,
+`nl80211_parse_chandef`); mvm/mac80211.c (`iwl_mvm_pmsr_capa`,
+`iwl_mvm_start_pmsr`, `iwl_mvm_abort_pmsr`), mvm/ftm-initiator.c
+(`iwl_mvm_ftm_start` and its v7..v14 builders, `iwl_mvm_ftm_abort`,
+`iwl_mvm_ftm_range_resp`, `iwl_mvm_ftm_lc_notif`, `iwl_mvm_ftm_restart`,
+`iwl_mvm_ftm_get_host_time`), mvm/ops.c (`cmd_ver.range_resp`).
+
+`narf_wireless::pmsr` is the `cfg80211_pmsr_*` model; nl80211 parses
+NL80211_CMD_PEER_MEASUREMENT_START (131, `GENL_UNS_ADMIN_PERM`, wdev up)
+in pmsr.c's order and errnos: the peer count against `max_peers`, TIMEOUT
+(min 1), MAC/MAC_MASK only with `randomize_mac_addr`, per peer ADDR, the
+CHAN chandef (`cfg80211_chandef_valid`), REQ DATA with exactly one FTM
+nest, the advertised bandwidths/preambles, ASAP/non-ASAP, LCI/civic
+(-EOPNOTSUPP), TB/NTB (HE only, not both), the 15/3/31 defaults and
+limits, LMR feedback and BSS colour only for non-EDCA ranging. PD
+requests, RSTA ranging and the per-role peer limits have no modelled
+capability and are refused as on a wiphy without them. GET_WIPHY carries
+the NL80211_ATTR_PEER_MEASUREMENTS capability nest and lists the command.
+A started request is kept with the sender's port id; the ACK (with the
+cookie in the extended ACK) is deferred until the driver's `start_pmsr`
+returns, as cfg80211 returns `rdev_start_pmsr`'s result. RESULT (132) and
+COMPLETE (133) are unicast to that port (`genlmsg_unicast`; the netlink
+unicast and NETLINK_URELEASE support already existed, net spec unchanged).
+The socket's release, NETDEV_GOING_DOWN and unregistration abort the
+request at the driver (`abort_pmsr`) without a completion.
+
+The Gen2 netdev (AX200/AX201) and the Gen3 netdev on the mvm-driven AX210
+(API89) advertise `iwl_mvm_pmsr_capa` (5 peers, AP TSF, random MAC, ASAP
+and non-ASAP, LCI/civic, TB/NTB, 20_NOHT/20/40/80/160, legacy/HT/VHT/HE)
+with
+`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED`, `IWL_UCODE_TLV_API_FTM_NEW_RANGE_REQ`,
+a known TOF_RANGE_REQ_CMD version (7, 8, 9/10, 11, 12, 13, 14/15; an
+absent version is Linux's v7) and range response 6..9. Bz/Sc are not
+advertised: Linux mld sets no `pmsr_capa`; neither is Gen2 under the
+signed TX qualification (§3.11 has no FTM emission program). Targets must
+be NVM-listed channels. A managed netdev measures while idle (Gen3 recovers
+the firmware as its scan path does; Gen2 in the Configured phase) or
+associated (Gen2 DataPrepared)
+(range BSSID, TSF MAC 0 and the AP station 0 for the BSS peer, PMF for
+non-EDCA ranging with MFP; other peers IWL_INVALID_STA where Linux leaves
+the field unwritten). TOF_RANGE_REQ_CMD (LOCATION_GROUP 0x8/0x0) follows
+the version's layout (TOF bandwidth enum for v7, format/bandwidth byte
+from v8, 160 MHz from v13, NDP parameters from v12, band/BSS colour/NTB
+timing from v13, the v14 entry order) and its status maps to -EBUSY/-EIO.
+TOF_RANGE_RESPONSE_NOTIF (0xff) of the exact advertised size, the request
+id and peer count are checked; each entry becomes a result (success,
+timeout, no-response, busy with its refusal period, unspecified), with the
+per-peer burst index, RSSI, RTT/variance/spread, the start TSF, the GP2
+timestamp converted to boottime, and LCI/civic Measurement Reports from
+TOF_LC_NOTIF (0xfc); the last report completes. Abort sends
+TOF_RANGE_ABORT_CMD (0x2; Gen2 as an owner operation, skipped when the
+control slot is busy). A stop, repair, recovery, suspend or terminal
+failure reports every peer failed and completes (`iwl_mvm_ftm_restart`).
+Gen2 runs start/abort as ordered owner operations and filters
+LOCATION_GROUP notifications before the idle clear / station receive;
+Gen3 filters them ahead of the station / AP consumers.
+Reports are flushed outside the native owner lock.
+
+Not covered: the pre-NEW_RANGE_REQ v5 layout (the responder is §3.150),
+6 GHz targets on Gen2, a scan or join beside a running measurement (both
+generations refuse it with -EBUSY: their scan owners drain or reset the
+firmware's notifications),
+secure (PASN) ranging and RTT smoothing (debugfs/vendor only and compiled
+out in Linux), measurement on AP/P2P/IBSS/monitor roles of the netdev,
+host NO_IR admission of the off-channel FTM frames (the firmware schedules
+them under its MCC, as in Linux), MLO, and `iwlwifi.ko`. Tests
+(unexecuted): `wireless/pmsr` (start parse contract, capability and result
+nests, release/complete/wdev-down list), `drivers/wireless/iwlwifi/ftm`
+(TOF_RANGE_REQ_CMD layouts v7..v15, firmware gating and status, range
+response / LC notification reports, GP2 wrap).
+
+### 3.160 Negotiated TID-to-link mapping (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_req_neg_ttlm`,
+`ieee80211_send_neg_ttlm_req`/`_res`, `ieee80211_neg_ttlm_add_suggested_map`,
+`ieee80211_parse_neg_ttlm`, `ieee80211_process_neg_ttlm_req`/`_res`,
+`ieee80211_process_ttlm_teardown`, `ieee80211_apply_neg_ttlm`,
+`ieee80211_ttlm_set_links`, `ieee80211_neg_ttlm_timeout_work`; `rx.c`
+`ieee80211_rx_h_action` (Protected EHT sizes); cfg80211 `nl80211_set_ttlm`;
+mld `mac80211.c` `iwl_mld_can_neg_ttlm` and `IWL_MLD_CAPA_OPS`. Code:
+`sc_ttlm_neg.rs` (engine), `connection_ttlm.rs` (transport),
+`mlo_requests.rs` (nl80211 request), narf-wireless `nl80211/mlo.rs`.
+
+**Transport.** Protected EHT Action frames (category 37) from the AP MLD
+pass the existing robust unicast admission (CCMP under PMF, advancing PN)
+and, on an MLD association, TTLM request (>= 3 octets), response (>= 5)
+and teardown (>= 2) bodies are queued; other Protected EHT actions are
+dropped. Replies go out as protected unicast action frames on the
+management queue, as SA Query and Block Ack responses do. No firmware
+command exists for TTLM: iwl mld ignores BSS_CHANGED_MLD_TTLM and the
+mapping acts through the active and dormant links.
+
+**Rules.** A negotiated element has no switch time or expected duration;
+a default-map element maps every TID to the valid links; DOWN, UP and BOTH
+elements fill their directions. An AP request is answered SUCCESS when it
+has one BOTH element (or a DOWN and an UP), maps only valid links and
+`iwl_mld_can_neg_ttlm` accepts (one link set for every TID and direction),
+else DENIED_TID_TO_LINK_MAPPING (133). An accepted mapping is applied
+(`ieee80211_apply_neg_ttlm`): valid, non-dormant links outside it are
+suspended (dormant), the active set keeps its mapped links or the lowest
+usable one, applied by maintenance; no usable link disconnects (after the
+response). An AP teardown releases the suspended links. A later
+negotiated or advertised switch discards the mapping in effect
+(`ieee80211_ttlm_set_links`; the former advertised-path guard that kept a
+negotiated map was removed). The station request
+(SET_TID_TO_LINK_MAPPING) is -EINVAL unless the AP MLD's response Basic
+MLE advertised TTLM negotiation, the maps are inside the valid links and
+`iwl_mld_can_neg_ttlm` accepts; it is applied first, sent with the next
+dialog token, and a 200 ms timeout disconnects; a response with that token
+cancels it and any status but SUCCESS disconnects.
+
+**Advertised.** The station `IftypeExtendedCapability` and the
+multiple-link request's Basic MLE carry MLD Capabilities and Operations
+0x0020 (TTLM negotiation SAME, from IWL_MLD_CAPA_OPS);
+LINK_RECONF_SUPPORT (0x2000) stays clear (§3.161). narf-wireless adds
+NL80211_CMD_SET_TID_TO_LINK_MAPPING and `set_ttlm` (spec §3).
+
+**Not covered.** Linux never sends a station teardown
+(`ieee80211_send_teardown_neg_ttlm` has no caller). The single-link MLD
+request still carries no MLD capabilities (mac80211 copies them into every
+MLD request). `dialog_token_alloc` restarts per association (Linux keeps it
+per interface). The sc_ttlm_neg staged-switch engine (switch times in
+negotiated TTLM, map clipping on reconfiguration) was removed: Linux has
+neither. Tests (unexecuted): `smoke_iwl_mld_neg_ttlm_parse_and_suggested_map`,
+`smoke_iwl_mld_neg_ttlm_ap_request_apply_and_teardown`,
+`smoke_iwl_mld_neg_ttlm_station_request_response_and_timeout`,
+`smoke_iwl_mld_ml_reconfiguration_response` (moved to sc_ml_reconf.rs),
+`smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_nl80211_set_ttlm_contract`
+(`wireless/mlo`).
+
+### 3.170 iwlwifi.ko station extensions: CQM, CSA, MIC failure, statistics, TX power (B29, part)
+
+**Linux.** mac80211 raises these for every iwlwifi vif: `ieee80211_cqm_rssi_notify`
+(mvm/rx.c `iwl_mvm_update_link_sig`, mld/stats.c `iwl_mld_update_link_sig`),
+`ieee80211_cqm_beacon_loss_notify` (mld/link.c
+`iwl_mld_handle_missed_beacon_notif`), `cfg80211_ch_switch_started_notify` /
+`cfg80211_ch_switch_notify`, `cfg80211_michael_mic_failure` (wpa.c
+`ieee80211_rx_h_michael_mic_verify`), `sta_set_sinfo` with
+`iwl_mvm_mac_sta_statistics` / `iwl_mld_mac80211_sta_statistics`,
+`iwl_mvm_mac_get_survey`, and `ieee80211_set_tx_power` /
+`ieee80211_get_tx_power`.
+
+**Module.** The built-in devices raise and apply these from their service
+step (§3.85, §3.86, §3.89, §3.91, §3.93, §3.95). The loadable module now does
+the same over the `WIFI` host's version-2 station extensions
+(drivers/wireless/specification/spec.md §4.1, the shared records in
+`narf_wireless::module_wire`). Both radios (`module/netdev.rs` Gen3,
+`module/mvm_netdev.rs` Gen2, glue in `module/station_ext.rs`) register
+`FLAG_EXTENDED` with `CQM_RSSI | STATION_STATS | TX_POWER`:
+
+- `SET_CQM_RSSI` becomes the beacon-filter threshold
+  (`set_station_power` / `station_set_power`, as built in), and the
+  crossings and the Gen3 missed-beacon notification are reported as `CQM`.
+- The CSA owners' events go out as `CHANNEL_SWITCH`. Gen3 module TX now
+  also waits while the switch blocks the queues
+  (`ieee80211_vif_block_queues_csa`); Gen2 already did.
+- Michael MIC failures are reported, so the module lists WEP-40/104 and
+  TKIP and takes their keys and joins exactly as built in (Gen3: always;
+  Gen2: with the `wpa2` key path).
+- The station record (station_stats.rs `Snapshot`) is published at most
+  every 250 ms while authorized, with the association's age in
+  milliseconds; the host advances the connected and inactive times to the
+  query. The survey is published with it (Gen3 on API89 only, as built in).
+- `SET_TX_POWER` carries the user level. It is applied as built in
+  (Gen3 `set_user_tx_power` + `request_power_update`; Gen2
+  `station_set_tx_power_limit`), and the link power is reported as
+  `TX_POWER` when it changes.
+
+**Not covered.** The counters behind GET_STATION can be up to 250 ms
+stale, and the inactive time is advanced from the last report (built in,
+it is read at query time). The other B29 gaps (AP/P2P/IBSS/TDLS, monitor,
+scheduled scan, roaming, WoWLAN/D3, system PM, BIOS tables, thermal
+zone/rfkill/LED, MEI, MLO further links) are unchanged. Tests
+(unexecuted): `wireless/module-wire` `smoke_module_wire_station_record_round_trip`,
+`smoke_module_wire_station_record_rejects_malformed`,
+`smoke_module_wire_survey_round_trip`, `smoke_module_wire_event_records`;
+`wireless/module-host` `smoke_module_host_station_extensions_follow_ext_flags`
+and the extended `smoke_module_host_register_wiphy_decode_rejects_malformed`.
+
+### 3.171 iwlwifi.ko system sleep without WoWLAN (B29, part)
+
+**Linux.** With no WoWLAN configuration, cfg80211 `wiphy_suspend` leaves
+every interface (`cfg80211_leave_all`: the station's disconnect is
+reported as locally generated), mac80211 `__ieee80211_suspend` stops the
+device (`iwl_mld_mac80211_stop` / `iwl_mvm_mac_stop`), and resume runs
+`ieee80211_reconfig` (`iwl_mld_mac80211_start` / `iwl_mvm_up`).
+`iwl_pci_driver` has no `.shutdown`.
+
+**Module.** `module/system_pm.rs` registers one polled device-PM callback
+per probed device (`narf_register_device_pm`, modules/src/module_pm.rs)
+after the poller. SUSPEND/RESUME start the bound radio's work on the module
+executor and return `IN_PROGRESS` until it finishes. The work is the
+built-in non-WoWLAN path (§3.80 / §3.125 describe the WoWLAN one):
+
+- Gen3 (`module/netdev.rs`): abort a running scan, disconnect
+  (`Device::close_locked`), report `DISCONNECTED` (reason 3, locally
+  generated) when associated, then the bounded transport stop. Resume is
+  the recovery restart (`Device::recover`: the MAC, chains, channels and
+  PHY must come back unchanged).
+- Gen2 (`module/mvm_netdev.rs`): `Operation::Close`, the same report, then
+  `Operation::Suspend` (`suspend_transport`); the stopped owner is restarted
+  by `Operation::Recover` on resume.
+
+While suspended, `SCAN_REQUEST` and `CONNECT` are refused with `-EBUSY`. A
+failed suspend leaves the radio usable, because the kernel does not resume
+it. After a failed resume the radio retries the restart before the next
+scan or connect. Built in, a failed resume leaves the device suspended.
+SHUTDOWN returns 0, as Linux has no shutdown hook. The registration is
+optional: if it is refused, probe continues and logs it.
+
+**Not covered.** Net-detect in the module (§3.172 has WoWLAN). Runtime PM
+is not covered either; the built-in driver has none. Tests: none new (the
+module callback is reached only through the module loader; the
+`modules/e2e` iwlwifi fixture does not suspend).
+
+### 3.172 iwlwifi.ko WoWLAN (B29, part)
+
+**Linux.** `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN
+configuration take an associated station into D3, and
+`iwl_mvm_resume` / `iwl_mld_resume` bring it back
+(`ieee80211_report_wowlan_wakeup`, `ieee80211_gtk_rekey_notify`, or
+`ieee80211_resume_disconnect` and a restart). `.set_wakeup` calls
+`device_set_wakeup_enable` and `.set_rekey_data` keeps the supplicant's
+KEK/KCK (§3.80, §3.120, §3.125).
+
+**Module.** `module/wowlan.rs` holds the built-in WoWLAN host state for
+both radios over the `WIFI` host's `ext::WOWLAN` records
+(drivers/wireless/specification/spec.md §4.1). The admitted surface
+(Gen2 `Owner::wowlan_capable`, Gen3 `wowlan_admit` as
+`Device::wowlan_admit`) is reported as `WOWLAN_SUPPORT` after
+`REGISTER_WIPHY`, with the net-detect fields zeroed.
+
+- `SET_WOWLAN` is checked again with `Wake::from_config`, as built in. A
+  change of enablement runs `.set_wakeup` through `narf_pci_pm_op`'s
+  `device_set_wakeup_enable`. That op now works on any bound function,
+  without a `narf_pci_pm_register` (modules/src/kabi_net.rs,
+  MODULE_AUTHORING.md).
+- `SET_REKEY_DATA` keeps `RekeyMaterial::from_nl80211` for the current BSS.
+- Suspend (`module/system_pm.rs`, §3.171): an associated station with a
+  configuration enters D3 first. Gen2 runs `Owner::wowlan_suspend`: the port
+  closes and carrier stays. Gen3 runs `Connection::wowlan_suspend` and keeps
+  the hand-off. A failed D3 entry aborts the suspend and loses the station,
+  as built in. Without a configuration or an association, the ordinary
+  §3.171 path runs.
+- Resume: `wowlan_resume` records the wake report. On a kept connection
+  a firmware rekey is reported as `GTK_REKEY` (both radios), and Gen2 also
+  reopens the port (`admit_port`). Otherwise the station is lost: `DISCONNECTED` is reported
+  and the restart of §3.171 runs.
+
+While suspended, neither service step touches the transport.
+
+**Not covered.** Net-detect is §3.178. The ARP/NS protocol offload is sent with no addresses,
+because a module cannot read the interface's IPv4/IPv6 addresses (built in:
+`HostAddresses::of_interface`). The wake report is kept but not delivered
+(neither is it built in). Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_wowlan_records`; `wireless/module-host`
+`smoke_module_host_wowlan_follows_ext_flags`.
+
+### 3.180 Gen2 userspace MLME: AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE (B7b)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_auth,ieee80211_prep_connection,ieee80211_auth,ieee80211_rx_mgmt_auth,ieee80211_mgd_assoc,ieee80211_do_assoc,ieee80211_mgd_deauth,ieee80211_mgd_disassoc,ieee80211_report_disconnect}`
+over mvm (`iwl_mvm_mac_sta_state` NOTEXIST→NONE at prep,
+`iwl_mvm_mac_mgd_prepare_tx`). Code: `mvm_mlme.rs` (owner exchanges),
+`mvm_mlme_device.rs` (state and the nl80211 calls), `mvm_station.rs`
+(`station_join` split into `station_prepare` and the rest), `mvm_assoc.rs`
+(a refused or unanswered association returns the disabled peer to
+`LinkActive`; Reassociation Response admitted; the leave subtype).
+
+**Advertised.** AX200/AX201 return true from `supports_userspace_mlme`
+where the external-supplicant key path exists (`supports_external_supplicant`).
+As for Gen3 (§3.83), nl80211 then advertises AUTHENTICATE/ASSOCIATE/
+DEAUTHENTICATE/DISASSOCIATE and `NL80211_FEATURE_SAE` and drops the
+PSK/SAE offload flags, so wpa_supplicant runs its own SME (SAE included);
+CONNECT keeps the in-driver PSK and SAE owners (`supports_sae_offload` is
+unchanged and CONNECT with SAE still uses the native SAE owner).
+
+**Authentication.** Open System, FT and SAE (`AuthFrame`, shared with
+Gen3). The first AUTHENTICATE for a BSS runs on the retained worker
+(`Operation::MlmeAuth`): the PHY offer is selected without a security
+check (`select_mlme_offer`), then `station_prepare` builds PHY context,
+AP station, management queue, link power and the active link, and the
+owner stays at `LinkActive`. Each AUTHENTICATE enables the peer (STA
+MODIFY v12 `disable_tx` off), sends the frame up to
+`IEEE80211_AUTH_MAX_TRIES` times on the management queue with the
+management rate and its own sequence counter, waits 2 s per try for an
+Authentication frame of the same algorithm, classifies it as
+`ieee80211_rx_mgmt_auth` does and disables the peer again. Denied or
+timed out releases the owner (`station_close` from `LinkActive`);
+Authenticated keeps it 5 s (`IEEE80211_AUTH_WAIT_ASSOC`), an SAE step 2 s,
+and never past 10 s from the prep. The pump releases an expired state. A
+current association is left first, locally, reported as a local
+deauthentication.
+
+**Association.** Only on the authenticated state of the same BSS and
+channel. A supplicant RSNE/WPA element or Privacy makes the
+external-supplicant association (`Credential::External`, §3.82); without
+them only an unprotected BSS associates. The shared plan is built with
+the supplicant's security and elements and returns its request without
+running an authentication of its own (`JoinPlan::authenticated_externally`);
+`prev_bssid` sends it as a Reassociation Request. WMM, sequence and SMPS
+handling are those of the CONNECT request. Up to
+`IEEE80211_ASSOC_MAX_TRIES` requests; a refusal returns the response frame
+and releases the owner; success runs the CONNECT tail (AID/LINK/MAC, data
+owner, `secure_external_using`, port, power save) and opens the port with
+the response frame returned. A TKIP/WEP ASSOCIATE after an HT/VHT/HE prep
+is refused (mac80211 would re-prep in legacy mode). Request errors found
+before any frame leave the authentication state unchanged.
+
+**Leaving.** DEAUTHENTICATE of the authenticating BSS sends a best-effort
+Deauthentication and releases the owner. For the current AP the close
+sends the requested subtype and reason (none for a local state change)
+instead of the CONNECT Deauthentication (reason 3), and reports
+DEAUTHENTICATE/DISASSOCIATE plus DISCONNECT. Carrier loss of a
+userspace-SME association is reported as a local deauthentication.
+
+**Not covered.** The module (`mvm_netdev`, no MLME events in the WIFI v2
+host) keeps CONNECT only; FT over the DS and SA Query (no station
+REGISTER_FRAME/FRAME); association comeback is a refusal; an AP
+Deauthentication received while authenticating is not forwarded; frames
+received between AUTHENTICATE calls are not kept (an AP SAE confirm sent
+before the station's is lost). Tests (unexecuted):
+`smoke_gen2_mlme_authentication_exchange`,
+`smoke_gen2_mlme_association_accept_and_refusal`,
+`smoke_gen2_mlme_worker_admission`.
+
+
+### 3.150 FTM responder (B17; AX200/AX201 and AX210 AP owners, implementation, validation pending)
+
+Linux: mvm/ftm-responder.c (`iwl_mvm_ftm_responder_cmd`,
+`iwl_mvm_ftm_responder_set_bw_v1/_v2`, `iwl_mvm_ftm_responder_set_ndp`,
+`iwl_mvm_ftm_responder_dyn_cfg_v2/_v3`, `iwl_mvm_ftm_start_responder`,
+`iwl_mvm_ftm_restart_responder`), mvm/mac80211.c and mld-mac80211.c (the
+responder at AP start, BSS_CHANGED_FTM_RESPONDER), mac80211 cfg.c
+(`ieee80211_set_ftm_responder_params`). Linux mld has no responder.
+
+The Gen2 netdev and the Gen3 netdev on the mvm-driven AX210 advertise
+`NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER` when AP-capable with
+`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED` and a TOF_RESPONDER_CONFIG_CMD
+version 6..10 (absent = 6). The AP plan now admits an enabled
+NL80211_ATTR_FTM_RESPONDER. After a started AP enables its beacon, and on
+SET_BEACON with the attribute (the native async AP path now carries it),
+TOF_RESPONDER_CONFIG_CMD (LOCATION_GROUP 0x8/0x4) is sent: CHAN_INFO,
+BSSID (our address) and STA_ID (the AP broadcast station 1) valid, the
+TOF bandwidth enum (v6) or format/bandwidth byte (v7+, 160 MHz from v9),
+ctrl position, NDP parameters (v8+), BSS colour 1 and the 7/1000 NTB
+spacing (v9+), the PHY band (v10); 28 octets up to v8, 32 from v9. With
+LCI or civic location TOF_RESPONDER_DYN_CONFIG_CMD (0x5) follows: v2
+lengths and the 4-aligned Measurement Report elements (400-octet bound),
+v3 the fixed 160-octet buffers with LCI|CIVIC valid (-ENOBUFS beyond);
+other versions are -EOPNOTSUPP. Failures are logged and the AP keeps
+running, as Linux warns. A P2P GO gets no responder ("not in AP mode").
+
+Not covered: re-sending the PHY context before the command
+(`iwl_mvm_phy_ctxt_changed` with an unchanged chandef; the native AP owner
+keeps its own), PASN responder stations (vendor/debugfs only), disabling
+the responder (an empty FTM_RESPONDER nest stays -EOPNOTSUPP in NARF;
+mvm sends no disable), the TOF_RESPONDER_STATS notification and
+NL80211_CMD_GET_FTM_RESPONDER_STATS, responder restart after a firmware
+recovery (the native AP owners stop on recovery), Bz/Sc and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/ftm`
+`smoke_iwl_ftm_responder_config_layouts`,
+`smoke_iwl_ftm_responder_dynamic_config`.
+
+### 3.161 AP-initiated ML link removal (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_ml_reconfiguration` (from
+`ieee80211_rx_mgmt_beacon`), `ieee80211_ml_reconf_work`; `parse.c` (one
+element per Multi-Link type); `ieee80211-eht.h` `ieee80211_mle_size_ok`,
+`ieee80211_mle_reconf_sta_prof_size_ok`; cfg80211
+`cfg80211_links_removed`. Code: `sc_ml_reconf.rs` (`ap_removal`,
+`ApRemoval`), `connection_ml_reconf.rs`, narf-wireless
+`nl80211::notify_links_removed`.
+
+**Behaviour.** Every beacon of an MLD association is searched for the
+Reconfiguration Multi-Link element (type 2, defragmented). Each per-STA
+profile names a removed link (mac80211 ignores the operation type) with
+its AP Removal Timer; an undersized profile or no element changes
+nothing, and an element naming no valid link cancels a planned removal.
+The removal is due after the first non-zero `beacon_int * (timer - 1)`
+TU (else the smallest), as mac80211 computes it. When due: no usable link
+left disconnects; a removed active link is left first through the
+active-link request (kept dormant meanwhile; mac80211 sets the active
+links inside the same work); then the link leaves the valid links, its
+group keys are no longer required by the session, the dormant bit is
+cleared, NL80211_CMD_LINKS_REMOVED (154, MLO_LINKS nesting MLO_LINK_ID per
+link) is sent and the reported MLO connection drops the link. No firmware
+command is involved beyond the ordinary link deactivation. narf-wireless
+`BasicMultiLink::from_ies` now skips Multi-Link elements of other types
+(and their fragments), so a Reconfiguration MLE beside the Basic MLE no
+longer fails the beacon's Basic MLE parse.
+
+**Not covered.** Removal of the native association link disconnects
+(it holds FWlink0/STA0; mac80211 continues on another link). Station
+ML reconfiguration (NL80211_CMD_ASSOC_MLO_RECONF,
+`ieee80211_mgd_assoc_ml_reconf`) is not offered: adding links needs the
+response's per-STA profile admission and the Group Key Data that mac80211
+hands to the supplicant (in-driver here), so the command is not listed and
+LINK_RECONF_SUPPORT stays unadvertised. The request builder and response
+parser in `sc_ml_reconf.rs` follow Linux and are fixture-tested only.
+Tests (unexecuted): `smoke_iwl_mld_ap_link_removal_timer_and_cancel`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_mld_basic_mle_beside_reconfiguration_mle`
+(narf-wireless association).
+
+### 3.151 Gen2 (API77) IBSS / ad-hoc (B2; implementation, validation pending)
+
+Linux: mvm/mld-mac80211.c (`iwl_mvm_mld_start_ibss` ->
+`iwl_mvm_mld_start_ap_ibss`, `iwl_mvm_start_ap_ibss_common`), mvm/mld-mac.c
+(`iwl_mvm_mld_mac_ctxt_cmd_ibss`), mvm/link.c (`ibss_bssid_addr`),
+mvm/mld-sta.c (`iwl_mvm_mld_add_mcast_sta`, `iwl_mvm_mld_add_bcast_sta` with
+`baddr = link_conf->bssid` for ADHOC), mvm/sta.c (`iwl_mvm_sta_send_to_fw`,
+`iwl_mvm_add_int_sta_common`), mvm/tx.c (`iwl_mvm_get_ctrl_vif_queue`),
+mvm/mac-ctxt.c (`iwl_mvm_rx_beacon_notif` `ibss_manager`); mac80211 ibss.c.
+
+The AX200/AX201 netdev advertises ADHOC when the retained API77 AP consumers
+are present (`Owner::ap_capable`; mvm sets ADHOC unconditionally). It is a
+role switched while down, as for AP and monitor (`mvm_ibss_device.rs`).
+JOIN_IBSS runs as retained control work: the owner's scan cache selects a
+matching IBSS, else one is created (random or fixed BSSID). The owner
+(`mvm_ibss.rs` `ibss_prepare`) builds a new emission class,
+`Emission::Ibss` (NIPW tag 12), in both §3.11 modes: Linux power (default)
+is SET_LINK with the host ceiling capped at the 22 dBm NVM default; with
+`signed-tx-qualification` the netdev loads
+`iwlwifi/mvm-api77-legacy20-ibss-power-v12-<mac>.bin` and its SAR goes
+first. The program needs host initiation without DFS and the firmware MCC
+VALID/ACTIVE without RADAR (LAR MCC_UPDATE reply, or the non-LAR NVM map
+with NVM_CHANNEL_IBSS); `MvmPower::Ibss`, `Transaction::with_mvm_ibss` and
+`Program::new_mvm_ibss` refuse AP/GO/monitor fences and vice versa. The
+shared `ibss_session` owner (§3.115) then runs over the API77 adapter
+(`Session::start_native` with the plan): MAC_CONFIG IBSS, LINK_CONFIG with
+the BSSID, legacy PHY (+RLC), role power before link activation, the beacon
+template (v13), and ADD_STA v12 stations through `Adapter::ibss_peer`: the
+multicast station, the broadcast station at the BSSID and peers with
+`IWL_STA_LINK`, AID 0 and, for a WMM peer only, `STA_MODIFY_UAPSD_ACS` with SP
+128. RX uses the API77 v1 descriptor TSF and mvm `fw_rates_ver` for merge
+decisions; BEACON_NOTIFICATION v6 with `IWL_UCODE_TLV_API_SHORT_BEACON_NOTIF`,
+else v5. Data runs under `mvm_publication::Power::Ibss` (device source,
+receive generation, bound emission program). A merge is a transport stop, a
+firmware restart (`Operation::Recover`) and a rejoin of the heard IBSS
+driven by the pump. Leave, DOWN, close, source/policy loss, firmware failure
+and system suspend use the bounded transport stop; the next join restarts
+the firmware.
+
+Not covered: as §3.115 (IBSS_RSN, WEP, HT/VHT IBSS, IBSS CSA/DFS, more than 8
+peers), scanning while in ADHOC mode, rejoin after resume, and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/ibss`
+`smoke_iwl_mvm_ibss_station_layouts`, `smoke_iwl_mvm_ibss_power_role`.
+
+### 3.152 Gen2 (API77) TDLS (B3; AX200/AX201 station, implementation, validation pending)
+
+Linux: mvm/mac80211.c (`iwl_mvm_mac_sta_state_common` for `sta->tdls`:
+`IWL_TDLS_STA_COUNT`, P2P refusal, `iwl_mvm_recalc_tdls_state`), mvm/sta.c
+(`iwl_mvm_add_sta` with `IWL_STA_TDLS_LINK`, `iwl_mvm_sta_send_to_fw`,
+`iwl_mvm_send_sta_key`, `iwl_mvm_rm_sta`), mvm/tdls.c (`iwl_mvm_tdls_config`,
+`iwl_mvm_mac_mgd_protect_tdls_discover`), mvm/power.c
+(`iwl_mvm_power_set_pm`: no PM with a TDLS station); mac80211 as §3.118.
+
+The AX200/AX201 netdev advertises TDLS (§3.118's nl80211 surface) with
+`IWL_UCODE_TLV_CAPA_TDLS_SUPPORT` and the exact ADD_STA v12, REMOVE_STA v2,
+SCD_QUEUE_CONFIG v3, TXPATH_FLUSH v2, TLC v3/v4 and ADD_STA_KEY v2/v3
+commands, under Linux power (§3.11). The shared `tdls::Control` answers
+requests; the Maintain work applies the actions in the data owner
+(`mvm_tdls.rs`), each command under the station's applied link power: a
+peer is ADD_STA `IWL_STA_TDLS_LINK` (ids 1..4, legacy SISO 20 MHz mask, WMM:
+`STA_MODIFY_UAPSD_ACS` with SP 128) with four TVQM AC queues; authorization
+re-sends ADD_STA with the AID and a TLC of the peer's legacy rates; the TPK
+is ADD_STA_KEY for the peer's station id (CCMP, or GCMP with the new RX API)
+at key offset 8 + n; removal flushes, removes the key, queues and REMOVE_STA.
+With `IWL_UCODE_TLV_CAPA_TDLS_CHANNEL_SWITCH`, TDLS_CONFIG_CMD (VER_1, 100
+octets: `IWL_MVM_TDLS_FW_TID` 4, SSN 0, `is_initiator`) follows each peer
+add/remove. A discovery request first sends SESSION_PROTECTION_CMD (with
+`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`; its notifications are consumed), else
+a time event (§3.155). Discovery protection also works before the first
+TDLS peer is installed.
+Data to an enabled peer goes direct on its AC queue (DA SA BSSID, QoS on a
+WMM association, protected once keyed), never in an AP-path BA/A-MSDU
+batch; no-DS data from an authorized peer is delivered with the per-TID,
+per-RX-queue PN check. A peer present turns PM and automatic SMPS off.
+Disassociation removes every peer before the AP station.
+
+Not covered: as §3.118 (HT/VHT links, BA, channel switch, buffer STA, peer
+PSM/U-APSD, teardown via the AP), the AC of AP-path TDLS frames (they take the
+data path's TID), the signed qualification (no TDLS emission program, so
+TDLS stays unadvertised with `signed-tx-qualification`), and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/tdls`
+`smoke_iwl_mvm_tdls_station_layout`, `smoke_iwl_mvm_tdls_key_and_config_layout`,
+`smoke_iwl_mvm_tdls_rate_bitmap`.
+
+### 3.162 EMLSR exit and retry on BT activity (B27/B20, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mld `coex.c` `iwl_mld_handle_bt_coex_notif` (a change
+of `bt_is_active` calls) `mlo.c` `iwl_mld_emlsr_check_bt` and
+`iwl_mld_retry_emlsr`. Code: `sc_emlsr::bt_check`,
+`connection_mlo_coex.rs`; the input is `Hardware::bt_active()` (§3.106),
+fed through `Connection::set_bt_coex` each worker step.
+
+**Behaviour.** Only on a change of BT activity and only for an
+EMLSR-capable MLD association: BT turning on while in EMLSR with an
+active 2.4 GHz link exits EMLSR with EXIT_BT_COEX keeping the primary link
+(the prevention timer of `iwl_mld_check_emlsr_prevention` applies); BT
+turning off outside EMLSR with no blocking reason requests the internal
+MLO scan (IWL_MLD_AUTO_EML_ENABLE), whose selection may enter EMLSR again.
+Link grading already refuses a 2.4 GHz EMLSR link while BT is active
+(`iwl_mld_emlsr_disallowed_with_link`). No firmware command beyond the
+ordinary link deactivation is involved.
+
+**Other EMLSR triggers.** Per-link RSSI and traffic low latency are
+§3.167, channel-load exits and rescans are §3.168, and MLO CSA is §3.164.
+Linux's declared RFI exit reason has no trigger in the referenced mld
+implementation (§3.167). Test (unexecuted):
+`smoke_iwl_mld_emlsr_bt_exit_and_retry` (`drivers/wireless/iwlwifi/mlo`).
+
+### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
+
+**Linux.** cfg80211 `cfg80211_connect` on a connected station with another
+BSS of the ESS makes mac80211 reassociate: the Reassociation Request names
+the current AP (`ieee80211_mgd_assoc` with `prev_bssid`), and the driver
+moves its station, keys and queues.
+
+**Module.** The Gen3 radio (`module/netdev.rs`) registers `ext::ROAM`, and
+`ROAM` events run `Device::roam`'s steps. A refusal before anything
+changes keeps the link: an External credential (as built in), a target that
+is not in the last scan, or no authorized association. Otherwise the radio
+drops the carrier, leaves the current AP (`Connection::disconnect`),
+installs a policy transaction, and runs
+`Connection::associate_links_in_domain` with `roam_from` (the current AP),
+followed by the station policy fence and carrier. The outcome is
+`CONNECT_RESULT`. If a failure comes after the old AP was left, the radio
+stops the transport and reports `DISCONNECTED`, as built in, where the roam
+failure loses the station. The user TX power and power save are applied to
+the new link as on a connect.
+
+**Not covered.** Gen2: the built-in AX200/AX201 owner does not roam
+either, so `supports_roam` stays false. MLO roaming (B27). Tests
+(unexecuted): `wireless/module-host`
+`smoke_module_host_roam_follows_ext_flags`.
+
+### 3.174 iwlwifi.ko hardware RF-kill report (B29, part)
+
+**Linux.** `wiphy_rfkill_set_hw_state` from mvm `iwl_mvm_set_hw_rfkill_state`
+/ `iwl_mvm_set_hw_ctkill_state` and mld `iwl_mld_set_hw_rfkill_state`: the
+rfkill core learns the hard block, and cfg80211 shuts a newly blocked
+radio's interfaces down (`cfg80211_rfkill_block_work`).
+
+**Module.** Both service steps call `radio_kill_changed` on every pass,
+also while the radio is down. This is the built-in `platform_step`'s
+first half (§3.102, §3.103): the RF-kill switch sampled while stopped, and
+CT-kill. Each change is reported as `RFKILL` (`module_wire` opcode 0x0f,
+`blocked u8`, no capability bit). The host calls `rfkill::set_hw_blocked`
+for the shell's wiphy. Gen2 gets a small `Owner::radio_kill_changed`
+accessor (module build). The Gen2 module service now sends every extension
+report whatever the carrier; the host refuses association reports when
+there is no association.
+
+**Not covered.** CSME's "not owner" hard block (no iwlmei in the module,
+§3.132). The radio LED: the LED class KABI needs the `PlatformDriver` cap,
+which the iwlwifi.ko manifest does not request. The thermal zone and
+cooling device: no KABI. Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_rfkill_record`; `wireless/module-host`
+`smoke_module_host_rfkill_report_sets_hw_state`.
+
+### 3.181 Gen3 WoWLAN net-detect: AX210 API89 (mvm) and Bz/Sc (mld) (B26)
+
+**Linux source.** `mvm/d3.c::{iwl_mvm_netdetect_config,__iwl_mvm_suspend,iwl_mvm_d3_notif_wait,iwl_mvm_nd_match_info_handler,iwl_mvm_query_netdetect_reasons,__iwl_mvm_resume}`,
+`mvm/scan.c::iwl_umac_scan_get_max_profiles`,
+`mld/d3.c::{iwl_mld_wowlan_suspend,iwl_mld_netdetect_config,iwl_mld_wait_d3_notif,iwl_mld_netdetect_match_info_handler,iwl_mld_process_netdetect_res,iwl_mld_wowlan_resume}`,
+`mld/mac80211.c` (`WIPHY_WOWLAN_NET_DETECT`, `max_nd_match_sets =
+IWL_SCAN_MAX_PROFILES_V2`, `NL80211_FEATURE_ND_RANDOM_MAC_ADDR`). Code:
+`mld_net_detect.rs` (suspend/resume), `sc_scheduled.rs`
+(`scheduled_firmware_start`, `scheduled_channels`, `scheduled_address`,
+`abort_scheduled_scan`, shared with the scheduled scan), `mld_d3.rs`,
+`mld_wowlan_device.rs`; reuses `mvm_d3.rs` (`parse_match_info`,
+`report_net_detect`).
+
+**Advertisement.** The §3.125 D3 surface gains net-detect with 8 match sets
+when SCAN_OFFLOAD_UPDATE_PROFILES is version 3 (mvm
+`iwl_umac_scan_get_max_profiles`; mld always 8; the only profile layout the
+Gen3 scheduled scan sends), plus the ND random-address feature.
+`wowlan_net_detect_limits` is the scheduled-scan limits with that match
+count; SET_WOWLAN re-validates against them.
+
+**Suspend.** An unassociated station with `nd_config` ("if we're not
+associated, this must be netdetect"): a running scheduled scan is stopped
+(`iwl_*_scan_stop(SCHED)`), then the scheduled-scan firmware start runs
+with the request (channels from its frequencies, else every NVM channel,
+non-PSC 6 GHz removed; the random address; directed probes under the
+scheduled-scan power rules), then D3_CONFIG_CMD (mvm: 10 s minimum sleep;
+mld: zeroed) and the D3 transport (§3.124). No WOWLAN_CONFIGURATION,
+patterns or offloads are sent. Without `nd_config`, or with any station,
+MLME, P2P or reset state, the ordinary suspend runs.
+
+**Resume.** D3 exit, then WOWLAN_INFO, the wake packet when its reason is
+set, D3_END, and OFFLOAD_MATCH_INFO_NOTIF (SCAN_GROUP 0xfc): mld expects it
+(`IWL_D3_ND_MATCH_INFO`; without it the resume fails and restarts), mvm
+takes it when it came (notification-based results). The report is
+`iwl_mvm_query_netdetect_reasons` / `iwl_mld_process_netdetect_res` (§3.122
+rules: a firmware reason reports only itself, no match is a non-wireless
+wake, profile `i` is match set `n - i - 1` with the frequencies its channel
+bits select from the request's channel list). Unless D3_END requires a
+reset, mvm stops the scan (SCAN_ABORT_UMAC of the scheduled slot); in mld
+the match info ended it (`scan.status = 0`). Success keeps the idle
+station running without a restart; anything else restarts.
+
+**Not covered.** Query-based results (only without WOWLAN_INFO
+notifications), the D3 power/regulatory updates of the resume (as
+§3.125), 11-profile firmwares, iwlwifi.ko (B29). Tests (unexecuted):
+`smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match`
+(`drivers/wireless/iwlwifi/gen3/wowlan`).
+
+### 3.182 User TX power on the AP/GO link (B16)
+
+**Linux source.** mac80211 `iface.c::__ieee80211_recalc_txpower` (an AP's
+`bss_conf.txpower` = min(channel power, `user_power_level`)) and
+BSS_CHANGED_TXPOWER into mvm/mac80211.c `iwl_mvm_set_tx_power`
+(`iwl_mvm_link_changed`) and mld/power.c `iwl_mld_set_tx_power`. Code:
+`ap_session.rs` (`user_link_power`, `service_power`), `mvm_ap_power.rs`,
+`mvm_txpower.rs` (`ap_user_power`, `ap_user_link`), `ap_device.rs`
+(`start_ap_power`), `mvm_ap_device.rs`, `device.rs`.
+
+**Behaviour.** The §3.85 user level now bounds AP and P2P GO links too. At
+the role's start the link's REDUCE_TX_POWER carries min(regulatory program
+power, user level) on Gen3, and on Gen2 the role's SET_LINK is the
+host-qualified planned power bounded by the user level (the SAR chain
+table and the acknowledged power used by the emission fence are
+unchanged). A later SET_WIPHY TX power change marks the AP session
+(BSS_CHANGED_TXPOWER) and the pump runs one control job that re-sends the
+link power from the current level; a failed re-send stops the AP.
+
+**Not covered.** Per-vif power (NL80211_FEATURE_VIF_TXPOWER is not
+advertised); iwlwifi.ko; the remaining B16 items of §3.88. Tests
+(unexecuted): `smoke_iwl_user_tx_power_bounds_ap_link`
+(`drivers/wireless/iwlwifi/power`).
+
+### 3.183 Starting while CSME owns the device (B24)
+
+**Linux source.** `pcie/gen1_2/trans.c::iwl_pcie_prepare_card_hw`
+(`trans->csme_own`), `mvm/ops.c::{iwl_op_mode_mvm_start,iwl_mvm_start_get_nvm,iwl_mvm_start_post_nvm,iwl_mvm_mei_sap_connected,iwl_mvm_sap_connected_wk}`,
+`mvm/mac80211.c::iwl_mvm_mac_start` (`iwl_mvm_mei_get_ownership`), iwlmei
+`iwl_mei_get_ownership` (`MEI_OWNERSHIP_RETAKE_TIMEOUT_MS`). Code:
+`bootstrap.rs` (`start`, `start_mvm`, `schedule`), `mei.rs`
+(`NOT_OWNER`, `wait_for_owner`, the `sap_connected`/`rfkill` callbacks).
+
+**Behaviour.** The mvm families (AX200/AX201, AX210/AX211) ask CSME for
+the device before the retained startup leaves `Parked`
+(`iwl_mvm_mei_get_ownership`, 500 ms). A refusal or timeout no longer
+fails the device for good: it stays parked, registers nothing, and the
+startup waits for SAP to connect (`sap_connected` → `sap_connected_wk`) or
+CSME to hand the device over (iwlmei's ownership reply clears the "not
+owner" RF-kill; iwlmei repeats the request after 60 s), at most 60 s
+between tries, without consuming the firmware-staging attempts. Once CSME
+grants ownership the ordinary start runs (the later ownership request in
+`Hardware::start` returns at once). Without SAP, or with AMT off, nothing
+changes. Bz/Sc (mld) have no iwlmei.
+
+**Not covered.** Linux registers the wiphy at once from CSME's NVM
+(`iwl_mei_get_nvm`, `iwl_parse_mei_nvm_data`) with the hard RF-kill
+"not owner" set and loads firmware at interface up; NARF boots firmware at
+probe, so its interface appears only when CSME hands the device over (the
+Linux path for a NULL CSME NVM). A device already started that CSME takes
+later keeps §3.132's RF-kill behaviour. Tests (unexecuted):
+`smoke_iwl_mei_deferred_start_retries_on_sap_events`
+(`drivers/wireless/iwlwifi/mei`).
+
+### 3.184 AX210 POWER_TABLE 32K clock from BIOS ECKV (B23, part)
+
+**Linux source.** `mvm/fw.c::iwl_mvm_get_bios_tables` (`mvm->ext_clock_valid
+= !iwl_bios_get_eckv(..) && eckv`), `mvm/power.c::iwl_mvm_power_update_device`
+(`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK`), `fw/regulatory.c::iwl_bios_get_eckv`.
+Code: `bios.rs` (`eckv_valid`), `mld_platform.rs` (`ext_clock_valid_for`),
+`runtime_mld_power.rs` (`mvm89_ext_clock_valid`), `mld_start.rs`, `ps.rs`
+(`Firmware::ext_clock_valid`).
+
+**Behaviour.** AX210/AX211 (mvm API89) read ECKV once at boot, before the
+first POWER_TABLE_CMD (Gen3 otherwise reads the BIOS tables lazily at the
+first association), and set bit 12 in that command and in every device
+power command the station power owner sends later. mld (Bz/Sc) never sets
+it, as Linux; Gen2 already did (§3.101). The module uses the same acquisition
+and publication owner through the bound-device BIOS KABI (§3.179).
+
+**Remaining B23 ownership.** Gen3 context-info ECKV/DSBR/STEP and WPFC
+are §3.187, which also records the puncturing/SAR-selection applicability.
+WRDD as an initial regulatory hint and UEFI OEM PNVM/reduced-power images
+remain open. Tests (unexecuted):
+`smoke_iwl_bios_scalar_tables_follow_linux` (extended).
+
+
+### 3.175 iwlwifi.ko monitor mode (B29, part; Gen2 and Gen3)
+
+**Linux.** As §3.110 / §3.111: `WANT_MONITOR_VIF`, a monitor never paired
+with another vif, the LISTENER MAC with its fixed promiscuous filter, the
+monitor/sniffer station and its TID-8 queue, and mac80211's radiotap RX.
+
+**Module.** `module/monitor.rs` carries the netdev side for both radios over
+the `WIFI` host's `SET_IFTYPE` (station 2 / monitor 6) and
+`SET_MONITOR_CHANNEL` events and the `narf_netif_set_link_layer` /
+`narf_netif_monitor_*` exports, the path `mt76.ko` uses. MONITOR (mode bit
+4) is advertised exactly when the built-in one is: Gen3 on
+`monitor_session::supported`, Gen2 on `Owner::monitor_capable` (the API77
+ABI tuple is read at NVM time without retaining an AP consumer, so the
+module's station paths are unchanged). The role switch is down-only and is
+refused while associated, suspended, with a capture running or a station
+owner mid-operation; entering keeps cfg80211's default chandef unless a
+channel is kept. `SET_MONITOR_CHANNEL` is validated by `monitor_wire::Plan`
+against the NVM. On administrative UP with the radiotap link layer the
+service step starts the listener (Gen3 `Session::start_listener`, Gen2
+`Owner::monitor_start` with no power source) after a restart when the
+transport is stopped, and only after its receipts takes the kernel capture
+token. REPLY_RX_MPDU_CMD and RX_NO_DATA_NOTIF captures (§3.110, §3.114) go
+to AF_PACKET. DOWN, mode change, system suspend or a failure retire the
+token and run the bounded transport stop; the next listener or station
+operation restarts the firmware. A failed start is not retried until DOWN
+or a new channel. Scan and connect are refused (`-EBUSY`) in monitor mode,
+as built in. The module registers `ext::MONITOR_FLAGS`
+(drivers/wireless/specification/spec.md §4.1): the shell then takes a
+MONITOR_FLAGS mask of CONTROL / OTHER_BSS only (`monitor_wire::flags_supported`).
+
+**Not covered.** Injection (§3.112 / §3.113): the KABI has no monitor TX
+hook, so the listener holds no emission program. The MU-MIMO air sniffer
+(§3.117): the host carries no MU_MIMO_GROUP_DATA / follow address. Tests
+(unexecuted): `wireless/module-host`
+`smoke_module_host_monitor_flags_follow_ext_flags`; the module listener
+itself is reached only through the module loader.
+
+### 3.163 6 GHz further links (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 mlme.c `ieee80211_mgd_assoc` (every affiliated
+link, `ieee80211_determine_our_sta_mode` per link) and
+`ieee80211_assoc_config_link`; mld mac80211.c `iwl_mld_assign_vif_chanctx`
+and power.c `iwl_mld_send_ap_tx_power_constraint_cmd`; link.c
+`iwl_mld_get_link_grade`, `iwl_mld_get_dup_beacon_rssi_adjust` and
+`iwl_mld_get_psd_eirp_rssi_adjust` over mac80211's `link_conf->tpe`
+(parse.c `ieee80211_parse_tpe`, mlme.c `ieee80211_rearrange_tpe_psd`);
+scan.c `iwl_mld_int_mlo_scan_start`. Code: `sc_mlo_six.rs`,
+`six_ghz_grade.rs`, `six_ghz_station::prepare_link`, `scan_api::mlo_channels`.
+
+**Request and admission.** A 2.4/5 GHz MLD association now also requests
+an affiliated 6 GHz link (`Admission::further_phy`). The link is admitted
+from its own beacon as a 6 GHz association link is (§3.67:
+HE/EHT span, host/NVM/MCC rule, AP power type, TPE). It needs the same
+firmware contract: band in RX, native HE and AP_TX_POWER_CONSTRAINTS_CMD
+v1. It is requested with its selected 6 GHz PHY (`MldLinkPhy::SixGhz`).
+An accepted link's per-STA view refines the span
+(`six_ghz_station::Profile::refine`), then the HE/EHT profiles, the HE
+6 GHz PHY (bounded by the beacon's), MCC-limited QoS and the span's power
+follow. NARF requests 6 GHz only when the association's SAE uses
+hash-to-element.
+
+**Activation.** The ordinary further-link order (§3.66). After LINK
+MODIFY active, a 6 GHz link sends AP_TX_POWER_CONSTRAINTS_CMD (4:0xc v1)
+with `link_id` set to its FW link id, before its group keys; firmware
+takes a station's constraints only after activation.
+
+**Selection.** `iwl_mld_get_link_grade` raises a nonzero 6 GHz beacon
+RSSI before grading on the 5/6 GHz column. The increase is the
+duplicated-beacon bonus (3 dB per bandwidth doubling), else the PSD/EIRP
+gain of the used width over the primary 20 MHz (AP ceiling: 14 dBm for
+VLP, else 23 dBm), else 4 dB. Widths up to 320 MHz are graded. The
+internal MLO scan carries every usable link's channel in one request, a
+6 GHz channel FORCE_PASSIVE with no 6 GHz general flags.
+
+**Not covered.** Live TPE updates for an active 6 GHz further link
+(mld BSS_CHANGED_TPE resends the constraints): the link keeps its
+admission-time TPE, and its grade uses those elements. Further links when
+the association link is on 6 GHz, on roaming, or for a P2P client.
+Hunting-and-pecking SAE with a 6 GHz link. Tests (unexecuted):
+`smoke_iwl_mld_6ghz_dup_beacon_rssi_adjust`,
+`smoke_iwl_mld_6ghz_psd_eirp_rssi_adjust`,
+`smoke_iwl_mld_6ghz_tpe_psd_rearrange`,
+`smoke_iwl_mld_mlo_scan_mixes_6ghz_passive`
+(`drivers/wireless/iwlwifi/mlo`).
+
+### 3.176 iwlwifi.ko scheduled scan (B29, part; Gen3 idle station)
+
+**Linux.** `iwl_mvm_mac_sched_scan_start` / `iwl_mld_mac80211_sched_scan_start`
+(`iwl_*_sched_scan_start`: SCAN_OFFLOAD_UPDATE_PROFILES, SCAN_REQ_UMAC on
+the scheduled UID), the MATCH_FOUND / iteration / SCAN_COMPLETE_UMAC
+notifications (`ieee80211_sched_scan_results`,
+`ieee80211_sched_scan_stopped`) and `iwl_*_scan_stop(SCHED)`.
+
+**Host.** The `WIFI` host gains `ext::SCHED_SCAN`
+(drivers/wireless/specification/spec.md §4.1, `narf_wireless::module_wire`):
+the module reports its limits once (`SCHED_SCAN_SUPPORT`, with the
+pass-all flag); nl80211 START/STOP_SCHED_SCAN become `SCHED_SCAN_START`
+(the parsed request) and `SCHED_SCAN_STOP`; found BSSs arrive as
+`SCHED_SCAN_RESULT` and are published by `SCHED_SCAN_RESULTS` into the
+GET_SCAN cache before NL80211_CMD_SCHED_SCAN_RESULTS; a module-side end is
+`SCHED_SCAN_STOPPED`. The module validates the request in its callback;
+the firmware start runs afterwards, and its failure is reported as
+STOPPED (built in, START waits for the receipt).
+
+**Module.** The Gen3 radio reports the built-in limits
+(`Device::scheduled_support`: 8 match sets, 20 SSIDs, 256 IE octets, two
+plans of 65535 s / 254 iterations, every NVM channel, random address,
+pass-all). The firmware steps are the built-in ones, now shared in
+`scheduled_start.rs` (`sc_scheduled.rs` delegates to it): channels from the
+request's frequencies (non-PSC 6 GHz removed), the masked random address,
+the probe power and MCC for directed probes, the profiles and
+SCAN_REQ_UMAC, the notification pass, and SCAN_ABORT_UMAC with its
+terminal UID. A host request epoch makes a START that the host already
+stopped a no-op, and retires a scan that outlived its request. A scan
+or connect is refused (`-EBUSY`) while the scheduled scan runs, as built
+in; system suspend ends it (reported as STOPPED). A malformed scan
+notification stops the transport and ends the request.
+
+**Not covered.** The associated (MLD serving-link) scheduled scan: its
+RF authority (`mld_policy::ScanAuthority`) is bound to the built-in
+device, so the module refuses a start while associated, as mvm does.
+The Gen2 radio is §3.177, net-detect §3.178.
+Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_sched_scan_records`; `wireless/module-host`
+`smoke_module_host_sched_scan_follows_ext_flags`.
+
+
+### 3.185 Firmware debug ini TLVs and the DRAM monitor (B28, part 2)
+
+**Linux source.** iwl-dbg-tlv.c (`iwl_dbg_tlv_alloc` and its per-type
+allocators, `iwl_dbg_tlv_init_cfg`, `iwl_dbg_tlv_alloc_fragments`,
+`iwl_dbg_tlv_update_drams`, `iwl_dbg_tlv_apply_buffers`,
+`iwl_dbg_tlv_send_hcmds`, `iwl_dbg_tlv_apply_config`,
+`iwl_dbg_tlv_gen_active_trig_list`, `_iwl_dbg_tlv_time_point`), iwl-drv.c
+(`enable_ini`, `domains_bitmap`), pcie/ctxt-info-v2.c
+(`iwl_pcie_ctxt_info_dbg_enable`), pcie/gen1_2/trans.c
+(`iwl_pcie_apply_destination_ini`). Code: `debug_ini.rs` (state, layouts),
+`runtime_debug_ini.rs` (DMA fragments, device writes).
+
+**Behaviour.** The firmware file's TLVs 0x1000005..0x100000a are kept
+with Linux's default `enable_ini` (`ENABLE_INI`: always-on domain only),
+version table and per-type checks; a rejected TLV marks the config
+corrupted, which still counts as ini-valid. Time points: `EARLY` (before
+the boot context is published, every start) builds the active trigger
+lists once, allocates the DRAM monitor fragments of the first configured
+location (Gen2 one DBGC1 fragment, AX210 up to DBGC3, Bz/Sc all; halving
+retry, `min_size`), clears them on later starts, writes `iwl_dram_info`
+into DBGC1's first fragment with capability 104, applies `EARLY` config
+sets and gives DBGC1 to the firmware: Gen3 through the context-info
+scratch (`EARLY_DEBUG_EN` plus the DRAM/SMEM/NPK destination bit,
+`hwm_cfg` base/size/`ucode_preset`), Gen2 through
+`MON_BUFF_BASE/END_ADDR_VER2` or `CSR_HW_IF_CONFIG_REG` bit 7 (SMEM).
+`AFTER_ALIVE` (after ALIVE and the PNVM) sends `BUFFER_ALLOCATION`
+(DEBUG_GROUP 0x8, capability 93 without 104) for the other fragments, the
+TLV host commands and config sets; `POST_INIT` and `PERIODIC` follow the
+op mode's init sequence (host commands; config at `POST_INIT`).
+`FW_ASSERT` / `FW_HW_ERROR` (MSI-X `HW_ERR`) apply their config sets after
+the error logs (§3.107); their host commands are not sent (the firmware is
+dead). Config sets: periphery MAC (prph under NIC access), device memory,
+CSR, `DBGC_DRAM_ADDR` (`iwl_dbgc1_info` into SMEM) and
+`PERIPH_SCRATCH_HWM`. The fragments live with the transport's DMA
+resources and survive restarts. Both builds. The always-on TLVs of the
+shipped AX200/AX210/Bz/Sc images are regions and triggers (plus Bz/Sc
+assert config sets); their buffer allocations and host commands sit in
+preset domains, so by default no DRAM monitor is allocated, as in Linux.
+
+**Not covered.** The external `iwl-debug-yoyo.bin` and the `enable_ini`
+presets (no module parameter; `debug_ini::ini_domains` mirrors their
+domain selection), the legacy (non-ini) monitor Linux allocates on Gen3
+when no ini TLV is valid, the time points NARF has no hook for (TX/assoc
+failures, missed beacons, D3, scan, EMLSR, user trigger), periodic
+trigger timers. Trigger collection is §3.186. Tests (unexecuted):
+`smoke_iwl_debug_ini_tlv_alloc_follows_linux`,
+`smoke_iwl_debug_ini_active_triggers_and_init_cfg`,
+`smoke_iwl_debug_ini_dram_monitor`, `smoke_iwl_debug_ini_config_sets`
+(`drivers/wireless/iwlwifi/fw_dump`).
+
+### 3.153 Station management frame registration and TX (B18 prerequisite; Gen2 and Gen3 station netdevs, implementation, validation pending)
+
+Linux: net/wireless/mlme.c (`cfg80211_mlme_register_mgmt`,
+`cfg80211_rx_mgmt_ext`, `cfg80211_mlme_mgmt_tx`), net/mac80211/offchannel.c
+(`ieee80211_mgmt_tx`, `ieee80211_mgmt_tx_cancel_wait`), net/mac80211/rx.c
+(`ieee80211_rx_h_action`, `ieee80211_drop_unencrypted_mgmt`,
+`ieee80211_rx_h_userspace_mgmt`), net/mac80211/main.c
+(`ieee80211_default_mgmt_stypes`), mvm/mac80211.c `iwl_mvm_mac_tx` (no
+station and not off-channel: through the AP station), mld/tx.c
+`iwl_mld_get_tx_queue_id` (a station frame without a station TXQ that is
+not off-channel is dropped).
+
+The managed (iftype 2) netdevs of both generations let nl80211 own
+REGISTER_FRAME (`mgmt_rx_stypes` = Action | Authentication | Probe Request,
+wireless spec §3.1) and opt into the native station FRAME
+(`async_radio_management_tx_control`). RX (`station_frames.rs`): an Action
+frame from the AP that no station handler consumes (mac80211's
+`ieee80211_rx_h_action` set: Block Ack, HT, SA Query Request, spectrum
+measurement / channel switch, (protected dual of) public ECSA, VHT
+operating mode / group ID, the station's Protected EHT actions) is handed
+to `nl80211::rx_mgmt` with its decrypted body, the header keeping the
+Protected bit (an MLO AP's link addresses become MLD addresses); under PMF
+a robust frame must be protected (Gen3 `robust_unicast_body`, Gen2 station-0
+decryption and the management PN), a non-robust one may be clear. From
+another transmitter only Public, Self-Protected and Spectrum Management
+Action frames and Authentication frames (PASN) to us pass. Frames are
+collected in the receive pass (Gen3 `Connection`, Gen2 data owner) and
+delivered after the native locks are released. TX: `cfg80211_mlme_mgmt_tx`'s
+station checks run in nl80211; `ieee80211_mgmt_tx`'s routing without a
+remain-on-channel follows (unassociated: -EINVAL without a channel, -EBUSY
+with one; a channel other than an operating link's: -EBUSY; MLO to a peer
+other than the AP MLD: -EBUSY); the frame then goes out on the AP station's
+management queue with the driver's sequence number, the Protected bit for a
+robust frame under PMF with a pairwise key, the management rate (lowest
+basic OFDM rate for NO_CCK at 2.4 GHz), and MLD-to-link address projection
+to the AP MLD; on mld (Bz/Sc) a frame to a non-AP peer reports no ACK
+unsent, on mvm (AX210, AX200/AX201) it goes through the AP. Gen3 runs it as
+ordered control work (waiting for the slot), Gen2 as an owner operation in
+`DataPrepared`; FRAME_TX_STATUS carries the firmware's ACK and the cookie.
+FRAME_WAIT_CANCEL is accepted and answers -ENOENT (no frame waits
+off-channel).
+
+Not covered: off-channel FRAME (no station remain-on-channel: HOT_SPOT_CMD /
+ROC_CMD with an AUX station), so WIPHY_FLAG_OFFCHAN_TX and DURATION stay
+unadvertised; returning an unclaimed Action frame with the 0x80 category bit
+(`ieee80211_rx_h_action_return`); frames from non-AP transmitters on an MLO
+link; Probe Request delivery (registered, never passed by the station MAC
+filter, as on Linux mvm); `iwlwifi.ko`. Tests (unexecuted):
+`wireless/mgmt_rx` `smoke_nl80211_mgmt_register_rules`,
+`smoke_nl80211_mgmt_release_and_purge`, `smoke_nl80211_mgmt_send_layout`,
+`smoke_nl80211_station_frame_checks`; `drivers/wireless/iwlwifi/frames`
+`smoke_iwl_station_frames_rx_classification`,
+`smoke_iwl_station_frames_tx_route`,
+`smoke_iwl_station_frames_tx_frame_and_rate`,
+`smoke_iwl_station_management_rx_collection`.
+
+### 3.177 iwlwifi.ko Gen2 scheduled scan (B29, part; AX200/AX201 idle station)
+
+**Linux.** `mvm/scan.c::iwl_mvm_sched_scan_start` (SCAN_OFFLOAD_UPDATE_PROFILES_CMD
+with `iwl_umac_scan_get_max_profiles` profiles, SCAN_REQ_UMAC on the
+scheduled UID), `iwl_mvm_rx_umac_scan_iter_complete_notif` /
+`iwl_mvm_rx_scan_match_found` (`ieee80211_sched_scan_results`),
+`iwl_mvm_rx_umac_scan_complete_notif` (`ieee80211_sched_scan_stopped`),
+`iwl_mvm_scan_stop(SCHED)`, and `iwl_mvm_check_running_scans` (a host scan
+stops the scheduled one, `notify = true`).
+
+**Module.** `module/mvm_scheduled.rs` runs the built-in API77 owner
+(`mvm_scheduled.rs`, now compiled in both builds) over the §3.176 host
+surface. The limits are `Device::scheduled_support`'s: 8 match sets with
+SCAN_OFFLOAD_UPDATE_PROFILES v3 else 11, 20 SSIDs, 256 IE octets, two plans
+of 65535 s / 254 iterations, every NVM channel, random address, pass-all.
+START is admitted for an idle Configured (or failed: restarted first)
+owner with valid profiles and channels (the request's frequencies, else the
+NVM channels the domain lets the station receive on) and runs
+`scheduled_start_using` under the passive channel-policy fence, with the
+scan power program only for directed probes. While it runs, the service
+polls only the scan (`scheduled_tick`): matches are published (and kept for
+a `CONNECT` without BSSID) only while the scan's receive fence holds, a
+firmware completion ends the request, a failed poll fails the station.
+As built in (`ensure_scheduled_stopped`), a host scan, a join, a close or
+system sleep stops the scan first (SCAN_ABORT_UMAC and its terminal UID),
+reported as `SCHED_SCAN_STOPPED`; a failed stop leaves the station for the
+restart. The host request epoch replaces the built-in scan generation.
+
+**Not covered.** The associated scheduled scan (mvm idle-only as built in).
+Tests: none new (the wire and host records are §3.176's).
+
+### 3.164 MLO channel switch following (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_sta_process_chanswitch`
+(per link, `IEEE80211_CSA_SOURCE_OTHER_LINK`),
+`ieee80211_mgd_check_cross_link_csa`,
+`ieee80211_sta_other_link_csa_disappeared`, `ieee80211_csa_switch_work`
+(inactive link), `link.c` `ieee80211_set_active_links` (switch work queued
+for a link deactivated during its CSA); iwl mld `mac80211.c`
+`iwl_mld_pre_channel_switch` / `_abort_channel_switch` /
+`_post_channel_switch`, `link.c` `iwl_mld_change_link_in_fw`
+(`silent_deactivation` -> `block_tx`), `mlo.c`
+`iwl_mld_emlsr_disallowed_with_link` (`csa_active`), `notif.c`
+`iwl_mld_handle_channel_switch_start_notif` / `_error_notif`; cfg80211
+`nl80211_ch_switch_notify` (MLO_LINK_ID). Code: `connection_mlo_csa.rs`,
+`connection_csa.rs` (per-link `LinkState`), `csa.rs` (`process_link`,
+`rnr_link_channel`, `switch_delay_ms`), `sc_mlo.rs`
+(`switch_link_channel`, `deactivation`, `Binding::with_link_channel`),
+`sc_mlo_assoc.rs` (`ValidLink::switch_channel`).
+
+**Behaviour.** The §3.93 owner is installed for an MLD association whose
+association link is on 2.4/5 GHz, and every 2.4/5 GHz valid link keeps its
+own CSA state. Sources: the link's own beacon, its per-STA profile in any
+other active link's Basic MLE (no profile is "no CSA"), and CSA actions
+on the receiving link. A switch starting in EMLSR exits EMLSR
+(EXIT_CSA, with its prevention bookkeeping), keeping the primary link or
+the other link when the primary switches with quiet; a link left under a
+quiet CSA is deactivated with LINK MODIFY `block_tx = 1` (byte 32). Link
+selection marks a `csa_active` link as disallowed for EMLSR.
+CHANNEL_SWITCH_START_NOTIF (v3 link id) and _ERROR_NOTIF are routed by FW
+link owner; a start for a link without a known CSA is cancelled with that
+id. An active link switches on the start notification: the association
+link as §3.93 (also moving the binding's channel and the retained
+association-link bodies), a further link on its own PHY id (LINK
+deactivate, PHY REMOVE/ADD, its per-link TX power, LINK RATES_INFO then
+ACTIVE, its link STA's TLC) with its PHY, power and channel re-derived
+from its own elements; the first beacon on the new channel posts it. An
+inactive link (including one deactivated during its CSA) takes the new
+chandef at `(max(count,1)-1) * beacon_int` TU without firmware commands.
+An inactive link's announcement that vanished from the profile is aborted
+when the reporting beacon's RNR shows the link on another channel; no RNR
+entry (or an operating class without a band) disconnects. nl80211
+CH_SWITCH_STARTED_NOTIFY / CH_SWITCH_NOTIFY carry `NL80211_ATTR_MLO_LINK_ID`
+(narf-wireless `nl80211::notify_link_channel_switch`) and a completed
+switch refreshes the reported MLO links' channels. narf-wireless
+`association::mlo::basic_profile_elements` returns a link's per-STA profile
+elements.
+
+**Not covered.** 6 GHz links (association or further) do not follow a CSA
+(as the single-link 6 GHz owner). The software switch of an inactive link
+uses the RNR only to detect an abort; TPE re-arrangement for the new
+channel and DBE state do not exist. iwlwifi.ko's channel-switch report has
+no link id. Tests (unexecuted): `smoke_iwl_csa_other_link_inactive_and_rnr`
+(`drivers/wireless/iwlwifi/csa`),
+`smoke_iwl_mld_silent_deactivation_and_link_channel`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_mld_cross_link_profile_elements`
+(narf-wireless association).
+
+### 3.165 MLO roaming (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_mgd_assoc` (an MLD roams
+with a fresh multi-link association; `req->prev_bssid` becomes the
+Reassociation Request's current AP, `ieee80211_send_assoc`), cfg80211
+`CONNECT_REQ_MLO_SUPPORT`; IEEE 802.11be 9.4.1.13 (a non-AP MLD's Current
+AP Address is the AP MLD's MLD MAC address). Code: `device_roam.rs`,
+`connection.rs` `prepare_links`, narf-wireless `WirelessNetIface::roam_mlo`
+and the nl80211 CONNECT dispatch.
+
+**Behaviour.** A roam CONNECT that carries `NL80211_ATTR_MLO_SUPPORT` on an
+MLO wiphy calls `roam_mlo` (default `roam`). The iwlwifi roam requests, as a
+fresh MLO association does, every other affiliated link of the target's AP
+MLD seen in the latest scan (`scan_candidates`); the native owner admits or
+drops each one exactly as at association (`prepare_links` no longer skips
+further links for a reassociation). The Reassociation Request carries the
+per-STA profiles after its current-AP field (already offset there) and
+names the old AP MLD's MLD address as the current AP when the old
+association was an MLD (else the old BSSID). The new connection is built
+fresh: binding, valid links, EMLSR/TTLM and the MLO scan selector start
+from their defaults, as mac80211 rebuilds them, and an MLO roam reports
+its links (`mlo_connection`).
+
+**Not covered.** iwlwifi.ko roams without further links. A roam is still
+disassociate-then-reassociate (no FT over the MLD). Tests (unexecuted):
+`smoke_nl80211_connect_mlo_roam_uses_roam_mlo` (`wireless/nl80211`); the
+request and admission paths are the association's (§3.163).
+
+### 3.154 Hardware timestamps of TM/FTM frames (B18; Gen2 and Gen3 station netdevs, implementation, validation pending)
+
+Linux: mvm/time-sync.c (`iwl_mvm_time_sync_config`, `iwl_mvm_time_sync_frame`,
+`iwl_mvm_time_sync_msmt_event`, `iwl_mvm_time_sync_msmt_confirm_event`),
+mvm/mac80211.c (`iwl_mvm_set_hw_timestamp`, `hw_timestamp_max_peers` with
+`IWL_UCODE_TLV_CAPA_TIME_SYNC_BOTH_FTM_TM`), mvm/fw.c (resend in HW
+restart), mld/time_sync.c and mld/mac80211.c (`hw_timestamp_max_peers = 1`,
+notifications at version 1), fw/api/datapath.h, net/mac80211 rx.c / status.c
+(`rx_tstamp`/`ack_tstamp` for `ieee80211_is_timing_measurement` /
+`ieee80211_is_ftm`).
+
+The station netdev advertises one timestamp peer on AX200/AX201 and AX210
+with CAPA 108 and on Bz/Sc when both LEGACY_GROUP notifications
+(WNM_80211V_TIMING_MEASUREMENT_NOTIFICATION 0x67,
+..._CONFIRM_NOTIFICATION 0x68) are version 1; the configuration command
+WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD (DATA_PATH_GROUP 0x4,
+`iwl_time_sync_cfg_cmd` VER_1: protocols TM|FTM or 0, peer) must be
+unlisted or version 1 (`time_sync.rs`). SET_HW_TIMESTAMP needs a peer
+(-EOPNOTSUPP) and another peer while one is active is -ENOBUFS; the command
+runs as Gen3 control work or a Gen2 owner operation and its result answers
+the request. An active configuration is resent by the first maintenance
+pass after a firmware restart. With the §3.153 paths, a Timing Measurement
+(WNM-Unprotected action 1, at least 38 octets) or FTM (Public action 33, at
+least 44 octets) frame from the peer is held until its measurement
+notification (196 octets; peer and dialog token match, earlier held frames
+are dropped) gives t2 (RX) and t3 (ACK TX); a sent one waits up to 100 ms
+after its ACK status for the confirmation (36 octets) giving t1 (TX) and t4
+(ACK RX), and reports without timestamps when none arrives. Times are GP2 in
+10 ns units converted by the device's PHC (`ptp::adj_time`, §3.116) and
+reach userspace in NL80211_CMD_FRAME and FRAME_TX_STATUS.
+
+Not covered: the AP/GO and P2P interfaces (the timestamped frame paths are
+the station's), off-channel FTM/TM frames (§3.153), the PTP context element
+of the notification, `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD), and
+`iwlwifi.ko`. Native tests (passed on both architectures, 2026-12-03): `wireless/hw_timestamp`
+`smoke_nl80211_set_hw_timestamp_parse`; `drivers/wireless/iwlwifi/time_sync`
+`smoke_iwl_time_sync_layouts`, `smoke_iwl_time_sync_hold_and_config`.
+
+### 3.166 MLO WoWLAN (B27/B26, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `d3.c` `iwl_mld_wowlan_config`
+(`iwl_mld_block_emlsr_sync(IWL_MLD_EMLSR_BLOCKED_WOWLAN)` keeping the
+primary link, one AP link STA), `iwl_mld_convert_mlo_keys`,
+`iwl_mld_mlo_rekey`, `iwl_mld_update_sec_keys`, `iwl_mld_wowlan_resume`
+(`iwl_mld_unblock_emlsr`); fw/api `d3.h` `struct iwl_wowlan_mlo_gtk`,
+`enum iwl_wowlan_mlo_gtk_flag`/`_type`, `WOWLAN_MAX_MLO_KEYS`. Code:
+`connection_mlo_wowlan.rs`, `connection_wowlan.rs`, `mld_d3.rs`
+(`mlo_gtks`), `mvm_d3.rs` (`MloGtk`).
+
+**Behaviour.** An MLD association is WoWLAN-eligible while its association
+link is active and is the primary (or only) link. Suspend blocks EMLSR
+(WOWLAN) keeping the primary, applies the single-link set before
+WOWLAN_CONFIGURATION, and requires the association link alone (STA 0)
+afterwards. WOWLAN_INFO v5/v6 `mlo_gtks` (at most 18) are decoded
+(key id bits 1-3, link id 4-7, type 8-9, little-endian PN). When the GTK was
+rekeyed, after the active link's ordinary GTK/IGTK adoption, each MLO key of
+a valid inactive link replaces that link's GTK (id 1..3) or IGTK (4/5) with
+the cipher and length of the key it rekeys and its PN as the RX floor (no
+firmware command: the link has no STA); out-of-range entries, active or
+unknown links are skipped. A kept connection unblocks EMLSR (a fully
+unblocked EMLSR rescans).
+
+**Not covered.** A primary-link switch (a further link serving alone) takes
+the ordinary suspend: the native WoWLAN owner holds only the association
+link's counters and keys. BIGTK (single-link or MLO) has no host owner and
+fails closed / is skipped. Tests (unexecuted): `smoke_mld_d3_info_v3_v5_v6_layouts`
+extended with the MLO GTK decode (`drivers/wireless/iwlwifi/d3`).
+
+### 3.167 EMLSR exits on link signal; low latency in link selection (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `stats.c` `iwl_mld_process_per_link_stats`,
+`iwl_mld_update_link_sig`; `mlo.c` `iwl_mld_get_emlsr_rssi_thresh`,
+`iwl_mld_exit_emlsr`, `iwl_mld_channel_load_allows_emlsr`
+(`iwl_mld_vif_low_latency`); `constants.h`
+`IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH`, `IWL_MLD_LOW_RSSI_THRESH_*`; fw/api
+`stats.h` `struct iwl_stats_ntfy_per_link`. Code:
+`connection_mlo_signal.rs`, `sc_emlsr.rs` (`per_link_signals`,
+`Emlsr::link_signal`), `connection_ps.rs` (`traffic_low_latency`).
+
+**Behaviour.** Each STATISTICS_OPER_NOTIF (v3/v4 exact sizes) of a
+multi-link association reads `per_link[fw_id].beacon_filter_average_energy`
+for every owned FW link (signal = -energy; zero is skipped). Outside EMLSR a
+signal below -72 dBm requests an internal MLO scan; in EMLSR a link below
+the low EMLSR threshold of its width exits EMLSR (`EXIT_LOW_RSSI`, with the
+prevention bookkeeping) keeping the other active link. Link selection passes
+the traffic low-latency state (low_latency.rs) to the channel-load rule, so
+a low-latency vif is allowed EMLSR whenever the primary's load clears the
+minimum.
+
+**Not covered.** The channel-load triggers are §3.168; RFI has no EMLSR
+trigger in Linux 7.3/7.4 mld (`IWL_MLD_EMLSR_EXIT_RFI` is only declared); low-latency
+causes other than traffic do not exist natively. Tests (unexecuted):
+`smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan`
+(`drivers/wireless/iwlwifi/mlo`).
+
+### 3.168 EMLSR and link-selection triggers on channel load (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `stats.c` `iwl_mld_handle_stats_oper_notif`,
+`iwl_mld_fill_chanctx_stats`; `mlo.c` `iwl_mld_emlsr_check_chan_load`,
+`iwl_mld_chan_load_update_iter`, `iwl_mld_get_min_chan_load_thresh`,
+`iwl_mld_retry_emlsr`, `_iwl_mld_exit_emlsr`
+(`iwl_mld_clear_avg_chan_load_iter`); `link.c`
+`iwl_mld_chan_load_requires_scan` (`link_chan_load_thresh_tbl`),
+`iwl_mld_get_chan_load_by_others`, `iwl_mld_get_chan_load_from_element`;
+`constants.h` `IWL_MLD_EXIT_EMLSR_CHAN_LOAD`. Code:
+`connection_mlo_signal.rs` (`phy_loads`), `sc_emlsr.rs`
+(`chan_load_requires_scan`, `Emlsr::chan_load_check`).
+
+**Behaviour.** STATISTICS_OPER_NOTIF is processed in Linux order: per-link
+signals (§3.167), then per-PHY load. Each PHY with a channel context and an
+accepted load updates `avg_channel_load_not_by_us` and runs the check for a
+multi-link association. Every active link on that PHY whose beacon carries a
+BSS Load element moves through levels 1–3 (enter at 45/70/85 %, keep down
+to 40/65/80 %); a level-up requests an internal MLO scan (in EMLSR only for
+the primary link). On the primary's PHY, EMLSR exits (`EXIT_CHAN_LOAD`,
+prevention bookkeeping, keep the primary) when the primary's BSS Load
+utilisation minus our own load is below 2 %; outside EMLSR, the average
+crossing the width's minimum (10/7/5 %), 25, 40 or 50 % retries EMLSR (an
+internal MLO scan when EMLSR-capable and unblocked). A link's level restarts
+at none each time it is activated. Any EMLSR exit zeroes every PHY's
+average before its next use. The element comes from the newest Beacon an
+internal MLO scan saw for that link (cfg80211 `bss->beacon_ies`), else the
+beacon the link was admitted from.
+
+**Not covered.** Beacons heard outside the internal MLO scan (user scans,
+the live beacon of a changed CRC) do not refresh a link's BSS Load. Tests
+(unexecuted): `smoke_iwl_mld_chan_load_levels_and_emlsr_triggers`
+(`drivers/wireless/iwlwifi/mlo`).
+
+### 3.178 iwlwifi.ko WoWLAN net-detect (B29, part; Gen2 and Gen3)
+
+**Linux.** `mvm/d3.c::{__iwl_mvm_suspend,iwl_mvm_netdetect_config,__iwl_mvm_resume,iwl_mvm_query_netdetect_reasons}`
+(AX200/AX201 and AX210), `mld/d3.c::{iwl_mld_wowlan_suspend,iwl_mld_netdetect_config,iwl_mld_wowlan_resume,iwl_mld_process_netdetect_res}`
+(Bz/Sc); `nl80211_parse_wowlan_nd` with the wiphy's scheduled-scan limits
+and `max_nd_match_sets`.
+
+**Host.** `WOWLAN_SUPPORT` carries `max_nd_match_sets` in its formerly
+reserved byte 3 and the ND random-address flag as 0x20 (old modules send
+zero: no net-detect). With match sets the shell answers
+`wowlan_net_detect_limits` with the module's `SCHED_SCAN_SUPPORT` and that
+match count (the trait's low-power profile without one). `SET_WOWLAN`
+gains trigger 0x08: the `nd_config` follows the patterns as the
+`SCHED_SCAN_START` record (drivers/wireless/specification/spec.md §4.1).
+
+**Module.** Both radios advertise the built-in D3 surface's net-detect
+(`mvm_d3::support` / `mld_d3::Api::support`: the match sets of the
+admitted SCAN_OFFLOAD_UPDATE_PROFILES version, ND random address).
+`SET_WOWLAN` re-validates with `Wake::from_config` as built in. A system
+suspend of an unassociated station with `nd_config`:
+
+- Gen2 (`module/mvm_net_detect.rs`): the ordinary close (which also ends a
+  scheduled scan, §3.177), the channels of `net_detect_channels`, then
+  `Owner::net_detect_suspend` (scheduled start, D3_CONFIG_CMD, D3
+  transport) under the passive channel fence, with the scan power program
+  only for directed probes. Resume: `Owner::net_detect_resume`; a kept
+  idle station continues without a restart.
+- Gen3 (`module/net_detect.rs`): a running scheduled scan stops (reported
+  STOPPED), the scheduled-start preflight, `scheduled_start::firmware_start`,
+  D3_CONFIG_CMD (mvm 10 s, mld zeroed) and the D3 transport. Resume: the
+  D3 exit, notifications, match report and mvm scan stop, now shared with
+  the built-in device in `mld_net_detect_d3.rs` (`mld_net_detect.rs`
+  delegates).
+
+A failed D3 entry stops the transport and aborts the suspend; any other
+resume outcome restarts the station, as built in.
+
+**Not covered.** The wake report is kept, not delivered (as built in);
+the built-in gaps of §3.181 (query-based results, the resume's D3
+power/regulatory updates, 11-profile Gen3 firmwares). Tests (unexecuted):
+`wireless/module-wire` `smoke_module_wire_wowlan_net_detect_records`;
+`wireless/module-host` `smoke_module_host_wowlan_net_detect_limits`.
+
+### 3.186 Region-based firmware error dump (B28, part 3)
+
+**Linux source.** fw/dbg.c (`iwl_fw_error_ini_dump`,
+`iwl_dump_ini_file_gen`, `iwl_dump_ini_trigger`,
+`iwl_dump_ini_dump_regions_prep`, `iwl_dump_ini_mem_prep`,
+`iwl_dump_ini_mem`, `iwl_dump_ini_info`, `iwl_dump_ini_region_ops`,
+`iwl_fw_dbg_ini_collect`, `iwl_fw_dbg_collect_sync`), iwl-dbg-tlv.c
+(`iwl_dbg_tlv_tp_trigger`), fw/error-dump.h, drivers/base/devcoredump.c.
+Code: `fw_ini_dump.rs` (file format, region collectors),
+`runtime_debug_ini.rs` (`debug_sync_time_point`, device reads),
+`fw_coredump.rs` (the file).
+
+**Behaviour.** At `FW_ASSERT` / `FW_HW_ERROR` (after the error logs of
+§3.107) and `HOST_ALIVE_TIMEOUT` (ALIVE not received), each active
+trigger of the time point (§3.185) with occurrences left fires once,
+synchronously: the regions of its mask minus the unsupported ones, in id
+order, with the verbose dump type (a v2+ region needs the `NO_LIMIT`
+policy), PHY-periphery regions only at `FW_ASSERT`, all read under one
+NIC-access grab (NIC-access regions are dropped without it). Collectors:
+internal (SMEM) and DRAM monitor buffers with their monitor-pointer header
+(per-family `mon_*_regs`), LMAC/UMAC error tables, special device memory,
+device memory, periphery MAC/PHY (WMAL indirect)/MAC range/PHY range/SNPS
+DPHYIP, CSR, PCI config space (built-in only), DBGI SRAM, paging blocks
+and the response/notification packet when one is given. The file is
+Linux's: `iwl_fw_ini_dump_file_hdr` (barker 0x14789633), the dump-info
+TLV (time point, reason, versions from ALIVE, `CSR_HW_REV` type/step,
+`CSR_HW_RF_ID` fields, monitor mode, regions mask, build tag, debug
+config names), then one TLV per collected region. Built in, the dump
+becomes `/sys/kernel/debug/iwlwifi/<pci device>/devcoredump` (read-only,
+`CAP_SYSLOG`, one dump per device kept for devcoredump's 5 minutes, a
+newer dump dropped meanwhile); the module logs its size. Both builds
+collect.
+
+**Not covered.** TXF/RXF and DRAM_IMR regions; the reset handshake
+(`RESET_DURING_ASSERT`, `SPLIT_DUMP_RESET`: all regions are read in one
+pass); the consecutive-trigger window, dump delay and the worker queue
+(collection is synchronous); stop/restart of recording,
+`DUMP_COMPLETE_CMD`, `reset_fw` policy (NARF always restarts) and the
+NMI for `STOP_FW_ONLY`; triggers at the other time points (§3.185); the
+Bz CNVI MAC step (`hw_step` is `CSR_HW_REV & 0xf`); devcoredump's
+write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
+(unexecuted): `smoke_iwl_fw_ini_dump_file_layout`,
+`smoke_iwl_fw_ini_dump_collection_rules`
+(`drivers/wireless/iwlwifi/fw_dump`).
+
+### 3.187 BIOS boot configuration: DSBR, STEP, ECKV and WPFC (B23, part)
+
+**Linux source.** fw/regulatory.h `iwl_bios_setup_step` (DSBR
+`FW_MODIFIED_URM` bit 8, `PERMANENT_URM` bit 9), fw/uefi.c
+`iwl_uefi_get_step_table` / `iwl_uefi_step_parse`, mld/mld.c
+`iwl_mld_configure_trans` (ECKV `ext_32khz_clock_valid`), mvm/ops.c,
+pcie/ctxt-info-v2.c `iwl_pcie_ctxt_info_v2_alloc` (`control_flags_ext`,
+`step_cfg`), mld/regulatory.c + fw/regulatory.c
+`iwl_bios_get_phy_filters` and mld/phy.c `iwl_mld_send_phy_cfg_cmd`.
+Code: `bios.rs` (`boot_config`), `mld_platform.rs` (`boot_config_for`),
+`runtime_mld_power.rs` (`bios_boot_config`), `runtime.rs`
+(`write_scratch_bios`, PHY_CONFIGURATION).
+
+**Behaviour.** At the first Gen3 start the transport reads, after the
+UEFI lock check (GLAI) as the op modes do at start, and keeps across
+restarts: DSBR on integrated Bz/Sc (its URM bits become
+`control_flags_ext` bits 4/5), the UEFI STEP table on AX210 and later
+(revision 1 only; `step_cfg` `mbx_addr_0/1`), ECKV on Bz/Sc
+(`32KHZ_CLK_VALID`, bit 8; AX210 uses the POWER_TABLE flag instead,
+§3.184) and, on Bz/Sc, WPFC (UEFI then ACPI) as PHY_CONFIGURATION v3's
+`phy_specific_cfg`. These are written into the context-info scratch
+before it is published. Gen2 (context-info v1) has none of these fields
+and mvm unified images send no PHY_CONFIGURATION. The module acquires the
+same boot configuration through its bound-device BIOS KABI (§3.179).
+
+**Version-specific applicability.** Linux 7.3 consumes the BIOS puncturing value
+only in LARI_CONFIG (`bios_wcpe_hdr`, already sent, §3.100);
+`iwl_puncturing_is_allowed_in_bios` has no caller there. The original Linux
+7.2 parity reference still calls it from `mld/mcc.c`: FM follows the BIOS
+US/Canada enable bits, while WH disallows puncturing in those countries.
+NARF currently advertises no puncturing; enabling it must preserve that
+7.2 policy or explicitly select the later reference's behavior. SAR profile
+selection: the AX200/AX210 unified images select profile (1, 1) at
+init only (`iwl_mvm_sar_init`, already sent); the D3 reselect is for
+non-unified images; mld has no selection.
+
+**Not covered (rest of B23).** WRDD as a regulatory hint (Linux's
+`iwl_m{vm,ld}_init_mcc` MCC_UPDATE with `MCC_SOURCE_BIOS` at the first
+regulatory setup; NARF's per-operation MCC flow has no init hook yet),
+the UEFI OEM PNVM (`iwl_uefi_get_pnvm` for non-Intel SKUs) and the
+reduced-power image (`iwl_uefi_get_reduced_power`, scratch
+`reduce_power_cfg`). Tests (unexecuted):
+`smoke_iwl_bios_boot_config_follows_linux`
+(`drivers/wireless/iwlwifi/bios`).
+
+
+### 3.179 iwlwifi.ko BIOS acquisition and publication (B29, part)
+
+The module reuses `bios.rs`, `mld_power.rs`, `bios_cmd.rs` and
+`runtime_mld_power.rs` for both Gen2 and Gen3. Its `module/bios_platform.rs`
+adapter replaces the former no-table owner with the bound PCI device's
+`narf_pci_firmware_query` KABI (drivers spec §3.4; module authoring guide).
+The kernel's fixed ACPI/Intel Wi-Fi DSM selectors use the exact-endpoint
+delegated Power facade; fixed EFI name/GUID pairs provide the same optional
+UEFI-first/ACPI-fallback reads, lock check and SMBIOS DMI policy as built in.
+AML values use a bounded kernel-free decoder, sized for EWRD's larger tree.
+Each AML query evaluates its method once; the adapter never retries it for
+sizing. EFI retains the runtime service's standard GetVariable protocol.
+
+Firmware lookup runs outside the bus context lock. Output publication checks
+the current owner/token and retains the original probe grant through the
+copy, rejecting revocation, retirement and replacement. Missing tables stay
+optional; ACPI authority, ambiguity and execution errors remain distinct.
+The shared owner publishes LARI, SAR/geo, PPAG, TAS, SGOM and AP-type commands
+through correlated transport receipts with the same version/capability and
+cancellation rules as built in. ECKV/DSBR/STEP/WPFC boot settings and the SPLC
+cTDP input are shared too. MEI remains absent in the module, as a Linux build
+without CONFIG_IWLMEI. BIOS inputs do not create RF authority.
+
+Tests: `modules/pci-firmware` covers EWRD-sized AML, malformed and oversized
+trees, single execution, native exact-endpoint AML/DSM effects, optional
+absence, firmware failure, foreign tokens, revoked endpoint/Power grants
+and rejection after context replacement. The real `.ko` loader test and
+both architecture builds cover the new import. Physical firmware/RF
+acceptance remains pending. Other B23 gaps in §3.187 remain open.
+
+### 3.155 Gen2 TDLS discovery protection by time event (B3 gap; AX200/AX201 station)
+
+Linux: mvm/tdls.c `iwl_mvm_mac_mgd_protect_tdls_discover` (without
+`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`), mvm/time-event.c
+`iwl_mvm_protect_session`, fw/api/time-event.h (`iwl_time_event_cmd`
+MAC_TIME_EVENT_CMD_API_S_VER_2, `iwl_time_event_resp`, `iwl_time_event_notif`).
+
+When API77 firmware lacks CAPA 54, a TDLS discovery request (§3.152)
+uses TIME_EVENT_CMD (LONG_GROUP 0x29; unlisted or version 2):
+MAC 0/color 0, FW_CTXT_ACTION_ADD, `TE_BSS_STA_AGGRESSIVE_ASSOC`, apply now,
+`max_delay` 100 TU, interval 1, one repeat, no fragments, policy
+HOST_EVENT_START | HOST_EVENT_END | START_IMMEDIATELY, for
+`2 * dtim_period * beacon_int` TU. Protection state is initialized before
+discovery even when no TDLS peer exists yet. An exact successful response
+for the requested event/MAC retains the firmware UID; only an exact
+notification with that UID and MAC completes the bounded wait. Foreign
+notifications remain queued. Failure or HOST_EVENT_END retires that UID;
+replacement and disassociation remove an outstanding event before dropping
+its ownership. Transport and current link-power failures propagate; event
+refusal or a late start lets discovery proceed, as Linux does.
+
+Unlike Linux's sufficient-duration reuse, a repeated request replaces an
+outstanding event. Gen3 keeps session protection. Tests:
+`drivers/wireless/iwlwifi/tdls`
+`smoke_iwl_mvm_tdls_discovery_time_event_layout`,
+`smoke_iwl_mvm_tdls_time_event_ownership` and
+`smoke_iwl_mvm_tdls_first_discovery_native_event` (actual command/RX queues,
+no preinstalled peer, foreign UID preserved, acknowledged removal).
+These tests passed on x86_64 and aarch64 on 2026-12-03; firmware/RF
+acceptance remains separate.
 
 ## 4. References
 

@@ -21,16 +21,19 @@ pub mod caps;
 pub mod ccmp;
 pub mod cqm;
 pub mod eapol;
+pub mod ibss;
 pub mod iface;
 pub mod mfp;
 pub mod mgmt_defrag;
 pub mod mlme;
 #[cfg(feature = "kernel")]
 pub mod module_host;
+pub mod module_wire;
 pub mod monitor;
 #[cfg(feature = "kernel")]
 pub mod nl80211;
 pub mod packet_key;
+pub mod pmsr;
 pub mod rate;
 #[cfg(feature = "kernel")]
 pub mod reconnect;
@@ -42,6 +45,7 @@ pub mod rsn;
 pub mod sae;
 pub mod scan;
 pub mod station_security;
+pub mod tdls;
 pub mod txpower;
 pub mod wmm;
 
@@ -49,8 +53,8 @@ pub mod wmm;
 pub use iface::WirelessIface;
 pub use iface::{AccessCategory, WirelessError, WirelessIfaceInfo};
 pub use scan::{
-    BssInfo, ColocatedAp, Scan6GhzPlan, Scan6GhzTarget, ScanFlags, ScanRandomMac, ScanRequest,
-    ScanResult,
+    BssInfo, ColocatedAp, Scan6GhzPlan, Scan6GhzTarget, ScanFeatures, ScanFlags, ScanRandomMac,
+    ScanRequest, ScanResult,
 };
 
 /// One `struct ieee80211_iface_limit` exposed through nl80211.
@@ -142,6 +146,15 @@ pub struct MloConnection {
     pub links: Vec<MloLink>,
 }
 
+/// `struct cfg80211_ttlm_params`: the per-TID downlink and uplink link
+/// masks of NL80211_CMD_SET_TID_TO_LINK_MAPPING
+/// (`NL80211_ATTR_MLO_TTLM_DLINK` / `_ULINK`, eight host-order u16 each).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TtlmParams {
+    pub dlink: [u16; 8],
+    pub ulink: [u16; 8],
+}
+
 /// Wiphy-wide Extended Capabilities (`NL80211_ATTR_EXT_CAPA` and its mask).
 /// These are the capabilities cfg80211 exposes independently of the more
 /// specific [`IftypeExtendedCapability`] records.
@@ -205,6 +218,8 @@ pub struct SurveyInfo {
     pub time_busy_ms: Option<u64>,
     pub time_rx_ms: Option<u64>,
     pub time_tx_ms: Option<u64>,
+    /// `NL80211_SURVEY_INFO_TIME_SCAN`: radio time spent scanning.
+    pub time_scan_ms: Option<u64>,
 }
 
 /// Current and available antenna masks for one physical wiphy.
@@ -395,6 +410,13 @@ pub trait WirelessNetIface: Interface {
         false
     }
 
+    /// `NL80211_EXT_FEATURE_PROTECTED_TWT`: the device protects TWT
+    /// action frames under MFP, so mac80211 marks an AP whose RSNXE
+    /// advertises Protected TWT Operations as `twt_protected`.
+    fn supports_protected_twt(&self) -> bool {
+        false
+    }
+
     /// `NL80211_CMD_SET_CQM`'s ordered RSSI threshold configuration. `None`
     /// disables CQM RSSI notifications. The control layer has already
     /// validated the nl80211 nesting, threshold order/sign and interface
@@ -521,6 +543,16 @@ pub trait WirelessNetIface: Interface {
         None
     }
 
+    /// cfg80211 `rdev_set_tx_power` (SET_WIPHY
+    /// `NL80211_ATTR_WIPHY_TX_POWER_SETTING`): `setting` is
+    /// `enum nl80211_tx_power_setting` and `mbm` its level in mBm (0 for
+    /// AUTOMATIC). A mac80211-style driver maps it with
+    /// [`user_power_level`] and bounds every link by the result. The default
+    /// refuses, as cfg80211 does for a driver without the op.
+    fn set_tx_power(&self, _setting: u32, _mbm: i32) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
     /// `set_sar_specs`: replace the physical radio's complete BIOS SAR
     /// limitation table. The generic nl80211 layer has already checked the
     /// type, range indices and duplicate entries before this is called.
@@ -557,6 +589,12 @@ pub trait WirelessNetIface: Interface {
     /// `scan_with_flags`; otherwise cfg80211's EOPNOTSUPP applies.
     fn supports_scan_random_sn(&self) -> bool {
         false
+    }
+
+    /// The optional scan flags this wiphy implements (`ScanFeatures`); the
+    /// admitted ones reach `scan_with_flags`, the rest are -EOPNOTSUPP.
+    fn scan_features(&self) -> ScanFeatures {
+        ScanFeatures::default()
     }
 
     /// Whether this wiphy exposes `NL80211_EXT_FEATURE_SET_SCAN_DWELL` and
@@ -709,6 +747,14 @@ pub trait WirelessNetIface: Interface {
         None
     }
 
+    /// `rdev_set_ttlm` (NL80211_CMD_SET_TID_TO_LINK_MAPPING) on a connected
+    /// station or P2P-client netdev: request a negotiated TID-to-link
+    /// mapping from the AP MLD (mac80211 `ieee80211_req_neg_ttlm`). The
+    /// default is cfg80211's -EOPNOTSUPP for a driver without `set_ttlm`.
+    fn set_ttlm(&self, _params: TtlmParams) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
     /// Driver emits nl80211 link-loss notifications, including local teardown.
     fn reports_disconnect_events(&self) -> bool {
         false
@@ -741,6 +787,62 @@ pub trait WirelessNetIface: Interface {
     /// Disconnects from the current Access Point.
     async fn disassociate(&self) -> Result<(), WirelessError>;
 
+    /// `WIPHY_FLAG_SUPPORTS_TDLS`. mac80211 then also sets
+    /// `WIPHY_FLAG_TDLS_EXTERNAL_SETUP` (main.c): wpa_supplicant runs the
+    /// setup through NL80211_CMD_TDLS_MGMT / TDLS_OPER and TDLS-peer
+    /// NEW/SET/DEL_STATION, and installs the TPK with NEW_KEY (tdls.rs).
+    fn supports_tdls(&self) -> bool {
+        false
+    }
+
+    /// One TDLS request on a station interface, already validated as
+    /// cfg80211 does (`rdev_tdls_mgmt`, `rdev_tdls_oper`, the TDLS-peer
+    /// `rdev_add_station` / `rdev_change_station` / `rdev_del_station`,
+    /// and `rdev_add_key` / `rdev_del_key` naming a non-AP peer). The
+    /// driver applies mac80211's rules with [`tdls::Peers`].
+    fn tdls(&self, _request: tdls::Request) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// `wiphy->pmsr_capa`: the peer measurements this wdev starts
+    /// (NL80211_ATTR_PEER_MEASUREMENTS, NL80211_CMD_PEER_MEASUREMENT_START).
+    fn pmsr_capabilities(&self) -> Option<pmsr::Capabilities> {
+        None
+    }
+
+    /// `rdev_start_pmsr`, with the request validated as cfg80211's
+    /// `nl80211_pmsr_start` validates it and its cookie assigned. Results
+    /// and the completion go through `nl80211::pmsr_report` /
+    /// `nl80211::pmsr_complete` keyed on `request.cookie`. An error leaves
+    /// the request with the caller (no completion is sent).
+    async fn start_pmsr(&self, _request: pmsr::Request) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// `rdev_abort_pmsr`: drop request `cookie` (its socket closed or the
+    /// interface went down). No completion follows.
+    fn abort_pmsr(&self, _cookie: u64) {}
+
+    /// Whether this netdev can join an IBSS (`NL80211_IFTYPE_ADHOC`,
+    /// `rdev->ops->join_ibss`). A driver returning true also reports
+    /// `WirelessModes::ADHOC` and accepts `set_iftype(1)`.
+    fn supports_ibss(&self) -> bool {
+        false
+    }
+
+    /// `NL80211_CMD_JOIN_IBSS` (`rdev_join_ibss`), already validated as
+    /// cfg80211 `nl80211_join_ibss` does. Joining completes asynchronously:
+    /// the driver reports it with `nl80211::notify_ibss_joined`, as
+    /// mac80211 calls `cfg80211_ibss_joined`.
+    async fn join_ibss(&self, _params: ibss::IbssParams) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
+    /// `NL80211_CMD_LEAVE_IBSS` (`rdev_leave_ibss`).
+    async fn leave_ibss(&self) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
     /// BSSID of the current association, if any. Lets the control plane route
     /// a connect request targeting a different BSS of the same ESS as a roam.
     fn connected_bssid(&self) -> Option<[u8; 6]> {
@@ -760,6 +862,15 @@ pub trait WirelessNetIface: Interface {
     /// override this and [`supports_roam`](Self::supports_roam).
     async fn roam(&self, _req: AssociateRequest) -> Result<(), WirelessError> {
         Err(WirelessError::NotSupported)
+    }
+
+    /// A roam CONNECT carrying `NL80211_ATTR_MLO_SUPPORT`
+    /// (`CONNECT_REQ_MLO_SUPPORT`) on an MLO wiphy: as
+    /// [`associate_mlo`](Self::associate_mlo), the driver may request the
+    /// new AP MLD's further links (mac80211 roams an MLD with a fresh
+    /// multi-link association). The default ignores the permission.
+    async fn roam_mlo(&self, req: AssociateRequest) -> Result<(), WirelessError> {
+        self.roam(req).await
     }
 
     /// Configures PHY-level parameters.
@@ -841,6 +952,51 @@ pub trait WirelessNetIface: Interface {
     /// whether it was acknowledged, for NL80211_CMD_FRAME_TX_STATUS.
     async fn mgmt_tx(&self, _cookie: u64, _req: MgmtTxRequest) -> Result<bool, WirelessError> {
         Err(WirelessError::NotSupported)
+    }
+
+    /// cfg80211's `wiphy->mgmt_stypes[iftype].rx` (bit `stype >> 4`) for the
+    /// current interface type, when nl80211 owns this interface's
+    /// REGISTER_FRAME registrations (`cfg80211_mlme_register_mgmt`): the
+    /// driver then hands every received management frame its own handlers
+    /// declined to [`nl80211::rx_mgmt`] (`cfg80211_rx_mgmt_ext`), which
+    /// unicasts it to the registering socket. Zero keeps the driver's own
+    /// registration route.
+    fn mgmt_rx_stypes(&self) -> u16 {
+        0
+    }
+
+    /// `rdev->ops->mgmt_tx_cancel_wait` exists
+    /// (NL80211_CMD_FRAME_WAIT_CANCEL is accepted and advertised).
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        false
+    }
+
+    /// `rdev_mgmt_tx_cancel_wait`: end the off-channel wait of the FRAME
+    /// sent under `cookie`; an errno (mac80211: -ENOENT for a cookie with
+    /// no remain-on-channel wait).
+    fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// `wiphy->hw_timestamp_max_peers` (NL80211_ATTR_MAX_HW_TIMESTAMP_PEERS):
+    /// the peers whose Timing Measurement / FTM frames can be timestamped
+    /// at once, `nl80211::ALL_HW_TIMESTAMP_PEERS` for every peer, 0 for none.
+    fn hw_timestamp_max_peers(&self) -> u16 {
+        0
+    }
+
+    /// `rdev_set_hw_timestamp` (NL80211_CMD_SET_HW_TIMESTAMP): enable or
+    /// disable hardware timestamps for `peer` (None: every peer); the
+    /// result is the request's errno.
+    async fn set_hw_timestamp(&self, _peer: Option<[u8; 6]>, _enable: bool) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// The hardware TX and ACK RX times (ns) of the FRAME sent under
+    /// `cookie`, for its FRAME_TX_STATUS (`cfg80211_mgmt_tx_status_ext`'s
+    /// `tx_tstamp` / `ack_tstamp`). Taken once, after the native TX.
+    fn take_mgmt_tx_timestamps(&self, _cookie: u64) -> Option<(u64, u64)> {
+        None
     }
     /// Native AP userspace-SME counterpart. This uses the same synchronous
     /// control reservation and exact source/interface guard as AP lifecycle
@@ -970,6 +1126,24 @@ pub trait WirelessNetIface: Interface {
     /// profile. Unsupported active/injection or error-frame requests must
     /// fail rather than silently accepting a weaker/different profile.
     fn validate_monitor_flags(&self, _flags: u32) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
+    /// `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`: a monitor netdev follows
+    /// VHT MU-MIMO groups (`NL80211_ATTR_MU_MIMO_GROUP_DATA` /
+    /// `NL80211_ATTR_MU_MIMO_FOLLOW_MAC_ADDR`).
+    fn supports_mu_mimo_air_sniffer(&self) -> bool {
+        false
+    }
+
+    /// Apply MU-MIMO monitor options already validated as cfg80211
+    /// `nl80211_parse_mon_options` does (`ieee80211_set_mu_mimo_follow`):
+    /// 8 membership + 16 user-position octets, and/or a follow address.
+    fn set_monitor_mu_mimo(
+        &self,
+        _groups: Option<[u8; 24]>,
+        _follow: Option<[u8; 6]>,
+    ) -> Result<(), WirelessError> {
         Err(WirelessError::NotSupported)
     }
 
@@ -1361,6 +1535,18 @@ pub trait WirelessNetIface: Interface {
         Err(WirelessError::NotSupported)
     }
 
+    /// The native async AP path's SET_BEACON NL80211_ATTR_FTM_RESPONDER
+    /// (mac80211 BSS_CHANGED_FTM_RESPONDER), after any beacon update in the
+    /// same request.
+    async fn set_ap_ftm_responder_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        _config: FtmResponderConfig,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        Err(WirelessError::NotSupported)
+    }
+
     /// Update AP HE BSS-color collision detection. `disabled` is the
     /// on-air HE Operation setting; the color remains present in the nested
     /// nl80211 form even when collision detection is disabled.
@@ -1479,6 +1665,29 @@ pub trait WirelessNetIface: Interface {
     fn set_gtk_rekey_data(&self, _data: GtkRekeyData) -> Result<(), i32> {
         Err(EOPNOTSUPP)
     }
+
+    /// `WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK`: `SET_REKEY_OFFLOAD` also admits a
+    /// 32-octet KEK (`NL80211_KEK_EXT_LEN`) and a 24-octet KCK
+    /// (`NL80211_KCK_EXT_LEN`); such material reaches
+    /// `set_gtk_rekey_material` only.
+    fn supports_ext_kek_kck(&self) -> bool {
+        false
+    }
+
+    /// `rdev_set_rekey_data` with the request's own KEK/KCK lengths (the
+    /// nl80211 entry point). The default keeps the 16-octet
+    /// `set_gtk_rekey_data` contract and refuses longer material.
+    fn set_gtk_rekey_material(&self, data: GtkRekeyMaterial) -> Result<(), i32> {
+        let (Ok(kek), Ok(kck)) = (data.kek().try_into(), data.kck().try_into()) else {
+            return Err(34); // ERANGE
+        };
+        self.set_gtk_rekey_data(GtkRekeyData {
+            kek,
+            kck,
+            replay_counter: data.replay_counter,
+            akm: data.akm,
+        })
+    }
     /// `cfg80211_ops.set_pmksa` (NL80211_CMD_SET_PMKSA): add or replace a
     /// cached PMKSA in a FullMAC firmware's PMKID list. mac80211 drivers
     /// keep the default -EOPNOTSUPP; the supplicant owns their cache.
@@ -1536,6 +1745,15 @@ pub trait WirelessNetIface: Interface {
     /// group robust management frames. Station interfaces only consume IGTKs
     /// on RX and can leave this as a successful no-op.
     fn set_default_mgmt_key(&self, _idx: u8) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// `set_default_key` (`nl80211_set_key` with NL80211_KEY_DEFAULT): the
+    /// data key index used for transmission (`default_unicast_key`) and for
+    /// group-addressed frames (`default_multicast_key`). mac80211 only
+    /// records the choice; it selects the WEP key a station transmits with
+    /// (`ieee80211_tx_h_select_key`). Drivers without WEP keep the no-op.
+    fn set_default_key(&self, _idx: u8, _unicast: bool, _multicast: bool) -> Result<(), i32> {
         Ok(())
     }
 
@@ -1624,6 +1842,20 @@ pub trait WirelessNetIface: Interface {
 
 /// `EOPNOTSUPP`.
 pub const EOPNOTSUPP: i32 = 95;
+
+/// mac80211 `ieee80211_set_tx_power`'s user power level: `None` for
+/// `NL80211_TX_POWER_AUTOMATIC`, the whole-dBm limit for LIMITED and FIXED
+/// (both bound the link: `__ieee80211_recalc_txpower` takes the minimum of
+/// the channel, user and AP levels). A negative or non-dBm-multiple level is
+/// EOPNOTSUPP, an unknown setting EINVAL (positive errnos).
+pub fn user_power_level(setting: u32, mbm: i32) -> Result<Option<i32>, i32> {
+    match setting {
+        0 => Ok(None),
+        1 | 2 if mbm < 0 || mbm % 100 != 0 => Err(EOPNOTSUPP),
+        1 | 2 => Ok(Some(mbm / 100)),
+        _ => Err(22),
+    }
+}
 
 pub struct AssociateRequest {
     pub bssid: [u8; 6],
@@ -1814,6 +2046,67 @@ pub struct GtkRekeyData {
     /// ath11k GTK-offload wire command does not carry it, but preserving it
     /// retains the nl80211 contract for drivers with AKM-specific engines.
     pub akm: Option<u32>,
+}
+
+/// `struct cfg80211_gtk_rekey_data` with its KEK/KCK lengths: 16 octets,
+/// or with `supports_ext_kek_kck` a 32-octet KEK and/or a 24-octet KCK
+/// (Suite B / FILS / SHA-384 AKMs). The material is zeroized on drop and
+/// never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GtkRekeyMaterial {
+    kek: [u8; 32],
+    kek_len: u8,
+    kck: [u8; 32],
+    kck_len: u8,
+    /// Big-endian nl80211 replay counter.
+    pub replay_counter: [u8; 8],
+    pub akm: Option<u32>,
+}
+
+impl GtkRekeyMaterial {
+    /// `None` unless the lengths are ones nl80211 can admit (KEK 16/32,
+    /// KCK 16/24).
+    pub fn new(kek: &[u8], kck: &[u8], replay_counter: [u8; 8], akm: Option<u32>) -> Option<Self> {
+        if !matches!(kek.len(), 16 | 32) || !matches!(kck.len(), 16 | 24) {
+            return None;
+        }
+        let mut data = Self {
+            kek: [0; 32],
+            kek_len: kek.len() as u8,
+            kck: [0; 32],
+            kck_len: kck.len() as u8,
+            replay_counter,
+            akm,
+        };
+        data.kek[..kek.len()].copy_from_slice(kek);
+        data.kck[..kck.len()].copy_from_slice(kck);
+        Some(data)
+    }
+    pub fn kek(&self) -> &[u8] {
+        &self.kek[..usize::from(self.kek_len)]
+    }
+    pub fn kck(&self) -> &[u8] {
+        &self.kck[..usize::from(self.kck_len)]
+    }
+}
+
+impl Drop for GtkRekeyMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.kek.zeroize();
+        self.kck.zeroize();
+    }
+}
+
+impl core::fmt::Debug for GtkRekeyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GtkRekeyMaterial")
+            .field("kek_len", &self.kek_len)
+            .field("kck_len", &self.kck_len)
+            .field("replay_counter", &self.replay_counter)
+            .field("akm", &self.akm)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One `struct cfg80211_pmksa` request (NL80211_ATTR_MAC / _PMKID / _SSID).
@@ -2071,6 +2364,25 @@ pub struct StationInfo {
     /// `NL80211_STA_INFO_RX_DURATION`: aggregate received PPDU airtime, in
     /// microseconds.
     pub rx_duration_us: Option<u64>,
+    /// `NL80211_STA_INFO_RX_BYTES64` (and the truncated u32 `RX_BYTES`):
+    /// MPDU octets received from the peer.
+    pub rx_bytes: Option<u64>,
+    /// `NL80211_STA_INFO_TX_BYTES64` (and the truncated u32 `TX_BYTES`):
+    /// MPDU octets queued to the peer.
+    pub tx_bytes: Option<u64>,
+    /// `NL80211_STA_INFO_CONNECTED_TIME`, seconds since association.
+    pub connected_time_s: Option<u32>,
+    /// `NL80211_STA_INFO_INACTIVE_TIME`, milliseconds since the last frame
+    /// from the peer or the last acknowledged frame to it.
+    pub inactive_time_ms: Option<u32>,
+    /// `NL80211_STA_INFO_BEACON_LOSS`: beacon-loss detections.
+    pub beacon_loss_count: Option<u32>,
+    /// `NL80211_STA_INFO_EXPECTED_THROUGHPUT` in kb/s.
+    pub expected_throughput_kbps: Option<u32>,
+    /// `NL80211_STA_INFO_BEACON_RX`: beacons received from the peer.
+    pub beacon_rx: Option<u64>,
+    /// `NL80211_STA_INFO_BEACON_SIGNAL_AVG` (dBm).
+    pub beacon_signal_avg_dbm: Option<i8>,
 }
 
 pub struct WirelessConfig {

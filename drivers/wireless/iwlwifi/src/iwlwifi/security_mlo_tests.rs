@@ -123,10 +123,10 @@ fn smoke_iwl_mld_session_logical_ptk_selected_link_pn_and_retransmission() -> Te
     let Some(keys) = reply.keys else {
         return TestResult::Fail("native MLD M3 omitted selected keys");
     };
-    if keys.pairwise != Some(TK)
-        || keys.group != [0x77; 16]
+    if keys.pairwise != Some(super::Key::ccmp(TK))
+        || keys.group != super::Key::ccmp([0x77; 16])
         || keys.group_rx_pn != 0x0102_0304_0506
-        || keys.igtk != Some(([0x6b; 16], 5, 0x0b0c_0d0e_0f10))
+        || keys.igtk != Some((super::Key::cmac([0x6b; 16]), 5, 0x0b0c_0d0e_0f10))
     {
         return TestResult::Fail("native MLD selected-link keys or PN floor changed");
     }

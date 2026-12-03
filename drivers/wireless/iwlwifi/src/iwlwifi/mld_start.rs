@@ -46,12 +46,20 @@ pub(super) async fn configure(
     if !nvm.phy.he || !hardware.band_in_rx_supported() {
         nvm.six_channels.clear();
     }
-    let runtime = hardware.runtime_configuration()?;
+    let mut runtime = hardware.runtime_configuration()?;
+    // mvm/power.c iwl_mvm_power_update_device: AX210's POWER_TABLE carries
+    // DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK when BIOS ECKV reports the clock.
+    if hardware.mvm89_ext_clock_valid() {
+        runtime.power[1] |= 0x10;
+    }
     hardware
         .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
         .await?;
-    hardware.command(1, 0x9b, &runtime.coexistence).await?;
+    crate::future_heap::build(|| hardware.send_bt_init_conf()).await?;
     hardware.command(2, 1, &runtime.soc).await?;
+    // mld/fw.c iwl_mld_config_fw (temperature thresholds, cTDP) after SoC
+    // latency; mvm/fw.c iwl_mvm_up sends them before device power.
+    crate::future_heap::build(|| hardware.thermal_boot()).await?;
     hardware.station_receive_chains(nvm.rx_chains).await?;
     hardware
         .command(1, 0xc, &station_api::scan_config(&nvm))
@@ -63,5 +71,7 @@ pub(super) async fn configure(
     hardware
         .command(3, 9, &station_api::link(1, mac, false, 1, 0, 1))
         .await?;
+    // iwl_m{vm,ld} after the init sequence: POST_INIT, PERIODIC.
+    hardware.debug_post_init().await;
     Ok(nvm)
 }

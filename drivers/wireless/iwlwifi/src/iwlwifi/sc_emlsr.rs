@@ -117,7 +117,7 @@ pub(super) fn link_disallowed(link: &Candidate, bt_active: bool) -> u32 {
 }
 
 /// mlo.c iwl_mld_get_min_chan_load_thresh.
-fn min_chan_load(width_mhz: u32) -> u32 {
+pub(super) fn min_chan_load(width_mhz: u32) -> u32 {
     match width_mhz {
         160 | 320 => 5,
         80 => 7,
@@ -213,6 +213,14 @@ pub(super) struct Emlsr {
     pub bss_param: [Option<(u8, u8)>; 15],
     /// Pending `ieee80211_cqm_beacon_loss_notify` events.
     pub cqm_beacon_loss: bool,
+    /// Per spec link `mld_link->chan_load_lvl` (link.h
+    /// `enum iwl_mld_link_chan_load_level`); a link starts at
+    /// LINK_CHAN_LOAD_LVL_NONE each time it becomes active.
+    pub chan_load_lvl: [u8; 15],
+    /// An EMLSR exit invalidated `avg_channel_load_not_by_us`
+    /// (`iwl_mld_clear_avg_chan_load_iter`); the measurement owner clears
+    /// it before its next use (`take_chan_load_stale`).
+    chan_load_stale: bool,
 }
 
 impl Emlsr {
@@ -273,6 +281,14 @@ impl Emlsr {
         if active.count_ones() > 1 && !self.emlsr_active() {
             self.entered_ms = Some(now_ms);
         }
+        // mac80211.c iwl_mld_change_vif_links frees a removed link's
+        // iwl_mld_link and allocates an added one zeroed.
+        let kept = self.active & active;
+        for (link, level) in self.chan_load_lvl.iter_mut().enumerate() {
+            if kept & (1 << link) == 0 {
+                *level = 0;
+            }
+        }
         self.active = active;
         if active.count_ones() > 1 {
             self.primary = if active == self.selected {
@@ -294,7 +310,16 @@ impl Emlsr {
             self.active.trailing_zeros() as u8
         };
         self.check_prevention(reason, now_ms);
+        // channel_load_not_by_us is invalid when in EMLSR.
+        self.chan_load_stale = true;
         Some(1 << keep)
+    }
+
+    /// Whether an EMLSR exit since the last call invalidated the per-PHY
+    /// `avg_channel_load_not_by_us` (mlo.c `_iwl_mld_exit_emlsr` clears it
+    /// on every channel context).
+    pub fn take_chan_load_stale(&mut self) -> bool {
+        core::mem::take(&mut self.chan_load_stale)
     }
 
     /// mlo.c iwl_mld_check_emlsr_prevention.
@@ -333,6 +358,42 @@ impl Emlsr {
             }
             _ => false,
         }
+    }
+
+    /// stats.c `iwl_mld_update_link_sig` (EMLSR part) for active `link`
+    /// of `width_mhz` at `signal` dBm; a zero signal is skipped.
+    pub fn link_signal(
+        &mut self,
+        link: u8,
+        signal: i32,
+        width_mhz: u32,
+        now_ms: u64,
+    ) -> LinkSignal {
+        if signal == 0 {
+            return LinkSignal::None;
+        }
+        if !self.emlsr_active() {
+            return if signal < LOW_RSSI_MLO_SCAN_THRESH {
+                LinkSignal::Rescan
+            } else {
+                LinkSignal::None
+            };
+        }
+        let Some(threshold) = rssi_threshold(width_mhz, true) else {
+            return LinkSignal::None;
+        };
+        if signal >= i32::from(threshold) {
+            return LinkSignal::None;
+        }
+        // iwl_mld_get_other_link.
+        let other = self.active & !(1u16 << (link & 15));
+        let keep = if other == 0 {
+            link
+        } else {
+            other.trailing_zeros() as u8
+        };
+        self.exit(exit::LOW_RSSI, keep, now_ms)
+            .map_or(LinkSignal::None, LinkSignal::Exit)
     }
 
     /// mlo.c _iwl_mld_emlsr_block: returns the link set to request.
@@ -735,12 +796,12 @@ pub(super) fn chan_load(band: Band, element: Option<u8>, by_us_percent: u32) -> 
     })
 }
 
-/// link.c `iwl_mld_get_link_grade` for a 2.4/5GHz link: the bandwidth
-/// table grade for the beacon RSSI (a zero RSSI takes the table's lowest
-/// line), scaled by the available channel load and the puncturing
-/// penalty. 6GHz links are not graded: their duplicated-beacon and
-/// TPE PSD/EIRP RSSI adjustments are not kept, and no 6GHz further link is
-/// requested. Unknown widths grade nothing, as Linux returns 0.
+/// link.c `iwl_mld_get_link_grade`: the bandwidth table grade for the
+/// beacon RSSI (a zero RSSI takes the table's lowest line; 5 and 6 GHz
+/// share the high-band column), scaled by the available channel load and
+/// the puncturing penalty. A 6 GHz caller passes the RSSI already raised
+/// by `six_ghz_grade::rssi_adjust`. Unknown widths grade nothing, as Linux
+/// returns 0.
 pub(super) fn link_grade(
     band: Band,
     width_mhz: u32,
@@ -748,9 +809,6 @@ pub(super) fn link_grade(
     chan_load: u32,
     punctured: u16,
 ) -> Option<u16> {
-    if band == Band::Six {
-        return None;
-    }
     let index = usize::from(band != Band::Two);
     let table: Vec<(i32, u16)> = match width_mhz {
         20 => GRADE_20
@@ -834,6 +892,37 @@ pub(super) fn per_phy_loads(payload: &[u8]) -> Result<[(u32, u32); STATS_PHYS], 
     Ok(loads)
 }
 
+/// mld/constants.h IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH.
+pub(super) const LOW_RSSI_MLO_SCAN_THRESH: i32 = -72;
+
+/// STATISTICS_OPER_NOTIF `per_link[fw_id].beacon_filter_average_energy`
+/// as a signal (stats.c `iwl_mld_process_per_link_stats`: `sig = -energy`)
+/// for the four firmware links, from the same exact-size layouts as
+/// [`per_phy_loads`].
+pub(super) fn per_link_signals(payload: &[u8]) -> Result<[i32; 4], &'static str> {
+    if !matches!(payload.len(), 444 | 492) {
+        return Err("statistics notification size");
+    }
+    let mut signals = [0; 4];
+    for (fw_link, signal) in signals.iter_mut().enumerate() {
+        let energy = word(payload, 4 + fw_link * 28).ok_or("statistics notification short")?;
+        *signal = -(energy.min(i32::MAX as u32) as i32);
+    }
+    Ok(signals)
+}
+
+/// What one link's signal asks for (stats.c `iwl_mld_update_link_sig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkSignal {
+    None,
+    /// Not in EMLSR and below IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH:
+    /// `iwl_mld_int_mlo_scan` to try another link.
+    Rescan,
+    /// In EMLSR and below the low EMLSR threshold of the link's width:
+    /// `iwl_mld_exit_emlsr(EXIT_LOW_RSSI)` keeping the other link.
+    Exit(u16),
+}
+
 /// mld/constants.h IWL_MLD_TPT_COUNT_WINDOW and
 /// IWL_MLD_ENTER_EMLSR_TPT_THRESH.
 const TPT_WINDOW_MS: u64 = 5_000;
@@ -863,7 +952,14 @@ impl Measurements {
     /// stats.c `iwl_mld_fill_chanctx_stats` for each PHY in `active`
     /// (Linux iterates only existing channel contexts). An out-of-range
     /// load leaves that PHY unchanged; an unknown one keeps the average.
-    pub fn update_phys(&mut self, loads: &[(u32, u32); STATS_PHYS], active: &[u8]) {
+    /// Returns, per firmware PHY id, the previous average of each PHY that
+    /// reached `iwl_mld_emlsr_check_chan_load` (every PHY not refused).
+    pub fn update_phys(
+        &mut self,
+        loads: &[(u32, u32); STATS_PHYS],
+        active: &[u8],
+    ) -> [Option<u32>; STATS_PHYS] {
+        let mut checked = [None; STATS_PHYS];
         for &phy in active {
             let Some(&(by_us, new)) = loads.get(usize::from(phy)) else {
                 continue;
@@ -873,10 +969,13 @@ impl Measurements {
             }
             let phy = usize::from(phy);
             self.load_by_us[phy] = by_us;
+            let old = self.avg_not_by_us[phy];
             if new != UNKNOWN_CHANNEL_LOAD {
-                self.avg_not_by_us[phy] = (new >> 1) + (self.avg_not_by_us[phy] >> 1);
+                self.avg_not_by_us[phy] = (new >> 1) + (old >> 1);
             }
+            checked[phy] = Some(old);
         }
+        checked
     }
 
     fn queue(&mut self, queue: usize) -> Option<&mut (u64, [(u32, u32); 4])> {
@@ -1041,6 +1140,10 @@ pub(super) struct Selector {
     pub next_tpt_ms: Option<u64>,
     /// A periodic scan owns the firmware scan slot.
     pub scheduled_busy: bool,
+    /// Per spec link, the BSS Load channel utilisation of the newest
+    /// Beacon a scan saw (`Some(None)`: that beacon had no valid element),
+    /// as cfg80211 refreshes `bss->beacon_ies` from scan results.
+    pub bss_load: [Option<Option<u8>>; 15],
 }
 
 impl Selector {
@@ -1065,7 +1168,7 @@ impl Selector {
         channels: &[super::native_band::Channel],
         serving_fw_link: u8,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut body = super::scan_api::passive_channels(version, MLO_SCAN_UID, channels)?;
+        let mut body = super::scan_api::mlo_channels(version, MLO_SCAN_UID, channels)?;
         let flags = u16::from_le_bytes([body[8], body[9]]) | (1 << 9);
         body[8..10].copy_from_slice(&flags.to_le_bytes());
         body[11] = serving_fw_link;
@@ -1119,13 +1222,150 @@ impl Selector {
     }
 }
 
+/// link.c `link_chan_load_thresh_tbl`: (high_lim, low_lim) in percent for
+/// LINK_CHAN_LOAD_LVL1..LVL3.
+const CHAN_LOAD_LEVELS: [(u32, u32); 3] = [(45, 40), (70, 65), (85, 80)];
+/// constants.h IWL_MLD_EXIT_EMLSR_CHAN_LOAD, percent.
+const EXIT_EMLSR_CHAN_LOAD: u32 = 2;
+
+/// link.c `iwl_mld_chan_load_requires_scan`: the new level of a link
+/// whose PHY reports `new_load` percent not by us. A level is entered at
+/// its high limit and kept down to its low limit (hysteresis); only an
+/// upward transition asks for an internal MLO scan.
+pub(super) fn chan_load_requires_scan(level: &mut u8, new_load: u32) -> bool {
+    let mut new_level = CHAN_LOAD_LEVELS.len() as u8;
+    while new_level > 0 {
+        let (high, low) = CHAN_LOAD_LEVELS[usize::from(new_level - 1)];
+        if new_load >= high || (new_load >= low && *level >= new_level) {
+            break;
+        }
+        new_level -= 1;
+    }
+    let scan = new_level > *level;
+    *level = new_level;
+    scan
+}
+
+/// One firmware PHY's channel-load update as `iwl_mld_chan_load_update_iter`
+/// sees it for the station MLD.
+pub(super) struct PhyLoad<'a> {
+    /// The active links on this PHY with their beacon's BSS Load channel
+    /// utilisation (`iwl_mld_get_chan_load_from_element`).
+    pub links: &'a [(u8, Option<u8>)],
+    /// `phy->channel_load_by_us`, percent.
+    pub by_us: u32,
+    /// The PHY's operating width, MHz (`phy->chandef.width`).
+    pub width_mhz: u32,
+    /// `avg_channel_load_not_by_us` before and after this update, percent.
+    pub old: u32,
+    pub new: u32,
+}
+
+/// What `iwl_mld_chan_load_update_iter` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadCheck {
+    None,
+    /// `iwl_mld_int_mlo_scan`: a level-up crossing, or `iwl_mld_retry_emlsr`
+    /// on a load threshold crossing outside EMLSR.
+    Scan,
+    /// `iwl_mld_exit_emlsr(EXIT_CHAN_LOAD)` keeping the primary link.
+    Exit(u16),
+}
+
+impl Emlsr {
+    /// mlo.c `iwl_mld_chan_load_update_iter` for one PHY (the caller checks
+    /// for an MLD with more than one valid link). Every active link on the
+    /// PHY whose beacon carries a BSS Load element updates its level; a
+    /// level-up asks for a scan (in EMLSR only for the primary link). On
+    /// the primary's PHY, EMLSR exits when the primary's load by others is
+    /// below IWL_MLD_EXIT_EMLSR_CHAN_LOAD; outside EMLSR, crossing the
+    /// width's minimum, 25, 40 or 50 percent retries EMLSR.
+    pub fn chan_load_check(&mut self, phy: &PhyLoad<'_>, capable: bool, now_ms: u64) -> LoadCheck {
+        let primary = self.primary_link();
+        for &(link, element) in phy.links {
+            if element.is_none() {
+                continue;
+            }
+            let Some(level) = self.chan_load_lvl.get_mut(usize::from(link)) else {
+                continue;
+            };
+            if chan_load_requires_scan(level, phy.new) {
+                if self.emlsr_active() && link != primary {
+                    continue;
+                }
+                return LoadCheck::Scan;
+            }
+        }
+        let Some(&(_, element)) = phy.links.iter().find(|&&(link, _)| link == primary) else {
+            return LoadCheck::None;
+        };
+        if self.emlsr_active() {
+            // link.c iwl_mld_get_chan_load_by_others, range [0, 255].
+            let Some(element) = element else {
+                return LoadCheck::None;
+            };
+            let (load, by_us) = (u32::from(element), percent_to_255(phy.by_us));
+            let by_others = if by_us <= load { load - by_us } else { load };
+            if by_others < percent_to_255(EXIT_EMLSR_CHAN_LOAD) {
+                return self
+                    .exit(exit::CHAN_LOAD, primary, now_ms)
+                    .map_or(LoadCheck::None, LoadCheck::Exit);
+            }
+            return LoadCheck::None;
+        }
+        let crossed = |threshold: u32| phy.old <= threshold && phy.new > threshold;
+        let retry = [min_chan_load(phy.width_mhz), 25, 40, 50]
+            .into_iter()
+            .any(crossed);
+        // mlo.c iwl_mld_retry_emlsr.
+        if retry && capable && self.blocked == 0 {
+            return LoadCheck::Scan;
+        }
+        LoadCheck::None
+    }
+}
+
+/// What `iwl_mld_emlsr_check_bt` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BtCheck {
+    /// `iwl_mld_exit_emlsr(EXIT_BT_COEX)`: the single link to keep.
+    Exit(u16),
+    /// `iwl_mld_retry_emlsr`: run the internal MLO scan.
+    Retry,
+}
+
+/// mld/mlo.c `iwl_mld_emlsr_check_bt` after mld/coex.c saw `bt_is_active`
+/// change: with EMLSR capability, BT off retries EMLSR when not in EMLSR
+/// and nothing blocks it (IWL_MLD_AUTO_EML_ENABLE); BT on exits EMLSR,
+/// keeping the primary link, when an active link is on 2.4 GHz.
+pub(super) fn bt_check(
+    emlsr: &mut Emlsr,
+    capable: bool,
+    bt_active: bool,
+    active_two_ghz: bool,
+    now_ms: u64,
+) -> Option<BtCheck> {
+    if !capable {
+        return None;
+    }
+    if !bt_active {
+        return (!emlsr.emlsr_active() && emlsr.blocked == 0).then_some(BtCheck::Retry);
+    }
+    if !emlsr.emlsr_active() || !active_two_ghz {
+        return None;
+    }
+    let primary = emlsr.primary_link();
+    emlsr
+        .exit(exit::BT_COEX, primary, now_ms)
+        .map(BtCheck::Exit)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "sc_emlsr_tests.rs"]
 mod tests;
 
 /// Linux ieee80211-eht.h IEEE80211_TTLM_* and mlme.c IEEE80211_ADV_TTLM_*.
-/// Shared with the negotiated-TTLM engine (`sc_ttlm_neg`), which reuses
-/// this element framing with per-TID maps.
+/// Shared with the negotiated-TTLM engine (`sc_ttlm_neg`).
 pub(super) const TTLM_EXT_ID: u8 = 109;
 const TTLM_MAX_CNT: usize = 2;
 pub(super) const TTLM_DIRECTION_BOTH: u8 = 2;
@@ -1270,12 +1510,9 @@ pub(super) struct TtlmState {
     pub info: AdvTtlm,
     pub active: bool,
     pub switch_at_ms: Option<u64>,
+    /// `vif->dormant_links`: advertised-dormant links plus the links a
+    /// negotiated mapping suspended (`sc_ttlm_neg`).
     pub dormant: u16,
-    /// A negotiated mapping (see `sc_ttlm_neg`) is currently published
-    /// here. While set, the advertised beacon path must not touch this
-    /// state: only teardown or reconfiguration withdraws a negotiated
-    /// mapping, never beacon element absence.
-    pub negotiated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1295,18 +1532,12 @@ impl TtlmState {
             active: info.is_some(),
             switch_at_ms: None,
             dormant,
-            negotiated: false,
         };
     }
 
     /// mlme.c `ieee80211_process_adv_ttlm` for one beacon of an MLD
     /// association with its TSF `beacon_ts`.
     pub fn process(&mut self, ies: &[u8], beacon_ts: u64, now_ms: u64) -> TtlmAction {
-        if self.negotiated {
-            // Negotiated state belongs to `sc_ttlm_neg`; beacon element
-            // absence must not withdraw it (see the field docs).
-            return TtlmAction::None;
-        }
         let elements = ttlm_elements(ies);
         if elements.is_empty() {
             let mut action = TtlmAction::None;

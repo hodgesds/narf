@@ -29,6 +29,12 @@ pub(super) fn rates_version(hw: &super::runtime::Hardware) -> Option<u8> {
     }
 }
 
+/// `mvm->fw_rates_ver` (mvm/ops.c) on any mvm firmware, including the
+/// API77 TX_CMD v9 tables `rates_version` does not admit.
+pub(super) fn mvm_rates_version(hw: &super::runtime::Hardware) -> Option<u8> {
+    select_rates_version(|group, command| hw.version(group, command))
+}
+
 /// Linux MLD has no RX_NO_DATA consumer: mld/rx.c reads the v3 NSS/code
 /// fields directly. Its actual core103 tables omit5/f5. Admit only the
 /// complete reached MLD station/TX/RX/TLC tuple; the MVM selector below

@@ -306,6 +306,7 @@ pub(super) fn copied_bss_channels(
         privacy: body[10] & 0x10 != 0,
         capabilities: u16::from_le_bytes(body[10..12].try_into().ok()?),
         information_elements: body[12..].to_vec(),
+        beacon_rate: (mpdu.frame[0] == 0x80).then_some(mpdu.rate_n_flags),
     };
     let security = if channel.band == Band::Six
         && beacon
