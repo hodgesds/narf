@@ -2443,6 +2443,181 @@ mod i2c_hid_bind_smokes {
     }
     kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_reports_reach_evdev_node);
 
+    // Multi-packet frame assembly on the live i2c-HID PTP path
+    // (issue #2802): a contact split across two packets sharing one
+    // Scan Time must reach the evdev node as ONE frame with ONE
+    // SYN_REPORT, and a 0-count frame must release the slots.
+    fn smoke_ptp_split_frame_dispatches_one_syn() -> TestResult {
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "ELAN09BD I2C-HID Touchpad",
+            "i2c-ELAN0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
+        );
+        let caps = build_ptp_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_test(profile.contacts_max);
+
+        let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range: tip,
+            confidence: true,
+        };
+        // Packet 1: declares a 2-contact frame, carries 1 — nothing
+        // may reach the node yet.
+        let p1 = DecodedReport {
+            contacts: alloc::vec![contact(7, true, 100, 200)],
+            contact_count: 2,
+            scan_time: 100,
+            button1: false,
+        };
+        if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p1) != 0 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("accumulating packet must dispatch nothing");
+        }
+        if reader.poll_event().is_some() {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("no evdev event may leak before the frame completes");
+        }
+        // Packet 2: 0-count continuation, same Scan Time, contact 9.
+        let p2 = DecodedReport {
+            contacts: alloc::vec![contact(9, true, 300, 400)],
+            contact_count: 0,
+            scan_time: 100,
+            button1: false,
+        };
+        if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p2) == 0 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("completed split frame must dispatch");
+        }
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 7)
+            && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+            && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
+            && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("split frame must arrive as one SYN with both contacts");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_split_frame_dispatches_one_syn
+    );
+
+    fn smoke_ptp_zero_count_frame_releases_evdev_slots() -> TestResult {
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, key, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "ELAN09BD I2C-HID Touchpad",
+            "i2c-ELAN0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
+        );
+        let caps = build_ptp_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_test(profile.contacts_max);
+
+        let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range: tip,
+            confidence: true,
+        };
+        // Two contacts down + clickpad button, one frame.
+        let down = DecodedReport {
+            contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
+            contact_count: 2,
+            scan_time: 100,
+            button1: true,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        while reader.poll_event().is_some() {}
+        // 0-count frame, new Scan Time, button released: must
+        // release both slots (TRACKING_ID -1) and the button.
+        let sentinel = DecodedReport {
+            contacts: alloc::vec![],
+            contact_count: 0,
+            scan_time: 200,
+            button1: false,
+        };
+        if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel) == 0 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("0-count frame must dispatch releases");
+        }
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
+            && has(EventType::Key, key::BTN_TOUCH, 0)
+            && has(EventType::Key, key::BTN_LEFT, 0);
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("0-count frame missing tracking -1 / releases");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_zero_count_frame_releases_evdev_slots
+    );
+
     // End-to-end test of the SET_FEATURE(Device Mode = MULTI_TOUCH)
     // wiring added to the bind layer. Parses a real PTP report
     // descriptor, builds a PtpProfile from it, hands it to
@@ -4740,6 +4915,403 @@ fn smoke_mt_nsmu_quirk_synthesises_release_for_unseen_contact() -> TestResult {
 kernel_test_in!(
     "drivers/input/hid-multitouch",
     smoke_mt_nsmu_quirk_synthesises_release_for_unseen_contact
+);
+
+// ─── hid-multitouch multi-packet frame assembly (issue #2802) ────────
+// Linux `mt_touch_report` accumulates contacts across packets
+// sharing one Scan Time until num_received >= num_expected, syncs
+// once, handles buttons on the first packet only, and treats a
+// 0-count frame as a release-all sync (upstream e8e60b6439ee).
+// Fixtures build synthetic packets with explicit Scan Time and
+// Contact Count via `__build_ptp_decoded_full_for_test`.
+
+fn smoke_mt_split_frame_two_packets_emit_once() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Packet 1: first packet declares a 2-contact frame but carries 1.
+    let p1 = __build_ptp_decoded_full_for_test(&[(10, true, 100, 200)], false, 100, 2);
+    if dev.pump_ptp(&p1) != 0 {
+        return TestResult::Fail("first packet must not emit while the frame accumulates");
+    }
+    if pop_touch().is_some() {
+        return TestResult::Fail("no Touch event may leak before the frame completes");
+    }
+    // Packet 2: 0-count continuation, same Scan Time, carries contact 11.
+    let p2 = __build_ptp_decoded_full_for_test(&[(11, true, 110, 210)], false, 100, 0);
+    if dev.pump_ptp(&p2) < 2 {
+        return TestResult::Fail("completed split frame must emit both contacts");
+    }
+    let mut ids = [false; 2];
+    for _ in 0..2 {
+        let t = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected 2 Touch events from one frame"),
+        };
+        if t.state != TouchState::Down {
+            return TestResult::Fail("split-frame contacts must be Down");
+        }
+        match t.tracking_id {
+            Some(10) => ids[0] = true,
+            Some(11) => ids[1] = true,
+            _ => return TestResult::Fail("unexpected tracking id in split frame"),
+        }
+    }
+    if !ids[0] || !ids[1] {
+        return TestResult::Fail("both split contacts must arrive in one frame");
+    }
+    if dev.last_frame_scan_time() != Some(100) {
+        return TestResult::Fail("frame Scan Time must be retained");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_split_frame_two_packets_emit_once
+);
+
+fn smoke_mt_zero_count_continuation_completes_frame() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Packet 1: declares 2 contacts, carries 1.
+    let p1 = __build_ptp_decoded_full_for_test(&[(10, true, 100, 200)], false, 100, 2);
+    if dev.pump_ptp(&p1) != 0 {
+        return TestResult::Fail("first packet must accumulate");
+    }
+    // Packet 2: 0-count sentinel with no new contacts, same Scan
+    // Time — must complete the frame with the buffered contact.
+    let p2 = __build_ptp_decoded_full_for_test(&[], false, 100, 0);
+    if dev.pump_ptp(&p2) == 0 {
+        return TestResult::Fail("0-count sentinel must complete the frame");
+    }
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down from the completed frame"),
+    };
+    if t.state != TouchState::Down || t.tracking_id != Some(10) {
+        return TestResult::Fail("completed frame must carry the buffered contact");
+    }
+    if pop_touch().is_some() {
+        return TestResult::Fail("exactly one event expected");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_zero_count_continuation_completes_frame
+);
+
+fn smoke_mt_zero_count_new_frame_releases_contacts() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // Default class: no NOT_SEEN_MEANS_UP, so the release must come
+    // from the explicit tip=0 entry the 0-count packet carries —
+    // the entry the old per-report loop dropped at `n = 0`.
+    let dev = __attach_synth_pad_for_test(MtClass::Default, 5);
+    let down = __build_ptp_decoded_full_for_test(&[(7, true, 100, 200)], false, 100, 1);
+    let _ = dev.pump_ptp(&down);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down"),
+    };
+    if t.state != TouchState::Down || t.tracking_id != Some(7) {
+        return TestResult::Fail("Down shape wrong");
+    }
+    // 0-count frame, new Scan Time, carrying the tip=0 entry.
+    let sentinel = __build_ptp_decoded_full_for_test(&[(7, false, 100, 200)], false, 200, 0);
+    let _ = dev.pump_ptp(&sentinel);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Up from the 0-count sentinel"),
+    };
+    if t.state != TouchState::Up {
+        return TestResult::Fail("expected TouchState::Up");
+    }
+    if t.tracking_id.is_some() {
+        return TestResult::Fail("Up tracking_id should be None");
+    }
+    if !dev.snapshot_active_contacts().is_empty() {
+        return TestResult::Fail("slot must be freed by the sentinel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_zero_count_new_frame_releases_contacts
+);
+
+fn smoke_mt_scan_time_groups_frames() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Two single-packet frames with different Scan Times must not
+    // accumulate into one another.
+    let p1 = __build_ptp_decoded_full_for_test(&[(1, true, 100, 200)], false, 100, 1);
+    if dev.pump_ptp(&p1) == 0 {
+        return TestResult::Fail("first frame must emit at once");
+    }
+    let t1 = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down for frame 1"),
+    };
+    if t1.state != TouchState::Down || t1.tracking_id != Some(1) {
+        return TestResult::Fail("frame 1 shape wrong");
+    }
+    let p2 = __build_ptp_decoded_full_for_test(&[(2, true, 300, 400)], false, 200, 1);
+    if dev.pump_ptp(&p2) == 0 {
+        return TestResult::Fail("new Scan Time must start a new frame");
+    }
+    let t2 = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down for frame 2"),
+    };
+    if t2.state != TouchState::Down || t2.tracking_id != Some(2) {
+        return TestResult::Fail("frame 2 shape wrong");
+    }
+    if t1.slot == t2.slot {
+        return TestResult::Fail("distinct contacts need distinct slots");
+    }
+    if dev.last_frame_scan_time() != Some(200) {
+        return TestResult::Fail("last frame Scan Time must be 200");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_scan_time_groups_frames
+);
+
+fn smoke_mt_button_only_first_packet() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
+    };
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Packet 1: button pressed, frame incomplete — no events yet.
+    let p1 = __build_ptp_decoded_full_for_test(&[(10, true, 100, 200)], true, 100, 2);
+    if dev.pump_ptp(&p1) != 0 {
+        return TestResult::Fail("accumulating packet must not emit");
+    }
+    // Packet 2: continuation with the button released — the
+    // first packet's button state wins (Linux `first_packet`).
+    let p2 = __build_ptp_decoded_full_for_test(&[(11, true, 110, 210)], false, 100, 0);
+    let _ = dev.pump_ptp(&p2);
+    let _ = pop_touch();
+    let _ = pop_touch();
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent for first-packet button"),
+    };
+    if !p.buttons.contains(PointerButtons::LEFT) {
+        return TestResult::Fail("LEFT button bit missing");
+    }
+    if pop_pointer().is_some() {
+        return TestResult::Fail("continuation button must not re-fire");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_button_only_first_packet
+);
+
+fn smoke_mt_scan_time_change_flushes_partial_frame() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Packet 1: declares 3 contacts, carries 1 — frame stays open.
+    let p1 = __build_ptp_decoded_full_for_test(&[(10, true, 100, 200)], false, 100, 3);
+    if dev.pump_ptp(&p1) != 0 {
+        return TestResult::Fail("partial frame must accumulate");
+    }
+    // Packet 2: new Scan Time — flushes the partial frame, then
+    // emits its own single-packet frame.
+    let p2 = __build_ptp_decoded_full_for_test(&[(11, true, 110, 210)], false, 200, 1);
+    if dev.pump_ptp(&p2) < 2 {
+        return TestResult::Fail("scan-time change must flush the partial frame");
+    }
+    let t1 = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down for the flushed contact"),
+    };
+    if t1.state != TouchState::Down || t1.tracking_id != Some(10) {
+        return TestResult::Fail("flushed contact shape wrong");
+    }
+    let t2 = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down for the new frame"),
+    };
+    if t2.state != TouchState::Down || t2.tracking_id != Some(11) {
+        return TestResult::Fail("new-frame contact shape wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_scan_time_change_flushes_partial_frame
+);
+
+fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // Win8 carries IGNORE_DUPLICATES: a repeated contact id inside
+    // one frame emits once (Linux `mt_process_slot` -EAGAIN).
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    let f = __build_ptp_decoded_full_for_test(
+        &[(5, true, 100, 200), (5, true, 100, 200)],
+        false,
+        100,
+        2,
+    );
+    if dev.pump_ptp(&f) != 1 {
+        return TestResult::Fail("duplicate contact in one frame must emit once");
+    }
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected one Down"),
+    };
+    if t.state != TouchState::Down || t.tracking_id != Some(5) {
+        return TestResult::Fail("Down shape wrong");
+    }
+    if pop_touch().is_some() {
+        return TestResult::Fail("duplicate must not emit a second event");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_duplicate_contact_in_frame_emits_once
+);
+
+fn smoke_mt_single_packet_frame_unchanged_with_scan_time() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // The common case must not change: a single-packet frame with a
+    // Scan Time emits at once.
+    let dev = __attach_synth_pad_for_test(MtClass::Default, 5);
+    let f = __build_ptp_decoded_full_for_test(&[(3, true, 100, 200)], false, 42, 1);
+    if dev.pump_ptp(&f) == 0 {
+        return TestResult::Fail("single-packet frame must emit at once");
+    }
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Down"),
+    };
+    if t.state != TouchState::Down || t.tracking_id != Some(3) {
+        return TestResult::Fail("Down shape wrong");
+    }
+    if dev.last_frame_scan_time() != Some(42) {
+        return TestResult::Fail("frame Scan Time must be retained");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_single_packet_frame_unchanged_with_scan_time
+);
+
+fn smoke_mt_screen_split_frame_two_packets_emit_once() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_screen_for_test, __build_screen_decoded_full_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{
+        __reset_global_ring_for_test, abs, init_global_ring, pop_absolute, pop_touch, TouchState,
+    };
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_screen_for_test(MtClass::Default, 0);
+    // Packet 1: declares a 2-contact frame, carries 1 — nothing yet.
+    let p1 = __build_screen_decoded_full_for_test(&[(1, true, 5000, 8000)], 2);
+    if dev.pump_screen(&p1) != 0 {
+        return TestResult::Fail("first packet must accumulate");
+    }
+    if pop_absolute().is_some() {
+        return TestResult::Fail("no ABS event may leak before the frame completes");
+    }
+    // Packet 2: 0-count continuation carrying contact 2.
+    let p2 = __build_screen_decoded_full_for_test(&[(2, true, 6000, 9000)], 0);
+    if dev.pump_screen(&p2) < 4 {
+        return TestResult::Fail("completed split frame must emit ABS_X/ABS_Y + 2 Touch");
+    }
+    let x = match pop_absolute() {
+        Some(a) => a,
+        None => return TestResult::Fail("expected ABS_X"),
+    };
+    if x.axis != abs::ABS_X || x.value != 5000 {
+        return TestResult::Fail("ABS_X shape wrong");
+    }
+    let y = match pop_absolute() {
+        Some(a) => a,
+        None => return TestResult::Fail("expected ABS_Y"),
+    };
+    if y.axis != abs::ABS_Y || y.value != 8000 {
+        return TestResult::Fail("ABS_Y shape wrong");
+    }
+    for want in [1i32, 2] {
+        let t = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected 2 Touch events"),
+        };
+        if t.state != TouchState::Down || t.tracking_id != Some(want) {
+            return TestResult::Fail("split-frame contact shape wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_screen_split_frame_two_packets_emit_once
 );
 
 fn smoke_mt_apple_synth_descriptor_carries_scan_time() -> TestResult {

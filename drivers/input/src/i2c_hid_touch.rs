@@ -49,6 +49,7 @@ use narf_input::{
 };
 
 use crate::hid_elan::{ElanDeviceParams, ELAN_MAX_FINGERS, ELAN_MAX_PRESSURE};
+use crate::hid_multitouch::{CompletedFrame, FrameAccumulator};
 use crate::rmi4_core::Rmi4DeviceProbe;
 
 // ── evdev capability constructors ─────────────────────────────────────────────
@@ -434,12 +435,16 @@ fn push_touch_event(
 /// Per-device PTP evdev state: wire contact-id → MT slot allocation
 /// plus the shared slot-protocol-B emitter. The bind layer keeps its
 /// separate first-contact relative-pointer feed for the global ring;
-/// this state exists purely for the evdev node.
+/// this state exists purely for the evdev node. Reports sharing one
+/// Scan Time accumulate in [`FrameAccumulator`] until the frame is
+/// complete, so a contact split across packets reaches the node as
+/// one frame with one `SYN_REPORT` (Linux `mt_touch_report`).
 #[derive(Debug)]
 pub struct PtpPumpState {
     /// slot → wire contact id occupying it.
     slots: Vec<Option<u8>>,
     evdev: MtEvdevState,
+    accum: FrameAccumulator<narf_hid::ptp::DecodedContact>,
 }
 
 impl PtpPumpState {
@@ -448,6 +453,7 @@ impl PtpPumpState {
         Self {
             slots: alloc::vec![None; max_slots],
             evdev: MtEvdevState::new(max_slots),
+            accum: FrameAccumulator::new(),
         }
     }
 
@@ -468,8 +474,14 @@ impl PtpPumpState {
 /// Publish one decoded PTP report to the touchpad's evdev node. Every
 /// confident tip-down contact in the report becomes an MT contact —
 /// including the second and later fingers the old global-ring path
-/// dropped entirely. Returns the number of non-SYN evdev events
-/// emitted.
+/// dropped entirely. Reports sharing one Scan Time accumulate until
+/// the frame is complete, so a contact split across packets is
+/// dispatched as one frame with one `SYN_REPORT`; a 0-count packet
+/// completes the frame, and a fresh 0-count frame releases every
+/// slot this pump still holds (this pump carries no class quirks to
+/// gate the release on — the class driver, once #2799's wiring lands,
+/// applies the `NOT_SEEN_MEANS_UP` gate). Returns the number of
+/// non-SYN evdev events emitted (0 while a frame is accumulating).
 pub fn pump_ptp_report_to_evdev(
     profile: &PtpProfile,
     state: &mut PtpPumpState,
@@ -477,37 +489,93 @@ pub fn pump_ptp_report_to_evdev(
     decoded: &DecodedPtpReport,
 ) -> usize {
     let _ = profile; // slot count + ranges were captured at caps build
+    let active_ids: Vec<u8> = if decoded.contact_count == 0 {
+        state.slots.iter().flatten().copied().collect()
+    } else {
+        Vec::new()
+    };
+    // Scan Time 0 means the descriptor has no Scan Time field: no
+    // frame key, count-only framing.
+    let scan_key = if decoded.scan_time == 0 {
+        None
+    } else {
+        Some(decoded.scan_time)
+    };
+    let frames = state.accum.feed(
+        decoded.contact_count,
+        scan_key,
+        decoded.button1,
+        &decoded.contacts,
+        &active_ids,
+    );
+    let mut pushed = 0usize;
+    for frame in &frames {
+        pushed += dispatch_ptp_frame(state, node, frame);
+    }
+    pushed
+}
+
+/// Dispatch one completed PTP frame to the evdev node: build the
+/// slot-protocol-B updates for the frame's contacts and emit them
+/// with the frame's first-packet button state as a single
+/// `SYN_REPORT`-terminated frame.
+fn dispatch_ptp_frame(
+    state: &mut PtpPumpState,
+    node: &DeviceNode,
+    frame: &CompletedFrame<narf_hid::ptp::DecodedContact>,
+) -> usize {
     let mut updates: Vec<MtContactUpdate> = Vec::new();
-    let n = (decoded.contact_count as usize).min(decoded.contacts.len());
-    for c in decoded.contacts.iter().take(n) {
-        let active = c.tip_switch && c.in_range && c.confidence;
-        if active {
-            match state.map_contact(c.contact_id) {
-                Some(slot) => updates.push(MtContactUpdate {
+    if frame.contacts.is_empty() {
+        // Empty frame (0-count sentinel): the evdev layer only
+        // releases slots named by an update, so synthesise one
+        // inactive update per slot this pump still holds, and free
+        // the slot ownership here.
+        for (slot, cid) in state.slots.iter().enumerate() {
+            if let Some(cid) = cid {
+                updates.push(MtContactUpdate {
                     slot,
-                    active: true,
+                    active: false,
+                    tracking_id: *cid as i32,
+                    x: 0,
+                    y: 0,
+                    pressure: None,
+                });
+            }
+        }
+        for s in state.slots.iter_mut() {
+            *s = None;
+        }
+    } else {
+        for c in &frame.contacts {
+            let active = c.tip_switch && c.in_range && c.confidence;
+            if active {
+                match state.map_contact(c.contact_id) {
+                    Some(slot) => updates.push(MtContactUpdate {
+                        slot,
+                        active: true,
+                        tracking_id: c.contact_id as i32,
+                        x: c.x,
+                        y: c.y,
+                        pressure: c.pressure,
+                    }),
+                    None => continue,
+                }
+            } else if let Some(slot) = state.slot_of(c.contact_id) {
+                updates.push(MtContactUpdate {
+                    slot,
+                    active: false,
                     tracking_id: c.contact_id as i32,
                     x: c.x,
                     y: c.y,
-                    pressure: c.pressure,
-                }),
-                None => continue,
+                    pressure: None,
+                });
+                state.slots[slot] = None;
             }
-        } else if let Some(slot) = state.slot_of(c.contact_id) {
-            updates.push(MtContactUpdate {
-                slot,
-                active: false,
-                tracking_id: c.contact_id as i32,
-                x: c.x,
-                y: c.y,
-                pressure: None,
-            });
-            state.slots[slot] = None;
         }
     }
     state
         .evdev
-        .dispatch_frame(node, &updates, decoded.button1, false)
+        .dispatch_frame(node, &updates, frame.button1, false)
 }
 
 /// Per-device pen state carried between reports.
