@@ -64,16 +64,18 @@
 //!   are refused on the wire — the tests pin the wire forms.
 //!
 //! Rebase note: this module is self-contained on main
-//! (`254a3c424`). PR #1676 (open draft) rewrites `psmouse.rs`
-//! with the vendor-probe negotiation (`negotiate_protocol`,
-//! `Ps2Transport`, the wheel decoders) and generalises
-//! `i8042_mouse.rs` to 4-byte packets. When #1676 lands, this
-//! module's [`AlpsTransport`] should be unified with
-//! `psmouse::Ps2Transport` (same method shapes), and
-//! `negotiate_protocol`'s boolean ALPS check should call
-//! [`probe_alps`] so the negotiated model (not just "ALPS")
-//! selects the decoder. Nothing else in this file depends on
-//! #1676.
+//! (`254a3c424`). PR #1676 (merged: "PS/2 IntelliMouse/Explorer
+//! wheel support") landed the `psmouse.rs` vendor-probe
+//! negotiation (`negotiate_protocol`, `Ps2Transport`, the wheel
+//! decoders) and generalised `i8042_mouse.rs` to 4-byte packets.
+//! The ALPS wiring lives in `psmouse::alps_enable_absolute`,
+//! which calls [`probe_alps`] + [`enter_absolute_mode`] through
+//! a `Ps2Transport` → [`AlpsTransport`] adapter, and
+//! `i8042_mouse::set_alps_protocol` arms the decoder with the
+//! negotiated model. [`AlpsTransport`] mirrors the
+//! `psmouse::Ps2Transport` method shapes so the adapter is a
+//! plain delegation; the two traits stay separate so this
+//! module keeps no dependency on the negotiation layer.
 
 /// Set resolution (0xE8) — takes one resolution byte.
 pub const CMD_SET_RES: u8 = 0xE8;
@@ -604,11 +606,11 @@ pub fn identify(e7: &[u8; 3], ec: &[u8; 3]) -> Option<AlpsProtocol> {
 // ── Transport + identification reports ──────────────────────────────────────
 
 /// Byte transport to the PS/2 device. This mirrors the shape of
-/// `psmouse::Ps2Transport` from PR #1676 (same `send` / `recv` /
-/// `send_param` / `recv_exact` / `reset` contract) so the two can
-/// be unified on rebase; it is defined here so this module stays
-/// self-contained on main, where `psmouse.rs` is still the old
-/// stub. The real implementation lives in `i8042_mouse`
+/// `psmouse::Ps2Transport` (same `send` / `recv` /
+/// `send_param` / `recv_exact` / `reset` contract); the
+/// negotiation layer bridges the two with a delegating adapter
+/// in `psmouse::alps_enable_absolute`, so this module stays
+/// self-contained. The real implementation lives in `i8042_mouse`
 /// (0xD4-prefixed port I/O); tests use a fake that records sends
 /// and replays canned replies, so the knock sequences are
 /// fixture-pinned byte-for-byte instead of trusted from the impl.
@@ -705,7 +707,20 @@ pub fn ec_report<T: AlpsTransport>(t: &mut T) -> Option<[u8; 3]> {
 /// afterwards (`EA`, `alps_exit_command_mode` — the EC report
 /// leaves the device in command mode). Returns `None` when the
 /// device does not answer like an ALPS pad.
+///
+/// The E7 signature is returned alongside the protocol: the
+/// IRQ-path decoder needs it (`AlpsDecoder::with_dev_id` — the
+/// v8 SS4-Plus multi-finger macros key off it), so callers that
+/// activate the pad use [`probe_alps_with_id`] instead of
+/// re-reading the report.
 pub fn probe_alps<T: AlpsTransport>(t: &mut T) -> Option<AlpsProtocol> {
+    probe_alps_with_id(t).map(|(protocol, _)| protocol)
+}
+
+/// [`probe_alps`] plus the E7 signature of the identified pad
+/// (see [`probe_alps`] for the wire sequence and the `None`
+/// cases).
+pub fn probe_alps_with_id<T: AlpsTransport>(t: &mut T) -> Option<(AlpsProtocol, [u8; 3])> {
     let e6 = e6_report(t)?;
     if !e6_report_valid(&e6) {
         return None;
@@ -713,7 +728,7 @@ pub fn probe_alps<T: AlpsTransport>(t: &mut T) -> Option<AlpsProtocol> {
     let e7 = e7_report(t)?;
     let ec = ec_report(t)?;
     let _ = exit_command_mode(t);
-    identify(&e7, &ec)
+    identify(&e7, &ec).map(|protocol| (protocol, e7))
 }
 
 /// Enter ALPS command mode (Linux `alps_enter_command_mode`):

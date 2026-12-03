@@ -6435,8 +6435,9 @@ mod psmouse_smokes {
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    use crate::alps::{is_ss4plus_device, AlpsVersion};
     use crate::psmouse::{
-        decode_elantech_v1, decode_elantech_v2, decode_elantech_v3, decode_elantech_v4,
+        alps_info, decode_elantech_v1, decode_elantech_v2, decode_elantech_v3, decode_elantech_v4,
         decode_synaptics_newabs, decode_synaptics_oldabs, elantech_hw_version, elantech_info,
         elantech_is_debounce_v2, elantech_is_signature_valid, elantech_packet_check_v1,
         elantech_packet_check_v2, elantech_packet_check_v3, elantech_packet_check_v4,
@@ -6662,56 +6663,347 @@ mod psmouse_smokes {
         smoke_psmouse_synaptics_detect_knock
     );
 
-    fn smoke_psmouse_alps_detect_knock() -> TestResult {
-        // ALPS pad: Synaptics GETINFO no, E6 report 00-00-0A, E7
-        // report 73-02-64 (v3 signature), Elantech magic knock no,
-        // then plain-mouse IDs.
+    /// Wire prefix shared by every ALPS negotiation fixture: the
+    /// Synaptics knock (answered "not Synaptics"), the boolean
+    /// ALPS detect (E6 + E7 reports), then the full identify
+    /// (E6 + E7 + EC reports, exit command mode). The pad's
+    /// replies differ per version; the sent bytes do not.
+    fn alps_negotiate_prefix_sent() -> Vec<u8> {
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            sent.extend_from_slice(&[0xE8, 0x00]);
+        }
+        sent.push(0xE9);
+        // Boolean detect: E6, then E7.
+        sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
+        // Full identify: E6, E7, EC, exit (EA).
+        sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
+        sent.extend_from_slice(&[0xE8, 0xEC, 0xEC, 0xEC, 0xE9]);
+        sent.push(0xEA);
+        sent
+    }
+
+    /// The v3 absolute-mode enable replies (command-mode entry +
+    /// the six register reads), copied from the
+    /// `smoke_alps_enable_v3_wire` fixture — same transport, same
+    /// sequence, so the negotiation fixture reuses it verbatim
+    /// instead of re-deriving the nibble traffic.
+    const ALPS_V3_ENABLE_REPLIES: [u8; 21] = [
+        0x88, 0x07, 0x95, 0x00, 0x04, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x00, 0x01, 0x44, 0x00,
+        0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
+    ];
+
+    fn smoke_psmouse_alps_negotiate_v3_absolute() -> TestResult {
+        // ALPS v3 pad, end to end: Synaptics GETINFO no, detect
+        // E6 00-00-0A + E7 73-02-64, identify E6/E7/EC
+        // (EC 88-07-95 → v3 fallback), then the v3 absolute-mode
+        // enable. No Elantech knock, no reset, no wheel knock may
+        // run after the claim — the pad is already in absolute
+        // mode, and the reset would drop it again.
+        let mut replies = vec![
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x0A, // detect E6
+            0x73, 0x02, 0x64, // detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x88, 0x07, 0x95, // identify EC
+        ];
+        replies.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps {
+            return TestResult::Fail("E6/E7/EC reports must negotiate ALPS hardware");
+        }
+        if proto != PsmouseProtocol::Alps {
+            return TestResult::Fail("v3 pad must negotiate the 6-byte ALPS protocol");
+        }
+        if proto.packet_len() != 6 {
+            return TestResult::Fail("ALPS protocol packet length must be 6");
+        }
+        let info = match alps_info() {
+            Some(info) => info,
+            None => return TestResult::Fail("negotiated ALPS info missing"),
+        };
+        if info.protocol.version != AlpsVersion::V3 {
+            return TestResult::Fail("negotiated ALPS version must be v3");
+        }
+        if info.dev_id != [0x73, 0x02, 0x64] {
+            return TestResult::Fail("negotiated ALPS dev_id must be the E7 signature");
+        }
+        // Wire: the probe prefix, then command-mode entry
+        // (EC EC EC E9), ending with exit + SETRATE 0x64 +
+        // ENABLE. The nibble-level middle is pinned by
+        // `smoke_alps_enable_v3_wire`.
+        let mut want = alps_negotiate_prefix_sent();
+        want.extend_from_slice(&[0xEC, 0xEC, 0xEC, 0xE9]);
+        if fake.sent.len() < want.len() || fake.sent[..want.len()] != want[..] {
+            return TestResult::Fail("ALPS v3 negotiate wire prefix wrong");
+        }
+        let n = fake.sent.len();
+        if fake.sent[n - 4..] != [0xEA, 0xF3, 0x64, 0xF4] {
+            return TestResult::Fail("ALPS v3 enable must end with exit + SETRATE 0x64 + ENABLE");
+        }
+        // No GETID anywhere: no wheel knock ran. No Elantech
+        // magic knock (F6 F5 E6 E6 E6 E9) anywhere: the full
+        // 6-byte sequence is the check, not the F6/F5 pair —
+        // nibble traffic can put F6 next to F5 without it being
+        // the knock. No 0xFF: no reset ran after absolute-mode
+        // entry.
+        if fake.sent.contains(&0xF2) {
+            return TestResult::Fail("no wheel knock may run after an ALPS claim");
+        }
+        if fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+        {
+            return TestResult::Fail("Elantech knock must not run after an ALPS claim");
+        }
+        if fake.sent.contains(&0xFF) {
+            return TestResult::Fail("no reset may run after ALPS absolute-mode entry");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("ALPS v3 negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_alps_negotiate_v3_absolute
+    );
+
+    fn smoke_psmouse_alps_negotiate_v4_eight_byte() -> TestResult {
+        // ALPS v4 pad: E7 73-02-64 + EC 73-02-8A → the v4
+        // fallback. The v4 enable needs the command-mode entry,
+        // the 0x0004 register read, one reply byte for the 0xA
+        // nibble in the 0x014A register write (GETID, one reply),
+        // and the two GETID bytes of the 9→8-byte format switch.
+        let replies = vec![
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x0A, // detect E6
+            0x73, 0x02, 0x64, // detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x73, 0x02, 0x8A, // identify EC
+            0x88, 0x07, 0x95, // command-mode entry
+            0x00, 0x04, 0x00, // read reg 0x0004
+            0x00, // GETID reply for nibble 0xA (reg 0x014A write)
+            0x00, 0x00, // GETID pair (9→8-byte switch)
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::AlpsV4 {
+            return TestResult::Fail("v4 pad must negotiate the 8-byte ALPS protocol");
+        }
+        if proto.packet_len() != 8 {
+            return TestResult::Fail("ALPS v4 protocol packet length must be 8");
+        }
+        let info = match alps_info() {
+            Some(info) => info,
+            None => return TestResult::Fail("negotiated ALPS v4 info missing"),
+        };
+        if info.protocol.version != AlpsVersion::V4 {
+            return TestResult::Fail("negotiated ALPS version must be v4");
+        }
+        if info.dev_id != [0x73, 0x02, 0x64] {
+            return TestResult::Fail("negotiated ALPS v4 dev_id must be the E7 signature");
+        }
+        // Two GETIDs in the whole negotiation: one from the 0xA
+        // nibble in the 0x014A register write, one from the 9→8
+        // format switch. No reset and no Elantech knock may run.
+        if fake.sent.iter().filter(|b| **b == 0xF2).count() != 2 {
+            return TestResult::Fail(
+                "v4 negotiate must send exactly two GETIDs (nibble 0xA + format switch)",
+            );
+        }
+        // The Elantech magic knock is the full 6-byte sequence
+        // (see the v3 test — the F6/F5 pair alone also occurs in
+        // v4 nibble traffic).
+        if fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+        {
+            return TestResult::Fail("Elantech knock must not run after an ALPS v4 claim");
+        }
+        if fake.sent.contains(&0xFF) {
+            return TestResult::Fail("no reset may run after ALPS v4 absolute-mode entry");
+        }
+        // The enable ends with the format-switch GETID, then
+        // SETRATE 0x64 + ENABLE (the command-mode exit EA sits
+        // just before the rate sequence).
+        let n = fake.sent.len();
+        if fake.sent[n - 4..] != [0xF2, 0xF3, 0x64, 0xF4] {
+            return TestResult::Fail("ALPS v4 enable must end with GETID + SETRATE 0x64 + ENABLE");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("ALPS v4 negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_alps_negotiate_v4_eight_byte
+    );
+
+    fn smoke_psmouse_alps_negotiate_v8_ss4plus() -> TestResult {
+        // ALPS v8 (SS4v2) pad: E7/EC 73-03-28 → v8, and the E7
+        // signature marks it SS4-Plus (the v8 multi-finger macros
+        // key off it). The v8 enable only needs the
+        // command-mode-entry reply (a valid firmware id).
+        let replies = vec![
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x0A, // detect E6
+            0x73, 0x03, 0x28, // detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x03, 0x28, // identify E7
+            0x73, 0x03, 0x28, // identify EC
+            0x73, 0x03, 0x28, // command-mode entry
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
+            return TestResult::Fail("v8 pad must negotiate the 6-byte ALPS protocol");
+        }
+        let info = match alps_info() {
+            Some(info) => info,
+            None => return TestResult::Fail("negotiated ALPS v8 info missing"),
+        };
+        if info.protocol.version != AlpsVersion::V8 {
+            return TestResult::Fail("negotiated ALPS version must be v8");
+        }
+        if info.dev_id != [0x73, 0x03, 0x28] {
+            return TestResult::Fail("negotiated ALPS v8 dev_id must be the E7 signature");
+        }
+        if !is_ss4plus_device(&info.dev_id) {
+            return TestResult::Fail("73-03-28 must be recognised as SS4-Plus");
+        }
+        if fake.sent.contains(&0xF2) {
+            return TestResult::Fail("no wheel knock may run after an ALPS v8 claim");
+        }
+        if fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+        {
+            return TestResult::Fail("Elantech knock must not run after an ALPS v8 claim");
+        }
+        if fake.sent.contains(&0xFF) {
+            return TestResult::Fail("no reset may run after ALPS v8 absolute-mode entry");
+        }
+        let n = fake.sent.len();
+        if fake.sent[n - 2..] != [0xEA, 0xF4] {
+            return TestResult::Fail("ALPS v8 enable must end with exit + ENABLE");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("ALPS v8 negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_alps_negotiate_v8_ss4plus
+    );
+
+    fn smoke_psmouse_alps_enable_failure_falls_back() -> TestResult {
+        // ALPS pad that identifies but refuses absolute mode:
+        // the command-mode entry answers an invalid firmware id,
+        // so `enter_absolute_mode` fails. Negotiation must fall
+        // through to the Elantech probe and the wheel knocks as a
+        // relative mouse — with `hw == Alps` (the pad IS ALPS) and
+        // no stale negotiated info left behind.
         let replies = [
             0x00, 0x00, 0x00, // Synaptics GETINFO
-            0x00, 0x00, 0x0A, // ALPS E6 report
-            0x73, 0x02, 0x64, // ALPS E7 report
+            0x00, 0x00, 0x0A, // detect E6
+            0x73, 0x02, 0x64, // detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x88, 0x07, 0x95, // identify EC
+            0x00, 0x00, 0x00, // command-mode entry (invalid id)
             0x00, 0x00, 0x00, // Elantech magic knock (fails)
             0xAA, 0x00, // reset BAT+ID
-            0x00, 0x00, 0x00, // GETIDs
+            0x00, 0x00, 0x00, // GETIDs (plain mouse)
         ];
         let mut fake = FakePs2::new(&replies);
         let (hw, proto) = negotiate_protocol(&mut fake);
         if hw != PsmouseHardware::Alps {
-            return TestResult::Fail("E6/E7 reports must detect ALPS");
+            return TestResult::Fail("failed ALPS enablement must keep hw == Alps");
         }
         if proto != PsmouseProtocol::Standard {
-            return TestResult::Fail("ALPS pad answering ID 0x00 must stay Standard");
+            return TestResult::Fail("failed ALPS enablement must fall back to Standard");
         }
-        // Wire order: Synaptics knock, ALPS E6 (E8-E6-E6-E6-E9),
-        // ALPS E7 (E8-E7-E7-E7-E9), Elantech magic knock
-        // (F6-F5-E6-E6-E6-E9), reset, then the wheel knocks.
-        let mut want: Vec<u8> = Vec::new();
-        for _ in 0..4 {
-            want.extend_from_slice(&[0xE8, 0x00]);
+        if alps_info().is_some() {
+            return TestResult::Fail("failed ALPS enablement must not leave negotiated info");
         }
-        want.push(0xE9);
-        want.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
-        want.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
-        want.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
-        want.push(0xFF);
-        want.extend_from_slice(&set_rate(200));
-        want.extend_from_slice(&set_rate(100));
-        want.extend_from_slice(&set_rate(80));
-        want.push(0xF2);
-        want.extend_from_slice(&set_rate(200));
-        want.extend_from_slice(&set_rate(200));
-        want.extend_from_slice(&set_rate(80));
-        want.push(0xF2);
-        want.extend_from_slice(&set_rate(200));
-        want.extend_from_slice(&set_rate(100));
-        want.extend_from_slice(&set_rate(80));
-        want.push(0xF2);
-        if fake.sent != want {
-            return TestResult::Fail("ALPS wire sequence wrong");
+        // The fall-through ran: Elantech knock (F6 F5 E6 E6 E6
+        // E9), reset (0xFF), and the wheel knocks (GETIDs) are
+        // all present.
+        if !fake
+            .sent
+            .windows(6)
+            .any(|w| w == [0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9])
+        {
+            return TestResult::Fail("Elantech knock must run after a failed ALPS enablement");
+        }
+        if !fake.sent.contains(&0xFF) {
+            return TestResult::Fail("reset must run after a failed ALPS enablement");
+        }
+        if fake.sent.iter().filter(|b| **b == 0xF2).count() != 3 {
+            return TestResult::Fail("wheel knocks must run after a failed ALPS enablement");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("failed-ALPS negotiate did not consume all replies");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/input/psmouse", smoke_psmouse_alps_detect_knock);
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_alps_enable_failure_falls_back
+    );
+
+    fn smoke_psmouse_alps_negotiate_twice_reenters() -> TestResult {
+        // Resume re-entry at the negotiation layer: a second
+        // identical probe (what `resume()` re-runs through
+        // `enable_mouse_channel`) must identify and re-enter
+        // absolute mode again, not wedge on the first run's
+        // state. A pad that answers the second probe with
+        // nothing must deactivate instead (stale info cleared).
+        let replies = vec![
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x0A, // detect E6
+            0x73, 0x02, 0x64, // detect E7
+            0x00, 0x00, 0x0A, // identify E6
+            0x73, 0x02, 0x64, // identify E7
+            0x88, 0x07, 0x95, // identify EC
+        ];
+        let mut first = replies.clone();
+        first.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
+        let mut fake = FakePs2::new(&first);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
+            return TestResult::Fail("first ALPS negotiate must claim the pad");
+        }
+        let mut second = replies.clone();
+        second.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
+        let mut fake = FakePs2::new(&second);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
+            return TestResult::Fail("second ALPS negotiate must re-enter absolute mode");
+        }
+        if alps_info().map(|i| i.protocol.version) != Some(AlpsVersion::V3) {
+            return TestResult::Fail("re-entered ALPS info must still be v3");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("second ALPS negotiate did not consume all replies");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_alps_negotiate_twice_reenters
+    );
 
     fn smoke_synaptics_newabs_decode() -> TestResult {
         // NEWABS packet built from the Linux layout for x=1000,
@@ -8289,11 +8581,13 @@ mod smbus_rmi_smokes {
 // is `0x48` (not `0x00`), and the v8 packets carry `0x18` in
 // bits 3–4 of byte 0.
 mod alps_smokes {
+    use alloc::vec;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use crate::alps::*;
     use crate::i8042_mouse;
+    use crate::psmouse::Ps2Transport;
     use narf_input::{
         __reset_global_ring_for_test, abs, init_global_ring, pop_absolute, pop_global, pop_pointer,
         pop_touch, InputEvent, PointerButtons, TouchState,
@@ -8336,6 +8630,20 @@ mod alps_smokes {
                 self.next_reply += 1;
             }
             b
+        }
+    }
+
+    /// `Ps2Transport` over the ALPS fake, so the negotiation
+    /// fixture can run through `negotiate_protocol` here.
+    struct FakePs2Alps(FakeAlpsTransport);
+
+    impl Ps2Transport for FakePs2Alps {
+        fn send(&mut self, byte: u8) -> bool {
+            self.0.send(byte)
+        }
+
+        fn recv(&mut self) -> Option<u8> {
+            self.0.recv()
         }
     }
 
@@ -8494,7 +8802,7 @@ mod alps_smokes {
             return TestResult::Fail("probe must return the v3 protocol");
         }
         // Wire: E6 report, E7 report, EC report, exit (EA).
-        // Per alps.txt / #1676 the SETRES argument is the report
+        // Per alps.txt the SETRES argument is the report
         // byte itself (E6/E7/EC), not Linux's literal 0x00.
         let want: [u8; 16] = [
             0xe8, 0xe6, 0xe6, 0xe6, 0xe9, 0xe8, 0xe7, 0xe7, 0xe7, 0xe9, 0xe8, 0xec, 0xec, 0xec,
@@ -9078,6 +9386,83 @@ mod alps_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_i8042_alps_feed_v6_touchpad);
+
+    fn smoke_i8042_alps_negotiated_feed_v3() -> TestResult {
+        use crate::psmouse::{alps_info, negotiate_protocol, PsmouseHardware, PsmouseProtocol};
+
+        reset_ring_and_mouse();
+        // Full v3 reply script, as in
+        // `smoke_psmouse_alps_negotiate_v3_absolute`: Synaptics
+        // no, detect E6/E7, identify E6/E7/EC (88-07-95 → v3),
+        // then the v3 absolute-mode enable replies.
+        let mut replies = vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x73, 0x02, 0x64, 0x00, 0x00, 0x0A, 0x73, 0x02,
+            0x64, 0x88, 0x07, 0x95,
+        ];
+        replies.extend_from_slice(&[
+            0x88, 0x07, 0x95, 0x00, 0x04, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x00, 0x01, 0x44,
+            0x00, 0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
+        ]);
+        let mut fake = FakePs2Alps(FakeAlpsTransport::new(&replies));
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
+            return TestResult::Fail("negotiation must claim the v3 pad");
+        }
+        if !fake.0.consumed_all() {
+            return TestResult::Fail("negotiation did not consume all replies");
+        }
+        // Production handoff: record the negotiation, then arm
+        // the IRQ-path decoder exactly as `enable_mouse_channel`
+        // does with the negotiated info.
+        crate::psmouse::set_detected(hw, proto);
+        let info = match alps_info() {
+            Some(info) => info,
+            None => return TestResult::Fail("negotiated ALPS info missing after set_detected"),
+        };
+        i8042_mouse::set_alps_protocol(info.protocol, info.dev_id);
+        // Single touch: x=1000 y=800 z=60, left (same packet as
+        // `smoke_alps_decode_v3_pinnacle`).
+        feed(&[0x8f, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
+        match pop_touch() {
+            Some(t) => {
+                if t.slot != 0 || t.x != 1000 || t.y != 800 || t.pressure != 60 {
+                    return TestResult::Fail("negotiated ALPS Touch down shape wrong");
+                }
+                if t.state != TouchState::Down {
+                    return TestResult::Fail("first negotiated touch must be Down");
+                }
+            }
+            None => return TestResult::Fail("no Touch event for negotiated ALPS packet"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_X && a.value == 1000 => {}
+            _ => return TestResult::Fail("ABS_X event wrong"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_Y && a.value == 800 => {}
+            _ => return TestResult::Fail("ABS_Y event wrong"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_PRESSURE && a.value == 60 => {}
+            _ => return TestResult::Fail("ABS_PRESSURE event wrong"),
+        }
+        match pop_pointer() {
+            Some(p) => {
+                if p.dx != 0 || p.dy != 0 || !p.buttons.contains(PointerButtons::LEFT) {
+                    return TestResult::Fail("negotiated ALPS Pointer button event wrong");
+                }
+            }
+            None => return TestResult::Fail("no Pointer event for negotiated ALPS button edge"),
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("negotiated ALPS down packet emitted extra events");
+        }
+        if i8042_mouse::take_rel_delta() != (0, 0) {
+            return TestResult::Fail("negotiated touchpad must not accumulate rel delta");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_i8042_alps_negotiated_feed_v3);
 
     fn smoke_i8042_alps_feed_rejects_standard_packet() -> TestResult {
         reset_ring_and_mouse();

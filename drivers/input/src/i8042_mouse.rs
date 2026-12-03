@@ -89,19 +89,22 @@
 //!      for Elantech — a rate set loses register 0x07 on v4 hardware
 //!      (Linux `elantech_set_rate_restore_reg_07`).
 //!      ALPS absolute mode (`crate::alps`): once a pad is identified
-//!      (see `alps::probe_alps` — the probe itself lives with the
-//!      vendor negotiation in `psmouse`, landed in #1676) the packet
-//!      length becomes 6 bytes (8 for v4) and complete packets are
-//!      decoded by `alps::AlpsDecoder`. Touchpad reports ride the
-//!      global ring as `TouchEvent`s (one per live slot, with `Down` /
-//!      `Move` / `Up` state) plus single-touch `AbsoluteEvent`s, and
-//!      evdev via the slot-protocol-B emitter (`MtEvdevState`).
-//!      Trackstick and bare-PS/2 packets ride the relative
-//!      `PointerEvent` path. Activation is explicit
-//!      (`set_alps_protocol`); until then the 3-byte path below is
-//!      byte-for-byte the old behaviour. Wiring `alps::probe_alps`
-//!      into `psmouse::negotiate_protocol` so the negotiated model
-//!      selects the decoder is a follow-up (see the PR body).
+//!      by `psmouse::negotiate_protocol` — which runs
+//!      `psmouse::alps_enable_absolute` (`alps::probe_alps` +
+//!      `alps::enter_absolute_mode`) and claims the device outright
+//!      on success — the packet length becomes 6 bytes (8 for v4)
+//!      and complete packets are decoded by `alps::AlpsDecoder`.
+//!      Touchpad reports ride the global ring as `TouchEvent`s (one
+//!      per live slot, with `Down` / `Move` / `Up` state) plus
+//!      single-touch `AbsoluteEvent`s, and evdev via the
+//!      slot-protocol-B emitter (`MtEvdevState`). Trackstick and
+//!      bare-PS/2 packets ride the relative `PointerEvent` path.
+//!      Activation is explicit (`set_alps_protocol`, called from
+//!      `enable_mouse_channel` with the negotiated info); until
+//!      then the 3-byte path below is byte-for-byte the old
+//!      behaviour. Resume re-runs the whole bring-up, so a pad
+//!      that loses absolute mode across suspend is re-probed and
+//!      re-entered — or deactivated if the re-probe fails.
 //!   6. Synaptics absolute-mode enablement (`crate::psmouse`):
 //!      detect (4x SETRES(0) + GETINFO, byte 0x47), query the
 //!      hardware (identify/model/firmware/board/capability/
@@ -577,8 +580,9 @@ impl Ps2Transport for AuxTransport {
 
 /// Re-enable the AUX (mouse) channel: enable AUX, restore the
 /// AUX-IRQ config, reset the mouse, set defaults, negotiate the
-/// protocol, restore the sample rate, attempt Synaptics absolute-mode
-/// enablement, enable data reporting.
+/// protocol, restore the sample rate, attempt Synaptics
+/// absolute-mode enablement, activate a negotiated ALPS pad,
+/// enable data reporting.
 /// Returns whether the mouse is reporting — best effort: a system
 /// without a PS/2 mouse returns `false`, not an error. A timeout
 /// in the controller-side config exchange is an `Err`, matching
@@ -649,7 +653,12 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         // the packet parser below keys off the negotiated length,
         // so a failed knock can never corrupt the stream. An
         // Elantech match returns before the reset/knocks, with
-        // absolute mode already enabled.
+        // absolute mode already enabled; an ALPS match does the
+        // same once `alps_enable_absolute` has entered absolute
+        // mode. Clear any stale ALPS activation first: a resume
+        // re-probe that fails must deactivate the decoder, not
+        // leave it parsing relative bytes as absolute packets.
+        clear_alps_protocol();
         let (hw, proto) = psmouse::negotiate_protocol(&mut AuxTransport);
         psmouse::set_detected(hw, proto);
     }
@@ -715,8 +724,39 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         }
     }
 
+    if reporting_ok
+        && psmouse::hardware() == psmouse::PsmouseHardware::Alps
+        && matches!(
+            psmouse::protocol(),
+            psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4
+        )
+    {
+        // 4e. ALPS absolute-mode activation (see `crate::alps`):
+        // the wire work already happened inside
+        // `negotiate_protocol` (`alps_enable_absolute`); this arms
+        // the IRQ-path decoder with the negotiated model + E7
+        // signature, so the next bytes are parsed as absolute
+        // packets. The packet length becomes 6 (8 for v4) from the
+        // next byte; any partial 3-byte packet is discarded.
+        // No-op when negotiation did not return an ALPS protocol
+        // (failed enablement falls back to a relative mouse).
+        if let Some(info) = psmouse::alps_info() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i8042-mouse: ALPS pad: version {} dev {:02x}-{:02x}-{:02x} pktsize {}",
+                info.protocol.version.as_str(),
+                info.dev_id[0],
+                info.dev_id[1],
+                info.dev_id[2],
+                info.protocol.packet_len(),
+            );
+            set_alps_protocol(info.protocol, info.dev_id);
+        }
+    }
+
     if reporting_ok {
-        // 4e. Enable data reporting (0xF4) — ACK. This flips the
+        // 4f. Enable data reporting (0xF4) — ACK. This flips the
         // mouse from "idle" to "actively sending packets" — for a
         // negotiated Synaptics pad, the 6-byte absolute stream.
         if !aux_send(psmouse::CMD_ENABLE) {
@@ -765,6 +805,10 @@ pub unsafe fn init() -> Result<(), InitError> {
     let is_elantech = matches!(
         proto,
         psmouse::PsmouseProtocol::ElantechV1 | psmouse::PsmouseProtocol::Elantech
+    );
+    let is_alps = matches!(
+        proto,
+        psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4
     );
     let mut caps = DeviceCaps::new();
     if absolute {
@@ -888,7 +932,7 @@ pub unsafe fn init() -> Result<(), InitError> {
             narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x0001, 0),
         );
         caps.add_prop(narf_input::evdev::prop::POINTER);
-        if !is_elantech {
+        if !is_elantech && !is_alps {
             caps.add_rel(rel::REL_X);
             caps.add_rel(rel::REL_Y);
         }
@@ -917,6 +961,9 @@ pub unsafe fn init() -> Result<(), InitError> {
             // Synaptics absolute caps are declared in the `absolute`
             // block above (ABS_X/Y + pressure, no REL axes).
             psmouse::PsmouseProtocol::SynapticsAbsolute => {}
+            // ALPS absolute caps are declared in the `is_alps`
+            // block just below (ABS_X/Y + MT slots, no REL axes).
+            psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4 => {}
         }
         if is_elantech {
             // Absolute axes + protocol-B MT slots, same shape as the
@@ -957,6 +1004,39 @@ pub unsafe fn init() -> Result<(), InitError> {
                 *ELANTECH_MT.lock() = Some(MtEvdevState::new(5));
             }
         }
+        if is_alps {
+            // Absolute axes + protocol-B MT slots: `ABS_X`/`ABS_Y`
+            // span the negotiated version ranges, `ABS_MT_SLOT`
+            // spans the 4 decoder slots, and pressure rides
+            // `ABS_PRESSURE` (the feed path reports `z` on every
+            // frame). The MT emitter itself is created by
+            // `set_alps_protocol` in `enable_mouse_channel`.
+            // Separate trackstick / bare-mouse devices stay with
+            // #2831 (evdev registration).
+            if let Some(info) = psmouse::alps_info() {
+                let axis = |max: i32| AxisInfo {
+                    min: 0,
+                    max,
+                    fuzz: 0,
+                    flat: 0,
+                    res: 0,
+                };
+                let xmax = info.protocol.version.x_max();
+                let ymax = info.protocol.version.y_max();
+                caps.add_abs_info(abs::ABS_X, axis(xmax));
+                caps.add_abs_info(abs::ABS_Y, axis(ymax));
+                caps.add_abs_info(abs::ABS_MT_SLOT, axis(3));
+                caps.add_abs_info(abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
+                caps.add_abs_info(abs::ABS_MT_POSITION_X, axis(xmax));
+                caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(ymax));
+                caps.add_abs_info(abs::ABS_PRESSURE, axis(255));
+                caps.add_key(key::BTN_TOUCH);
+                caps.add_key(key::BTN_TOOL_FINGER);
+                caps.add_key(BTN_TOOL_DOUBLETAP);
+                caps.add_key(BTN_TOOL_TRIPLETAP);
+                caps.add_key(BTN_TOOL_QUADTAP);
+            }
+        }
     }
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     MOUSE_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
@@ -983,6 +1063,12 @@ pub unsafe fn init() -> Result<(), InitError> {
 
 /// Re-enable the AUX channel after suspend. No-op when the mouse
 /// never initialised.
+///
+/// Resume re-runs the channel bring-up `init()` used — including
+/// the vendor negotiation, so a negotiated ALPS pad is re-probed
+/// and re-entered into absolute mode (Linux `alps_reconnect`),
+/// and a pad that no longer answers is deactivated instead of
+/// leaving a stale decoder parsing relative bytes.
 pub(crate) fn resume() {
     STATE.phase.store(0, Ordering::Release);
     STATE.rel_dx_acc.store(0, Ordering::Release);
@@ -1998,6 +2084,9 @@ fn feed_relative_byte(byte: u8) {
         // Synaptics never reaches this function (`feed_byte`
         // routes it to `feed_synaptics_byte`).
         psmouse::PsmouseProtocol::SynapticsAbsolute => (0, 0),
+        // ALPS never reaches this function (`feed_byte` routes
+        // it to `feed_byte_alps`).
+        psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4 => (0, 0),
     };
 
     STATE.rel_dx_acc.fetch_add(dx, Ordering::Relaxed);
