@@ -175,6 +175,31 @@ pub mod aarch64::smccc {
     pub unsafe fn hvc_call(regs: &mut [u64; 8]);
 }
 
+/// PSCI is owned by `aarch64::psci` and nothing else issues an
+/// `smc #0` / `hvc #0` for it. The boot path selects the conduit
+/// from the DT `/psci` `method` property (`"hvc"` / `"smc"`,
+/// `conduit_from_method`); the default is HVC (QEMU virt) until
+/// then. `init()` negotiates PSCI_VERSION + PSCI_FEATURES over the
+/// selected conduit and records the outcome (`cpu_suspend_supported`,
+/// `cpu_on_supported`); CPU_ON, CPU_SUSPEND (incl. the standby
+/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF and
+/// SYSTEM_RESET all dispatch on the selected conduit. Kernel tests
+/// drive both conduits through a fake trap (`set_fake_trap`,
+/// `kernel-test` only) so selection is covered off-silicon.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::psci {
+    pub enum Conduit { Hvc, Smc }
+    pub fn set_conduit(c: Conduit);
+    pub fn conduit() -> Conduit;
+    pub fn conduit_from_method(method: &str) -> Option<Conduit>;
+    pub fn init() -> InitReport;
+    pub fn cpu_on(target_aff: u64, entry: u64, context: u64) -> i32;
+    pub fn cpu_suspend(power_state: u32, entry: u64, context: u64) -> i32;
+    pub fn cpu_suspend_standby() -> i32;
+    pub fn cpu_suspend_supported() -> bool;
+    pub fn cpu_on_supported() -> bool;
+}
+
 /// FSGSBASE is enabled independently on every supporting CPU before EL0 runs.
 /// The accessors use RDFSBASE/WRFSBASE only when the current CPU's CR4 cache
 /// confirms the enable bit and otherwise use the architectural MSR fallback.

@@ -10,6 +10,7 @@ core::arch::global_asm!(include_str!("vec.S"));
 core::arch::global_asm!(include_str!("smp_entry.S"));
 
 pub mod boot_stack;
+pub mod psci;
 mod signal;
 pub mod smp;
 pub mod trap;

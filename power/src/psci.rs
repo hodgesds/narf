@@ -15,11 +15,18 @@
 //!
 //! ## What this is
 //!
-//! Function-ID + return-code constants for the PSCI standard
-//! services that every ARM kernel uses to power CPUs on/off,
-//! suspend the system, and reboot. The actual SMC/HVC instruction
-//! that crosses into firmware is in `arch/aarch64`; this module
-//! defines the calling-convention values both sides agree on.
+//! Spec vocabulary for the PSCI standard services that every ARM
+//! kernel uses to power CPUs on/off, suspend the system, and
+//! reboot: return codes, the version word, the CPU_SUSPEND
+//! power-state encoding. The function-ID table itself is owned by
+//! `narf_arch::aarch64::psci` (see [`fn_id`]) and the actual
+//! SMC/HVC trap lives there too — this module issues no PSCI calls
+//! except through `arch` (see [`cpu_suspend_standby`]).
+//!
+//! The aarch64 idle wiring lives here as well: once the boot path
+//! has negotiated CPU_SUSPEND support, [`register_standby_state`]
+//! publishes the PSCI standby state to the C-state registry, so
+//! the executor's idle path can park a CPU in it instead of WFI.
 
 extern crate alloc;
 
@@ -29,6 +36,43 @@ extern crate alloc;
 /// 30 set (`0xC4??_????`). Both ABIs deliver the same semantics;
 /// 64-bit lets the caller pass / receive 64-bit context-id and
 /// power-state arguments.
+///
+/// Single owner is `narf_arch::aarch64::psci`: on aarch64 this
+/// table re-exports it, so the two cannot drift. On other arches
+/// there is no PSCI call surface and the same spec values are
+/// defined locally, for the vocabulary users (encoders, decoders,
+/// tests).
+#[cfg(target_arch = "aarch64")]
+pub mod fn_id {
+    pub use narf_arch::aarch64::psci::PSCI_AFFINITY_INFO_32 as AFFINITY_INFO_32;
+    pub use narf_arch::aarch64::psci::PSCI_AFFINITY_INFO_64 as AFFINITY_INFO_64;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_DEFAULT_SUSPEND_64 as CPU_DEFAULT_SUSPEND_64;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_FREEZE as CPU_FREEZE;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_OFF as CPU_OFF;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_ON_32 as CPU_ON_32;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_ON_64 as CPU_ON_64;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_SUSPEND_32 as CPU_SUSPEND_32;
+    pub use narf_arch::aarch64::psci::PSCI_CPU_SUSPEND_64 as CPU_SUSPEND_64;
+    pub use narf_arch::aarch64::psci::PSCI_FEATURES;
+    pub use narf_arch::aarch64::psci::PSCI_MEM_PROTECT as MEM_PROTECT;
+    pub use narf_arch::aarch64::psci::PSCI_MEM_PROTECT_CHECK_RANGE_64 as MEM_PROTECT_CHECK_RANGE_64;
+    pub use narf_arch::aarch64::psci::PSCI_MIGRATE_32 as MIGRATE_32;
+    pub use narf_arch::aarch64::psci::PSCI_MIGRATE_INFO_TYPE as MIGRATE_INFO_TYPE;
+    pub use narf_arch::aarch64::psci::PSCI_MIGRATE_INFO_UP_CPU_64 as MIGRATE_INFO_UP_CPU_64;
+    pub use narf_arch::aarch64::psci::PSCI_NODE_HW_STATE_64 as NODE_HW_STATE_64;
+    pub use narf_arch::aarch64::psci::PSCI_SET_SUSPEND_MODE;
+    pub use narf_arch::aarch64::psci::PSCI_STAT_COUNT_64;
+    pub use narf_arch::aarch64::psci::PSCI_STAT_RESIDENCY_64;
+    pub use narf_arch::aarch64::psci::PSCI_SYSTEM_OFF as SYSTEM_OFF;
+    pub use narf_arch::aarch64::psci::PSCI_SYSTEM_RESET as SYSTEM_RESET;
+    pub use narf_arch::aarch64::psci::PSCI_SYSTEM_RESET2_64 as SYSTEM_RESET2_64;
+    pub use narf_arch::aarch64::psci::PSCI_SYSTEM_SUSPEND_64 as SYSTEM_SUSPEND_64;
+    pub use narf_arch::aarch64::psci::PSCI_VERSION;
+}
+
+/// PSCI Function IDs (PSCI 1.3 §5.1 Table 5-1) for arches with
+/// no PSCI call surface. Same values as `narf_arch`'s table.
+#[cfg(not(target_arch = "aarch64"))]
 pub mod fn_id {
     pub const PSCI_VERSION: u32 = 0x8400_0000;
     pub const CPU_SUSPEND_32: u32 = 0x8400_0001;
@@ -150,4 +194,51 @@ pub enum SystemReset2Type {
     /// Vendor-defined; the upper 31 bits of the function-arg word
     /// pick the specific vendor reset, with bit 31 set (0x8000_0000).
     Vendor = 0x8000_0000,
+}
+
+// ── aarch64: the call surface + idle wiring ────────────────────
+//
+// Everything below issues PSCI calls through `narf_arch` — the
+// single owner — and is compiled only on aarch64.
+
+/// Suspend the calling CPU in standby through `arch`, returning
+/// the decoded PSCI status. Standby resumes at the next
+/// instruction, like WFI; a refusal just returns its status and
+/// the CPU continues.
+#[cfg(target_arch = "aarch64")]
+pub fn cpu_suspend_standby() -> Status {
+    Status::from_i32(narf_arch::aarch64::psci::cpu_suspend_standby())
+}
+
+/// Entry for the PSCI standby idle state (see [`STANDBY_STATE`]).
+/// Called with IRQs masked by the idle path; ignores the status —
+/// a refused suspend means the CPU simply continues.
+#[cfg(target_arch = "aarch64")]
+pub fn standby_entry() {
+    let _ = narf_arch::aarch64::psci::cpu_suspend_standby();
+}
+
+/// The PSCI standby C-state, for registration once the boot path
+/// has negotiated CPU_SUSPEND support. Latency and residency match
+/// the executor's HALT state: standby resumes like WFI.
+/// `power_draw_mw` is unmeasured firmware behaviour; Stage-3
+/// selection ignores the field, so 0 marks "unknown", not a claim.
+#[cfg(target_arch = "aarch64")]
+pub const STANDBY_STATE: narf_power_core::CState = narf_power_core::CState {
+    id: 2,
+    exit_latency_us: 1,
+    target_residency_us: 2,
+    power_draw_mw: 0,
+    entry: standby_entry,
+};
+
+/// Publish the PSCI standby state to the C-state registry so the
+/// executor's idle path can park a CPU in CPU_SUSPEND standby.
+/// Call only after `arch` negotiated CPU_SUSPEND support; returns
+/// `Err(DuplicateCState)` if it is already registered.
+#[cfg(target_arch = "aarch64")]
+pub fn register_standby_state(
+    cap: &narf_capabilities::Cap<narf_power_core::Power, narf_capabilities::Grant>,
+) -> Result<(), narf_power_core::PowerError> {
+    narf_power_core::register_cstate(cap, STANDBY_STATE)
 }

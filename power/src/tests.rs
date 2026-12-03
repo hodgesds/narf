@@ -1598,6 +1598,32 @@ fn smoke_psci_status_decode() -> TestResult {
 
 kernel_test_in!("power/psci", smoke_psci_status_decode);
 
+/// The PSCI standby state registers into the C-state registry
+/// (id 2) so the executor's idle path can select it. Accepts an
+/// already-registered state — the boot path may have registered it
+/// before the test harness ran.
+#[cfg(target_arch = "aarch64")]
+fn smoke_psci_standby_state_registers() -> TestResult {
+    use crate::{bootstrap_power_authority, cstates, init, PowerError};
+
+    init();
+    let cap = bootstrap_power_authority();
+    match crate::psci::register_standby_state(&cap) {
+        Ok(()) => {}
+        Err(PowerError::DuplicateCState) => {}
+        Err(_) => return TestResult::Fail("register_standby_state failed"),
+    }
+    if !cstates()
+        .iter()
+        .any(|s| s.id == crate::psci::STANDBY_STATE.id)
+    {
+        return TestResult::Fail("standby state missing from the registry");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("power/psci", smoke_psci_standby_state_registers);
+
 // ── AMD CPPC ──────────────────────────────────────────────────────
 
 #[cfg(target_arch = "x86_64")]

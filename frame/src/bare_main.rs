@@ -3211,6 +3211,46 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
 
+                // PSCI conduit selection: read the DT `/psci`
+                // `method` ("hvc" / "smc"), program the conduit in
+                // arch, and negotiate PSCI version + features.
+                // Falls back to HVC (the QEMU virt conduit) with no
+                // DTB / node / method. Must run before `start_aps`
+                // — CPU_ON follows the selected conduit — and before
+                // the scheduler goes idle.
+                // SAFETY: DTB validated by boot/aarch64.
+                let psci = unsafe { aarch64::psci::init_from_dtb(info.dtb_phys.map(|p| p.raw())) };
+                let _ = writeln!(
+                    console::Writer,
+                    "  psci: conduit={:?} method={} present={} version={}.{} cpu_suspend={} cpu_on={}",
+                    psci.conduit,
+                    if psci.method_found { "dt" } else { "default" },
+                    psci.present,
+                    psci.version.0,
+                    psci.version.1,
+                    psci.cpu_suspend,
+                    psci.cpu_on,
+                );
+                // DT-board idle: when firmware negotiates CPU_SUSPEND,
+                // register the PSCI standby state so the executor's
+                // idle path can park a CPU in it instead of WFI.
+                if psci.cpu_suspend {
+                    match narf_power::psci::register_standby_state(
+                        &narf_power::bootstrap_power_authority(),
+                    ) {
+                        Ok(()) => {
+                            let _ =
+                                writeln!(console::Writer, "  psci: standby idle state registered");
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  psci: standby idle state not registered: {e:?}"
+                            );
+                        }
+                    }
+                }
+
                 // Choose the boot default scheduler policy from the
                 // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
                 // `init` installs the default. Unknown/absent leaves the staged
