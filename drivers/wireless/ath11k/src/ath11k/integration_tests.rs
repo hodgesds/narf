@@ -1961,9 +1961,24 @@ fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
             s2.rx_data == s1.rx_data + extra as u32,
             "the rest drained without a new interrupt"
         );
+        // The re-poll is a scheduled NAPI poll, not a new interrupt on
+        // group 7: pass 1 left the group scheduled (see the ensures
+        // above) and pass 2's poll answered the reschedule, not a
+        // fresh MSI. This deliberately does NOT assert on
+        // `dp_polled_without_irq`: that counter is global, and it
+        // moves on every pass whether group 7 does anything or not.
+        // `process_rxdma_err_for` returns processed + 1 (Linux's
+        // `budget - quota`, `quota--` post-decrement; see the
+        // `smoke_ath11k_dp_rxdma_err_link_desc_return` unit test), so
+        // groups 0 and 1 report one unit of work_done on each pass
+        // here from their empty RXDMA error rings, and `service()`
+        // counts that as a fallback poll whenever their interrupt has
+        // not fired. The group-7 premise is covered by the
+        // `dp_irqs[7]` ensure below plus the `rx_data` and
+        // `dp_napi_resched` ensures.
         ensure!(
-            s2.dp_irqs[7] == s1.dp_irqs[7] && s2.dp_polled_without_irq == s1.dp_polled_without_irq,
-            "the re-poll is a scheduled NAPI poll, not an interrupt or a fallback poll"
+            s2.dp_irqs[7] == s1.dp_irqs[7],
+            "the re-poll took a new interrupt on group 7"
         );
         ensure!(
             s2.dp_napi_resched == s1.dp_napi_resched && u.dev.st.borrow().dp_pending & RX_GRP == 0,
