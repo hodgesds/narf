@@ -95,6 +95,13 @@ kernel IPC. CI checks both native-ring feature configurations.
   --public-key KEY` verifies an externally signed BLAKE3 payload digest
   and stages the NRFW blob in `target/firmware/NAME`. `SIG` and `KEY` are
   raw 64- and 32-byte files. Without both options, the blob is unsigned.
+- `python3 build/extract-rtl8411b.py --linux /usr/src/linux [--out FILE]`
+  extracts Linux's embedded RTL8411B MAC instruction patch as external
+  deployment data. It accepts only the reviewed 111 literal u16 words
+  (222 little-endian bytes, pinned SHA-256), never executes source, and
+  defaults to `target/firmware-sources/rtl8411b-mac-fix.bin`. Pack that
+  payload under registry key `rtl_nic/rtl8411b-mac-fix.bin` using the
+  existing firmware command above. No firmware bytes are committed.
 - `cargo narf firmware wifi-firmware --source /lib/firmware [--profile ID,...]
   [--report FILE] [--require-assets]` inventories the fixed-name payloads
   in `verification/data/wifi-firmware/profiles.json`. It resolves raw/zstd
