@@ -37,6 +37,11 @@
 //!    Feature, value=mode_report_id, mode byte = 3 → "Mouse and
 //!    Touch" Microsoft mode) so the device emits PTP-format reports
 //!    instead of falling back to Boot Mouse on attach.
+//!    5b. Attach the MT class driver (`MtDevice::attach`, class Win8)
+//!    and register it (issue #2799); `pump_all` routes each decoded
+//!    report through `MtDevice::pump_ptp` as well as the
+//!    relative-motion emit, so the class slot table + NSMU sweep
+//!    run on the live path.
 //! 6. SET_CONFIGURATION + arm the interrupt-IN endpoint, same as the
 //!    Boot HID path.
 
@@ -51,6 +56,7 @@ use narf_input::{
     evdev::{dispatch_rel_to_node, rel, DeviceCaps, DeviceId, DeviceNode, ROUTER},
     push_global, InputEvent, PointerButtons, PointerEvent,
 };
+use narf_input_driver::hid_multitouch::{self, MtClass, MtDevice};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid::identity::{apply_identity, resolve_usb_identity, BindTopology};
@@ -98,6 +104,12 @@ pub struct PtpTouchpad {
     /// Cached profile — the report-byte → field mapping derived
     /// from the device's Report Descriptor.
     pub profile: PtpProfile,
+    /// MT class driver bound at probe (issue #2799). `None` when
+    /// `attach` rejected the descriptor — the relative-motion path
+    /// below still serves the device. `Some` while bound; the
+    /// pump routes each decoded report through `pump_ptp` so the
+    /// class slot table + NSMU sweep run on the live path.
+    pub mt: Option<Arc<MtDevice>>,
     /// Last seen primary contact's absolute position. Used to emit
     /// relative motion. `None` until the first in-range contact.
     last_xy: IrqSafeSpinLock<Option<(i32, i32)>>,
@@ -192,6 +204,20 @@ pub fn report_descriptor_length(cfg: &[u8], hid_desc_off: usize) -> Option<u16> 
     Some(u16::from_le_bytes([block[7], block[8]]))
 }
 
+/// Attach the MT class driver to a parsed PTP descriptor (issue
+/// #2799): Linux `mt_probe` binds the class driver at probe and
+/// every report flows through `mt_report`. Class is the generic
+/// Win8 PTP class — USB carries no VID/PID class table in-tree
+/// (same gap as the i2c side; the full table is a separate
+/// issue), and a generic Precision Touchpad is a Win8 device.
+/// Returns `None` when the descriptor has no MT shape; the bind
+/// proceeds with the relative-motion path alone.
+pub fn attach_mt_device(parsed: &ReportDescriptor) -> Option<Arc<MtDevice>> {
+    let dev = MtDevice::attach(parsed, MtClass::Win8)?;
+    hid_multitouch::register_device(dev.clone());
+    Some(dev)
+}
+
 /// Caller-side post-address PTP touchpad bind: GET_DESCRIPTOR(REPORT)
 /// + parse + ptp::detect + interrupt-IN arm + registry push. Returns
 ///   `Err(HidError::NotBootKeyboard)` when the device's report
@@ -225,6 +251,11 @@ pub async fn try_bind_touchpad_already_addressed(
 
     let parsed: ReportDescriptor = descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
     let profile = ptp::detect(&parsed).ok_or(HidError::NoInterruptIn)?;
+
+    // MT class driver attach (issue #2799). Non-fatal: a
+    // descriptor `ptp::detect` accepted but `attach` rejects
+    // keeps the relative-motion bind below.
+    let mt = attach_mt_device(&parsed);
 
     // Configure xHC-side endpoint context.
     xhci_dev
@@ -329,8 +360,10 @@ pub async fn try_bind_touchpad_already_addressed(
     // so REL_X/REL_Y is the right evdev type. Mirrors i8042_mouse.rs::init().
     // Identity (#874) is best-effort: on descriptor-fetch failure
     // the synthetic caps below stand and the bind proceeds.
-    // No MT adoption: this touchpad is relative-mode only;
-    // MtEvdevState is used only by the I2C-HID touch driver.
+    // The MT class driver (issue #2799) also receives each report
+    // (`pump_ptp` in `pump_all`) as slot-B `TouchEvent`s on the
+    // global ring; the evdev node stays relative-motion because
+    // the class driver emits no evdev events.
     let mut caps = DeviceCaps::new();
     caps.add_rel(rel::REL_X);
     caps.add_rel(rel::REL_Y);
@@ -353,6 +386,7 @@ pub async fn try_bind_touchpad_already_addressed(
         interface_num,
         hub_port: topo.hub_port,
         profile,
+        mt,
         last_xy: IrqSafeSpinLock::new(None),
         last_button: IrqSafeSpinLock::new(false),
         evdev_id,
@@ -416,6 +450,17 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                 Ok(Some(_)) => {
                     reports += 1;
                     if let Ok(decoded) = ptp::decode_input(&pad.profile, &buf) {
+                        // MT class driver (issue #2799): the decoded
+                        // report flows through `mt_report` — slot-B
+                        // `TouchEvent`s on the global ring, with the
+                        // class slot table + NSMU sweep. The
+                        // relative-motion emit below stays: the
+                        // class driver emits no relative motion and
+                        // no evdev REL events, so it cannot drive
+                        // the cursor or the REL node.
+                        if let Some(mt) = &pad.mt {
+                            mt.pump_ptp(&decoded);
+                        }
                         total += emit_events(pad, decoded);
                     }
                 }
@@ -506,4 +551,118 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
 /// Number of bound touchpads. Test + diagnostics helper.
 pub fn attached_touchpad_count() -> usize {
     TOUCHPADS.each().map(|(_, pads)| pads.lock().len()).sum()
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+//
+// Fixtures for the MT class driver wiring (issue #2799): the bind
+// path's attach helper on the canonical PTP descriptor, report
+// flow through `mt_report` to the global ring, and the mode
+// feature bytes the bind writes at probe. The xHCI side of the
+// bind (control transfers, interrupt-IN arming) needs real
+// hardware — these cover exactly the class-driver half.
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod tests {
+    use super::*;
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_usb_touchpad_mt_attach_and_pump() -> TestResult {
+        // Attach: the canonical PTP blob binds the generic Win8
+        // class through the same helper the bind path calls.
+        hid_multitouch::__reset_registry_for_test();
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let dev = match attach_mt_device(&parsed) {
+            Some(d) => d,
+            None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
+        };
+        if dev.class != MtClass::Win8 {
+            return TestResult::Fail("USB PTP attach must use the generic Win8 class");
+        }
+        if dev.shape != hid_multitouch::MtShape::TouchPad {
+            return TestResult::Fail("USB PTP attach must bind the TouchPad shape");
+        }
+        if hid_multitouch::attached_device_count() != 1 {
+            return TestResult::Fail("attached device missing from registry");
+        }
+        hid_multitouch::__reset_registry_for_test();
+
+        // Report flow through `mt_report`: a two-contact down
+        // frame reaches the global ring as slot-B TouchEvents,
+        // and the lift frame releases both slots.
+        init_global_ring(64);
+        __reset_global_ring_for_test();
+        let down = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 100, 200), (9, true, 300, 400)],
+            false,
+        );
+        if dev.pump_ptp(&down) == 0 {
+            return TestResult::Fail("pump_ptp emitted nothing for the down frame");
+        }
+        let t1 = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected first TouchEvent"),
+        };
+        let t2 = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected second TouchEvent"),
+        };
+        if t1.state != TouchState::Down || t2.state != TouchState::Down {
+            return TestResult::Fail("expected Down for both contacts");
+        }
+        if t1.slot != 0 || t2.slot != 1 || t1.id != 7 || t2.id != 9 {
+            return TestResult::Fail("contacts must bind slots 0/1 by contact id");
+        }
+        let up = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, false, 100, 200), (9, false, 300, 400)],
+            false,
+        );
+        if dev.pump_ptp(&up) == 0 {
+            return TestResult::Fail("pump_ptp emitted nothing for the lift frame");
+        }
+        let u1 = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected first release"),
+        };
+        if u1.state != TouchState::Up || u1.tracking_id.is_some() {
+            return TestResult::Fail("release must be Up with tracking_id None");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_mt_attach_and_pump
+    );
+
+    fn smoke_usb_touchpad_mode_feature_report_is_mode_3() -> TestResult {
+        // The exact bytes the bind writes via SET_REPORT: leading
+        // report id, then the Device Mode byte 3 ("Mouse and
+        // Touch") from the canonical PTP blob.
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let profile = match ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the blob"),
+        };
+        let report = match ptp::build_mode_feature_report(&profile, 3) {
+            Some(r) => r,
+            None => return TestResult::Fail("no Device Mode feature in the PTP blob"),
+        };
+        if report.len() < 2 || report[1] != 3 {
+            return TestResult::Fail("mode byte must be 3 at body[0]");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_mode_feature_report_is_mode_3
+    );
 }

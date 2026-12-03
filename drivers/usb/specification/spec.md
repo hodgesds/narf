@@ -456,8 +456,11 @@ also consult upstream Linux GPL sources.
   synthetic caps and the bind proceeds, so identity can never
   regress a working bind. Deliberately out of
   scope: the live boot-keyboard path feeds the shared input ring
-  and owns no evdev node by design, and no USB MT publication
-  exists (the USB touchpad is relative-mode only).
+  and owns no evdev node by design, and the USB touchpad's evdev
+  node stays relative-motion by design — the MT class driver
+  (`MtDevice::pump_ptp`, issue #2799) emits slot-B `TouchEvent`s
+  to the global ring only and no evdev events, so the REL node
+  cannot carry MT state.
 - `Xhci::control_in` and `Xhci::control_out` identify Data and Status Stage
   completion events by their originating control-ring TRB and drain both before
   returning. A queued Status completion may never satisfy the next control TD.
