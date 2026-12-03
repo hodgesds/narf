@@ -5295,3 +5295,229 @@ kernel_test_in!(
     "drivers/platform/power-service",
     smoke_power_service_info_conversion_bif
 );
+
+// ── ec_hotkeys ───────────────────────────────────────────────────────
+
+/// Dispatch one query byte through the `_Qxx` registry exactly the
+/// way `ec::handle_ec_gpe` does: invoke the registered Rust handler
+/// if there is one, otherwise do nothing. The AML `_Qxx` evaluation
+/// in `handle_ec_gpe` is unconditional and runs after this gate, so
+/// a byte with no Rust handler still reaches its firmware method.
+fn ec_hotkeys_dispatch_via_registry(idx: u8) {
+    if let Some(h) = narf_aml::ec_events::lookup_qxx_handler(idx) {
+        h(idx);
+    }
+}
+
+/// A foreign `_Qxx` handler standing in for another subsystem's
+/// claim (e.g. an AC/battery driver's `_Q41`).
+static FOREIGN_Q41_FIRED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn foreign_q41_handler(_idx: u8) {
+    FOREIGN_Q41_FIRED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+fn ec_hotkeys_reset_all() {
+    narf_aml::ec_events::__reset_for_test();
+    crate::ec_hotkeys::__test_reset();
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+}
+
+/// #2764: `init()` registers the dispatcher for exactly the mapped
+/// default-table indices — no catch-all over all 256 bytes. The
+/// 18 default entries are claimed; battery/AC-range bytes (0x41,
+/// the ACPI-recommended AC event code, 0x33) and the range edges
+/// (0x00, 0xFF) have no handler, so `handle_ec_gpe` drops them on
+/// the Rust side exactly like Linux drops an unhandled query byte.
+fn smoke_ec_hotkeys_init_registers_only_mapped_indices() -> TestResult {
+    use narf_aml::ec_events::lookup_qxx_handler;
+
+    ec_hotkeys_reset_all();
+    crate::ec_hotkeys::init();
+
+    let mut registered = 0;
+    for idx in 0u16..256 {
+        if lookup_qxx_handler(idx as u8).is_some() {
+            registered += 1;
+        }
+    }
+    if registered != 18 {
+        return TestResult::Fail("init() should register exactly the 18 default-table indices");
+    }
+    for &idx in &[0x10u8, 0x11, 0x20, 0x22, 0x30, 0x31, 0x32, 0x80, 0x82] {
+        if lookup_qxx_handler(idx).is_none() {
+            return TestResult::Fail("a default-table index has no registered handler");
+        }
+    }
+    for &idx in &[0x00u8, 0x33, 0x41, 0x7F, 0xFF] {
+        if lookup_qxx_handler(idx).is_some() {
+            return TestResult::Fail("an unmapped query byte has a registered handler");
+        }
+    }
+
+    ec_hotkeys_reset_all();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/ec-hotkeys",
+    smoke_ec_hotkeys_init_registers_only_mapped_indices
+);
+
+/// #2764: unmapped query bytes are dropped — no input event, no
+/// `KeyCode::Unknown` pair. Dispatched through the registry (the
+/// production gate), a battery/AC byte such as 0x41 never reaches
+/// `on_query` at all; invoked directly, `on_query` still drops it
+/// and counts it as unmapped instead of pushing.
+fn smoke_ec_hotkeys_unmapped_byte_dropped_no_input() -> TestResult {
+    use crate::ec_hotkeys::{__test_inject, fire_count, init, unmapped_count};
+
+    ec_hotkeys_reset_all();
+    init();
+
+    for &idx in &[0x41u8, 0x33, 0x7F, 0xFF] {
+        ec_hotkeys_dispatch_via_registry(idx);
+    }
+    if fire_count() != 0 || unmapped_count() != 0 {
+        return TestResult::Fail("registry dispatch of unmapped bytes must not reach on_query");
+    }
+    if narf_input::pop_key().is_some() {
+        return TestResult::Fail("unmapped query bytes produced an input event");
+    }
+
+    // Defense in depth: even a direct on_query call for an unmapped
+    // byte drops it instead of pushing KeyCode::Unknown.
+    __test_inject(0x41);
+    if fire_count() != 0 {
+        return TestResult::Fail("dropped unmapped byte counted as a fire");
+    }
+    if unmapped_count() != 1 {
+        return TestResult::Fail("dropped unmapped byte was not counted as unmapped");
+    }
+    if narf_input::pop_key().is_some() {
+        return TestResult::Fail("direct on_query of an unmapped byte produced an input event");
+    }
+
+    ec_hotkeys_reset_all();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/ec-hotkeys",
+    smoke_ec_hotkeys_unmapped_byte_dropped_no_input
+);
+
+/// #2764: legitimate hotkey behaviour is preserved — a mapped
+/// query byte still produces its press+release pair exactly as
+/// before, dispatched through the registry like production.
+fn smoke_ec_hotkeys_mapped_byte_press_release() -> TestResult {
+    use crate::ec_hotkeys::{fire_count, init};
+    use alloc::vec::Vec;
+    use narf_input::KeyCode;
+
+    ec_hotkeys_reset_all();
+    init();
+
+    ec_hotkeys_dispatch_via_registry(0x10);
+    let mut got = Vec::new();
+    while let Some(ev) = narf_input::pop_key() {
+        got.push((ev.code, ev.pressed));
+    }
+    if got
+        != [
+            (KeyCode::BrightnessDown, true),
+            (KeyCode::BrightnessDown, false),
+        ]
+    {
+        return TestResult::Fail("0x10 did not emit BrightnessDown press+release");
+    }
+
+    ec_hotkeys_dispatch_via_registry(0x22);
+    let mut got = Vec::new();
+    while let Some(ev) = narf_input::pop_key() {
+        got.push((ev.code, ev.pressed));
+    }
+    if got != [(KeyCode::VolumeUp, true), (KeyCode::VolumeUp, false)] {
+        return TestResult::Fail("0x22 did not emit VolumeUp press+release");
+    }
+    if fire_count() != 2 {
+        return TestResult::Fail("mapped dispatches did not count as fires");
+    }
+
+    ec_hotkeys_reset_all();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/ec-hotkeys",
+    smoke_ec_hotkeys_mapped_byte_press_release
+);
+
+/// #2764: the bridge never steals a slot another subsystem owns.
+/// A foreign handler on 0x41 survives both `init()` and an OEM
+/// `register_ec_hotkey` for the same byte, keeps its events, and
+/// produces no input event; a vendor claim on a free byte (0x50)
+/// still registers and dispatches end to end.
+fn smoke_ec_hotkeys_no_steal_foreign_slot() -> TestResult {
+    use crate::ec_hotkeys::{fire_count, init, register_ec_hotkey};
+    use alloc::vec::Vec;
+    use core::sync::atomic::Ordering;
+    use narf_aml::ec_events::{lookup_qxx_handler, register_qxx_handler, unregister_qxx_handler};
+    use narf_input::KeyCode;
+
+    ec_hotkeys_reset_all();
+    FOREIGN_Q41_FIRED.store(false, Ordering::Release);
+    register_qxx_handler(0x41, foreign_q41_handler);
+
+    // init() must not clobber the foreign handler.
+    init();
+    if !lookup_qxx_handler(0x41)
+        .is_some_and(|f| core::ptr::fn_addr_eq(f, foreign_q41_handler as fn(u8)))
+    {
+        return TestResult::Fail("init() stole the foreign _Q41 handler");
+    }
+    ec_hotkeys_dispatch_via_registry(0x41);
+    if !FOREIGN_Q41_FIRED.load(Ordering::Acquire) {
+        return TestResult::Fail("foreign _Q41 handler did not fire after init()");
+    }
+    if fire_count() != 0 || narf_input::pop_key().is_some() {
+        return TestResult::Fail("foreign _Q41 byte leaked into the input ring");
+    }
+
+    // An OEM hotkey registration for the same byte must not steal
+    // it either, and must leave no latent bridge claim behind.
+    register_ec_hotkey(0x41, KeyCode::Mute);
+    if !lookup_qxx_handler(0x41)
+        .is_some_and(|f| core::ptr::fn_addr_eq(f, foreign_q41_handler as fn(u8)))
+    {
+        return TestResult::Fail("register_ec_hotkey stole the foreign _Q41 handler");
+    }
+    unregister_qxx_handler(0x41);
+    if lookup_qxx_handler(0x41).is_some() {
+        return TestResult::Fail("register_ec_hotkey left a latent bridge claim on _Q41");
+    }
+    ec_hotkeys_dispatch_via_registry(0x41);
+    if fire_count() != 0 || narf_input::pop_key().is_some() {
+        return TestResult::Fail("unregistered _Q41 byte produced an input event");
+    }
+
+    // A vendor claim on a free byte still works end to end.
+    register_ec_hotkey(0x50, KeyCode::Mute);
+    if lookup_qxx_handler(0x50).is_none() {
+        return TestResult::Fail("register_ec_hotkey did not register the free _Q50 slot");
+    }
+    ec_hotkeys_dispatch_via_registry(0x50);
+    let mut got = Vec::new();
+    while let Some(ev) = narf_input::pop_key() {
+        got.push((ev.code, ev.pressed));
+    }
+    if got != [(KeyCode::Mute, true), (KeyCode::Mute, false)] {
+        return TestResult::Fail("vendor-claimed 0x50 did not emit Mute press+release");
+    }
+
+    ec_hotkeys_reset_all();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/ec-hotkeys",
+    smoke_ec_hotkeys_no_steal_foreign_slot
+);

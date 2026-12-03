@@ -14,9 +14,26 @@
 //! generations. We register the union as defaults and let
 //! vendor-specific drivers override with `register_ec_hotkey`.
 //!
-//! Unmapped events push `KeyCode::Unknown` so the input ring
-//! still records that *something* fired — boot-time diagnostic
-//! signal that the EC IRQ path is alive on a fresh laptop.
+//! Only query bytes with a registered mapping are claimed: the
+//! bridge registers its dispatcher for exactly the indices in the
+//! default table (plus any index a vendor driver claims through
+//! [`register_ec_hotkey`]). A query byte nothing claims is dropped
+//! — no input event, no `KeyCode::Unknown` — like Linux, where a
+//! query byte with no registered handler is dropped (`-ENODATA`,
+//! drivers/acpi/ec.c) and never reaches the input layer. That keeps
+//! battery/AC `_Qxx` bytes (and any other subsystem's query bytes)
+//! out of the input ring: the bridge never claims their slots, and
+//! the AML `_Qxx` method still runs for them because
+//! `handle_ec_gpe` evaluates it unconditionally, whether or not a
+//! Rust handler is registered.
+//!
+//! Which `_Qxx` bytes a given firmware uses for AC/battery is a
+//! firmware question, not a code one — it needs that machine's DSDT
+//! `_Qxx` inventory (outstanding for the P14s). Nothing here guesses
+//! at firmware assignments: the default table keeps only the
+//! cross-vendor hotkey codes, and any byte the firmware uses for
+//! battery/AC that collides with one of them is a follow-up for
+//! the DSDT inventory to settle, not for this bridge to guess.
 //!
 //! Reference (Linux, GPL-2.0-or-later, citable post-relicense):
 //! - drivers/platform/x86/hp-wmi.c (HP_KEY_* table).
@@ -28,21 +45,46 @@ extern crate alloc;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_aml::ec_events::register_qxx_handler;
+use narf_aml::ec_events::{lookup_qxx_handler, register_qxx_handler, unregister_qxx_handler};
 use narf_input::{push_key, KeyCode};
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// Per-query-byte translation table. `None` = unmapped (will push
-/// KeyCode::Unknown so the ring still reflects activity).
+/// Per-query-byte translation table. `None` = unmapped (dropped by
+/// [`on_query`], never pushed to the input ring).
 static HOTKEY_MAP: IrqSafeSpinLock<[Option<KeyCode>; 256]> = IrqSafeSpinLock::new([None; 256]);
 
 static FIRES: AtomicU64 = AtomicU64::new(0);
 static UNMAPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Claim the dispatch slot for `idx` for the bridge and record `code`
+/// as its translation. Returns true iff the bridge now owns the slot.
+///
+/// The `_Qxx` registry holds one handler per index, so claiming a
+/// slot another subsystem already registered (e.g. an AC/battery
+/// driver's `_Qxx` handler) would steal its events. The bridge
+/// therefore only claims a free slot, or one it already owns
+/// (re-init is idempotent). A slot owned by another subsystem keeps
+/// its handler and gets no mapping entry.
+fn claim_hotkey(idx: u8, code: KeyCode) -> bool {
+    match lookup_qxx_handler(idx) {
+        Some(f) if !core::ptr::fn_addr_eq(f, on_query as fn(u8)) => false,
+        _ => {
+            register_qxx_handler(idx, on_query);
+            HOTKEY_MAP.lock()[idx as usize] = Some(code);
+            true
+        }
+    }
+}
+
 /// Install a translation entry — for an OEM driver that knows
 /// its DSDT's `_Qxx` mapping. Idempotent (last write wins).
+/// Also registers the bridge dispatcher for the index, so a
+/// vendor-claimed byte outside the default table dispatches.
+/// Does not steal a slot another subsystem already owns: in that
+/// case the mapping is not recorded and the existing handler
+/// keeps the byte.
 pub fn register_ec_hotkey(query_byte: u8, code: KeyCode) {
-    HOTKEY_MAP.lock()[query_byte as usize] = Some(code);
+    let _ = claim_hotkey(query_byte, code);
 }
 
 /// Count of EC hotkey events the bridge has dispatched.
@@ -50,21 +92,26 @@ pub fn fire_count() -> u64 {
     FIRES.load(Ordering::Acquire)
 }
 
-/// Count of EC hotkey events with no mapping (pushed as Unknown).
+/// Count of EC hotkey events dropped for want of a mapping (never
+/// pushed to the input ring). Linux drops such query bytes with
+/// `-ENODATA`; this is the bridge-side count of the same drop.
 pub fn unmapped_count() -> u64 {
     UNMAPPED.load(Ordering::Acquire)
 }
 
-/// `_Qxx` handler installed for every index covered by [`default_table`].
-/// Pushes a synthetic key press + release pair so consumers that only
-/// listen for press edges still see the event.
+/// `_Qxx` handler for a mapped index. Pushes a synthetic key press
+/// + release pair so consumers that only listen for press edges
+///   still see the event. An unmapped index is dropped without
+///   touching the input ring — this only runs for indices the bridge
+///   claimed, so reaching here unmapped means the mapping was
+///   withdrawn; dropping is still the correct behaviour.
 fn on_query(idx: u8) {
-    FIRES.fetch_add(1, Ordering::Release);
     let mapped = HOTKEY_MAP.lock()[idx as usize];
-    let code = mapped.unwrap_or_else(|| {
+    let Some(code) = mapped else {
         UNMAPPED.fetch_add(1, Ordering::Release);
-        KeyCode::Unknown
-    });
+        return;
+    };
+    FIRES.fetch_add(1, Ordering::Release);
     if code == KeyCode::RfKill {
         // The airplane-mode key also drives the rfkill core so it
         // changes actual radio state, not just the key ring.
@@ -109,25 +156,22 @@ fn default_table() -> &'static [(u8, KeyCode)] {
 }
 
 /// Install the default hotkey mapping + the `_Qxx` handlers for
-/// every byte we expect to see. Called from the Subsys init pass
-/// after the EC driver registers — so the EC has its ports + GPE,
-/// and our `_Qxx` handlers replace any stub the AML interpreter
-/// might have installed.
+/// exactly the indices in [`default_table`] — no catch-all.
+/// Called from the Subsys init pass after the EC driver registers
+/// — so the EC has its ports + GPE, and our `_Qxx` handlers
+/// replace any stub the AML interpreter might have installed.
+/// A slot another subsystem already claimed keeps its handler.
 pub fn init() {
-    {
-        let mut g = HOTKEY_MAP.lock();
-        for &(idx, code) in default_table() {
-            g[idx as usize] = Some(code);
+    let mut claimed = 0;
+    for &(idx, code) in default_table() {
+        if claim_hotkey(idx, code) {
+            claimed += 1;
         }
-    }
-    // Register the dispatcher across the full byte range. The
-    // handler is a cheap function pointer; 256 slots is fine.
-    for idx in 0u16..256 {
-        register_qxx_handler(idx as u8, on_query);
     }
     let _ = writeln!(
         narf_console::Writer,
-        "  acpi-ec-hotkeys: 256-slot _Qxx dispatcher armed ({} default mappings)",
+        "  acpi-ec-hotkeys: _Qxx dispatcher armed for {} mapped indices ({} default mappings)",
+        claimed,
         default_table().len(),
     );
 }
@@ -135,6 +179,13 @@ pub fn init() {
 #[doc(hidden)]
 pub fn __test_reset() {
     *HOTKEY_MAP.lock() = [None; 256];
+    for idx in 0u16..256 {
+        if lookup_qxx_handler(idx as u8)
+            .is_some_and(|f| core::ptr::fn_addr_eq(f, on_query as fn(u8)))
+        {
+            unregister_qxx_handler(idx as u8);
+        }
+    }
     FIRES.store(0, Ordering::Release);
     UNMAPPED.store(0, Ordering::Release);
 }
