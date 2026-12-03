@@ -1322,7 +1322,16 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
             let src = attr4(RTA_SRC);
             if rtm_flags & RTM_F_FIB_MATCH != 0 {
                 // `fib_dump_info` of the FIB entry the lookup matched.
-                if let Some(route) = crate::route::route_lookup_raw_in(net_ns_id, dst) {
+                let bound = links.iter().find(|link| link.ifindex == oif && oif != 0);
+                if oif != 0 && bound.is_none() {
+                    out.push(build_error(ENODEV, seq, pid, req));
+                    return out;
+                }
+                if let Some(route) = crate::route::route_lookup_raw_oif_in(
+                    net_ns_id,
+                    dst,
+                    bound.map(|link| link.name.as_str()),
+                ) {
                     if let Some(link) = links.iter().find(|link| link.name == route.iface) {
                         let mut message = build_newroute(&route, link.ifindex, seq, pid);
                         clear_multipart(&mut message);
@@ -1331,7 +1340,14 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
                         out.push(build_error(ENODEV, seq, pid, req));
                     }
                 } else {
-                    out.push(build_error(ENETUNREACH, seq, pid, req));
+                    // A forced on-link output with no FIB entry has no
+                    // fib_info to dump (inet_rtm_getroute).
+                    let errno = if bound.is_some() {
+                        narf_lib::errno::EHOSTUNREACH as i32
+                    } else {
+                        ENETUNREACH
+                    };
+                    out.push(build_error(errno, seq, pid, req));
                 }
                 return out;
             }

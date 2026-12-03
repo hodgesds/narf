@@ -18,7 +18,6 @@ pub(super) struct ModuleTxQueue {
     owner: u64,
     token: u64,
     cap: Cap<BusDeviceCap, Write>,
-    callback: ModuleTxCallback,
     capacity: usize,
     queue: Arc<TxQueue>,
     state: IrqSafeSpinLock<State>,
@@ -35,11 +34,11 @@ impl ModuleTxQueue {
         &self,
         frame: &[u8],
         meta: narf_net::TxMeta,
-        charge: Option<TxCharge>,
+        charge: &mut Option<TxCharge>,
         check_stop: bool,
     ) -> Result<(), TxRefusal> {
-        self.send_with(frame, meta, charge, check_stop, || {
-            let rc = call_module_tx(self.owner, self.callback, self.token, frame, meta);
+        self.send_with(frame, meta, charge, check_stop, |callback| {
+            let rc = call_module_tx(self.owner, callback, self.token, frame, meta);
             record_module_tx(self.owner, self.token, rc);
             rc
         })
@@ -48,11 +47,19 @@ impl ModuleTxQueue {
         &self,
         frame: &[u8],
         meta: narf_net::TxMeta,
-        charge: Option<TxCharge>,
+        charge: &mut Option<TxCharge>,
         check_stop: bool,
-        enqueue: impl FnOnce() -> i32,
+        enqueue: impl FnOnce(ModuleTxCallback) -> i32,
     ) -> Result<(), TxRefusal> {
-        let metadata = matches!(self.callback, ModuleTxCallback::Metadata(_));
+        // A module can install its offload callback after enabling the queue.
+        let callback = DEVICE_CTXS
+            .lock()
+            .iter()
+            .find(|c| c.token == self.token && c.owner == self.owner)
+            .and_then(|c| c.net_iface.as_ref())
+            .map(|iface| iface.tx_callback)
+            .ok_or(TxRefusal::Dropped)?;
+        let metadata = callback.supports_metadata();
         if (!metadata && meta != narf_net::TxMeta::plain())
             || !(14..=if metadata { 16384 } else { 1514 }).contains(&frame.len())
             || self.cap.invoke(DeviceOp(|| ())).is_err()
@@ -72,12 +79,12 @@ impl ModuleTxQueue {
         }
         // Opt-in contract: callback only copies/enqueues. No waits, stack
         // callbacks, completions or recovery may run from this callback.
-        let rc = enqueue();
+        let rc = enqueue(callback);
         match rc {
             0 => {
                 state.pending.push_back(Pending {
                     bytes: frame.len() as u32,
-                    _charge: charge,
+                    _charge: charge.take(),
                 });
                 self.queue.sent(frame.len() as u32, || {
                     (self.capacity - state.pending.len()) as u32
@@ -147,26 +154,47 @@ impl TxBackpressure for ModuleTxQueue {
     fn tx_link_speed_mbps(&self) -> u32 {
         0
     }
+    fn tx_uses_picked_queue(&self) -> bool {
+        true
+    }
     fn try_xmit(
+        &self,
+        q: u16,
+        frame: narf_net::Frame,
+        meta: narf_net::TxMeta,
+    ) -> Result<(), TxRefusal> {
+        self.try_xmit_requeue(q, frame, meta)
+            .map_err(|(reason, _)| reason)
+    }
+    fn try_xmit_requeue(
         &self,
         q: u16,
         mut frame: narf_net::Frame,
         meta: narf_net::TxMeta,
-    ) -> Result<(), TxRefusal> {
-        let charge = frame.take_tx_charge();
-        self.try_xmit_copy(q, frame.payload(), meta, charge)
+    ) -> Result<(), (TxRefusal, Option<narf_net::Frame>)> {
+        if q != 0 {
+            return Err((TxRefusal::Dropped, Some(frame)));
+        }
+        let mut charge = frame.take_tx_charge();
+        if let Err(reason) = self.send(frame.payload(), meta, &mut charge, true) {
+            if let Some(charge) = charge {
+                frame.set_tx_charge(charge);
+            }
+            return Err((reason, Some(frame)));
+        }
+        Ok(())
     }
     fn try_xmit_copy(
         &self,
         q: u16,
         frame: &[u8],
         meta: narf_net::TxMeta,
-        charge: Option<TxCharge>,
+        mut charge: Option<TxCharge>,
     ) -> Result<(), TxRefusal> {
         if q != 0 {
             return Err(TxRefusal::Dropped);
         }
-        self.send(frame, meta, charge, true)
+        self.send(frame, meta, &mut charge, true)
     }
 }
 
@@ -202,7 +230,6 @@ pub fn module_netif_enable_tx_queue(owner: u64, token: u64, ifindex: u32, ring_l
             owner,
             token,
             cap: ctx.cap,
-            callback: iface.tx_callback,
             capacity,
             queue: TxQueue::new(TxQueueGeometry {
                 ring_len,
@@ -323,7 +350,7 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
         let frame = [0xabu8; 60];
         let meta = narf_net::TxMeta::plain();
         for _ in 0..3 {
-            let rc = q.send_with(&frame, meta, Some(account.charge(60)), true, || {
+            let rc = q.send_with(&frame, meta, &mut Some(account.charge(60)), true, |_| {
                 // Completion must be excluded until admission accounting is
                 // published, even when hardware completes inside enqueue.
                 if q.state.try_lock().is_some() {
@@ -334,10 +361,22 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
             });
             kt_assert_eq!(rc, Ok(()));
         }
+        let Ok(buf) = narf_io::alloc_coherent(60, narf_lib::id::DomainId::DRIVER_0) else {
+            return TestResult::Fail("no frame for busy qdisc");
+        };
+        let mut owned = narf_net::Frame::new(buf, 60);
+        owned.payload_mut().copy_from_slice(&frame);
+        owned.set_tx_charge(account.charge(60));
+        let Err((TxRefusal::Busy, Some(retry))) = q.try_xmit_requeue(0, owned, meta) else {
+            return TestResult::Fail("busy queue lost its owned frame");
+        };
+        kt_assert_eq!(retry.payload(), frame.as_slice());
+        kt_assert_eq!(account.queued(), 240);
+        drop(retry);
         kt_assert_eq!(account.queued(), 180);
         kt_assert_eq!(q.queue.is_stopped(), true);
         kt_assert_eq!(
-            q.send_with(&frame, meta, Some(account.charge(60)), true, || 0),
+            q.send_with(&frame, meta, &mut Some(account.charge(60)), true, |_| 0),
             Err(TxRefusal::Busy)
         );
         kt_assert_eq!(account.queued(), 180);
@@ -355,8 +394,12 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
         kt_assert_eq!(account.queued(), 60);
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), -16);
         kt_assert_eq!(module_netif_tx_quiesce(OWNER, TOKEN, index), 0);
+        // ARP and other direct stack transmits share queue admission with qdisc.
+        let before = __module_netif_stats_for_test(OWNER);
+        kt_assert_eq!(module_net_tx_bridge(TOKEN, &frame, meta), Err(()));
+        kt_assert_eq!(__module_netif_stats_for_test(OWNER), before);
         kt_assert_eq!(
-            q.send_with(&frame, meta, None, false, || 0),
+            q.send_with(&frame, meta, &mut None, false, |_| 0),
             Err(TxRefusal::Busy)
         );
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), 0);
@@ -365,14 +408,14 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
         kt_assert_eq!(module_netif_tx_quiesce(OWNER, TOKEN, index), 0);
         kt_assert_eq!(module_netif_tx_suspend(OWNER, TOKEN, index), 0);
         kt_assert_eq!(
-            q.send_with(&frame, meta, None, false, || 0),
+            q.send_with(&frame, meta, &mut None, false, |_| 0),
             Err(TxRefusal::Busy)
         );
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), 0);
         // Module refusal must return a charge and stop the queue; a subsequent
         // completion/reset is the only wake, never a spin in the send callback.
         kt_assert_eq!(
-            q.send_with(&frame, meta, Some(account.charge(60)), true, || -11),
+            q.send_with(&frame, meta, &mut Some(account.charge(60)), true, |_| -11),
             Err(TxRefusal::Busy)
         );
         kt_assert_eq!(account.queued(), 0);
@@ -380,7 +423,7 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
         kt_assert_eq!(module_netif_tx_quiesce(OWNER, TOKEN, index), 0);
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, false), 0);
         kt_assert_eq!(
-            q.send_with(&frame, meta, None, true, || 0),
+            q.send_with(&frame, meta, &mut None, true, |_| 0),
             Err(TxRefusal::Dropped)
         );
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), -19);

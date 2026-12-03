@@ -1310,7 +1310,6 @@ fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
     for (ip, last) in [(SKB_GW, 1u8), (SKB_PEER, 5), (SKB_SRC, 0x63)] {
         let mac = [0x02, 0, 0, 0, 0x78, last];
         crate::arp_cache::insert(&name, ip, mac);
-        crate::tcp_stack::__arp_insert_legacy(ip, mac);
     }
     (nic, name)
 }

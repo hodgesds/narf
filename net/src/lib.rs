@@ -61,7 +61,6 @@ pub fn release_network_namespace(net_ns_id: u64) {
     udp_sock::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
-    tcp_stack::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);

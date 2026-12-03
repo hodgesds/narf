@@ -616,13 +616,9 @@ pub fn send_gratuitous_arp(iface_name: &str, addr: [u8; 4]) {
     });
 }
 
-/// RX path: called when an ARP reply arrives on `iface_name`. Updates the
-/// per-interface cache and the legacy `tcp_stack` BTreeMap.
+/// Record the mapping on the interface that received the reply.
 pub fn arp_insert_from_rx(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     insert(iface_name, ip, mac);
-    // Keep legacy cache in sync for tcp_stack paths that haven't yet
-    // been migrated to arp_cache::lookup.
-    crate::tcp_stack::__arp_insert_legacy(ip, mac);
 }
 
 /// Test helper: make the retransmit timer fire immediately, so a test can
@@ -731,6 +727,12 @@ pub fn remove_interface_pending(iface_name: &str) {
         gone.into_iter().collect()
     };
     drop(gone);
+}
+
+/// Forget the retiring device's mappings as well as frames waiting for them.
+pub(crate) fn remove_interface(iface_name: &str) {
+    CACHES.lock().retain(|cache| cache.name != iface_name);
+    remove_interface_pending(iface_name);
 }
 
 /// Test helper: transmits queued on `(iface, ip)`.

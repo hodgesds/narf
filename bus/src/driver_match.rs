@@ -742,6 +742,12 @@ pub enum ModuleTxCallback {
     WithMeta(ModuleTxMetaFn, u64),
 }
 
+impl ModuleTxCallback {
+    fn supports_metadata(self) -> bool {
+        matches!(self, Self::Metadata(_) | Self::WithMeta(..))
+    }
+}
+
 /// A `TxMeta` as the `u64` a [`ModuleTxMetaFn`] receives: bits 0..1 the L4
 /// checksum (0 none, 1 TCP, 2 UDP, 3 SCTP), bit 2 `more`, bits 16..31 the
 /// TSO MSS (0 none), bit 32 a VLAN tag to insert, bits 48..63 its TCI.
@@ -952,6 +958,12 @@ fn call_module_tx(
     frame: &[u8],
     meta: narf_net::TxMeta,
 ) -> i32 {
+    let callback = match callback {
+        ModuleTxCallback::WithMeta(f, _) => {
+            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
+        }
+        other => other,
+    };
     let gate = MODULE_TX_CALL_GATE.load(core::sync::atomic::Ordering::Acquire);
     if gate == 0 {
         return -19;
@@ -2714,7 +2726,7 @@ fn spawn_poller(
 }
 
 fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-    let (owner, cap, callback) = {
+    let (owner, cap, callback, queue) = {
         let g = DEVICE_CTXS.lock();
         let ctx = g.iter().find(|ctx| ctx.token == token).ok_or(())?;
         let iface = ctx.net_iface.as_ref().ok_or(())?;
@@ -2725,16 +2737,12 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
             iface.tx_queue.clone(),
         )
     };
-    // Only a meta-aware callback can honour offload requests; for the plain
-    // callbacks the interface advertises none, so non-plain metadata would
-    // mean the net registry and module contract drifted.
-    let callback = match callback {
-        ModuleTxCallback::WithMeta(f, _) => {
-            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
-        }
-        other if meta == narf_net::TxMeta::plain() => other,
-        _ => return Err(()),
-    };
+    if let Some(queue) = queue {
+        return queue.send(frame, meta, &mut None, false).map_err(|_| ());
+    }
+    if !callback.supports_metadata() && meta != narf_net::TxMeta::plain() {
+        return Err(());
+    }
     if cap.invoke(DeviceOp(|| ())).is_err() {
         return Err(());
     }

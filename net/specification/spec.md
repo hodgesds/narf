@@ -1750,9 +1750,12 @@ entries are keyed by namespace as well as destination/interface/table, so
 longest-prefix lookup cannot select another namespace's route.
 TCP connection/listener keys and UDP bind/delivery tables include the network
 namespace id; identical endpoint tuples may coexist across namespaces and
-accepted TCP children inherit their listener's namespace. The IPv4 ARP cache
-is namespace-scoped. ICMP echo and raw delivery, plus ICMP-originated TCP/UDP
-errors, are restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
+accepted TCP children inherit their listener's namespace. IPv4 next-hop mappings
+belong to the output device in its namespace. Among routes to the same prefix
+in the main table, the lower metric wins. A bound output interface limits the
+lookup to that device, including for `ip route get fibmatch ... oif DEV`.
+ICMP echo and raw delivery, plus ICMP-originated TCP/UDP errors, are
+restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
 interfaces and routes and traverses that namespace's `LOCAL_OUT` and
 `POST_ROUTING` netfilter hooks.
 `icmp_sock::raw::send` transmits the supplied ICMP or UDP bytes through IPv4 output,
@@ -1810,8 +1813,11 @@ An ARP reply runs the queued continuations with the MAC
 (`neigh_resolved`); the neighbour timer `neigh_tick` (in the net timer pump)
 retransmits the request every `RETRANS_TIME` and, once the probes are spent,
 marks the neighbour FAILED and runs them with `None` (`arp_error_report`).
-`neigh_start_in` starts resolution without queuing, for paths with their own
-queue. TCP (a TCB starts with an all-zero `remote_mac` and its `nexthop`;
+`neigh_start_on` starts resolution on the chosen device for paths with their
+own queue. Forwarding, locally generated ICMP errors and named-device IPv4
+sends keep the chosen interface through neighbour lookup and queuing
+(`neigh_output_on`).
+TCP (a TCB starts with an all-zero `remote_mac` and its `nexthop`;
 `emit_tcb_frame` queues while unresolved, and a failure reaches the socket as
 an ICMP host unreachable — EHOSTUNREACH in SYN-SENT), forwarding, ICMP
 errors, ICMP echo requests and replies, and `ipv4::ipv4_send` all go through

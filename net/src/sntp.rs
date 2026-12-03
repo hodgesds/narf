@@ -1137,9 +1137,7 @@ mod tests {
         iface::set_link_state(E2E_IFACE, true);
         iface::set_iface_ipv4_fields(E2E_IFACE, E2E_LOCAL, E2E_LOCAL);
         iface::add_addr(E2E_IFACE, E2E_LOCAL, 24);
-        crate::tcp_stack::__arp_insert_legacy(E2E_SERVER, E2E_SERVER_MAC);
         arp_cache::insert(E2E_IFACE, E2E_SERVER, E2E_SERVER_MAC);
-        crate::tcp_stack::__arp_insert_legacy(E2E_LOCAL, E2E_MAC);
         arp_cache::insert(E2E_IFACE, E2E_LOCAL, E2E_MAC);
     }
 

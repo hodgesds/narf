@@ -134,9 +134,10 @@ pub fn send(
         return Ok(());
     }
     if route.dev.name == "lo" {
-        // The reply can immediately enter lo's real xmit path. Enter input
-        // from process context here, before that path takes its recursion guard.
-        crate::tcp_stack::dispatch_l3(Some("lo"), ns, &frame, false);
+        // Re-enter the RX path from process context on this namespace's lo,
+        // before lo's xmit path would take its recursion guard. `route.dev`
+        // is the namespace's loopback, so the net-ns is preserved.
+        crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
         return Ok(());
     }
     let mac = if crate::iface::is_broadcast_in(ns, dst) {

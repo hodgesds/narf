@@ -1711,7 +1711,7 @@ pub fn unregister(name: &str) -> bool {
         }
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
-        crate::arp_cache::remove_interface_pending(name);
+        crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         net_sysfs_notify(NetSysfsEvent::Removed(name));
         // `unregister_netdevice_many_notify`: an up device is closed
@@ -2324,7 +2324,7 @@ fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
         // resolved there because pending entries include the old namespace,
         // so retaining it would leak queue capacity until teardown.
         crate::udp_sock::remove_interface(name);
-        crate::arp_cache::remove_interface_pending(name);
+        crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         crate::raw_sock::netdev_unregister_moved(old_ns, &moved);
     }
@@ -2367,6 +2367,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
             .collect()
     };
     for (entry, _) in &moved {
+        crate::udp_sock::remove_interface(&entry.name);
+        crate::arp_cache::remove_interface(&entry.name);
+        crate::tcp_stack::neigh_del_timers_on(&entry.name);
         crate::raw_sock::netdev_unregister_moved(net_ns_id, entry);
         crate::route::move_iface_routes(&entry.name, 0);
     }

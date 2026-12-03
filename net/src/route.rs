@@ -160,8 +160,8 @@ static ROUTE_TABLE: IrqSafeSpinLock<Vec<Route>> = IrqSafeSpinLock::new(Vec::new(
 
 // ── Public API ─────────────────────────────────────────────────────────
 
-/// Add a route. If a route with identical (dst, iface, table) already
-/// exists it is replaced (hard cutover — no aliasing).
+/// Add a route, replacing the same destination/interface/table/metric
+/// in this namespace.
 ///
 /// The table is re-sorted by prefix_len descending after insertion so
 /// `route_lookup` always finds the longest match first.
@@ -323,9 +323,20 @@ pub fn route_lookup_raw(ip: Ipv4Addr) -> Option<Route> {
 }
 
 pub fn route_lookup_raw_in(net_ns_id: u64, ip: Ipv4Addr) -> Option<Route> {
-    let g = ROUTE_TABLE.lock();
-    g.iter()
-        .find(|r| r.net_ns_id == net_ns_id && r.dst.contains(ip))
+    route_lookup_raw_oif_in(net_ns_id, ip, None)
+}
+
+pub(crate) fn route_lookup_raw_oif_in(
+    net_ns_id: u64,
+    ip: Ipv4Addr,
+    oif: Option<&str>,
+) -> Option<Route> {
+    ROUTE_TABLE
+        .lock()
+        .iter()
+        .find(|r| {
+            r.net_ns_id == net_ns_id && oif.is_none_or(|name| r.iface == name) && r.dst.contains(ip)
+        })
         .cloned()
 }
 
@@ -360,11 +371,7 @@ pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
 /// that the destination is on link."), sourced from the device's first
 /// address (`inet_select_addr(dev_out, 0, RT_SCOPE_LINK)`).
 pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteResult {
-    let route = ROUTE_TABLE
-        .lock()
-        .iter()
-        .find(|r| r.net_ns_id == net_ns_id && r.iface == oif && r.dst.contains(dst))
-        .cloned();
+    let route = route_lookup_raw_oif_in(net_ns_id, dst, Some(oif));
     match route {
         Some(route) => {
             let nexthop = route.gateway.unwrap_or(dst);

@@ -1282,16 +1282,6 @@ kernel_abi! {
         narf_bus::driver_match::module_netif_set_link(owner, dev, ifindex, carrier != 0)
     }
 
-    /// Publish negotiated link; speed zero and duplex zero mean unknown.
-    /// Duplex is 1 for half, 2 for full. Down clears both metadata values.
-    /// # Safety
-    /// The kernel validates module, device and interface ownership.
-    requires narf_capabilities::CapKind::NetIface;
-    fn narf_netif_set_link_info(dev: u64, ifindex: u32, carrier: u32, speed: u32, duplex: u32) -> i32 {
-        if carrier > 1 { return -22; }
-        narf_bus::driver_match::module_netif_set_link_info(crate::symbols::current_execution_id().0, dev, ifindex, carrier != 0, speed, duplex)
-    }
-
     /// Enable FIFO TX backpressure. TX callbacks must only copy/enqueue;
     /// they must never wait or reenter the stack/completion exports.
     /// # Safety

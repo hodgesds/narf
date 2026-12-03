@@ -15,10 +15,7 @@
 //!
 //! ## What this file owns
 //!
-//! - The legacy ARP cache + the neighbour output queue
-//!   (`neigh_output_in`, never waiting on a reply) (kept so the
-//!   existing `arp_cache`, `dhcp`, `udp_sock`, `icmp_sock`, and
-//!   `ipv6_stack` modules keep compiling without churn).
+//! - Per-device ARP resolution and the neighbour output queue.
 //! - The L2 → L3 RX dispatch that routes incoming frames to
 //!   `tcp::core::handle_segment` (for TCP), `dhcp` (for UDP/68),
 //!   and the IPv6 stack.
@@ -50,48 +47,6 @@ pub use crate::tcp::core::{
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
-
-// ── ARP legacy cache (kept for compat with non-TCP callers) ─────
-
-type ArpCache = BTreeMap<(u64, [u8; 4]), [u8; 6]>;
-static ARP_CACHE: IrqSafeSpinLock<Option<ArpCache>> = IrqSafeSpinLock::new(None);
-
-fn arp_lookup_local(net_ns_id: u64, ip: [u8; 4]) -> Option<[u8; 6]> {
-    let g = ARP_CACHE.lock();
-    g.as_ref().and_then(|m| m.get(&(net_ns_id, ip)).copied())
-}
-
-fn arp_insert_local(net_ns_id: u64, ip: [u8; 4], mac: [u8; 6]) {
-    let mut g = ARP_CACHE.lock();
-    let m = g.get_or_insert_with(BTreeMap::new);
-    m.insert((net_ns_id, ip), mac);
-}
-
-/// Record `ip → mac` in the namespace's next-hop cache (an administrator's
-/// RTM_NEWNEIGH).
-pub(crate) fn arp_insert_in(net_ns_id: u64, ip: [u8; 4], mac: [u8; 6]) {
-    arp_insert_local(net_ns_id, ip, mac);
-}
-
-/// Forget `ip` in the namespace's next-hop cache (RTM_DELNEIGH).
-pub(crate) fn arp_remove_in(net_ns_id: u64, ip: [u8; 4]) {
-    if let Some(cache) = ARP_CACHE.lock().as_mut() {
-        cache.remove(&(net_ns_id, ip));
-    }
-}
-
-pub(crate) fn remove_namespace(net_ns_id: u64) {
-    if let Some(cache) = ARP_CACHE.lock().as_mut() {
-        cache.retain(|(namespace, _), _| *namespace != net_ns_id);
-    }
-}
-
-/// Public shim so `arp::arp_insert_from_rx` can populate the
-/// legacy BTreeMap cache without a circular dep.
-#[doc(hidden)]
-pub fn __arp_insert_legacy(ip: [u8; 4], mac: [u8; 6]) {
-    arp_insert_local(0, ip, mac);
-}
 
 /// Send an ARP request for `target_ip` via the iface that owns the
 /// route to `target_ip`. Wave-47: prior code went out the boot-time
@@ -158,10 +113,6 @@ fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Resu
 /// probes are spent, runs them with `None` (`arp_error_report`). The next
 /// send starts a fresh solicitation. `len` counts against `unres_qlen_bytes`.
 pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_cache::NeighCont) {
-    if let Some(mac) = arp_lookup_local(net_ns_id, nexthop) {
-        cont(Some(mac));
-        return;
-    }
     let Some(name) = iface::for_dst_in(net_ns_id, nexthop).map(|i| i.name) else {
         cont(None);
         return;
@@ -194,9 +145,6 @@ pub fn neigh_output_on(
 /// waiting: the cached MAC if it is known, else `None` after the request is
 /// out. For callers with their own queue of frames for the neighbour.
 pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
-    if let Some(mac) = arp_lookup_local(net_ns_id, nexthop) {
-        return Some(mac);
-    }
     let name = iface::for_dst_in(net_ns_id, nexthop)?.name;
     neigh_start_on(net_ns_id, &name, nexthop)
 }
@@ -670,7 +618,7 @@ pub(crate) fn l3_receive(
     // `skb_hwtstamps(skb)` while the handlers run, for the sockets that
     // queue the frame (`sock_recv_timestamp`, `tcp_recv_timestamp`).
     let _hwtstamp = crate::sock_tstamp::RxTstampScope::enter(skb.meta.timestamp_ns);
-    dispatch_l3_proto(iface_name, net_ns_id, skb.protocol, skb.network(), csum);
+    dispatch_l3_proto(iface_name, net_ns_id, skb.protocol, skb.frame, skb.net_off, csum);
     if rfs {
         crate::rps::set_current_rx_hash(0);
     }
@@ -711,13 +659,21 @@ fn dispatch_l3_proto(
     iface_name: Option<&str>,
     net_ns_id: u64,
     protocol: u16,
-    body: &[u8],
+    frame: &[u8],
+    net_off: usize,
     csum: RxCsum,
 ) {
+    let Some(body) = frame.get(net_off..) else {
+        return;
+    };
+    let Some((mut eth, _)) = pkt::parse_eth_header(frame) else {
+        return;
+    };
+    eth.ethertype = protocol;
     match protocol {
-        ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, None),
+        ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, Some(eth.dst)),
         ETHERTYPE_IPV4 => {
-            handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), csum);
+            handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), &eth, csum);
         }
         ETHERTYPE_IPV6 => {
             // The IPv6 stack resolves its namespace from the iface name
@@ -799,6 +755,13 @@ fn handle_arp_input(
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {
         return; // arp_rcv ignores PACKET_OTHERHOST (including promiscuous taps).
     }
+    // Two ports on the same LAN can receive each other's ARP broadcasts.
+    // With accept_local off, a request carrying our own source address
+    // must not create a neighbour or elicit a reply. DAD uses a zero source.
+    if arp.op == ARP_OP_REQUEST && arp.spa != [0; 4] && iface::is_local_addr_in(net_ns_id, arp.spa)
+    {
+        return;
+    }
     let local_request = arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.tpa);
     if arp.spa != [0; 4] {
         let confirmed = arp.op == ARP_OP_REPLY && ethernet_dst.unwrap_or(arp.tha) == dev.mac;
@@ -819,7 +782,6 @@ fn handle_arp_input(
             arp_cache::MappingUpdate::RefreshExisting
         };
         if arp_cache::update_mapping(&dev.name, arp.spa, arp.sha, state, mode) {
-            arp_insert_local(net_ns_id, arp.spa, arp.sha);
             neigh_resolved(net_ns_id, &dev.name, arp.spa, arp.sha);
         }
     }
@@ -875,7 +837,7 @@ pub mod rx_csum {
     pub static UDP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
 }
 
-fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
+fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
     // ── Netfilter PRE_ROUTING + LOCAL_IN dispatch ──
     //
     // The hooks only READ the packet (conntrack parses the tuple, filter
@@ -968,7 +930,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
         // `inet_frag_reasm_finish`: the datagram is `CHECKSUM_UNNECESSARY`
         // only when every fragment was, else `CHECKSUM_NONE` and the
         // transport verifies its checksum over the whole payload.
-        local_deliver_finish(net_ns_id, iface_in, ctx.packet(), csum_unnecessary);
+        local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum_unnecessary);
         return;
     }
 
@@ -977,7 +939,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, ctx.packet(), csum.l4);
+    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum.l4);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,

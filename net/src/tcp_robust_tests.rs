@@ -55,7 +55,6 @@ fn reset(name: &'static str, local: [u8; 4]) -> [u8; 4] {
     iface::add_addr(name, local, 24);
     let peer = [local[0], local[1], local[2], 2];
     let peer_mac = [0x52, 0x54, 0, 0, 0, 1];
-    crate::tcp_stack::__arp_insert_legacy(peer, peer_mac);
     arp_cache::insert(name, peer, peer_mac);
     peer
 }
@@ -1731,7 +1730,6 @@ fn backpressure_conn(
     iface::add_addr(name, local, 24);
     let peer = [local[0], local[1], local[2], 2];
     let peer_mac = [0x52, 0x54, 0, 0, 0, 1];
-    crate::tcp_stack::__arp_insert_legacy(peer, peer_mac);
     arp_cache::insert(name, peer, peer_mac);
     let nic = FakeNic::new();
     let _ = iface::set_tx_backpressure(name, nic.clone());

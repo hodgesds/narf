@@ -828,27 +828,11 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     fn rss_supported(&self) -> bool {
         true
     }
-    fn coalesce_supported(&self) -> bool {
-        true
-    }
     fn eee_supported_modes(&self) -> u32 {
         self.supported_link_modes() & 0x18
     }
     fn eee_tx_lpi_timer(&self) -> Result<u32> {
         Ok(0)
-    }
-    /// Driver-specific EEE validation. Default preserves igc's timer/LPI rules.
-    fn set_eee(&self, enabled: bool, _advertised: u32, tx_lpi: bool, timer: u32) -> Result<()> {
-        let mut s = self.settings()?;
-        if s.eee {
-            if tx_lpi != self.eee_status().map(|st| st.tx_lpi).unwrap_or(false) || timer != 0 {
-                return Err(22);
-            }
-        } else if !enabled {
-            return Err(22);
-        }
-        s.eee = enabled;
-        self.set_settings(s)
     }
     fn settings(&self) -> Result<Settings> {
         Err(95)
@@ -1100,6 +1084,15 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// SRINGPARAM's maxima). Default: the `bounds()` ring maxima and
     /// `Settings::{rx,tx}_entries`, no mini / jumbo rings.
     fn ringparam(&self) -> Result<RingParamInfo> {
+        if let Some((rx, tx)) = self.fixed_rings() {
+            return Ok(RingParamInfo {
+                rx_max_pending: rx,
+                tx_max_pending: tx,
+                rx_pending: rx,
+                tx_pending: tx,
+                ..RingParamInfo::default()
+            });
+        }
         let s = self.settings()?;
         let b = self.bounds();
         Ok(RingParamInfo {
@@ -1113,7 +1106,7 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// Linux `ethtool_ops.get_pauseparam` (GPAUSEPARAM, netlink
     /// PAUSE_GET). Default: `Settings::pause`.
     fn pauseparam(&self) -> Result<Pause> {
-        Ok(self.settings()?.pause)
+        self.pause_status()
     }
     /// Linux `ethtool_ops.get_channels` (GCHANNELS, netlink CHANNELS_GET,
     /// SCHANNELS' current value). Default (igc
@@ -1217,7 +1210,7 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// (`eee_mask_to_ethtool_mask`). The default keeps the igc answer:
     /// the 100/1000 full-duplex subset of `supported_link_modes()`.
     fn eee_supported(&self) -> u32 {
-        self.supported_link_modes() & (LINK_100_FULL | LINK_1000_FULL)
+        self.eee_supported_modes()
     }
     /// SEEE admission (`enabled` = requested `eee_enabled`, `current` =
     /// `Settings::eee`). The default is `igc_ethtool_set_eee`: while EEE

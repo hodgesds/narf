@@ -19,7 +19,6 @@ narf-memory       = { path = "../memory" }
 narf-console      = { path = "../console" }
 narf-boot         = { path = "../boot" }
 narf-init         = { path = "../init" }
-narf-power        = { path = "../power" }
 narf-time         = { path = "../time" }
 narf-capabilities = { path = "../capabilities" }
 narf-bus          = { path = "../bus" }

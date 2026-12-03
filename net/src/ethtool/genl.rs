@@ -626,6 +626,7 @@ fn map(command: u8, set: bool) -> Option<ScalarMap> {
         (18, true) => (0x3c, 18, &[(6, 20, 4), (7, 24, 4), (8, 28, 4), (9, 32, 4)]),
         (21, false) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (22, true) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
+        (23, false) => (0x44, 24, &[(4, 16, 1), (5, 20, 1), (6, 24, 1), (7, 28, 4)]),
         _ => return None,
     })
 }
@@ -732,6 +733,43 @@ fn one(
     if matches!(command, 19 | 20) {
         coalesce(command, attrs, name, &mut out)?;
         reply = 20;
+    } else if command == 24 {
+        nic::with_control(name, |driver| {
+            let status = driver.eee_status()?;
+            let current = nic::KeeeSet {
+                advertised: nic::link_modes_to_ethtool(status.advertised),
+                eee_enabled: driver.settings()?.eee,
+                tx_lpi_enabled: status.tx_lpi,
+                tx_lpi_timer: driver.eee_tx_lpi_timer()?,
+            };
+            let mut request = current;
+            if let Some(bits) = attrs[2] {
+                let (value, mask) = parse_bitset(bits, global_strings(9).unwrap())?;
+                request.advertised = (current.advertised & !mask) | (value & mask);
+                if request.advertised & !nic::link_modes_to_ethtool(driver.eee_supported()) != 0 {
+                    return Err(22);
+                }
+            }
+            for (attr, field) in [
+                (5, &mut request.eee_enabled),
+                (6, &mut request.tx_lpi_enabled),
+            ] {
+                if let Some(raw) = attrs[attr] {
+                    *field = match raw {
+                        [0] => false,
+                        [1] => true,
+                        _ => return Err(22),
+                    };
+                }
+            }
+            if let Some(timer) = attrs[7] {
+                request.tx_lpi_timer = u32_value(timer)?;
+            }
+            if request != current {
+                driver.set_eee(request)?;
+            }
+            Ok(())
+        })?;
     } else if let Some((cmd, response, fields)) = map(command, set) {
         let mut b = wire(name, cmd)?;
         reply = response;

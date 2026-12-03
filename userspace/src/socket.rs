@@ -1944,6 +1944,18 @@ impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
     fn update_ipv4_listener_device(&self) {
+        if self.domain != AF_INET || self.kind != SOCK_STREAM {
+            return;
+        }
+        {
+            let mut binds = INET_TCP_BINDS.lock();
+            if let Some(bind) = binds
+                .iter_mut()
+                .find(|b| core::ptr::eq(b.owner.as_ptr(), self))
+            {
+                bind.oif = self.options.lock().bindtodevice_index;
+            }
+        }
         if let SocketState::InetListener {
             listen_id: Some(id),
             ..
@@ -3786,17 +3798,7 @@ impl SocketFile {
             }
             // Only unpublish the entry if it is THIS socket: a merely-bound
             // (never listening) socket must not evict another's listener.
-            Reg::Inet(a, p) => {
-                if let Some(map) = INET_LISTENERS.lock().as_mut() {
-                    let key = (self.net_ns_id(), a, p);
-                    if map
-                        .get(&key)
-                        .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self))
-                    {
-                        map.remove(&key);
-                    }
-                }
-            }
+            Reg::Inet(a, p) => self.remove_inet_listener(a, p),
             Reg::Inet6(a, p) => {
                 if let Some(map) = INET6_LISTENERS.lock().as_mut() {
                     let key = (self.net_ns_id(), a, p);
@@ -10270,10 +10272,14 @@ impl SocketFile {
                             }
                         }
                         let key = (self.net_ns_id(), addr, port);
-                        drop(state);
                         let mut listeners = INET_LISTENERS.lock();
-                        let map = listeners.get_or_insert_with(BTreeMap::new);
-                        map.insert(key, self.clone());
+                        let group = listeners
+                            .get_or_insert_with(BTreeMap::new)
+                            .entry(key)
+                            .or_default();
+                        if !group.iter().any(|listener| Arc::ptr_eq(listener, self)) {
+                            group.push(self.clone());
+                        }
                         SocketOpResult::Ok(0)
                     }
                     // `__inet_listen_sk`: any state but CLOSE/LISTEN → EINVAL.
@@ -10418,12 +10424,25 @@ impl SocketFile {
                     let is_local =
                         ip == 0 || narf_net::iface::is_local_addr_in(ns, ip.to_be_bytes());
                     if is_local {
+                        let dev = self.options.lock().bindtodevice_index;
+                        let local_dev = if dev == 0 {
+                            narf_net::iface::LOOPBACK_IFINDEX
+                        } else {
+                            dev
+                        };
                         let listeners = INET_LISTENERS.lock();
-                        let m = listeners.as_ref();
-                        m.and_then(|m| {
-                            m.get(&(ns, ip, port))
-                                .or_else(|| m.get(&(ns, 0, port)))
-                                .cloned()
+                        listeners.as_ref().and_then(|map| {
+                            [ip, 0].into_iter().find_map(|addr| {
+                                map.get(&(ns, addr, port))?
+                                    .iter()
+                                    .filter_map(|listener| {
+                                        let bound = listener.options.lock().bindtodevice_index;
+                                        (bound == 0 || bound == local_dev)
+                                            .then_some((bound != 0, listener))
+                                    })
+                                    .max_by_key(|(specific, _)| *specific)
+                                    .map(|(_, listener)| listener.clone())
+                            })
                         })
                     } else {
                         None
@@ -10838,12 +10857,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                let key = (self.net_ns_id(), *addr, *port);
-                if let Some(map) = INET_LISTENERS.lock().as_mut() {
-                    if map.get(&key).is_some_and(|l| Arc::ptr_eq(l, self)) {
-                        map.remove(&key);
-                    }
-                }
+                self.remove_inet_listener(*addr, *port);
             }
             SocketState::Inet6Listener {
                 addr,
@@ -10870,6 +10884,20 @@ impl SocketFile {
         }
     }
 
+    fn remove_inet_listener(&self, addr: u32, port: u16) {
+        let mut listeners = INET_LISTENERS.lock();
+        let Some(map) = listeners.as_mut() else {
+            return;
+        };
+        let key = (self.net_ns_id(), addr, port);
+        if let Some(group) = map.get_mut(&key) {
+            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
+            if group.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
     /// The address-dependent part of `__inet_bind` / `raw_bind` that
     /// precedes the socket-state check: EADDRNOTAVAIL for an address no local
     /// interface owns (unless IP_FREEBIND / IP_TRANSPARENT), then — when
@@ -10891,17 +10919,17 @@ impl SocketFile {
 
     /// Reserve `(ip, port)` for this TCP socket — `inet_csk_get_port`.
     /// Port 0 picks an ephemeral port. Two bindings conflict when they share
-    /// a port and their addresses are equal or either is INADDR_ANY, unless
+    /// a port, their devices overlap, and their addresses are equal or either is INADDR_ANY, unless
     /// both set SO_REUSEPORT, or both set SO_REUSEADDR and the existing one
     /// is not listening (`inet_bind_conflict`).
     fn inet_tcp_claim_port(self: &Arc<Self>, ip: u32, port: u16) -> Result<u16, SockError> {
         let ns = self.net_ns_id();
-        let (reuseaddr, reuseport) = {
-            let o = self.options.lock();
-            (o.reuseaddr, o.reuseport)
-        };
         let listeners = INET_LISTENERS.lock();
         let mut binds = INET_TCP_BINDS.lock();
+        let (oif, reuseaddr, reuseport) = {
+            let o = self.options.lock();
+            (o.bindtodevice_index, o.reuseaddr, o.reuseport)
+        };
         // A socket whose last reference is gone but whose `Drop` has not
         // reached `inet_tcp_release_port` yet: its ephemeral port goes back
         // to the pool here, or pruning the record would leak the number.
@@ -10923,12 +10951,13 @@ impl SocketFile {
                 if b.ns != ns || b.port != port || !(b.ip == ip || b.ip == 0 || ip == 0) {
                     return false;
                 }
-                if Weak::as_ptr(&b.owner) == me {
+                if Weak::as_ptr(&b.owner) == me || (b.oif != 0 && oif != 0 && b.oif != oif) {
                     return false;
                 }
                 let listening = listeners.as_ref().is_some_and(|m| {
-                    m.get(&(b.ns, b.ip, b.port))
-                        .is_some_and(|l| Arc::as_ptr(l) == Weak::as_ptr(&b.owner))
+                    m.get(&(b.ns, b.ip, b.port)).is_some_and(|group| {
+                        group.iter().any(|l| Arc::as_ptr(l) == b.owner.as_ptr())
+                    })
                 });
                 let shared = (reuseport && b.reuseport) || (reuseaddr && b.reuseaddr && !listening);
                 !shared
@@ -10965,6 +10994,7 @@ impl SocketFile {
         };
         binds.push(InetTcpBind {
             owner: Arc::downgrade(self),
+            oif,
             ns,
             ip,
             port,
@@ -13296,7 +13326,7 @@ impl RingBuf {
 /// network namespaces can both bind the same (addr, port); the host
 /// default netns is id 0. Loopback delivery looks up with the sender's
 /// own ns id, so in-process datagrams never cross a netns boundary.
-type Inet4Map = BTreeMap<(u64, u32, u16), Arc<SocketFile>>;
+type Inet4Map = BTreeMap<(u64, u32, u16), Vec<Arc<SocketFile>>>;
 /// Registry map keyed by AF_INET6 (ipv6, port).
 type Inet6Map = BTreeMap<(u64, [u8; 16], u16), Arc<SocketFile>>;
 
@@ -13502,9 +13532,8 @@ fn unbind_path_key(key: &UnixPathKey) -> bool {
     removed
 }
 
-/// AF_INET listener registry keyed by (ip, port). Loopback only
-/// today; non-loopback addrs are accepted at bind() but no
-/// connect path serves them until the NIC TX side wires in.
+/// Listeners for local IPv4 connects, grouped by namespace, address and port.
+/// Different device bindings can listen on the same wildcard endpoint.
 static INET_LISTENERS: IrqSafeSpinLock<Option<Inet4Map>> = IrqSafeSpinLock::new(None);
 
 /// Test-only staging seam for the #1995 ghost-connect window
@@ -13529,6 +13558,7 @@ const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 /// `unregister` simply stops conflicting.
 struct InetTcpBind {
     owner: Weak<SocketFile>,
+    oif: u32,
     ns: u64,
     ip: u32,
     port: u16,

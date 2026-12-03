@@ -60,8 +60,8 @@ impl<T: Transport> nic::NicControl for Control<T> {
     fn rss_supported(&self) -> bool {
         false
     }
-    fn coalesce_supported(&self) -> bool {
-        false
+    fn coalesce(&self) -> nic::Result<nic::Coalesce> {
+        Err(95)
     }
     fn eee_supported_modes(&self) -> u32 {
         self.state()
@@ -83,18 +83,16 @@ impl<T: Transport> nic::NicControl for Control<T> {
             (p::get(&b, 16) + 14 + 32) * 8 / speed
         })
     }
-    fn set_eee(
-        &self,
-        enabled: bool,
-        advertised: u32,
-        tx_lpi: bool,
-        _timer: u32,
-    ) -> nic::Result<()> {
+    fn set_eee(&self, eee: nic::KeeeSet) -> nic::Result<()> {
         let mut b = self.state()?;
         let flags = (p::get(&b, 4) & !(p::EEE | 64))
-            | if enabled { p::EEE } else { 0 }
-            | if tx_lpi { 64 } else { 0 };
+            | if eee.eee_enabled { p::EEE } else { 0 }
+            | if eee.tx_lpi_enabled { 64 } else { 0 };
         p::put(&mut b, 4, flags);
+        let advertised = nic::link_modes_from_ethtool(eee.advertised);
+        if nic::link_modes_to_ethtool(advertised) != eee.advertised {
+            return Err(22);
+        }
         if advertised != 0 {
             p::put(&mut b, 28, advertised);
         }

@@ -82,9 +82,7 @@ fn cov_reset_iface(iface: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     crate::iface::set_link_state(iface, true);
     crate::iface::set_iface_ipv4_fields(iface, local_ip, gateway);
     crate::iface::add_addr(iface, local_ip, 24);
-    crate::tcp_stack::__arp_insert_legacy(gateway, COV_PEER_MAC);
     crate::arp_cache::insert(iface, gateway, COV_PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(local_ip, COV_MAC);
     crate::arp_cache::insert(iface, local_ip, COV_MAC);
 }
 
@@ -466,7 +464,6 @@ fn fwd_setup() {
     cov_reset_iface(FWD_IFACE, FWD_LOCAL, FWD_GW);
     crate::iface::set_gateway(FWD_IFACE, FWD_GW);
     crate::arp_cache::insert(FWD_IFACE, FWD_SRC, COV_PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(FWD_SRC, COV_PEER_MAC);
     narf_lib::sysctl::ipv4::set_all_forwarding(true);
     narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL.store(0, Ordering::Relaxed);
     narf_lib::sysctl::ipv4::set_device_send_redirects(FWD_IFACE, false);

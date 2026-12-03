@@ -113,10 +113,12 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 mac_off: 0,
                 net_off: narf_net::pkt::ETH_HDR_LEN,
                 protocol: eth.ethertype,
-                pkt_type: dev.packet_type(&eth.dst),
+                pkt_type: dev.pkt_type(frame),
                 ifindex,
                 hatype: dev.hatype,
                 vlan: None,
+                queue_mapping: 0,
+                hash: 0,
             };
             let kept = narf_net::cbpf::run(&filter, &view) as usize;
             if kept == 0 {

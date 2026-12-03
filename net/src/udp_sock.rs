@@ -2088,7 +2088,6 @@ fn smoke_udp_send_wire_frame_is_well_formed() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
     WIRE_CAPTURE.lock().clear();
 
     let sock = match udp_bind(SocketAddrV4::new(LOCAL, 59031), UdpOptions::default()) {
@@ -2155,7 +2154,6 @@ fn smoke_udp_pmtudisc_controls_df() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
 
     // Send once per pmtudisc setting and report the DF bit the frame carried.
     let df_for = |pmtudisc: i32, port: u16| -> Option<bool> {
@@ -2217,7 +2215,6 @@ fn smoke_udp_ip_src_override() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
     WIRE_CAPTURE.lock().clear();
 
     let opts = UdpOptions {

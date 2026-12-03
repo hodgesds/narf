@@ -60,6 +60,7 @@ pub mod loader;
 pub mod manifest;
 pub mod module_block;
 pub mod module_pm;
+mod nic_control;
 pub mod params;
 pub mod plt;
 pub mod proc_modules;

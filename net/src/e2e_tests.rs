@@ -137,11 +137,9 @@ fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     // instead of queueing on an unresolved neighbour. We insert the gateway
     // MAC and a direct-peer MAC (loopback destination).
     let gw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
-    crate::tcp_stack::__arp_insert_legacy(gateway, gw_mac);
     arp_cache::insert(iface_name, gateway, gw_mac);
 
     // Seed direct path: local_ip → itself (for loopback-over-iface tests).
-    crate::tcp_stack::__arp_insert_legacy(local_ip, [0x02, 0x00, 0x00, 0x00, 0x00, 0x05]);
     arp_cache::insert(iface_name, local_ip, [0x02, 0x00, 0x00, 0x00, 0x00, 0x05]);
 }
 
@@ -676,8 +674,7 @@ fn smoke_e2e_routing_and_arp_resolution() -> TestResult {
     };
 
     // Inject SYN from 8.8.8.8:12345. ARP must resolve gateway for SYN-ACK.
-    // Seed 8.8.8.8 directly into the legacy ARP cache so it resolves at once.
-    crate::tcp_stack::__arp_insert_legacy(REMOTE_IP, GW_MAC);
+    // Seed 8.8.8.8 on the test interface so it resolves at once.
     arp_cache::insert(IFACE, REMOTE_IP, GW_MAC);
 
     let syn = build_tcp_frame(TcpFrameSpec {
@@ -1548,7 +1545,6 @@ fn smoke_wave47_udp_send_routes_via_for_dst() -> TestResult {
 
     // Seed ARP for the in-subnet destination so udp_send doesn't spin.
     let dst_mac = [0x02, 0xBB, 0, 0, 0, 0x99];
-    crate::tcp_stack::__arp_insert_legacy(DST_IP, dst_mac);
     arp_cache::insert(CAPTURE, DST_IP, dst_mac);
 
     let sock = match crate::udp_sock::udp_bind(
@@ -1610,7 +1606,6 @@ fn smoke_wave47_icmp_echo_routes_via_for_dst() -> TestResult {
 
     // ARP seed for the in-subnet target.
     let dst_mac = [0x02, 0xBB, 0, 0, 0, 0x42];
-    crate::tcp_stack::__arp_insert_legacy(DST_IP, dst_mac);
     arp_cache::insert(CAPTURE, DST_IP, dst_mac);
 
     let sock = crate::icmp_sock::icmp_echo_open();
@@ -1678,7 +1673,6 @@ fn smoke_icmp_and_tcp_use_offlink_route_on_multihomed_host() -> TestResult {
     default_via(A, GATEWAY, 200);
     let other_mac = [2, 0, 0, 0, 0, 0xa1];
     arp_cache::insert(A, GATEWAY, other_mac);
-    crate::tcp_stack::__arp_insert_legacy(GATEWAY, other_mac);
     drain_captured();
     *PRIMARY_TX_COUNT.lock() = 0;
 
@@ -2327,7 +2321,6 @@ fn make_router() {
 fn seed_transit_src() {
     let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x63];
     crate::arp_cache::insert(RT_IFACE, FWD_SRC_IP, src_mac);
-    crate::tcp_stack::__arp_insert_legacy(FWD_SRC_IP, src_mac);
 }
 
 /// Push one UDP frame addressed to `dst` through the receive path.
@@ -2761,7 +2754,6 @@ fn smoke_ipv4_redirect_offlink_suppressed_and_rate_limited() -> TestResult {
     const OFFLINK_SRC: [u8; 4] = [172, 16, 5, 9];
     let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x71];
     crate::arp_cache::insert(RT_IFACE, OFFLINK_SRC, mac);
-    crate::tcp_stack::__arp_insert_legacy(OFFLINK_SRC, mac);
 
     drain_captured();
     let mut frame = build_udp_frame(OFFLINK_SRC, RT_FOREIGN_IP, 40004, 17804, b"offlink");
@@ -2825,7 +2817,6 @@ fn smoke_udp_offlink_resolves_gateway_mac() -> TestResult {
     iface::set_gateway(OL_IFACE, OL_GW);
     // The gateway is resolvable; the far host deliberately is NOT, so an
     // attempt to ARP the destination cannot succeed against a stale entry.
-    crate::tcp_stack::__arp_insert_legacy(OL_GW, GW_MAC);
     arp_cache::insert(OL_IFACE, OL_GW, GW_MAC);
 
     let sock = match crate::udp_sock::udp_bind(
@@ -3211,7 +3202,6 @@ fn check_udp_egress_neighbor(bound: bool) -> TestResult {
     // different MAC for it. A lookup by gateway address alone selects A.
     let other_mac = [0x02, 0, 0, 0, 0x32, 0xaa];
     arp_cache::insert(A, b_gateway, other_mac);
-    crate::tcp_stack::__arp_insert_legacy(b_gateway, other_mac);
     let Some(b_index) = iface::ifindex_of(B) else {
         return TestResult::Fail("second test device has no ifindex");
     };
@@ -3275,7 +3265,7 @@ fn check_udp_egress_neighbor(bound: bool) -> TestResult {
         return TestResult::Fail("datagram also left A");
     }
     // A later observation on A must not replace the warm entry for B.
-    crate::tcp_stack::__arp_insert_legacy(b_gateway, other_mac);
+    arp_cache::insert(A, b_gateway, other_mac);
     if crate::udp_sock::udp_send_from(0, 49170, SocketAddrV4::new(DST, 53), payload, &opts, None)
         != Ok(payload.len())
     {
@@ -3450,7 +3440,6 @@ fn syn_options_emitted(peer_port: u16) -> Option<crate::tcp::options::ParsedOpti
 fn smoke_tcp_syn_offers_all_options_by_default() -> TestResult {
     full_reset(TCPO_IFACE, TCPO_LOCAL_IP, TCPO_GW);
     crate::arp_cache::insert(TCPO_IFACE, TCPO_PEER, [0x02, 0x00, 0x00, 0x00, 0x00, 0x40]);
-    crate::tcp_stack::__arp_insert_legacy(TCPO_PEER, [0x02, 0x00, 0x00, 0x00, 0x00, 0x40]);
     narf_lib::sysctl::ipv4::__reset_for_test();
 
     let parsed = match syn_options_emitted(21001) {
@@ -3479,7 +3468,6 @@ kernel_test_in!("net/e2e", smoke_tcp_syn_offers_all_options_by_default);
 fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
     full_reset(TCPO_IFACE, TCPO_LOCAL_IP, TCPO_GW);
     crate::arp_cache::insert(TCPO_IFACE, TCPO_PEER, [0x02, 0x00, 0x00, 0x00, 0x00, 0x40]);
-    crate::tcp_stack::__arp_insert_legacy(TCPO_PEER, [0x02, 0x00, 0x00, 0x00, 0x00, 0x40]);
 
     // tcp_window_scaling = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
@@ -3957,6 +3945,11 @@ fn smoke_tcp_ipv4_neighbour_belongs_to_output_device() -> TestResult {
     iface::add_addr(B, B_IP, 24);
     default_via(A, GW, 100);
     default_via(B, GW, 600);
+    // Replies complete an outstanding solicitation on that specific port.
+    for dev in [A, B] {
+        arp_cache::remove(dev, GW);
+        crate::tcp_stack::neigh_start_on(0, dev, GW);
+    }
     learn(A, A_MAC, A_IP, GW_A);
     learn(B, B_MAC, B_IP, GW_B);
     drain_captured();
@@ -4032,4 +4025,91 @@ fn smoke_tcp_ipv4_neighbour_belongs_to_output_device() -> TestResult {
 kernel_test_in!(
     "net/tcp-neigh-device",
     smoke_tcp_ipv4_neighbour_belongs_to_output_device
+);
+
+fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
+    use crate::ipv4::{self, IpProto, Ipv4Addr};
+    const A: &str = "metric-arp-a";
+    const B: &str = "metric-arp-b";
+    const GW: [u8; 4] = [10, 49, 0, 1];
+    const DST: [u8; 4] = [203, 0, 113, 77];
+    const SRC_A: [u8; 4] = [10, 49, 0, 10];
+    const SRC_B: [u8; 4] = [10, 49, 0, 11];
+    const MAC_A: [u8; 6] = [2, 0, 0, 0, 0, 5]; // full_reset's address
+    const MAC_B: [u8; 6] = [2, 0, 0, 0, 0, 11];
+    const GW_A: [u8; 6] = [2, 0, 0, 0, 1, 10];
+    const GW_B: [u8; 6] = [2, 0, 0, 0, 1, 11];
+
+    struct Devices;
+    impl Drop for Devices {
+        fn drop(&mut self) {
+            iface::unregister(B);
+            iface::unregister(A);
+        }
+    }
+    full_reset(A, SRC_A, GW);
+    let _devices = Devices;
+    iface::register(B, MAC_B, capture_send);
+    iface::set_link_state(B, true);
+    iface::add_addr(B, SRC_B, 24);
+    ipv4::bind_address(
+        B,
+        Ipv4Addr(SRC_B),
+        Ipv4Addr([255, 255, 255, 0]),
+        None, // the off-link gateway must come from B's route
+        &[],
+    );
+    default_via(A, GW, 200);
+    default_via(B, GW, 100);
+    arp_cache::insert(A, GW, GW_A);
+    arp_cache::remove(B, GW);
+    drain_captured();
+    let sent = |local: [u8; 6], peer: [u8; 6], proto: u8| {
+        drain_captured().iter().any(|f| {
+            f.get(12..14) == Some(&ETHERTYPE_IPV4.to_be_bytes())
+                && f.get(ETH_HDR_LEN + 9) == Some(&proto)
+                && f[..6] == peer
+                && f[6..12] == local
+        })
+    };
+    if ipv4::ipv4_send(B, Ipv4Addr(DST), IpProto::Raw(253), b"egress").is_err()
+        || !drain_captured().iter().any(|f| {
+            f[6..12] == MAC_B
+                && f[12..14] == crate::pkt::ETHERTYPE_ARP.to_be_bytes()
+                && crate::pkt::parse_arp(&f[ETH_HDR_LEN..]).is_some_and(|p| p.tpa == GW)
+        })
+    {
+        return TestResult::Fail("named IPv4 send did not probe the cold gateway on B");
+    }
+    let arp = crate::pkt::ArpPacket {
+        op: crate::pkt::ARP_OP_REQUEST,
+        sha: MAC_B,
+        spa: SRC_B,
+        tha: [0; 6],
+        tpa: GW,
+    };
+    let mut reply = [0; 60];
+    let n = crate::pkt::build_arp_reply(&mut reply, GW_B, GW, &arp).unwrap();
+    crate::tcp_stack::rx_handler(B, &mut reply[..n]);
+    if !sent(MAC_B, GW_B, 253) {
+        return TestResult::Fail("the gateway reply on B did not release B's IPv4 packet");
+    }
+    narf_lib::sysctl::ipv4::set_device_forwarding(A, true);
+    let transit = build_udp_frame([10, 49, 0, 99], DST, 41000, 52000, b"metric");
+    for (metric, mac, gateway) in [(200, MAC_B, GW_B), (50, MAC_A, GW_A)] {
+        default_via(A, GW, metric);
+        crate::ip_forward::try_forward(0, A, &transit[ETH_HDR_LEN..]);
+        if !sent(mac, gateway, IP_PROTO_UDP) {
+            return TestResult::Fail("forwarded IPv4 missed the metric-selected gateway");
+        }
+        crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+        if !sent(mac, gateway, IP_PROTO_ICMP) {
+            return TestResult::Fail("ICMP output missed the metric-selected gateway");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/ipv4-metric",
+    smoke_ipv4_metric_keeps_neighbour_on_selected_device
 );

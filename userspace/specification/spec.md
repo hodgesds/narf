@@ -2503,6 +2503,11 @@ continues to operate on the procfs symlink itself. This lets service managers
 use `access("/proc/self/ns/net", F_OK)` as the Linux namespace-support probe
 before creating a private network namespace.
 
+Two AF_INET stream sockets can bind and listen on the same wildcard address
+and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
+accepts connections arriving on its own interface. An unrestricted bind
+overlaps both device reservations.
+
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
 `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_THIN_DUPACK`, `TCP_FASTOPEN_NO_COOKIE`,

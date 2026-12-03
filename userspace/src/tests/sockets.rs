@@ -699,7 +699,6 @@ fn smoke_socket_inet_dgram_icmp_reaches_wire_and_receives_echo() -> TestResult {
     narf_net::iface::set_default_ipv4(LOCAL, LOCAL);
     narf_net::iface::add_addr(IFACE, LOCAL, 24);
     narf_net::arp_cache::insert(IFACE, PEER, [0x02, 0, 0, 0, 0, 0x79]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [0x02, 0, 0, 0, 0, 0x79]);
     ICMP_TX_CAPTURE.lock().clear();
 
     let sock = crate::socket::SocketFile::with_protocol(
@@ -2197,7 +2196,6 @@ fn smoke_socket_inet_dgram_reaches_the_wire() -> TestResult {
     // Seed ARP: the send path resolves without blocking, and an unresolved
     // neighbour would be dropped rather than queued.
     narf_net::arp_cache::insert(IFACE, PEER, [0x02, 0, 0, 0, 0, 0x09]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [0x02, 0, 0, 0, 0, 0x09]);
     UDP_TX_CAPTURE.lock().clear();
 
     let sock = crate::socket::SocketFile::new(crate::socket::AF_INET, crate::socket::SOCK_DGRAM);
@@ -2314,7 +2312,6 @@ fn udp_bound_source_wire(mapped: bool) -> TestResult {
     narf_net::iface::add_addr(IFACE, BOUND, 24);
     narf_net::iface::set_link_state(IFACE, true);
     narf_net::arp_cache::insert(IFACE, PEER, [2, 0, 0, 0, 0xc5, 9]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [2, 0, 0, 0, 0xc5, 9]);
     UDP_TX_CAPTURE.lock().clear();
     let sock = SocketFile::new(if mapped { AF_INET6 } else { AF_INET }, SOCK_DGRAM);
     let result = (|| -> Result<(), &'static str> {
