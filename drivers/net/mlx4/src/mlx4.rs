@@ -78,6 +78,7 @@ pub mod icm;
 pub mod mr;
 pub mod port;
 pub mod qp;
+mod steering;
 pub mod wire;
 pub mod wqe;
 
@@ -118,17 +119,12 @@ const UAR_PAGE_SIZE: u64 = 4096;
 
 /// log2 EQ depth (64 EQEs × 32 B = 2 KiB, one page).
 const LOG_EQ_SIZE: u8 = 6;
-/// log2 CQ depth (shared TX+RX completions).
-const LOG_CQ_SIZE: u8 = 7;
-/// log2 SQ depth (send WQEs).
-const LOG_SQ_SIZE: u8 = 4;
-const SQ_N: usize = 1 << LOG_SQ_SIZE;
-/// log2 RQ depth (receive WQEs).
-const LOG_RQ_SIZE: u8 = 5;
-const RQ_N: usize = 1 << LOG_RQ_SIZE;
-/// SQ WQE stride is one TXBB (64 B → log 6); RQ WQE is one data seg
-/// (16 B → log 4).
-const LOG_SQ_STRIDE: u8 = 6;
+/// Target 1024 descriptors per direction, capped by QUERY_DEV_CAP. The
+/// shared CQ must hold one completion for every posted TX and RX WQE.
+const TARGET_LOG_DEPTH: u8 = 10;
+/// Linux mlx4_en HEADROOM: 2 KiB of hardware prefetch plus one TXBB.
+const TX_HEADROOM: usize = 2048 / wqe::TXBB_SIZE + 1;
+const LOG_SQ_STRIDE: u8 = wqe::TXBB_SIZE.ilog2() as u8;
 const LOG_RQ_STRIDE: u8 = 4;
 /// Per-slot RX/TX staging-buffer length (MTU + headroom).
 const RX_SLOT_LEN: usize = 2048;
@@ -174,6 +170,29 @@ pub struct NicCachedState {
     pub mac: [u8; 6],
     pub mtu: u32,
     pub link_up: bool,
+    pub speed_mbps: Option<u32>,
+    /// Failed hardware completions since this port's probe.
+    pub tx_cqe_errors: u64,
+    pub rx_cqe_errors: u64,
+    /// First error in each direction other than a flushed work request.
+    pub tx_first_fault: Option<cq::CqeError>,
+    pub rx_first_fault: Option<cq::CqeError>,
+}
+
+impl NicCachedState {
+    fn count_cqe_error(&mut self, is_send: bool, error: cq::CqeError) -> (u64, bool) {
+        let (errors, first_fault) = if is_send {
+            (&mut self.tx_cqe_errors, &mut self.tx_first_fault)
+        } else {
+            (&mut self.rx_cqe_errors, &mut self.rx_first_fault)
+        };
+        *errors = errors.saturating_add(1);
+        let first = first_fault.is_none() && error.syndrome != cq::SYNDROME_WR_FLUSH_ERR;
+        if first {
+            *first_fault = Some(error);
+        }
+        (*errors, first || errors.is_power_of_two())
+    }
 }
 
 // ── TX staging-slot bookkeeping ─────────────────────────────────────
@@ -182,38 +201,36 @@ pub struct NicCachedState {
 /// exactly the slot its WQE used. Pure data — unit-testable.
 #[derive(Clone, Debug)]
 pub struct TxSlotPool {
-    free: [bool; SQ_N],
-    by_wqe: [Option<usize>; SQ_N],
+    // The staging buffer uses the same index as its WQE. No free-list
+    // search is needed at admission. Keep the submitted length until CQE.
+    bytes: Vec<Option<u16>>,
+    outstanding: usize,
 }
 
 impl TxSlotPool {
-    pub fn new() -> Self {
+    fn new(depth: usize) -> Self {
         Self {
-            free: [true; SQ_N],
-            by_wqe: [None; SQ_N],
+            bytes: alloc::vec![None; depth],
+            outstanding: 0,
         }
     }
-    pub fn claim(&mut self) -> Option<usize> {
-        let slot = self.free.iter().position(|&f| f)?;
-        self.free[slot] = false;
-        Some(slot)
-    }
-    pub fn record(&mut self, wqe_idx: u32, slot: usize) {
-        self.by_wqe[(wqe_idx as usize) % SQ_N] = Some(slot);
-    }
-    pub fn release(&mut self, wqe_counter: u16) -> Option<usize> {
-        let slot = self.by_wqe[(wqe_counter as usize) % SQ_N].take()?;
-        self.free[slot] = true;
-        Some(slot)
-    }
-    pub fn free_count(&self) -> usize {
-        self.free.iter().filter(|&&f| f).count()
-    }
-}
 
-impl Default for TxSlotPool {
-    fn default() -> Self {
-        Self::new()
+    fn claim(&mut self, wqe: u32, len: u16) -> Option<usize> {
+        let depth = self.bytes.len();
+        let slot = wqe as usize & (depth - 1);
+        if self.outstanding >= depth - TX_HEADROOM || self.bytes[slot].is_some() {
+            return None;
+        }
+        self.bytes[slot] = Some(len);
+        self.outstanding += 1;
+        Some(slot)
+    }
+
+    fn release(&mut self, wqe: u16) -> Option<u16> {
+        let slot = usize::from(wqe) & (self.bytes.len() - 1);
+        let len = self.bytes[slot].take()?;
+        self.outstanding -= 1;
+        Some(len)
     }
 }
 
@@ -227,19 +244,17 @@ struct DatapathState {
     cq_number: u32,
     /// The one physical MR lkey covering all datapath buffers.
     data_lkey: u32,
-    /// SQ + RQ WQE buffer (one page).
-    _wq: DmaBuffer,
-    sq_base: u64,
-    rq_base: u64,
-    /// CQ buffer (one page).
+    /// Contiguous CPU mapping of the SQ followed by the RQ.
+    wq: DmaBuffer,
+    /// Shared TX and RX completion ring.
     cq_buf: DmaBuffer,
     /// EQ buffer (one page) — kept resident; the HCA writes EQEs here.
     _eq: DmaBuffer,
     /// Host-memory doorbell record page (RX prod + QP/CQ db).
     db_rec: DmaBuffer,
-    /// RX staging pool (`RQ_N` slots).
+    /// RX staging pool (one slot per RQ WQE).
     rx_pool: DmaBuffer,
-    /// TX staging pool (`SQ_N` slots).
+    /// TX staging pool (one slot per SQ WQE).
     tx_pool: DmaBuffer,
     tx_slots: TxSlotPool,
     /// SQ producer index (WQE count) and RX producer index.
@@ -250,8 +265,9 @@ struct DatapathState {
 }
 
 impl DatapathState {
-    fn rx_slot_va(&self, slot: usize) -> u64 {
-        self.rx_pool.dma_addr_at((slot * RX_SLOT_LEN) as u64).raw()
+    fn sq_slot_cpu(&self, counter: u32) -> *mut u8 {
+        let slot = counter as usize & (self.tx_slots.bytes.len() - 1);
+        self.wq.cpu_mut_ptr_at((slot * wqe::TXBB_SIZE) as u64)
     }
     fn tx_slot_cpu(&self, slot: usize) -> *mut u8 {
         self.tx_pool
@@ -267,7 +283,7 @@ impl DatapathState {
 pub struct Mlx4Eth {
     device: BusDevice,
     bringup_deadline: Option<narf_time::Deadline>,
-    command_failed: core::sync::atomic::AtomicBool,
+    controller_failed: core::sync::atomic::AtomicBool,
     command_busy: core::sync::atomic::AtomicBool,
     tx_busy: core::sync::atomic::AtomicBool,
     drain_busy: core::sync::atomic::AtomicBool,
@@ -287,9 +303,11 @@ pub struct Mlx4Eth {
     dev_cap: fw::DevCap,
     fw_info: fw::FwInfo,
     mtt_entry_sz: u16,
-    /// BAR2 UAR page index the driver rings its doorbells through — the
-    /// first page past the firmware-reserved UARs (`QUERY_DEV_CAP`).
+    mtt_pages: IrqSafeSpinLock<Vec<DmaBuffer>>,
+    /// BAR2 UAR page index for CQ and send doorbells, past both the
+    /// firmware reservation and the first 128 EQ-only hardware pages.
     uar_index: u32,
+    eq_number: u32,
     #[cfg(feature = "builtin")]
     pub addr: narf_bus::BusAddr,
     nic_state: IrqSafeSpinLock<NicCachedState>,
@@ -387,7 +405,7 @@ impl Mlx4Eth {
         out_is_imm: bool,
     ) -> Result<u64, Mlx4Error> {
         use core::fmt::Write as _;
-        if self.command_failed.load(Ordering::Acquire)
+        if self.controller_failed.load(Ordering::Acquire)
             || self.bringup_deadline.is_some_and(|d| d.expired())
         {
             return Err(Mlx4Error::CmdTimeout);
@@ -419,7 +437,7 @@ impl Mlx4Eth {
             deadline,
         );
         if !clear {
-            self.command_failed.store(true, Ordering::Release);
+            self.controller_failed.store(true, Ordering::Release);
             let _ = writeln!(
                 narf_console::Writer,
                 "mlx4: {:?} idle timeout, HCR={:#010x}",
@@ -450,7 +468,7 @@ impl Mlx4Eth {
             deadline,
         );
         if !done {
-            self.command_failed.store(true, Ordering::Release);
+            self.controller_failed.store(true, Ordering::Release);
             let _ = writeln!(
                 narf_console::Writer,
                 "mlx4: {:?} completion timeout, HCR={:#010x}",
@@ -524,7 +542,7 @@ impl Mlx4Eth {
         op_modifier: u8,
         in_modifier: u32,
         in_bytes: &[u8],
-    ) -> Result<(), Mlx4Error> {
+    ) -> Result<u64, Mlx4Error> {
         if in_bytes.len() > cmd::MAILBOX_SIZE {
             return Err(Mlx4Error::Other("oversize input mailbox"));
         }
@@ -538,19 +556,28 @@ impl Mlx4Eth {
             );
         }
         fence(Ordering::SeqCst);
-        let result = self.cmd(mb.dma_addr().raw(), in_modifier, op_modifier, op, 0, false);
+        let result = self.cmd(
+            mb.dma_addr().raw(),
+            in_modifier,
+            op_modifier,
+            op,
+            0,
+            op == CmdOp::MgidHash,
+        );
         if !matches!(result, Err(Mlx4Error::CmdTimeout)) {
             mb.free_completed();
         }
-        result.map(|_| ())
+        result
     }
 
     // ── MTT allocation + writing ─────────────────────────────────────
 
     fn alloc_mtt(&self, npages: u64) -> u64 {
         let mut n = self.next_mtt.lock();
-        let base = *n;
-        *n += npages;
+        // mlx4_mtt_init reserves an order-aligned range for each object.
+        let span = npages.next_power_of_two();
+        let base = n.next_multiple_of(span);
+        *n = base + span;
         base
     }
 
@@ -559,17 +586,31 @@ impl Mlx4Eth {
         mtt_index * u64::from(self.mtt_entry_sz)
     }
 
-    /// Write consecutive translations through the native HCR interface.
-    /// Its mailbox takes an MTT byte address (iPXE `hermon_alloc_mtt`),
-    /// not the entry index used by Linux's software-intercepted VF command.
-    fn write_mtt(&self, mtt_index: u64, pages: &[u64]) -> Result<(), Mlx4Error> {
-        let mut mb = alloc::vec![0u8; 16 + pages.len() * 8];
-        wire::put_be64(&mut mb, 0, self.mtt_addr(mtt_index));
-        // bytes 8..16 reserved (0).
-        for (i, &p) in pages.iter().enumerate() {
-            wire::put_be64(&mut mb, 16 + i * 8, mr::mtt_entry(p));
+    /// Linux's physical-function path writes the mapped host MTT directly
+    /// (`mlx4_write_mtt_chunk`), then publishes it before queue commands.
+    fn write_mtt(&self, mtt_index: u64, buffer: &DmaBuffer, pages: usize) -> Result<(), Mlx4Error> {
+        let table = self.mtt_pages.lock();
+        let start = self.mtt_addr(mtt_index);
+        for i in 0..pages {
+            let p = buffer.dma_addr_at((i * 4096) as u64).raw();
+            let offset = start
+                .checked_add(i as u64 * u64::from(self.mtt_entry_sz))
+                .ok_or(Mlx4Error::Other("MTT offset overflow"))?;
+            let page = table
+                .get((offset / 4096) as usize)
+                .ok_or(Mlx4Error::Other("MTT outside mapped table"))?;
+            if offset % 8 != 0 || p % 4096 != 0 {
+                return Err(Mlx4Error::Other("unaligned MTT translation"));
+            }
+            // SAFETY: this table exclusively owns coherent 4-KiB pages;
+            // offset is eight-byte aligned and the entry stays in its page.
+            unsafe {
+                page.cpu_mut_ptr_at::<u64>(offset % 4096)
+                    .write_volatile(mr::mtt_entry(p).to_be());
+            }
         }
-        self.cmd_in_mailbox(CmdOp::WriteMtt, 0, pages.len() as u32, &mb)
+        fence(Ordering::SeqCst);
+        Ok(())
     }
 
     // ── Bring-up ─────────────────────────────────────────────────────
@@ -593,7 +634,7 @@ impl Mlx4Eth {
         let dev = Arc::new(Self {
             device: *device,
             bringup_deadline: Some(narf_time::Deadline::after_ms(60_000)),
-            command_failed: core::sync::atomic::AtomicBool::new(false),
+            controller_failed: core::sync::atomic::AtomicBool::new(false),
             command_busy: core::sync::atomic::AtomicBool::new(false),
             tx_busy: core::sync::atomic::AtomicBool::new(false),
             drain_busy: core::sync::atomic::AtomicBool::new(false),
@@ -607,13 +648,14 @@ impl Mlx4Eth {
             dev_cap: fw::DevCap::default(),
             fw_info: fw::FwInfo::default(),
             mtt_entry_sz: 8,
+            mtt_pages: IrqSafeSpinLock::new(Vec::new()),
             uar_index: 0,
+            eq_number: 0,
             #[cfg(feature = "builtin")]
             addr: device.addr,
             nic_state: IrqSafeSpinLock::new(NicCachedState {
-                mac: [0; 6],
                 mtu: DEFAULT_MTU,
-                link_up: false,
+                ..NicCachedState::default()
             }),
             datapath: IrqSafeSpinLock::new(None),
             #[cfg(feature = "builtin")]
@@ -677,6 +719,13 @@ impl Mlx4Eth {
             "mlx4: firmware running; context setup starting"
         );
 
+        // Linux mlx4_init_fw selects 4-KiB pages before QUERY_DEV_CAP.
+        // Do not inherit a boot-ROM/firmware page-size configuration.
+        let mut page_config = [0u8; 0x100];
+        page_config[2] = 1; // log_pg_sz_m; log_pg_sz at byte 3 stays zero.
+        dev.cmd_in_mailbox(CmdOp::ModStatCfg, 0, 0, &page_config)?;
+        let _ = writeln!(narf_console::Writer, "mlx4: firmware page size set to 4096");
+
         // 4. QUERY_DEV_CAP.
         let dc_mb = dev.cmd_out_mailbox(CmdOp::QueryDevCap, 0, 0, 0x100)?;
         let dev_cap = fw::decode_query_dev_cap(&dc_mb);
@@ -686,14 +735,21 @@ impl Mlx4Eth {
         // Size each context table to cover the device's reserved range
         // plus the driver's own object, so our objects (placed at the
         // first index past the reserved range) always fit.
-        let counts = icm::IcmCounts {
+        let mut counts = icm::IcmCounts {
             log_num_qps: (dev_cap.log2_rsvd_qps + 1).max(7),
+            log_num_srqs: (dev_cap.log2_rsvd_srqs + 1).max(4),
             log_num_cqs: (dev_cap.log2_rsvd_cqs + 1).max(7),
-            log_num_eqs: (dev_cap.log2_rsvd_eqs + 1).max(4),
+            log_num_eqs: dev_cap.log2_max_eqs.min(7), // Linux MAX_MSIX=128.
             log_num_mpts: (dev_cap.log2_rsvd_mrws + 1).max(7),
             log_num_mtts: (dev_cap.log2_rsvd_mtts + 1).max(14),
             ..icm::IcmCounts::default()
         };
+        if dev_cap.b0_steering {
+            // Linux's legacy MGM entry size and low-memory profile: half
+            // the table holds hash heads, the other half collision entries.
+            counts.log_mc_entry_sz = 10;
+            counts.log_mc_hash_sz = counts.log_mc_table_sz - 1;
+        }
         let layout = icm::make_layout(&dev_cap, &counts);
         let aux_pages = dev.cmd(layout.total, 0, 0, CmdOp::SetIcmSize, 0, true)?;
         let aux_pages = u32::try_from(aux_pages)
@@ -702,19 +758,52 @@ impl Mlx4Eth {
         let icm_aux = dev.map_icm_pages(CmdOp::MapIcmAux, aux_pages as u32, &mut 0, false)?;
 
         let mut icm_pages: Vec<DmaBuffer> = Vec::new();
+        let mut mtt_pages = Vec::new();
         for (virt, size) in layout.regions() {
             let pages = (size / icm::ICM_PAGE_SIZE).max(1) as u32;
             let mut v = virt;
             let mut chunk = dev.map_icm_pages(CmdOp::MapIcm, pages, &mut v, true)?;
-            icm_pages.append(&mut chunk);
+            if virt == layout.mtt.base {
+                mtt_pages.append(&mut chunk);
+            } else {
+                icm_pages.append(&mut chunk);
+            }
         }
 
         // 6. INIT_HCA. UAR region holds `num_uars = uar_bytes / 4 KiB`
         // pages; `uar_page_sz = PAGE_SHIFT - 12 = 0` for 4-KiB pages.
         let log_uar_sz = dev_cap.log2_uar_sz.saturating_sub(12);
-        let init = layout.init_hca_params(&counts, log_uar_sz, 0);
+        let mut init = layout.init_hca_params(&counts, log_uar_sz, 0);
+        init.b0_steering = dev_cap.b0_steering;
+        if dev_cap.num_sys_eqs != 0 {
+            init.log_num_eqs = 0x1f;
+            init.num_sys_eqs = dev_cap.num_sys_eqs;
+        }
         let init_mb = icm::build_init_hca(&init);
         dev.cmd_in_mailbox(CmdOp::InitHca, 0, 0, &init_mb)?;
+
+        // Linux QUERY_FUNC supplies this PF's EQ/UAR reservation on firmware
+        // advertising SYS_EQS. Legacy firmware reserves four EQs per UAR.
+        let (eq_number, reserved_uars, max_eqs) = if dev_cap.num_sys_eqs != 0 {
+            let func = dev.cmd_out_mailbox(CmdOp::QueryFunc, 0, 0, 0x100)?;
+            (
+                u32::from(wire::get_be16(&func, 4)),
+                u32::from(func[0x0b] & 0xf),
+                u32::from(wire::get_be16(&func, 6)),
+            )
+        } else {
+            (
+                (1u32 << dev_cap.log2_rsvd_eqs).max(u32::from(dev_cap.reserved_uars) * 4),
+                u32::from(dev_cap.reserved_uars),
+                1u32 << counts.log_num_eqs,
+            )
+        };
+        if eq_number >= max_eqs
+            || eq_number > u32::from(u8::MAX)
+            || u64::from(eq_number) >= 1u64 << layout.eqc.log_num
+        {
+            return Err(Mlx4Error::Other("no usable completion EQ"));
+        }
 
         // 7. QUERY_ADAPTER (board id / inta pin — informational).
         dev.cmd_out_mailbox(CmdOp::QueryAdapter, 0, 0, 0x100)?;
@@ -730,10 +819,18 @@ impl Mlx4Eth {
             d.fw_info = fw_info;
             d.dev_cap = dev_cap;
             d.mtt_entry_sz = dev_cap.mtt_entry_sz.max(8);
-            // Driver doorbell UAR + MTT bump base live past the
-            // firmware-reserved ranges.
-            d.uar_index = u32::from(dev_cap.reserved_uars);
-            *d.next_mtt.lock() = 1u64 << dev_cap.log2_rsvd_mtts;
+            // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
+            // hardware UAR pages 0..128 hold EQ doorbells, independently of
+            // QUERY_DEV_CAP's firmware reservation. We always configure
+            // 4-KiB UAR pages, so the first CQ/send page is at least 128.
+            d.uar_index = reserved_uars.max(128);
+            d.eq_number = eq_number;
+            // MTT bump base lives past the firmware-reserved entries.
+            // Linux aligns firmware-owned MTT bytes to the DMA cache line
+            // before the first entry the driver can update directly.
+            let reserved = (1u64 << dev_cap.log2_rsvd_mtts) * u64::from(d.mtt_entry_sz);
+            *d.next_mtt.lock() = reserved.div_ceil(64) * 64 / u64::from(d.mtt_entry_sz);
+            *d.mtt_pages.lock() = mtt_pages;
             d._fw_area.lock().extend(fw_area);
             d._icm.lock().extend(icm_aux);
             d._icm.lock().extend(icm_pages);
@@ -745,13 +842,24 @@ impl Mlx4Eth {
         );
         dev.setup_datapath(&layout)?;
         dev.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
+        if dev_cap.b0_steering {
+            let mac = dev.nic_state().mac;
+            let qpn = 1u32 << dev_cap.log2_rsvd_qps;
+            if let Err(error) = dev.attach_b0_steering(mac, qpn, counts.log_mc_hash_sz) {
+                // The port was initialized but has only partial receive
+                // steering. cmd() suppresses MMIO after an HCR timeout.
+                let _ = dev.cmd(0, 1, 0, CmdOp::ClosePort, 0, false);
+                return Err(error);
+            }
+        }
         Arc::get_mut(&mut dev)
             .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
             .bringup_deadline = None;
         dev.refresh_link()?;
         let _ = writeln!(
             narf_console::Writer,
-            "mlx4: datapath and initial link query complete"
+            "mlx4: datapath and initial link query complete ({} steering)",
+            if dev_cap.b0_steering { "B0" } else { "A0" }
         );
         Ok(dev)
     }
@@ -778,7 +886,7 @@ impl Mlx4Eth {
             .try_reserve_exact(icm::VPM_ENTRIES_PER_MAILBOX)
             .map_err(|_| Mlx4Error::NoMemory)?;
         for _ in 0..npages {
-            if self.command_failed.load(Ordering::Acquire)
+            if self.controller_failed.load(Ordering::Acquire)
                 || self.bringup_deadline.is_some_and(|d| d.expired())
             {
                 return Err(Mlx4Error::CmdTimeout);
@@ -809,25 +917,83 @@ impl Mlx4Eth {
 
     // ── Datapath setup ──────────────────────────────────────────────
 
+    fn dump_firmware_error(&self) {
+        use core::fmt::Write as _;
+        let info = self.fw_info;
+        let bar = match info.error_bar {
+            0 => &self.mmio,
+            2 => &self.uar,
+            _ => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "mlx4: firmware error BAR {} not mapped",
+                    info.error_bar
+                );
+                return;
+            }
+        };
+        let end = info
+            .error_offset
+            .checked_add(u64::from(info.error_words) * 4);
+        if info.error_words == 0
+            || info.error_offset % 4 != 0
+            || end
+                .zip(crate::platform::mmio_len(bar))
+                .is_none_or(|(end, len)| end > len)
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: invalid firmware error-buffer bounds"
+            );
+            return;
+        }
+        // SAFETY: firmware-provided aligned register window is BAR-bounded.
+        let first = unsafe { bar.read32(info.error_offset) }.swap_bytes();
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware error buffer BAR{}+{:#x}, {} words, first={first:08x}",
+            info.error_bar,
+            info.error_offset,
+            info.error_words
+        );
+        if first == 0 {
+            return;
+        }
+        // Linux catas.c reads big-endian words. Limit failure-path output.
+        for index in 1..info.error_words.min(64) {
+            // SAFETY: index is below the validated firmware word count.
+            let word = unsafe { bar.read32(info.error_offset + u64::from(index) * 4) }.swap_bytes();
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: firmware error[{index:02x}]={word:08x}"
+            );
+        }
+    }
+
     /// Create the single Ethernet EQ/CQ/QP, a physical MR covering the
     /// datapath buffers, program the MAC + MTU, and post the initial
     /// receive ring. Runs in `bring_up` before the pumps spawn.
     fn setup_datapath(&self, layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
-        // One page backs the SQ+RQ, one the CQ, one the doorbell record.
-        let wq = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
-        let cq_buf = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
-        let db_rec = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
-        let rx_pool =
-            alloc_dma(&self.device, RQ_N * RX_SLOT_LEN).map_err(|_| Mlx4Error::NoMemory)?;
-        let tx_pool =
-            alloc_dma(&self.device, SQ_N * TX_SLOT_LEN).map_err(|_| Mlx4Error::NoMemory)?;
+        let log_depth = self.log_queue_depth();
+        let depth = 1usize << log_depth;
+        if depth <= TX_HEADROOM {
+            return Err(Mlx4Error::Other("insufficient firmware queue depth"));
+        }
+        let wq_pages = (depth * (wqe::TXBB_SIZE + (1 << LOG_RQ_STRIDE))).div_ceil(4096);
+        let cq_pages = (2 * depth * cq::CQE_SIZE).div_ceil(4096);
+        let allocate = |len| alloc_dma(&self.device, len).map_err(|_| Mlx4Error::NoMemory);
+        let wq = allocate(wq_pages * 4096)?;
+        let cq_buf = allocate(cq_pages * 4096)?;
+        let db_rec = allocate(4096)?;
+        let rx_pool = allocate(depth * RX_SLOT_LEN)?;
+        let tx_pool = allocate(depth * TX_SLOT_LEN)?;
 
         // Our object numbers sit at the first index past each resource's
         // firmware-reserved range (`QUERY_DEV_CAP`); the ICM tables were
         // sized in bring-up to cover reserved + these.
         let dc = self.dev_cap;
         let uar_index = self.uar_index;
-        let eq_number = 1u32 << dc.log2_rsvd_eqs;
+        let eq_number = self.eq_number;
         let cq_number = 1u32 << dc.log2_rsvd_cqs;
         let qp_number = 1u32 << dc.log2_rsvd_qps;
 
@@ -841,7 +1007,7 @@ impl Mlx4Eth {
         // Empty completion/event entries start hardware-owned (phase 1).
         // SAFETY: fresh DMA pages, initialized before SW2HW commands.
         unsafe {
-            for i in 0..(1 << LOG_CQ_SIZE) {
+            for i in 0..2 * depth {
                 cq_buf
                     .cpu_mut_ptr_at::<u8>((i * cq::CQE_SIZE + 31) as u64)
                     .write(0x80);
@@ -853,7 +1019,7 @@ impl Mlx4Eth {
             }
         }
         let eq_mtt = self.alloc_mtt(1);
-        self.write_mtt(eq_mtt, &[eq_buf.dma_addr().raw()])?;
+        self.write_mtt(eq_mtt, &eq_buf, 1)?;
         let eq_ctx = eq::build_eq_context(&eq::EqParams {
             log_eq_size: LOG_EQ_SIZE,
             intr: 0,
@@ -864,10 +1030,10 @@ impl Mlx4Eth {
         // Completion polling does not arm EQ interrupts. Link uses QUERY_PORT.
 
         // CQ.
-        let cq_mtt = self.alloc_mtt(1);
-        self.write_mtt(cq_mtt, &[cq_buf.dma_addr().raw()])?;
+        let cq_mtt = self.alloc_mtt(cq_pages as u64);
+        self.write_mtt(cq_mtt, &cq_buf, cq_pages)?;
         let cq_ctx = cq::build_cq_context(&cq::CqParams {
-            log_cq_size: LOG_CQ_SIZE,
+            log_cq_size: log_depth + 1,
             uar_index,
             mtt_base: self.mtt_addr(cq_mtt),
             log_page_size: 0,
@@ -896,22 +1062,32 @@ impl Mlx4Eth {
                 );
             }
             let _ = writeln!(narf_console::Writer, "mlx4: ICM layout {layout:?}");
+            self.dump_firmware_error();
             return Err(error);
         }
 
-        // QP (SQ+RQ in one page).
-        let qp_mtt = self.alloc_mtt(1);
-        self.write_mtt(qp_mtt, &[wq.dma_addr().raw()])?;
+        // A send doorbell names the QP, without a producer index. Firmware
+        // stops at the first software-owned block. Zero is the initial HW
+        // phase, so stamp every empty TXBB as Linux mlx4_en_start_port does.
+        for slot in 0..depth {
+            // SAFETY: aligned first dword of an SQ block, before QP activation.
+            unsafe {
+                wq.cpu_mut_ptr_at::<u32>((slot * wqe::TXBB_SIZE) as u64)
+                    .write_volatile(u32::MAX);
+            }
+        }
+        let qp_mtt = self.alloc_mtt(wq_pages as u64);
+        self.write_mtt(qp_mtt, &wq, wq_pages)?;
         let mut qp_ctx = qp::build_qp_context(&qp::QpEthParams {
-            pd: 0,
+            pd: u32::from(dc.reserved_pds),
             uar_index,
             cqn_send: cq_number,
             cqn_recv: cq_number,
             mtt_base: self.mtt_addr(qp_mtt),
             log_page_size: 0,
-            log_rq_size: LOG_RQ_SIZE,
+            log_rq_size: log_depth,
             log_rq_stride: LOG_RQ_STRIDE,
-            log_sq_size: LOG_SQ_SIZE,
+            log_sq_size: log_depth,
             log_sq_stride: LOG_SQ_STRIDE,
             port: 1,
             db_rec_addr: db_rec.dma_addr_at(8).raw(),
@@ -938,19 +1114,15 @@ impl Mlx4Eth {
             (u32::from(port::SET_PORT_MAC_TABLE) << 8) | 1,
             &mac_mb,
         )?;
-        // INIT_HCA selects legacy (A0) steering. One receive QP accepts
-        // our MAC and multicast/broadcast (ARP, DHCP, IPv6 discovery).
-        let steering = port::build_rqp_calc(qp_number);
-        self.cmd_in_mailbox(
-            CmdOp::SetPort,
-            port::SET_PORT_ETH_OPCODE,
-            (u32::from(port::SET_PORT_RQP_CALC) << 8) | 1,
-            &steering,
-        )?;
-
-        // Larger-stride queue comes first (Linux mlx4_ib set_kernel_sq_size).
-        let sq_base = wq.cpu_ptr_at::<u8>(0) as u64;
-        let rq_base = wq.cpu_ptr_at::<u8>((SQ_N * (1 << LOG_SQ_STRIDE)) as u64) as u64;
+        if !dc.b0_steering {
+            let steering = port::build_rqp_calc(qp_number);
+            self.cmd_in_mailbox(
+                CmdOp::SetPort,
+                port::SET_PORT_ETH_OPCODE,
+                (u32::from(port::SET_PORT_RQP_CALC) << 8) | 1,
+                &steering,
+            )?;
+        }
 
         {
             let mut nic = self.nic_state.lock();
@@ -959,27 +1131,46 @@ impl Mlx4Eth {
             nic.link_up = false;
         }
 
+        // Receive descriptors have fixed buffer addresses and lengths. The
+        // HCA writes payloads and CQEs, and software advances the RQ producer
+        // only after it has finished consuming those payloads.
+        for slot in 0..depth {
+            let offset = depth * wqe::TXBB_SIZE + (slot << LOG_RQ_STRIDE);
+            let addr = rx_pool.dma_addr_at((slot * RX_SLOT_LEN) as u64).raw();
+            let descriptor = wqe::build_rx_wqe(addr, data_lkey, RX_SLOT_LEN as u32);
+            // SAFETY: each initialized RQ slot is within the mapped WQ.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    descriptor.as_ptr(),
+                    wq.cpu_mut_ptr_at(offset as u64),
+                    descriptor.len(),
+                );
+            }
+        }
+        fence(Ordering::Release);
+        // SAFETY: the aligned RQ producer record is in the resident DB page.
+        unsafe {
+            db_rec
+                .cpu_mut_ptr_at::<u32>(8)
+                .write_volatile(wqe::rx_prod_doorbell_word(depth as u32).to_be());
+        }
+
         *self.datapath.lock() = Some(DatapathState {
             qp_number,
             cq_number,
             data_lkey,
-            _wq: wq,
-            sq_base,
-            rq_base,
+            wq,
             cq_buf,
             _eq: eq_buf,
             db_rec,
             rx_pool,
             tx_pool,
-            tx_slots: TxSlotPool::new(),
+            tx_slots: TxSlotPool::new(depth),
             sq_prod: 0,
-            rx_prod: 0,
+            rx_prod: depth as u32,
             cq_cons: 0,
         });
 
-        for slot in 0..RQ_N {
-            self.post_recv_slot(slot)?;
-        }
         Ok(())
     }
 
@@ -990,7 +1181,7 @@ impl Mlx4Eth {
         let mpt_index = 1u32 << self.dev_cap.log2_rsvd_mrws; // first free MPT.
         let key = mr::hw_index_to_key(mpt_index);
         let mpt = mr::build_mpt(&mr::MptParams {
-            pd: 0,
+            pd: u32::from(self.dev_cap.reserved_pds),
             access: mr::MLX4_PERM_LOCAL_READ | mr::MLX4_PERM_LOCAL_WRITE,
             key,
             start: 0,
@@ -1024,7 +1215,9 @@ impl Mlx4Eth {
     fn refresh_link(&self) -> Result<(), Mlx4Error> {
         match self.query_port() {
             Ok(info) => {
-                self.nic_state.lock().link_up = info.link_up;
+                let mut nic = self.nic_state.lock();
+                nic.link_up = info.link_up;
+                nic.speed_mbps = info.speed_mbps;
                 Ok(())
             }
             Err(error) => {
@@ -1054,46 +1247,41 @@ impl Mlx4Eth {
         if frame.len() > TX_SLOT_LEN {
             return Err(Mlx4Error::FrameTooLarge);
         }
-        let (slot, slot_cpu, slot_va, sq_slot, wqe_idx, own, qpn, sq_addr) = {
+        let (slot_cpu, slot_va, data_lkey, own, qpn, dst) = {
             let mut dp = self.datapath.lock();
             let dp = dp.as_mut().ok_or(Mlx4Error::NoDatapath)?;
-            let slot = dp.tx_slots.claim().ok_or(Mlx4Error::TxSlotsExhausted)?;
+            let wqe_idx = dp.sq_prod;
+            let slot = dp
+                .tx_slots
+                .claim(wqe_idx, frame.len() as u16)
+                .ok_or(Mlx4Error::TxSlotsExhausted)?;
             let slot_cpu = dp.tx_slot_cpu(slot);
             let slot_va = dp.tx_slot_va(slot);
-            let wqe_idx = dp.sq_prod;
-            let sq_slot = (wqe_idx as usize) % SQ_N;
-            let own = (wqe_idx & (1 << LOG_SQ_SIZE)) != 0;
-            let sq_addr = dp.sq_base + (sq_slot * (1 << LOG_SQ_STRIDE)) as u64;
+            let own = (wqe_idx & self.queue_depth() as u32) != 0;
             dp.sq_prod = dp.sq_prod.wrapping_add(1);
-            dp.tx_slots.record(wqe_idx, slot);
             (
-                slot,
                 slot_cpu,
                 slot_va,
-                sq_slot,
-                wqe_idx,
+                dp.data_lkey,
                 own,
                 dp.qp_number,
-                sq_addr,
+                dp.sq_slot_cpu(wqe_idx),
             )
         };
-        let _ = (slot, sq_slot);
         // Copy the frame into its staging slot.
         // SAFETY: the slot is claimed (exclusively ours) and names
         // `TX_SLOT_LEN` coherent bytes; `frame.len() <= TX_SLOT_LEN`.
         unsafe {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), slot_cpu, frame.len());
         }
-        let data_lkey = {
-            let dp = self.datapath.lock();
-            dp.as_ref().ok_or(Mlx4Error::NoDatapath)?.data_lkey
-        };
         let wqe = wqe::build_tx_wqe(own, false, slot_va, data_lkey, frame.len() as u32);
-        // Write the WQE into the SQ slot.
-        // SAFETY: `sq_addr` is the identity-mapped SQ-slot DMA address.
+        // Linux mlx4_en_build_dma_wqe publishes address and key before the
+        // scatter byte count. Publish the control ownership word last.
+        // SAFETY: TX holds exclusive publication rights to this coherent TXBB.
         unsafe {
-            let dst = sq_addr as *mut u8;
-            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), wqe.len() - 4);
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(20), dst.add(20), wqe.len() - 20);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), 16);
             core::sync::atomic::fence(Ordering::Release);
             core::ptr::write_volatile(
                 dst.cast::<u32>(),
@@ -1107,7 +1295,6 @@ impl Mlx4Eth {
             wqe::SEND_DOORBELL_UAR_OFFSET,
             wqe::tx_doorbell_word(qpn),
         );
-        let _ = wqe_idx;
         Ok(())
     }
 
@@ -1122,39 +1309,19 @@ impl Mlx4Eth {
 
     // ── Datapath: RX / completion drain ──────────────────────────────
 
-    /// Post a receive WQE for RX pool slot `slot`.
-    fn post_recv_slot(&self, slot: usize) -> Result<(), Mlx4Error> {
-        let (rq_addr, va, lkey, prod) = {
-            let mut dp = self.datapath.lock();
-            let dp = dp.as_mut().ok_or(Mlx4Error::NoDatapath)?;
-            let rq_slot = slot % RQ_N;
-            let rq_addr = dp.rq_base + (rq_slot * (1 << LOG_RQ_STRIDE)) as u64;
-            let va = dp.rx_slot_va(slot);
-            let lkey = dp.data_lkey;
-            dp.rx_prod = dp.rx_prod.wrapping_add(1);
-            (rq_addr, va, lkey, dp.rx_prod)
-        };
-        let wqe = wqe::build_rx_wqe(va, lkey, RX_SLOT_LEN as u32);
-        // SAFETY: `rq_addr` is the identity-mapped RQ-slot DMA address.
-        unsafe {
-            let dst = rq_addr as *mut u8;
-            core::ptr::copy_nonoverlapping(wqe.as_ptr(), dst, wqe.len());
-        }
-        fence(Ordering::SeqCst);
-        // Bump the RX producer doorbell record (host memory).
-        self.write_rx_prod_db(prod);
-        Ok(())
+    fn log_queue_depth(&self) -> u8 {
+        TARGET_LOG_DEPTH
+            .min(self.dev_cap.log2_max_qp_sz)
+            .min(self.dev_cap.log2_max_cq_sz.saturating_sub(1))
     }
 
-    fn write_rx_prod_db(&self, prod: u32) {
-        let dp = self.datapath.lock();
-        if let Some(dp) = dp.as_ref() {
-            let w = wqe::rx_prod_doorbell_word(prod).swap_bytes();
-            // SAFETY: the doorbell record is the driver's resident DMA page.
-            unsafe {
-                core::ptr::write_volatile(dp.db_rec.cpu_mut_ptr_at::<u32>(8), w);
-            }
-        }
+    fn queue_depth(&self) -> usize {
+        1 << self.log_queue_depth()
+    }
+
+    #[cfg(feature = "module")]
+    pub(crate) fn tx_capacity(&self) -> u32 {
+        (self.queue_depth() - TX_HEADROOM) as u32
     }
 
     /// Drain up to `budget` CQEs. TX completions free their staging
@@ -1163,24 +1330,19 @@ impl Mlx4Eth {
         let Some(_busy) = Busy::enter(&self.drain_busy) else {
             return 0;
         };
-        let (cq_base_cpu, cq_number) = {
+        let (cq_base_cpu, cq_number, mut cons) = {
             let dp = self.datapath.lock();
             match dp.as_ref() {
-                Some(dp) => (dp.cq_buf.cpu_ptr::<u8>() as usize, dp.cq_number),
+                Some(dp) => (dp.cq_buf.cpu_ptr::<u8>() as usize, dp.cq_number, dp.cq_cons),
                 None => return 0,
             }
         };
-        let _ = cq_number;
-        let cq_cap: u32 = 1 << LOG_CQ_SIZE;
+        let cq_cap = 2 * self.queue_depth() as u32;
+        let mut received = 0u32;
         let mut handled = 0usize;
+        #[cfg(feature = "module")]
+        let mut retired = (0u32, 0u64);
         while handled < budget {
-            let cons = {
-                let dp = self.datapath.lock();
-                match dp.as_ref() {
-                    Some(dp) => dp.cq_cons,
-                    None => return handled,
-                }
-            };
             let idx = (cons % cq_cap) as usize;
             let cqe_ptr = (cq_base_cpu + idx * cq::CQE_SIZE) as *const u8;
             // Read ownership first, then acquire the device-written payload.
@@ -1197,49 +1359,87 @@ impl Mlx4Eth {
             }
 
             let cqe = cq::decode_cqe(&raw);
-            {
-                let mut dp = self.datapath.lock();
-                if let Some(dp) = dp.as_mut() {
-                    dp.cq_cons = dp.cq_cons.wrapping_add(1);
+            if let Some(error) = cqe.error() {
+                let (mac, (count, report)) = {
+                    let mut nic = self.nic_state.lock();
+                    (nic.mac, nic.count_cqe_error(cqe.is_send, error))
+                };
+                if report {
+                    use core::fmt::Write as _;
+                    let dir = if cqe.is_send { "TX" } else { "RX" };
+                    let _ = writeln!(narf_console::Writer,
+                        "mlx4: port 1 {mac:02x?} {dir} CQ error count={count} cqn={cq_number:#x} ci={cons:#x} qpn={:#x} wqe={:#x} opcode={:#x} syndrome={:#x} vendor={:#x}",
+                        cqe.qpn, cqe.wqe_index, cqe.opcode, error.syndrome, error.vendor_syndrome);
                 }
             }
             if cqe.is_send {
                 let mut dp = self.datapath.lock();
                 if let Some(dp) = dp.as_mut() {
-                    dp.tx_slots.release(cqe.wqe_index);
+                    if let Some(_bytes) = dp.tx_slots.release(cqe.wqe_index) {
+                        #[cfg(feature = "module")]
+                        {
+                            retired.0 += 1;
+                            retired.1 += u64::from(_bytes);
+                        }
+                        // mlx4_en_process_tx_cq stamps the preceding TXBB
+                        // after the next WQE completes. Keep its old phase:
+                        // on the next lap hardware sees a software-owned block.
+                        let previous = u32::from(cqe.wqe_index.wrapping_sub(1));
+                        let stamp = if previous as usize & self.queue_depth() != 0 {
+                            u32::MAX
+                        } else {
+                            0x7fff_ffff
+                        };
+                        // SAFETY: the completed block precedes this CQE and
+                        // cannot be republished while the datapath lock is held.
+                        unsafe {
+                            dp.sq_slot_cpu(previous)
+                                .cast::<u32>()
+                                .write_volatile(stamp.to_be());
+                        }
+                    }
                 }
             } else {
                 self.rx_complete(&cqe);
+                received += 1;
             }
-            // Update the CQ consumer doorbell.
-            self.write_cq_ci();
+            cons = cons.wrapping_add(1);
             handled += 1;
         }
-        handled
-    }
-
-    fn write_cq_ci(&self) {
-        let (cons, cqn) = {
-            let dp = self.datapath.lock();
-            match dp.as_ref() {
-                Some(dp) => (dp.cq_cons, dp.cq_number),
-                None => return,
-            }
-        };
-        let _ = cqn;
-        // Polled CQ: advance the host-memory set_ci record; do not arm an
-        // interrupt vector that the module has not installed.
-        let dp = self.datapath.lock();
-        if let Some(dp) = dp.as_ref() {
-            core::sync::atomic::fence(Ordering::Release);
-            // SAFETY: first dword of the resident CQ doorbell record.
-            unsafe {
-                core::ptr::write_volatile(
-                    dp.db_rec.cpu_mut_ptr_at::<u32>(0),
-                    (cons & 0xffffff).to_be(),
-                );
+        if handled != 0 {
+            let mut dp = self.datapath.lock();
+            if let Some(dp) = dp.as_mut() {
+                dp.cq_cons = cons;
+                // Return CQ space before allowing additional receives.
+                fence(Ordering::Release);
+                // SAFETY: aligned consumer and producer records in the pinned DB page.
+                unsafe {
+                    dp.db_rec
+                        .cpu_mut_ptr_at::<u32>(0)
+                        .write_volatile(cq::cq_set_ci_word(cons).to_be());
+                    if received != 0 {
+                        dp.rx_prod = dp.rx_prod.wrapping_add(received);
+                        fence(Ordering::Release);
+                        dp.db_rec
+                            .cpu_mut_ptr_at::<u32>(8)
+                            .write_volatile(wqe::rx_prod_doorbell_word(dp.rx_prod).to_be());
+                    }
+                }
             }
         }
+        // Both success and error CQEs retire a submitted frame. Keep the CQ
+        // consumer exclusive until the kernel sees the batch, outside the
+        // datapath lock so a woken sender can immediately post another WQE.
+        #[cfg(feature = "module")]
+        if retired.0 != 0 {
+            if let Err(error) =
+                crate::platform::network::tx_complete(self.device.token, retired.0, retired.1)
+            {
+                narf_module_rt::printkln!("mlx4: TX completion accounting failed ({error})");
+                self.controller_failed.store(true, Ordering::Release);
+            }
+        }
+        handled
     }
 
     /// Write a 64-bit (two big-endian words) CQ doorbell into a UAR page.
@@ -1255,11 +1455,9 @@ impl Mlx4Eth {
 
     fn rx_complete(&self, cqe: &cq::CqeView) {
         if cqe.bad_fcs() || cqe.is_error() || !(14..=RX_SLOT_LEN as u32).contains(&cqe.byte_cnt) {
-            let slot = (cqe.wqe_index as usize) % RQ_N;
-            let _ = self.post_recv_slot(slot);
             return;
         }
-        let slot = (cqe.wqe_index as usize) % RQ_N;
+        let slot = cqe.wqe_index as usize & (self.queue_depth() - 1);
         let len = (cqe.byte_cnt as usize).min(RX_SLOT_LEN);
         let (slot_ptr, l4_ok, ip_ok) = {
             let dp = self.datapath.lock();
@@ -1300,7 +1498,6 @@ impl Mlx4Eth {
             #[cfg(feature = "module")]
             crate::module_probe::deliver(self.device.token, bytes);
         }
-        let _ = self.post_recv_slot(slot);
     }
 }
 
@@ -1359,7 +1556,7 @@ impl crate::HwNic for Mlx4Eth {
         crate::NicCaps::RX_CSUM
     }
     fn ring_capacity(&self) -> usize {
-        RQ_N
+        self.queue_depth()
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
         &self.rx_ipc_ring
@@ -1397,6 +1594,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .and_then(|_| narf_bus::mlx4_reset::reset_pf(&cap, &device))
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1577,6 +1777,6 @@ fn name_for(did: u16) -> &'static str {
 #[cfg(feature = "module")]
 impl Mlx4Eth {
     pub(crate) fn module_access_failed(&self) -> bool {
-        self.mmio.failed() || self.uar.failed() || self.command_failed.load(Ordering::Acquire)
+        self.mmio.failed() || self.uar.failed() || self.controller_failed.load(Ordering::Acquire)
     }
 }

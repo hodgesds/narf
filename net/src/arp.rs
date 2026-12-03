@@ -16,17 +16,7 @@
 //! successful lookup the entry is promoted to MRU (head of a logical
 //! list). Eviction always removes the LRU entry (tail).
 //!
-//! The cache is intentionally separate from `tcp_stack::ARP_CACHE` (a
-//! BTreeMap with no bound). The TCP stack's cache is the Stage-1 artefact
-//! wired before this module existed; it continues to work. This module
-//! adds the new LRU cache required by the spec.
-//!
-//! ## Resolution
-//!
-//! Nothing here waits for a reply: senders queue on the neighbour through
-//! `tcp_stack::neigh_output_in` (Linux `neigh_output`). The RX path in
-//! `tcp_stack` calls `arp_insert_from_rx` when it parses an ARP reply,
-//! populating this cache as well.
+//! IPv4 output resolves neighbours through the per-device table in `arp_cache`.
 
 extern crate alloc;
 
@@ -210,13 +200,10 @@ pub fn remove(iface_name: &str, ip: [u8; 4]) -> bool {
     iface.cache.count != before
 }
 
-/// Called from the RX path when an ARP reply arrives. Populates both
-/// this module's LRU cache and the legacy `tcp_stack` BTreeMap.
+/// Record an observation in the LRU cache and the output device's neighbour table.
 pub fn arp_insert_from_rx(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     insert(iface_name, ip, mac);
-    // Also update the legacy BTreeMap in tcp_stack so existing code
-    // that reads from there continues to work.
-    crate::tcp_stack::__arp_insert_legacy(ip, mac);
+    crate::arp_cache::arp_insert_from_rx(iface_name, ip, mac);
 }
 
 /// Test-only: flush all ARP caches.

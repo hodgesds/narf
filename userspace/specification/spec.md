@@ -2503,6 +2503,11 @@ continues to operate on the procfs symlink itself. This lets service managers
 use `access("/proc/self/ns/net", F_OK)` as the Linux namespace-support probe
 before creating a private network namespace.
 
+Two AF_INET stream sockets can bind and listen on the same wildcard address
+and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
+accepts connections arriving on its own interface. An unrestricted bind
+overlaps both device reservations.
+
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
 `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_THIN_DUPACK`, `TCP_FASTOPEN_NO_COOKIE`,
@@ -2605,6 +2610,21 @@ reservation space. This mirrors Linux's `udp_v4_get_port` and
 while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
+
+`AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
+caller’s transport header and payload on the selected IPv4 route. A raw UDP
+probe supplies its own ports, length and checksum and can select its hop
+limit with `IP_TTL`. With `IP_HDRINCL`
+the caller supplies the IPv4 header and its options. Each matching raw socket
+in the receiving network namespace obtains the complete IPv4 datagram with
+the IPv4 header, filtered by protocol, bound address, connected peer and
+bound device. A matching UDP datagram socket also receives the payload
+after UDP validates the transport header.
+An ICMP_FILTER mask can block selected ICMP types. An attached classic BPF
+program sees the IPv4 header at offset zero and its return value limits the
+bytes queued. A local ping delivers both Echo Request and Echo Reply to an
+unfiltered receiver. Raw socket creation
+requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.

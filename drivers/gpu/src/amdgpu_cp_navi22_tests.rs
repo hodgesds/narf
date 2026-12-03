@@ -1609,6 +1609,22 @@ pub(crate) fn raphael_cp_gpu() -> AmdGpu {
     gpu
 }
 
+/// IP versions reported by the physical 1002:164e on boot 0010. Each
+/// engine fixture supplies its own register bank addresses and required IPs.
+pub(crate) fn use_raphael_desktop_ips(gpu: &mut AmdGpu) {
+    use crate::amdgpu_discovery as d;
+    for b in &mut gpu.ip_blocks {
+        (b.major, b.minor, b.revision) = match b.hw_id {
+            d::HW_ID_NBIF => (7, 3, 0),
+            d::HW_ID_MMHUB | d::HW_ID_ATHUB => (2, 4, 1),
+            d::HW_ID_OSSSYS => (5, 2, 1),
+            d::HW_ID_HDP => (5, 2, 0),
+            d::HW_ID_SMUIO => (13, 0, 10),
+            _ => continue,
+        };
+    }
+}
+
 /// Raphael's CP layout keeps Navi22's GC, NBIO segment-2 and OSSSYS banks, has
 /// no HDP read cache and carries the NBIO 7.2 banks; HDP 5.0, NBIO 2.3 and a
 /// discrete GPU are refused, and the discrete layout refuses Raphael.
@@ -1625,6 +1641,11 @@ fn raphael_cp_layout_takes_only_raphaels_blocks() -> TestResult {
         || layout().liveness() != layout().hdp_invalidate().unwrap()
     {
         return TestResult::Fail("Raphael CP layout or its HDP registers");
+    }
+    let mut desktop = raphael_cp_gpu();
+    use_raphael_desktop_ips(&mut desktop);
+    if Layout::resolve_raphael(&desktop).map(|l| l.hdp_invalidate()) != Ok(None) {
+        return TestResult::Fail("native Raphael CP emitted an HDP read-cache invalidate");
     }
     let swap = |id, v: (u8, u8, u8)| {
         let mut g = raphael_cp_gpu();

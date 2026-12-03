@@ -211,6 +211,51 @@ fn force_reset(regs: Regs, io: &mut impl Io) -> bool {
     fence(Ordering::SeqCst);
     reset_confirmed(regs, io)
 }
+
+/// # Safety
+/// Caller holds live PCI authority and owns reset on this idle Raphael GPU.
+/// `base` must be the bounded DCN3.1.5 register bank.
+pub(super) unsafe fn reset_foreign_stack(gpu: &AmdGpu, base: u64) -> bool {
+    force_reset(
+        Regs::DCN314,
+        &mut Mmio {
+            regs: gpu.regs,
+            base,
+            vram: gpu.fb_bar,
+        },
+    )
+}
+
+fn verify_tmr_windows(
+    regs: Regs,
+    io: &mut impl Io,
+    tmr: &core::ops::Range<u64>,
+) -> Result<(), Error> {
+    let mut previous = None::<core::ops::Range<u64>>;
+    for index in 0..2 {
+        let base = io.read(regs.cw_base + index);
+        let top = io.read(regs.cw_top + index);
+        let low = io.read(regs.cw_offset + index * 2);
+        let high = io.read(regs.cw_offset_high + index * 2);
+        let window = amdgpu_dmub::cache_window(base, top, low, high);
+        if (base & ADDRESS_MASK) != index << 24
+            || window.as_ref().is_none_or(|w| {
+                w.start < tmr.start
+                    || w.end > tmr.end
+                    || previous
+                        .as_ref()
+                        .is_some_and(|p| p.start < w.end && w.start < p.end)
+            })
+        {
+            use core::fmt::Write as _;
+            let _ = writeln!(narf_console::Writer,
+                "amdgpu: PSP replacement CW{index} rejected, base={base:#x} top={top:#x} offset={high:#x}:{low:08x} MC TMR={tmr:#x?}");
+            return Err(Error::ConfigurationFailed);
+        }
+        previous = window;
+    }
+    Ok(())
+}
 fn clear_mailboxes(regs: Regs, io: &mut impl Io, secure: bool) {
     for reg in [
         regs.inbox1_wptr,
@@ -266,6 +311,8 @@ struct Engine<I: Io> {
     staging: Vec<u8>,
     state: State,
     secure: bool,
+    /// Fresh Raphael PSP TMR, in the MC address space of secure CW0/CW1.
+    secure_tmr: Option<core::ops::Range<u64>>,
     /// This generation's DMCUB register map (`Regs::DCN314` or
     /// `Regs::DCN21`).
     regs: Regs,
@@ -359,6 +406,10 @@ impl<I: Io> Engine<I> {
     }
     async fn boot_inner(&mut self, options: BootOptions) -> Result<(), Error> {
         self.quiesce(false).await?;
+        if let Some(tmr) = self.secure_tmr.clone() {
+            let regs = self.regs;
+            self.access(|io| verify_tmr_windows(regs, io, &tmr))??;
+        }
         for (index, bytes) in self.staging.chunks(4096).enumerate() {
             let io = &mut self.io;
             if !self
@@ -689,7 +740,7 @@ impl Loader {
         }
         .map_err(Error::Memory)?;
         // SAFETY: caller supplies the complete inventory and owns the remainder.
-        let pool = unsafe { plan.into_pool() }.map_err(Error::Memory)?;
+        let pool = unsafe { plan.into_display_pool(&authority) }.map_err(Error::Memory)?;
         // SAFETY: this pool owns the free ranges; the retained VBIOS and device
         // lifetime/direct-load requirements are inherited from the caller.
         unsafe { Self::new(gpu, authority, &pool, &prepared) }
@@ -794,6 +845,7 @@ impl Loader {
                 staging,
                 state: State::Prepared,
                 secure: false,
+                secure_tmr: None,
                 regs,
                 cached_inbox: prepared.cached_inbox(),
                 hub_reset,
@@ -1020,6 +1072,7 @@ impl Loader {
                     .map_err(Error::Psp)?;
                 psp.load_asd(&self.asd).await.map_err(Error::Psp)?;
             }
+            self.engine.secure_tmr = psp.raphael_dmub_tmr().map_err(Error::Psp)?;
             self.engine.state = State::Stopped;
         }
         self.engine.boot(options).await?;

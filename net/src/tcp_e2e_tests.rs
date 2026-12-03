@@ -510,7 +510,6 @@ fn reset() {
 
     // Both addresses live on this one NIC, so both resolve to its MAC.
     for ip in [CLIENT_IP, SERVER_IP] {
-        crate::tcp_stack::__arp_insert_legacy(ip, IFACE_MAC);
         arp_cache::insert(IFACE, ip, IFACE_MAC);
     }
 

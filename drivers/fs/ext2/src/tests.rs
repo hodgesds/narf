@@ -213,16 +213,26 @@ fn smoke_ext4_csum_seed_metadata_writers_cover_checksum_fields() -> TestResult {
     htree[40..44].copy_from_slice(&0x8000_0000u32.to_le_bytes());
     htree[44..48].copy_from_slice(&2u32.to_le_bytes());
     let dx_tail = 32 + limit as usize * 8;
+    // A Linux directory converted from a leaf can retain these four
+    // bytes of the old dirent tail in dx_tail.dt_reserved.
+    let reserved = [12, 0, 0, 0xde];
+    htree[dx_tail..dx_tail + 4].copy_from_slice(&reserved);
     let before = match htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
         Some(checksum) => checksum,
         None => return TestResult::Fail("HTREE checksum unavailable"),
     };
     if write_htree_block_checksum(&sb, 42, 0x0102_0304, &mut htree).is_none()
         || !verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree)
+        || htree[dx_tail..dx_tail + 4] != reserved
         || u32::from_le_bytes(htree[dx_tail + 4..dx_tail + 8].try_into().unwrap()) != before
     {
         return TestResult::Fail("HTREE checksum writer did not round-trip");
     }
+    htree[dx_tail] ^= 1;
+    if verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
+        return TestResult::Fail("HTREE checksum accepted a changed reserved word");
+    }
+    htree[dx_tail] ^= 1;
     htree[40] ^= 1;
     if verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
         return TestResult::Fail("HTREE checksum accepted a changed index entry");
@@ -6663,6 +6673,72 @@ fn smoke_ext2_dir_reports_mtime() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_dir_reports_mtime);
+
+/// The Unix bind/listen/chmod sequence on a persistent ext4 directory.
+fn check_ext4_pathname_socket_inode(features: u32) -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsError, FsInstance};
+
+    let mut image = build_ext4_extent_image(b"x");
+    put_u32(&mut image, 1024 + 96, features);
+    let disk = RamBlockDevice::from_image(512, image);
+    let (volume, _) = match mount_ext4_data(disk) {
+        Ok(mounted) => mounted,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dir = volume.root();
+    let Some(Ok(file)) = poll_once(dir.create_socket_with_attrs("control", 0o750, 70001, 70002))
+    else {
+        return TestResult::Fail("ext4 refused pathname socket creation");
+    };
+    if file.owners() != (70001, 70002)
+        || file.stat().mode.file_type != FileType::Socket
+        || file.stat().mode.perms != 0o750
+        || !matches!(poll_once(file.set_perms(0o600)), Some(Ok(())))
+    {
+        return TestResult::Fail("socket type, ownership or chmod was lost");
+    }
+    let Some(Ok(inode)) = poll_once(volume.read_inode(file.ino() as u32)) else {
+        return TestResult::Fail("socket inode missing from disk");
+    };
+    if inode.mode != crate::inode::S_IFSOCK | 0o600
+        || (inode.uid, inode.gid) != (70001, 70002)
+        || inode.flags & crate::inode::I_FLAGS_EXTENTS != 0
+        || inode.blocks != 0
+        || inode.block.iter().any(|&b| b != 0)
+    {
+        return TestResult::Fail("on-disk socket metadata invalid");
+    }
+    if !matches!(poll_once(dir.enumerate_async(0, 32)), Some(Ok(entries))
+        if entries.iter().any(|(n, t)| n == "control" && *t == FileType::Socket))
+        || !matches!(
+            poll_once(dir.create_socket("control", 0o777)),
+            Some(Err(FsError::Busy))
+        )
+    {
+        return TestResult::Fail("socket dirent missing or overwritten by duplicate bind");
+    }
+    if !matches!(poll_once(dir.unlink("control")), Some(Ok(())))
+        || !matches!(
+            poll_once(dir.lookup_async("control")),
+            Some(Err(FsError::NotFound))
+        )
+    {
+        return TestResult::Fail("socket unlink left a name behind");
+    }
+    TestResult::Pass
+}
+fn smoke_ext4_pathname_socket_inode() -> TestResult {
+    use crate::superblock::incompat::{EXTENTS, FILETYPE};
+    for features in [EXTENTS, EXTENTS | FILETYPE] {
+        let result = check_ext4_pathname_socket_inode(features);
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_pathname_socket_inode);
 
 /// `link(2)` on ext2/ext4 gives the existing inode a second name and bumps
 /// `i_links_count` (`ext4_link`); a name that already exists is refused

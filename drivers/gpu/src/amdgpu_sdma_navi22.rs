@@ -123,7 +123,7 @@ impl Layout {
     }
     /// Raphael: its one SDMA 5.2.6 in GC 10.3.6's bank zero, NBIO 7.2's
     /// segment 2 (the HDP remap and MEMSIZE keep their NBIO 2.3 offsets), and
-    /// HDP 5.2.1, which has no read cache to invalidate.
+    /// HDP 5.2.0/5.2.1, with native APU cache coherency.
     fn resolve_raphael(gpu: &AmdGpu) -> Result<Self, Error> {
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did)
             != Some(&crate::amdgpu_rdna2::RAPHAEL)
@@ -146,13 +146,19 @@ impl Layout {
         let resolve = |id, versions: &[(u8, u8, u8)], index, last| {
             bank(gpu, id, versions, index, last).map_err(|_| Error::Unsupported)
         };
-        resolve(ip::HW_ID_HDP, &[(5, 2, 1)], 0, 0)?;
+        resolve(
+            ip::HW_ID_HDP,
+            crate::amdgpu_rdna2::RAPHAEL_HDP_VERSIONS,
+            0,
+            0,
+        )?;
         let nbio = crate::amdgpu_nbio_v7_2::Banks::resolve(gpu).ok_or(Error::Unsupported)?;
         Ok(Self {
             vram_size: gpu.vram.size,
             // linux-lit: 0=mmGCMC_VM_FB_LOCATION_TOP_BASE_IDX@gc; 0x16fd=mmGCMC_VM_FB_LOCATION_TOP@gc
             gc: resolve(ip::HW_ID_GC, &[profile.gc_version], 0, 0x16fd)?,
             nbio: nbio.bif,
+            // amdgpu_device_invalidate_hdp skips native x86 APUs on either revision.
             hdp: None,
         })
     }
@@ -635,7 +641,7 @@ impl Sdma {
         Self::with_layout(gpu.regs, authority, pool, Layout::resolve_rdna2(gpu)?)
     }
     /// Reserve Raphael's SDMA0 proof ring: SDMA 5.2.6 on GC 10.3.6, NBIO 7.2,
-    /// HDP 5.2.1 (no read cache). No device writes occur during construction.
+    /// HDP 5.2.0/5.2.1 (native APU cache coherency). No device writes occur during construction.
     ///
     /// # Safety
     /// As `new_rdna2`, for Raphael.

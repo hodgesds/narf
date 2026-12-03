@@ -31,6 +31,7 @@ pub(crate) fn secure_plan(
         None,
         &[],
         SnapshotLayout {
+            reset_foreign_stack: None,
             fields: [
                 (base >> 24) as u32,
                 ((base + size - 1) >> 24) as u32,
@@ -38,8 +39,10 @@ pub(crate) fn secure_plan(
             ],
             region6: false,
             dcn30: true,
+            apu: false,
             size: Some(size),
         },
+        &mut InventoryCheck::Aperture,
         |reg| regs[reg as usize],
     )
     .unwrap()
@@ -740,6 +743,281 @@ kernel_test_in!(
     navi22_vram_checks_gmc_dcn_size_and_authority
 );
 
+/// The Raphael boot geometry from Linux on the 7940HX: 2 GiB of UMA,
+/// of which only the first 256 MiB are mapped through the PCI framebuffer BAR.
+/// Geometry and VBIOS reservation fields from physical boot 0007, with the
+/// window readback from Linux after its PSP/DMUB initialization on that board.
+/// Keep only the numeric fields consumed by the inventory.
+fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
+    let mut image = bios();
+    put32(&mut image, 0x154, 2048);
+    image[0x200..0x20c].fill(0);
+    image[0x200..0x204].copy_from_slice(&[12, 0, 2, 1]);
+    let mut regs = vec![0; 0x200];
+    for (index, (base, top, low, high)) in [
+        (0x0000000, 0x8003a51f, 0x36300000, 0x08),
+        (0x1000000, 0x810c5adf, 0x3633a600, 0x08),
+        (0, 0, 0, 0),
+        (0x3000000, 0x8300ae00, 0x7f8da600, 0xf4),
+        (0x4000000, 0x84004000, 0x7f8e5400, 0xf4),
+        (0x5000000, 0x85010040, 0x7f8e9400, 0xf4),
+        (0x6000000, 0x8600c880, 0x7f8f9500, 0xf4),
+        (0x7000000, 0, 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        regs[0x1a5 + index] = base;
+        regs[0x1ad + index] = top;
+        regs[0x1b5 + index * 2] = low;
+        regs[0x1b6 + index * 2] = high;
+    }
+    regs[0x196..0x19a].copy_from_slice(&[0x7fe00000, 0xf4, 0x7f8e9400, 0xf4]);
+    regs[0x1a1..0x1a3].copy_from_slice(&[0x8000ffff, 0x8001003f]);
+    let run = |regs: &[u32],
+               check: &mut InventoryCheck,
+               reset_foreign_stack: Option<&dyn Fn() -> bool>| {
+        snapshot_with_layout(
+            MmioRegion {
+                phys: PhysAddr::new(0xfce0000000),
+                ..mapping(256 * MIB)
+            },
+            &image,
+            None,
+            &[],
+            SnapshotLayout {
+                reset_foreign_stack,
+                fields: [0xf400, 0xf47f, 0x7b8],
+                size: Some(2048 * MIB),
+                apu: true,
+                region6: false,
+                dcn30: false,
+            },
+            check,
+            |reg| regs[reg as usize],
+        )
+    };
+    let mut check = InventoryCheck::Aperture;
+    let Ok(plan) = run(&regs, &mut check, None) else {
+        return TestResult::Fail("Raphael Linux window/firmware reservation snapshot rejected");
+    };
+    if !plan
+        .secure_dmub()
+        .contains(0, &(0xf47e300000..0xf47e33a520))
+        || !plan
+            .protected()
+            .iter()
+            .any(|r| r.owner == Owner::Dmub && r.range == (0x7fe00000..0x7fe10000))
+    {
+        return TestResult::Fail("Raphael secure image or mailbox alias lost");
+    }
+    // Attribute malformed readbacks to the exact window that rejected them.
+    regs[0x1b6] = 0;
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
+        || check
+            != (InventoryCheck::Cache {
+                index: 0,
+                base: 0,
+                top: 0x8003a51f,
+                low: 0x36300000,
+                high: 0,
+            })
+    {
+        return TestResult::Fail("missing secure CW0 offset on failed translation");
+    }
+    regs[0x1b6] = 8;
+    regs[0x197] = 0;
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
+        || check
+            != (InventoryCheck::Region {
+                number: 4,
+                top: 0x8000ffff,
+                low: 0x7fe00000,
+                high: 0,
+            })
+    {
+        return TestResult::Fail("missing Region4 offset on failed inventory");
+    }
+    // Physical boot 0008, before Linux's PSP load. CW1 starts in the ATOM
+    // tail and ends in host System RAM. No inherited access can adopt it.
+    regs[0x197] = 0xf4;
+    regs[0x1ae] = 0x810dff6f;
+    regs[0x1b7] = 0x37fd0100;
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
+        || run(&regs, &mut check, Some(&|| false)).err() != Some(Error::Busy)
+    {
+        return TestResult::Fail("foreign CW1 escaped without verified reset");
+    }
+    let resets = core::cell::Cell::new(0);
+    let reset = || {
+        resets.set(resets.get() + 1);
+        true
+    };
+    let Ok(plan) = run(&regs, &mut check, Some(&reset)) else {
+        return TestResult::Fail("PSP replacement of boot 0008 stack refused");
+    };
+    if resets.get() != 1
+        || plan.secure_dmub.windows[1].is_some()
+        || !plan
+            .protected
+            .iter()
+            .any(|r| r.owner == Owner::FirmwareTail && r.range == (0x7fe00000..0x80000000))
+    {
+        return TestResult::Fail("retired CW1 trusted, or its UMA tail released");
+    }
+    // Even for a PSP replacement, do not accept a foreign window that can
+    // reach unreserved VRAM, or a foreign instruction window.
+    regs[0x1ae] = 0x813fffff;
+    regs[0x1b7] = 0x37d00000;
+    if run(&regs, &mut check, Some(&reset)).err() != Some(Error::Invalid) {
+        return TestResult::Fail("unreserved crossing VRAM accepted");
+    }
+    regs[0x1ad] = 0x800dff6f;
+    regs[0x1b5] = 0x37fd0100;
+    if run(&regs, &mut check, Some(&reset)).err() != Some(Error::Invalid) || resets.get() != 1 {
+        return TestResult::Fail("crossing instruction window accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vram",
+    raphael_inventory_reports_the_rejecting_firmware_window
+);
+
+fn raphael_vram_initializes_only_an_idle_display_aperture() -> TestResult {
+    use crate::{
+        amdgpu::{ChipInfo, Family, VramInfo, RAPHAEL},
+        amdgpu_discovery::{IpBlock, HW_ID_DCN, HW_ID_GC, MAX_BASE_ADDRS},
+    };
+    const FIELDS: [u32; 3] = [0xf400, 0xf47f, 0x7b8];
+    let mut regs = vec![0; 0x1700];
+    regs[0x16fc] = FIELDS[0];
+    regs[0x16e7] = FIELDS[2];
+    let gpu = AmdGpu {
+        fb_bar: mapping(256 * MIB),
+        regs: MmioRegion {
+            virt: regs.as_mut_ptr() as u64,
+            len: regs.len() as u64 * 4,
+            ..mapping(0)
+        },
+        chip: ChipInfo {
+            vid: 0x1002,
+            did: RAPHAEL,
+            family: Family::Navi2,
+            asic: "raphael",
+            fw_name: "",
+            fw_list: &[],
+            revision: 0,
+            rev_id: 0,
+            mall_size: 0,
+        },
+        vram: VramInfo {
+            base: BAR_BASE,
+            size: 2048 * MIB,
+            visible_size: 256 * MIB,
+        },
+        mode: None,
+        backlight_percent: None,
+        fw_loaded: false,
+        gc_info: None,
+        ip_blocks: [(HW_ID_DCN, 3, 1, 5), (HW_ID_GC, 10, 3, 6)]
+            .map(|(hw_id, major, minor, revision)| IpBlock {
+                hw_id,
+                major,
+                minor,
+                revision,
+                instance: 0,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 3,
+            })
+            .to_vec(),
+        vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
+    };
+    let cap = Cap::bootstrap();
+    // SAFETY: exclusive RAM-backed register fixture; no VRAM is dereferenced.
+    let read = |boot| unsafe { Plan::read_optional(&gpu, &cap, boot, &[]) };
+    regs[amdgpu_dmub::Regs::DCN314.cntl as usize] = 1 << 16;
+    if read(None).err() != Some(Error::Busy) {
+        return TestResult::Fail("reprogrammed aperture beneath active DMUB");
+    }
+    regs[amdgpu_dmub::Regs::DCN314.cntl as usize] = 0;
+    let Ok(plan) = read(None) else {
+        return TestResult::Fail("no VRAM on headless firmware boot");
+    };
+    if plan.gpu_base() != 0xf400000000
+        || plan.vram_size() != 2048 * MIB
+        || plan.visible_size() != 256 * MIB
+        || regs[0x475..0x478] != [0; 3]
+    {
+        return TestResult::Fail("wrong MC geometry or read-only plan changed DCN");
+    }
+    // SAFETY: sole fixture owner; all mappings and client state remain stable.
+    if unsafe { plan.into_display_pool(&cap) }.is_err() || regs[0x475..0x478] != FIELDS {
+        return TestResult::Fail("idle DCN did not receive verified GMC framebuffer fields");
+    }
+    // Values read from Raphael's REGION4 after a Linux boot.
+    regs[0x1a1] = ENABLE | 0xffff;
+    regs[0x196] = 0x7fe00000;
+    regs[0x197] = 0xf4;
+    let Ok(plan) = read(None) else {
+        return TestResult::Fail("firmware mailbox alias blocked takeover");
+    };
+    if !plan
+        .protected()
+        .iter()
+        .any(|r| r.owner == Owner::Dmub && r.range == (0x7fe00000..0x7fe10000))
+    {
+        return TestResult::Fail("firmware mailbox alias left allocatable");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let uma = u64::from(FIELDS[2]) << 24;
+        let Ok(plan) = read(Some(uma + 16 * MIB..uma + 20 * MIB)) else {
+            return TestResult::Fail("CPU UMA GOP framebuffer rejected");
+        };
+        if !plan.protected().iter().any(|r| {
+            r.owner == Owner::BootFramebuffer
+                && r.range.start <= 16 * MIB
+                && r.range.end >= 20 * MIB
+        }) {
+            return TestResult::Fail("GOP UMA alias not retained");
+        }
+    }
+    // Exercise the platform entry and actual reset registers, including the
+    // restriction to a machine with no GOP or scanout client.
+    let dcn = amdgpu_dmub::Regs::DCN314;
+    regs[dcn.cntl as usize] = 1 << 16;
+    regs[0x1a6] = 0x01000000;
+    regs[0x1ae] = 0x810dff6f;
+    regs[0x1b7] = 0x37fd0100;
+    regs[0x1b8] = 8;
+    // SAFETY: same exclusive RAM-backed register fixture and no device DMA.
+    let replace =
+        |boot, clients: &[Range<u64>]| unsafe { Plan::read_for_psp(&gpu, &cap, boot, clients) };
+    let scanout = 0xf401000000..0xf401100000;
+    if replace(Some(BAR_BASE..BAR_BASE + MIB), &[]).err() != Some(Error::Invalid)
+        || replace(None, core::slice::from_ref(&scanout)).err() != Some(Error::Invalid)
+        || regs[dcn.cntl as usize] != 1 << 16
+    {
+        return TestResult::Fail("reset a DMCUB supporting a live display");
+    }
+    if replace(None, &[]).is_err()
+        || regs[dcn.cntl as usize] & (1 << 16) != 0
+        || regs[dcn.cntl2.unwrap() as usize] & 1 == 0
+        || regs[dcn.hub_reset as usize] & (1 << 8) == 0
+        || regs[0x1ae] != 0x810dff6f
+    {
+        return TestResult::Fail("foreign stack was not held in verified reset for the PSP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vram",
+    raphael_vram_initializes_only_an_idle_display_aperture
+);
+
 fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     use crate::amdgpu::{ChipInfo, Family};
     use crate::amdgpu_discovery::{IpBlock, HW_ID_DCN, MAX_BASE_ADDRS};
@@ -750,6 +1028,9 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     let mut vram = vec![0xa5u8; 16 * MIB as usize + 4095];
     let aligned = (vram.as_mut_ptr() as u64 + 4095) & !4095;
     let mut regs = registers();
+    regs.resize(0x1700, 0);
+    regs[0x1678] = regs[0x475];
+    regs[0x15a7] = regs[0x477];
     regs[0xca] = 1 << 16; // DMCUB supported fuse
     let before = regs.clone();
     let gpu = AmdGpu {
@@ -773,21 +1054,38 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
             rev_id: 0,
             mall_size: 0,
         },
-        vram: Default::default(),
+        vram: crate::amdgpu::VramInfo {
+            size: 128 * MIB,
+            visible_size: 16 * MIB,
+            base: BAR_BASE,
+        },
         mode: None,
         backlight_percent: None,
         fw_loaded: false,
-        ip_blocks: vec![IpBlock {
-            hw_id: HW_ID_DCN,
-            instance: 0,
-            major: 3,
-            minor: 1,
-            revision: 4,
-            sub_revision: 0,
-            variant: 0,
-            base_addrs: [0; MAX_BASE_ADDRS],
-            num_bases: 3,
-        }],
+        ip_blocks: vec![
+            IpBlock {
+                hw_id: crate::amdgpu_discovery::HW_ID_GC,
+                instance: 0,
+                major: 11,
+                minor: 0,
+                revision: 1,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 1,
+            },
+            IpBlock {
+                hw_id: HW_ID_DCN,
+                instance: 0,
+                major: 3,
+                minor: 1,
+                revision: 4,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 3,
+            },
+        ],
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
         // Synthetic fixture: no discovery blob, so no GC table.
         gc_info: None,

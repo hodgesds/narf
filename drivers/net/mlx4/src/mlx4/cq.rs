@@ -34,6 +34,8 @@ pub const CQE_IS_SEND_MASK: u8 = 0x40;
 /// Opcode occupies the low 5 bits; `0x1e` flags an error completion.
 pub const CQE_OPCODE_MASK: u8 = 0x1f;
 pub const CQE_OPCODE_ERROR: u8 = 0x1e;
+/// Already queued work flushed after a QP error or teardown.
+pub const SYNDROME_WR_FLUSH_ERR: u8 = 0x05;
 
 // ── Ethernet RX checksum status bits (status be16 at 0x10) ─────────
 
@@ -86,6 +88,13 @@ pub fn build_cq_context(p: &CqParams) -> [u8; CQ_CONTEXT_LEN] {
     c
 }
 
+/// Firmware diagnostics from the Linux `struct mlx4_err_cqe` layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CqeError {
+    pub vendor_syndrome: u8,
+    pub syndrome: u8,
+}
+
 /// A decoded completion entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CqeView {
@@ -114,6 +123,18 @@ impl CqeView {
     #[inline]
     pub fn is_error(&self) -> bool {
         self.opcode == CQE_OPCODE_ERROR
+    }
+
+    /// Bytes 26 and 27 carry the error syndromes in an error CQE and the
+    /// big-endian receive checksum in a normal CQE.
+    pub fn error(&self) -> Option<CqeError> {
+        self.is_error().then(|| {
+            let [vendor_syndrome, syndrome] = self.checksum.to_be_bytes();
+            CqeError {
+                vendor_syndrome,
+                syndrome,
+            }
+        })
     }
 
     /// True when the hardware verified the L4 (TCP/UDP) checksum and it

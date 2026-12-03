@@ -73,7 +73,22 @@ pub fn prefix_to_mask(prefix_len: u8) -> u32 {
 
 struct IfaceAddrs {
     iface_name: String,
-    addrs: Vec<IfaceAddr>,
+    addrs: Vec<Binding>,
+}
+
+struct Binding {
+    address: IfaceAddr,
+    prefix_route: bool,
+}
+
+impl IfaceAddrs {
+    fn prefix_source(&self, prefix: IfaceAddr) -> Option<Ipv4Addr> {
+        self.addrs
+            .iter()
+            .find(|b| b.address.prefix_len == prefix.prefix_len && prefix.covers(b.address.addr))
+            .filter(|b| b.prefix_route)
+            .map(|b| b.address.addr)
+    }
 }
 
 static IFACE_ADDRS: IrqSafeSpinLock<Vec<IfaceAddrs>> = IrqSafeSpinLock::new(Vec::new());
@@ -94,36 +109,49 @@ pub fn iface_add_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
 /// with IFA_F_NOPREFIXROUTE, whose owner (NetworkManager) installs its own
 /// at the device's metric.
 pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, prefix_route: bool) {
-    let entry = IfaceAddr { addr, prefix_len };
-    {
-        let mut g = IFACE_ADDRS.lock();
-        if let Some(ia) = g.iter_mut().find(|ia| ia.iface_name == iface_name) {
-            if !ia.addrs.contains(&entry) {
-                ia.addrs.push(entry);
-            }
-        } else {
+    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    let address = IfaceAddr { addr, prefix_len };
+    let mut g = IFACE_ADDRS.lock();
+    let idx = g
+        .iter()
+        .position(|ia| ia.iface_name == iface_name)
+        .unwrap_or_else(|| {
             g.push(IfaceAddrs {
                 iface_name: String::from(iface_name),
-                addrs: alloc::vec![entry],
+                addrs: Vec::new(),
             });
-        }
+            g.len() - 1
+        });
+    let ia = &mut g[idx];
+    let old = ia.prefix_source(address);
+    if let Some(b) = ia.addrs.iter_mut().find(|b| b.address == address) {
+        b.prefix_route = prefix_route;
+    } else {
+        ia.addrs.push(Binding {
+            address,
+            prefix_route,
+        });
     }
-    // Auto-install the connected route for the subnet.
-    if prefix_route {
-        crate::route::install_connected_route(iface_name, addr, prefix_len);
-    }
+    crate::route::update_connected_route(ns, iface_name, address, old, ia.prefix_source(address));
 }
 
-/// Remove an IPv4 address from the named interface. No-op if not found.
-/// The corresponding connected route is also deleted.
+/// Remove an address, promoting the first remaining address in its prefix
+/// if the primary was removed. Removing a secondary preserves the route.
 pub fn iface_del_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
-    let entry = IfaceAddr { addr, prefix_len };
+    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
     if let Some(ia) = g.iter_mut().find(|ia| ia.iface_name == iface_name) {
-        ia.addrs.retain(|a| a != &entry);
+        let old = ia.prefix_source(address);
+        ia.addrs.retain(|b| b.address != address);
+        crate::route::update_connected_route(
+            ns,
+            iface_name,
+            address,
+            old,
+            ia.prefix_source(address),
+        );
     }
-    drop(g);
-    crate::route::remove_connected_route(iface_name, addr, prefix_len);
 }
 
 /// Return a snapshot of all IPv4 addresses on the named interface.
@@ -131,7 +159,7 @@ pub fn iface_addrs(iface_name: &str) -> Vec<IfaceAddr> {
     let g = IFACE_ADDRS.lock();
     g.iter()
         .find(|ia| ia.iface_name == iface_name)
-        .map(|ia| ia.addrs.clone())
+        .map(|ia| ia.addrs.iter().map(|b| b.address).collect())
         .unwrap_or_default()
 }
 
@@ -140,7 +168,7 @@ pub fn iface_primary_addr(iface_name: &str) -> Option<IfaceAddr> {
     let g = IFACE_ADDRS.lock();
     g.iter()
         .find(|ia| ia.iface_name == iface_name)
-        .and_then(|ia| ia.addrs.first().copied())
+        .and_then(|ia| ia.addrs.first().map(|b| b.address))
 }
 
 /// Test helper: flush all per-interface address state.

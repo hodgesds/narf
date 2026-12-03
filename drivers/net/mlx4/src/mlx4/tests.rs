@@ -249,6 +249,7 @@ fn smoke_mlx4_mpt_layout() -> TestResult {
         physical: true,
     });
     let flags = wire::get_be32(&m, 0x00);
+    check!(flags >> 28 == 0xf, "physical MPT must start software-owned");
     check!(flags & mr::MLX4_MPT_FLAG_MIO != 0, "MIO not set");
     check!(flags & mr::MLX4_MPT_FLAG_REGION != 0, "REGION not set");
     check!(
@@ -332,6 +333,64 @@ fn smoke_mlx4_cqe_ownership() -> TestResult {
     TestResult::Pass
 }
 
+fn smoke_mlx4_cqe_error_syndromes() -> TestResult {
+    let mut raw = [0u8; cq::CQE_SIZE];
+    // Linux include/linux/mlx4/cq.h, struct mlx4_err_cqe. These bytes
+    // instead represent a checksum in a successful receive completion.
+    raw[26..28].copy_from_slice(&[0xac, 0x05]);
+    let mut port = super::NicCachedState::default();
+    for (owner_opcode, is_send) in [(0x1e, false), (0xde, true)] {
+        raw[31] = owner_opcode;
+        let cqe = cq::decode_cqe(&raw);
+        check!(
+            cqe.is_send == is_send && cqe.opcode == 0x1e,
+            "wrong CQE direction or opcode"
+        );
+        check!(
+            cqe.error()
+                == Some(cq::CqeError {
+                    vendor_syndrome: 0xac,
+                    syndrome: 0x05
+                }),
+            "wrong CQE error layout"
+        );
+        let flush = cqe.error().unwrap();
+        check!(
+            port.count_cqe_error(is_send, flush) == (1, true),
+            "first flush"
+        );
+        check!(
+            port.count_cqe_error(is_send, flush) == (2, true),
+            "second flush"
+        );
+        let fault = cq::CqeError {
+            syndrome: 4,
+            vendor_syndrome: 0x42,
+        };
+        check!(
+            port.count_cqe_error(is_send, fault) == (3, true),
+            "first non-flush syndrome suppressed"
+        );
+        port.count_cqe_error(is_send, flush);
+        check!(
+            port.count_cqe_error(is_send, fault) == (5, false),
+            "repeated non-flush syndrome bypassed rate limiting"
+        );
+    }
+    check!(
+        port.rx_cqe_errors == 5 && port.tx_cqe_errors == 5,
+        "error totals crossed directions"
+    );
+    for normal in [0, 0x40 | 0x0a, 0x80] {
+        raw[31] = normal;
+        check!(
+            cq::decode_cqe(&raw).error().is_none(),
+            "normal CQE counted as error"
+        );
+    }
+    TestResult::Pass
+}
+
 // ── QP context ──────────────────────────────────────────────────────
 
 fn smoke_mlx4_qp_context() -> TestResult {
@@ -351,7 +410,10 @@ fn smoke_mlx4_qp_context() -> TestResult {
     });
     check!(qp::decode_service_type(&c) == 7, "service type not MLX(7)");
     check!(c[0x08] == 0xff, "mtu_msgmax not 0xff");
-    check!(c[0x25] == 0x83, "sched_queue port-1 wrong");
+    check!(c.len() == 248, "Linux QP context size");
+    check!(c[0x38] == 0x83, "sched_queue port-1 wrong");
+    check!(wire::get_be64(&c, 0xa0) == 8, "RQ doorbell field");
+    check!(wire::get_be32(&c, 0xcc) == 0x10000, "QP MTT field");
     // RST→INIT stamps the Init state nibble in flags[31:28].
     let mb = qp::build_modify_mailbox(&c, qp::QpTransition::RstToInit, 0);
     check!(mb.len() == 8 + qp::QP_CONTEXT_LEN, "modify mailbox length");
@@ -414,6 +476,7 @@ fn smoke_mlx4_tx_wqe_tcp_udp_csum() -> TestResult {
     // and point its data segment at the staging buffer.
     let w = wqe::build_tx_wqe(true, true, 0xdead_beef_0000, 0x1234, 1514);
     let flags = wqe::wqe_srcrb_flags(&w);
+    check!(flags & (1 << 1) != 0, "Ethernet ICRC inhibition missing");
     check!(flags & wqe::CTRL_IP_CSUM != 0, "IP csum not requested");
     check!(
         flags & wqe::CTRL_TCP_UDP_CSUM != 0,
@@ -509,15 +572,13 @@ fn smoke_mlx4_rx_wqe() -> TestResult {
 }
 
 fn smoke_mlx4_tx_slot_pool() -> TestResult {
-    // Claim / record / release recycles exactly the WQE's slot.
-    let mut p = super::TxSlotPool::new();
-    let s0 = p.claim().expect("slot 0");
-    p.record(0, s0);
-    let s1 = p.claim().expect("slot 1");
-    p.record(1, s1);
-    check!(s0 != s1, "distinct slots");
-    check!(p.release(0) == Some(s0), "release returns recorded slot");
-    check!(p.claim() == Some(s0), "freed slot reclaimed");
+    let mut p = super::TxSlotPool::new(64);
+    check!(p.claim(0, 42) == Some(0), "first staging slot");
+    check!(p.claim(1, 1500) == Some(1), "distinct staging slot");
+    check!(p.claim(64, 1500).is_none(), "live slot cannot be reused");
+    check!(p.release(0) == Some(42), "retire the submitted length");
+    check!(p.release(0).is_none(), "duplicate CQE returns no credit");
+    check!(p.claim(64, 1500) == Some(0), "freed slot reclaimed on wrap");
     TestResult::Pass
 }
 
@@ -557,6 +618,7 @@ kernel_test_in!("drivers/net/mlx4", smoke_mlx4_eq_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_eqe_decode);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cq_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cqe_ownership);
+kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cqe_error_syndromes);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_qp_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_set_port_general);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_mac_table_and_roundtrip);

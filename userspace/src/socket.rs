@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
+mod inet_raw;
 pub(crate) mod packet;
 pub(crate) mod proc_sockets;
 mod sockopt;
@@ -1346,7 +1347,7 @@ pub struct SockOptions {
     /// Synthetic uevent delivery is already kernel-source/group restricted;
     /// retaining the image preserves attachment lifetime and rejects malformed
     /// programs instead of silently accepting arbitrary data.
-    pub classic_filter: Option<Vec<u8>>,
+    pub classic_filter: Option<Arc<narf_net::cbpf::Program>>,
     /// The `BPF_PROG_TYPE_SOCKET_FILTER` program `SO_ATTACH_BPF` attached.
     /// `sk->sk_filter` is one slot: attaching either kind replaces the other.
     pub bpf_filter: Option<Arc<narf_bpf::prog::BpfProg>>,
@@ -1390,6 +1391,16 @@ pub struct SockOptions {
     pub ip_freebind: bool,
     /// Options owned by `socket/sockopt.rs`.
     pub ext: SockOptExt,
+}
+
+impl SockOptions {
+    fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
+        use narf_net::raw_sock::SkFilter;
+        match self.bpf_filter.as_ref() {
+            Some(prog) => Some(SkFilter::Ebpf(prog.clone())),
+            None => self.classic_filter.clone().map(SkFilter::Classic),
+        }
+    }
 }
 
 impl Default for SockOptions {
@@ -1446,146 +1457,6 @@ impl Default for SockOptions {
             ext: SockOptExt::default(),
         }
     }
-}
-
-/// Validate the structural rules Linux's classic socket-filter verifier
-/// applies before attaching a `sock_fprog`. Instructions use the fixed
-/// 8-byte `struct sock_filter` UAPI shape.
-fn classic_filter_is_valid(program: &[u8]) -> bool {
-    const INSNS_MAX: usize = 4096;
-    const MEMWORDS: u32 = 16;
-    const SKF_AD_OFF: u32 = 0xffff_f000;
-    if program.is_empty() || program.len() % 8 != 0 {
-        return false;
-    }
-    let count = program.len() / 8;
-    if count > INSNS_MAX {
-        return false;
-    }
-    // Linux's `check_load_and_stores`: each target accumulates the scratch
-    // slots initialized on every path that can reach it.
-    let mut masks = alloc::vec![u16::MAX; count];
-    let mut mem_valid = 0u16;
-    for (pc, insn) in program.chunks_exact(8).enumerate() {
-        mem_valid &= masks[pc];
-        let code = u16::from_ne_bytes([insn[0], insn[1]]);
-        let jt = usize::from(insn[2]);
-        let jf = usize::from(insn[3]);
-        let k = u32::from_ne_bytes(insn[4..8].try_into().unwrap_or([0; 4]));
-        // Exact port of `chk_code_allowed`: unused size/mode/source bits are
-        // not accepted merely because the instruction class is recognized.
-        let allowed = matches!(
-            code,
-            // ALU K/X, plus NEG.
-            0x04 | 0x0c
-                | 0x14
-                | 0x1c
-                | 0x24
-                | 0x2c
-                | 0x34
-                | 0x3c
-                | 0x44
-                | 0x4c
-                | 0x54
-                | 0x5c
-                | 0x64
-                | 0x6c
-                | 0x74
-                | 0x7c
-                | 0x84
-                | 0x94
-                | 0x9c
-                | 0xa4
-                | 0xac
-                // LD/LDX.
-                | 0x20
-                | 0x28
-                | 0x30
-                | 0x80
-                | 0x40
-                | 0x48
-                | 0x50
-                | 0x00
-                | 0x60
-                | 0x81
-                | 0xb1
-                | 0x01
-                | 0x61
-                // ST/STX, RET, MISC.
-                | 0x02
-                | 0x03
-                | 0x06
-                | 0x16
-                | 0x07
-                | 0x87
-                // JMP K/X and JA.
-                | 0x05
-                | 0x15
-                | 0x1d
-                | 0x25
-                | 0x2d
-                | 0x35
-                | 0x3d
-                | 0x45
-                | 0x4d
-        );
-        if !allowed {
-            return false;
-        }
-
-        match code {
-            // Immediate division/modulo by zero and oversized immediate
-            // shifts are rejected by `bpf_check_classic`.
-            0x34 | 0x94 if k == 0 => return false,
-            0x64 | 0x74 if k >= 32 => return false,
-            // Scratch loads/stores stay within M[0..16); a load must be
-            // initialized on every control-flow path that reaches it.
-            0x60 | 0x61 if k >= MEMWORDS => return false,
-            0x60 | 0x61 if mem_valid & (1u16 << k) == 0 => return false,
-            0x02 | 0x03 if k >= MEMWORDS => return false,
-            0x02 | 0x03 => mem_valid |= 1u16 << k,
-            // BPF_JA.
-            0x05 => {
-                let Some(target) = pc
-                    .checked_add(1)
-                    .and_then(|next| next.checked_add(k as usize))
-                else {
-                    return false;
-                };
-                if target >= count {
-                    return false;
-                }
-                masks[target] &= mem_valid;
-                mem_valid = u16::MAX;
-            }
-            // Conditional jumps.
-            0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0x45 | 0x4d => {
-                let next = pc + 1;
-                let (Some(true_target), Some(false_target)) =
-                    (next.checked_add(jt), next.checked_add(jf))
-                else {
-                    return false;
-                };
-                if true_target >= count || false_target >= count {
-                    return false;
-                }
-                masks[true_target] &= mem_valid;
-                masks[false_target] &= mem_valid;
-                mem_valid = u16::MAX;
-            }
-            // Linux recognizes only the enumerated negative ancillary-data
-            // offsets for absolute packet loads.
-            0x20 | 0x28 | 0x30 if k >= SKF_AD_OFF => {
-                let ancillary = k.wrapping_sub(SKF_AD_OFF);
-                if ancillary > 60 || ancillary % 4 != 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    let last = &program[program.len() - 8..];
-    matches!(u16::from_ne_bytes([last[0], last[1]]), 0x06 | 0x16)
 }
 
 enum SocketState {
@@ -1726,15 +1597,14 @@ enum SocketState {
         peer_addr: [u8; 16],
         peer_port: u16,
     },
-    /// AF_INET SOCK_RAW. `protocol` is the IP protocol number
-    /// (IPPROTO_ICMP, IPPROTO_RAW, etc.). ICMP echo flows route
-    /// through the local inbox; the kernel raw IP path lands when
-    /// `narf_net::raw_sock` wires through `iface::install_rx_handler`.
+    /// AF_INET raw sockets queue full IPv4 datagrams received by local IP input.
     InetRaw {
         protocol: u32,
         local_addr: u32,
         peer: Option<(u32, u16)>,
         inbox: VecDeque<DgramPacket>,
+        rx_bytes: usize,
+        icmp_filter: u32,
     },
     /// AF_INET6 SOCK_RAW. `protocol` is the IPv6 next-header / protocol number
     /// (e.g. IPPROTO_ICMPV6 = 58).
@@ -2084,6 +1954,18 @@ impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
     fn update_ipv4_listener_device(&self) {
+        if self.domain != AF_INET || self.kind != SOCK_STREAM {
+            return;
+        }
+        {
+            let mut binds = INET_TCP_BINDS.lock();
+            if let Some(bind) = binds
+                .iter_mut()
+                .find(|b| core::ptr::eq(b.owner.as_ptr(), self))
+            {
+                bind.oif = self.options.lock().bindtodevice_index;
+            }
+        }
         if let SocketState::InetListener {
             listen_id: Some(id),
             ..
@@ -2185,7 +2067,12 @@ impl SocketFile {
             protocol
         };
         let state = if domain == AF_INET && kind == SOCK_RAW {
+            if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
+                transport.install_rx_hook(inet_raw::deliver);
+            }
             SocketState::InetRaw {
+                rx_bytes: 0,
+                icmp_filter: 0,
                 protocol,
                 local_addr: 0,
                 peer: None,
@@ -3921,17 +3808,7 @@ impl SocketFile {
             }
             // Only unpublish the entry if it is THIS socket: a merely-bound
             // (never listening) socket must not evict another's listener.
-            Reg::Inet(a, p) => {
-                if let Some(map) = INET_LISTENERS.lock().as_mut() {
-                    let key = (self.net_ns_id(), a, p);
-                    if map
-                        .get(&key)
-                        .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self))
-                    {
-                        map.remove(&key);
-                    }
-                }
-            }
+            Reg::Inet(a, p) => self.remove_inet_listener(a, p),
             Reg::Inet6(a, p) => {
                 if let Some(map) = INET6_LISTENERS.lock().as_mut() {
                     let key = (self.net_ns_id(), a, p);
@@ -4878,7 +4755,8 @@ impl FileOps for SocketFile {
             }
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
-            | SocketState::Inet6Dgram { .. } => D::Dgram,
+            | SocketState::Inet6Dgram { .. }
+            | SocketState::InetRaw { .. } => D::Dgram,
             SocketState::UnixListener { .. }
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => D::Listener,
@@ -5020,7 +4898,8 @@ impl SocketFile {
             // receive path (`enqueue6`, `deliver_wire`) sets and notifies.
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
-            | SocketState::Inet6Dgram { .. } => Arm::Dgram,
+            | SocketState::Inet6Dgram { .. }
+            | SocketState::InetRaw { .. } => Arm::Dgram,
             SocketState::UnixListener { .. }
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => Arm::Listener,
@@ -8237,15 +8116,15 @@ impl SocketFile {
             if unsafe { crate::handlers::copy_from_user(&mut program, filter_ptr) }.is_err() {
                 return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
             }
-            if !classic_filter_is_valid(&program) {
+            let Some(program) = narf_net::cbpf::Program::from_bytes(&program) else {
                 return SocketOpResult::Err(SockError::InvalidArg);
-            }
+            };
             // `__sk_attach_prog`: a locked filter cannot be replaced.
             let mut o = self.options.lock();
             if o.ext.filter_locked {
                 return SocketOpResult::Err(SockError::PermDenied);
             }
-            o.classic_filter = Some(program);
+            o.classic_filter = Some(Arc::new(program));
             o.bpf_filter = None;
             return SocketOpResult::Ok(0);
         }
@@ -9221,6 +9100,9 @@ impl SocketFile {
                 }
                 match sent {
                     Ok(()) => SocketOpResult::Ok(buf.len() as u64),
+                    Err(narf_net::icmp_sock::IcmpError2::InvalidHeader) => {
+                        SocketOpResult::Err(SockError::InvalidArg)
+                    }
                     Err(narf_net::icmp_sock::IcmpError2::MsgTooLong)
                     | Err(narf_net::icmp_sock::IcmpError2::BufferTooSmall) => {
                         SocketOpResult::Err(SockError::MsgSize)
@@ -9330,11 +9212,6 @@ impl SocketFile {
         }
     }
 
-    /// AF_INET SOCK_RAW dispatcher. Stage-1: bind/connect records
-    /// the local/remote; send for IPPROTO_ICMP loops bytes back
-    /// into the local inbox so a paired `recvfrom` returns them.
-    /// The kernel raw IP path lands when `narf_net::raw_sock`
-    /// wires into the iface RX dispatcher.
     fn dispatch_inet_raw(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => {
@@ -9415,8 +9292,13 @@ impl SocketFile {
                     None => None,
                 };
                 let state = self.state.lock();
-                let (protocol, dest) = match &*state {
-                    SocketState::InetRaw { protocol, peer, .. } => {
+                let (protocol, dest, src, connected) = match &*state {
+                    SocketState::InetRaw {
+                        protocol,
+                        peer,
+                        local_addr,
+                        ..
+                    } => {
                         let dest = if let Some(d) = explicit {
                             d
                         } else if let Some(d) = peer {
@@ -9424,7 +9306,7 @@ impl SocketFile {
                         } else {
                             return SocketOpResult::Err(SockError::DestAddrReq);
                         };
-                        (*protocol, dest)
+                        (*protocol, dest, *local_addr, peer.is_some())
                     }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
@@ -9432,8 +9314,8 @@ impl SocketFile {
                 if dest.0 == 0xFFFF_FFFF && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
-                if protocol == IPPROTO_ICMP {
-                    return self.deliver_icmp_loopback(buf, dest);
+                if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
+                    return self.send_raw_ipv4(transport, buf, dest.0, src, connected);
                 }
                 SocketOpResult::Ok(buf.len() as u64)
             }
@@ -9442,20 +9324,42 @@ impl SocketFile {
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
-                let mut state = self.state.lock();
-                if let SocketState::InetRaw { inbox, .. } = &mut *state {
-                    if let Some(pkt) = inbox.pop_front() {
-                        let n = core::cmp::min(buf.len(), pkt.payload.len());
-                        buf[..n].copy_from_slice(&pkt.payload[..n]);
-                        let peer = make_sockaddr_in(pkt.peer_addr, pkt.peer_port);
-                        return SocketOpResult::Received {
-                            n,
-                            peer: Some(peer),
-                        };
-                    }
-                    return SocketOpResult::Err(SockError::WouldBlock);
+                if flags & MSG_ERRQUEUE != 0 {
+                    return self.inet_recv_error(buf);
                 }
-                SocketOpResult::Err(SockError::NotConnected)
+                let mut state = self.state.lock();
+                let SocketState::InetRaw {
+                    inbox, rx_bytes, ..
+                } = &mut *state
+                else {
+                    return SocketOpResult::Err(SockError::NotConnected);
+                };
+                let Some(pkt) = inbox.front() else {
+                    return SocketOpResult::Err(SockError::WouldBlock);
+                };
+                let full_len = pkt.payload.len();
+                let copied = buf.len().min(full_len);
+                buf[..copied].copy_from_slice(&pkt.payload[..copied]);
+                let peer = Some(make_sockaddr_in(pkt.peer_addr, 0));
+                let rx = pkt.inet4_rx;
+                if flags & MSG_PEEK == 0 {
+                    inbox.pop_front();
+                    *rx_bytes -= full_len + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+                    if inbox.is_empty() {
+                        self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+                    }
+                }
+                drop(state);
+                self.stash_inet4_recv_ancillary(rx);
+                if copied < full_len {
+                    SocketOpResult::ReceivedTruncated {
+                        copied,
+                        full_len,
+                        peer,
+                    }
+                } else {
+                    SocketOpResult::Received { n: copied, peer }
+                }
             }
             // `inet_shutdown`: bad `how` → EINVAL; unconnected (TCP_CLOSE) →
             // ENOTCONN; connected → 0.
@@ -9470,23 +9374,6 @@ impl SocketFile {
             }
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
-    }
-
-    fn deliver_icmp_loopback(&self, buf: &[u8], dest: (u32, u16)) -> SocketOpResult {
-        let mut state = self.state.lock();
-        if let SocketState::InetRaw { inbox, .. } = &mut *state {
-            inbox.push_back(DgramPacket {
-                peer_unix: None,
-                sender_cred: None,
-                peer_addr: dest.0,
-                peer_port: dest.1,
-                payload: buf.to_vec(),
-                fds: Vec::new(),
-                inet4_rx: None,
-            });
-            return SocketOpResult::Ok(buf.len() as u64);
-        }
-        SocketOpResult::Err(SockError::InvalidArg)
     }
 
     /// AF_INET6 SOCK_RAW dispatcher.
@@ -10387,10 +10274,14 @@ impl SocketFile {
                             }
                         }
                         let key = (self.net_ns_id(), addr, port);
-                        drop(state);
                         let mut listeners = INET_LISTENERS.lock();
-                        let map = listeners.get_or_insert_with(BTreeMap::new);
-                        map.insert(key, self.clone());
+                        let group = listeners
+                            .get_or_insert_with(BTreeMap::new)
+                            .entry(key)
+                            .or_default();
+                        if !group.iter().any(|listener| Arc::ptr_eq(listener, self)) {
+                            group.push(self.clone());
+                        }
                         SocketOpResult::Ok(0)
                     }
                     // `__inet_listen_sk`: any state but CLOSE/LISTEN → EINVAL.
@@ -10535,12 +10426,25 @@ impl SocketFile {
                     let is_local =
                         ip == 0 || narf_net::iface::is_local_addr_in(ns, ip.to_be_bytes());
                     if is_local {
+                        let dev = self.options.lock().bindtodevice_index;
+                        let local_dev = if dev == 0 {
+                            narf_net::iface::LOOPBACK_IFINDEX
+                        } else {
+                            dev
+                        };
                         let listeners = INET_LISTENERS.lock();
-                        let m = listeners.as_ref();
-                        m.and_then(|m| {
-                            m.get(&(ns, ip, port))
-                                .or_else(|| m.get(&(ns, 0, port)))
-                                .cloned()
+                        listeners.as_ref().and_then(|map| {
+                            [ip, 0].into_iter().find_map(|addr| {
+                                map.get(&(ns, addr, port))?
+                                    .iter()
+                                    .filter_map(|listener| {
+                                        let bound = listener.options.lock().bindtodevice_index;
+                                        (bound == 0 || bound == local_dev)
+                                            .then_some((bound != 0, listener))
+                                    })
+                                    .max_by_key(|(specific, _)| *specific)
+                                    .map(|(_, listener)| listener.clone())
+                            })
                         })
                     } else {
                         None
@@ -10955,12 +10859,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                let key = (self.net_ns_id(), *addr, *port);
-                if let Some(map) = INET_LISTENERS.lock().as_mut() {
-                    if map.get(&key).is_some_and(|l| Arc::ptr_eq(l, self)) {
-                        map.remove(&key);
-                    }
-                }
+                self.remove_inet_listener(*addr, *port);
             }
             SocketState::Inet6Listener {
                 addr,
@@ -10987,6 +10886,20 @@ impl SocketFile {
         }
     }
 
+    fn remove_inet_listener(&self, addr: u32, port: u16) {
+        let mut listeners = INET_LISTENERS.lock();
+        let Some(map) = listeners.as_mut() else {
+            return;
+        };
+        let key = (self.net_ns_id(), addr, port);
+        if let Some(group) = map.get_mut(&key) {
+            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
+            if group.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
     /// The address-dependent part of `__inet_bind` / `raw_bind` that
     /// precedes the socket-state check: EADDRNOTAVAIL for an address no local
     /// interface owns (unless IP_FREEBIND / IP_TRANSPARENT), then — when
@@ -11008,17 +10921,17 @@ impl SocketFile {
 
     /// Reserve `(ip, port)` for this TCP socket — `inet_csk_get_port`.
     /// Port 0 picks an ephemeral port. Two bindings conflict when they share
-    /// a port and their addresses are equal or either is INADDR_ANY, unless
+    /// a port, their devices overlap, and their addresses are equal or either is INADDR_ANY, unless
     /// both set SO_REUSEPORT, or both set SO_REUSEADDR and the existing one
     /// is not listening (`inet_bind_conflict`).
     fn inet_tcp_claim_port(self: &Arc<Self>, ip: u32, port: u16) -> Result<u16, SockError> {
         let ns = self.net_ns_id();
-        let (reuseaddr, reuseport) = {
-            let o = self.options.lock();
-            (o.reuseaddr, o.reuseport)
-        };
         let listeners = INET_LISTENERS.lock();
         let mut binds = INET_TCP_BINDS.lock();
+        let (oif, reuseaddr, reuseport) = {
+            let o = self.options.lock();
+            (o.bindtodevice_index, o.reuseaddr, o.reuseport)
+        };
         // A socket whose last reference is gone but whose `Drop` has not
         // reached `inet_tcp_release_port` yet: its ephemeral port goes back
         // to the pool here, or pruning the record would leak the number.
@@ -11040,12 +10953,13 @@ impl SocketFile {
                 if b.ns != ns || b.port != port || !(b.ip == ip || b.ip == 0 || ip == 0) {
                     return false;
                 }
-                if Weak::as_ptr(&b.owner) == me {
+                if Weak::as_ptr(&b.owner) == me || (b.oif != 0 && oif != 0 && b.oif != oif) {
                     return false;
                 }
                 let listening = listeners.as_ref().is_some_and(|m| {
-                    m.get(&(b.ns, b.ip, b.port))
-                        .is_some_and(|l| Arc::as_ptr(l) == Weak::as_ptr(&b.owner))
+                    m.get(&(b.ns, b.ip, b.port)).is_some_and(|group| {
+                        group.iter().any(|l| Arc::as_ptr(l) == b.owner.as_ptr())
+                    })
                 });
                 let shared = (reuseport && b.reuseport) || (reuseaddr && b.reuseaddr && !listening);
                 !shared
@@ -11082,6 +10996,7 @@ impl SocketFile {
         };
         binds.push(InetTcpBind {
             owner: Arc::downgrade(self),
+            oif,
             ns,
             ip,
             port,
@@ -12514,7 +12429,7 @@ impl Drop for SocketFile {
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);
         if proc_sockets::tracked(self.domain, self.kind) {
-            proc_sockets::forget(self.domain, self.inode.ino);
+            proc_sockets::forget(self);
         }
         let native = self.native_source.lock().retire();
         native.notify();
@@ -13413,7 +13328,7 @@ impl RingBuf {
 /// network namespaces can both bind the same (addr, port); the host
 /// default netns is id 0. Loopback delivery looks up with the sender's
 /// own ns id, so in-process datagrams never cross a netns boundary.
-type Inet4Map = BTreeMap<(u64, u32, u16), Arc<SocketFile>>;
+type Inet4Map = BTreeMap<(u64, u32, u16), Vec<Arc<SocketFile>>>;
 /// Registry map keyed by AF_INET6 (ipv6, port).
 type Inet6Map = BTreeMap<(u64, [u8; 16], u16), Arc<SocketFile>>;
 
@@ -13619,9 +13534,8 @@ fn unbind_path_key(key: &UnixPathKey) -> bool {
     removed
 }
 
-/// AF_INET listener registry keyed by (ip, port). Loopback only
-/// today; non-loopback addrs are accepted at bind() but no
-/// connect path serves them until the NIC TX side wires in.
+/// Listeners for local IPv4 connects, grouped by namespace, address and port.
+/// Different device bindings can listen on the same wildcard endpoint.
 static INET_LISTENERS: IrqSafeSpinLock<Option<Inet4Map>> = IrqSafeSpinLock::new(None);
 
 /// Test-only staging seam for the #1995 ghost-connect window
@@ -13646,6 +13560,7 @@ const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 /// `unregister` simply stops conflicting.
 struct InetTcpBind {
     owner: Weak<SocketFile>,
+    oif: u32,
     ns: u64,
     ip: u32,
     port: u16,

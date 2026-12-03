@@ -633,6 +633,11 @@ fn raphael_sdma_layout_takes_only_raphaels_blocks() -> TestResult {
     if layout.gc != 0x1260 * 4 || layout.nbio != 0xd20 * 4 || layout.hdp.is_some() {
         return TestResult::Fail("Raphael SDMA banks");
     }
+    let mut desktop = crate::amdgpu_cp_navi22::tests::raphael_cp_gpu();
+    crate::amdgpu_cp_navi22::tests::use_raphael_desktop_ips(&mut desktop);
+    if Layout::resolve_raphael(&desktop).map(|l| l.hdp) != Ok(None) {
+        return TestResult::Fail("native Raphael SDMA requested a per-transfer HDP invalidate");
+    }
     let mut navi22_sdma = crate::amdgpu_cp_navi22::tests::raphael_cp_gpu();
     for b in navi22_sdma
         .ip_blocks

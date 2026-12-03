@@ -2716,6 +2716,59 @@ impl AmdGpu {
         }
     }
 
+    /// Build KMS from the same modern ATOM paths used for native DCN routing.
+    /// The inventory has already resolved the board's transmitter and HPD
+    /// wiring; do not reinterpret table 5 (firmwareinfo) as connector paths.
+    pub(crate) fn kms_from_display_paths(
+        paths: &[crate::amdgpu_dcn_inventory::Path],
+    ) -> (
+        crate::amdgpu_modeset::KmsState,
+        crate::amdgpu_hpd::HpdMachine,
+    ) {
+        use crate::amdgpu_atom_displayobj::{ConnectorKind, DisplayPath};
+        use crate::amdgpu_dcn_inventory::Connector;
+        let mut kms = crate::amdgpu_modeset::KmsState::new(4);
+        let mut hpd = crate::amdgpu_hpd::HpdMachine::new();
+        for path in paths {
+            let connector_kind = match path.connector {
+                Connector::DisplayPort => ConnectorKind::Dp,
+                Connector::EmbeddedDisplayPort => ConnectorKind::Edp,
+                Connector::HdmiTypeA => ConnectorKind::HdmiA,
+                Connector::Other(_) => continue,
+            };
+            let connector_idx = kms.connectors.len();
+            kms.ingest_atom_paths(core::iter::once(DisplayPath {
+                device_tag: path.device_tag,
+                connector_kind,
+                connector_index: path.connector_instance,
+                gpu_object_id: 0,
+            }));
+            if connector_idx >= 32 {
+                continue;
+            }
+            let Some(kind) = Self::encoder_kind_for_connector(connector_kind) else {
+                continue;
+            };
+            let encoder_idx = match kms
+                .encoders
+                .iter()
+                .position(|encoder| encoder.instance == path.transmitter)
+            {
+                Some(idx) => {
+                    kms.encoders[idx].possible_connectors |= 1 << connector_idx;
+                    idx
+                }
+                None => {
+                    kms.push_encoder(kind, path.transmitter, 1 << connector_idx);
+                    kms.encoders.len() - 1
+                }
+            };
+            let _ = kms.bind_encoder(connector_idx as u8, encoder_idx as u8);
+        }
+        Self::bind_hpd_from_inventory(&kms, &mut hpd, paths);
+        (kms, hpd)
+    }
+
     /// Probe-time KMS ownership (#1712). Builds the topology from
     /// the captured VBIOS, binds HPD sources from the inventory's
     /// per-path selectors when that parse succeeds, and publishes
@@ -2731,16 +2784,16 @@ impl AmdGpu {
             );
             return;
         };
-        let (kms, mut hpd) = Self::kms_from_vbios(vbios.bytes(), self.chip.family);
-        match crate::amdgpu_dcn_inventory::display_paths(self, vbios.bytes()) {
-            Ok(paths) => Self::bind_hpd_from_inventory(&kms, &mut hpd, &paths),
+        let (kms, hpd) = match crate::amdgpu_dcn_inventory::display_paths(self, vbios.bytes()) {
+            Ok(paths) => Self::kms_from_display_paths(&paths),
             Err(_) => {
                 let _ = writeln!(
                     narf_console::Writer,
                     "amdgpu: inventory HPD parse failed; hotplug sources stay unbound",
                 );
+                Self::kms_from_vbios(vbios.bytes(), self.chip.family)
             }
-        }
+        };
         let n_connectors = kms.connectors.len();
         let n_encoders = kms.encoders.len();
         if n_connectors == 0 {

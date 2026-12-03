@@ -363,40 +363,219 @@ kernel_test_in!(
     smoke_socket_unix_stream_msg_peek_preserves_data
 );
 
-/// AF_INET SOCK_RAW with IPPROTO_ICMP: send + recv round-trip.
+/// Linux raw_local_deliver fans out the local request and kernel Echo Reply,
+/// including their IPv4 headers and the caller-selected echo identifier.
 fn smoke_socket_inet_raw_icmp_loopback() -> TestResult {
-    let sock = crate::socket::SocketFile::with_protocol(
-        crate::socket::AF_INET,
-        crate::socket::SOCK_RAW,
-        crate::socket::IPPROTO_ICMP,
-    );
-    let dest = build_sockaddr_in(0x7F00_0001, 0);
-    let payload = b"\x08\x00\x00\x00ping";
-    let r = sock.dispatch_op(crate::socket::SocketOp::Send {
-        buf: payload,
-        flags: 0,
-        addr: Some(dest),
-    });
-    if !matches!(r, crate::socket::SocketOpResult::Ok(_)) {
-        return TestResult::Fail("icmp send failed");
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_INET, IPPROTO_ICMP, MSG_PEEK, SOCK_RAW,
+    };
+    use narf_net::pkt::{ip_checksum, parse_ipv4, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST};
+
+    narf_net::iface::register_loopback_iface();
+    let sender = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    let listener = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    let mut request = *b"\x08\0\0\0\xa1\xb2\0\x07ping";
+    let sum = ip_checksum(&request);
+    request[2..4].copy_from_slice(&sum.to_be_bytes());
+    let dest = build_sockaddr_in(0x7f00_0001, 0);
+    if !matches!(sender.dispatch_op(SocketOp::Send { buf: &request, flags: 0, addr: Some(dest) }),
+        SocketOpResult::Ok(n) if n == request.len() as u64)
+    {
+        return TestResult::Fail("raw ICMP loopback send failed");
     }
-    let mut buf = [0u8; 64];
-    let r = sock.dispatch_op(crate::socket::SocketOp::Recv {
-        buf: &mut buf,
-        flags: 0,
-    });
-    match r {
-        crate::socket::SocketOpResult::Received { n, .. } => {
-            if &buf[..n] != payload {
-                TestResult::Fail("icmp recv payload mismatch")
-            } else {
-                TestResult::Pass
+    for socket in [sender, listener] {
+        let mut buf = [0; 64];
+        if !matches!(
+            socket.dispatch_op(SocketOp::Recv {
+                buf: &mut buf[..1],
+                flags: MSG_PEEK
+            }),
+            SocketOpResult::ReceivedTruncated {
+                copied: 1,
+                full_len: 32,
+                ..
+            }
+        ) {
+            return TestResult::Fail("raw ICMP peek did not report the IPv4 datagram length");
+        }
+        for expected in [ICMP_ECHO_REQUEST, ICMP_ECHO_REPLY] {
+            let SocketOpResult::Received {
+                n,
+                peer: Some(peer),
+            } = socket.dispatch_op(SocketOp::Recv {
+                buf: &mut buf,
+                flags: 0,
+            })
+            else {
+                return TestResult::Fail("raw ICMP listener missed request or reply");
+            };
+            let Some((ip, icmp)) = parse_ipv4(&buf[..n]) else {
+                return TestResult::Fail("raw receive omitted IPv4 header");
+            };
+            if ip.src_ip != [127, 0, 0, 1]
+                || ip.dst_ip != ip.src_ip
+                || ip.protocol != 1
+                || crate::socket::parse_sockaddr_in(&peer) != Some((0x7f00_0001, 0))
+                || ip_checksum(&buf[..20]) != 0
+                || icmp.len() != request.len()
+                || icmp[0] != expected
+                || icmp[4..] != request[4..]
+                || ip_checksum(icmp) != 0
+            {
+                return TestResult::Fail("raw ICMP header, echo identifier or checksum mismatch");
             }
         }
-        _ => TestResult::Fail("icmp recv did not return Received"),
     }
+    TestResult::Pass
 }
-kernel_test_in!("userspace", smoke_socket_inet_raw_icmp_loopback);
+kernel_test_in!("userspace/raw-icmp", smoke_socket_inet_raw_icmp_loopback);
+
+/// mtr supplies the entire UDP segment and sets the hop limit on its raw
+/// socket. A normal UDP listener also receives just the application payload.
+fn smoke_socket_inet_raw_udp_probe() -> TestResult {
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_INET, IPPROTO_ICMP, IPPROTO_IP, IPPROTO_UDP,
+        IP_TTL, SOCK_RAW,
+    };
+    use narf_filesystem::FileOps;
+    use narf_net::{pkt, pkt_tcp, udp_sock};
+
+    const LOCAL: [u8; 4] = [127, 0, 0, 1];
+    let raw = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_UDP);
+    let icmp = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    narf_net::iface::register_loopback_iface();
+    if !matches!(
+        raw.dispatch_op(SocketOp::SetSockOpt {
+            level: IPPROTO_IP,
+            name: IP_TTL,
+            value: &1u32.to_ne_bytes(),
+        }),
+        SocketOpResult::Ok(_)
+    ) {
+        return TestResult::Fail("raw UDP set TTL");
+    }
+    let Ok(listener) =
+        udp_sock::udp_bind(udp_sock::SocketAddrV4::new(LOCAL, 0), Default::default())
+    else {
+        return TestResult::Fail("UDP listener bind");
+    };
+    let mut probe = *b"\x00\x12\x00\x00\x00\x0c\x00\x00test";
+    probe[2..4].copy_from_slice(&listener.local.port.to_be_bytes());
+    let checksum = pkt_tcp::ipv4_pseudo_checksum_proto(LOCAL, LOCAL, pkt::IP_PROTO_UDP, &probe);
+    probe[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let sent = raw.dispatch_op(SocketOp::Send {
+        buf: &probe,
+        flags: 0,
+        addr: Some(build_sockaddr_in(u32::from_be_bytes(LOCAL), 0)),
+    });
+    let mut body = [0; 16];
+    let delivered = udp_sock::udp_recv(&listener, &mut body);
+    udp_sock::udp_close(&listener);
+    if !matches!(sent, SocketOpResult::Ok(12))
+        || !matches!(delivered, Ok((4, peer)) if peer.port == 18 && peer.ip == LOCAL)
+        || &body[..4] != b"test"
+    {
+        return TestResult::Fail("raw UDP probe missed UDP port or changed its header");
+    }
+    let mut datagram = [0; 32];
+    if !matches!(
+        raw.dispatch_op(SocketOp::Recv {
+            buf: &mut datagram,
+            flags: 0
+        }),
+        SocketOpResult::Received { n: 32, .. }
+    ) || datagram[8] != 1
+        || datagram[9] != pkt::IP_PROTO_UDP
+        || pkt::ip_checksum(&datagram[..20]) != 0
+        || datagram[20..] != probe
+        || icmp.poll_readiness() & narf_filesystem::POLL_IN != 0
+    {
+        return TestResult::Fail("raw UDP IPv4 header, transport bytes or protocol demux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/raw-udp", smoke_socket_inet_raw_udp_probe);
+
+/// SOL_RAW blocks the outgoing request; a locked classic filter reads the
+/// Ethernet type relative to the MAC header, then trims the IP Echo Reply.
+fn smoke_socket_inet_raw_icmp_input_filters() -> TestResult {
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_INET, IPPROTO_ICMP, SOCK_RAW, SOL_SOCKET,
+        SO_ATTACH_FILTER,
+    };
+    let _kernel_ptrs = crate::handlers::kernel_buffers_guard();
+    narf_net::iface::register_loopback_iface();
+    let sock = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    const SOL_RAW: u32 = 255;
+    const ICMP_FILTER: u32 = 1;
+    const SO_LOCK_FILTER: u32 = 44;
+    let set = |level, name, value: &[u8]| {
+        matches!(
+            sock.dispatch_op(SocketOp::SetSockOpt { level, name, value }),
+            SocketOpResult::Ok(_)
+        )
+    };
+    if !set(SOL_RAW, ICMP_FILTER, &(1u32 << 8).to_ne_bytes()) {
+        return TestResult::Fail("raw ICMP type filter attach");
+    }
+    let mut insns = [0u8; 32];
+    for (insn, (code, jf, k)) in insns.chunks_exact_mut(8).zip([
+        (0x28u16, 0, (narf_net::cbpf::SKF_LL_OFF + 12) as u32),
+        (0x15, 1, u32::from(narf_net::pkt::ETHERTYPE_IPV4)),
+        (0x06, 0, 24),
+        (0x06, 0, 0),
+    ]) {
+        insn[..2].copy_from_slice(&code.to_ne_bytes());
+        insn[3] = jf;
+        insn[4..8].copy_from_slice(&k.to_ne_bytes());
+    }
+    let mut program = [0u8; 16];
+    program[..2].copy_from_slice(&4u16.to_ne_bytes());
+    program[8..].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
+    if !set(SOL_SOCKET, SO_ATTACH_FILTER, &program)
+        || !set(SOL_SOCKET, SO_LOCK_FILTER, &1u32.to_ne_bytes())
+    {
+        return TestResult::Fail("raw classic filter attach/lock");
+    }
+    let mut request = [8, 0, 0, 0, 0x77, 0x55, 0, 1];
+    let checksum = narf_net::pkt::ip_checksum(&request);
+    request[2..4].copy_from_slice(&checksum.to_be_bytes());
+    if !matches!(
+        sock.dispatch_op(SocketOp::Send {
+            buf: &request,
+            flags: 0,
+            addr: Some(build_sockaddr_in(0x7f00_0001, 0))
+        }),
+        SocketOpResult::Ok(8)
+    ) {
+        return TestResult::Fail("filtered raw socket send failed");
+    }
+    let mut buf = [0; 32];
+    if !matches!(
+        sock.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0
+        }),
+        SocketOpResult::Received { n: 24, .. }
+    ) || buf[20] != 0
+    {
+        return TestResult::Fail("type filter or classic snap length mismatch");
+    }
+    if !matches!(
+        sock.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0
+        }),
+        SocketOpResult::Err(crate::socket::SockError::WouldBlock)
+    ) {
+        return TestResult::Fail("blocked raw request reached receiver");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/raw-icmp",
+    smoke_socket_inet_raw_icmp_input_filters
+);
 
 // ── AF_INET ICMP echo sockets ──────────────────────────────────────────────
 
@@ -407,6 +586,103 @@ fn icmp_capture_send(frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
     ICMP_TX_CAPTURE.lock().push(frame.to_vec());
     Ok(())
 }
+
+/// A remote send reaches Ethernet and remains unreadable until RX. On a raw
+/// socket IP_HDRINCL retains options, and recvfrom sees the real peer header.
+fn smoke_socket_inet_raw_icmp_hdrincl_and_peer_rx() -> TestResult {
+    use crate::socket::{SocketFile, SocketOp, SocketOpResult, AF_INET, IPPROTO_ICMP, SOCK_RAW};
+    use narf_filesystem::FileOps;
+    use narf_net::pkt::{ip_checksum, ETH_HDR_LEN, IP_PROTO_ICMP};
+
+    const IP_HDRINCL: u32 = 3;
+    const DEV: &str = "raw-icmp-test";
+    const LOCAL: [u8; 4] = [192, 0, 2, 130];
+    const PEER: [u8; 4] = [192, 0, 2, 129];
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 130];
+    const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 131];
+    narf_net::iface::register(DEV, MAC, icmp_capture_send);
+    narf_net::iface::set_link_state(DEV, true);
+    narf_net::iface::add_addr(DEV, LOCAL, 30);
+    narf_net::arp_cache::insert(DEV, PEER, PEER_MAC);
+    ICMP_TX_CAPTURE.lock().clear();
+
+    let sock = SocketFile::with_protocol(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if !matches!(
+        sock.dispatch_op(SocketOp::SetSockOpt {
+            level: 0,
+            name: IP_HDRINCL,
+            value: &1u32.to_ne_bytes(),
+        }),
+        SocketOpResult::Ok(_)
+    ) {
+        return TestResult::Fail("could not enable IP_HDRINCL");
+    }
+    let mut datagram = [0u8; 32];
+    datagram[0] = 0x46;
+    datagram[4..6].copy_from_slice(&0x9876u16.to_be_bytes());
+    datagram[8] = 38;
+    datagram[9] = IP_PROTO_ICMP;
+    datagram[16..20].copy_from_slice(&PEER);
+    datagram[20..24].copy_from_slice(&[1, 1, 0, 0]);
+    datagram[24..32].copy_from_slice(&[8, 0, 0, 0, 0x12, 0x35, 0, 9]);
+    let checksum = ip_checksum(&datagram[24..]);
+    datagram[26..28].copy_from_slice(&checksum.to_be_bytes());
+    if !matches!(
+        sock.dispatch_op(SocketOp::Send {
+            buf: &datagram,
+            flags: 0,
+            addr: Some(build_sockaddr_in(u32::from_be_bytes(PEER), 0))
+        }),
+        SocketOpResult::Ok(32)
+    ) {
+        return TestResult::Fail("raw IP_HDRINCL send failed");
+    }
+    let Some(mut wire) = ICMP_TX_CAPTURE.lock().pop() else {
+        return TestResult::Fail("raw send skipped the network device");
+    };
+    datagram[2..4].copy_from_slice(&32u16.to_be_bytes());
+    datagram[12..16].copy_from_slice(&LOCAL);
+    let sum = ip_checksum(&datagram[..24]);
+    datagram[10..12].copy_from_slice(&sum.to_be_bytes());
+    if wire.get(..6) != Some(&PEER_MAC)
+        || wire.get(ETH_HDR_LEN..) != Some(&datagram)
+        || sock.poll_readiness() & narf_filesystem::POLL_IN != 0
+    {
+        return TestResult::Fail("raw send changed the supplied packet or looped it back");
+    }
+
+    wire[..6].copy_from_slice(&MAC);
+    wire[6..12].copy_from_slice(&PEER_MAC);
+    datagram[12..16].copy_from_slice(&PEER);
+    datagram[16..20].copy_from_slice(&LOCAL);
+    datagram[24] = 0;
+    datagram[26..28].fill(0);
+    let sum = ip_checksum(&datagram[24..]);
+    datagram[26..28].copy_from_slice(&sum.to_be_bytes());
+    wire[ETH_HDR_LEN..].copy_from_slice(&datagram);
+    narf_net::tcp_stack::rx_handler(DEV, &mut wire);
+    narf_net::iface::del_addr(DEV, LOCAL, 30);
+    narf_net::iface::unregister(DEV);
+    let mut received = [0; 32];
+    match sock.dispatch_op(SocketOp::Recv {
+        buf: &mut received,
+        flags: 0,
+    }) {
+        SocketOpResult::Received {
+            n: 32,
+            peer: Some(peer),
+        } if received == datagram
+            && crate::socket::parse_sockaddr_in(&peer) == Some((u32::from_be_bytes(PEER), 0)) =>
+        {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("raw receive lost the peer, IP options or ICMP payload"),
+    }
+}
+kernel_test_in!(
+    "userspace/raw-icmp",
+    smoke_socket_inet_raw_icmp_hdrincl_and_peer_rx
+);
 
 /// The unprivileged ping socket must take the real ICMP path, rather than the
 /// UDP dispatcher that happens to share `SOCK_DGRAM`.
@@ -423,7 +699,6 @@ fn smoke_socket_inet_dgram_icmp_reaches_wire_and_receives_echo() -> TestResult {
     narf_net::iface::set_default_ipv4(LOCAL, LOCAL);
     narf_net::iface::add_addr(IFACE, LOCAL, 24);
     narf_net::arp_cache::insert(IFACE, PEER, [0x02, 0, 0, 0, 0, 0x79]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [0x02, 0, 0, 0, 0, 0x79]);
     ICMP_TX_CAPTURE.lock().clear();
 
     let sock = crate::socket::SocketFile::with_protocol(
@@ -1921,7 +2196,6 @@ fn smoke_socket_inet_dgram_reaches_the_wire() -> TestResult {
     // Seed ARP: the send path resolves without blocking, and an unresolved
     // neighbour would be dropped rather than queued.
     narf_net::arp_cache::insert(IFACE, PEER, [0x02, 0, 0, 0, 0, 0x09]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [0x02, 0, 0, 0, 0, 0x09]);
     UDP_TX_CAPTURE.lock().clear();
 
     let sock = crate::socket::SocketFile::new(crate::socket::AF_INET, crate::socket::SOCK_DGRAM);
@@ -2038,7 +2312,6 @@ fn udp_bound_source_wire(mapped: bool) -> TestResult {
     narf_net::iface::add_addr(IFACE, BOUND, 24);
     narf_net::iface::set_link_state(IFACE, true);
     narf_net::arp_cache::insert(IFACE, PEER, [2, 0, 0, 0, 0xc5, 9]);
-    narf_net::tcp_stack::__arp_insert_legacy(PEER, [2, 0, 0, 0, 0xc5, 9]);
     UDP_TX_CAPTURE.lock().clear();
     let sock = SocketFile::new(if mapped { AF_INET6 } else { AF_INET }, SOCK_DGRAM);
     let result = (|| -> Result<(), &'static str> {

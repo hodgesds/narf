@@ -31,6 +31,7 @@ pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
 pub mod device_pm;
+pub mod driver_pm;
 pub mod freezer;
 pub mod hibernate;
 pub mod laptop_state;

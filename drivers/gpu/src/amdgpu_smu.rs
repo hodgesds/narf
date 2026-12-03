@@ -1008,18 +1008,23 @@ impl SmuFwVersion {
 
 // ── Version-dispatched public API ───────────────────────────────────
 
-/// Detect the SMU generation by querying the driver-IF version.
-///
-/// Sends `GetDriverIfVersion` and maps the returned value to a
-/// [`SmuVersion`] variant. Returns `None` if the version is
-/// unrecognised (e.g. older Vega-class hardware).
-///
-/// The caller is responsible for ensuring the SMU mailbox is alive
-/// (PSP has loaded the firmware) before calling this; use
-/// `bring_up` for a full handshake.
-pub fn detect_version<M: SmuMmio>(mmio: &mut M, mp1_base: u32) -> Option<SmuVersion> {
+/// Verify the metrics ABI of a discovered Renoir or Phoenix MP1. Message
+/// IDs and the register mailbox both depend on the exact IP: on Raphael,
+/// message 3 enables GFXOFF. Leave other MP1 generations to their owners.
+/// The caller supplies this IP's live mailbox and stable register mapping.
+pub fn detect_version<M: SmuMmio>(
+    mmio: &mut M,
+    mp1_base: u32,
+    mp1_ip: (u8, u8, u8),
+) -> Option<SmuVersion> {
+    // amdgpu_smu.c: renoir_set_ppt_funcs / smu_v13_0_4_set_ppt_funcs.
+    let expected = match mp1_ip {
+        (12, 0, 0 | 1) => SmuVersion::V12,
+        (13, 0, 4 | 11) => SmuVersion::V13,
+        _ => return None,
+    };
     let driver_if = send_message_get(mmio, mp1_base, PPSMC_MSG_GET_DRIVER_IF_VERSION, 0).ok()?;
-    SmuVersion::from_driver_if(driver_if)
+    SmuVersion::from_driver_if(driver_if).filter(|v| *v == expected)
 }
 
 /// Translate a canonical [`PpsmcMsg`] to the numeric id for the

@@ -6138,7 +6138,6 @@ fn boot_userspace_init() {
     // returns a huge stat.
     async fn try_load_from_root(name: &'static str) -> Option<alloc::vec::Vec<u8>> {
         use alloc::sync::Arc;
-        use alloc::vec::Vec;
         use narf_filesystem::{registry, resolve_async, DirOps};
 
         let abs = alloc::format!("/{}", name);
@@ -6156,8 +6155,7 @@ fn boot_userspace_init() {
         if size == 0 || size > MAX_BIN {
             return None;
         }
-        let mut out = Vec::<u8>::with_capacity(size);
-        out.resize(size, 0);
+        let mut out = alloc::vec![0u8; size];
         // Loop until EOF or buf full — FileOps::read may return
         // short on cross-cluster boundaries.
         let mut filled = 0usize;
@@ -7043,6 +7041,9 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
         const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
         match init {
+            DistroInit::Installed => {
+                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &[PATH]);
+            }
             DistroInit::OpenRc => {
                 spawn_rooted_pid1("openrc-init", "/mnt/sbin/openrc-init", "/mnt", &[PATH]);
             }

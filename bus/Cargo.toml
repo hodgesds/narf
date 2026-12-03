@@ -26,6 +26,9 @@ narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-scheduler    = { path = "../scheduler" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+narf-acpi = { path = "../acpi" }
+
 [features]
 kernel-test = []
 

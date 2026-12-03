@@ -254,8 +254,9 @@ pub fn try_forward_from(
     // an unresolved next hop queues the packet on the neighbour rather than
     // waiting for it; resolution failing drops it.
     let len = ETH_HDR_LEN + owned.len();
-    crate::tcp_stack::neigh_output_in(
+    crate::tcp_stack::neigh_output_on(
         net_ns_id,
+        &route.iface,
         route.nexthop.0,
         len,
         alloc::boxed::Box::new(move |mac| {
@@ -419,8 +420,10 @@ fn send_icmp_error_with(
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     let len = frame.len();
-    crate::tcp_stack::neigh_output_in(
+    let name = egress.name.clone();
+    crate::tcp_stack::neigh_output_on(
         net_ns_id,
+        &name,
         nexthop.0,
         len,
         alloc::boxed::Box::new(move |mac| {

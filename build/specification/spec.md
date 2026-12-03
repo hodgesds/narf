@@ -39,8 +39,8 @@ kernel IPC. CI checks both native-ring feature configurations.
 - `cargo narf build efi-image [--arch=x86_64] [--run | --smoke]` builds a
   self-contained PE/COFF application embedding the kernel, CPIO initramfs, and
   command line. Defaults to `boot-init` and `narf.disks=all`; smoke mode
-  adds `boot-smoke` and writes a distinct artifact. Building with either
-  `init=/sbin/openrc-init` or `init=/usr/lib/systemd/systemd` on the command
+  adds `boot-smoke` and writes a distinct artifact. Building with
+  `init=/sbin/init`, `init=/sbin/openrc-init`, or `init=/usr/lib/systemd/systemd` on the command
   line enables `cgroup-all` and `container` for the installed distribution. `--prebuilt ELF` selects an
   exact existing kernel without rebuilding it; `--initramfs CPIO` supplies the
   complete uncompressed `newc` archive; `--cmdline STRING` binds boot policy;
@@ -378,8 +378,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   canonical kernel, initramfs, and Limine configuration for installation to
   the ESP. Disks are writable by default. `--root-uuid` selects an installed
   root with `root-rw` unless `--root-policy root-ro` is explicit.
-  `--cmdline-extra init=/sbin/openrc-init` selects the
-  installed OpenRC init and omits the generated systemd options.
+  `--cmdline-extra init=/sbin/init` selects the distribution's conventional init.
+  `--cmdline-extra init=/sbin/openrc-init` selects OpenRC as PID 1.
+  Both omit generated systemd options.
 - `packaging/build-release.sh --version X.Y.Z [--arch x86_64|aarch64]
   [--uefi-loader FILE] [--limine-efi FILE] [--limine-tool FILE]
   [--secure-boot-key FILE

@@ -180,6 +180,13 @@ impl NetDev {
     pub fn addr_len(&self) -> usize {
         6
     }
+
+    /// `skb->pkt_type` for a frame received on this device (`eth_type_trans`),
+    /// classified from the frame's destination against `dev_addr`/`hatype`.
+    #[must_use]
+    pub fn pkt_type(&self, frame: &[u8]) -> u8 {
+        eth_skb_pkt_type(frame, self.dev_addr, self.hatype)
+    }
 }
 
 fn dev_by_index(net_ns_id: u64, ifindex: u32) -> Option<NetDev> {

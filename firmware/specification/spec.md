@@ -173,6 +173,13 @@ replace that live installation under the existing wireless lifecycle rules.
 
 ## 4. Public API surface
 
+`register_initramfs_scan_initcall()` schedules bundled firmware discovery at
+`Stage::Fs`, after initramfs staging and before `Stage::Device` probes and
+`Stage::Late` display bring-up. Boot must install trusted-loader authority
+before running the stages. This scan reads the staged archive directly and
+does not require a mounted root. Rootfs discovery remains at `Stage::Late`
+after root mounting; signature checks and source precedence are unchanged.
+
 `linux_regulatory_database() -> &'static [u8]` exposes the immutable,
 build-authenticated Linux wireless-regdb v20 database. It does not grant
 transmit permission or register a mutable firmware blob. Runtime files and

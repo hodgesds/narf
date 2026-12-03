@@ -282,7 +282,7 @@ Use a kernel built with `boot-init`; logs and results are saved under
 inside a disposable NARF guest. It opens a LUKS2/Argon2id volume, mounts its
 Btrfs filesystem, checks existing plaintext, writes and fsyncs a proof file,
 rejects removal while mounted, and closes/reopens the mapping. The host then
-decrypts the fixture and uses `btrfs check --readonly` and `btrfs restore` to
+decrypts the fixture and uses `btrfs check --readonly --check-data-csum` and `btrfs restore` to
 verify persisted data independently of NARF. A wrong-passphrase attempt must
 not publish a mapping.
 The guest also checks `/proc/<pid>/syscall` for a child blocked in `read`,
@@ -292,6 +292,14 @@ reopen; a direct mount syscall also checks the stored proof. Block ioctl
 canaries verify the four-byte `BLKBSZGET` result despite its eight-byte
 encoded size. Libmount/libblkid diagnostics and command exit signals are
 captured in the serial log.
+
+`--stress --cpus 32` adds two concurrent workers, each writing and reading
+back a distinct 4 MiB file in 64 KiB requests, fsyncing every 512 KiB, then
+renaming the file and syncing its directory. A separate parent checks a
+five-second scheduling deadline while they run; the outer timeout catches
+a guest that never resumes. Reopening the mapping verifies both files,
+and Linux checks every restored byte. This is a bounded correctness and
+liveness test, not a performance benchmark or a hardware stability claim.
 
 ```sh
 python3 packaging/test-device-mapper.py \
@@ -312,3 +320,16 @@ All disks and test credentials are regular files under
 no host mapper entries, and needs no host mounts. `--prepare-only` prepares
 the fixture, and `--reuse` retains it while iterating on the kernel. The
 serial log and `report.json` record the result.
+
+For installed OpenRC boots, `narf-boot-trace.conf` samples network state,
+process wait channels, mountinfo, diskstats, and public mapper state into
+`/var/log/narf-openrc-*` when the kernel command line enables `narf.rootlog`.
+Install it under `/etc/rc.conf.d/`. Each full sample includes the IPv4
+neighbour entries and their devices alongside addresses and routes. The
+sampler also records changes to SSH socket endpoints and repeats the
+neighbour dump when it observes a handshake in SYN-RECEIVED. Sampling
+ends after about an hour. Mapper sampling reads
+public state only. Compare completed I/O, outstanding I/O,
+and flush counters between samples to help distinguish storage waits from
+network failures. PSI is not collected because NARF currently exposes
+placeholder pressure values.

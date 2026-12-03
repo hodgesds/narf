@@ -5,7 +5,7 @@
 extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{LazyLock, Mutex},
     vec::Vec,
 };
@@ -22,8 +22,34 @@ pub struct Model {
     pub next_dma: u64,
     pub probe: usize,
     pub tx: usize,
+    pub tx_metadata: bool,
+    pub control: usize,
+    pub counters_stuck: bool,
     pub poll: usize,
     pub carrier: bool,
+    pub speed: u32,
+    pub duplex: u32,
+    pub irq: bool,
+    pub msix_missing: bool,
+    pub irq_mask: Option<(u64, u64)>,
+    pub drain: usize,
+    pub nested_drain: bool,
+    pub irq_on_rearm: u32,
+    pub csi: u32,
+    pub rtl_xid: u32,
+    pub pm_callback: usize,
+    pub saved_irq: bool,
+    pub bus_master: bool,
+    pub firmware_names: Vec<std::string::String>,
+    pub power_state: u32,
+    pub pm_ops: Vec<(u32, u32)>,
+    pub pm_fail: Option<u32>,
+    pub pme_pending: bool,
+    pub aspm: bool,
+    pub eri: BTreeMap<u32, u32>,
+    pub csi_stuck: bool,
+    pub phy_stuck: bool,
+    pub an_restart_stuck: bool,
     pub firmware: Vec<u8>,
     pub fw_missing: bool,
     pub short_read: bool,
@@ -41,10 +67,35 @@ pub struct Model {
     pub freed: usize,
     pub retain: bool,
     pub auto_tx: bool,
+    pub rtl_tx_consumer: usize,
+    pub tx_queue: bool,
+    pub tx_ring_len: u32,
+    pub tx_running: bool,
+    pub tx_pending: VecDeque<usize>,
+    pub tx_completed: usize,
+    pub tx_resets: usize,
+    pub budgeted: bool,
+    pub rtl_writes: Vec<(u64, u32, usize)>,
+    pub rtl_phy_reset_reads: usize,
+    pub rtl_phy_reset_stuck: bool,
+    pub rtl_phy_reset_config_violation: bool,
     pub mtt: BTreeMap<u64, u64>,
     pub cq_cpu: usize,
+    pub cq_context: Vec<u8>,
     pub wq_cpu: usize,
     pub qp_context: Vec<u8>,
+    pub mlx4_page_size_set: bool,
+    pub icm: BTreeMap<u64, u64>,
+    pub mtt_base: u64,
+    pub mlx4_reset_done: bool,
+    pub fail_mlx4_reset: bool,
+    pub catas_reads: usize,
+    pub catas_offset: u64,
+    pub catas_words: u32,
+    pub sys_eqs: u16,
+    pub mlx4_vep_steering: u8,
+    pub mlx4_hash_collision: bool,
+    pub mlx4_groups: BTreeMap<u32, Vec<u8>>,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -63,16 +114,67 @@ impl Model {
         self.vendor = 0x10ec;
         self.device = 0x8125;
         self.auto_tx = true;
+        self.csi = 0x55abcdef;
+        self.rtl_xid = 0x641;
+        self.ocp.insert(0xa402, 0x24);
+        self.ocp.insert(0xa434, 0x218);
+        self.ocp.insert(0xa40a, 0xde1);
+        self.ocp.insert(0xa5d2, 6);
+        self.ocp.insert(0xa6d0, 1);
         self.regs.insert((3, 0x40), 0x64100000);
         for (i, b) in [2u8, 1, 2, 3, 4, 5].iter().enumerate() {
             self.regs.insert((3, i as u64), u32::from(*b));
         }
         self.regs.insert((3, 0x6c), 2);
+        self.regs.insert((3, 0xd3), 0x30);
+        self.regs.insert((3, 0xe2), 0x0103);
     }
     pub fn setup_mlx4(&mut self) {
         self.vendor = 0x15b3;
         self.device = 0x1003;
         self.fw_pages = 8193;
+        self.catas_offset = 0x90000;
+        self.catas_words = 2;
+        self.mlx4_vep_steering = 6;
+        self.mlx4_hash_collision = true;
+    }
+    fn mlx4_translation(&mut self, offset: u64) -> u64 {
+        let virt = self.mtt_base + offset;
+        let bus = self.icm[&(virt & !4095)] + (virt & 4095);
+        // SAFETY: MAP_ICM recorded a live model-owned coherent page.
+        let value = unsafe { self.ptr(bus).cast::<u64>().read_unaligned() }.to_be();
+        assert_eq!(
+            value & 1,
+            1,
+            "PF must publish the MTT present bit in host memory"
+        );
+        self.mtt.insert(offset, value & !1);
+        value & !1
+    }
+    pub fn complete_rtl(&mut self, limit: usize) {
+        let ring = u64::from(self.reg(3, 0x20)) | (u64::from(self.reg(3, 0x24)) << 32);
+        // SAFETY: model owns the mapped coherent descriptor and payload memory.
+        unsafe {
+            for _ in 0..limit {
+                let d = self.ptr(ring).add(self.rtl_tx_consumer * 16).cast::<u32>();
+                let flags = d.read();
+                if flags >> 31 == 0 {
+                    break;
+                }
+                let bus = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
+                self.sent.push(
+                    core::slice::from_raw_parts(self.ptr(bus), (flags & 0xffff) as usize).to_vec(),
+                );
+                d.write(flags & !(1 << 31));
+                self.rtl_tx_consumer = (self.rtl_tx_consumer + 1) % 256;
+                self.regs.insert((3, 0x3c), self.reg(3, 0x3c) | 4);
+            }
+        }
+    }
+    pub fn rtl_tx_flags(&self, slot: usize) -> u32 {
+        let ring = u64::from(self.reg(3, 0x20)) | (u64::from(self.reg(3, 0x24)) << 32);
+        // SAFETY: model owns the live descriptor allocation.
+        unsafe { self.ptr(ring).add(slot * 16).cast::<u32>().read() }
     }
     pub fn inject_rtl(&mut self, packet: &[u8], slot: usize, extra_flags: u32) {
         let ring = u64::from(self.reg(3, 0xe4)) | (u64::from(self.reg(3, 0xe8)) << 32);
@@ -82,6 +184,7 @@ impl Model {
             let buffer = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
             core::ptr::copy_nonoverlapping(packet.as_ptr(), self.ptr(buffer), packet.len());
             d.write((3 << 28) | (packet.len() as u32 + 4) | extra_flags);
+            self.regs.insert((3, 0x3c), self.reg(3, 0x3c) | 1);
         }
     }
     fn hcr(&mut self, word: u32) {
@@ -96,29 +199,63 @@ impl Model {
         let output = (u64::from(self.reg(1, 0x8068c).swap_bytes()) << 32)
             | u64::from(self.reg(1, 0x80690).swap_bytes());
         let mut out = [0u8; 256];
+        if op == 0xff6 {
+            self.mlx4_page_size_set = false;
+        }
+        if op == 0x34 {
+            // Linux mlx4_init_fw -> mlx4_MOD_STAT_CFG: modify log_pg_sz,
+            // select 4 KiB before querying capabilities or creating contexts.
+            assert_eq!(modifier, 0);
+            assert_eq!((word >> 12) & 0xf, 0);
+            // SAFETY: input is the live DMA mailbox owned by this model.
+            let bytes = unsafe { core::slice::from_raw_parts(self.ptr(input), 256) };
+            assert_eq!(bytes[2], 1);
+            assert_eq!(bytes[3], 0);
+            assert!(bytes.iter().enumerate().all(|(i, &v)| i == 2 || v == 0));
+            self.mlx4_page_size_set = self.fail_op != op;
+        }
         if op == 4 {
+            assert!(self.mlx4_reset_done, "firmware accessed before PF reset");
             out[0..2].copy_from_slice(&self.fw_pages.to_be_bytes());
             out[2..4].copy_from_slice(&2u16.to_be_bytes());
             out[4..6].copy_from_slice(&5000u16.to_be_bytes());
             out[6..8].copy_from_slice(&36u16.to_be_bytes());
+            out[0x30..0x38].copy_from_slice(&self.catas_offset.to_be_bytes());
+            out[0x38..0x3c].copy_from_slice(&self.catas_words.to_be_bytes());
         }
         if op == 3 {
-            out[0x11] = 12;
-            out[0x13] = 20;
-            out[0x19] = 16;
-            out[0x1b] = 20;
-            out[0x1d] = 20;
-            out[0x1f] = 8;
+            assert!(
+                self.mlx4_page_size_set,
+                "missing Linux page-size setup before QUERY_DEV_CAP"
+            );
+            // MT27500 / firmware 2.36.5000 capabilities captured on hardware.
+            out[0x11] = 14;
+            out[0x12] = 6;
+            out[0x13] = 24;
+            out[0x14] = 4 << 4;
+            out[0x19] = 22;
+            out[0x1a] = 7;
+            out[0x1b] = 24;
+            out[0x1d] = 24;
+            out[0x1e] = 3;
+            out[0x1f] = 9;
             out[0x20] = 6 << 4; // 64 reserved MTT entries, each eight bytes.
+            out[0x22] = 8;
+            out[0x26..0x28].copy_from_slice(&self.sys_eqs.to_be_bytes());
             out[0x37] = 1;
+            out[0x42] = self.mlx4_vep_steering;
+            out[0x48] = 2 << 4; // Physical MT27500 reports two firmware UARs.
+            out[0x49] = 2; // 4 MiB UAR region, with 4-KiB pages.
+            out[0x64] = 1 << 4; // PD 0 belongs to firmware.
             for (off, size) in [
                 (0x80, 32u16),
                 (0x82, 256),
-                (0x84, 64),
+                (0x84, 1),
                 (0x86, 64),
-                (0x88, 64),
-                (0x8a, 64),
-                (0x8e, 32),
+                (0x88, 128),
+                (0x8a, 128),
+                (0x8c, 64),
+                (0x8e, 64),
                 (0x90, 8),
                 (0x92, 64),
             ] {
@@ -129,9 +266,14 @@ impl Model {
             out[0] = 0x80;
             out[0x12..0x18].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
         }
+        if op == 0x56 {
+            out[4..6].copy_from_slice(&24u16.to_be_bytes());
+            out[6..8].copy_from_slice(&128u16.to_be_bytes());
+            out[0x0b] = 2;
+        }
         // SAFETY: command fields refer to allocations registered by this model.
         unsafe {
-            if [3, 4, 6, 0x43].contains(&op) {
+            if [3, 4, 6, 0x43, 0x56].contains(&op) {
                 core::ptr::copy_nonoverlapping(out.as_ptr(), self.ptr(output), out.len());
             }
             if op == 0xfff {
@@ -149,29 +291,89 @@ impl Model {
                 self.regs.insert((1, 0x8068c), 0);
                 self.regs.insert((1, 0x80690), 1u32.to_be());
             }
-            if op == 0x11 {
-                let bytes =
-                    core::slice::from_raw_parts(self.ptr(input), 16 + modifier as usize * 8);
-                // Native HCR WRITE_MTT takes a byte address, unlike Linux's
-                // software-intercepted VF command, which takes an index.
-                // Reference: iPXE hermon_alloc_mtt / hermon_cmd_write_mtt.
-                let base = be64(&bytes[0..8]);
+            assert_ne!(op, 0x11, "Linux PF path must write MTT memory directly");
+            if op == 0xffa {
+                let bytes = core::slice::from_raw_parts(self.ptr(input), modifier as usize * 16);
                 for i in 0..modifier as usize {
-                    self.mtt.insert(
-                        base + i as u64 * 8,
-                        be64(&bytes[16 + i * 8..24 + i * 8]) & !1,
+                    self.icm
+                        .insert(be64(&bytes[i * 16..]), be64(&bytes[i * 16 + 8..]));
+                }
+            }
+            if op == 7 {
+                self.mtt_base = be64(core::slice::from_raw_parts(self.ptr(input).add(0x100), 8));
+                let bytes = core::slice::from_raw_parts(self.ptr(input), 512);
+                let b0 = self.mlx4_vep_steering & 6 == 6;
+                assert_eq!(bytes[0xd8] & 8 != 0, b0, "INIT_HCA UC steering");
+                if b0 {
+                    assert_eq!(bytes[0xd3], 10, "MGM entry size");
+                    assert_eq!(bytes[0xd7] + 1, bytes[0xdb], "MGM/AMGM split");
+                }
+                self.mlx4_groups.clear();
+                assert_eq!(bytes[0x87], if self.sys_eqs == 0 { 7 } else { 0x1f });
+                assert_eq!(u16::from_be_bytes([bytes[0x8a], bytes[0x8b]]), self.sys_eqs);
+                let eqc = be64(&bytes[0x80..]) & !0xff;
+                let physical = if self.sys_eqs == 0 {
+                    1024
+                } else {
+                    self.sys_eqs
+                };
+                for offset in (0..u64::from(physical) * 128).step_by(4096) {
+                    assert!(
+                        self.icm.contains_key(&(eqc + offset)),
+                        "physical EQ context page missing"
                     );
                 }
             }
+            if op == 0x13 {
+                let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
+                let offset = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..]));
+                self.mlx4_translation(offset);
+            }
+            if op == 0x27 {
+                assert_eq!((word >> 12) & 0xf, 1);
+                let gid = core::slice::from_raw_parts(self.ptr(input), 16);
+                assert_eq!(gid[5], 1);
+                assert_eq!(gid[7], if gid[10] & 1 == 0 { 2 } else { 0 });
+                let hash: u32 = if self.mlx4_hash_collision || gid[10] & 1 == 0 {
+                    40
+                } else {
+                    50
+                };
+                self.regs.insert((1, 0x80690), hash.to_be());
+            }
+            if op == 0x25 {
+                assert_eq!((word >> 12) & 0xf, 0);
+                if let Some(entry) = self.mlx4_groups.get(&modifier) {
+                    core::ptr::copy_nonoverlapping(entry.as_ptr(), self.ptr(output), entry.len());
+                }
+            }
+            if op == 0x26 {
+                let mode = (word >> 12) & 0xf;
+                assert_eq!(mode, u32::from(modifier == 1 << 16));
+                let entry = core::slice::from_raw_parts(self.ptr(input), 1024);
+                if be32(entry) != 0 {
+                    assert!(
+                        self.mlx4_groups.contains_key(&(be32(entry) >> 6)),
+                        "link to unwritten AMGM"
+                    );
+                }
+                self.mlx4_groups.insert(modifier, entry.to_vec());
+            }
             if op == 0x16 {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
-                let mtt = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..0x20]));
-                let Some(&page) = self.mtt.get(&mtt) else {
-                    // A CQ cannot be initialized without a mapped buffer.
+                self.cq_context = bytes.to_vec();
+                assert_eq!(bytes[0x17], if self.sys_eqs == 0 { 8 } else { 24 });
+                // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
+                // the first 128 hardware UAR pages carry EQ doorbells, even
+                // when QUERY_DEV_CAP reports only two firmware-reserved pages.
+                let uar = be32(&bytes[0x0c..0x10]) & 0x00ff_ffff;
+                if uar < 128 {
                     self.regs
                         .insert((1, 0x80698), ((word & (1 << 21)) | (1 << 24)).to_be());
                     return;
-                };
+                }
+                let mtt = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..0x20]));
+                let page = self.mlx4_translation(mtt);
                 self.cq_cpu = self.ptr(page) as usize;
                 assert_eq!(
                     *(self.cq_cpu as *const u8).add(31),
@@ -180,10 +382,22 @@ impl Model {
                 );
             }
             if op == 0x19 {
-                let ctx = core::slice::from_raw_parts(self.ptr(input).add(8), 256);
+                // Linux include/linux/mlx4/qp.h: two 44-byte address paths,
+                // 248-byte context. Reject the old truncated-path layout.
+                let ctx = core::slice::from_raw_parts(self.ptr(input).add(8), 248);
                 self.qp_context = ctx.to_vec();
-                let mtt = (u64::from(ctx[0xab]) << 32) | u64::from(be32(&ctx[0xac..0xb0]));
-                self.wq_cpu = self.ptr(self.mtt[&mtt]) as usize;
+                assert_eq!(ctx[0x38], 0x83, "Linux scheduler queue field");
+                assert_eq!(be32(&ctx[0x7c..]), 128, "Linux send CQ field");
+                assert_eq!(be32(&ctx[0x9c..]), 128, "Linux receive CQ field");
+                assert_eq!(be32(&ctx[0xc0..]), 1 << 30);
+                assert_eq!(
+                    be32(&ctx[4..]) & 0x00ffffff,
+                    1,
+                    "QP used firmware-reserved PD"
+                );
+                let mtt = (u64::from(ctx[0xcb]) << 32) | u64::from(be32(&ctx[0xcc..0xd0]));
+                let page = self.mlx4_translation(mtt);
+                self.wq_cpu = self.ptr(page) as usize;
             }
         }
         let mut status = word & (1 << 21);
@@ -249,6 +463,17 @@ extern "C" fn narf_pci_prepare_probe(_: u64) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
+extern "C" fn narf_mlx4_reset(_: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.mlx4_reset_done = !m.fail_mlx4_reset;
+    m.regs.insert((1, 0x80698), 0);
+    if m.fail_mlx4_reset {
+        -5
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
 extern "C" fn narf_dma_retain_on_teardown(_: u64, r: u32) -> i32 {
     MODEL.lock().unwrap().retain = r != 0;
     0
@@ -265,32 +490,126 @@ unsafe extern "C" fn narf_pci_command(_: u64, _: u16, set: u16, out: *mut u16) -
 extern "C" fn narf_bar_map_control(_: u64, bar: u8) -> u64 {
     u64::from(bar) + 1
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_bar_len(_: u64, _: u64, len: *mut u64) -> i32 {
+    // SAFETY: the KABI caller supplies a valid local output.
+    unsafe { len.write(1024 * 1024) };
+    0
+}
 fn read(bar: u64, off: u64) -> u32 {
-    MODEL.lock().unwrap().reg(bar, off)
+    let mut m = MODEL.lock().unwrap();
+    assert_eq!(m.power_state, 0, "MMIO read in D3 at {off:x}");
+    if m.vendor == 0x10ec && off == 0x40 {
+        // TxConfig's chip-identification bits are read-only on silicon.
+        return (m.reg(bar, off) & !(0xfcf << 20)) | (m.rtl_xid << 20);
+    }
+    if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
+        m.catas_reads += 1;
+        return 0x12345678u32.to_be();
+    }
+    m.reg(bar, off)
 }
 fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();
+    assert_eq!(m.power_state, 0, "MMIO write in D3 at {off:x}");
+    let old = m.reg(bar, off);
     m.regs.insert((bar, off), value);
     if m.vendor == 0x10ec {
+        m.rtl_writes.push((off, value, width));
         if off == 0x37 && value & 0x10 != 0 && !m.stuck_reset {
             m.regs.insert((bar, off), 0);
+            m.rtl_tx_consumer = 0;
+        }
+        if off == 0x3c {
+            m.regs.insert((bar, off), old & !value);
+        }
+        if off == 0x38 && value != 0 && m.irq_on_rearm != 0 {
+            let pending = m.reg(bar, 0x3c) | core::mem::take(&mut m.irq_on_rearm);
+            m.regs.insert((bar, 0x3c), pending);
+        }
+        if off == 0x10 && value & 8 != 0 && !m.counters_stuck {
+            let addr = (u64::from(m.reg(bar, 0x14)) << 32) | u64::from(value & !63);
+            let ptr = m.ptr(addr);
+            // SAFETY: dedicated 256-byte live DMA allocation, independent tally offsets.
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, 192);
+                ptr.cast::<u64>().write_unaligned(123u64.to_le());
+                ptr.add(24).cast::<u32>().write_unaligned(7u32.to_le());
+                ptr.add(28).cast::<u16>().write_unaligned(3u16.to_le());
+                ptr.add(72)
+                    .cast::<u64>()
+                    .write_unaligned(0x123456789u64.to_le());
+                ptr.add(188).cast::<u32>().write_unaligned(19u32.to_le());
+            }
+            m.regs.insert((bar, off), value & !8);
+        }
+        if off == 0x74 {
+            let address = value & 0xfff;
+            if value & 0x80000000 != 0 {
+                let data = m.reg(bar, 0x70);
+                m.eri.insert(address, data);
+                m.regs.insert((bar, off), value & !0x80000000);
+            } else {
+                let data = m.eri.get(&address).copied().unwrap_or(0);
+                m.regs.insert((bar, 0x70), data);
+                m.regs.insert((bar, off), value | 0x80000000);
+            }
+        }
+        if off == 0x68 && !m.csi_stuck {
+            assert_eq!(value & 0xffff, 0xf70c);
+            if value & (1 << 31) == 0 {
+                let csi = m.csi;
+                m.regs.insert((bar, 0x64), csi);
+                m.regs.insert((bar, off), value | (1 << 31));
+            } else {
+                m.csi = m.reg(bar, 0x64);
+                m.regs.insert((bar, off), value & !(1 << 31));
+            }
+        }
+        if off == 0xb8 && m.phy_stuck {
+            return;
         }
         if off == 0x80 || off == 0xb8 {
             let addr = if off == 0xb8 {
-                (value >> 15) & 0xffff
+                // Bits 30:16 encode addr >> 1; bit 15 is DATA, not address.
+                (value >> 15) & 0xfffe
             } else {
                 (value >> 16) & 0x7fff
             };
             if value & 0x80000000 != 0 {
+                if off == 0xb8
+                    && m.ocp.get(&0xa400).is_some_and(|v| v & 0x8000 != 0)
+                    && (addr != 0xa400 || value & 0x8000 == 0)
+                {
+                    m.rtl_phy_reset_config_violation = true;
+                }
                 m.ocp.insert(addr, value as u16);
                 m.regs.insert((bar, off), value & !0x80000000);
             } else {
+                if off == 0xb8
+                    && addr == 0xa400
+                    && !m.rtl_phy_reset_stuck
+                    && m.ocp.get(&addr).is_some_and(|v| v & 0x8000 != 0)
+                {
+                    if m.rtl_phy_reset_reads == 0 {
+                        if let Some(bmcr) = m.ocp.get_mut(&addr) {
+                            *bmcr &= !0x8000;
+                        }
+                    } else {
+                        m.rtl_phy_reset_reads -= 1;
+                    }
+                }
+                if off == 0xb8 && addr == 0xa400 && !m.an_restart_stuck {
+                    if let Some(bmcr) = m.ocp.get_mut(&addr) {
+                        *bmcr &= !0x0200;
+                    }
+                }
                 let data = u32::from(*m.ocp.get(&addr).unwrap_or(&0));
                 m.regs.insert((bar, off), 0x80000000 | data);
             }
         }
         if off == 0xb0 {
-            let addr = (value >> 15) & 0xffff;
+            let addr = (value >> 15) & 0xfffe;
             if value & 0x80000000 != 0 {
                 m.ocp.insert(addr, value as u16);
             } else {
@@ -299,22 +618,7 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
             }
         }
         if off == 0x90 && width == 2 && value == 1 && m.auto_tx {
-            let ring = u64::from(m.reg(3, 0x20)) | (u64::from(m.reg(3, 0x24)) << 32);
-            // SAFETY: descriptors/payload are model-owned mapped allocations.
-            unsafe {
-                for slot in 0..256 {
-                    let d = m.ptr(ring).add(slot * 16).cast::<u32>();
-                    let flags = d.read();
-                    if flags >> 31 == 0 {
-                        continue;
-                    }
-                    let bus = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
-                    let frame =
-                        core::slice::from_raw_parts(m.ptr(bus), (flags & 0x3fff) as usize).to_vec();
-                    m.sent.push(frame);
-                    d.write(flags & !(1 << 31));
-                }
-            }
+            m.complete_rtl(256);
         }
     } else if bar == 1 && off == 0x80698 {
         m.hcr(value.swap_bytes());
@@ -380,8 +684,94 @@ extern "C" fn narf_dma_free(_: u64, handle: u64) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
+extern "C" fn narf_msix_enable(_: u64) -> i32 {
+    if MODEL.lock().unwrap().msix_missing {
+        -95
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_msix_claim(_: u64, vector: *mut u16) -> i32 {
+    // SAFETY: caller provides a live output.
+    unsafe { vector.write(80) };
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_irq_mask_on_entry(_: u64, vector: u16, bar: u64, off: u64) -> i32 {
+    assert_eq!(vector, 80);
+    MODEL.lock().unwrap().irq_mask = Some((bar, off));
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_spawn_irq_poller(_: u64, vector: u16, cb: usize, _: u64) -> i32 {
+    assert_eq!(vector, 80);
+    let mut m = MODEL.lock().unwrap();
+    m.irq = true;
+    m.budgeted = true;
+    m.poll = cb;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_rx_drain(_: u64, _: u32, cb: usize) -> i32 {
+    MODEL.lock().unwrap().drain = cb;
+    0
+}
+pub fn drain(token: u64) -> i32 {
+    let cb = MODEL.lock().unwrap().drain;
+    // SAFETY: callback is registered with this exact KABI signature.
+    let cb: extern "C" fn(u64) -> i32 = unsafe { core::mem::transmute(cb) };
+    cb(token)
+}
+#[unsafe(no_mangle)]
 extern "C" fn narf_spawn_poller(_: u64, cb: usize, _: u64) -> i32 {
     MODEL.lock().unwrap().poll = cb;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_spawn_budgeted_poller(_: u64, cb: usize, _: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.poll = cb;
+    m.budgeted = true;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_enable_tx_queue(_: u64, _: u32, len: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    assert!((3..=4096).contains(&len));
+    m.tx_ring_len = len;
+    m.tx_queue = true;
+    m.tx_running = true;
+    m.tx_pending.clear();
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_complete(_: u64, _: u32, packets: u32, bytes: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    assert!(m.tx_running);
+    assert!(packets as usize <= m.tx_pending.len());
+    assert_eq!(
+        m.tx_pending.iter().take(packets as usize).sum::<usize>() as u64,
+        bytes
+    );
+    for _ in 0..packets {
+        m.tx_pending.pop_front();
+    }
+    m.tx_completed += packets as usize;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_quiesce(_: u64, _: u32) -> i32 {
+    MODEL.lock().unwrap().tx_running = false;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_reset(_: u64, _: u32, running: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    assert!(!m.tx_running);
+    m.tx_pending.clear();
+    m.tx_running = running == 1;
+    m.tx_resets += 1;
     0
 }
 #[unsafe(no_mangle)]
@@ -404,23 +794,39 @@ extern "C" fn narf_netif_set_link(_: u64, _: u32, c: u32) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn narf_netif_rx(_: u64, _: u32, p: *mut u8, n: usize) -> i32 {
+extern "C" fn narf_netif_set_link_info(_: u64, _: u32, c: u32, speed: u32, duplex: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.carrier = c != 0;
+    m.speed = if c != 0 { speed } else { 0 };
+    m.duplex = if c != 0 { duplex } else { 0 };
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_netif_rx(token: u64, _: u32, p: *mut u8, n: usize) -> i32 {
     MODEL
         .lock()
         .unwrap()
         .rx
         // SAFETY: the driver supplies n live frame bytes; the model copies them before returning.
         .push(unsafe { core::slice::from_raw_parts(p, n) }.to_vec());
+    let nested = core::mem::take(&mut MODEL.lock().unwrap().nested_drain);
+    if nested {
+        assert_eq!(drain(token), 1, "synchronous nested RX wait stalled");
+    }
     0
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn narf_firmware_open(
-    _: *const u8,
-    _: usize,
+    name: *const u8,
+    len: usize,
     h: *mut u64,
     size: *mut usize,
 ) -> i32 {
-    let m = MODEL.lock().unwrap();
+    let mut m = MODEL.lock().unwrap();
+    // SAFETY: caller supplies the readable firmware pathname.
+    let bytes = unsafe { core::slice::from_raw_parts(name, len) };
+    m.firmware_names
+        .push(std::string::String::from_utf8_lossy(bytes).into_owned());
     if m.fw_missing {
         return -2;
     }
@@ -475,9 +881,107 @@ pub fn poll(token: u64) -> i32 {
     callback(token)
 }
 pub fn transmit(token: u64, frame: &[u8]) -> i32 {
-    let address = MODEL.lock().unwrap().tx;
-    let callback: extern "C" fn(u64, *const u8, usize) -> i32 =
+    transmit_meta(token, frame, 0)
+}
+pub fn transmit_meta(token: u64, frame: &[u8], bits: u64) -> i32 {
+    let (address, metadata) = {
+        let m = MODEL.lock().unwrap();
+        (m.tx, m.tx_metadata)
+    };
+    let result = if metadata {
+        // SAFETY: metadata registration supplies this exact callback ABI.
+        let cb: extern "C" fn(u64, *const u8, usize, u64) -> i32 =
+            unsafe { core::mem::transmute(address) };
+        cb(token, frame.as_ptr(), frame.len(), bits)
+    } else {
+        let callback: extern "C" fn(u64, *const u8, usize) -> i32 =
         // SAFETY: address was registered by this driver with exactly this C callback signature.
         unsafe { core::mem::transmute(address) };
-    callback(token, frame.as_ptr(), frame.len())
+        callback(token, frame.as_ptr(), frame.len())
+    };
+    let mut m = MODEL.lock().unwrap();
+    if result == 0 && m.tx_queue {
+        m.tx_pending.push_back(frame.len());
+    }
+    result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_device_pm_register(_dev: u64, callback: usize) -> i32 {
+    MODEL.lock().unwrap().pm_callback = callback;
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_pci_power(_dev: u64, op: u32, arg: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.pm_ops.push((op, arg));
+    if m.pm_fail == Some(op) {
+        return -5;
+    }
+    match op {
+        0 => {
+            m.bus_master = false;
+            m.saved_irq = m.irq;
+            m.irq = false;
+        }
+        1 => {
+            assert!(!m.bus_master);
+            assert_eq!(m.reg(3, 0x37) & 0x1c, 0, "D3 before DMA reset");
+            m.power_state = 3;
+            for off in [0x20, 0x24, 0xe4, 0xe8, 0x44, 0x6048, 0xda] {
+                m.regs.insert((3, off), 0);
+            }
+            m.csi = 0;
+        }
+        2 => {
+            m.power_state = 0;
+            m.pme_pending = false;
+            m.irq = m.saved_irq;
+        }
+        3 => {
+            assert_eq!(m.power_state, 0);
+            assert_eq!(m.reg(3, 0x37) & 0x1c, 0x0c, "BME before DMA rebuild");
+            assert_ne!(m.reg(3, 0xe8), 0, "lost RX DMA base");
+            m.bus_master = true;
+        }
+        4 => return i32::from(m.pme_pending),
+        5 => return i32::from(m.aspm),
+        6 => {
+            m.aspm = false;
+        }
+        _ => return -22,
+    }
+    0
+}
+pub fn pm(token: u64, event: u32) -> i32 {
+    let callback = MODEL.lock().unwrap().pm_callback;
+    assert_ne!(callback, 0);
+    // SAFETY: registered compiled driver's PM function.
+    let callback: extern "C" fn(u64, u32) -> i32 = unsafe { core::mem::transmute(callback) };
+    callback(token, event)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_netif_register_with_metadata(
+    dev: u64,
+    mac: *const u8,
+    tx: usize,
+    index: *mut u32,
+) -> i32 {
+    // SAFETY: same output contract as the legacy model registration.
+    let rc = unsafe { narf_netif_register_with_context(dev, mac, tx, index) };
+    MODEL.lock().unwrap().tx_metadata = true;
+    rc
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_control(_dev: u64, _index: u32, cb: usize) -> i32 {
+    MODEL.lock().unwrap().control = cb;
+    0
+}
+pub fn control(token: u64, op: u32, data: &mut [u8]) -> i32 {
+    let address = MODEL.lock().unwrap().control;
+    // SAFETY: driver registered the control ABI; mutable buffer lives for the upcall.
+    let cb: extern "C" fn(u64, u32, *mut u8, usize) -> i32 =
+        unsafe { core::mem::transmute(address) };
+    cb(token, op, data.as_mut_ptr(), data.len())
 }

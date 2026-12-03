@@ -1002,7 +1002,36 @@ pub fn is_madt_known() -> bool {
 // Today we surface segment 0's base — multi-segment platforms grow
 // later when there's a consumer.
 
-static MCFG_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A segment-zero MCFG allocation. The base is relative to bus zero even
+/// when the first decoded bus number is nonzero (PCI Firmware §4.1.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct McfgWindow {
+    pub base: u64,
+    pub first_bus: u8,
+    pub last_bus: u8,
+}
+
+static MCFG_WINDOW: IrqSafeSpinLock<Option<McfgWindow>> = IrqSafeSpinLock::new(None);
+
+fn segment_zero_window(entries: &[u8]) -> Option<McfgWindow> {
+    let rows = entries.chunks_exact(16);
+    if !rows.remainder().is_empty() {
+        return None;
+    }
+    rows.filter(|row| row[8..10] == [0, 0]).find_map(|row| {
+        let base = u64::from_le_bytes(row[..8].try_into().ok()?);
+        let (first_bus, last_bus) = (row[10], row[11]);
+        if base == 0 || base & 0xfffff != 0 || first_bus > last_bus {
+            return None;
+        }
+        base.checked_add((u64::from(last_bus) + 1) << 20)?;
+        Some(McfgWindow {
+            base,
+            first_bus,
+            last_bus,
+        })
+    })
+}
 
 /// Discover and parse the MCFG. Returns the segment-0 ECAM base
 /// physical address.
@@ -1043,28 +1072,20 @@ pub unsafe fn parse_mcfg(rsdp_phys: PhysAddr) -> Result<u64, AcpiError> {
         return Err(AcpiError::BadTableChecksum);
     }
 
-    let base = u64::from_le_bytes([
-        body[SDT_HEADER_SIZE + 8],
-        body[SDT_HEADER_SIZE + 9],
-        body[SDT_HEADER_SIZE + 10],
-        body[SDT_HEADER_SIZE + 11],
-        body[SDT_HEADER_SIZE + 12],
-        body[SDT_HEADER_SIZE + 13],
-        body[SDT_HEADER_SIZE + 14],
-        body[SDT_HEADER_SIZE + 15],
-    ]);
-    MCFG_BASE.store(base, Ordering::Release);
-    Ok(base)
+    let window =
+        segment_zero_window(&body[SDT_HEADER_SIZE + 8..]).ok_or(AcpiError::BadXsdtSignature)?;
+    *MCFG_WINDOW.lock() = Some(window);
+    Ok(window.base)
+}
+
+/// The first usable segment-zero allocation, with its inclusive bus bounds.
+pub fn mcfg_window() -> Option<McfgWindow> {
+    *MCFG_WINDOW.lock()
 }
 
 /// PCIe ECAM base from the most recent MCFG parse, segment 0.
 pub fn mcfg_ecam_base() -> Option<u64> {
-    let v = MCFG_BASE.load(Ordering::Acquire);
-    if v == 0 {
-        None
-    } else {
-        Some(v)
-    }
+    mcfg_window().map(|window| window.base)
 }
 
 // ── FADT (Fixed ACPI Description Table) → DSDT pointer ─────────────
@@ -1727,7 +1748,7 @@ pub fn __reset_for_test() {
     MADT_PARSED.store(false, Ordering::Release);
     MADT_CPU_COUNT.store(0, Ordering::Release);
     LAPIC_BASE.store(0, Ordering::Release);
-    MCFG_BASE.store(0, Ordering::Release);
+    *MCFG_WINDOW.lock() = None;
     DSDT_PHYS.store(0, Ordering::Release);
     *HMAT_DATA.lock() = HmatTables::EMPTY;
     HMAT_PARSED.store(false, Ordering::Release);
@@ -1784,7 +1805,7 @@ pub struct TestStateScope {
     madt_parsed: bool,
     madt_cpu_count: u32,
     lapic_base: u64,
-    mcfg_base: u64,
+    mcfg_window: Option<McfgWindow>,
     dsdt_phys: u64,
     hmat_parsed: bool,
     pmtt_parsed: bool,
@@ -1815,7 +1836,7 @@ pub fn __test_state_scope() -> TestStateScope {
         madt_parsed: MADT_PARSED.load(Ordering::Acquire),
         madt_cpu_count: MADT_CPU_COUNT.load(Ordering::Acquire),
         lapic_base: LAPIC_BASE.load(Ordering::Acquire),
-        mcfg_base: MCFG_BASE.load(Ordering::Acquire),
+        mcfg_window: mcfg_window(),
         dsdt_phys: DSDT_PHYS.load(Ordering::Acquire),
         hmat_parsed: HMAT_PARSED.load(Ordering::Acquire),
         pmtt_parsed: PMTT_PARSED.load(Ordering::Acquire),
@@ -1839,7 +1860,7 @@ impl Drop for TestStateScope {
         MADT_PARSED.store(self.madt_parsed, Ordering::Release);
         MADT_CPU_COUNT.store(self.madt_cpu_count, Ordering::Release);
         LAPIC_BASE.store(self.lapic_base, Ordering::Release);
-        MCFG_BASE.store(self.mcfg_base, Ordering::Release);
+        *MCFG_WINDOW.lock() = self.mcfg_window;
         DSDT_PHYS.store(self.dsdt_phys, Ordering::Release);
         HMAT_PARSED.store(self.hmat_parsed, Ordering::Release);
         PMTT_PARSED.store(self.pmtt_parsed, Ordering::Release);

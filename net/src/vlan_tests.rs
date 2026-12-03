@@ -54,7 +54,6 @@ fn setup() {
     iface::set_iface_ipv4_fields(IFACE, LOCAL_IP, PEER_IP);
     iface::add_addr(IFACE, LOCAL_IP, 24);
     crate::arp_cache::insert(IFACE, PEER_IP, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER_IP, PEER_MAC);
     crate::tcp_stack::init();
 }
 
@@ -788,7 +787,6 @@ fn vlan_up_with_addr(name: &str) -> bool {
     }
     iface::add_addr(name, VLAN_IP, 24);
     crate::arp_cache::insert(name, VLAN_PEER_IP, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(VLAN_PEER_IP, PEER_MAC);
     true
 }
 

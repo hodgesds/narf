@@ -111,16 +111,13 @@ fn timer_full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4
     iface::add_addr(iface_name, local_ip, 24);
 
     let gw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
-    crate::tcp_stack::__arp_insert_legacy(gateway, gw_mac);
     arp_cache::insert(iface_name, gateway, gw_mac);
 
     // Seed local path for loopback-over-iface.
-    crate::tcp_stack::__arp_insert_legacy(local_ip, [0x02, 0x00, 0x00, 0x00, 0x00, 0x07]);
     arp_cache::insert(iface_name, local_ip, [0x02, 0x00, 0x00, 0x00, 0x00, 0x07]);
     // Pre-seed the remote peer (10.x.x.2) used in __install_test_tcb smokes.
     let peer_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
     let peer_ip = [local_ip[0], local_ip[1], local_ip[2], 2];
-    crate::tcp_stack::__arp_insert_legacy(peer_ip, peer_mac);
     arp_cache::insert(iface_name, peer_ip, peer_mac);
 }
 

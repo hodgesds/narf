@@ -21,6 +21,8 @@ use narf_memory::PhysAddr;
 use crate::device::{BusDevice, BusKind};
 use crate::registry::BusDeviceCap;
 
+#[path = "pci_device_power.rs"]
+pub mod device_power;
 #[path = "pci_pme.rs"]
 pub mod pme;
 

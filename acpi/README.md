@@ -28,6 +28,10 @@ this crate. The IOAPIC submodule provides the clean-room programming
 primitives and MADT-derived discovery (interrupt source overrides, SCI
 routing) for the x86 interrupt controller.
 
+`mcfg_window()` returns the base and inclusive bus range of the first
+usable segment-zero MCFG allocation. The base corresponds to bus zero
+even when the first decoded bus has a higher number.
+
 Beyond raw table parsing, the crate carries the state models for the
 standard ACPI platform devices whose dynamic behavior is driven by AML
 methods and firmware notifications: the AC adapter (`_PSR`), smart

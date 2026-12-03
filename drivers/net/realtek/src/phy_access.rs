@@ -149,6 +149,8 @@ pub enum PhyError {
     /// The device never raised the PHYAR completion flag for a
     /// Clause-22 MDIO read.
     PhyarTimeout,
+    /// Firmware left BMCR_RESET asserted beyond Linux's 600 ms budget.
+    ResetTimeout,
     /// Firmware container was too short, misaligned, or failed its
     /// checksum.
     BadFirmwareFormat,

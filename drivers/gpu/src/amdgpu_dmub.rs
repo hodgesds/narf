@@ -417,6 +417,27 @@ pub(crate) fn dmub_ip(gpu: &AmdGpu) -> Result<&crate::amdgpu_discovery::IpBlock,
     Ok(ip)
 }
 
+/// Byte range backed by an enabled DMCUB cache window, in the address
+/// space of its OFFSET registers. CW0/1 use MC addresses on DCN3.1.
+pub(crate) fn cache_window(
+    base: u32,
+    top: u32,
+    low: u32,
+    high: u32,
+) -> Option<core::ops::Range<u64>> {
+    // linux-lit: 31=DMCUB_REGION3_CW0_TOP_ADDRESS__DMCUB_REGION3_CW0_ENABLE__SHIFT@dcn
+    if [base, top, low, high].contains(&u32::MAX) || top & (1 << 31) == 0 {
+        return None;
+    }
+    // linux-lit: 0x1fff_ffff=DMCUB_REGION3_CW0_TOP_ADDRESS__DMCUB_REGION3_CW0_TOP_ADDRESS_MASK@dcn
+    let size = (top & 0x1fff_ffff).checked_sub(base & 0x1fff_ffff)? + 1;
+    // linux-lit: 0xffff=DMCUB_REGION3_CW0_OFFSET_HIGH__DMCUB_REGION3_CW0_OFFSET_HIGH_MASK@dcn
+    // linux-lit: 0xffff_ff00=DMCUB_REGION3_CW0_OFFSET__DMCUB_REGION3_CW0_OFFSET_MASK@dcn
+    let start = (u64::from(high & 0xffff) << 32) | u64::from(low & 0xffff_ff00);
+    let end = start + u64::from(size);
+    (end <= 1 << 48).then_some(start..end)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Unsupported,

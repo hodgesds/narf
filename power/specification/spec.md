@@ -43,6 +43,13 @@
 
 ## 3. Public interface
 
+`driver_pm::DriverPm::access` wraps synchronous device controls with a runtime
+usage reference, a nonwaiting resume and last-busy/autosuspend accounting.
+Its driver callbacks are synchronous and its bridge ancestors remain active
+and forbidden; an ongoing transition returns busy without a nested executor.
+System preparation and retirement refuse new control entry. Every return path
+releases the usage reference, including a driver error.
+
 `device_pm::unregister_device_pm(name) -> bool` withdraws a device from future
 PM fan-outs and drops its retained operations outside the registry lock.
 Already-snapshotted callbacks retain their own references; drivers must reject

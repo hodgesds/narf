@@ -77,9 +77,7 @@ fn reset() {
     crate::iface::set_link_state(IFACE, true);
     crate::iface::set_iface_ipv4_fields(IFACE, LOCAL, GW);
     crate::iface::add_addr(IFACE, LOCAL, 24);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(LOCAL, MAC);
     crate::arp_cache::insert(IFACE, LOCAL, MAC);
 }
 

@@ -23,7 +23,7 @@ use narf_filesystem::FsError;
 
 use super::dir::{ftype, splice};
 use super::htree::{self, DxRoot};
-use super::inode::{Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use super::inode::{Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
 use super::superblock::compat;
 use super::volume::Ext2Volume;
@@ -34,6 +34,7 @@ fn ftype_for_mode(mode: u16) -> u8 {
         S_IFDIR => ftype::DIR,
         S_IFREG => ftype::REGULAR,
         S_IFLNK => ftype::SYMLINK,
+        S_IFSOCK => ftype::SOCK,
         _ => ftype::UNKNOWN,
     }
 }
@@ -611,7 +612,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         let bs = self.block_size();
         let blocks = (parent_inode.size as usize).div_ceil(bs);
-        let file_type = ftype_for_mode(target_mode);
+        let file_type =
+            if self.superblock.feature_incompat & super::superblock::incompat::FILETYPE != 0 {
+                ftype_for_mode(target_mode)
+            } else {
+                ftype::UNKNOWN
+            };
 
         // Determine whether HTREE is active on this directory.
         // Two conditions must both hold:
@@ -827,28 +833,37 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        self.dir_create_regular_with_attrs(parent_inode_no, name, mode, 0, 0)
+        self.dir_create_leaf(parent_inode_no, name, Inode::new_regular(mode), 0, 0)
             .await
     }
 
-    /// Create a regular file with its final mode and owner before publishing
-    /// the name in its parent directory.  Files opened through `O_CREAT` must
-    /// never be observable as a root-owned `0644` placeholder while a later
-    /// chmod/chown catches up.
-    pub(crate) async fn dir_create_regular_with_attrs(
+    /// Publish a regular file or pathname socket with its final type and
+    /// ownership. Only a regular file needs a block map.
+    pub(crate) async fn dir_create_leaf(
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        mut new_inode: Inode,
         uid: u32,
         gid: u32,
     ) -> Result<u32, FsError> {
         let _update = self.lock_inode_updates().await;
+        let mut parent_inode = self.read_inode(parent_inode_no).await?;
+        if !parent_inode.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        // Check the whole directory under the mutation lock. A block with
+        // space for this entry may precede the one already holding its name.
+        match self.dir_lookup(&parent_inode, name).await {
+            Ok(_) => return Err(FsError::Busy),
+            Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let now = Ext2Volume::<B>::now_secs();
-        // Allocate inode + initialise with timestamps.
         let new_ino = self.alloc_inode().await?;
-        let mut new_inode = Inode::new_regular(mode);
-        self.init_extent_root(&mut new_inode);
+        if new_inode.is_regular() {
+            self.init_extent_root(&mut new_inode);
+        }
         new_inode.uid = uid;
         new_inode.gid = gid;
         new_inode.atime = now;
@@ -856,13 +871,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Err(error) = self.write_new_inode(new_ino, &new_inode).await {
             let _ = self.abort_inode_allocation(new_ino).await;
             return Err(error);
-        }
-        // Splice the dirent into the parent.
-        let mut parent_inode = self.read_inode(parent_inode_no).await?;
-        if !parent_inode.is_dir() {
-            // Roll back the inode allocation.
-            let _ = self.free_inode(new_ino).await;
-            return Err(FsError::InvalidPath);
         }
         if let Err(e) = self
             .dir_insert(

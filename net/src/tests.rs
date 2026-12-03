@@ -6703,8 +6703,8 @@ fn smoke_arp_cache_reachable_to_stale() -> TestResult {
         return TestResult::Fail("stale entry should return MAC");
     }
     match entry_state("eth0", ip) {
-        Some(ArpState::Probe) => TestResult::Pass,
-        _ => TestResult::Fail("expected Probe after lookup on expired entry"),
+        Some(ArpState::Delay) => TestResult::Pass,
+        _ => TestResult::Fail("expected Delay after lookup on expired entry"),
     }
 }
 kernel_test_in!("net/arp_cache", smoke_arp_cache_reachable_to_stale);
@@ -6780,6 +6780,34 @@ fn smoke_iface_addr_connected_route_auto_installed() -> TestResult {
     let addrs = iface_addrs("eth0");
     if addrs.is_empty() || addrs[0].addr.0 != [172, 16, 5, 1] {
         return TestResult::Fail("iface_addrs should return the added address");
+    }
+    let primary = Ipv4Addr([172, 16, 5, 1]);
+    let secondary = Ipv4Addr([172, 16, 5, 2]);
+    let peer = Ipv4Addr([172, 16, 100, 50]);
+    let source = || route_lookup_raw(peer).and_then(|r| r.src_hint);
+    iface_add_addr("eth0", secondary, 16);
+    if source() != Some(primary) {
+        return TestResult::Fail(
+            "a secondary address replaced the prefix route's preferred source",
+        );
+    }
+    crate::ifaddr::iface_del_addr("eth0", secondary, 16);
+    if source() != Some(primary) {
+        return TestResult::Fail("removing a secondary deleted the primary's route");
+    }
+    iface_add_addr("eth0", secondary, 16);
+    crate::ifaddr::iface_del_addr("eth0", primary, 16);
+    if source() != Some(secondary) {
+        return TestResult::Fail("retained address did not become the prefix source");
+    }
+    let mut admin_route = r;
+    admin_route.protocol = crate::ipv6::route::RTPROT_BOOT;
+    admin_route.src_hint = Some(secondary);
+    crate::route::route_add(admin_route);
+    iface_add_addr("eth0", primary, 16);
+    crate::ifaddr::iface_del_addr("eth0", secondary, 16);
+    if source() != Some(secondary) {
+        return TestResult::Fail("an address change overwrote the administrator's route");
     }
     TestResult::Pass
 }

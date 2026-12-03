@@ -60,7 +60,11 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenToc {
     ) -> Result<Self::Output, CapError> {
         let blob = match narf_firmware::open(self.0, cap) {
             Ok(blob) => blob,
-            Err(_) => return Ok(Err(Error::Invalid)),
+            Err(error) => {
+                return Ok(Err(Error::Firmware(
+                    crate::amdgpu_dmub::FirmwareError::Registry(error),
+                )));
+            }
         };
         blob.invoke(CopyToc)
     }
@@ -93,7 +97,11 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenAsd {
     ) -> Result<Self::Output, CapError> {
         let blob = match narf_firmware::open(self.0, cap) {
             Ok(blob) => blob,
-            Err(_) => return Ok(Err(Error::Invalid)),
+            Err(error) => {
+                return Ok(Err(Error::Firmware(
+                    crate::amdgpu_dmub::FirmwareError::Registry(error),
+                )));
+            }
         };
         blob.invoke(CopyAsd)
     }
@@ -623,6 +631,110 @@ pub(crate) fn boot_clients(
         _ => MemoryError::Unsupported,
     })
 }
+/// The CPU mapping for an active linear XRGB8888 HUBP surface, when the
+/// firmware supplied no GOP descriptor. The address is kernel virtual.
+pub fn mapped_console_scanout() -> Option<narf_graphics_driver::generic::GenericFb> {
+    use crate::{amdgpu, amdgpu_discovery as ip, amdgpu_psp_ring::bank_for};
+
+    let cap = amdgpu::pci_authority()?;
+    amdgpu::with_controller(|gpu| {
+        let (base, window) = bank_for(gpu, ip::HW_ID_DCN, SURFACE_WINDOWS).ok()?;
+        // DCN4 uses its own scanout owner, including HDP flushing.
+        if window.version.0 >= 4 {
+            return None;
+        }
+        cap.invoke(Op(|| {
+            let read = |reg: u32| {
+                // SAFETY: the bounded DCN bank is owned by this controller.
+                let value = unsafe { gpu.regs.read32(base + u64::from(reg) * 4) };
+                (value != u32::MAX).then_some(value)
+            };
+            // DCN2.1/3.0 have a different framebuffer register bank from
+            // DCN3.1/3.2/3.5 (DCN_VM_FB_LOCATION_BASE, _TOP, _OFFSET).
+            let first = if window.version.0 == 2 || window.version.1 == 0 {
+                0x493
+            } else {
+                0x475
+            };
+            let fb_base = read(first)? & 0xff_ffff;
+            let fb_top = read(first + 1)? & 0xff_ffff;
+            if gpu.is_apu() && window.version.0 == 3 {
+                // SAFETY: same live PCI authority and stable controller BAR5.
+                let mc = unsafe { crate::amdgpu_vram_boot::apu_fb_fields(gpu) }.ok()?;
+                if fb_base != mc[0] || read(first + 2)? & 0xff_ffff != mc[2] {
+                    return None;
+                }
+            }
+            let dcn_len = u64::from(fb_top.checked_sub(fb_base)? + 1) << 24;
+            let mut mapping = gpu.fb_bar;
+            mapping.len = mapping.len.min(gpu.vram.size).min(dcn_len);
+            console_surface(&window, mapping, u64::from(fb_base) << 24, read)
+        }))
+        .ok()
+        .flatten()
+    })
+    .flatten()
+}
+
+fn console_surface(
+    window: &SurfaceWindow,
+    bar: narf_bus::MmioRegion,
+    gpu_base: u64,
+    read: impl Fn(u32) -> Option<u32>,
+) -> Option<narf_graphics_driver::generic::GenericFb> {
+    use crate::amdgpu_dcn::{HUBP_BLANK_FORCE, OTG_MASTER_EN};
+    use narf_graphics_driver::generic::GenericFb;
+
+    for pipe in 0..u32::from(window.pipes) {
+        if read(window.otg_control + pipe * window.otg_stride)? & OTG_MASTER_EN == 0 {
+            continue;
+        }
+        let reg = |id| read(id + pipe * window.pipe_stride);
+        // hubp1_program_pixel_format: format 8, blue crossbar 2, red 3.
+        // The CPU console requires an unrotated linear 32-bit RGB surface
+        // with no VM translation, compression, encryption or viewport crop.
+        if reg(window.hubp_cntl)? & HUBP_BLANK_FORCE != 0
+            || reg(window.surface_config)? & (SURFACE_PIXEL_FORMAT | 0x700) != 8
+            || reg(0x066c)? & 0x00f0_0000 != 0x00e0_0000
+            || reg(window.tiling_config)? & window.sw_mode_mask != 0
+            || reg(window.surface_control)? & SURFACE_PROTECTED_OR_COMPRESSED != 0
+            || reg(window.vmid_settings)? & VMID != 0
+            || reg(window.viewport_start)? != 0
+        {
+            continue;
+        }
+        let address = |id| {
+            let low = reg(id)?;
+            let high = reg(id + 1)?;
+            (high & !ADDRESS_HIGH == 0).then_some(u64::from(high) << 32 | u64::from(low))
+        };
+        let surface = address(window.surface_inuse)?;
+        // Never draw into a surface while firmware is flipping away from it.
+        if surface == 0 || surface != address(window.primary_address)? || surface % 256 != 0 {
+            continue;
+        }
+        let dimension = reg(window.viewport_dimension)?;
+        let (width, height) = (
+            dimension & VIEWPORT_COORD,
+            (dimension >> 16) & VIEWPORT_COORD,
+        );
+        let stride = (reg(window.surface_pitch)? & window.pitch_mask) + 1;
+        if width == 0 || height == 0 || width > stride {
+            continue;
+        }
+        let pitch = stride * 4;
+        let size = u64::from(height) * u64::from(pitch);
+        if let Some(offset) = surface.checked_sub(gpu_base) {
+            if offset.checked_add(size)? <= bar.len {
+                let addr = bar.virt.checked_add(offset)?;
+                addr.checked_add(size)?;
+                return Some(GenericFb::new(addr, width, height, pitch, 32));
+            }
+        }
+    }
+    None
+}
+
 fn scan_surfaces(
     window: &SurfaceWindow,
     mut read: impl FnMut(u32) -> u32,
@@ -736,8 +848,6 @@ fn scan_surfaces(
     Ok(ranges)
 }
 
-/// Build the one platform display owner without issuing hardware writes.
-/// Failure here permits retaining the pre-existing firmware attachment.
 /// Report a failed boot-handoff stage on the console.
 ///
 /// `prepare` has eleven distinct early returns and `start` used to collapse
@@ -845,18 +955,18 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
             Firmware::open(gpu, &fw_cap).map_err(Error::Firmware),
         )?;
         let clients = stage_failed("display-inventory", inventory(gpu, &cap))?;
-        // SAFETY: sole boot owner, no NARF clients have initialized; VM clients
-        // are rejected and all live supported scanouts/cursors inventoried.
-        let plan = unsafe {
-            crate::amdgpu_vram_boot::Plan::read_optional(gpu, &cap, boot_range, &clients)
-        }
-        .map_err(Error::Memory);
+        // SAFETY: sole PSP/DMCUB boot owner. VM clients are rejected and all
+        // live supported scanouts/cursors inventoried. Only the secure loader
+        // can release reset after replacing a foreign Raphael firmware stack.
+        let plan =
+            unsafe { crate::amdgpu_vram_boot::Plan::read_for_psp(gpu, &cap, boot_range, &clients) }
+                .map_err(Error::Memory);
         let plan = stage_failed("vram-boot-plan", plan)?;
         // SAFETY: boot handoff owns the free VRAM; all subsequent display
         // clients share this pool. Firmware and boot surfaces remain excluded.
         let pool = Arc::new(stage_failed(
             "vram-pool",
-            unsafe { plan.into_pool() }.map_err(Error::Memory),
+            unsafe { plan.into_display_pool(&cap) }.map_err(Error::Memory),
         )?);
         // SAFETY: exact GPU, authenticated containers, lifetime mappings and
         // exclusive PSP/DMUB ownership are retained by the loader and pool.
@@ -3756,6 +3866,75 @@ mod tests {
         "drivers/gpu/vram",
         platform_inventory_retains_latched_surfaces_and_cursor
     );
+    fn raphael_console_uses_only_the_latched_linear_bar_mapping() -> TestResult {
+        let mut regs = vec![0; 0x1c00];
+        // HDMI on HUBP1: the first pipe is idle. A 1920x1080 surface with
+        // padding, 16 MiB into the GPU's 256 MiB visible VRAM window.
+        let window = DCN_3_1_5;
+        let pipe = window.pipe_stride as usize;
+        regs[(window.otg_control + window.otg_stride) as usize] = 1;
+        regs[window.surface_config as usize + pipe] = 8;
+        regs[0x066c + pipe] = 0x00e0_0000;
+        regs[window.viewport_dimension as usize + pipe] = (1080 << 16) | 1920;
+        regs[window.surface_pitch as usize + pipe] = 2047;
+        for id in [window.primary_address, window.surface_inuse] {
+            regs[id as usize + pipe] = 16 << 20;
+            regs[id as usize + pipe + 1] = 0xf4;
+        }
+        let bar = narf_bus::MmioRegion {
+            phys: narf_memory::PhysAddr::new(0xfce0000000),
+            virt: 0xffff_9000_0000_0000,
+            len: 256 << 20,
+            kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
+        };
+        let scan = |regs: &[u32], bar| {
+            console_surface(&window, bar, 0xf400000000, |id| {
+                regs.get(id as usize).copied()
+            })
+        };
+        let Some(fb) = scan(&regs, bar) else {
+            return TestResult::Fail("valid inherited HDMI surface was rejected");
+        };
+        if (fb.addr, fb.width, fb.height, fb.pitch, fb.bpp)
+            != (bar.virt + (16 << 20), 1920, 1080, 8192, 32)
+        {
+            return TestResult::Fail("wrong BAR translation or geometry for inherited HDMI");
+        }
+        for (id, value) in [
+            (window.surface_inuse, 32 << 20),
+            (window.surface_config, 10),
+            (window.surface_control, 1 << 8),
+            (window.tiling_config, 1),
+            (window.vmid_settings, 1),
+            (window.viewport_start, 1),
+            (window.hubp_cntl, 1),
+            (0x066c, 0x00b0_0000),
+        ] {
+            let at = id as usize + pipe;
+            let old = core::mem::replace(&mut regs[at], value);
+            if scan(&regs, bar).is_some() {
+                return TestResult::Fail("unwritable or changing inherited surface accepted");
+            }
+            regs[at] = old;
+        }
+        if scan(
+            &regs,
+            narf_bus::MmioRegion {
+                len: (16 << 20) + 4096,
+                ..bar
+            },
+        )
+        .is_some()
+        {
+            return TestResult::Fail("console extends beyond CPU-visible BAR");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/vram",
+        raphael_console_uses_only_the_latched_linear_bar_mapping
+    );
+
     fn navi22_inventory_includes_the_sixth_pipe() -> TestResult {
         let mut regs = vec![0; 0x1dc2];
         for pipe in 0..6 {

@@ -503,6 +503,16 @@ kernel_abi! {
         }
     }
 
+    /// Claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state.
+    /// Refuses another owner's token, other PCI IDs, and live resources.
+    ///
+    /// # Safety
+    /// The caller serializes this fresh probe after `narf_pci_prepare_probe`.
+    fn narf_mlx4_reset(dev: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::driver_match::module_mlx4_reset(owner, dev)
+    }
+
     /// Enable PCI command bits (e.g. `MEM_SPACE | BUS_MASTER`) on the module's
     /// device so its BARs respond. Returns 0, or `-ENODEV`/`-EIO`.
     ///
@@ -723,6 +733,29 @@ kernel_abi! {
         narf_bus::module_msix_enable(owner, dev)
     }
 
+    /// Register a NIC PM callback: extern C fn(device, event) -> errno.
+    /// Events follow power::driver_pm::DriverPowerOps; callbacks are pinned
+    /// through the live module/domain gate and removed with the device.
+    /// # Safety
+    /// callback must remain valid until context retirement.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_device_pm_register(dev: u64, callback: usize) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: module promises the documented C function and lifetime.
+        let callback = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u32) -> i32>(callback) };
+        crate::device_pm::register(crate::symbols::current_execution_id().0, dev, callback)
+    }
+
+    /// Saved PCI/MSI-X lifecycle for module NICs. op=0 park,1 D3hot,
+    /// 2 restore D0,3 enable DMA,4 query PME,5 query platform ASPM policy,
+    /// 6 disable unsafe endpoint L1.
+    /// # Safety
+    /// Driver serializes transitions and quiesces DMA before D3 entry.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32 {
+        narf_bus::driver_match::module_pci_power(crate::symbols::current_execution_id().0, dev, op, arg)
+    }
+
     /// Allocate and program one MSI-X vector, writing its kernel vector number
     /// through `out_vector`.
     ///
@@ -805,6 +838,49 @@ kernel_abi! {
         crate::module_pm::register(owner, dev, callback, cookie)
     }
 
+
+    /// Budgeted task poller: return 1 for more work (yield), 0 for idle
+    /// (sleep 1 ms), otherwise retire. Same callback lifetime as narf_spawn_poller.
+    /// # Safety
+    /// callback is valid module text until callback teardown completes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller supplies the documented callback signature/lifetime.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_spawn_budgeted_poller(crate::symbols::current_execution_id().0, dev, callback, cookie)
+    }
+
+    /// IRQ-woken budgeted poller with a 100-ms watchdog fallback.
+    /// # Safety
+    /// callback has the same signature/lifetime as narf_spawn_poller.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_spawn_irq_poller(dev: u64, vector: u16, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller supplies the registered module callback signature.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_spawn_irq_poller(crate::symbols::current_execution_id().0, dev, vector, callback, cookie)
+    }
+
+    /// Clear a validated device mask register in the hard IRQ stub.
+    /// # Safety
+    /// offset names a 32-bit interrupt-mask register where zero masks delivery.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32 {
+        narf_bus::driver_match::module_irq_mask_on_entry(crate::symbols::current_execution_id().0, dev, vector, bar, offset)
+    }
+
+    /// Packet-only, nonblocking callback for synchronous network waits.
+    /// # Safety
+    /// Callback must not wait, configure PHY/firmware or reset hardware. It
+    /// returns 1 on packet progress, 0 otherwise, and remains valid until unload.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_rx_drain(dev: u64, ifindex: u32, callback: usize) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller promises the ModuleCallbackFn signature/lifetime.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_netif_set_rx_drain(crate::symbols::current_execution_id().0, dev, ifindex, callback)
+    }
 
     // ── Device datapath: identity, plain MSI, ASPM, mapped DMA ──────────
     //
@@ -1161,6 +1237,38 @@ kernel_abi! {
         }
     }
 
+    /// Register metadata-aware copy-mode TX (nic_protocol ABI v1).
+    /// # Safety
+    /// MAC/output must be valid and callback has signature
+    /// extern C fn(device, frame, len, metadata:u64)->i32 until retirement.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_register_with_metadata(dev:u64, mac:*const u8, callback:usize, out:*mut u32)->i32 {
+        if mac.is_null() || callback==0 || out.is_null() {return -22;}
+        let mut address=[0;6];
+        // SAFETY: module promises six readable bytes.
+        address.copy_from_slice(unsafe {core::slice::from_raw_parts(mac,6)});
+        // SAFETY: module promises the C callback signature and lifetime above.
+        let callback=unsafe {core::mem::transmute::<usize,extern "C" fn(u64,*const u8,usize,u64)->i32>(callback)};
+        match narf_bus::driver_match::module_netif_register_with_metadata(crate::symbols::current_execution_id().0,dev,address,callback) {
+            Ok(index)=>{
+                // SAFETY: caller promises writable output.
+                unsafe {out.write(index)}; 0
+            }, Err(e)=>e,
+        }
+    }
+
+    /// Install RTL8125 v1 NIC controls on a metadata-aware interface.
+    /// # Safety
+    /// callback is extern C fn(device, op, buffer, len)->i32; buffer is
+    /// borrowed for the call and callback remains live until retirement.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_control(dev:u64,index:u32,callback:usize)->i32 {
+        if callback==0 {return -22;}
+        // SAFETY: caller promises the signature and lifetime above.
+        let callback=unsafe {core::mem::transmute::<usize,extern "C" fn(u64,u32,*mut u8,usize)->i32>(callback)};
+        crate::nic_control::register(crate::symbols::current_execution_id().0,dev,index,callback)
+    }
+
     /// Publish physical carrier for this module's own device and ifindex.
     /// Administrative IFF_UP is unchanged. `carrier` must be 0 or 1.
     ///
@@ -1172,6 +1280,43 @@ kernel_abi! {
         if carrier > 1 { return -22; }
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_netif_set_link(owner, dev, ifindex, carrier != 0)
+    }
+
+    /// Enable FIFO TX backpressure. TX callbacks must only copy/enqueue;
+    /// they must never wait or reenter the stack/completion exports.
+    /// # Safety
+    /// Caller obeys the nonblocking enqueue and ordered completion contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32 {
+        narf_bus::driver_match::module_netif_enable_tx_queue(crate::symbols::current_execution_id().0, dev, ifindex, ring_len)
+    }
+
+    /// Complete an ordered batch; validates packet and byte counts.
+    /// # Safety
+    /// Module serializes completion and recovery, outside its ring locks.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32 {
+        narf_bus::driver_match::module_netif_tx_complete(crate::symbols::current_execution_id().0, dev, ifindex, packets, bytes)
+    }
+
+    /// Stop admissions and drain active enqueue callbacks before a reset.
+    /// # Safety
+    /// Called outside the driver's ring locks, never from TX callback.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32 {
+        narf_bus::driver_match::module_netif_tx_quiesce(crate::symbols::current_execution_id().0, dev, ifindex)
+    }
+
+    /// Discard pending accounting after quiesce; running=1 reopens TX,
+    /// running=0 fails it permanently; running=2 retains a resumable stopped
+    /// queue after suspend. Does not release DMA resources.
+    /// # Safety
+    /// Caller reopens only after hardware reset/rearm succeeds.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32 {
+        if running > 2 { return -22; }
+        if running == 2 { return narf_bus::driver_match::module_netif_tx_suspend(crate::symbols::current_execution_id().0, dev, ifindex); }
+        narf_bus::driver_match::module_netif_tx_reset(crate::symbols::current_execution_id().0, dev, ifindex, running != 0)
     }
 
     /// Deliver one copied Ethernet frame from a module RX ring into the kernel

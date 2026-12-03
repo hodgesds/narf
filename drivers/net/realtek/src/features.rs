@@ -1355,6 +1355,10 @@ pub struct TransportInfo {
     pub ip: IpVersion,
     /// Byte offset of the transport header from the frame start.
     pub offset: u16,
+    /// Network header offset after VLAN tags.
+    pub network_offset: u16,
+    /// Resolved IP protocol, after IPv6 extension headers.
+    pub protocol: u8,
 }
 
 fn be16(frame: &[u8], at: usize) -> Option<u16> {
@@ -1408,6 +1412,8 @@ pub fn parse_transport(frame: &[u8]) -> Option<TransportInfo> {
             Some(TransportInfo {
                 ip: IpVersion::V4,
                 offset: offset as u16,
+                network_offset: pos as u16,
+                protocol: frame[pos + 9],
             })
         }
         0x86DD => {
@@ -1426,6 +1432,8 @@ pub fn parse_transport(frame: &[u8]) -> Option<TransportInfo> {
                         return Some(TransportInfo {
                             ip: IpVersion::V6,
                             offset: off as u16,
+                            network_offset: pos as u16,
+                            protocol: next,
                         });
                     }
                     0 | 43 | 60 | 135 => {
@@ -1595,7 +1603,7 @@ pub fn v2_tso_words(
     };
     Some(OffloadWords {
         word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
-        word1: v2_ip_cs(ip) | TD1_TCP_CS | ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
+        word1: ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
     })
 }
 
@@ -2515,7 +2523,7 @@ mod tests {
             return TestResult::Fail("v2 csum words misplaced a field");
         }
         // v2 TSO, IPv4, MSS 1460, offset 34: GTSENV4 + offset in
-        // word0; MSS + csum bits in word1.
+        // word0; MSS only in word1.
         let t = match v2_tso_words(IpVersion::V4, 1460, 34, None) {
             Some(w) => w,
             None => return TestResult::Fail("v2_tso_words rejected a valid request"),

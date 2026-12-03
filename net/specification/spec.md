@@ -37,6 +37,17 @@
 
 ## 3. Public interface
 
+`nic_wire::Control<Transport>` provides the RTL8125 control profile to native
+and loadable devices. `Transport::request(op, &mut bytes)` holds lifetime and
+runtime-power authority; bytes are borrowed for one call, with positive errno
+inside the kernel. `nic_protocol` defines the endian-stable version 1 layout.
+`NicControl::{fixed_rings,channels_supported,rss_supported,coalesce_supported}` lets the codec
+reject unsupported operations and report actual ring maxima. Driver-specific
+`set_eee`, `eee_supported_modes` and `eee_tx_lpi_timer` preserve per-driver EEE
+rules. `pause_status` reports negotiated pause while settings retain the
+configured advertisement. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
+it does not truncate through the older 32-bit ioctl format.
+
 Native NIC extensions live in `net::nic::NicControl`, reached through
 `iface::DeviceControl::nic()` / `nic::with_control`. Drivers serialize settings,
 ring/channel/RSS changes, diagnostics, flow rules, PHC/timestamp and TSN/MAC
@@ -812,6 +823,11 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
   with `Frame::queue` naming the queue, so existing `rx_ring()` consumers
   are unchanged. The default is `None` (every queue on `rx_ring()`).
 
+`Frame::take_tx_charge() -> Option<txq::TxCharge>` transfers an attached TCP
+byte charge to a copy-mode driver's completion record. The driver may then
+release the frame storage while retaining the charge until DMA completion
+or a terminal reset; `None` means the frame has no charge.
+
 The in-tree `Frame` owns a DMA buffer, payload offset and length. Its
 `tx_meta()` / `set_tx_meta(TxMeta)` and `rx_meta()` / `set_rx_meta(RxMeta)`
 accessors carry offload metadata with the same IPC ownership transfer.
@@ -1266,7 +1282,11 @@ the kernel's metric-0 prefix route (`fib_add_ifaddr`, via
 `iface::add_addr_with` / `ifaddr::iface_add_addr_with`), and removing an
 address removes only the kernel's own prefix route (metric 0,
 RTPROT_KERNEL), never another owner's route to the prefix
-(`fib_del_ifaddr`). `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
+(`fib_del_ifaddr`). For addresses sharing a prefix on one
+interface, the first address owns its kernel route and preferred source.
+Removing a secondary preserves that route. Removing the primary promotes
+the first remaining address in the same prefix, respecting its prefix-route
+flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
 IPv6 NDP state through the same interface-bound authority. IPv4 neighbours
 live in `arp_cache`, the table resolution uses: the RTM_GETNEIGH dump lists
 it with each entry's NUD state (NDA_LLADDR only for a valid entry,
@@ -1730,11 +1750,20 @@ entries are keyed by namespace as well as destination/interface/table, so
 longest-prefix lookup cannot select another namespace's route.
 TCP connection/listener keys and UDP bind/delivery tables include the network
 namespace id; identical endpoint tuples may coexist across namespaces and
-accepted TCP children inherit their listener's namespace. The IPv4 ARP cache
-is namespace-scoped. ICMP echo and raw delivery, plus ICMP-originated TCP/UDP
-errors, are restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
+accepted TCP children inherit their listener's namespace. IPv4 next-hop mappings
+belong to the output device in its namespace. Among routes to the same prefix
+in the main table, the lower metric wins. A bound output interface limits the
+lookup to that device, including for `ip route get fibmatch ... oif DEV`.
+ICMP echo and raw delivery, plus ICMP-originated TCP/UDP errors, are
+restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
 interfaces and routes and traverses that namespace's `LOCAL_OUT` and
 `POST_ROUTING` netfilter hooks.
+`icmp_sock::raw::send` transmits the supplied ICMP or UDP bytes through IPv4 output,
+using the socket's namespace, bound source, output interface and PMTU mode.
+`icmp_sock::raw::Protocol::install_rx_hook` registers the protocol's socket
+fanout. It receives the complete reassembled IPv4 datagram after LOCAL_IN
+and before the normal ICMP or UDP handler.
+
 ICMP echo-reply demultiplexing indexes each live socket by
 `(network-namespace id, echo identifier)` in cache-line-isolated shards. RX
 holds a registry shard only to obtain its socket reference, then modifies that
@@ -1758,26 +1787,37 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-ARP input (`tcp_stack::handle_arp_on_in`) follows Linux `arp_process` with
-`arp_ignore=0`, `arp_filter=0` and `accept_local=0`. It drops requests
-for multicast or loopback targets. It also drops requests with a local
-sender address. This prevents one NIC from answering a DHCP address
-announcement sent by another NIC in the same namespace. For a remote
-sender requesting any local address, the ingress device replies with its
-own MAC. An RFC 2131 duplicate-address probe (sender 0.0.0.0) for a local
-address also receives a reply on ingress and creates no neighbour entry.
+ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
+defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
+loopback target is dropped; a request for any address local to the
+namespace is answered from the device it arrived on, with that device's MAC
+(so two NICs on one subnet each answer for both addresses, as Linux does);
+an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
+same way and teaches no neighbour. With the default `arp_accept=0`, an
+overheard request for another host and an unsolicited reply can update
+an existing entry only. A request for a local address can create a STALE
+neighbour. Only a unicast reply to the receiving MAC confirms REACHABLE.
+Competing replies retain the first address during the one-second locktime.
+A gratuitous announcement can replace an existing mapping immediately.
+First use of a STALE mapping enters DELAY and returns its MAC. After five
+seconds the neighbour timer starts three unicast probes; a directed reply
+confirms the mapping. Packet taps can observe frames for other devices.
 No IPv4 output path waits for ARP (Linux `neigh_output` /
 `__neigh_event_send`). `tcp_stack::neigh_output_in(ns, nexthop, len, cont)`
 runs the send continuation `cont` with the MAC at once on a cache hit; on a
 miss it queues `cont` on the neighbour (`arp_cache::queue_pending`, at most
 `arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, oldest dropped
-first and never run) and starts resolution; a neighbour already FAILED runs
-`cont(None)` at once. An ARP reply runs the queued continuations with the MAC
+first and never run) and starts resolution. A new send after FAILED starts a
+fresh probe cycle, shared by subsequent sends on the same device.
+An ARP reply runs the queued continuations with the MAC
 (`neigh_resolved`); the neighbour timer `neigh_tick` (in the net timer pump)
 retransmits the request every `RETRANS_TIME` and, once the probes are spent,
 marks the neighbour FAILED and runs them with `None` (`arp_error_report`).
-`neigh_start_in` starts resolution without queuing, for paths with their own
-queue. TCP (a TCB starts with an all-zero `remote_mac` and its `nexthop`;
+`neigh_start_on` starts resolution on the chosen device for paths with their
+own queue. Forwarding, locally generated ICMP errors and named-device IPv4
+sends keep the chosen interface through neighbour lookup and queuing
+(`neigh_output_on`).
+TCP (a TCB starts with an all-zero `remote_mac` and its `nexthop`;
 `emit_tcb_frame` queues while unresolved, and a failure reaches the socket as
 an ICMP host unreachable — EHOSTUNREACH in SYN-SENT), forwarding, ICMP
 errors, ICMP echo requests and replies, and `ipv4::ipv4_send` all go through
@@ -1805,7 +1845,13 @@ timers retransmit on the neighbour's own device. A multicast destination is
 never resolved: it leaves at once for `udp_sock::ip_eth_mc_map(group)`
 (01:00:5e + the group's low 23 bits), as `arp_mc_map` gives a NUD_NOARP
 neighbour.
-An IPv4 UDP send to an unresolved next hop retains the complete post-netfilter
+IPv4 UDP and ICMP echo resolve the next hop on the device selected by the
+destination route, including for unbound sockets when interfaces share a
+gateway. TCP active opens, UDP and ICMP echo requests use the route's preferred
+source unless the caller supplies a source address. An echo reply to a local
+unicast address uses the address that received the request. ARP solicitation
+prefers an address on the egress interface that covers the next hop.
+A UDP send to an unresolved next hop retains the complete post-netfilter
 frame in a namespace/interface/neighbor-scoped bounded queue, starts ARP, and
 reports success without blocking. Learning the neighbor MAC patches and
 transmits every matching queued frame after releasing the queue lock. The

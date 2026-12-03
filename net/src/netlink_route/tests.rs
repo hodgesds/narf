@@ -317,6 +317,7 @@ fn getroute_answers_the_cloned_route_and_honours_oif() -> narf_kernel_test::Test
     let plain = build_dump(&request(None, 0));
     let bound = build_dump(&request(Some(index(devices[1].0)), 0));
     let fib = build_dump(&request(None, RTM_F_FIB_MATCH));
+    let bound_fib = build_dump(&request(Some(index(devices[1].0)), RTM_F_FIB_MATCH));
     for (name, _, _, _) in devices {
         crate::route::route_delete(net, name, crate::route::TABLE_MAIN);
     }
@@ -331,6 +332,18 @@ fn getroute_answers_the_cloned_route_and_honours_oif() -> narf_kernel_test::Test
     // RTM_F_FIB_MATCH still answers the FIB entry itself.
     narf_kernel_test::kt_assert_eq!(fib.len(), 1);
     narf_kernel_test::kt_assert_eq!(fib[0][NLMSG_HDRLEN + 1], 24);
+    for (reply, (name, _, _, metric)) in [(fib, devices[0]), (bound_fib, devices[1])] {
+        narf_kernel_test::kt_assert_eq!(reply.len(), 1);
+        narf_kernel_test::kt_assert_eq!(hdr_of(&reply[0]).1, RTM_NEWROUTE);
+        narf_kernel_test::kt_assert_eq!(
+            find_rtattr(&reply[0], 12, RTA_OIF).as_deref(),
+            Some(&index(name).to_ne_bytes()[..])
+        );
+        narf_kernel_test::kt_assert_eq!(
+            find_rtattr(&reply[0], 12, RTA_PRIORITY).as_deref(),
+            Some(&metric.to_ne_bytes()[..])
+        );
+    }
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(

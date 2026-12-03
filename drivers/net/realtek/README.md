@@ -62,6 +62,10 @@ against a KABI/register model, including >1 MiB firmware, delayed firmware
 availability, TX/RX, bad RX, short reads, reset timeout and a firmware loop.
 This is not a physical link or throughput qualification.
 
+The [RTL8125 audit against local Linux](../specification/rtl8125.md) tracks
+startup/RX corrections and the remaining TX queue, watchdog, IRQ and PHY
+lifecycle gaps. The driver is not yet equivalent to Linux under load.
+
 To compose an x86_64 development EFI image with both RTL8125B and ConnectX-3
 modules, stage the Realtek firmware outside git and build:
 

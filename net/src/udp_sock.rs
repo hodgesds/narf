@@ -679,25 +679,15 @@ fn udp_send_inner(
         return Err(UdpError::MsgTooLong);
     }
 
-    // Wave-47: route by destination so flows on a non-primary iface
-    // egress on the correct NIC (capture-iface smokes, multi-NIC hosts).
-    // SO_BINDTODEVICE pins egress to one interface. Linux passes
-    // `sk->sk_bound_dev_if` into the route lookup (`ip_route_output_flow`
-    // via `flowi4.flowi4_oif`), so a bound socket cannot leak onto another
-    // NIC just because the route table prefers it. This field was stored
-    // and never read until now.
-    let iface = if options.bind_to_device != 0 {
-        let name = iface::snapshot_all_in(net_ns_id)
-            .into_iter()
-            .map(|i| i.name)
-            .find(|n| iface::ifindex_of(n) == Some(options.bind_to_device))
-            .ok_or(UdpError::NoInterface)?;
-        iface::lookup_in(net_ns_id, &name).ok_or(UdpError::NoInterface)?
-    } else {
-        iface::for_dst_in(net_ns_id, dst.ip).ok_or(UdpError::NoInterface)?
-    };
-    // IP_PKTINFO ipi_spec_dst overrides the egress interface's source address.
-    let src_ip = options.ip_src_override.unwrap_or(iface.ipv4);
+    // Linux keeps rt->dst.dev and rt_nexthop together through neighbour
+    // resolution, even when multiple devices can reach the same gateway.
+    let iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        src,
+    } = iface::ethernet_route_in(net_ns_id, dst.ip, options.bind_to_device)
+        .ok_or(UdpError::NoInterface)?;
+    let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
 
@@ -740,31 +730,13 @@ fn udp_send_inner(
         false
     };
 
-    // Resolve the route's NEXT HOP, not the destination. Linux's
-    // `ip_neigh_for_gw()` (include/net/route.h) uses the route's gateway when
-    // it has one and the destination only when it does not (`rt_nexthop()`).
-    // A bound socket routes with `flowi4_oif`: only the bound device's routes
-    // count, and its neighbour table answers (`ip_neigh_for_gw` on
-    // `rt->dst.dev`).
-    let bound = options.bind_to_device != 0;
-    let nexthop = if bound {
-        crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst_ip), &iface.name)
-            .nexthop
-            .0
-    } else {
-        crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst_ip))
-            .map(|r| r.nexthop.0)
-            .unwrap_or(dst_ip)
-    };
     // A multicast group's neighbour is NUD_NOARP with the `ip_eth_mc_map`
     // address (`arp_mc_map`): it is never looked up, resolved or waited on.
     let is_multicast = dst_ip[0] & 0xf0 == 0xe0;
     let cached = if is_multicast {
         None
-    } else if bound {
-        crate::arp_cache::lookup(&iface.name, nexthop)
     } else {
-        crate::tcp_stack::arp_cached_in(net_ns_id, nexthop)
+        crate::arp_cache::lookup(&iface.name, nexthop)
     };
     // `udp_sendmsg` never waits on neighbour discovery: build the complete
     // frame with a placeholder MAC, queue it below, and let the ARP RX path
@@ -774,9 +746,6 @@ fn udp_send_inner(
     } else if let Some(mac) = cached {
         Some(Ok(mac))
     } else {
-        if crate::arp_cache::resolution_failed(&iface.name, nexthop) {
-            return Err(UdpError::NetworkUnreachable);
-        }
         Some(Err(nexthop))
     };
     let dst_mac = match pending_neighbor {
@@ -957,12 +926,7 @@ fn udp_send_inner(
         // lookup and this call, flush synchronously with the returned MAC.
         // Resolution runs on the device the frames wait on, so the reply that
         // releases them is the one that can arrive there.
-        let resolved = if bound {
-            crate::tcp_stack::neigh_start_on(net_ns_id, &iface.name, neighbor)
-        } else {
-            crate::tcp_stack::neigh_start_in(net_ns_id, neighbor)
-        };
-        if let Some(mac) = resolved {
+        if let Some(mac) = crate::tcp_stack::neigh_start_on(net_ns_id, &iface.name, neighbor) {
             neighbor_resolved(net_ns_id, &iface.name, neighbor, mac);
         }
         return Ok(payload.len());
@@ -2124,7 +2088,6 @@ fn smoke_udp_send_wire_frame_is_well_formed() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
     WIRE_CAPTURE.lock().clear();
 
     let sock = match udp_bind(SocketAddrV4::new(LOCAL, 59031), UdpOptions::default()) {
@@ -2191,7 +2154,6 @@ fn smoke_udp_pmtudisc_controls_df() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
 
     // Send once per pmtudisc setting and report the DF bit the frame carried.
     let df_for = |pmtudisc: i32, port: u16| -> Option<bool> {
@@ -2253,7 +2215,6 @@ fn smoke_udp_ip_src_override() -> TestResult {
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
     WIRE_CAPTURE.lock().clear();
 
     let opts = UdpOptions {

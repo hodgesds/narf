@@ -27,6 +27,25 @@ a raw-frame Narf-Ring and nothing higher.
 
 ## 3. Public interface
 
+RTL8125 built-in and module controls share `rtl8125::control`: station address,
+receive filters, version-bounded MTU, advertisement/forced link settings,
+pause/EEE/WoL, counters and register inspection. Controls are serialized with
+firmware, recovery and PM and preserve configured policy across resume.
+The module opts into metadata TX through `narf_netif_register_with_metadata`
+and publishes controls with `narf_netif_set_control`; it supports jumbo frames
+and checksum/TSO/VLAN metadata. The shared Realtek `TransportInfo` includes IP
+protocol and network-header offset for validation and private IPv6 TSO header
+preparation. TSO and checksum-only descriptor flags are mutually exclusive.
+
+RTL8125's shared `receive` / `receive_with_meta` return Ethernet bytes
+without FCS for both built-in and module callers. `Some` with an empty
+buffer means an invalid descriptor was consumed and rearmed; pumps discard
+it and continue within their budget. `None` means no descriptor is ready or
+the datapath is stopped. Firmware-triggered PHY reset must clear before
+post-firmware programming; expiry is `PhyError::ResetTimeout` and leaves
+initialization incomplete. The [RTL8125 Linux audit](rtl8125.md) records the
+qualified module revision, corrected register sequence and remaining gaps.
+
 - Inbound, **batch-first**:
   - `submit_tx_batch(bufs: &[BufRef]) -> Future<BatchResult>`
   - `recv_rx_batch(max: usize) -> Future<Vec<Frame>>`
@@ -739,8 +758,11 @@ frame itself and builds its descriptors from the shared builders.
 - **Jumbo.** RX buffers are 16 KiB − 1 and TX slots 16 KiB. On
   r8169, RxMaxSize is Linux's 16384 and MaxTxPacketSize is EarlySize
   0x27 on evl-up parts (TxPacketMax 0x3f before; VER_31..33 jumbo
-  override), with TXCFG_AUTO_FIFO; the 8125 family sizes MTPS from
-  the jumbo tagged frame.
+  override), with TXCFG_AUTO_FIFO. RTL8125 programs RMS to 16384
+  (buffer size + 1), matching Linux, and leaves the legacy MTPS
+  register untouched; the other family paths program RMS to 16383 and
+  size MTPS from the chip's jumbo tagged frame (with Linux's
+  VER_31..33 override).
   Jumbo frames are therefore receivable and transmittable
   through the driver API. The runtime MTU switch (#1276) is
   wired for the r8169 family: `try_set_mtu` validates
@@ -950,6 +972,59 @@ for at most 60 seconds; reads span 64 KiB chunks without a fixed total-size
 buffer. PHY bytecode parsing uses fallible allocation; execution validates
 jumps and has both a 30-second deadline and a finite instruction budget.
 Firmware failure stops setup and restores the software page selector.
+The module logs carrier transitions and terminal poller failure. RTL8125 TX
+failures report the driver error, PHYStatus and a cumulative count at powers
+of two; successful packet traffic does not emit per-packet diagnostics.
+
+RTL8125 `transmit` now means accepted into the DMA ring, not hardware
+completion. The shared engine admits 255 outstanding frames, reclaims in
+FIFO order and checks a five-second TX watchdog while carrier is up.
+Both build modes register `TxBackpressure`; copied frames retain their TCP
+charge until completion/reset. The module opts into `narf_netif_enable_tx_queue`
+and reports ordered packet/byte completion batches. Recovery quiesces host
+admissions before closing RX, gating RXDV, draining FIFOs and resetting the
+MAC. Descriptor reuse requires a confirmed reset; failure leaves the
+interface down and DMA retained. RX budgets of 64 request immediate repoll
+when exhausted. Built-in and module RTL8125 use one MSI-X vector when
+available, mask it in the hard handler, and rearm only after draining. The
+module uses `narf_spawn_irq_poller`; both builds wait on IRQs with a 100-ms
+fallback for missed events/watchdog/PHY work. Failed MSI-X setup retains
+1-ms polling. Both register a packet-only synchronous RX drain with TX
+completion, so a kernel network wait can progress without the main poller.
+The Linux VER_63 mask is 0x2f; legacy SYSErr does not reset RTL8125B.
+`RtlNic::enable_msix` now takes `&self`; its caller must retain the controller
+for the handler lifetime. `irq_vector()` replaces the mutable public field.
+`link_info()` returns `LinkInfo` with phase, speed, duplex, resolved pause and
+TX-LPI state. The serialized PHY observer reads on LinkChg/MAC transitions
+or once per second, handles latch-low BMSR/autoneg completion, and decodes
+RTL_PHYSR speed and duplex. Failed PHY reads withdraw carrier. EEE requires
+common advertisement for the actual negotiated speed/full duplex; MAC LPI
+is disabled on down/error and reapplied after reset. Pause advertisements
+follow IEEE symmetric/asymmetric resolution and the built-in jumbo MTU
+switch clears pause advertisement. Modules publish speed and duplex with
+`narf_netif_set_link_info`. The OCP control gate excludes firmware, PHY
+observation, recovery, WoL, MTU and PM sequences without holding an
+IRQ-disabling lock across hardware waits. CSI programs PCI byte 0x70f to
+Linux's default 0x27 while preserving adjacent bytes. Chip ASPM follows the
+existing endpoint/parent policy with Linux's unsafe-L1 workaround and LTR
+programming. Firmware and PHY soft reset finish before the first DMA enable.
+Both builds validate A/B/D/K/CP/BP/9151A/9151AS silicon and use its complete
+MAC/EPHY/PHY sequence and firmware; unknown extended IDs fail closed.
+`RtlNic::suspend/resume` now preserve PCI and MSI-X state, stop/reset DMA,
+program PHY/PLL/WoL state, and rebuild hardware from cached firmware before
+reopening networking. Registration uses `power::driver_pm` for coordinated
+system/runtime PM, ten-second link-down autosuspend and PME wake polling.
+The public PM coordinator's `set_wol` works with built-in and module drivers;
+system wake requires the platform's verified route. See [RTL8125](rtl8125.md)
+for revision details, failure semantics and hardware qualification limits.
+
+ConnectX-3 retains per-port TX and RX error-completion totals in
+`NicCachedState`. Each direction retains its first non-flush fault and
+reports it even after earlier flushed requests. The kernel log includes
+the CQ, WQE and firmware syndromes for that fault and for power-of-two error counts.
+The single-queue PF uses B0 receive steering on hardware advertising both
+VEP steering capabilities. Probe completes after the port MAC, broadcast
+and multicast default rules are installed. Other hardware uses A0 steering.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory

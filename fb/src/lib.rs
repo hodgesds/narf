@@ -318,22 +318,13 @@ struct AmdgpuScanout;
 #[cfg(feature = "amdgpu")]
 impl FbScanout for AmdgpuScanout {
     fn width(&self) -> u32 {
-        narf_drivers_gpu::amdgpu::with_controller(|d| {
-            d.current_mode().map(|m| m.width).unwrap_or(0)
-        })
-        .unwrap_or(0)
+        narf_drivers_gpu::amdgpu_platform::mapped_console_scanout().map_or(0, |s| s.width)
     }
     fn height(&self) -> u32 {
-        narf_drivers_gpu::amdgpu::with_controller(|d| {
-            d.current_mode().map(|m| m.height).unwrap_or(0)
-        })
-        .unwrap_or(0)
+        narf_drivers_gpu::amdgpu_platform::mapped_console_scanout().map_or(0, |s| s.height)
     }
     fn stride(&self) -> u32 {
-        narf_drivers_gpu::amdgpu::with_controller(|d| {
-            d.current_mode().map(|m| m.stride).unwrap_or(0)
-        })
-        .unwrap_or(0)
+        narf_drivers_gpu::amdgpu_platform::mapped_console_scanout().map_or(0, |s| s.stride())
     }
     fn format(&self) -> PixelFormat {
         PixelFormat::XRGB8888
@@ -348,16 +339,15 @@ impl FbScanout for AmdgpuScanout {
         // matches the bochs path.
     }
     unsafe fn framebuffer(&self) -> Framebuffer {
-        narf_drivers_gpu::amdgpu::with_controller(|d| {
-            let mode = d.current_mode().expect("amdgpu scanout without mode");
-            let base = d.vram_info().base as *mut u32;
-            // SAFETY: amdgpu's BAR0 is mapped + DCN configured to
-            // scan out from `base`; the caller holds the FbScanout
-            // cap that serializes writers. Stride is in pixels.
-            // SAFETY: Valid memory or trusted environment
-            unsafe { Framebuffer::new(base, mode.width, mode.height, mode.stride) }
-        })
-        .expect("amdgpu scanout selected without controller")
+        if let Some(mapped) = narf_drivers_gpu::amdgpu_platform::mapped_console_scanout() {
+            // SAFETY: the driver's active linear surface fits its permanent BAR
+            // mapping; the caller serializes pixel writes.
+            unsafe { mapped.framebuffer() }
+        } else {
+            // A cached writer can outlive a modeset or controller handoff.
+            // SAFETY: a zero-sized framebuffer performs no pixel accesses.
+            unsafe { Framebuffer::new(core::ptr::NonNull::dangling().as_ptr(), 0, 0, 0) }
+        }
     }
 }
 
@@ -844,12 +834,8 @@ pub fn select_active() -> Option<&'static dyn FbScanout> {
         return Some(&GENERIC);
     }
     #[cfg(feature = "amdgpu")]
-    if narf_drivers_gpu::amdgpu::is_probed() {
-        let mode_ok = narf_drivers_gpu::amdgpu::with_controller(|d| d.current_mode().is_some())
-            .unwrap_or(false);
-        if mode_ok {
-            return Some(&AMDGPU);
-        }
+    if narf_drivers_gpu::amdgpu_platform::mapped_console_scanout().is_some() {
+        return Some(&AMDGPU);
     }
     if narf_graphics_driver::bochs::is_probed() {
         let reachable =

@@ -28,6 +28,8 @@ pub const DESC_OWN: u32 = 0x8000_0000;
 
 /// `srcrb_flags` bit: generate a completion-queue entry for this WQE.
 pub const CTRL_CQ_UPDATE: u32 = 3 << 2;
+/// The solicited bit inhibits InfiniBand ICRC generation on raw Ethernet QPs.
+const CTRL_SOLICITED: u32 = 1 << 1;
 /// `srcrb_flags` bit: offload the IP header checksum on TX.
 pub const CTRL_IP_CSUM: u32 = 1 << 4;
 /// `srcrb_flags` bit: offload the L4 (TCP/UDP) checksum on TX.
@@ -57,7 +59,7 @@ pub fn build_tx_wqe(
     // qpn_vlan: the fence/size byte (0x07) holds the WQE size in 16-byte
     // descriptor units; no VLAN insertion.
     wire::put_u8(&mut w, 0x07, (TX_WQE_LEN / 16) as u8);
-    let mut flags = CTRL_CQ_UPDATE;
+    let mut flags = CTRL_CQ_UPDATE | CTRL_SOLICITED;
     if csum {
         flags |= CTRL_IP_CSUM | CTRL_TCP_UDP_CSUM;
     }

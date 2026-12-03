@@ -7,7 +7,7 @@
 //! (used for IPv6 but the state names are canonical for IPv4 too):
 //!
 //! ```text
-//! (miss) → Incomplete → Reachable → Stale → Probe → Reachable
+//! (miss) → Incomplete → Reachable → Stale → Delay → Probe → Reachable
 //!                                         ↘ (no reply) → Failed
 //! ```
 //!
@@ -16,7 +16,8 @@
 //!   `REACHABLE_TIME_NS` (30 s, matching Linux's
 //!   `NEIGH_VAR_BASE_REACHABLE_TIME` at `net/ipv4/arp.c:170`).
 //! - **Stale**: reachable timer expired; the entry is still usable but
-//!   a new ARP request will be sent before the next use.
+//!   its next use starts delayed revalidation.
+//! - **Delay**: the last known MAC can be used while the probe timer runs.
 //! - **Probe**: a re-validation ARP request is in flight.
 //!
 //! ## Eviction policy
@@ -68,6 +69,11 @@ pub const MAX_ENTRIES: usize = 1024;
 /// `NEIGH_VAR_RETRANS_TIME` = 1 s (`net/ipv4/arp.c:169`).
 pub const RETRANS_TIME_NS: u64 = 1_000_000_000;
 
+/// `arp_tbl`'s DELAY_PROBE_TIME before the first unicast probe.
+const DELAY_PROBE_TIME_NS: u64 = 5_000_000_000;
+/// `arp_tbl`'s LOCKTIME protects the first mapping from competing replies.
+const LOCKTIME_NS: u64 = 1_000_000_000;
+
 // Probe budget, from the same table. `neigh_max_probes`
 // (`net/core/neighbour.c:1055`) is
 //
@@ -105,16 +111,15 @@ pub enum ArpState {
     Reachable,
     /// Reachable timer expired; entry will be re-probed on next use.
     Stale,
+    /// First use of a stale entry has armed delayed revalidation.
+    Delay,
     /// Re-validation probe in flight.
     Probe,
     /// Resolution gave up: the probe budget was exhausted with no reply.
     ///
     /// Linux `NUD_FAILED`, set by `neigh_timer_handler`
     /// (`net/core/neighbour.c:1172`) once `probes >= neigh_max_probes()`.
-    /// It is a NEGATIVE cache entry and that is the point: without it every
-    /// send to an unreachable address restarts a full probe cycle, so a
-    /// host that is simply switched off costs a burst of broadcast traffic
-    /// per packet rather than per minute.
+    /// A subsequent send restarts resolution in `__neigh_event_send`.
     Failed,
 }
 
@@ -123,6 +128,8 @@ pub enum ArpState {
 pub struct ArpEntry {
     pub mac: [u8; 6],
     pub state: ArpState,
+    /// Last state or address change, distinct from data use or confirmation.
+    updated_at: u64,
     /// Monotonic nanosecond timestamp when the entry becomes Stale
     /// (only meaningful in Reachable state).
     pub expires_at: u64,
@@ -170,7 +177,7 @@ fn maybe_evict(cache: &mut BTreeMap<[u8; 4], ArpEntry>) {
             ArpState::Failed => 0,
             ArpState::Stale => 1,
             ArpState::Incomplete => 2,
-            ArpState::Probe => 3,
+            ArpState::Delay | ArpState::Probe => 3,
             ArpState::Reachable => 4,
         }
     }
@@ -202,36 +209,32 @@ fn get_or_create_cache<'g>(
 
 /// Look up `ip` in the named interface's ARP cache.
 ///
-/// - Returns `Some(mac)` if the entry is Reachable or Stale.
-/// - Returns `None` for Incomplete / missing entries.
-/// - Transitions Stale → Probe (the caller should send a new ARP
-///   request after a Stale hit).
-///
-/// `last_used_ns` is updated on every non-None return.
+/// A usable mapping is returned immediately. Its first use after expiry arms
+/// DELAY_PROBE_TIME, after which the timer sends unicast probes to its MAC.
 pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     let now = now_ns();
     let mut g = CACHES.lock();
-    let map = get_or_create_cache(&mut g, iface_name);
-    let entry = map.get_mut(&ip)?;
-
-    // Age Reachable → Stale if the timer has fired.
-    if entry.state == ArpState::Reachable && now >= entry.expires_at {
-        entry.state = ArpState::Stale;
+    let entry = get_or_create_cache(&mut g, iface_name).get_mut(&ip)?;
+    if matches!(entry.state, ArpState::Incomplete | ArpState::Failed) {
+        return None;
     }
-
-    match entry.state {
-        ArpState::Reachable | ArpState::Stale | ArpState::Probe => {
-            if entry.state == ArpState::Stale {
-                entry.state = ArpState::Probe;
-            }
-            entry.last_used_ns = now;
-            Some(entry.mac)
+    let stale = entry.state == ArpState::Stale
+        || (entry.state == ArpState::Reachable && now >= entry.expires_at);
+    if stale {
+        entry.state = ArpState::Delay;
+        entry.updated_at = now;
+        entry.requests_outstanding = 0;
+        entry.retrans_at = now + DELAY_PROBE_TIME_NS;
+    }
+    entry.last_used_ns = now;
+    let mac = entry.mac;
+    drop(g);
+    if stale {
+        if let Some(dev) = iface::lookup(iface_name) {
+            crate::tcp_stack::neigh_add_timer(dev.net_ns_id, iface_name, ip);
         }
-        // Incomplete has no MAC yet; Failed has one only in the sense that
-        // resolution gave up, and handing it out would defeat the negative
-        // cache.
-        ArpState::Incomplete | ArpState::Failed => None,
     }
+    Some(mac)
 }
 
 /// Insert or refresh an `(ip, mac)` mapping. On a new entry the state
@@ -241,35 +244,75 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
 ///
 /// LRU eviction is triggered if the cache is full before insertion.
 pub fn insert(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
+    let _ = update_mapping(
+        iface_name,
+        ip,
+        mac,
+        ArpState::Reachable,
+        MappingUpdate::CreateOrReplace,
+    );
+}
+
+/// Address-replacement rules for arp_process / neigh_update.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum MappingUpdate {
+    /// A request for a local address (neigh_event_ns) or administrator.
+    CreateOrReplace,
+    /// A gratuitous announcement can override an existing address at once.
+    AnnounceExisting,
+    /// Other input can replace an existing address only after LOCKTIME.
+    RefreshExisting,
+}
+
+/// Under arp_accept=0 only a request for a local address creates a neighbour.
+/// Other input can update an existing entry. Only a reply addressed to the
+/// receiving device's MAC confirms reachability (Linux arp_process).
+pub(super) fn update_mapping(
+    iface_name: &str,
+    ip: [u8; 4],
+    mac: [u8; 6],
+    state: ArpState,
+    mode: MappingUpdate,
+) -> bool {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
-
-    if let Some(entry) = map.get_mut(&ip) {
-        entry.mac = mac;
-        entry.state = ArpState::Reachable;
-        entry.expires_at = now + REACHABLE_TIME_NS;
-        entry.last_used_ns = now;
-        // A reply ends the resolution: probes reset and the retransmit
-        // deadline is disarmed, exactly as `neigh_update` clears
-        // `neigh->probes` on confirmation.
-        entry.requests_outstanding = 0;
-        entry.retrans_at = 0;
-        return;
+    let mut updated_at = now;
+    if let Some(entry) = map.get(&ip) {
+        let valid = !matches!(entry.state, ArpState::Incomplete | ArpState::Failed);
+        if valid
+            && entry.mac != mac
+            && mode == MappingUpdate::RefreshExisting
+            && now.saturating_sub(entry.updated_at) <= LOCKTIME_NS
+        {
+            return false;
+        }
+        // neigh_update preserves a valid entry's state and timer when an
+        // unconfirmed observation repeats the same hardware address.
+        if state == ArpState::Stale && entry.mac == mac && valid {
+            return false;
+        }
+        if entry.mac == mac && entry.state == state {
+            updated_at = entry.updated_at;
+        }
+    } else if mode != MappingUpdate::CreateOrReplace {
+        return false;
+    } else {
+        maybe_evict(map);
     }
-
-    maybe_evict(map);
     map.insert(
         ip,
         ArpEntry {
             mac,
-            state: ArpState::Reachable,
+            state,
+            updated_at,
             expires_at: now + REACHABLE_TIME_NS,
             last_used_ns: now,
             requests_outstanding: 0,
             retrans_at: 0,
         },
     );
+    true
 }
 
 /// Mark an entry as Incomplete (ARP request sent, no reply yet).
@@ -279,6 +322,26 @@ pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
+    start_probes(map, ip, now);
+}
+
+/// Only the first sender after a miss or NUD_FAILED starts probing.
+/// Concurrent senders share that solicitation and its retry budget.
+pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> bool {
+    let now = now_ns();
+    let mut caches = CACHES.lock();
+    let map = get_or_create_cache(&mut caches, iface_name);
+    if map
+        .get(&ip)
+        .is_some_and(|entry| entry.state != ArpState::Failed)
+    {
+        return false;
+    }
+    start_probes(map, ip, now);
+    true
+}
+
+fn start_probes(map: &mut BTreeMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
     if let Some(entry) = map.get_mut(&ip) {
         // An existing entry starts a FRESH resolution. This used to be an
         // `or_insert_with`, which silently did nothing for an entry that
@@ -289,9 +352,12 @@ pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
         // Probe (Linux `neigh_event_send` -> NUD_PROBE); anything else
         // restarts as Incomplete.
         entry.state = match entry.state {
-            ArpState::Reachable | ArpState::Stale | ArpState::Probe => ArpState::Probe,
+            ArpState::Reachable | ArpState::Stale | ArpState::Delay | ArpState::Probe => {
+                ArpState::Probe
+            }
             _ => ArpState::Incomplete,
         };
+        entry.updated_at = now;
         entry.requests_outstanding = 1;
         entry.retrans_at = now + RETRANS_TIME_NS;
         entry.last_used_ns = now;
@@ -303,6 +369,7 @@ pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
         ArpEntry {
             mac: [0u8; 6],
             state: ArpState::Incomplete,
+            updated_at: now,
             expires_at: 0,
             last_used_ns: now,
             requests_outstanding: 1,
@@ -343,24 +410,48 @@ pub enum ResolutionStep {
 /// is checked BEFORE sending, so `max_probes` requests go out in total
 /// rather than one more than that.
 pub fn poll_resolution(iface_name: &str, ip: [u8; 4]) -> ResolutionStep {
+    poll_resolution_with_failure(iface_name, ip, || {})
+}
+
+/// Detach the failed attempt's queues before another sender can observe
+/// NUD_FAILED and start a new attempt. Run socket callbacks after unlocking.
+pub(crate) fn poll_resolution_with_failure(
+    iface_name: &str,
+    ip: [u8; 4],
+    detach_failed: impl FnOnce(),
+) -> ResolutionStep {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
     let Some(entry) = map.get_mut(&ip) else {
+        detach_failed();
         return ResolutionStep::Wait;
     };
-    if !matches!(entry.state, ArpState::Incomplete | ArpState::Probe) {
+    if entry.state == ArpState::Failed {
+        detach_failed();
+        return ResolutionStep::Wait;
+    }
+    if !matches!(
+        entry.state,
+        ArpState::Incomplete | ArpState::Delay | ArpState::Probe
+    ) {
         return ResolutionStep::Wait;
     }
     if now < entry.retrans_at {
         return ResolutionStep::Wait;
     }
+    if entry.state == ArpState::Delay {
+        entry.state = ArpState::Probe;
+        entry.updated_at = now;
+    }
     if entry.requests_outstanding >= max_probes(entry.state) {
         entry.state = ArpState::Failed;
+        entry.updated_at = now;
         // `neigh_invalidate` drops the hardware address: a Failed entry
         // must not keep a MAC that a later lookup could hand out.
         entry.mac = [0u8; 6];
         entry.retrans_at = 0;
+        detach_failed();
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
@@ -374,7 +465,10 @@ pub fn poll_resolution(iface_name: &str, ip: [u8; 4]) -> ResolutionStep {
 pub fn retrans_deadline(iface_name: &str, ip: [u8; 4]) -> Option<u64> {
     let g = CACHES.lock();
     let entry = g.iter().find(|c| c.name == iface_name)?.entries.get(&ip)?;
-    (matches!(entry.state, ArpState::Incomplete | ArpState::Probe) && entry.retrans_at != 0)
+    (matches!(
+        entry.state,
+        ArpState::Incomplete | ArpState::Delay | ArpState::Probe
+    ) && entry.retrans_at != 0)
         .then_some(entry.retrans_at)
 }
 
@@ -405,7 +499,12 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
             // A Reachable entry past its expiry is Stale (NARF ages lazily).
             let reachable = e.state == ArpState::Reachable && now < e.expires_at;
             // NUD_IN_TIMER: resolving or reachable entries are not collected.
-            if reachable || matches!(e.state, ArpState::Incomplete | ArpState::Probe) {
+            if reachable
+                || matches!(
+                    e.state,
+                    ArpState::Incomplete | ArpState::Delay | ArpState::Probe
+                )
+            {
                 return true;
             }
             !(e.state == ArpState::Failed || now.saturating_sub(e.last_used_ns) >= GC_STALETIME_NS)
@@ -448,10 +547,7 @@ pub fn start_periodic_gc() {
 
 /// Whether resolution for `ip` has already been given up on.
 ///
-/// The resolver checks this before starting: re-probing an address we just
-/// exhausted the budget on is what the negative cache exists to prevent.
-/// The entry stays Failed until it is evicted or a gratuitous ARP/reply
-/// for it arrives, which `insert` handles by resetting the state.
+/// A new send may transition the entry back to Incomplete.
 pub fn resolution_failed(iface_name: &str, ip: [u8; 4]) -> bool {
     let g = CACHES.lock();
     g.iter()
@@ -469,6 +565,7 @@ pub fn entry_state(iface_name: &str, ip: [u8; 4]) -> Option<ArpState> {
         if let Some(entry) = cache.entries.get_mut(&ip) {
             if entry.state == ArpState::Reachable && now >= entry.expires_at {
                 entry.state = ArpState::Stale;
+                entry.updated_at = now;
             }
             return Some(entry.state);
         }
@@ -519,13 +616,9 @@ pub fn send_gratuitous_arp(iface_name: &str, addr: [u8; 4]) {
     });
 }
 
-/// RX path: called when an ARP reply arrives on `iface_name`. Updates the
-/// per-interface cache and the legacy `tcp_stack` BTreeMap.
+/// Record the mapping on the interface that received the reply.
 pub fn arp_insert_from_rx(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     insert(iface_name, ip, mac);
-    // Keep legacy cache in sync for tcp_stack paths that haven't yet
-    // been migrated to arp_cache::lookup.
-    crate::tcp_stack::__arp_insert_legacy(ip, mac);
 }
 
 /// Test helper: make the retransmit timer fire immediately, so a test can
@@ -636,6 +729,12 @@ pub fn remove_interface_pending(iface_name: &str) {
     drop(gone);
 }
 
+/// Forget the retiring device's mappings as well as frames waiting for them.
+pub(crate) fn remove_interface(iface_name: &str) {
+    CACHES.lock().retain(|cache| cache.name != iface_name);
+    remove_interface_pending(iface_name);
+}
+
 /// Test helper: transmits queued on `(iface, ip)`.
 #[doc(hidden)]
 pub fn __pending_count(iface_name: &str, ip: [u8; 4]) -> usize {
@@ -681,6 +780,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
         .collect();
     let g = CACHES.lock();
     let mut out = Vec::new();
+    let now = now_ns();
     for cache in g
         .iter()
         .filter(|cache| interface_names.iter().any(|name| name == &cache.name))
@@ -691,7 +791,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             // Failed reports 0 alongside Incomplete: giving up on a
             // resolution does not produce a usable MAC.
             let flags = match e.state {
-                ArpState::Reachable | ArpState::Stale | ArpState::Probe => 0x02,
+                ArpState::Reachable | ArpState::Stale | ArpState::Delay | ArpState::Probe => 0x02,
                 ArpState::Incomplete | ArpState::Failed => 0x00,
             };
             out.push(ArpSnapshot {
@@ -699,7 +799,11 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
                 mac: e.mac,
                 iface: cache.name.clone(),
                 flags,
-                state: e.state,
+                state: if e.state == ArpState::Reachable && now >= e.expires_at {
+                    ArpState::Stale
+                } else {
+                    e.state
+                },
             });
         }
     }
@@ -720,6 +824,7 @@ pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires
         ArpEntry {
             mac,
             state: ArpState::Reachable,
+            updated_at: now,
             expires_at,
             last_used_ns: now,
             requests_outstanding: 0,

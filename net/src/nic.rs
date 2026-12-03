@@ -819,8 +819,27 @@ pub struct PreemptionStatus {
 }
 /// Hardware features. Defaults explicitly reject operations absent on a NIC.
 pub trait NicControl: core::fmt::Debug + Send + Sync {
+    fn channels_supported(&self) -> bool {
+        true
+    }
+    fn fixed_rings(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn rss_supported(&self) -> bool {
+        true
+    }
+    fn eee_supported_modes(&self) -> u32 {
+        self.supported_link_modes() & 0x18
+    }
+    fn eee_tx_lpi_timer(&self) -> Result<u32> {
+        Ok(0)
+    }
     fn settings(&self) -> Result<Settings> {
         Err(95)
+    }
+    /// Negotiated pause for GET; settings retain the configured advertisement.
+    fn pause_status(&self) -> Result<Pause> {
+        Ok(self.settings()?.pause)
     }
     fn set_settings(&self, _: Settings) -> Result<()> {
         Err(95)
@@ -1065,6 +1084,15 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// SRINGPARAM's maxima). Default: the `bounds()` ring maxima and
     /// `Settings::{rx,tx}_entries`, no mini / jumbo rings.
     fn ringparam(&self) -> Result<RingParamInfo> {
+        if let Some((rx, tx)) = self.fixed_rings() {
+            return Ok(RingParamInfo {
+                rx_max_pending: rx,
+                tx_max_pending: tx,
+                rx_pending: rx,
+                tx_pending: tx,
+                ..RingParamInfo::default()
+            });
+        }
         let s = self.settings()?;
         let b = self.bounds();
         Ok(RingParamInfo {
@@ -1078,7 +1106,7 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// Linux `ethtool_ops.get_pauseparam` (GPAUSEPARAM, netlink
     /// PAUSE_GET). Default: `Settings::pause`.
     fn pauseparam(&self) -> Result<Pause> {
-        Ok(self.settings()?.pause)
+        self.pause_status()
     }
     /// Linux `ethtool_ops.get_channels` (GCHANNELS, netlink CHANNELS_GET,
     /// SCHANNELS' current value). Default (igc
@@ -1182,7 +1210,7 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// (`eee_mask_to_ethtool_mask`). The default keeps the igc answer:
     /// the 100/1000 full-duplex subset of `supported_link_modes()`.
     fn eee_supported(&self) -> u32 {
-        self.supported_link_modes() & (LINK_100_FULL | LINK_1000_FULL)
+        self.eee_supported_modes()
     }
     /// SEEE admission (`enabled` = requested `eee_enabled`, `current` =
     /// `Settings::eee`). The default is `igc_ethtool_set_eee`: while EEE

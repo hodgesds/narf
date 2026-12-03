@@ -631,6 +631,30 @@ fn raphael_gmc_layout_takes_only_raphaels_blocks() -> TestResult {
             return TestResult::Fail("Raphael GMC banks or tables");
         }
     }
+    let mut desktop = raphael_gpu((2, 4, 1), (7, 3, 0));
+    crate::amdgpu_cp_navi22::tests::use_raphael_desktop_ips(&mut desktop);
+    let Ok(layout) = Layout::resolve_raphael(&desktop) else {
+        return TestResult::Fail("Raphael desktop GMC refused the discovered IPs");
+    };
+    if layout.hdp != Some(0x50000)
+        || layout.mmhub != (2, 4, 1)
+        || !matches!(layout.init, NbioInit::V7_2(b) if b.version == (7, 3, 0))
+    {
+        return TestResult::Fail("Raphael desktop GMC lost the HDP 5.0 cache registers");
+    }
+    let (_pool, mut engine) = fixture_hub(BYTES, &[], MM23);
+    engine.layout = layout;
+    engine.io.registers.insert(layout.nbio + 0x12d * 4, 0x7f000);
+    let misc = 0x50000 + HDP_MISC_CNTL * 4;
+    engine.io.registers.insert(misc, 0x80);
+    if run(engine.initialize()).is_err() || !engine.io.writes.contains(&(misc, 0x81)) {
+        return TestResult::Fail("GMC did not set HDP 5.2.0 FLUSH_INVALIDATE_CACHE in place");
+    }
+    // The bank must fit through HDP_MISC_CNTL, including its final dword.
+    desktop.ip_blocks[3].base_addrs[0] = (desktop.regs.len / 4) as u32 - HDP_MISC_CNTL as u32;
+    if Layout::resolve_raphael(&desktop).is_ok() {
+        return TestResult::Fail("truncated HDP 5.2.0 bank accepted");
+    }
     let mut hdp50 = raphael_gpu((2, 3, 0), (7, 2, 1));
     hdp50.ip_blocks[3].revision = 0;
     hdp50.ip_blocks[3].minor = 0;

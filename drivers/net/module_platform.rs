@@ -11,6 +11,12 @@ pub fn alloc_dma(_device: &BusDevice, len: usize) -> Result<DmaBuffer, ()> {
     narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0).map_err(|_| ())
 }
 
+#[cfg(feature = "builtin")]
+#[allow(dead_code)] // Shared platform: only drivers with bounded diagnostics use this.
+pub fn mmio_len(region: &MmioRegion) -> Option<u64> {
+    Some(region.len)
+}
+
 #[cfg(feature = "module")]
 pub use module::*;
 
@@ -33,8 +39,12 @@ mod module {
             ) -> i32;
             pub fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32;
             pub fn narf_pci_prepare_probe(dev: u64) -> i32;
+            pub fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32;
+            pub fn narf_device_pm_register(dev: u64, callback: usize) -> i32;
+            pub fn narf_mlx4_reset(dev: u64) -> i32;
             pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out: *mut u16) -> i32;
             pub fn narf_bar_map_control(dev: u64, bar: u8) -> u64;
+            pub fn narf_bar_len(dev: u64, bar: u64, out: *mut u64) -> i32;
             pub fn narf_mmio_read8(dev: u64, bar: u64, off: u64, out: *mut u8) -> i32;
             pub fn narf_mmio_read16(dev: u64, bar: u64, off: u64, out: *mut u16) -> i32;
             pub fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32;
@@ -52,11 +62,40 @@ mod module {
             pub fn narf_dma_free(dev: u64, handle: u64) -> i32;
             pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
             pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_msix_enable(dev: u64) -> i32;
+            pub fn narf_msix_claim(dev: u64, vector: *mut u16) -> i32;
+            pub fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32;
+            pub fn narf_spawn_irq_poller(
+                dev: u64,
+                vector: u16,
+                callback: usize,
+                cookie: u64,
+            ) -> i32;
+            pub fn narf_netif_set_rx_drain(dev: u64, ifindex: u32, callback: usize) -> i32;
+            pub fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32;
+            pub fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
+            pub fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32;
+            pub fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32;
+            pub fn narf_netif_register_with_metadata(
+                dev: u64,
+                mac: *const u8,
+                tx: usize,
+                index: *mut u32,
+            ) -> i32;
+            pub fn narf_netif_set_control(dev: u64, index: u32, callback: usize) -> i32;
             pub fn narf_netif_register_with_context(
                 dev: u64,
                 mac: *const u8,
                 tx: usize,
                 ifindex: *mut u32,
+            ) -> i32;
+            pub fn narf_netif_set_link_info(
+                dev: u64,
+                ifindex: u32,
+                carrier: u32,
+                speed: u32,
+                duplex: u32,
             ) -> i32;
             pub fn narf_netif_set_link(dev: u64, ifindex: u32, carrier: u32) -> i32;
             pub fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32;
@@ -83,6 +122,7 @@ mod module {
         pub token: u64,
         pub vendor: u16,
         pub device: u16,
+        pub function: u8,
     }
 
     impl BusDevice {
@@ -94,6 +134,7 @@ mod module {
                 token,
                 vendor: u16::from_le_bytes([id[0], id[1]]),
                 device: u16::from_le_bytes([id[2], id[3]]),
+                function: id[15] & 7,
             })
         }
 
@@ -162,6 +203,31 @@ mod module {
         access!(read32, write32, u32, narf_mmio_read32, narf_mmio_write32);
         pub fn failed(&self) -> bool {
             self.failed.load(Ordering::Acquire)
+        }
+    }
+
+    pub fn mmio_len(region: &MmioRegion) -> Option<u64> {
+        let mut len = 0;
+        // SAFETY: live device/BAR handles and writable local output.
+        (unsafe { ffi::narf_bar_len(region.dev, region.bar, &mut len) } == 0).then_some(len)
+    }
+
+    impl MmioRegion {
+        pub fn claim_irq(&self, mask_offset: u64) -> Result<u16, i32> {
+            let mut vector = 0;
+            // SAFETY: this live device owns the BAR and output; interrupts are
+            // masked at the NIC until the task poller has been registered.
+            unsafe {
+                result(ffi::narf_msix_enable(self.dev))?;
+                result(ffi::narf_msix_claim(self.dev, &mut vector))?;
+                result(ffi::narf_irq_mask_on_entry(
+                    self.dev,
+                    vector,
+                    self.bar,
+                    mask_offset,
+                ))?;
+            }
+            Ok(vector)
         }
     }
 
@@ -315,21 +381,21 @@ mod module {
         read
     }
 
-    // Internal TX metadata for the shared Realtek descriptor builders. The
-    // module ABI carries complete software-checksummed frames, so its entry
-    // point always requests plain(). These types never cross the KABI.
+    // Rust-side metadata for shared descriptor builders. The opt-in C ABI
+    // encodes these fields in a u64; Rust layouts never cross the KABI.
     pub mod net {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum L4CsumKind {
             Tcp,
             Udp,
             Sctp,
         }
-        #[derive(Clone, Copy, Debug, Default)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct TxMeta {
             pub csum_l4: Option<L4CsumKind>,
             pub tso_mss: Option<u16>,
             pub vlan_tag: Option<u16>,
+            pub more: bool,
         }
         impl TxMeta {
             pub fn plain() -> Self {
@@ -346,9 +412,48 @@ pub mod network {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     pub trait Nic: Send + Sync {
+        fn control_v1(&self) -> bool {
+            false
+        }
+        fn control(&self, _op: u32, _data: &mut [u8]) -> i32 {
+            -95
+        }
+        fn transmit_meta(&self, frame: &[u8], meta: super::net::TxMeta) -> Result<(), i32> {
+            if meta != super::net::TxMeta::plain() {
+                return Err(-95);
+            }
+            self.transmit(frame)
+        }
+        fn supports_pm(&self) -> bool {
+            false
+        }
+        fn power_event(&self, _event: u32) -> i32 {
+            -95
+        }
         fn transmit(&self, frame: &[u8]) -> Result<(), i32>;
         fn poll(&self);
+        fn poll_budget(&self) -> bool {
+            self.poll();
+            false
+        }
+        // Opt-in promises transmit only enqueues, without pumping or waiting.
+        fn tx_ring_len(&self) -> Option<u32> {
+            None
+        }
+        fn irq_vector(&self) -> Option<u16> {
+            None
+        }
+        fn rearm_irq(&self) -> bool {
+            false
+        }
+        fn mask_irq(&self) {}
+        fn drain_rx(&self) -> bool {
+            false
+        }
         fn link_up(&self) -> bool;
+        fn link_details(&self) -> (u32, u32) {
+            (0, 0)
+        }
         fn failed(&self) -> bool;
     }
     struct Bound {
@@ -357,6 +462,11 @@ pub mod network {
         nic: Arc<dyn Nic>,
         polling: AtomicBool,
         transmitting: AtomicBool,
+        carrier: AtomicBool,
+        /// Last details acknowledged by the kernel. PM invalidates this
+        /// cache when it publishes a carrier-only update.
+        reported_link: Lock<Option<(bool, u32, u32)>>,
+        draining: AtomicBool,
     }
     static DEVICES: Lock<Vec<Arc<Bound>>> = Lock::new(Vec::new());
     fn lookup(token: u64) -> Option<Arc<Bound>> {
@@ -378,41 +488,149 @@ pub mod network {
             return Err(-5);
         }
         let mut ifindex = 0;
+        let control_v1 = nic.control_v1();
         // SAFETY: live MAC/output, static callbacks. Kernel removes callbacks
         // and drains their upcalls before unloading the module text.
         result(unsafe {
-            ffi::narf_netif_register_with_context(
-                device.token,
-                mac.as_ptr(),
-                tx as *const () as usize,
-                &mut ifindex,
-            )
+            if control_v1 {
+                ffi::narf_netif_register_with_metadata(
+                    device.token,
+                    mac.as_ptr(),
+                    tx_meta as *const () as usize,
+                    &mut ifindex,
+                )
+            } else {
+                ffi::narf_netif_register_with_context(
+                    device.token,
+                    mac.as_ptr(),
+                    tx as *const () as usize,
+                    &mut ifindex,
+                )
+            }
         })?;
+        let supports_pm = nic.supports_pm();
+        let irq = nic.irq_vector();
+        let ring_len = nic.tx_ring_len();
+        if let Some(len) = ring_len {
+            // SAFETY: Nic's opt-in promises the nonblocking FIFO contract.
+            result(unsafe { ffi::narf_netif_enable_tx_queue(device.token, ifindex, len) })?;
+        }
+        let carrier = nic.link_up();
         // SAFETY: newly registered interface belongs to this device grant.
-        result(unsafe {
-            ffi::narf_netif_set_link(device.token, ifindex, u32::from(nic.link_up()))
-        })?;
+        result(unsafe { ffi::narf_netif_set_link(device.token, ifindex, u32::from(carrier)) })?;
         DEVICES.lock().push(Arc::new(Bound {
             token: device.token,
             ifindex,
             nic,
             polling: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
+            carrier: AtomicBool::new(carrier),
+            reported_link: Lock::new(None),
+            draining: AtomicBool::new(false),
         }));
+        if ring_len.is_some() {
+            // SAFETY: drain only moves packets; firmware/recovery stay in poll.
+            result(unsafe {
+                ffi::narf_netif_set_rx_drain(device.token, ifindex, drain as *const () as usize)
+            })?;
+        }
+        if supports_pm {
+            // SAFETY: live device binding; teardown withdraws PM and pins upcalls.
+            result(unsafe {
+                ffi::narf_device_pm_register(device.token, pm as *const () as usize)
+            })?;
+        }
+        if control_v1 {
+            // SAFETY: control callback is pinned and withdrawn with the device.
+            result(unsafe {
+                ffi::narf_netif_set_control(device.token, ifindex, control as *const () as usize)
+            })?;
+        }
         // SAFETY: static poll callback and device token remain valid until the kernel drains upcalls.
         result(unsafe {
-            ffi::narf_spawn_poller(device.token, poll as *const () as usize, device.token)
+            if let Some(vector) = irq {
+                ffi::narf_spawn_irq_poller(
+                    device.token,
+                    vector,
+                    poll as *const () as usize,
+                    device.token,
+                )
+            } else if ring_len.is_some() {
+                ffi::narf_spawn_budgeted_poller(
+                    device.token,
+                    poll as *const () as usize,
+                    device.token,
+                )
+            } else {
+                ffi::narf_spawn_poller(device.token, poll as *const () as usize, device.token)
+            }
         })
     }
-    extern "C" fn tx(token: u64, frame: *const u8, len: usize) -> i32 {
-        if frame.is_null() || !(14..=1514).contains(&len) {
+    extern "C" fn control(token: u64, op: u32, data: *mut u8, len: usize) -> i32 {
+        if data.is_null() || len > 32784 {
             return -22;
         }
         let Some(device) = lookup(token) else {
             return -19;
         };
-        let Some(_busy) = enter(&device.transmitting) else {
-            return -11;
+        let Some(_busy) = enter(&device.polling) else {
+            return -16;
+        };
+        // SAFETY: kernel lends an exclusive in-bounds control buffer for this call.
+        device
+            .nic
+            .control(op, unsafe { core::slice::from_raw_parts_mut(data, len) })
+    }
+    extern "C" fn tx_meta(token: u64, frame: *const u8, len: usize, bits: u64) -> i32 {
+        if bits & !0x0000_ffff_ffff_001f != 0 || bits & 3 == 3 {
+            return -22;
+        }
+        let meta = super::net::TxMeta {
+            csum_l4: match bits & 3 {
+                1 => Some(super::net::L4CsumKind::Tcp),
+                2 => Some(super::net::L4CsumKind::Udp),
+                _ => None,
+            },
+            tso_mss: (bits & 4 != 0).then_some((bits >> 16) as u16),
+            vlan_tag: (bits & 8 != 0).then_some((bits >> 32) as u16),
+            more: bits & 16 != 0,
+        };
+        tx_inner(token, frame, len, meta)
+    }
+    extern "C" fn pm(token: u64, event: u32) -> i32 {
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        let Some(_busy) = enter(&device.polling) else {
+            return -16;
+        };
+        let rc = device.nic.power_event(event);
+        if event == 1 || event & 0x100 != 0 {
+            let carrier = device.nic.link_up();
+            // SAFETY: same live device binding as the pinned PM callback.
+            let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
+            device.carrier.store(carrier, Ordering::Release);
+            *device.reported_link.lock() = None;
+        }
+        rc
+    }
+    extern "C" fn tx(token: u64, frame: *const u8, len: usize) -> i32 {
+        tx_inner(token, frame, len, super::net::TxMeta::plain())
+    }
+    fn tx_inner(token: u64, frame: *const u8, len: usize, meta: super::net::TxMeta) -> i32 {
+        if frame.is_null() || !(14..=16384).contains(&len) {
+            return -22;
+        }
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        let _busy = if device.nic.tx_ring_len().is_none() {
+            let Some(busy) = enter(&device.transmitting) else {
+                return -11;
+            };
+            Some(busy)
+        } else {
+            None
         };
         if device.nic.failed() {
             return -5;
@@ -424,7 +642,7 @@ pub mod network {
         match device
             .nic
             // SAFETY: the synchronous TX upcall supplies len readable bytes for this call.
-            .transmit(unsafe { core::slice::from_raw_parts(frame, len) })
+            .transmit_meta(unsafe { core::slice::from_raw_parts(frame, len) }, meta)
         {
             Ok(()) => 0,
             Err(error) => error,
@@ -437,17 +655,78 @@ pub mod network {
         let Some(_busy) = enter(&device.polling) else {
             return 0;
         };
+        device.nic.mask_irq();
         if device.nic.failed() {
+            if device.nic.tx_ring_len().is_some() {
+                let _ = tx_quiesce(token);
+                let _ = tx_reset(token, false);
+            }
+            narf_module_rt::printkln!(
+                "module-net: ifindex={} device failed; stopping poller",
+                device.ifindex
+            );
             // SAFETY: owner/device/ifindex are validated by the KABI.
             let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, 0) };
             return -5;
         }
-        device.nic.poll();
+        let more = device.nic.poll_budget();
+        let carrier = device.nic.link_up();
+        let (speed, duplex) = device.nic.link_details();
+        let link = (carrier, speed, duplex);
+        if *device.reported_link.lock() == Some(link) {
+            return i32::from(more || device.nic.rearm_irq());
+        }
         // SAFETY: KABI validates the interface against this device and owner.
-        let _ = unsafe {
-            ffi::narf_netif_set_link(token, device.ifindex, u32::from(device.nic.link_up()))
+        let result = unsafe {
+            ffi::narf_netif_set_link_info(token, device.ifindex, u32::from(carrier), speed, duplex)
         };
-        0
+        if result == 0 {
+            *device.reported_link.lock() = Some(link);
+        }
+        if result == 0 && device.carrier.swap(carrier, Ordering::Relaxed) != carrier {
+            narf_module_rt::printkln!(
+                "module-net: ifindex={} carrier {}",
+                device.ifindex,
+                if carrier { "up" } else { "down" }
+            );
+        }
+        i32::from(more || device.nic.rearm_irq())
+    }
+    extern "C" fn drain(token: u64) -> i32 {
+        let Some(device) = lookup(token) else {
+            return 0;
+        };
+        let Some(_guard) = enter(&device.draining) else {
+            return 0;
+        };
+        if device.nic.failed() {
+            return 0;
+        }
+        i32::from(device.nic.drain_rx())
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_complete(token: u64, packets: u32, bytes: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: FIFO batch from this device, outside the driver lock.
+        result(unsafe { ffi::narf_netif_tx_complete(token, device.ifindex, packets, bytes) })
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_quiesce(token: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: poll context with no ring lock held.
+        result(unsafe { ffi::narf_netif_tx_quiesce(token, device.ifindex) })
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_reset(token: u64, running: bool) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: caller has quiesced admissions and completed recovery.
+        result(unsafe { ffi::narf_netif_tx_reset(token, device.ifindex, u32::from(running)) })
+    }
+    #[allow(dead_code)]
+    pub fn tx_suspend(token: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: PM quiesced admissions and confirmed descriptor reset.
+        result(unsafe { ffi::narf_netif_tx_reset(token, device.ifindex, 2) })
     }
     pub fn deliver(token: u64, frame: &mut [u8]) {
         let Some(device) = lookup(token) else {

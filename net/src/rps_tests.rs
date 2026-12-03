@@ -46,6 +46,7 @@ fn setup() -> u32 {
     rps::__set_inline_for_test(true);
     crate::tcp::core::__reset_for_test();
     crate::route::__reset_for_test();
+    crate::ifaddr::__reset_for_test();
     crate::arp_cache::__reset_for_test();
     crate::bypass::__reset_for_test();
     crate::netfilter::__reset_all_for_test();
@@ -54,7 +55,6 @@ fn setup() -> u32 {
     iface::set_iface_ipv4_fields(IFACE, LOCAL_IP, PEER_IP);
     iface::add_addr(IFACE, LOCAL_IP, 24);
     crate::arp_cache::insert(IFACE, PEER_IP, PEER_MAC);
-    crate::tcp_stack::__arp_insert_legacy(PEER_IP, PEER_MAC);
     crate::tcp_stack::init();
     iface::ifindex_of(IFACE).unwrap_or(0)
 }

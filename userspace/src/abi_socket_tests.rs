@@ -13439,7 +13439,6 @@ fn smoke_abi_socket_ping_honours_device_source_and_recvttl() -> TestResult {
             narf_net::iface::add_addr(name, ip, 22);
             narf_net::arp_cache::insert(name, PEER, PEER_MAC);
         }
-        narf_net::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
         A_TX.lock().clear();
         B_TX.lock().clear();
         let result = (|| -> Result<(), &'static str> {
@@ -13603,7 +13602,6 @@ fn smoke_abi_socket_tcp_connect_keeps_bound_address_port_and_device() -> TestRes
             narf_net::iface::add_addr(name, ip, 22);
             narf_net::arp_cache::insert(name, PEER, PEER_MAC);
         }
-        narf_net::tcp_stack::__arp_insert_legacy(PEER, PEER_MAC);
         A_TX.lock().clear();
         B_TX.lock().clear();
         let result = (|| -> Result<(), &'static str> {
@@ -13642,6 +13640,63 @@ fn smoke_abi_socket_tcp_connect_keeps_bound_address_port_and_device() -> TestRes
 kernel_test_in!(
     "syscall_abi/tcp-bind-connect",
     smoke_abi_socket_tcp_connect_keeps_bound_address_port_and_device
+);
+
+/// Two IPv4 wildcard TCP listeners can own a port on disjoint devices.
+fn smoke_abi_tcp_listen_on_two_devices() -> TestResult {
+    with_setup(|| {
+        let name = narf_net::iface::register("abi-ln%d", [2, 0, 0, 0, 49, 1], |_, _| Ok(()));
+        let lo = sockopt_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK)?;
+        let nic = sockopt_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK)?;
+        let client = sockopt_socket(AF_INET, SOCK_STREAM)?;
+        let duplicate = sockopt_socket(AF_INET, SOCK_STREAM)?;
+        let endpoint = sockaddr_in(0, 34127);
+        let result = (|| {
+            // Narrow the first reservation after bind. Its sibling may now take the port.
+            sockopt_bind(lo, &endpoint)?;
+            if sockopt_set(lo, SOL_SOCKET, SO_BINDTODEVICE, b"lo")? != 0
+                || sockopt_set(nic, SOL_SOCKET, SO_BINDTODEVICE, name.as_bytes())? != 0
+            {
+                return Err("failed to bind the listeners to their devices");
+            }
+            sockopt_bind(nic, &endpoint)?;
+            for fd in [lo, nic] {
+                if call(Syscall::SocketListen.raw(), a1(fd, 4)) != Some(0) {
+                    return Err("listen failed for a device-scoped reservation");
+                }
+            }
+            if call(
+                Syscall::SocketBind.raw(),
+                a2(duplicate, endpoint.as_ptr() as u64, 16),
+            ) != Some(-98)
+            {
+                return Err("an unbound device overlapped two wildcard listeners");
+            }
+            let local = sockaddr_in(0x7f00_0001, 34127);
+            if call(
+                Syscall::SocketConnect.raw(),
+                a2(client, local.as_ptr() as u64, 16),
+            ) != Some(0)
+            {
+                return Err("local connect missed the loopback listener");
+            }
+            if call(Syscall::SocketAccept.raw(), a0(nic)) != Some(EAGAIN) {
+                return Err("NIC listener received a loopback connection");
+            }
+            let accepted = call(Syscall::SocketAccept.raw(), a0(lo))
+                .filter(|fd| *fd >= 0)
+                .ok_or("loopback listener lost its connection")?;
+            sockopt_close(&[accepted as u64]);
+            Ok(())
+        })();
+        sockopt_close(&[duplicate, client, nic, lo]);
+        narf_net::iface::unregister(&name);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-bind-listen",
+    smoke_abi_tcp_listen_on_two_devices
 );
 
 /// systemd-resolved's `link_address_update_rtnl` reads IFA_FLAGS from every

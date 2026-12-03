@@ -109,6 +109,7 @@ added to the `kernel_abi!{}` block. `dev` = device token the probe received.
 **Stage 1 — PCI + MMIO**
 ```
 narf_pci_prepare_probe(dev) -> i32                 // park inherited DMA/decode, checked D0 entry
+narf_mlx4_reset(dev) -> i32                       // fresh ConnectX-3 PF reset + PCI restore
 narf_pci_enable(dev, cmd_bits: u16) -> i32          // set/readback Command, cap-checked
 narf_bar_map(dev, bar_idx: u8) -> u64               // -> mmio handle (0 = fail)
 narf_mmio_read32(dev, mmio: u64, off: u64, out: *mut u32) -> i32
@@ -125,6 +126,13 @@ and programming every DMA ring. PCIe No Snoop Enable is cleared/readback for
 cached coherent DMA; unrelated controls and RW1C Device Status are preserved.
 `narf_pci_enable` returns `-EIO` when configuration disappears or requested bits
 do not latch. Preparation is not a DMA completion or teardown fence.
+
+`narf_mlx4_reset` follows `narf_pci_prepare_probe` for a fresh ConnectX-3 PF
+before any BAR/DMA/poller/interface resources are published. It claims the
+hardware ownership register, performs the Linux semaphore/reset sequence,
+and restores a PCI snapshot captured by the kernel. Wrong owner/token,
+other PCI IDs, live resources, semaphore timeout and unavailable hardware
+fail. It grants no raw header-write interface and is not a live reset API.
 
 The first ABI intentionally exports only the 32-bit MMIO width needed by
 e1000. PCI configuration reads and additional MMIO widths are not part of the

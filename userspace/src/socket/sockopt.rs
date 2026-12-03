@@ -22,6 +22,9 @@
 
 use super::*;
 
+const SOL_RAW: u32 = 255;
+const ICMP_FILTER: u32 = 1;
+
 mod ip;
 mod ipv6;
 mod sol_socket;
@@ -801,6 +804,9 @@ impl SocketFile {
     ) -> Option<SocketOpResult> {
         match level {
             SOL_SOCKET => self.sol_socket_set(name, value),
+            SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
+                Some(self.icmp_filter_set(name, value))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
             IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
             IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
@@ -826,6 +832,9 @@ impl SocketFile {
     ) -> Option<SocketOpResult> {
         match level {
             SOL_SOCKET => self.sol_socket_get(name, buf),
+            SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
+                Some(self.icmp_filter_get(name, buf))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
             IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
@@ -834,6 +843,42 @@ impl SocketFile {
             IPPROTO_UDP if self.is_udp() => Some(self.udp_get(name, buf)),
             _ => None,
         }
+    }
+
+    fn icmp_filter_set(&self, name: u32, bytes: &[u8]) -> SocketOpResult {
+        if name != ICMP_FILTER {
+            return ENOPROTOOPT_R;
+        }
+        let mut state = self.state.lock();
+        let SocketState::InetRaw {
+            protocol: IPPROTO_ICMP,
+            icmp_filter,
+            ..
+        } = &mut *state
+        else {
+            return SocketOpResult::Err(SockError::NotSupported);
+        };
+        let n = bytes.len().min(4);
+        let mut mask = icmp_filter.to_ne_bytes();
+        mask[..n].copy_from_slice(&bytes[..n]);
+        *icmp_filter = u32::from_ne_bytes(mask);
+        OK
+    }
+
+    fn icmp_filter_get(&self, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        if name != ICMP_FILTER {
+            return ENOPROTOOPT_R;
+        }
+        let state = self.state.lock();
+        let SocketState::InetRaw {
+            protocol: IPPROTO_ICMP,
+            icmp_filter,
+            ..
+        } = &*state
+        else {
+            return SocketOpResult::Err(SockError::NotSupported);
+        };
+        put_bytes(buf, &icmp_filter.to_ne_bytes())
     }
 
     pub(super) fn icmp6_set(&self, name: u32, value: &[u8]) -> Option<SocketOpResult> {

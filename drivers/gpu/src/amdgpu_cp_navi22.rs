@@ -192,8 +192,8 @@ pub(crate) struct Layout {
     pub sdma_high: Option<u64>,
     pub nbio: u64,
     /// HDP 5.0's bank, whose read cache is invalidated before the CPU samples
-    /// engine writes and in every ring/IB frame. HDP 5.2.1 (Raphael) has no
-    /// read cache (`hdp_v5_2_funcs` has no `invalidate_hdp`): `None`.
+    /// engine writes and in every ring/IB frame. Native x86 APUs skip these
+    /// invalidations with either HDP revision.
     /// Nonzero, so the option costs no space: this layout is copied into every
     /// register access, and the queue owners' futures carry those copies.
     pub hdp: Option<core::num::NonZeroU64>,
@@ -266,7 +266,7 @@ impl Layout {
     }
     /// Raphael: GC 10.3.6 with SDMA 5.2.6, the NBIO 7.2 segment-2 bank (the
     /// doorbell aperture, self-ring and HDP flush request/done keep their NBIO
-    /// 2.3 offsets there), HDP 5.2.1 and OSSSYS 5.0.x/5.2.x (`navi10_ih`, one
+    /// 2.3 offsets there), HDP 5.2.0/5.2.1 and OSSSYS 5.0.x/5.2.x (`navi10_ih`, one
     /// header) for the IH VMID LUT.
     pub(crate) fn resolve_raphael(gpu: &AmdGpu) -> Result<Self, Error> {
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did)
@@ -280,7 +280,12 @@ impl Layout {
             bank(gpu, id, versions, index, last).map_err(|_| Error::Unsupported)
         };
         reg(ip::HW_ID_SDMA0, &[profile.sdma_version], 0, 0)?;
-        reg(ip::HW_ID_HDP, &[(5, 2, 1)], 0, 0)?;
+        reg(
+            ip::HW_ID_HDP,
+            crate::amdgpu_rdna2::RAPHAEL_HDP_VERSIONS,
+            0,
+            0,
+        )?;
         let nbio = crate::amdgpu_nbio_v7_2::Banks::resolve(gpu).ok_or(Error::Unsupported)?;
         let layout = Self {
             profile,
@@ -290,6 +295,7 @@ impl Layout {
                 reg(ip::HW_ID_GC, &[profile.gc_version], 1, LAST_GC1)?,
             ],
             nbio: nbio.bif,
+            // amdgpu_device_invalidate_hdp skips native x86 APUs on either revision.
             hdp: None,
             oss: reg(
                 ip::HW_ID_OSSSYS,

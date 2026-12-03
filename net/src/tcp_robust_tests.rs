@@ -55,7 +55,6 @@ fn reset(name: &'static str, local: [u8; 4]) -> [u8; 4] {
     iface::add_addr(name, local, 24);
     let peer = [local[0], local[1], local[2], 2];
     let peer_mac = [0x52, 0x54, 0, 0, 0, 1];
-    crate::tcp_stack::__arp_insert_legacy(peer, peer_mac);
     arp_cache::insert(name, peer, peer_mac);
     peer
 }
@@ -422,6 +421,21 @@ fn smoke_connect_fails_ehostunreach_when_arp_gives_up() -> TestResult {
         return TestResult::Fail("the failed neighbour kept its queue");
     }
     core::release(id);
+    let Ok(retry) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+        return TestResult::Fail("a new connect could not retry the failed neighbour");
+    };
+    if arp_requests_for(&drain(), peer) != 1 {
+        return TestResult::Fail("a new send to a failed neighbour must solicit it again");
+    }
+    let recovered_mac = [2, 0, 0, 0, 0, 8];
+    arp_reply("tcp-rob-neigh-fail", local, peer, recovered_mac);
+    if !tcp_frames(&drain())
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_SYN != 0 && f[..6] == recovered_mac)
+    {
+        return TestResult::Fail("the recovered neighbour did not release the new SYN");
+    }
+    core::release(retry);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -1716,7 +1730,6 @@ fn backpressure_conn(
     iface::add_addr(name, local, 24);
     let peer = [local[0], local[1], local[2], 2];
     let peer_mac = [0x52, 0x54, 0, 0, 0, 1];
-    crate::tcp_stack::__arp_insert_legacy(peer, peer_mac);
     arp_cache::insert(name, peer, peer_mac);
     let nic = FakeNic::new();
     let _ = iface::set_tx_backpressure(name, nic.clone());

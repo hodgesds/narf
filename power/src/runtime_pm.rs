@@ -1067,7 +1067,7 @@ impl RuntimePmDevice {
     }
 
     /// `rpm_resume`.
-    fn rpm_resume<'a>(
+    pub(crate) fn rpm_resume<'a>(
         self: &'a Arc<Self>,
         flags: RpmFlags,
     ) -> Pin<Box<dyn Future<Output = Result<RpmOk, RpmError>> + Send + 'a>> {

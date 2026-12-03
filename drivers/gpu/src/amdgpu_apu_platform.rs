@@ -7,15 +7,10 @@
 //! APU platform singleton retained the owner. On an APU-only machine
 //! `gpu_temp_mc` therefore stayed `None`. This module is the attach:
 //!
-//!   1. resolve the bound APU controller's register window (`gpu.regs`)
-//!      and MP1 mailbox base (`mp1_mailbox_base`, window 1 on APUs);
-//!   2. ask the SMU itself which generation it is (`detect_version` —
-//!      `GetDriverIfVersion` → `SmuVersion::from_driver_if`); only
-//!      SMU 12 (Renoir, driver-IF 0x0F) and SMU 13.0.4 (Phoenix,
-//!      driver-IF 0x07) resolve, so any other generation is refused
-//!      by the hardware's own answer, not by a family table —
-//!      Raphael's SMU answers 5 (`amdgpu_smu_raphael`), and no new
-//!      version constant is invented here;
+//!   1. resolve the discovered MP1 IP and its register mailbox;
+//!   2. on Renoir or Phoenix, ask that IP for its driver-interface version
+//!      and require its matching metrics ABI. Other MP1 generations use
+//!      different message or table definitions and keep their own owner;
 //!   3. allocate the owner with its own DMA-coherent buffer
 //!      (`with_coherent_buffer`), publish the buffer's address once
 //!      (`publish_dram_addr`), begin an epoch and spawn the 1 s
@@ -119,11 +114,13 @@ pub(crate) fn attach() {
         if !gpu.is_apu() {
             return None;
         }
-        let mp1_base = gpu.mp1_mailbox_base()?;
-        Some((gpu.regs, mp1_base))
+        use crate::amdgpu_discovery::{find_ip, HW_ID_MP1};
+        let mp1 = find_ip(&gpu.ip_blocks, HW_ID_MP1, 0)?;
+        let version = (mp1.major, mp1.minor, mp1.revision);
+        Some((gpu.regs, gpu.mp1_mailbox_base()?, version))
     })
     .flatten();
-    let Some((regs, mp1_base)) = resolved else {
+    let Some((regs, mp1_base, mp1_ip)) = resolved else {
         let _ = writeln!(
             narf_console::Writer,
             "amdgpu: APU telemetry not attached: no APU controller or MP1 mailbox window"
@@ -131,15 +128,15 @@ pub(crate) fn attach() {
         return;
     };
     let mut mailbox = SmuRegsOwned::new(regs);
-    // Ask the SMU which generation it is: only driver-IF 0x0F
-    // (SMU 12) and 0x07 (SMU 13.0.4) resolve. Anything else is
-    // refused here — by the hardware's own answer, not by a table.
-    let version = match detect_version(&mut mailbox, mp1_base) {
+    let version = match detect_version(&mut mailbox, mp1_base, mp1_ip) {
         Some(version) => version,
         None => {
             let _ = writeln!(
                 narf_console::Writer,
-                "amdgpu: APU telemetry not attached: SMU driver-IF version unrecognised (not SMU 12 / 13.0.4)"
+                "amdgpu: no Renoir/Phoenix telemetry ABI for MP1 {}.{}.{}",
+                mp1_ip.0,
+                mp1_ip.1,
+                mp1_ip.2
             );
             return;
         }

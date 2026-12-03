@@ -2132,10 +2132,10 @@ kernel_test_in!("drivers/net/tg3", smoke_tg3_multi_instance_cookie_dispatch);
 
 fn smoke_r8169_tso_desc_encode() -> TestResult {
     // Corrected v2 layout: GTSENV + GTTCPHO in word0
-    // (`flags_len`), MSS + csum bits in word1 (`vlan`). The
+    // (`flags_len`), MSS only in word1 (`vlan`). The
     // previous version of this test asserted GTSENV in word1,
     // which would have corrupted the MSS field.
-    use crate::r8169::{Desc, TD1_IPv4_CS, TD1_GTSENV4, TD1_MSS_SHIFT, TD1_TCP_CS};
+    use crate::r8169::{Desc, TD1_GTSENV4, TD1_MSS_SHIFT};
     use narf_drivers_net_realtek::features::{v2_tso_words, IpVersion};
     let Some(words) = v2_tso_words(IpVersion::V4, 1448, 34, None) else {
         return TestResult::Fail("r8169 TSO: v2_tso_words rejected a valid request");
@@ -2149,15 +2149,10 @@ fn smoke_r8169_tso_desc_encode() -> TestResult {
     // position against word1 is meaningless: MSS 1448 sets it
     // legitimately. Pin the whole word instead; any stray bit
     // (including a leaked GTSENV) fails this exact check.
-    if d.vlan != (TD1_IPv4_CS | TD1_TCP_CS | (1448u32 << TD1_MSS_SHIFT)) {
-        return TestResult::Fail("r8169 TSO: word1 is not MSS + csum bits");
+    if d.vlan != (1448u32 << TD1_MSS_SHIFT) {
+        return TestResult::Fail("r8169 TSO: word1 is not MSS only");
     }
-    if d.vlan & TD1_IPv4_CS == 0 {
-        return TestResult::Fail("r8169 TSO: TD1_IPv4_CS not set");
-    }
-    if d.vlan & TD1_TCP_CS == 0 {
-        return TestResult::Fail("r8169 TSO: TD1_TCP_CS not set");
-    }
+
     if (d.vlan >> TD1_MSS_SHIFT) & 0x7FF != 1448 {
         return TestResult::Fail("r8169 TSO: mss wrong");
     }
@@ -2190,7 +2185,7 @@ kernel_test_in!("drivers/net/r8169", smoke_r8169_csum_offload_bits);
 
 fn smoke_rtl8125_tso_desc_encode() -> TestResult {
     // Same corrected v2 layout as r8169 (see above).
-    use crate::rtl8125::{TD1_IPv4_CS, TxDesc, TD1_GTSENV4, TD1_MSS_SHIFT, TD1_TCP_CS};
+    use crate::rtl8125::{TxDesc, TD1_GTSENV4, TD1_MSS_SHIFT};
     use narf_drivers_net_realtek::features::{v2_tso_words, IpVersion};
     let Some(words) = v2_tso_words(IpVersion::V4, 1448, 34, None) else {
         return TestResult::Fail("rtl8125 TSO: v2_tso_words rejected a valid request");
@@ -2204,15 +2199,10 @@ fn smoke_rtl8125_tso_desc_encode() -> TestResult {
     // position against word1 is meaningless: MSS 1448 sets it
     // legitimately. Pin the whole word instead; any stray bit
     // (including a leaked GTSENV) fails this exact check.
-    if d.vlan != (TD1_IPv4_CS | TD1_TCP_CS | (1448u32 << TD1_MSS_SHIFT)) {
-        return TestResult::Fail("rtl8125 TSO: word1 is not MSS + csum bits");
+    if d.vlan != (1448u32 << TD1_MSS_SHIFT) {
+        return TestResult::Fail("rtl8125 TSO: word1 is not MSS only");
     }
-    if d.vlan & TD1_IPv4_CS == 0 {
-        return TestResult::Fail("rtl8125 TSO: TD1_IPv4_CS not set");
-    }
-    if d.vlan & TD1_TCP_CS == 0 {
-        return TestResult::Fail("rtl8125 TSO: TD1_TCP_CS not set");
-    }
+
     if (d.vlan >> TD1_MSS_SHIFT) & 0x7FF != 1448 {
         return TestResult::Fail("rtl8125 TSO: mss wrong");
     }
@@ -2523,7 +2513,7 @@ fn smoke_rtl8126_phystat_decode_5g() -> TestResult {
 kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_phystat_decode_5g);
 
 fn smoke_rtl8126_tso_desc_encode() -> TestResult {
-    // TSO descriptor: TD1_GTSENV4 + csum bits + MSS field.
+    // TSO descriptor: TD1_GTSENV4 + MSS field.
     // Same v2 offload path as RTL8125. Linux r8169_main.c `rtl8169_tso_csum_v2`.
     // Corrected layout: GTSENV in word0 (`flags_len`), MSS +
     // csum bits in word1 (`vlan`).
@@ -2541,15 +2531,10 @@ fn smoke_rtl8126_tso_desc_encode() -> TestResult {
     // position against word1 is meaningless: MSS 1448 sets it
     // legitimately. Pin the whole word instead; any stray bit
     // (including a leaked GTSENV) fails this exact check.
-    if d.vlan != (TD1_IPv4_CS | TD1_TCP_CS | (1448u32 << TD1_MSS_SHIFT)) {
-        return TestResult::Fail("rtl8126 TSO: word1 is not MSS + csum bits");
+    if d.vlan != (1448u32 << TD1_MSS_SHIFT) {
+        return TestResult::Fail("rtl8126 TSO: word1 is not MSS only");
     }
-    if d.vlan & TD1_IPv4_CS == 0 {
-        return TestResult::Fail("rtl8126 TSO: TD1_IPv4_CS not set");
-    }
-    if d.vlan & TD1_TCP_CS == 0 {
-        return TestResult::Fail("rtl8126 TSO: TD1_TCP_CS not set");
-    }
+
     if (d.vlan >> TD1_MSS_SHIFT) & 0x7FF != 1448 {
         return TestResult::Fail("rtl8126 TSO: mss wrong");
     }

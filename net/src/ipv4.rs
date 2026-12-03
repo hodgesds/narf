@@ -220,7 +220,7 @@ const FRAME_BUF: usize = 1514;
 /// - Broadcast destinations are sent to the Ethernet broadcast MAC.
 ///
 /// An unresolved next hop does not block: the frame is queued on the
-/// neighbour (`tcp_stack::neigh_output_in`, Linux `neigh_output`) and sent
+/// neighbour (`tcp_stack::neigh_output_on`, Linux `neigh_output`) and sent
 /// when the ARP reply arrives, or dropped if resolution gives up.
 /// `Err(SendError::ArpTimeout)` means there is no next hop at all (off-link
 /// with no gateway).
@@ -238,12 +238,18 @@ pub fn ipv4_send(
         return Err(SendError::TooLarge);
     }
 
-    // Determine the next-hop IP for ARP resolution.
+    // A device-bound route supplies the gateway even when both ports share
+    // a prefix. A standalone address binding may have no FIB entry yet.
     let dst_raw = dst.to_u32();
     let mask_raw = binding.netmask.to_u32();
     let addr_raw = binding.addr.to_u32();
-    let nexthop_ip = if dst == Ipv4Addr::BROADCAST || (dst_raw & mask_raw) == (addr_raw & mask_raw)
+    let nexthop_ip = if dst == Ipv4Addr::BROADCAST {
+        dst
+    } else if let Some(route) =
+        crate::route::route_lookup_raw_oif_in(snap.net_ns_id, dst, Some(iface_name))
     {
+        route.gateway.unwrap_or(dst)
+    } else if (dst_raw & mask_raw) == (addr_raw & mask_raw) {
         dst
     } else {
         binding.gateway.ok_or(SendError::ArpTimeout)?
@@ -276,8 +282,9 @@ pub fn ipv4_send(
             .map_err(|_| SendError::DriverError);
     }
     let mut owned = frame[..total].to_vec();
-    crate::tcp_stack::neigh_output_in(
-        0,
+    crate::tcp_stack::neigh_output_on(
+        snap.net_ns_id,
+        iface_name,
         nexthop_ip.0,
         total,
         alloc::boxed::Box::new(move |mac| {

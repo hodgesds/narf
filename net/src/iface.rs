@@ -1711,7 +1711,7 @@ pub fn unregister(name: &str) -> bool {
         }
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
-        crate::arp_cache::remove_interface_pending(name);
+        crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         net_sysfs_notify(NetSysfsEvent::Removed(name));
         // `unregister_netdevice_many_notify`: an up device is closed
@@ -2324,7 +2324,7 @@ fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
         // resolved there because pending entries include the old namespace,
         // so retaining it would leak queue capacity until teardown.
         crate::udp_sock::remove_interface(name);
-        crate::arp_cache::remove_interface_pending(name);
+        crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         crate::raw_sock::netdev_unregister_moved(old_ns, &moved);
     }
@@ -2367,6 +2367,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
             .collect()
     };
     for (entry, _) in &moved {
+        crate::udp_sock::remove_interface(&entry.name);
+        crate::arp_cache::remove_interface(&entry.name);
+        crate::tcp_stack::neigh_del_timers_on(&entry.name);
         crate::raw_sock::netdev_unregister_moved(net_ns_id, entry);
         crate::route::move_iface_routes(&entry.name, 0);
     }
@@ -2634,14 +2637,52 @@ pub fn for_dst(dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 }
 
 pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
-    if let Some(r) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
-        if let Some(s) = lookup_in(net_ns_id, &r.iface) {
-            if s.link_layer == LinkLayer::Ethernet {
-                return Some(s);
+    ethernet_route_in(net_ns_id, dst, 0).map(|route| route.dev)
+}
+
+/// IPv4 output parameters selected by a single route lookup.
+pub(crate) struct Ipv4Egress {
+    pub dev: NetIfaceSnapshot,
+    pub nexthop: [u8; 4],
+    pub src: [u8; 4],
+}
+
+impl Ipv4Egress {
+    pub(crate) fn from_route(dev: NetIfaceSnapshot, route: crate::route::RouteResult) -> Self {
+        let src = if route.src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
+            dev.ipv4
+        } else {
+            route.src.0
+        };
+        Self {
+            dev,
+            nexthop: route.nexthop.0,
+            src,
+        }
+    }
+}
+
+/// Keep the output device and next hop from one FIB lookup. If no Ethernet
+/// route exists, preserve the direct-send fallback through the primary NIC.
+pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
+    if oif != 0 {
+        let dev = by_index_in(net_ns_id, oif)?;
+        let route =
+            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
+        return Some(Ipv4Egress::from_route(dev, route));
+    }
+    if let Some(route) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
+        if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
+            if dev.link_layer == LinkLayer::Ethernet {
+                return Some(Ipv4Egress::from_route(dev, route));
             }
         }
     }
-    primary_in(net_ns_id)
+    primary_in(net_ns_id).map(|dev| Ipv4Egress {
+        src: dev.ipv4,
+        dev,
+        nexthop: dst,
+    })
 }
 
 /// Send a complete Ethernet frame through the iface chosen by

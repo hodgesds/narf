@@ -23,6 +23,22 @@
 //! receive a `Cap<BusDeviceCap, Write>` minted on their behalf.
 
 use alloc::vec::Vec;
+#[path = "module_tx.rs"]
+mod module_tx;
+pub use module_tx::{
+    module_netif_enable_tx_queue, module_netif_tx_complete, module_netif_tx_quiesce,
+    module_netif_tx_reset, module_netif_tx_suspend,
+};
+
+#[path = "module_power.rs"]
+mod module_power;
+pub use module_power::{module_pci_power, module_power_device};
+
+#[path = "module_poll.rs"]
+mod module_poll;
+pub use module_poll::{
+    module_irq_mask_on_entry, module_netif_set_rx_drain, module_spawn_irq_poller,
+};
 
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -382,6 +398,87 @@ pub fn shutdown_bound(
     Ok(ran)
 }
 
+/// Linux attaches a newly registered PCI driver to the devices already on the
+/// bus. Our modules register before Stage::Device, so replay their attachment
+/// order for PCI network controllers. A ConnectX-3 Ethernet port can report
+/// subclass 0x80 ("other network controller"). Keep other devices in their
+/// walk slots and preserve PCI order between ports owned by the same module.
+fn order_module_network_devices(devices: &mut [BusDevice], matches: &[ModuleThunk]) {
+    let ports: Vec<_> = devices
+        .iter_mut()
+        .filter_map(|device| {
+            if device.id.class >> 16 != 0x02 || !matches!(device.kind, BusKind::Pcie { .. }) {
+                return None;
+            }
+            let module = matches
+                .iter()
+                .find(|m| (m.vendor, m.device) == (device.id.vendor, device.id.device))?;
+            let rank = matches.iter().position(|m| m.owner == module.owner)?;
+            Some((device, rank))
+        })
+        .collect();
+    let mut ordered: Vec<_> = ports
+        .iter()
+        .map(|(device, rank)| (*rank, **device))
+        .collect();
+    ordered.sort_by_key(|(rank, _)| *rank);
+    for ((slot, _), (_, device)) in ports.into_iter().zip(ordered) {
+        *slot = device;
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+fn smoke_module_network_attach_order() -> narf_kernel_test::TestResult {
+    extern "C" fn probe(_: u64, _: u64) -> i32 {
+        0
+    }
+    let driver = |owner, vendor, device| ModuleThunk {
+        owner,
+        device,
+        vendor,
+        name: "fixture",
+        thunk: probe,
+    };
+    let device = |bus, vendor, id, class| {
+        let addr = crate::addr::PcieAddr::new(0, bus, 0, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            kind: BusKind::Pcie {
+                addr,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+            id: crate::DeviceId {
+                vendor,
+                device: id,
+                class,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+        }
+    };
+    let mut devices = [
+        device(1, 0x15b3, 0x1003, 0x028000), // ConnectX-3 in Ethernet mode
+        device(2, 0x144d, 0xa808, 0x010802), // NVMe
+        device(3, 0x8086, 0x100e, 0x020000), // built-in Ethernet driver
+        device(5, 0x10ec, 0x8125, 0x020000), // RTL8125
+        device(6, 0x10ec, 0x8126, 0x020000),
+    ];
+    // Module order is Realtek then mlx4. Keep PCI order within Realtek,
+    // independent of the ID table, and leave NVMe and the built-in NIC in place.
+    let drivers = [
+        driver(10, 0x10ec, 0x8126),
+        driver(10, 0x10ec, 0x8125),
+        driver(11, 0x15b3, 0x1003),
+    ];
+    order_module_network_devices(&mut devices, &drivers);
+    if devices.map(|dev| dev.id.device) != [0x8125, 0xa808, 0x100e, 0x8126, 0x1003] {
+        return narf_kernel_test::TestResult::Fail("unexpected network probe order");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("bus", smoke_module_network_attach_order);
+
 /// Walk every device in the bus registry and bind a driver to it.
 ///
 /// For each device, the matching `PciMatch` entries form a
@@ -406,8 +503,8 @@ pub fn shutdown_bound(
 /// probe may append devices while the walk is running — bridge
 /// drivers do this, notably Intel VMD enumerating the functions
 /// behind the bridge (issue #933). Devices appended by an
-/// earlier probe in the same call are attempted, in registry
-/// order, before the call returns (bus spec §9.5). Every
+/// earlier probe in the same call are attempted as a fresh batch
+/// (including network module ordering) before the call returns (bus spec §9.5). Every
 /// device is attempted at most once per call: the registry is
 /// append-only during a walk (probes append via
 /// `append_devices`; `install` is an enumeration / test-setup
@@ -418,6 +515,7 @@ pub fn probe_all(
     authority.check_live()?;
     let drivers = registered();
     let mut devs = devices();
+    order_module_network_devices(&mut devs, &MODULE_THUNKS.lock());
     let mut bound = 0u32;
 
     // Index-based walk over a refreshable snapshot (bus spec
@@ -497,8 +595,9 @@ pub fn probe_all(
             // a same-length one ends the walk, and a shorter one
             // (not reachable today) defensively keeps the
             // snapshot already in hand.
-            let fresh = devices();
+            let mut fresh = devices();
             if fresh.len() > devs.len() {
+                order_module_network_devices(&mut fresh[idx..], &MODULE_THUNKS.lock());
                 devs = fresh;
             }
         }
@@ -637,9 +736,16 @@ pub type ModuleTxMetaFn =
 /// the stored registration).
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleTxCallback {
+    Metadata(extern "C" fn(u64, *const u8, usize, u64) -> i32),
     Legacy(ModuleTxFn),
     WithDevice(ModuleTxCtxFn),
     WithMeta(ModuleTxMetaFn, u64),
+}
+
+impl ModuleTxCallback {
+    fn supports_metadata(self) -> bool {
+        matches!(self, Self::Metadata(_) | Self::WithMeta(..))
+    }
 }
 
 /// A `TxMeta` as the `u64` a [`ModuleTxMetaFn`] receives: bits 0..1 the L4
@@ -661,7 +767,7 @@ pub fn pack_module_tx_meta(meta: &narf_net::TxMeta) -> u64 {
 }
 
 /// Domain/lifecycle gate for network-stack transmit callbacks.
-pub type ModuleTxCallGate = fn(u64, ModuleTxCallback, u64, &[u8]) -> i32;
+pub type ModuleTxCallGate = fn(u64, ModuleTxCallback, u64, &[u8], narf_net::TxMeta) -> i32;
 
 /// Wireless control-plane event callback. The native cfg80211 stack delivers
 /// scan/connect/key requests to a loadable Wi-Fi frontend through this
@@ -845,7 +951,19 @@ pub fn call_module_wireless_event(
     gate(owner, callback, token, event, payload)
 }
 
-fn call_module_tx(owner: u64, callback: ModuleTxCallback, token: u64, frame: &[u8]) -> i32 {
+fn call_module_tx(
+    owner: u64,
+    callback: ModuleTxCallback,
+    token: u64,
+    frame: &[u8],
+    meta: narf_net::TxMeta,
+) -> i32 {
+    let callback = match callback {
+        ModuleTxCallback::WithMeta(f, _) => {
+            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
+        }
+        other => other,
+    };
     let gate = MODULE_TX_CALL_GATE.load(core::sync::atomic::Ordering::Acquire);
     if gate == 0 {
         return -19;
@@ -853,7 +971,7 @@ fn call_module_tx(owner: u64, callback: ModuleTxCallback, token: u64, frame: &[u
     // SAFETY: only `set_module_tx_call_gate` writes this atomic and stores a
     // `ModuleTxCallGate` function address.
     let gate: ModuleTxCallGate = unsafe { core::mem::transmute(gate) };
-    gate(owner, callback, token, frame)
+    gate(owner, callback, token, frame, meta)
 }
 
 struct ModuleThunk {
@@ -935,6 +1053,9 @@ struct DeviceCtx {
     /// handle remains stale after free instead of aliasing a later allocation.
     dmabufs: Vec<Option<Cap<narf_io::DmaBuffer, Write>>>,
     retain_dma_on_teardown: bool,
+    power: Option<alloc::sync::Arc<crate::pci::device_power::DevicePower>>,
+    saved_msix: Option<crate::msix::MsixSavedState>,
+    power_parked: bool,
     /// MSI-X objects remain kernel-owned; modules see only bounded vector
     /// numbers and callback cookies.
     msix: Option<crate::msix::MsixTable>,
@@ -964,6 +1085,7 @@ struct ModuleIrq {
     callback: Option<ModuleCallbackFn>,
     cookie: u64,
     callback_id: u64,
+    mask: Option<(u64, u64)>,
 }
 
 #[derive(Copy, Clone)]
@@ -977,13 +1099,36 @@ struct ModuleNetIface {
     name: alloc::string::String,
     ifindex: u32,
     tx_callback: ModuleTxCallback,
+    tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
+    rx_drain: Option<ModuleCallbackFn>,
 }
 
 const MODULE_IRQ_HANDLER_NAME: &str = "module-msix";
 
-fn module_irq_claim_stub(_cookie: u64) -> narf_interrupts::IrqStatus {
-    // Dispatch has already advanced fire_count and woken waiters. Module code
-    // is deliberately deferred to a normal executor task.
+fn module_irq_claim_stub(cookie: u64) -> narf_interrupts::IrqStatus {
+    // No module text in hard IRQ context. Optional validated device-mask
+    // writes suppress further interrupts until the task finishes its budget.
+    let Some(vector) = narf_lib::context::current_irq_vector() else {
+        return narf_interrupts::IrqStatus::None;
+    };
+    let contexts = DEVICE_CTXS.lock();
+    if let Some(ctx) = contexts
+        .iter()
+        .find(|ctx| ctx.token == cookie && !ctx.power_parked)
+    {
+        for irq in ctx.irqs.iter().filter(|irq| irq.vector == vector) {
+            if let Some((bar, offset)) = irq.mask {
+                if let Some(mmio) = ctx.bars.get(bar as usize - 1) {
+                    let _ = ctx.cap.invoke(DeviceOp(|| {
+                        // SAFETY: mask registration validated this live BAR/range.
+                        unsafe {
+                            mmio.write32(offset, 0);
+                        }
+                    }));
+                }
+            }
+        }
+    }
     narf_interrupts::IrqStatus::Handled
 }
 
@@ -1038,6 +1183,9 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         bars: Vec::new(),
         dmabufs: Vec::new(),
         retain_dma_on_teardown: false,
+        power: None,
+        saved_msix: None,
+        power_parked: false,
         msix: None,
         msi: None,
         irqs: Vec::new(),
@@ -1078,6 +1226,9 @@ fn teardown_device_ctx(mut ctx: DeviceCtx) {
         .lock()
         .retain(|entry| entry.owner != ctx.owner);
     if let Some(iface) = ctx.net_iface.take() {
+        if let Some(queue) = iface.tx_queue {
+            queue.reset(false);
+        }
         let _ = narf_net::iface::unregister(&iface.name);
     }
     // Stop new MSI-X delivery before detaching handlers. The module lifecycle
@@ -1177,6 +1328,32 @@ pub fn module_device_publish<T>(
         .find(|ctx| ctx.owner == owner && ctx.token == token && ctx.cap.slot() == expected.slot())
         .ok_or(-19)?;
     ctx.cap.invoke(DeviceOp(publish)).map_err(|_| -19)
+}
+
+/// Claim/reset a fresh ConnectX-3 PF while retaining kernel-owned PCI state.
+pub fn module_mlx4_reset(owner: u64, token: u64) -> i32 {
+    let (device, cap) = {
+        let contexts = DEVICE_CTXS.lock();
+        let Some(ctx) = contexts
+            .iter()
+            .find(|c| c.owner == owner && c.token == token)
+        else {
+            return -19;
+        };
+        if !ctx.bars.is_empty()
+            || !ctx.dmabufs.is_empty()
+            || ctx.msix.is_some()
+            || ctx.poller.is_some()
+            || ctx.net_iface.is_some()
+        {
+            return -16;
+        }
+        (ctx.device, ctx.cap)
+    };
+    match crate::mlx4_reset::reset_pf(&cap, &device) {
+        Ok(()) => 0,
+        Err(_) => -5,
+    }
 }
 
 /// Normalize a fresh module context before its initial BAR/DMA setup.
@@ -1903,6 +2080,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
         callback: None,
         cookie: 0,
         callback_id: 0,
+        mask: None,
     });
     ctx.msix = Some(table);
     Ok(vector as u16)
@@ -1980,6 +2158,13 @@ fn clear_poller(owner: u64, token: u64, callback_id: u64) {
     };
     if ctx.poller.map(|p| p.callback_id) == Some(callback_id) {
         ctx.poller = None;
+        for irq in &mut ctx.irqs {
+            if irq.callback_id == callback_id {
+                irq.callback = None;
+                irq.cookie = 0;
+                irq.callback_id = 0;
+            }
+        }
     }
 }
 
@@ -2218,6 +2403,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
             callback: None,
             cookie: 0,
             callback_id: 0,
+            mask: None,
         });
     }
     ctx.msi = Some(cfg);
@@ -2443,6 +2629,27 @@ pub fn module_dma_alloc_mapped(
 /// polls immediately, then roughly every 1 ms while the callback returns zero.
 /// A non-zero return retires the poller.
 pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, cookie: u64) -> i32 {
+    spawn_poller(owner, token, callback, cookie, false, None)
+}
+
+/// Budgeted variant: 1 yields and polls again, 0 sleeps 1 ms; other values stop.
+pub fn module_spawn_budgeted_poller(
+    owner: u64,
+    token: u64,
+    callback: ModuleCallbackFn,
+    cookie: u64,
+) -> i32 {
+    spawn_poller(owner, token, callback, cookie, true, None)
+}
+
+fn spawn_poller(
+    owner: u64,
+    token: u64,
+    callback: ModuleCallbackFn,
+    cookie: u64,
+    budgeted: bool,
+    irq: Option<u8>,
+) -> i32 {
     let callback_id = {
         let mut g = DEVICE_CTXS.lock();
         let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
@@ -2453,6 +2660,17 @@ pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, c
         }
         if ctx.poller.is_some() {
             return -16;
+        }
+        if let Some(vector) = irq {
+            let Some(claim) = ctx.irqs.iter_mut().find(|i| i.vector == vector) else {
+                return -22;
+            };
+            if claim.callback.is_some() {
+                return -16;
+            }
+            claim.callback = Some(callback);
+            claim.cookie = cookie;
+            claim.callback_id = ctx.next_callback_id;
         }
         let callback_id = ctx.next_callback_id;
         ctx.next_callback_id = ctx.next_callback_id.saturating_add(1);
@@ -2469,39 +2687,75 @@ pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, c
             if !poller_is_live(owner, token, callback, cookie, callback_id) {
                 return;
             }
+            let observed = irq.map(narf_interrupts::fire_count);
+            // fire_count increments before the device's hard mask handler.
+            // Yield until a previously observed dispatch finishes; otherwise
+            // it could mask the NIC after this callback has rearmed it.
+            if irq.is_some_and(|v| narf_interrupts::dispatch::in_flight(v) != 0) {
+                narf_scheduler::yield_now().await;
+                continue;
+            }
             let result = call_module_callback(owner, callback, cookie);
-            record_callback_result(owner, token, result);
+            record_callback_result(
+                owner,
+                token,
+                if budgeted && result == 1 { 0 } else { result },
+            );
+            if budgeted && result == 1 {
+                narf_scheduler::yield_now().await;
+                continue;
+            }
             if result != 0 {
                 clear_poller(owner, token, callback_id);
                 return;
             }
-            narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            if let Some(vector) = irq {
+                // Construct the wait before rechecking the pre-poll counter:
+                // neither an IRQ during rearm nor during waiter setup is lost.
+                let wait =
+                    narf_interrupts::wait_for_irq_until(vector, narf_time::Deadline::after_ms(100));
+                if Some(narf_interrupts::fire_count(vector)) == observed {
+                    let _ = wait.await;
+                }
+            } else {
+                narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            }
         }
     });
     0
 }
 
 fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-    let (owner, cap, callback) = {
+    let (owner, cap, callback, queue) = {
         let g = DEVICE_CTXS.lock();
         let ctx = g.iter().find(|ctx| ctx.token == token).ok_or(())?;
         let iface = ctx.net_iface.as_ref().ok_or(())?;
-        (ctx.owner, ctx.cap, iface.tx_callback)
+        (
+            ctx.owner,
+            ctx.cap,
+            iface.tx_callback,
+            iface.tx_queue.clone(),
+        )
     };
-    // Only a meta-aware callback can honour offload requests; for the plain
-    // callbacks the interface advertises none, so non-plain metadata would
-    // mean the net registry and module contract drifted.
-    let callback = match callback {
-        ModuleTxCallback::WithMeta(f, _) => {
-            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
-        }
-        other if meta == narf_net::TxMeta::plain() => other,
-        _ => return Err(()),
-    };
+    if let Some(queue) = queue {
+        return queue.send(frame, meta, &mut None, false).map_err(|_| ());
+    }
+    if !callback.supports_metadata() && meta != narf_net::TxMeta::plain() {
+        return Err(());
+    }
     if cap.invoke(DeviceOp(|| ())).is_err() {
         return Err(());
     }
-    let result = call_module_tx(owner, callback, token, frame);
+    let result = call_module_tx(owner, callback, token, frame, meta);
+    record_module_tx(owner, token, result);
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn record_module_tx(owner: u64, token: u64, result: i32) {
     if let Some(ctx) = DEVICE_CTXS
         .lock()
         .iter_mut()
@@ -2511,10 +2765,6 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
         if result != 0 {
             ctx.net_tx_failures = ctx.net_tx_failures.saturating_add(1);
         }
-    }
-    match result {
-        0 => Ok(()),
-        _ => Err(()),
     }
 }
 
@@ -2538,6 +2788,17 @@ pub fn module_netif_register_with_context(
     tx_callback: ModuleTxCtxFn,
 ) -> Result<u32, i32> {
     module_netif_register_inner(owner, token, mac, ModuleTxCallback::WithDevice(tx_callback))
+}
+
+/// Metadata TX ABI: csum bits0..1 (none/TCP/UDP), bit2 MSS valid,
+/// bit3 VLAN valid, bit4 more; MSS bits16..31, VLAN bits32..47.
+pub fn module_netif_register_with_metadata(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+    callback: extern "C" fn(u64, *const u8, usize, u64) -> i32,
+) -> Result<u32, i32> {
+    module_netif_register_inner(owner, token, mac, ModuleTxCallback::Metadata(callback))
 }
 
 fn module_netif_register_inner(
@@ -2609,6 +2870,8 @@ fn module_netif_register_inner(
         name,
         ifindex,
         tx_callback,
+        tx_queue: None,
+        rx_drain: None,
     });
     Ok(ifindex)
 }
@@ -2666,6 +2929,16 @@ pub fn module_pci_device(owner: u64, token: u64) -> Option<(BusDevice, Cap<BusDe
 /// The name of the netdev module `owner` registered on device `token`, if
 /// its ifindex is `ifindex`. Lets a wireless family host bind its wiphy to
 /// exactly that interface.
+pub fn module_netif_has_metadata(owner: u64, token: u64, ifindex: u32) -> bool {
+    let contexts = DEVICE_CTXS.lock();
+    contexts
+        .iter()
+        .find(|c| c.owner == owner && c.token == token)
+        .and_then(|c| c.net_iface.as_ref())
+        .is_some_and(|i| {
+            i.ifindex == ifindex && matches!(i.tx_callback, ModuleTxCallback::Metadata(_))
+        })
+}
 pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::string::String> {
     DEVICE_CTXS
         .lock()
@@ -2679,6 +2952,25 @@ pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::
 /// Publish carrier for exactly this module-owned device/interface.
 /// Administrative interface state is unchanged.
 pub fn module_netif_set_link(owner: u64, token: u64, ifindex: u32, carrier: bool) -> i32 {
+    module_netif_set_link_info(owner, token, ifindex, carrier, 0, 0)
+}
+
+/// Publish negotiated speed/duplex. Zero means unknown; duplex 1=half, 2=full.
+pub fn module_netif_set_link_info(
+    owner: u64,
+    token: u64,
+    ifindex: u32,
+    carrier: bool,
+    speed: u32,
+    duplex: u32,
+) -> i32 {
+    let duplex = match duplex {
+        0 => None,
+        1 => Some(narf_net::iface::LinkDuplex::Half),
+        2 => Some(narf_net::iface::LinkDuplex::Full),
+        _ => return -22,
+    };
+
     let (cap, name) = {
         let contexts = DEVICE_CTXS.lock();
         let Some(ctx) = contexts
@@ -2697,7 +2989,12 @@ pub fn module_netif_set_link(owner: u64, token: u64, ifindex: u32, carrier: bool
         (ctx.cap, iface.name.clone())
     };
     match cap.invoke(DeviceOp(|| {
-        narf_net::iface::set_link_metadata(&name, carrier, None, None)
+        narf_net::iface::set_link_metadata(
+            &name,
+            carrier,
+            (carrier && speed != 0).then_some(speed),
+            if carrier { duplex } else { None },
+        )
     })) {
         Ok(true) => 0,
         Ok(false) => -19,

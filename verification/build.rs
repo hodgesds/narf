@@ -1167,7 +1167,16 @@ fn build_arch(
     }
     let encoded_rustflags = flags.join("\x1f");
 
-    let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let mut cargo = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    // These binaries are build inputs from separate workspaces. cargo-clippy's
+    // wrapper would treat each as a primary lint target of the kernel command.
+    let wrapper = env::var_os("RUSTC_WORKSPACE_WRAPPER").map(PathBuf::from);
+    if wrapper.as_deref().and_then(std::path::Path::file_stem)
+        == Some(std::ffi::OsStr::new("clippy-driver"))
+    {
+        cargo.env_remove("RUSTC_WORKSPACE_WRAPPER");
+    }
+    let status = cargo
         .arg("build")
         .arg("--release")
         .arg("--target")

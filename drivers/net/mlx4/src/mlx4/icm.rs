@@ -78,9 +78,11 @@ pub struct InitHcaParams {
     pub auxc_base: u64,
     pub eqc_base: u64,
     pub log_num_eqs: u8,
+    pub num_sys_eqs: u16,
     pub rdmarc_base: u64,
     pub log_rd: u8,
     pub mc_base: u64,
+    pub b0_steering: bool,
     pub log_mc_entry_sz: u8,
     pub log_mc_hash_sz: u8,
     pub log_mc_table_sz: u8,
@@ -112,6 +114,7 @@ pub fn build_init_hca(p: &InitHcaParams) -> [u8; INIT_HCA_IN_LEN] {
     wire::put_be64(&mut m, QPC_OFFSET + 0x50, p.auxc_base);
     wire::put_be64(&mut m, QPC_OFFSET + 0x60, p.eqc_base);
     wire::put_u8(&mut m, QPC_OFFSET + 0x67, p.log_num_eqs);
+    wire::put_be16(&mut m, QPC_OFFSET + 0x6a, p.num_sys_eqs);
     wire::put_be64(&mut m, QPC_OFFSET + 0x70, p.rdmarc_base);
     wire::put_u8(&mut m, QPC_OFFSET + 0x77, p.log_rd);
 
@@ -119,6 +122,9 @@ pub fn build_init_hca(p: &InitHcaParams) -> [u8; INIT_HCA_IN_LEN] {
     wire::put_be64(&mut m, MCAST_OFFSET, p.mc_base);
     wire::put_u8(&mut m, MCAST_OFFSET + 0x13, p.log_mc_entry_sz);
     wire::put_u8(&mut m, MCAST_OFFSET + 0x17, p.log_mc_hash_sz);
+    if p.b0_steering {
+        wire::put_u8(&mut m, MCAST_OFFSET + 0x18, 1 << 3);
+    }
     wire::put_u8(&mut m, MCAST_OFFSET + 0x1b, p.log_mc_table_sz);
 
     // Translation/protection-table section.
@@ -224,10 +230,12 @@ impl IcmLayout {
             altc_base: self.altc.base,
             auxc_base: self.auxc.base,
             eqc_base: self.eqc.base,
-            log_num_eqs: self.eqc.log_num,
+            log_num_eqs: counts.log_num_eqs,
+            num_sys_eqs: 0,
             rdmarc_base: self.rdmarc.base,
             log_rd: counts.log_rd,
             mc_base: self.mcg.base,
+            b0_steering: false,
             log_mc_entry_sz: counts.log_mc_entry_sz,
             log_mc_hash_sz: counts.log_mc_hash_sz,
             log_mc_table_sz: counts.log_mc_table_sz,
@@ -301,9 +309,16 @@ pub fn make_layout(dev: &DevCap, counts: &IcmCounts) -> IcmLayout {
     let cmpt = place(26, dev.cmpt_entry_sz);
     let mtt = place(counts.log_num_mtts, dev.mtt_entry_sz);
     let dmpt = place(counts.log_num_mpts, dev.dmpt_entry_sz);
-    let eqc = place(counts.log_num_eqs, dev.eqc_entry_sz);
+    // Linux maps the physical EQ table, independently of this PF's quota:
+    // num_sys_eqs on newer firmware, MLX4_MAX_EQ_NUM (1024) otherwise.
+    let physical_eqs = if dev.num_sys_eqs == 0 {
+        1024
+    } else {
+        u32::from(dev.num_sys_eqs).next_power_of_two()
+    };
+    let eqc = place(physical_eqs.ilog2() as u8, dev.eqc_entry_sz);
     let cqc = place(counts.log_num_cqs, dev.cqc_entry_sz);
-    let srqc = place(counts.log_num_srqs, 64);
+    let srqc = place(counts.log_num_srqs, dev.srqc_entry_sz.max(64));
     let altc = place(counts.log_num_qps, dev.altc_entry_sz);
     let auxc = place(counts.log_num_qps, dev.auxc_entry_sz);
     let rdmarc = place(

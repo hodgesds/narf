@@ -480,16 +480,13 @@ impl AdminHandle {
         // stack resolves with, and releases what was queued on it.
         let net_ns_id = self.net_ns_id()?;
         crate::arp_cache::insert(&self.iface_name, ip, mac);
-        crate::tcp_stack::arp_insert_in(net_ns_id, ip, mac);
         crate::tcp_stack::neigh_resolved(net_ns_id, &self.iface_name, ip, mac);
         Ok(())
     }
 
     pub fn del_ipv4_neighbor(&self, ip: [u8; 4]) -> Result<(), AdminError> {
         self.check_live()?;
-        let net_ns_id = self.net_ns_id()?;
         crate::arp_cache::remove(&self.iface_name, ip);
-        crate::tcp_stack::arp_remove_in(net_ns_id, ip);
         Ok(())
     }
 

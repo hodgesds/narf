@@ -61,7 +61,6 @@ pub fn release_network_namespace(net_ns_id: u64) {
     udp_sock::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
-    tcp_stack::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
@@ -112,6 +111,8 @@ pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_route;
 pub mod nic;
+pub mod nic_protocol;
+pub mod nic_wire;
 pub mod pkt;
 pub mod pkt_coap;
 pub mod pkt_dhcp;
@@ -366,6 +367,12 @@ impl Frame {
     #[inline]
     pub fn skb_tx_timestamp(&self) {
         raw_sock::skb_tx_timestamp(self);
+    }
+
+    /// Copy-mode drivers retain the connection charge until DMA completion,
+    /// even when the original frame storage can be returned immediately.
+    pub fn take_tx_charge(&mut self) -> Option<txq::TxCharge> {
+        self.tx_charge.take()
     }
 
     #[inline]

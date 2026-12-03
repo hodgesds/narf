@@ -40,6 +40,36 @@
 
 ## 3. Public interface
 
+The module TX callback enum also supports metadata-aware callbacks through
+`module_netif_register_with_metadata`. The lifetime/domain gate receives the
+complete `TxMeta`; its queue retains 14–16384-byte packets and metadata for
+the opt-in ABI, while legacy callbacks retain plain-frame admission.
+`module_netif_has_metadata` validates eligibility before NIC controls attach.
+All callbacks remain bound to the owning module, device token and ifindex.
+
+`pci::device_power::DevicePower` owns endpoint D3hot state. `park()` snapshots
+header, PCIe controls, LTR and L1SS controls and clears BME; `suspend(wake)`
+uses no PME (0), endpoint-owned runtime PME (1), or externally owned system
+PME (2). `resume()` returns to D0 and restores config with BME off;
+`enable()` is called only after driver ring reconstruction. `wake_pending()`
+reads config-space PME and `aspm_enabled()` observes endpoint/parent policy;
+`disable_l1()` applies an endpoint-only workaround. Settle waits hold no
+IRQ-off lock. Current device authority is checked on every operation.
+`MsixTable::save_power_state/restore_power_state` preserve all allocated
+message address/data/control words and function enable state; callers must
+mask sources and restore BARs before restoring MSI-X. Sources stay masked
+until the driver's poller drains/rearms them.
+
+`driver_match::module_pci_power(owner, token, op, arg)` exposes those ordered
+operations (0 park, 1 D3hot, 2 D0 restore, 3 enable, 4 pending PME, 5 ASPM
+policy, 6 disable L1) through the module endpoint grant. Kernel hard-IRQ mask
+writes are suppressed while parked. `module_power_device` lends current
+endpoint authority only to kernel PM adapters. No module callback runs under
+the global device-context lock.
+`module_netif_tx_suspend` discards confirmed-reset queue accounting while
+keeping a resumable stopped queue; permanent failure still uses reset(false).
+
+
 `driver_match::module_netif_set_link(owner, token, ifindex, carrier)`
 publishes physical carrier for the interface owned by that module/device
 context, inside its current device-capability invocation. A foreign context
@@ -163,6 +193,26 @@ readbacks PCIe No Snoop Enable for the module's cached coherent allocations,
 preserving other controls without acknowledging Device Status RW1C bits.
 `module_pci_enable` verifies that requested Command bits latched before
 reporting success; absent configuration or rejected bits return `-EIO`.
+
+`mlx4_reset::reset_pf(write_cap, device) -> Result<(), PciError>` claims a
+ConnectX-3 PF (`15b3:1003`/`1007`) and follows Linux's HCA reset sequence:
+capture the first 256 PCI bytes excluding dwords 22/23, acquire the hardware
+semaphore (10-second deadline), issue reset, wait one second without device
+access, wait up to two seconds for vendor ID, restore PCIe Device/Link
+Control and the type-0 header with Command last. Callers must own a fresh,
+parked D0 function without live DMA/IRQ resources. The module entry
+`driver_match::module_mlx4_reset(owner, token)` enforces the fresh-resource
+condition and exact owner/token lookup; `narf_mlx4_reset` exposes it through
+the KABI. Saved configuration remains kernel-owned, and no arbitrary PCI
+header writes become available to modules. Waits hold no context spinlock
+and block nested executor polling. Successful ownership is retained for
+the device lifetime; runtime reset/rebind and full teardown remain separate.
+
+On x86, PCI enumeration maps and probes only the inclusive bus range of
+the selected segment-zero ACPI MCFG allocation.
+
+PCI network modules probe in module registration order within a discovered
+batch (§9.5), so their netdevs allocate names in that order.
 
 ### 3.1 Device descriptor
 
@@ -511,6 +561,22 @@ pub fn module_spawn_poller(
     callback: ModuleCallbackFn,
     cookie: u64,
 ) -> i32;
+/// Return 1 to yield/re-poll, 0 to sleep 1 ms, otherwise retire.
+/// The original module_spawn_poller keeps its nonzero-means-stop contract.
+pub fn module_spawn_budgeted_poller(owner: u64, dev: u64, callback: ModuleCallbackFn, cookie: u64) -> i32;
+/// Budgeted task polling on a claimed vector, with a 100-ms fallback.
+pub fn module_spawn_irq_poller(owner: u64, dev: u64, vector: u16, callback: ModuleCallbackFn, cookie: u64) -> i32;
+/// Clear a validated, aligned 32-bit BAR mask register in the hard handler.
+pub fn module_irq_mask_on_entry(owner: u64, dev: u64, vector: u16, bar: u64, offset: u64) -> i32;
+/// Packet-only synchronous drain, called through the lifecycle/domain gate.
+pub fn module_netif_set_rx_drain(owner: u64, dev: u64, ifindex: u32, callback: ModuleCallbackFn) -> i32;
+/// Zero speed/duplex means unknown; duplex 1=half, 2=full; down clears both.
+pub fn module_netif_set_link_info(owner: u64, dev: u64, ifindex: u32, carrier: bool, speed: u32, duplex: u32) -> i32;
+/// Opt into nonblocking FIFO copy TX; ring_len in 3..=4096, capacity ring_len-1.
+pub fn module_netif_enable_tx_queue(owner: u64, dev: u64, ifindex: u32, ring_len: u32) -> i32;
+pub fn module_netif_tx_complete(owner: u64, dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
+pub fn module_netif_tx_quiesce(owner: u64, dev: u64, ifindex: u32) -> i32;
+pub fn module_netif_tx_reset(owner: u64, dev: u64, ifindex: u32, running: bool) -> i32;
 pub fn module_netif_register(
     owner: u64,
     dev: u64,
@@ -543,6 +609,40 @@ pub type ModuleContextRetiredHook = fn(owner: u64, token: u64);
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook);
 pub fn module_context_retired(owner: u64, token: u64);
 ```
+
+IRQ pollers reserve the claimed vector's callback slot and the device's single
+poller slot together. Return 1 yields and repolls; 0 waits for an IRQ or the
+100-ms fallback; any other value retires both callback reservations. The
+kernel compares a pre-poll IRQ counter after creating the wait, and defers a
+poll if an already-observed hard handler is still in flight. This prevents
+lost notifications and rearming ahead of the hard mask write. No module code
+runs in hard IRQ context. The optional mask registration validates the live
+capability, claimed vector, BAR handle, alignment and full four-byte range.
+
+The RX drain hook survives as kernel code but looks up only live device
+contexts. It snapshots callback/capability information, drops the registry
+lock, then enters the module lifecycle/domain gate. Removed contexts are no
+longer dispatched; a copied callback racing unload is rejected by the gate.
+Drains may reclaim TX and copy/deliver RX, but must not run firmware, reset,
+PHY transactions or hardware waits. Modules serialize completion/reset and
+release that exclusion before delivering RX, so a synchronous network wait
+inside delivery can drain again. Link metadata validates owner, capability
+and ifindex and never changes administrative IFF_UP.
+
+The queued-TX opt-in validates owner, device capability and ifindex for
+every operation, attaches `TxBackpressure`, and retains connection charges
+in a bounded kernel FIFO. The per-interface admission lock covers the short
+module enqueue callback and accounting publication. An opted-in callback
+must never wait, pump tasks, deliver RX or invoke completion/recovery exports.
+It returns 0 only after enqueue, -EAGAIN without enqueue when full. A
+completion must match the FIFO packet/byte counts; mismatches return -EINVAL
+without consuming records. Completion/reset wakes TCP outside all queue
+locks. Quiesce closes admissions and drains callbacks before hardware reset;
+reset requires quiesce, discards charges, then reopens only after hardware
+recovery succeeds. A failed reset/teardown permanently closes the host queue,
+wakes waiters and releases charges independently of DMA retention. The module
+must serialize completion and recovery; no module function pointer is called
+outside the existing lifecycle/domain gate.
 
 The module subsystem installs all three call gates. They resolve `owner` to the
 module's load-time domain and enter that domain before invoking module text.
@@ -1114,8 +1214,14 @@ under a synthetic segment (issue #933). The walk therefore
 iterates by index over a refreshable snapshot: when the walk
 catches up with the snapshot it re-reads the registry and
 continues over the appended tail, so devices appended by an
-earlier probe in the same call are attempted, in registry
-order, exactly once each, before the call returns.
+earlier probe in the same call are attempted exactly once each before the
+call returns. The walk follows registry order with one exception. Within
+each batch, PCI network controllers (base class 0x02, any subclass)
+matched by loadable modules take their probe slots in
+module registration order (normally the order in `modules_load=`). Ports
+matched by the same module retain PCI order. This lets dynamic `eth%d`
+names follow driver load order. Other device slots and per-device driver
+arbitration are unchanged.
 
 The registry is append-only during a walk — probes append
 through `append_devices`; `install` remains an enumeration /

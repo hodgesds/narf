@@ -311,6 +311,9 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
     }
     nic::with_control(name, |driver| {
         match cmd {
+            0x38 | 0x39 | 0x46 | 0x47 if !driver.rss_supported() => return Err(95),
+            0x3c | 0x3d if !driver.channels_supported() => return Err(95),
+            0x11 if driver.fixed_rings().is_some() => return Err(95),
             0x04 => {
                 let regs = driver.registers()?;
                 let len = (driver.registers_len()? as usize).min(regs.len() * 4);
@@ -686,6 +689,7 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                 put(b, 16, u32::from(status.active));
                 put(b, 20, u32::from(s.eee));
                 put(b, 24, u32::from(status.tx_lpi));
+                put(b, 28, driver.eee_tx_lpi_timer()?);
             }
             0x38 => {
                 // Linux `ethtool_get_rxfh_indir` (struct ethtool_rxfh_indir:

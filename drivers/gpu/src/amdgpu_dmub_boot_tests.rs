@@ -118,6 +118,7 @@ fn fixture_with(
             staging,
             state: State::Prepared,
             secure: false,
+            secure_tmr: None,
             regs: table,
             cached_inbox,
             hub_reset: HUB_RESET,
@@ -180,6 +181,42 @@ fn dmub_psp_boot_preserves_secure_windows() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu-dmub",
     dmub_psp_boot_preserves_secure_windows
+);
+
+fn raphael_psp_reset_release_requires_both_windows_in_the_new_tmr() -> TestResult {
+    // Linux on this board placed the new PSP TMR at GPU 0xf47e000000,
+    // MC 0x836000000, length 10 MiB. Use its readback, then substitute
+    // the boot 0008 stack, a partial overlap, or an overlapping code window.
+    for (low, top, accepted) in [
+        (0x3633a600, 0x810c5adf, true),
+        (0x37fd0100, 0x810dff6f, false),
+        (0x369fff00, 0x810c5adf, false),
+        (0x36300000, 0x810c5adf, false),
+    ] {
+        let (_, mut engine) = fixture();
+        engine.secure = true;
+        engine.secure_tmr = Some(0x836000000..0x836a00000);
+        let regs = &mut engine.io.regs;
+        regs[0x1a5..=0x1a6].copy_from_slice(&[0, 0x01000000]);
+        regs[0x1ad..=0x1ae].copy_from_slice(&[0x8003a51f, top]);
+        regs[0x1b5..=0x1b8].copy_from_slice(&[0x36300000, 8, low, 8]);
+        let result = narf_scheduler::block_on_spin(engine.boot(Default::default()));
+        if accepted {
+            if result.is_err() || engine.state != State::Running {
+                return TestResult::Fail("Linux replacement windows rejected");
+            }
+        } else if result != Err(Error::ConfigurationFailed)
+            || !reset_confirmed(engine.regs, &mut engine.io)
+            || engine.io.uploaded != 0
+        {
+            return TestResult::Fail("DMUB released or uploaded with a foreign stack");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-dmub",
+    raphael_psp_reset_release_requires_both_windows_in_the_new_tmr
 );
 
 fn dmub_direct_boot_orders_reset_upload_and_windows() -> TestResult {

@@ -1137,9 +1137,7 @@ mod tests {
         iface::set_link_state(E2E_IFACE, true);
         iface::set_iface_ipv4_fields(E2E_IFACE, E2E_LOCAL, E2E_LOCAL);
         iface::add_addr(E2E_IFACE, E2E_LOCAL, 24);
-        crate::tcp_stack::__arp_insert_legacy(E2E_SERVER, E2E_SERVER_MAC);
         arp_cache::insert(E2E_IFACE, E2E_SERVER, E2E_SERVER_MAC);
-        crate::tcp_stack::__arp_insert_legacy(E2E_LOCAL, E2E_MAC);
         arp_cache::insert(E2E_IFACE, E2E_LOCAL, E2E_MAC);
     }
 
@@ -1240,7 +1238,7 @@ mod tests {
         let moved = narf_time::wall_offset_ns() - before;
         e2e_teardown();
         if !matches!(outcome, DisciplineOutcome::Stepped(_)) {
-            return TestResult::Fail("a 3600 s sample should step, not slew");
+            return TestResult::Fail("a 500 s sample should step");
         }
         if moved != sample.offset_ns {
             return TestResult::Fail("a step should move the wall by exactly the sample offset");
