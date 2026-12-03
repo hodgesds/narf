@@ -815,7 +815,7 @@ fn json_string_or_null(value: &Option<String>) -> String {
 /// Render the §7j v1 metadata JSON (pretty, 2-space indent).
 pub fn render_metadata_json(metadata: &ReportMetadata) -> String {
     let mut out = String::from("{\n");
-    out.push_str(&format!("  \"schema_version\": 1,\n"));
+    out.push_str("  \"schema_version\": 1,\n");
     out.push_str(&format!(
         "  \"narf_version\": {},\n",
         json_string(&metadata.narf_version)
@@ -995,8 +995,9 @@ fn render_body(
     } else {
         for device in &metadata.devices {
             body.push_str(&format!(
-                "- `{}` ({}",
-                format!("{}:{}", device.vendor_id, device.device_id),
+                "- `{}:{}` ({}",
+                device.vendor_id,
+                device.device_id,
                 device.bus.as_str()
             ));
             if let Some(class) = &device.class {
