@@ -69,6 +69,7 @@ pub struct Model {
     pub auto_tx: bool,
     pub rtl_tx_consumer: usize,
     pub tx_queue: bool,
+    pub tx_ring_len: u32,
     pub tx_running: bool,
     pub tx_pending: VecDeque<usize>,
     pub tx_completed: usize,
@@ -736,8 +737,9 @@ extern "C" fn narf_spawn_budgeted_poller(_: u64, cb: usize, _: u64) -> i32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn narf_netif_enable_tx_queue(_: u64, _: u32, len: u32) -> i32 {
-    assert_eq!(len, 256);
     let mut m = MODEL.lock().unwrap();
+    assert!((3..=4096).contains(&len));
+    m.tx_ring_len = len;
     m.tx_queue = true;
     m.tx_running = true;
     m.tx_pending.clear();

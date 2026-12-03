@@ -476,6 +476,7 @@ fn smoke_mlx4_tx_wqe_tcp_udp_csum() -> TestResult {
     // and point its data segment at the staging buffer.
     let w = wqe::build_tx_wqe(true, true, 0xdead_beef_0000, 0x1234, 1514);
     let flags = wqe::wqe_srcrb_flags(&w);
+    check!(flags & (1 << 1) != 0, "Ethernet ICRC inhibition missing");
     check!(flags & wqe::CTRL_IP_CSUM != 0, "IP csum not requested");
     check!(
         flags & wqe::CTRL_TCP_UDP_CSUM != 0,
@@ -571,15 +572,13 @@ fn smoke_mlx4_rx_wqe() -> TestResult {
 }
 
 fn smoke_mlx4_tx_slot_pool() -> TestResult {
-    // Claim / record / release recycles exactly the WQE's slot.
-    let mut p = super::TxSlotPool::new();
-    let s0 = p.claim().expect("slot 0");
-    p.record(0, s0);
-    let s1 = p.claim().expect("slot 1");
-    p.record(1, s1);
-    check!(s0 != s1, "distinct slots");
-    check!(p.release(0) == Some(s0), "release returns recorded slot");
-    check!(p.claim() == Some(s0), "freed slot reclaimed");
+    let mut p = super::TxSlotPool::new(64);
+    check!(p.claim(0, 42) == Some(0), "first staging slot");
+    check!(p.claim(1, 1500) == Some(1), "distinct staging slot");
+    check!(p.claim(64, 1500).is_none(), "live slot cannot be reused");
+    check!(p.release(0) == Some(42), "retire the submitted length");
+    check!(p.release(0).is_none(), "duplicate CQE returns no credit");
+    check!(p.claim(64, 1500) == Some(0), "freed slot reclaimed on wrap");
     TestResult::Pass
 }
 

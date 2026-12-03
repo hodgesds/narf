@@ -8,14 +8,40 @@ use alloc::sync::Arc;
 struct Nic(Arc<mlx4::Mlx4Eth>);
 impl network::Nic for Nic {
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
-        self.0.transmit(frame).map_err(|_| -11)
+        self.0.transmit(frame).map_err(|error| match error {
+            mlx4::Mlx4Error::TxSlotsExhausted => -11,
+            mlx4::Mlx4Error::FrameTooLarge => -90,
+            mlx4::Mlx4Error::NoDatapath => -19,
+            _ => -5,
+        })
+    }
+    fn tx_ring_len(&self) -> Option<u32> {
+        // The KABI reserves one sentinel. All staging slots are usable.
+        Some(self.0.tx_capacity() + 1)
     }
     fn poll(&self) {
-        self.0.drain_datapath(64);
+        self.poll_budget();
+    }
+    fn poll_budget(&self) -> bool {
+        let handled = self.0.drain_datapath(64);
         self.0.poll_link();
+        // A completion can wake senders even when fewer than 64 CQEs were
+        // ready. Give their new work a pass before entering the idle delay.
+        handled != 0
+    }
+    fn drain_rx(&self) -> bool {
+        self.0.drain_datapath(1) != 0
     }
     fn link_up(&self) -> bool {
         self.0.nic_state().link_up
+    }
+    fn link_details(&self) -> (u32, u32) {
+        let state = self.0.nic_state();
+        if state.link_up {
+            (state.speed_mbps.unwrap_or(0), 2)
+        } else {
+            (0, 0)
+        }
     }
     fn failed(&self) -> bool {
         self.0.module_access_failed()

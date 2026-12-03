@@ -120,6 +120,7 @@ fn module_firmware_packet_io_and_failures() {
             .inject_rtl(&packet, usize::from(i) + 2, 0);
     }
     assert!(hw::MODEL.lock().unwrap().budgeted);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_ring_len, 256);
     assert_eq!(
         hw::poll(1),
         1,

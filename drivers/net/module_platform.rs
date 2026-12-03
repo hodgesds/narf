@@ -463,6 +463,9 @@ pub mod network {
         polling: AtomicBool,
         transmitting: AtomicBool,
         carrier: AtomicBool,
+        /// Last details acknowledged by the kernel. PM invalidates this
+        /// cache when it publishes a carrier-only update.
+        reported_link: Lock<Option<(bool, u32, u32)>>,
         draining: AtomicBool,
     }
     static DEVICES: Lock<Vec<Arc<Bound>>> = Lock::new(Vec::new());
@@ -522,6 +525,7 @@ pub mod network {
             polling: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
             carrier: AtomicBool::new(carrier),
+            reported_link: Lock::new(None),
             draining: AtomicBool::new(false),
         }));
         if ring_len.is_some() {
@@ -606,6 +610,7 @@ pub mod network {
             // SAFETY: same live device binding as the pinned PM callback.
             let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
             device.carrier.store(carrier, Ordering::Release);
+            *device.reported_link.lock() = None;
         }
         rc
     }
@@ -667,10 +672,17 @@ pub mod network {
         let more = device.nic.poll_budget();
         let carrier = device.nic.link_up();
         let (speed, duplex) = device.nic.link_details();
+        let link = (carrier, speed, duplex);
+        if *device.reported_link.lock() == Some(link) {
+            return i32::from(more || device.nic.rearm_irq());
+        }
         // SAFETY: KABI validates the interface against this device and owner.
         let result = unsafe {
             ffi::narf_netif_set_link_info(token, device.ifindex, u32::from(carrier), speed, duplex)
         };
+        if result == 0 {
+            *device.reported_link.lock() = Some(link);
+        }
         if result == 0 && device.carrier.swap(carrier, Ordering::Relaxed) != carrier {
             narf_module_rt::printkln!(
                 "module-net: ifindex={} carrier {}",

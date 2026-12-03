@@ -75,12 +75,20 @@ the CQE (byte count + IP/TCP/UDP checksum status), mirror a copy to the
 frame ring, deliver to the stack, repost the slot. `NicCaps::RX_CSUM` advertised; the RX checksum fast path marks `RxMeta::csum_l4` when
 the CQE reports an IP-OK TCP/UDP frame whose folded checksum is `0xffff`.
 
-The send ring has 64 blocks of 64 bytes and up to 16 outstanding one-block
-sends. This leaves the HCA's 2 KiB plus one block of prefetch headroom.
+The send and receive rings each target 1024 entries, capped by the
+firmware-reported QP depth and half the maximum shared CQ depth. At that
+size 991 one-block sends can be outstanding. The remaining 33 blocks
+provide the HCA's 2 KiB plus one block of prefetch headroom.
+Every raw Ethernet send sets bit 1 (SOLICITED) in `srcrb_flags` to inhibit
+InfiniBand ICRC generation. This applies to both plain and checksum-offloaded
+frames. Linux sets the bit in `mlx4_en_init_netdev`, and the
+[iPXE Ethernet send builder](https://github.com/ipxe/ipxe/blob/master/src/drivers/infiniband/hermon.c)
+documents its transport-specific meaning.
+
 All empty blocks start with the software-owned `0xffffffff` stamp. Each
 completion stamps the preceding block in its retired phase, following
-Linux `mlx4_en_process_tx_cq`. Both pages of the combined SQ/RQ buffer
-have MTT entries. Send publication writes the data segment address and key,
+Linux `mlx4_en_process_tx_cq`. Every page of the shared CQ and combined
+SQ/RQ buffer has an MTT entry. Send publication writes the data segment address and key,
 then the byte count, then the owner/opcode, before ringing the doorbell.
 
 ## Test coverage (`src/mlx4/tests.rs`, group `drivers/net/mlx4`)
@@ -169,6 +177,13 @@ BAR access, CPU/device DMA mappings, TX, RX and carrier updates use the
 C KABI. The kernel build feature `narf-drivers-net/mlx4-module-only` leaves
 PCI binding to the module. Network delivery uses `narf_netif_rx`; link
 polling uses `narf_netif_set_link` with owner/device/ifindex validation.
+
+The module advertises the usable FIFO transmit slots. A full queue
+applies backpressure. Each send completion, including a hardware error,
+returns one slot and its original frame length to the kernel. Each drain
+publishes its CQ consumer and replenished RX credits in a batch. The socket
+drain and budgeted poller share a single CQ consumer. After a productive
+poll the driver requests another pass to service newly submitted work.
 
 The HCR waits check GO and the posted toggle, with a 10-second command
 budget capped by the 60-second overall bring-up deadline. Command timeout

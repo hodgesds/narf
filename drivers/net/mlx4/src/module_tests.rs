@@ -68,6 +68,9 @@ fn linux_qp_context_layout() {
 
 #[test]
 fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
+    const DEPTH: usize = 1024;
+    const CQ_DEPTH: usize = 2 * DEPTH;
+    const USABLE_TX: usize = DEPTH - (2048 / 64 + 1);
     hw::MODEL.lock().unwrap().setup_mlx4();
     assert_eq!(crate::register(), 0);
     assert_eq!(hw::probe(1), 0);
@@ -75,6 +78,9 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
     {
         let m = hw::MODEL.lock().unwrap();
         assert!(m.carrier);
+        assert_eq!((m.speed, m.duplex), (10_000, 2));
+        assert!(m.tx_queue && m.budgeted);
+        assert_eq!(m.tx_ring_len, USABLE_TX as u32 + 1);
         assert!(m.retain);
         assert_eq!(
             m.mapped_fw_pages, 8193,
@@ -91,7 +97,9 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             let stamp = unsafe { ((m.wq_cpu + slot * 64) as *const u32).read() };
             assert_eq!(stamp, u32::MAX, "unposted TX block {slot} is device-owned");
         }
-        assert!(blocks - 16 > 2048 / 64, "SQ lacks prefetch headroom");
+        assert_eq!(blocks, DEPTH);
+        assert_eq!(1usize << (m.qp_context[9] >> 3 & 15), DEPTH);
+        assert_eq!(1usize << (m.cq_context[0x0c] & 31), CQ_DEPTH);
         assert!(m.mlx4_reset_done && m.mlx4_page_size_set);
         assert_eq!(
             m.catas_reads, 0,
@@ -110,9 +118,19 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         );
         assert_eq!(
             m.mtt.keys().copied().collect::<std::vec::Vec<_>>(),
-            [512, 520, 528],
-            "EQ, CQ and QP translations follow 64 reserved eight-byte entries"
+            [512, 640, 768],
+            "EQ, 16-page CQ and 20-page QP have disjoint order-aligned MTT ranges"
         );
+        for (base, cpu, pages) in [(640, m.cq_cpu, 16), (768, m.wq_cpu, 20)] {
+            for page in 0..pages {
+                let entry = m.mtt_base + base + page * 8;
+                let phys = m.icm[&(entry & !4095)] + (entry & 4095);
+                // SAFETY: the HCA model owns this live MTT page.
+                let pte = unsafe { m.ptr(phys).cast::<u64>().read_unaligned() }.to_be();
+                assert_eq!(pte & 1, 1);
+                assert_eq!(m.ptr(pte & !1) as usize, cpu + page as usize * 4096);
+            }
+        }
         assert!(
             !m.commands.contains(&(0xc, 0x101)),
             "A0 RQP_CALC in B0 mode"
@@ -135,7 +153,15 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
     frame[28..32].copy_from_slice(&[192, 168, 1, 1]);
     frame.copy_within(0..6, 32);
     frame[38..42].copy_from_slice(&[192, 168, 3, 12]);
-    assert_eq!(hw::transmit(1, &frame), 0);
+    // TX has no Ethernet padding in the staging buffer. The gateway's IPv4
+    // address occupies the final four bytes of the request.
+    let request: [u8; 42] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 1, 2, 3, 4, 5, // Ethernet addresses
+        8, 6, 0, 1, 8, 0, 6, 4, 0, 1, // EtherType and ARP request header
+        2, 1, 2, 3, 4, 5, 192, 168, 3, 12, // sender
+        0, 0, 0, 0, 0, 0, 192, 168, 1, 1, // target
+    ];
+    assert_eq!(hw::transmit(1, &request), 0);
     {
         let m = hw::MODEL.lock().unwrap();
         assert_eq!(
@@ -153,16 +179,18 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         assert_eq!(hw::be32(sq), 0xa);
         assert_eq!(
             hw::be32(&sq[8..]),
-            12,
-            "software checksummed frames request no offload"
+            0x0e,
+            "raw Ethernet send must inhibit ICRC and request a completion"
         );
+        assert_eq!(hw::be32(&sq[16..]), request.len() as u32);
         let source = m.ptr(hw::be64(&sq[24..]));
-        // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
-        assert_eq!(unsafe { core::slice::from_raw_parts(source, 60) }, frame);
-        // Follow the second QP MTT entry to the RQ, as the HCA does.
+        // SAFETY: source points into the live TX staging slot owned by the model.
+        let staged = unsafe { core::slice::from_raw_parts(source, request.len()) };
+        assert_eq!(staged, request);
+        // The RQ follows the whole SQ in the QP MTT.
         let offset =
             (u64::from(m.qp_context[0xcb]) << 32) | u64::from(hw::be32(&m.qp_context[0xcc..]));
-        let entry = m.mtt_base + offset + 8;
+        let entry = m.mtt_base + offset + (DEPTH * 64 / 4096) as u64 * 8;
         let bus = m.icm[&(entry & !4095)] + (entry & 4095);
         // SAFETY: the model owns the mapped MTT and receive queue pages.
         let pte = unsafe { m.ptr(bus).cast::<u64>().read_unaligned() }.to_be();
@@ -174,7 +202,7 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         assert_eq!(
             // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
             u32::from_be(unsafe { db.cast::<u32>().read() }),
-            32,
+            DEPTH as u32,
             "RQ producer uses unshifted QPC address"
         );
         // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
@@ -185,18 +213,19 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             cqe.add(31).write(0); // received WQE 0, owner phase 0.
         }
     }
-    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::drain(1), 1);
+    assert_eq!(hw::drain(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().rx[0], frame);
     // A hardware-owned error must wait for the owner bit, including when
     // the following CQE is already ready. Error RX reposts the buffer and
     // error TX returns the outstanding slot without delivering either frame.
-    for _ in 1..16 {
+    for _ in 1..USABLE_TX {
         assert_eq!(hw::transmit(1, &frame), 0);
     }
-    assert_ne!(hw::transmit(1, &frame), 0);
+    assert_eq!(hw::transmit(1, &frame), -11);
     {
         let m = hw::MODEL.lock().unwrap();
-        // SAFETY: slots 1 and 2 are in the model's live 128-entry CQ.
+        // SAFETY: slots 1 and 2 are in the model's live shared CQ.
         let entries = unsafe { core::slice::from_raw_parts_mut((m.cq_cpu + 32) as *mut u8, 64) };
         entries[0x14..0x18].copy_from_slice(&60u32.to_be_bytes());
         entries[0x18..0x1a].copy_from_slice(&1u16.to_be_bytes());
@@ -212,38 +241,49 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         // SAFETY: as above, release slot 1 to the software consumer.
         unsafe { ((m.cq_cpu + 32 + 31) as *mut u8).write(0x1e) };
     }
-    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::poll(1), 1);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 1);
     assert_eq!(hw::transmit(1, &frame), 0);
     {
         let m = hw::MODEL.lock().unwrap();
         assert_eq!(m.rx.len(), 1, "error CQEs never deliver RX packets");
         let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
-        // SAFETY: the model owns the mapped 4-byte receive doorbell.
-        assert_eq!(unsafe { u32::from_be(db.cast::<u32>().read()) }, 34);
+        assert_eq!(
+            // SAFETY: the model owns the mapped 4-byte receive doorbell.
+            unsafe { u32::from_be(db.cast::<u32>().read()) },
+            DEPTH as u32 + 2
+        );
     }
-    // Drive both SQ phases and wrap the CQ while keeping all 16 staging
+    // Drive both SQ phases and wrap the CQ while keeping all available staging
     // buffers in use. Check the publication boundary seen by prefetch.
-    for done in 1..=129u16 {
+    for done in 1..=CQ_DEPTH as u16 + 1 {
         let ci = usize::from(done) + 2; // CQEs 0..2 above included two receives.
         {
             let m = hw::MODEL.lock().unwrap();
             // SAFETY: one aligned live CQE in the model's 128-entry ring.
             let cqe = unsafe {
-                core::slice::from_raw_parts_mut((m.cq_cpu + (ci % 128) * 32) as *mut u8, 32)
+                core::slice::from_raw_parts_mut((m.cq_cpu + (ci % CQ_DEPTH) * 32) as *mut u8, 32)
             };
             cqe.fill(0);
             cqe[24..26].copy_from_slice(&done.to_be_bytes());
-            cqe[31] = 0x40 | (ci & 128) as u8;
+            cqe[31] = 0x40 | if ci & CQ_DEPTH != 0 { 0x80 } else { 0 };
         }
-        assert_eq!(hw::poll(1), 0);
-        assert_eq!(hw::transmit(1, &frame), 0);
-        let m = hw::MODEL.lock().unwrap();
-        let owner_opcode = |index: usize| {
-            // SAFETY: one aligned TXBB in the live 64-entry send queue.
-            unsafe { u32::from_be(((m.wq_cpu + (index % 64) * 64) as *const u32).read()) }
+        assert_eq!(hw::poll(1), 1);
+        let packet = if done & 1 == 0 {
+            &request[..]
+        } else {
+            &frame[..]
         };
-        let phase = |index: usize| ((index as u32 >> 6) & 1) << 31;
-        let posted = usize::from(done) + 16;
+        assert_eq!(hw::transmit(1, packet), 0);
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.tx_completed, usize::from(done) + 1);
+        assert_eq!(m.tx_pending.len(), USABLE_TX);
+        let owner_opcode = |index: usize| {
+            // SAFETY: one aligned TXBB in the live send queue.
+            unsafe { u32::from_be(((m.wq_cpu + (index % DEPTH) * 64) as *const u32).read()) }
+        };
+        let phase = |index: usize| ((index / DEPTH) as u32 & 1) << 31;
+        let posted = usize::from(done) + USABLE_TX;
         assert_eq!(owner_opcode(posted), phase(posted) | 0xa);
         let next = posted + 1;
         assert_ne!(
@@ -254,6 +294,27 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         let previous = usize::from(done) - 1;
         assert_eq!(owner_opcode(previous), phase(previous) | 0x7fff_ffff);
     }
+    // After crossing both owner phases, retire a backlog of variable-size
+    // sends over two budgeted polls. The mock KABI checks FIFO byte totals.
+    let first_wqe = CQ_DEPTH + 2;
+    {
+        let m = hw::MODEL.lock().unwrap();
+        for wqe in first_wqe..first_wqe + 65 {
+            let ci = wqe + 2;
+            // SAFETY: one live CQ entry in the model's mapped DMA buffer.
+            let entry = unsafe {
+                core::slice::from_raw_parts_mut((m.cq_cpu + (ci % CQ_DEPTH) * 32) as *mut u8, 32)
+            };
+            entry.fill(0);
+            entry[24..26].copy_from_slice(&(wqe as u16).to_be_bytes());
+            entry[31] = 0x40 | if ci & CQ_DEPTH != 0 { 0x80 } else { 0 };
+        }
+    }
+    assert_eq!(hw::poll(1), 1);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_pending.len(), USABLE_TX - 64);
+    assert_eq!(hw::poll(1), 1);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_pending.len(), USABLE_TX - 65);
+    assert_eq!(hw::poll(1), 0);
     // Fresh model HCR after previous completed toggle: cold interface at zero.
     for (token, stuck, stale) in [(2, true, false), (3, false, true)] {
         {
