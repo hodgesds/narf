@@ -26,8 +26,8 @@ pub fn conduit_from_dtb(blob: &[u8]) -> Option<Conduit> {
     let mut found = None;
     narf_firmware_fdt::walk_nodes(blob, |path, props| {
         if found.is_none() && path.matches(&["psci"]) {
-            found = narf_firmware_fdt::prop_str(props, "method")
-                .and_then(psci::conduit_from_method);
+            found =
+                narf_firmware_fdt::prop_str(props, "method").and_then(psci::conduit_from_method);
         }
     });
     found
