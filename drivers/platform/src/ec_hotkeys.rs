@@ -67,7 +67,7 @@ static UNMAPPED: AtomicU64 = AtomicU64::new(0);
 /// its handler and gets no mapping entry.
 fn claim_hotkey(idx: u8, code: KeyCode) -> bool {
     match lookup_qxx_handler(idx) {
-        Some(f) if f != on_query => false,
+        Some(f) if !core::ptr::fn_addr_eq(f, on_query as fn(u8)) => false,
         _ => {
             register_qxx_handler(idx, on_query);
             HOTKEY_MAP.lock()[idx as usize] = Some(code);
@@ -101,10 +101,10 @@ pub fn unmapped_count() -> u64 {
 
 /// `_Qxx` handler for a mapped index. Pushes a synthetic key press
 /// + release pair so consumers that only listen for press edges
-/// still see the event. An unmapped index is dropped without
-/// touching the input ring — this only runs for indices the bridge
-/// claimed, so reaching here unmapped means the mapping was
-/// withdrawn; dropping is still the correct behaviour.
+///   still see the event. An unmapped index is dropped without
+///   touching the input ring — this only runs for indices the bridge
+///   claimed, so reaching here unmapped means the mapping was
+///   withdrawn; dropping is still the correct behaviour.
 fn on_query(idx: u8) {
     let mapped = HOTKEY_MAP.lock()[idx as usize];
     let Some(code) = mapped else {
@@ -180,7 +180,9 @@ pub fn init() {
 pub fn __test_reset() {
     *HOTKEY_MAP.lock() = [None; 256];
     for idx in 0u16..256 {
-        if lookup_qxx_handler(idx as u8) == Some(on_query) {
+        if lookup_qxx_handler(idx as u8)
+            .is_some_and(|f| core::ptr::fn_addr_eq(f, on_query as fn(u8)))
+        {
             unregister_qxx_handler(idx as u8);
         }
     }

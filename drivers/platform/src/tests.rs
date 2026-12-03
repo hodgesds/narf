@@ -5470,7 +5470,9 @@ fn smoke_ec_hotkeys_no_steal_foreign_slot() -> TestResult {
 
     // init() must not clobber the foreign handler.
     init();
-    if lookup_qxx_handler(0x41) != Some(foreign_q41_handler) {
+    if !lookup_qxx_handler(0x41)
+        .is_some_and(|f| core::ptr::fn_addr_eq(f, foreign_q41_handler as fn(u8)))
+    {
         return TestResult::Fail("init() stole the foreign _Q41 handler");
     }
     ec_hotkeys_dispatch_via_registry(0x41);
@@ -5484,7 +5486,9 @@ fn smoke_ec_hotkeys_no_steal_foreign_slot() -> TestResult {
     // An OEM hotkey registration for the same byte must not steal
     // it either, and must leave no latent bridge claim behind.
     register_ec_hotkey(0x41, KeyCode::Mute);
-    if lookup_qxx_handler(0x41) != Some(foreign_q41_handler) {
+    if !lookup_qxx_handler(0x41)
+        .is_some_and(|f| core::ptr::fn_addr_eq(f, foreign_q41_handler as fn(u8)))
+    {
         return TestResult::Fail("register_ec_hotkey stole the foreign _Q41 handler");
     }
     unregister_qxx_handler(0x41);
