@@ -309,7 +309,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
     the block holds (`dx_root_limit`), each node opens with a fake dirent
     spanning the block and has `dx_node_limit`, `count` is within `limit`,
     child blocks lie inside the directory, and the `dx_tail` checksum
-    holds. Damage is `Corrupted`, a bad checksum `BadChecksum`.
+    holds. The checksum covers the stored reserved word in `dx_tail`,
+    which is preserved across writes even when nonzero. Damage is
+    `Corrupted`, a bad checksum `BadChecksum`.
   - A full leaf splits at `do_split`'s point: from the highest hash down,
     entries move while they fill at most half a block. The new block is
     indexed with the first moved hash, plus one when that hash continues

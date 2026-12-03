@@ -213,16 +213,26 @@ fn smoke_ext4_csum_seed_metadata_writers_cover_checksum_fields() -> TestResult {
     htree[40..44].copy_from_slice(&0x8000_0000u32.to_le_bytes());
     htree[44..48].copy_from_slice(&2u32.to_le_bytes());
     let dx_tail = 32 + limit as usize * 8;
+    // A Linux directory converted from a leaf can retain these four
+    // bytes of the old dirent tail in dx_tail.dt_reserved.
+    let reserved = [12, 0, 0, 0xde];
+    htree[dx_tail..dx_tail + 4].copy_from_slice(&reserved);
     let before = match htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
         Some(checksum) => checksum,
         None => return TestResult::Fail("HTREE checksum unavailable"),
     };
     if write_htree_block_checksum(&sb, 42, 0x0102_0304, &mut htree).is_none()
         || !verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree)
+        || htree[dx_tail..dx_tail + 4] != reserved
         || u32::from_le_bytes(htree[dx_tail + 4..dx_tail + 8].try_into().unwrap()) != before
     {
         return TestResult::Fail("HTREE checksum writer did not round-trip");
     }
+    htree[dx_tail] ^= 1;
+    if verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
+        return TestResult::Fail("HTREE checksum accepted a changed reserved word");
+    }
+    htree[dx_tail] ^= 1;
     htree[40] ^= 1;
     if verify_htree_block_checksum(&sb, 42, 0x0102_0304, &htree) {
         return TestResult::Fail("HTREE checksum accepted a changed index entry");

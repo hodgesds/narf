@@ -374,8 +374,8 @@ fn htree_checksum_layout(block: &[u8]) -> Option<(usize, usize, usize)> {
 
 /// Calculate an ext4 HTREE root/interior checksum. Only populated index
 /// entries participate; the fixed-capacity gap between `count` and `limit`
-/// does not. The eight-byte `dx_tail` contributes its reserved zero word and
-/// a logically-zero checksum word.
+/// does not. Linux hashes the reserved word of `dx_tail` as stored and
+/// substitutes zero for the checksum word.
 pub fn htree_block_checksum(
     sb: &Superblock,
     inode_no: u32,
@@ -402,9 +402,6 @@ pub fn write_htree_block_checksum(
     block: &mut [u8],
 ) -> Option<()> {
     let (_, _, tail) = htree_checksum_layout(block)?;
-    if block[tail..tail + 4] != [0; 4] {
-        return None;
-    }
     let checksum = htree_block_checksum(sb, inode_no, inode_generation, block)?;
     block[tail + 4..tail + 8].copy_from_slice(&checksum.to_le_bytes());
     Some(())
@@ -423,9 +420,6 @@ pub fn verify_htree_block_checksum(
     let Some((_, _, tail)) = htree_checksum_layout(block) else {
         return false;
     };
-    if block[tail..tail + 4] != [0; 4] {
-        return false;
-    }
     let Some(calculated) = htree_block_checksum(sb, inode_no, inode_generation, block) else {
         return false;
     };
