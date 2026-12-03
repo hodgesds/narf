@@ -13,6 +13,20 @@
 //!   `Documentation/input/alps.txt` ("E6 report" / "E7 report").
 //!   A detected pad keeps working in relative mode (all three vendors
 //!   emulate a standard PS/2 mouse until told otherwise).
+//! * ALPS absolute-mode *enablement* — [`alps_enable_absolute`]
+//!   (Linux `alps_detect` + `alps_init` in
+//!   `drivers/input/mouse/alps.c`): identify the model over the
+//!   wire (`alps::probe_alps_with_id`), then enter absolute mode
+//!   (`alps::enter_absolute_mode`). A pad that completes both
+//!   claims the device outright and returns from
+//!   [`negotiate_protocol`] before the reset / wheel knocks —
+//!   the reset would drop absolute mode again, and the knocks
+//!   must not run on an absolute-mode pad — exactly like the
+//!   Elantech claim below it. A pad whose enablement fails falls
+//!   through to the Elantech probe and the wheel knocks and stays
+//!   a relative mouse. The negotiated protocol + E7 signature are
+//!   stored as [`AlpsInfo`] for the IRQ path
+//!   (`i8042_mouse::set_alps_protocol` arms the decoder).
 //! * Synaptics absolute-mode *enablement* — the hardware queries from
 //!   Linux `synaptics_query_hardware` (`__synaptics_init` order:
 //!   identify → model → firmware → board → capability → resolution)
@@ -63,6 +77,9 @@
 //! IntelliMouse knock as a prefix), then IntelliMouse, then bare PS/2
 //! fallback. An Elantech match claims the device outright — absolute
 //! mode is already enabled, so the wheel knocks must not run after it.
+//! An ALPS match claims it the same way, once `alps_enable_absolute`
+//! has entered absolute mode; a failed ALPS enablement does not
+//! claim it, and the Elantech probe + wheel knocks still run.
 //!
 //! References:
 //! * Adam Chapweske, "The PS/2 Mouse Interface" — IntelliMouse /
@@ -107,9 +124,11 @@
 //!   OLDABS).
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 
 use narf_console::Writer;
+
+use crate::alps::{self, AlpsProtocol, AlpsVersion};
 
 // ── PS/2 device commands (sent behind the i8042 0xD4 prefix) ─────────────
 
@@ -429,6 +448,11 @@ pub enum PsmouseProtocol {
     /// variant landed (PR #1689 merged first), so Synaptics takes the
     /// next free value rather than colliding.
     SynapticsAbsolute = 8,
+    /// ALPS absolute mode: 6-byte packets (Linux `alps_init`:
+    /// `psmouse->pktsize = proto == V4 ? 8 : 6`).
+    Alps = 9,
+    /// ALPS absolute mode, version 4: 8-byte packets.
+    AlpsV4 = 10,
 }
 
 impl PsmouseProtocol {
@@ -441,6 +465,8 @@ impl PsmouseProtocol {
             | PsmouseProtocol::ExplorerTilt
             | PsmouseProtocol::ElantechV1 => 4,
             PsmouseProtocol::Elantech | PsmouseProtocol::SynapticsAbsolute => 6,
+            PsmouseProtocol::Alps => 6,
+            PsmouseProtocol::AlpsV4 => 8,
         }
     }
 
@@ -453,6 +479,8 @@ impl PsmouseProtocol {
             PsmouseProtocol::ElantechV1 => "ETPS/2-v1",
             PsmouseProtocol::Elantech => "ETPS/2",
             PsmouseProtocol::SynapticsAbsolute => "SynPS/2",
+            PsmouseProtocol::Alps => "ALPS/2",
+            PsmouseProtocol::AlpsV4 => "ALPS/2-v4",
         }
     }
 }
@@ -480,6 +508,8 @@ pub fn protocol() -> PsmouseProtocol {
         6 => PsmouseProtocol::ElantechV1,
         7 => PsmouseProtocol::Elantech,
         8 => PsmouseProtocol::SynapticsAbsolute,
+        9 => PsmouseProtocol::Alps,
+        10 => PsmouseProtocol::AlpsV4,
         _ => PsmouseProtocol::Standard,
     }
 }
@@ -493,7 +523,7 @@ pub fn packet_len() -> usize {
 /// `i8042_mouse::init`, before IRQ 12 is armed. Clears the
 /// Elantech info unless the negotiated hardware is Elantech, so
 /// "info present" always implies "Elantech active"; same for the
-/// Synaptics info below.
+/// Synaptics info below, and the ALPS info (see [`alps_info`]).
 pub fn set_detected(hw: PsmouseHardware, proto: PsmouseProtocol) {
     HARDWARE.store(hw as u8, Ordering::Release);
     PROTOCOL.store(proto as u8, Ordering::Release);
@@ -502,6 +532,9 @@ pub fn set_detected(hw: PsmouseHardware, proto: PsmouseProtocol) {
     }
     if hw != PsmouseHardware::Synaptics {
         clear_synaptics_info();
+    }
+    if hw != PsmouseHardware::Alps {
+        clear_alps_info();
     }
 }
 
@@ -690,6 +723,131 @@ fn clear_elantech_info() {
     ELANTECH_WIDTH.store(0, Ordering::Release);
     ELANTECH_SAMPLES_1.store(0, Ordering::Release);
     ELANTECH_FLAGS.store(0, Ordering::Release);
+}
+
+// ── ALPS negotiated info ────────────────────────────────────────────────
+
+/// What [`alps_enable_absolute`] learned about the pad: the
+/// negotiated protocol (version, first-byte check, flags) and
+/// the pad's E7 signature. The IRQ path needs both:
+/// `i8042_mouse::set_alps_protocol` builds the decoder from
+/// them (`AlpsDecoder::with_dev_id` — the v8 SS4-Plus
+/// multi-finger macros key off the E7 signature). Stored like
+/// the Elantech info above — write-once at negotiation, before
+/// IRQ 12 is armed; `None` (version code 0) means no ALPS pad
+/// was negotiated.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AlpsInfo {
+    /// Negotiated protocol for the identified model.
+    pub protocol: AlpsProtocol,
+    /// E7 signature (`73-...`) of the identified pad.
+    pub dev_id: [u8; 3],
+}
+
+static ALPS_VERSION_CODE: AtomicU16 = AtomicU16::new(0);
+static ALPS_BYTE0: AtomicU8 = AtomicU8::new(0);
+static ALPS_MASK0: AtomicU8 = AtomicU8::new(0);
+static ALPS_FLAGS: AtomicU16 = AtomicU16::new(0);
+static ALPS_DEV_ID_0: AtomicU8 = AtomicU8::new(0);
+static ALPS_DEV_ID_1: AtomicU8 = AtomicU8::new(0);
+static ALPS_DEV_ID_2: AtomicU8 = AtomicU8::new(0);
+
+/// Snapshot of the negotiated ALPS info, or `None` when no
+/// ALPS pad was negotiated (see [`set_detected`]).
+pub fn alps_info() -> Option<AlpsInfo> {
+    let version = AlpsVersion::from_code(ALPS_VERSION_CODE.load(Ordering::Acquire))?;
+    Some(AlpsInfo {
+        protocol: AlpsProtocol {
+            version,
+            byte0: ALPS_BYTE0.load(Ordering::Acquire),
+            mask0: ALPS_MASK0.load(Ordering::Acquire),
+            flags: ALPS_FLAGS.load(Ordering::Acquire),
+        },
+        dev_id: [
+            ALPS_DEV_ID_0.load(Ordering::Acquire),
+            ALPS_DEV_ID_1.load(Ordering::Acquire),
+            ALPS_DEV_ID_2.load(Ordering::Acquire),
+        ],
+    })
+}
+
+pub fn set_alps_info(info: &AlpsInfo) {
+    ALPS_VERSION_CODE.store(info.protocol.version.code(), Ordering::Release);
+    ALPS_BYTE0.store(info.protocol.byte0, Ordering::Release);
+    ALPS_MASK0.store(info.protocol.mask0, Ordering::Release);
+    ALPS_FLAGS.store(info.protocol.flags, Ordering::Release);
+    ALPS_DEV_ID_0.store(info.dev_id[0], Ordering::Release);
+    ALPS_DEV_ID_1.store(info.dev_id[1], Ordering::Release);
+    ALPS_DEV_ID_2.store(info.dev_id[2], Ordering::Release);
+}
+
+/// Test-only: install ALPS info directly (lets packet fixtures
+/// feed absolute packets without a device). Cleared by
+/// `set_detected` with non-ALPS hardware.
+pub fn set_alps_info_for_test(info: &AlpsInfo) {
+    set_alps_info(info);
+}
+
+fn clear_alps_info() {
+    ALPS_VERSION_CODE.store(0, Ordering::Release);
+    ALPS_BYTE0.store(0, Ordering::Release);
+    ALPS_MASK0.store(0, Ordering::Release);
+    ALPS_FLAGS.store(0, Ordering::Release);
+    ALPS_DEV_ID_0.store(0, Ordering::Release);
+    ALPS_DEV_ID_1.store(0, Ordering::Release);
+    ALPS_DEV_ID_2.store(0, Ordering::Release);
+}
+
+/// Why ALPS absolute-mode enablement failed. Any failure leaves
+/// the pad in relative mode (the caller keeps the 3-byte
+/// protocol, or falls through to the Elantech probe and the
+/// wheel knocks); `enter_absolute_mode` exits command mode on
+/// every path, including its error paths.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AlpsEnableError {
+    /// The E6/E7/EC reports did not identify an ALPS pad.
+    Identify,
+    /// The pad was identified but the per-version absolute-mode
+    /// sequence did not complete.
+    AbsoluteMode,
+}
+
+/// `alps::AlpsTransport` over a [`Ps2Transport`]. The two
+/// traits share the same `send` / `recv` shapes (the defaults
+/// for `send_param` / `recv_exact` / `reset` ride on them), so
+/// the bridge is a plain delegation — no second transport
+/// implementation to keep in sync.
+struct AlpsTransportAdapter<'a, T: Ps2Transport>(&'a mut T);
+
+impl<'a, T: Ps2Transport> alps::AlpsTransport for AlpsTransportAdapter<'a, T> {
+    fn send(&mut self, byte: u8) -> bool {
+        self.0.send(byte)
+    }
+
+    fn recv(&mut self) -> Option<u8> {
+        self.0.recv()
+    }
+}
+
+/// Full ALPS absolute-mode enablement (Linux `alps_detect` +
+/// `alps_init`): identify the pad over the wire, then enter
+/// absolute mode for the identified version. The caller must
+/// return before its post-probe reset, which would drop
+/// absolute mode again (see [`negotiate_protocol`]).
+///
+/// Precondition: data reporting is still disabled (the pad is
+/// idle for the probe; the caller sends Enable `0xF4`
+/// afterwards to start the absolute packet stream). On any
+/// error the pad stays in relative mode and the caller falls
+/// through to the Elantech probe / wheel knocks.
+pub fn alps_enable_absolute<T: Ps2Transport>(t: &mut T) -> Result<AlpsInfo, AlpsEnableError> {
+    let mut adapter = AlpsTransportAdapter(t);
+    let (protocol, dev_id) =
+        alps::probe_alps_with_id(&mut adapter).ok_or(AlpsEnableError::Identify)?;
+    if !alps::enter_absolute_mode(&mut adapter, protocol.version) {
+        return Err(AlpsEnableError::AbsoluteMode);
+    }
+    Ok(AlpsInfo { protocol, dev_id })
 }
 
 // ── Transport ─────────────────────────────────────────────────────────────
@@ -1450,13 +1608,17 @@ fn knock_get_id<T: Ps2Transport>(t: &mut T, rates: &[u8]) -> Option<u8> {
 }
 
 /// Negotiate the active protocol, in Linux `psmouse_extensions()`
-/// order: Synaptics detect, ALPS detect, Elantech detect (magic
-/// knock + firmware signature + absolute-mode enablement — a match
-/// claims the device outright and returns immediately, before any
-/// reset or wheel knock), full reset to defaults, Explorer attempt
-/// (IntelliMouse knock as its prefix, then the Explorer knock; ID
-/// must be `0x04`, then the 4.0 tilt knock), IntelliMouse attempt
-/// (ID must be `0x03`), bare PS/2 fallback.
+/// order: Synaptics detect, ALPS detect + absolute-mode enablement
+/// (a match claims the device outright and returns immediately,
+/// before any reset or wheel knock — the reset would drop absolute
+/// mode again, and the knocks must not run on an absolute-mode pad),
+/// Elantech detect (magic knock + firmware signature +
+/// absolute-mode enablement — a match claims the device outright
+/// and returns immediately, before any reset or wheel knock),
+/// full reset to defaults, Explorer attempt (IntelliMouse knock as
+/// its prefix, then the Explorer knock; ID must be `0x04`, then the
+/// 4.0 tilt knock), IntelliMouse attempt (ID must be `0x03`), bare
+/// PS/2 fallback.
 ///
 /// The vendor probes run before the wheel knocks because some
 /// Synaptics pads emulate the IntelliMouse protocol — probing them
@@ -1467,13 +1629,33 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
     // Negotiation owns the Elantech info: it is set if and only
     // if this call returns Elantech, so a failed probe can never
     // leave a stale info behind for the IRQ path (or a later test)
-    // to read.
+    // to read. Same for the ALPS info below.
     clear_elantech_info();
+    clear_alps_info();
     let mut hw = PsmouseHardware::Generic;
     if detect_synaptics(t) {
         hw = PsmouseHardware::Synaptics;
     } else if detect_alps(t) {
         hw = PsmouseHardware::Alps;
+    }
+    // ALPS, in Linux order (after Synaptics, before Elantech).
+    // A pad that identifies AND enters absolute mode claims the
+    // device outright: return before the reset + wheel knocks.
+    // A pad whose enablement fails keeps `hw == Alps` for the
+    // name / fallback, but falls through to the Elantech probe
+    // and the wheel knocks as a relative mouse — the failed
+    // enablement must never leave a stale info behind.
+    if hw == PsmouseHardware::Alps {
+        if let Ok(info) = alps_enable_absolute(t) {
+            set_alps_info(&info);
+            let proto = if info.protocol.version == AlpsVersion::V4 {
+                PsmouseProtocol::AlpsV4
+            } else {
+                PsmouseProtocol::Alps
+            };
+            return (PsmouseHardware::Alps, proto);
+        }
+        clear_alps_info();
     }
     // Elantech, in Linux order (after Synaptics/ALPS, before the
     // reset + wheel knocks). A match wins over an earlier vendor
