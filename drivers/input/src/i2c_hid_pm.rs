@@ -17,9 +17,11 @@
 //! itself grounded in the Microsoft HID-over-I2C spec §7.2):
 //! - **Prepare (suspend):** `SET_POWER(SLEEP)` — opcode 0x08,
 //!   data [`POWER_SLEEP`] (0x01) — per bound device.
-//! - **Resume:** `RESET` (opcode 0x01, then poll the Input
-//!   register for the zero-length sentinel, exactly as
-//!   `I2cHidDriver::reset` does), `SET_POWER(ON)` (0x08/0x00),
+//! - **Resume:** `RESET` + re-init through the transport reset
+//!   entry point (`I2cHidDriver::reset_transport`, issue #2814:
+//!   RESET opcode 0x01, then poll the Input register for the
+//!   zero-length sentinel, exactly as `I2cHidDriver::reset` does;
+//!   re-read the HID descriptor; `SET_POWER(ON)` 0x08/0x00),
 //!   then, for PTP devices, the `SET_FEATURE(Device Mode =
 //!   MULTI_TOUCH)` report the pump sent at probe time — a RESET
 //!   drops the mode, so without the re-set the touchpad falls
@@ -49,7 +51,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
-use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_ON, POWER_SLEEP};
+use crate::i2c_hid::{HidDescriptor, I2cHidDriver, POWER_SLEEP};
 
 /// One bound HID-over-I2C device's resume/suspend snapshot.
 ///
@@ -216,9 +218,16 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
         .map_err(|_| DeviceSuspendError::DriverError)
 }
 
-/// Re-arm one device: RESET (with the zero-length sentinel poll),
-/// SET_POWER(ON), then the PTP multi-touch mode restore when the
-/// device had one at probe time.
+/// Re-arm one device: RESET + re-init via the transport reset
+/// entry point (`I2cHidDriver::reset_transport`, issue #2814:
+/// RESET with bounded retry, descriptor re-read, SET_POWER(ON)),
+/// then the PTP multi-touch mode restore when the device had one
+/// at probe time.
+///
+/// Whether resume RESETs at all is #2816's scope (Linux resets
+/// only on the RESET_ON_RESUME quirk): this path still RESETs
+/// unconditionally, it just goes through the reset entry point
+/// now, so #2816 can gate that one call later.
 ///
 /// Goodix 27c6:0d42 first waits 1500 ms before the wakeup (Linux
 /// `I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME`,
@@ -234,18 +243,14 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
     ) {
         narf_time::sleep_ms(crate::hid_goodix::GOODIX_RESUME_WAKEUP_DELAY_MS).await;
     }
-    let driver = I2cHidDriver::from_descriptor(
+    let mut driver = I2cHidDriver::from_descriptor(
         device.bus.clone(),
         device.addr,
         device.hid_desc_register,
         device.descriptor,
     );
     driver
-        .reset()
-        .await
-        .map_err(|_| DeviceSuspendError::DriverError)?;
-    driver
-        .set_power(POWER_ON)
+        .reset_transport(&crate::i2c_hid::RetryPolicy::default())
         .await
         .map_err(|_| DeviceSuspendError::DriverError)?;
     if let Some(mode) = &device.ptp_mode {
@@ -443,7 +448,11 @@ pub mod tests {
         };
         // RESET's sentinel poll reads the Input register; stage a
         // zero-length report so reset() returns on first poll.
+        // `reset_transport` then re-reads the HID descriptor
+        // (issue #2814), so stage the descriptor bytes after the
+        // sentinel, in the order the resume consumes them.
         bus.stage_read(alloc::vec![0u8, 0u8]);
+        bus.stage_read(make_descriptor_bytes());
         let devices = __devices_for_test();
         let r = run(__resume_one_for_test(&devices[0]));
         if r.is_err() {
@@ -452,11 +461,14 @@ pub mod tests {
         let writes = bus.writes();
         // writes[0] = desc-pointer (setup). Then:
         // [1] RESET [05 00 00 01]; [2] input-reg pointer [03 00];
-        // [3] SET_POWER(ON) [05 00 00 08];
-        // [4] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
+        // [3] descriptor re-read pointer [01 00] (reset_transport
+        // re-runs init); [4] SET_POWER(ON) [05 00 00 08];
+        // [5] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
         //     [0x03][06 00][len 2+1+1=4 LE][07][03].
-        if writes.len() != 5 {
-            return TestResult::Fail("expected desc + RESET + input + ON + SET_FEATURE writes");
+        if writes.len() != 6 {
+            return TestResult::Fail(
+                "expected desc + RESET + input + re-read + ON + SET_FEATURE writes",
+            );
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
             return TestResult::Fail("RESET frame bytes wrong");
@@ -464,10 +476,13 @@ pub mod tests {
         if writes[2] != alloc::vec![0x03, 0x00] {
             return TestResult::Fail("RESET sentinel input-register pointer wrong");
         }
-        if writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes[3] != alloc::vec![0x01, 0x00] {
+            return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
+        }
+        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
-        if writes[4] != alloc::vec![0x05, 0x00, 0x37, 0x03, 0x06, 0x00, 0x04, 0x00, 0x07, 0x03] {
+        if writes[5] != alloc::vec![0x05, 0x00, 0x37, 0x03, 0x06, 0x00, 0x04, 0x00, 0x07, 0x03] {
             return TestResult::Fail("PTP SET_FEATURE(Device Mode) frame bytes wrong");
         }
         TestResult::Pass
@@ -482,15 +497,19 @@ pub mod tests {
             return TestResult::Fail("setup descriptor read failed");
         };
         bus.stage_read(alloc::vec![0u8, 0u8]);
+        bus.stage_read(make_descriptor_bytes());
         let devices = __devices_for_test();
         if run(__resume_one_for_test(&devices[0])).is_err() {
             return TestResult::Fail("resume_one errored on a healthy mock bus");
         }
         let writes = bus.writes();
-        if writes.len() != 4 {
+        if writes.len() != 5 {
             return TestResult::Fail("non-PTP resume must not emit a SET_FEATURE write");
         }
-        if writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes[3] != alloc::vec![0x01, 0x00] {
+            return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
+        }
+        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
@@ -519,6 +538,7 @@ pub mod tests {
             return TestResult::Fail("setup descriptor read failed");
         };
         bus.stage_read(alloc::vec![0u8, 0u8]);
+        bus.stage_read(make_descriptor_bytes());
         let devices = __devices_for_test();
         let start = narf_time::Instant::now();
         if run(__resume_one_for_test(&devices[0])).is_err() {
@@ -528,7 +548,7 @@ pub mod tests {
             return TestResult::Fail("resume did not wait out the 60 ms PWR_ON settle");
         }
         let writes = bus.writes();
-        if writes.len() != 4 || writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes.len() != 5 || writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("resume wire sequence wrong");
         }
         TestResult::Pass
@@ -553,6 +573,10 @@ pub mod tests {
             return TestResult::Fail("setup descriptor read failed");
         };
         bus.stage_read(alloc::vec![0u8, 0u8]);
+        bus.stage_read(make_descriptor_bytes_for(
+            crate::hid_goodix::GOODIX_VENDOR_ID,
+            crate::hid_goodix::GOODIX_0D42,
+        ));
         let devices = __devices_for_test();
         let start = narf_time::Instant::now();
         if run(__resume_one_for_test(&devices[0])).is_err() {
@@ -562,13 +586,15 @@ pub mod tests {
             return TestResult::Fail("0d42 resume did not wait out the 1500 ms wakeup delay");
         }
         let writes = bus.writes();
-        if writes.len() != 4 {
-            return TestResult::Fail("0d42 resume must emit RESET + input + SET_POWER(ON)");
+        if writes.len() != 5 {
+            return TestResult::Fail(
+                "0d42 resume must emit RESET + input + re-read + SET_POWER(ON)",
+            );
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
             return TestResult::Fail("RESET frame bytes wrong");
         }
-        if writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
@@ -617,6 +643,7 @@ pub mod tests {
             return TestResult::Fail("setup descriptor read failed");
         };
         bus.stage_read(alloc::vec![0u8, 0u8]);
+        bus.stage_read(make_descriptor_bytes());
         register_pm();
         if narf_power::system_pm::async_system_pm_count() != 1 {
             return TestResult::Fail("hook was not the only registered async hook");
@@ -634,11 +661,11 @@ pub mod tests {
             return TestResult::Fail("resume transition reported failures");
         }
         let writes = bus.writes();
-        if writes.len() != 5 {
-            return TestResult::Fail("resume did not emit RESET + ON after prepare");
+        if writes.len() != 6 {
+            return TestResult::Fail("resume did not emit RESET + re-read + ON after prepare");
         }
         if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01]
-            || writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08]
+            || writes[5] != alloc::vec![0x05, 0x00, 0x00, 0x08]
         {
             return TestResult::Fail("resume wire sequence wrong");
         }

@@ -45,6 +45,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
@@ -177,6 +178,15 @@ pub enum I2cHidError {
     /// (`wMaxOutputLength == 0`): `-ENOSYS`, which makes hidraw fall back
     /// to SET_REPORT.
     NoOutputRegister,
+    /// I/O was attempted on a transport that was never started
+    /// (or was stopped): Linux `i2c_hid_xfer` refuses with
+    /// `-ENODEV` while `I2C_HID_STARTED` is clear (issue #2814).
+    NotStarted,
+    /// I/O was attempted on a transport that gave up: `bring_up`
+    /// or `reset_transport` spent its bounded budget and marked
+    /// the device dead (issue #2814). Only another `bring_up` /
+    /// `reset_transport` can revive it.
+    DeviceDead,
 }
 
 impl From<I2cError> for I2cHidError {
@@ -229,6 +239,72 @@ impl RetryPolicy {
     }
 }
 
+/// Transport lifecycle state (issue #2814): NARF's equivalent of
+/// Linux's `I2C_HID_STARTED` flag (`drivers/hid/i2c-hid/i2c-hid-core.c`,
+/// `i2c_hid_start` sets it, `i2c_hid_stop` clears it, `i2c_hid_xfer`
+/// refuses I/O while it is clear), plus the give-up state Linux
+/// reaches in `i2c_hid_hw_reset` when the reset budget is spent.
+///
+/// Only the steady-state transfer methods (`read_input_report`,
+/// `get_report`, `set_or_send_report`, `read_report_descriptor`)
+/// are gated on [`I2cHidState::Started`]. The lifecycle primitives
+/// (`read_descriptor`, `reset`, `reset_with_retry`, `set_power`)
+/// are ungated by design — Linux's init / hw-reset paths bypass
+/// `i2c_hid_xfer` too, and `bring_up` / `reset_transport` need
+/// them to *reach* `Started` in the first place.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum I2cHidState {
+    /// Never started, or stopped: transfer I/O is refused with
+    /// [`I2cHidError::NotStarted`].
+    Unstarted,
+    /// `bring_up` / `reset_transport` succeeded: transfer I/O is
+    /// allowed.
+    Started,
+    /// Give-up: `bring_up` / `reset_transport` spent its bounded
+    /// budget. Transfer I/O is refused with
+    /// [`I2cHidError::DeviceDead`] until a later `bring_up` /
+    /// `reset_transport` succeeds — the driver never spins on a
+    /// wedged device, and never silently stops either: the dead
+    /// state is observable via [`I2cHidDriver::state`].
+    Failed,
+}
+
+/// Steady-state transfer attempts per operation (first try +
+/// retries). Grounded in the same tree precedent as
+/// [`RetryPolicy::default`]: USB CCID's `MAX_RETRIES = 3`, the
+/// standing bound for "transient bus errors before escalating".
+/// Retries are immediate (no sleep) — Linux `i2c_hid_xfer`
+/// re-issues without delay; the backoff lives one layer up, in
+/// the pump's `PumpRecovery` and in `reset_with_retry`.
+pub const XFER_MAX_ATTEMPTS: u32 = 3;
+
+/// Atomic encoding of [`I2cHidState`] (the driver is shared
+/// across `&self` methods, so the state lives in atomics rather
+/// than behind a lock — no guard is ever held across an `.await`).
+const STATE_UNSTARTED: u8 = 0;
+const STATE_STARTED: u8 = 1;
+const STATE_FAILED: u8 = 2;
+
+/// Atomic encoding of the last power state `set_power` put the
+/// device in (`POWER_ON` / `POWER_SLEEP`); `POWER_UNKNOWN` is the
+/// initial value and the value `reset()` leaves behind, since a
+/// RESET leaves the device's power state unknown until the next
+/// `SET_POWER`.
+const POWER_UNKNOWN: u8 = 0xff;
+
+/// Whether a bus error is transient in Linux's `i2c_hid_xfer`
+/// sense (`-EAGAIN` / `-EIO`): arbitration loss, controller
+/// abort, bus-busy and timeout are re-issued; a NAK (device
+/// absent, `-ENXIO`), bad hardware, unsupported transfer,
+/// malformed request and protocol errors are not — retrying
+/// those cannot succeed.
+fn is_transient_bus_error(e: I2cError) -> bool {
+    matches!(
+        e,
+        I2cError::ArbLost | I2cError::Abort(_) | I2cError::Busy | I2cError::Timeout
+    )
+}
+
 /// One HID-over-I2C device sitting on an I2C bus at a 7-bit slave
 /// address. Cheap to construct; the real work happens in `start()`
 /// (descriptor read + RESET + protocol bring-up).
@@ -242,6 +318,10 @@ pub struct I2cHidDriver {
     descriptor: Option<HidDescriptor>,
     /// `ihid->bufsize`: the largest report a GET/SET_REPORT moves.
     bufsize: usize,
+    /// Transport lifecycle state (issue #2814).
+    state: AtomicU8,
+    /// Last power state `set_power` recorded (issue #2814).
+    power_state: AtomicU8,
 }
 
 impl I2cHidDriver {
@@ -252,7 +332,98 @@ impl I2cHidDriver {
             hid_desc_register,
             descriptor: None,
             bufsize: HID_MIN_BUFFER_SIZE,
+            state: AtomicU8::new(STATE_UNSTARTED),
+            power_state: AtomicU8::new(POWER_UNKNOWN),
         }
+    }
+
+    /// Current transport lifecycle state (issue #2814).
+    pub fn state(&self) -> I2cHidState {
+        match self.state.load(Ordering::Acquire) {
+            STATE_STARTED => I2cHidState::Started,
+            STATE_FAILED => I2cHidState::Failed,
+            _ => I2cHidState::Unstarted,
+        }
+    }
+
+    /// Whether transfer I/O is currently allowed (`state() ==
+    /// Started`).
+    pub fn is_started(&self) -> bool {
+        self.state() == I2cHidState::Started
+    }
+
+    fn set_state(&self, state: I2cHidState) {
+        let v = match state {
+            I2cHidState::Unstarted => STATE_UNSTARTED,
+            I2cHidState::Started => STATE_STARTED,
+            I2cHidState::Failed => STATE_FAILED,
+        };
+        self.state.store(v, Ordering::Release);
+    }
+
+    fn mark_failed(&self) {
+        self.set_state(I2cHidState::Failed);
+    }
+
+    /// Mirror a start another handle already performed on this
+    /// device (issue #2814). The pump's `bring_up` starts the
+    /// device; the hidraw transport holds a second driver handle
+    /// over the same bus + descriptor, and that handle must
+    /// reflect the started device or its I/O trips the STARTED
+    /// gate. Never revives a `Failed` transport — only
+    /// `bring_up` / `reset_transport` can do that.
+    pub fn mark_started(&self) {
+        if self.state() == I2cHidState::Unstarted {
+            self.set_state(I2cHidState::Started);
+        }
+    }
+
+    /// `i2c_hid_stop` (`i2c-hid-core.c`): clear STARTED so
+    /// transfer I/O is refused until the next start. No
+    /// production caller yet (there is no remove path — audit
+    /// G33); the remove path will call this before unregistering.
+    /// A `Failed` transport stays failed: stopping a dead device
+    /// must not revive it.
+    pub fn stop(&self) {
+        if self.state() == I2cHidState::Started {
+            self.set_state(I2cHidState::Unstarted);
+        }
+    }
+
+    /// The STARTED gate (issue #2814): transfer I/O is refused
+    /// while the transport is not `Started` — `NotStarted` before
+    /// any start (or after `stop()`), `DeviceDead` after give-up.
+    fn check_started(&self) -> Result<(), I2cHidError> {
+        match self.state() {
+            I2cHidState::Started => Ok(()),
+            I2cHidState::Unstarted => Err(I2cHidError::NotStarted),
+            I2cHidState::Failed => Err(I2cHidError::DeviceDead),
+        }
+    }
+
+    /// One bus transfer with Linux `i2c_hid_xfer`'s bounded retry
+    /// (issue #2814): transient errors (`-EAGAIN` / `-EIO`
+    /// equivalents, see [`is_transient_bus_error`]) are re-issued
+    /// up to [`XFER_MAX_ATTEMPTS`] total attempts; anything else
+    /// fails immediately. Used by the steady-state transfer
+    /// methods only — bring-up / reset keep their own #771
+    /// bounded retry (`reset_with_retry`) so the two budgets do
+    /// not multiply.
+    async fn xfer(&self, ops: &mut [I2cOp<'_>]) -> Result<(), I2cHidError> {
+        let mut last = I2cHidError::Bus(I2cError::Timeout);
+        for _ in 0..XFER_MAX_ATTEMPTS.max(1) {
+            match self.bus.transfer(self.addr, ops).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let mapped = I2cHidError::Bus(e);
+                    if !is_transient_bus_error(e) {
+                        return Err(mapped);
+                    }
+                    last = mapped;
+                }
+            }
+        }
+        Err(last)
     }
 
     /// Size the transfer buffer for the descriptor's largest report, as
@@ -285,6 +456,10 @@ impl I2cHidDriver {
     /// hardware that drives a GPIO interrupt line, the wait is
     /// near-instant (the device asserts within ~µs).
     pub async fn reset(&self) -> Result<(), I2cHidError> {
+        // A RESET leaves the device's power state unknown until
+        // the next SET_POWER — record that up front so a later
+        // `set_power` cannot short-circuit on a stale state.
+        self.power_state.store(POWER_UNKNOWN, Ordering::Release);
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         write_command(
             &*self.bus,
@@ -334,6 +509,49 @@ impl I2cHidDriver {
         Err(last_err)
     }
 
+    /// `i2c_hid_reset` (`drivers/hid/i2c-hid/i2c-hid-core.c:1418`,
+    /// issue #2814): the transport reset entry point — send
+    /// `I2C_HID_CMD_RESET` with bounded retry, then re-run init
+    /// (re-read the HID descriptor, which may change across a
+    /// reset) and re-issue `SET_POWER(ON)` best-effort, exactly
+    /// as `bring_up` does. On success the transport is `Started`
+    /// again; on failure it is `Failed` (dead) — further transfer
+    /// I/O is refused with `DeviceDead` until a later
+    /// `bring_up` / `reset_transport` succeeds.
+    ///
+    /// This is the entry point the resume path (and, later, the
+    /// #2816 quirk gate) drives: it replaces the old
+    /// reset-then-power-on inline sequence with one call whose
+    /// state transitions are explicit. It does NOT restore
+    /// device mode (PTP / Elan absolute / RMI session) — callers
+    /// that need mode after a reset re-apply it themselves, as
+    /// the PM resume path does for PTP.
+    pub async fn reset_transport(
+        &mut self,
+        policy: &RetryPolicy,
+    ) -> Result<HidDescriptor, I2cHidError> {
+        if let Err(e) = self.reset_with_retry(policy).await {
+            self.mark_failed();
+            return Err(e);
+        }
+        let desc = match self.read_descriptor().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.mark_failed();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.set_power(POWER_ON).await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid: reset_transport SET_POWER(ON) failed ({:?}); continuing, device may stay asleep",
+                e
+            );
+        }
+        self.set_state(I2cHidState::Started);
+        Ok(desc)
+    }
+
     /// Full bring-up: descriptor read + RESET (bounded retry) +
     /// POWER_ON. Returns the descriptor on success.
     ///
@@ -344,9 +562,23 @@ impl I2cHidDriver {
     /// cannot be identified or reset cannot be driven, and the
     /// caller must give up boundedly rather than limp on with a
     /// wedged device.
+    ///
+    /// State (issue #2814): success marks the transport
+    /// `Started` (`i2c_hid_start`); failure marks it `Failed`
+    /// (dead) so later transfer I/O is refused with `DeviceDead`
+    /// instead of retried forever against a wedged device.
     pub async fn bring_up(&mut self, policy: &RetryPolicy) -> Result<HidDescriptor, I2cHidError> {
-        let desc = self.read_descriptor().await?;
-        self.reset_with_retry(policy).await?;
+        let desc = match self.read_descriptor().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.mark_failed();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.reset_with_retry(policy).await {
+            self.mark_failed();
+            return Err(e);
+        }
         if let Err(e) = self.set_power(POWER_ON).await {
             let _ = writeln!(
                 narf_console::Writer,
@@ -354,6 +586,7 @@ impl I2cHidDriver {
                 e
             );
         }
+        self.set_state(I2cHidState::Started);
         Ok(desc)
     }
 
@@ -361,7 +594,12 @@ impl I2cHidDriver {
     /// of *report payload* (i.e. excluding the 2-byte length prefix).
     /// Returns 0 when the device has nothing to report — caller
     /// should yield + retry, or wait on the GPIO interrupt if wired.
+    ///
+    /// Gated on `Started` and retried on transient bus errors
+    /// (issue #2814): an unstarted or dead transport refuses
+    /// with `NotStarted` / `DeviceDead` before touching the bus.
     pub async fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, I2cHidError> {
+        self.check_started()?;
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         let max_len = desc.w_max_input_length as usize;
         // First 2 bytes are length. Read into a small local buffer
@@ -370,7 +608,7 @@ impl I2cHidDriver {
         let mut total = alloc::vec![0; max_len.max(2)];
         let reg = desc.w_input_register.to_le_bytes();
         let mut ops = [I2cOp::Write(&reg), I2cOp::Read(&mut total)];
-        self.bus.transfer(self.addr, &mut ops).await?;
+        self.xfer(&mut ops).await?;
         let len = u16::from_le_bytes([total[0], total[1]]) as usize;
         if len == 0 {
             return Ok(0);
@@ -392,12 +630,16 @@ impl I2cHidDriver {
     /// Read the device's full Report Descriptor (used by the HID
     /// parser to learn the structure of each Input report). Returned
     /// vector is exactly `w_report_desc_length` bytes.
+    ///
+    /// Gated on `Started` and retried on transient bus errors
+    /// (issue #2814).
     pub async fn read_report_descriptor(&self) -> Result<Vec<u8>, I2cHidError> {
+        self.check_started()?;
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         let mut out = alloc::vec![0; desc.w_report_desc_length as usize];
         let reg = desc.w_report_desc_register.to_le_bytes();
         let mut ops = [I2cOp::Write(&reg), I2cOp::Read(&mut out)];
-        self.bus.transfer(self.addr, &mut ops).await?;
+        self.xfer(&mut ops).await?;
         Ok(out)
     }
 
@@ -407,9 +649,18 @@ impl I2cHidDriver {
     /// to come up (Linux `i2c_hid_set_power`); a failed POWER_ON
     /// returns before the sleep, matching Linux (`if (!ret &&
     /// power_state == I2C_HID_PWR_ON) msleep(60)`).
+    ///
+    /// Transition validation (issue #2814, Linux
+    /// `i2c_hid_set_power`): a request for the power state the
+    /// device is already in is a no-op success — no command
+    /// reaches the bus. The recorded state is only updated on a
+    /// successful transfer, and `reset()` clears it to unknown.
     pub async fn set_power(&self, state: u8) -> Result<(), I2cHidError> {
         if state != POWER_ON && state != POWER_SLEEP {
             return Err(I2cHidError::BadPowerState);
+        }
+        if self.power_state.load(Ordering::Acquire) == state {
+            return Ok(());
         }
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         write_command(
@@ -420,6 +671,7 @@ impl I2cHidDriver {
             state,
         )
         .await?;
+        self.power_state.store(state, Ordering::Release);
         if state == POWER_ON {
             narf_time::sleep_ms(POWER_ON_SETTLE_MS).await;
         }
@@ -439,6 +691,7 @@ impl I2cHidDriver {
         report_id: u8,
         recv: &mut [u8],
     ) -> Result<usize, I2cHidError> {
+        self.check_started()?;
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         let mut cmd = Vec::with_capacity(7);
         cmd.extend_from_slice(&desc.w_command_register.to_le_bytes());
@@ -451,7 +704,7 @@ impl I2cHidDriver {
         let recv_len = recv.len().min(self.bufsize - 2);
         let mut raw = alloc::vec![0u8; recv_len + 2];
         let mut ops = [I2cOp::Write(&cmd), I2cOp::Read(&mut raw)];
-        self.bus.transfer(self.addr, &mut ops).await?;
+        self.xfer(&mut ops).await?;
         let ret_count = u16::from_le_bytes([raw[0], raw[1]]) as usize;
         // "Check for empty report response"
         if ret_count <= 2 {
@@ -480,6 +733,7 @@ impl I2cHidDriver {
         data: &[u8],
         do_set: bool,
     ) -> Result<usize, I2cHidError> {
+        self.check_started()?;
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
         if data.len() > self.bufsize {
             return Err(I2cHidError::InvalidRequest);
@@ -504,7 +758,7 @@ impl I2cHidDriver {
         }
         buf.extend_from_slice(data);
         let mut ops = [I2cOp::Write(&buf)];
-        self.bus.transfer(self.addr, &mut ops).await?;
+        self.xfer(&mut ops).await?;
         Ok(data.len())
     }
 
@@ -641,6 +895,13 @@ impl I2cHidDriver {
             hid_desc_register,
             descriptor: Some(descriptor),
             bufsize: HID_MIN_BUFFER_SIZE,
+            // Unstarted: a snapshot handle has not started the
+            // device. The PM resume path starts it via
+            // `reset_transport`; the bind path marks the hidraw
+            // transport's handle started via `mark_started`
+            // (the pump already started the device).
+            state: AtomicU8::new(STATE_UNSTARTED),
+            power_state: AtomicU8::new(POWER_UNKNOWN),
         }
     }
 

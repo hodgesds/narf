@@ -1584,7 +1584,9 @@ mod i2c_hid_smokes {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    use crate::i2c_hid::{HidDescriptor, I2cHidDriver, I2cHidError, RetryPolicy, HID_DESC_LENGTH};
+    use crate::i2c_hid::{
+        HidDescriptor, I2cHidDriver, I2cHidError, I2cHidState, RetryPolicy, HID_DESC_LENGTH,
+    };
 
     #[derive(Debug)]
     pub(super) struct MockBus {
@@ -1598,6 +1600,10 @@ mod i2c_hid_smokes {
         /// transfer records no writes — the command never reached
         /// the device.
         fail_next: AtomicUsize,
+        /// Fail the next N transfers with this error instead of
+        /// `Timeout` (issue #2814 fixtures: a NAK is not
+        /// transient, so it must fail without a retry).
+        fail_next_error: IrqSafeSpinLock<Option<I2cError>>,
         /// Total transfers attempted (failed + successful).
         transfer_count: AtomicUsize,
     }
@@ -1608,6 +1614,7 @@ mod i2c_hid_smokes {
                 canned_reads: IrqSafeSpinLock::new(VecDeque::new()),
                 captured_writes: IrqSafeSpinLock::new(Vec::new()),
                 fail_next: AtomicUsize::new(0),
+                fail_next_error: IrqSafeSpinLock::new(None),
                 transfer_count: AtomicUsize::new(0),
             }
         }
@@ -1620,6 +1627,13 @@ mod i2c_hid_smokes {
         /// Fail the next `n` transfers with a bus timeout.
         pub(super) fn fail_next(&self, n: usize) {
             self.fail_next.store(n, Ordering::SeqCst);
+            *self.fail_next_error.lock() = None;
+        }
+        /// Fail the next `n` transfers with `err` instead of a
+        /// timeout.
+        pub(super) fn fail_next_with(&self, n: usize, err: I2cError) {
+            self.fail_next.store(n, Ordering::SeqCst);
+            *self.fail_next_error.lock() = Some(err);
         }
         pub(super) fn transfers(&self) -> usize {
             self.transfer_count.load(Ordering::SeqCst)
@@ -1632,7 +1646,8 @@ mod i2c_hid_smokes {
             self.transfer_count.fetch_add(1, Ordering::SeqCst);
             if self.fail_next.load(Ordering::SeqCst) > 0 {
                 self.fail_next.fetch_sub(1, Ordering::SeqCst);
-                return Err(I2cError::Timeout);
+                let err = self.fail_next_error.lock().unwrap_or(I2cError::Timeout);
+                return Err(err);
             }
             for op in ops.iter_mut() {
                 match op {
@@ -1806,6 +1821,10 @@ mod i2c_hid_smokes {
             if drv.read_descriptor().await.is_err() {
                 return TestResult::Fail("descriptor read failed");
             }
+            // Framing is the subject here, not bring-up: mark the
+            // device started (issue #2814) as the pump's bring_up
+            // would have, so the SETs pass the STARTED gate.
+            drv.mark_started();
             // Keyboard LED body: Num+Scroll lit = 0x05 (HID usage
             // order), report ID 0.
             if drv.set_output_report(0, &[0x05]).await.is_err() {
@@ -2029,6 +2048,11 @@ mod i2c_hid_smokes {
                 }
                 Err(_) => return TestResult::Fail("bring_up failed on a healthy bus"),
             }
+            // A successful bring_up marks the transport Started
+            // (issue #2814).
+            if !drv.is_started() {
+                return TestResult::Fail("bring_up must mark the transport Started");
+            }
             // Descriptor read + RESET write + sentinel poll +
             // SET_POWER(ON) write.
             let writes = bus_for_check.writes();
@@ -2059,7 +2083,7 @@ mod i2c_hid_smokes {
             };
             // Fail the descriptor read itself: bring-up must fail
             // fast (no RESET attempts against an unidentified
-            // device).
+            // device) and mark the transport Failed (issue #2814).
             bus_for_check.fail_next(1);
             match drv.bring_up(&policy).await {
                 Err(I2cHidError::Bus(I2cError::Timeout)) => {}
@@ -2068,7 +2092,14 @@ mod i2c_hid_smokes {
             if bus_for_check.transfers() != 1 {
                 return TestResult::Fail("failed descriptor read must not trigger RESET attempts");
             }
-            TestResult::Pass
+            if drv.state() != I2cHidState::Failed {
+                return TestResult::Fail("failed bring_up must mark the transport Failed");
+            }
+            let mut buf = [0u8; 4];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::DeviceDead) => TestResult::Pass,
+                _ => TestResult::Fail("read on a failed transport must be DeviceDead"),
+            }
         })
     }
     kernel_test_in!(
@@ -2134,6 +2165,9 @@ mod i2c_hid_smokes {
         let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
         run_async(async move {
             drv.read_descriptor().await.unwrap();
+            // Subject is the decode, not bring-up: mark started
+            // (issue #2814) so the read passes the STARTED gate.
+            drv.mark_started();
             let mut buf = [0u8; 16];
             match drv.read_input_report(&mut buf).await {
                 Ok(6) => {
@@ -2162,6 +2196,9 @@ mod i2c_hid_smokes {
         let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
         run_async(async move {
             drv.read_descriptor().await.unwrap();
+            // Subject is the zero-length case, not bring-up: mark
+            // started (issue #2814) so the read passes the gate.
+            drv.mark_started();
             let mut buf = [0u8; 16];
             match drv.read_input_report(&mut buf).await {
                 Ok(0) => TestResult::Pass,
@@ -2175,8 +2212,12 @@ mod i2c_hid_smokes {
     );
 
     fn smoke_i2c_hid_uninitialised_rejects_ops() -> TestResult {
-        // No descriptor read first → reset/set_power/read_input
-        // should all return NotInitialised.
+        // No descriptor read first → reset/set_power should return
+        // NotInitialised (lifecycle primitives), while the gated
+        // transfer path refuses with NotStarted before it even
+        // looks for a descriptor (issue #2814: the STARTED gate
+        // runs first). After a descriptor read the transport is
+        // still unstarted, so reads still refuse with NotStarted.
         let bus: Arc<dyn I2cBus> = Arc::new(MockBus::new());
         let drv = I2cHidDriver::new(bus, 0x2c, 0x0001);
         run_async(async move {
@@ -2190,8 +2231,8 @@ mod i2c_hid_smokes {
             }
             let mut buf = [0u8; 4];
             match drv.read_input_report(&mut buf).await {
-                Err(I2cHidError::NotInitialised) => {}
-                _ => return TestResult::Fail("read_input_report should require descriptor"),
+                Err(I2cHidError::NotStarted) => {}
+                _ => return TestResult::Fail("read_input_report should require start"),
             }
             TestResult::Pass
         })
@@ -2199,6 +2240,367 @@ mod i2c_hid_smokes {
     kernel_test_in!(
         "drivers/input/i2c-hid",
         smoke_i2c_hid_uninitialised_rejects_ops
+    );
+
+    // ── Issue #2814: transport state machine ─────────────────
+    //
+    // STARTED gating (Linux `i2c_hid_start` / `i2c_hid_stop` /
+    // `i2c_hid_xfer`), bounded xfer retry on transient errors,
+    // the `reset_transport` entry point (RESET + re-init), and
+    // give-up into a defined Failed state.
+
+    /// One staged input report (length 8, payload 1..6) for a
+    /// driver whose descriptor read is already staged.
+    fn stage_input_report(bus: &MockBus) {
+        let mut report = alloc::vec![0u8; 32];
+        report[0..2].copy_from_slice(&8u16.to_le_bytes());
+        report[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        bus.stage_read(report);
+    }
+
+    fn smoke_i2c_hid_io_before_start_rejected() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            if drv.state() != I2cHidState::Unstarted {
+                return TestResult::Fail("fresh driver must be Unstarted");
+            }
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::NotStarted) => {}
+                _ => return TestResult::Fail("read_input_report before start must be NotStarted"),
+            }
+            match drv.get_feature_report(3).await {
+                Err(I2cHidError::NotStarted) => {}
+                _ => return TestResult::Fail("get_feature_report before start must be NotStarted"),
+            }
+            match drv.set_feature_report(3, &[0x01]).await {
+                Err(I2cHidError::NotStarted) => {}
+                _ => return TestResult::Fail("set_feature_report before start must be NotStarted"),
+            }
+            match drv.set_output_report(0, &[0x01]).await {
+                Err(I2cHidError::NotStarted) => {}
+                _ => return TestResult::Fail("set_output_report before start must be NotStarted"),
+            }
+            // The gate refuses before touching the bus: only the
+            // descriptor read happened.
+            if bus_for_check.transfers() != 1 {
+                return TestResult::Fail("gated I/O must not reach the bus");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_io_before_start_rejected
+    );
+
+    fn smoke_i2c_hid_bring_up_marks_started_and_stop_clears_it() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(alloc::vec![0u8, 0u8]); // RESET sentinel
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed on a healthy bus");
+            }
+            if !drv.is_started() {
+                return TestResult::Fail("bring_up must mark the transport Started");
+            }
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Ok(6) => {}
+                _ => return TestResult::Fail("read after start must succeed"),
+            }
+            drv.stop();
+            if drv.is_started() || drv.state() != I2cHidState::Unstarted {
+                return TestResult::Fail("stop must clear Started");
+            }
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::NotStarted) => TestResult::Pass,
+                _ => TestResult::Fail("read after stop must be NotStarted"),
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_bring_up_marks_started_and_stop_clears_it
+    );
+
+    fn smoke_i2c_hid_xfer_retries_transient_then_succeeds() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            drv.mark_started();
+            // Fail the next transfer (a transient timeout): the
+            // xfer retry must re-issue it and the read still lands.
+            bus_for_check.fail_next(1);
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Ok(6) => {
+                    if buf[..6] != [1, 2, 3, 4, 5, 6] {
+                        return TestResult::Fail("retried payload bytes wrong");
+                    }
+                }
+                _ => return TestResult::Fail("transient xfer failure must be retried"),
+            }
+            // Descriptor read + 2 read attempts (1 failed + 1 retry).
+            if bus_for_check.transfers() != 3 {
+                return TestResult::Fail("expected exactly 3 transfers (1 desc + 2 read attempts)");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_xfer_retries_transient_then_succeeds
+    );
+
+    fn smoke_i2c_hid_xfer_gives_up_after_bounded_retries() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            drv.mark_started();
+            bus_for_check.fail_next(100);
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::Bus(I2cError::Timeout)) => {}
+                _ => return TestResult::Fail("wedged xfer must fail with Timeout"),
+            }
+            // Exactly XFER_MAX_ATTEMPTS attempts, then stop — and
+            // the transport is still Started: an xfer failure is
+            // not a give-up, the pump's recovery owns that call.
+            if bus_for_check.transfers() != 1 + crate::i2c_hid::XFER_MAX_ATTEMPTS as usize {
+                return TestResult::Fail("xfer must stop after exactly XFER_MAX_ATTEMPTS attempts");
+            }
+            if !drv.is_started() {
+                return TestResult::Fail("xfer failure must not mark the transport Failed");
+            }
+            // ... and the next read works once the bus recovers.
+            bus_for_check.fail_next(0);
+            match drv.read_input_report(&mut buf).await {
+                Ok(6) => TestResult::Pass,
+                _ => TestResult::Fail("read after bus recovery must succeed"),
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_xfer_gives_up_after_bounded_retries
+    );
+
+    fn smoke_i2c_hid_xfer_does_not_retry_nack() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            drv.mark_started();
+            // A NAK means the device is absent: not transient, so
+            // it must fail on the first attempt with no retry.
+            bus_for_check.fail_next_with(100, I2cError::Nack);
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::Bus(I2cError::Nack)) => {}
+                _ => return TestResult::Fail("NAK must fail immediately with Nack"),
+            }
+            if bus_for_check.transfers() != 2 {
+                return TestResult::Fail("NAK must not be retried (1 desc + 1 attempt)");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_xfer_does_not_retry_nack
+    );
+
+    fn smoke_i2c_hid_reset_transport_reinits_and_marks_started() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(alloc::vec![0u8, 0u8]); // RESET sentinel
+        bus.stage_read(make_descriptor_bytes()); // re-read by reset_transport
+        stage_input_report(&bus);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            // Start from Unstarted with only a descriptor read:
+            // the reset entry must re-run init itself.
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            match drv.reset_transport(&policy).await {
+                Ok(d) => {
+                    if d.w_vendor_id != 0x04F3 {
+                        return TestResult::Fail("reset_transport descriptor VID wrong");
+                    }
+                }
+                Err(_) => return TestResult::Fail("reset_transport failed on a healthy bus"),
+            }
+            if !drv.is_started() {
+                return TestResult::Fail("reset_transport must mark the transport Started");
+            }
+            // Writes: [desc pointer][RESET][input poll][desc
+            // pointer (re-read)][SET_POWER(ON)] — the re-read
+            // pointer is the proof init re-ran.
+            let writes = bus_for_check.writes();
+            if writes.len() != 5 {
+                return TestResult::Fail(
+                    "expected desc + RESET + poll + re-read + SET_POWER writes",
+                );
+            }
+            if writes[3] != alloc::vec![0x01, 0x00] {
+                return TestResult::Fail("descriptor re-read pointer wrong");
+            }
+            if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
+            }
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Ok(6) => TestResult::Pass,
+                _ => TestResult::Fail("read after reset_transport must succeed"),
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_reset_transport_reinits_and_marks_started
+    );
+
+    fn smoke_i2c_hid_reset_transport_failure_marks_failed_then_recovers() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            // Wedged device: every transfer fails.
+            bus_for_check.fail_next(100);
+            match drv.reset_transport(&policy).await {
+                Err(I2cHidError::Bus(I2cError::Timeout)) => {}
+                _ => return TestResult::Fail("wedged reset_transport must fail with Timeout"),
+            }
+            if drv.state() != I2cHidState::Failed {
+                return TestResult::Fail("failed reset_transport must mark the transport Failed");
+            }
+            let mut buf = [0u8; 16];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::DeviceDead) => {}
+                _ => return TestResult::Fail("read on a failed transport must be DeviceDead"),
+            }
+            // ... and a later reset revives it: clear the failure,
+            // stage a sentinel + descriptor bytes, reset again.
+            bus_for_check.fail_next(0);
+            bus_for_check.stage_read(alloc::vec![0u8, 0u8]);
+            bus_for_check.stage_read(make_descriptor_bytes());
+            match drv.reset_transport(&policy).await {
+                Ok(_) => {}
+                Err(_) => {
+                    return TestResult::Fail("reset_transport must revive a failed transport")
+                }
+            }
+            if !drv.is_started() {
+                return TestResult::Fail("revived transport must be Started");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_reset_transport_failure_marks_failed_then_recovers
+    );
+
+    fn smoke_i2c_hid_set_power_skips_redundant_transition() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(alloc::vec![0u8, 0u8]); // RESET sentinel
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed on a healthy bus");
+            }
+            // bring_up already powered ON: a second ON is a no-op.
+            let n_after_bring_up = bus_for_check.writes().len();
+            if drv.set_power(crate::i2c_hid::POWER_ON).await.is_err() {
+                return TestResult::Fail("redundant SET_POWER(ON) errored");
+            }
+            if bus_for_check.writes().len() != n_after_bring_up {
+                return TestResult::Fail("redundant SET_POWER(ON) must not reach the bus");
+            }
+            // SLEEP issues once, then is a no-op the second time.
+            if drv.set_power(crate::i2c_hid::POWER_SLEEP).await.is_err() {
+                return TestResult::Fail("SET_POWER(SLEEP) errored");
+            }
+            let n_after_sleep = bus_for_check.writes().len();
+            if n_after_sleep != n_after_bring_up + 1 {
+                return TestResult::Fail("SET_POWER(SLEEP) must issue exactly one command");
+            }
+            if drv.set_power(crate::i2c_hid::POWER_SLEEP).await.is_err() {
+                return TestResult::Fail("redundant SET_POWER(SLEEP) errored");
+            }
+            if bus_for_check.writes().len() != n_after_sleep {
+                return TestResult::Fail("redundant SET_POWER(SLEEP) must not reach the bus");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_set_power_skips_redundant_transition
     );
 }
 
@@ -2481,6 +2883,9 @@ mod i2c_hid_bind_smokes {
             if drv.read_descriptor().await.is_err() {
                 return TestResult::Fail("descriptor read failed");
             }
+            // Subject is the mode SET, not bring-up: mark started
+            // (issue #2814) so the SET_FEATURE passes the gate.
+            drv.mark_started();
             let result = set_ptp_multi_touch_mode(&drv, &profile).await;
             if result != PtpModeSetResult::Set {
                 return TestResult::Fail("set_ptp_multi_touch_mode returned non-Set");
@@ -3109,7 +3514,7 @@ mod i2c_hid_touch_smokes {
 
     fn smoke_fake_i2c_hid_touchscreen_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::i2c_hid::{I2cHidDriver, POWER_ON};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
         use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
@@ -3201,14 +3606,18 @@ mod i2c_hid_touch_smokes {
         __reset_global_ring_for_test();
 
         run_async(async move {
-            if drv.read_descriptor().await.is_err() {
-                return TestResult::Fail("HID descriptor read failed");
-            }
-            if drv.reset().await.is_err() {
-                return TestResult::Fail("RESET failed");
-            }
-            if drv.set_power(POWER_ON).await.is_err() {
-                return TestResult::Fail("SET_POWER(ON) failed");
+            // Bring up through the real start path (issue #2814):
+            // descriptor + RESET + POWER_ON — the same wire
+            // sequence as the manual triple this replaces — and
+            // the transport ends Started, so the report-descriptor
+            // read + input read below pass the STARTED gate.
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
             }
             let rd_blob = match drv.read_report_descriptor().await {
                 Ok(b) => b,
@@ -3268,7 +3677,7 @@ mod i2c_hid_touch_smokes {
     fn smoke_fake_i2c_hid_elan_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
         use crate::hid_elan::{classify_device, ElanReport};
-        use crate::i2c_hid::{I2cHidDriver, POWER_ON};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
         use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
@@ -3315,14 +3724,18 @@ mod i2c_hid_touch_smokes {
         __reset_global_ring_for_test();
 
         run_async(async move {
-            if drv.read_descriptor().await.is_err() {
-                return TestResult::Fail("HID descriptor read failed");
-            }
-            if drv.reset().await.is_err() {
-                return TestResult::Fail("RESET failed");
-            }
-            if drv.set_power(POWER_ON).await.is_err() {
-                return TestResult::Fail("SET_POWER(ON) failed");
+            // Bring up through the real start path (issue #2814):
+            // descriptor + RESET + POWER_ON — the same wire
+            // sequence as the manual triple this replaces — and
+            // the transport ends Started, so the Elan probe +
+            // input read below pass the STARTED gate.
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
             }
             let desc = match drv.descriptor() {
                 Some(d) => d,
@@ -3409,7 +3822,7 @@ mod i2c_hid_touch_smokes {
     fn smoke_fake_i2c_hid_elan_mute_led_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
         use crate::hid_elan::{classify_device, ElanMuteLed, ElanQuirks, ELAN_MUTE_LED_REPORT};
-        use crate::i2c_hid::{I2cHidDriver, POWER_ON};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use crate::i2c_hid_bind::{elan_probe, sync_elan_mute_led};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
@@ -3443,14 +3856,18 @@ mod i2c_hid_touch_smokes {
         let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
         let bus_for_check = bus.clone();
         run_async(async move {
-            if drv.read_descriptor().await.is_err() {
-                return TestResult::Fail("HID descriptor read failed");
-            }
-            if drv.reset().await.is_err() {
-                return TestResult::Fail("RESET failed");
-            }
-            if drv.set_power(POWER_ON).await.is_err() {
-                return TestResult::Fail("SET_POWER(ON) failed");
+            // Bring up through the real start path (issue #2814):
+            // descriptor + RESET + POWER_ON — the same wire
+            // sequence as the manual triple this replaces — and
+            // the transport ends Started, so the Elan probe below
+            // passes the STARTED gate.
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
             }
             let desc = match drv.descriptor() {
                 Some(d) => d,
@@ -3571,7 +3988,7 @@ mod i2c_hid_touch_smokes {
     fn smoke_fake_i2c_hid_rmi4_f12_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
         use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
-        use crate::i2c_hid::{I2cHidDriver, POWER_ON};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
         use narf_input::{
@@ -3664,14 +4081,18 @@ mod i2c_hid_touch_smokes {
         __reset_global_ring_for_test();
 
         run_async(async move {
-            if drv.read_descriptor().await.is_err() {
-                return TestResult::Fail("HID descriptor read failed");
-            }
-            if drv.reset().await.is_err() {
-                return TestResult::Fail("RESET failed");
-            }
-            if drv.set_power(POWER_ON).await.is_err() {
-                return TestResult::Fail("SET_POWER(ON) failed");
+            // Bring up through the real start path (issue #2814):
+            // descriptor + RESET + POWER_ON — the same wire
+            // sequence as the manual triple this replaces — and
+            // the transport ends Started, so the RMI probe below
+            // passes the STARTED gate.
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
             }
             let desc = match drv.descriptor() {
                 Some(d) => d,
