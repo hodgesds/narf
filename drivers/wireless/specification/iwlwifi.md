@@ -2192,11 +2192,12 @@ software-validated, leaving physical qualification.
 - **mlo (implemented; validation pending).** §3.66 carries the single-link
   native MLD baseline plus multiple active links: further links through
   `associate_mlo`, EMLSR, advertised TTLM (dormant links and switch) and the
-  public `mlo_connection()` report. MLD Capabilities/Operations stay 0:
-  negotiated TTLM and link reconfiguration have a frame engine
-  (`sc_ttlm_neg`) but no Protected EHT Action transport or request path, so
-  they are not advertised. MLO,320MHz and EHT do not apply to AX200/AX201
-  hardware.
+  public `mlo_connection()` report. §3.160 adds negotiated TTLM through
+  Protected EHT Actions and advertises MLD Capabilities/Operations 0x0020.
+  AP-initiated link removal is §3.161; station-initiated link addition by
+  reconfiguration remains unadvertised. §§3.163–3.168 add 6 GHz further
+  links, CSA, roaming, WoWLAN and EMLSR signal/load triggers, with the
+  limits stated there. MLO,320MHz and EHT do not apply to AX200/AX201.
 - **six_ghz (closed).** §§3.63–3.67 implement
   explicit actual NVM/UMAC/RFH/cache/policy band identity, v4/v5 channel
   tails, active PSC/RNR and native PSC/passive periodic discovery, shared
@@ -2254,8 +2255,9 @@ software-validated, leaving physical qualification.
   22000 WoWLAN on the unified image (no separate D3 image is needed or
   loaded): exact-version `D3_CONFIG_CMD`/WOWLAN command admission, current
   PTK/GTK replay-floor handoff, D3 transport entry/exit, notification-based
-  wake reasons and counter restoration or full restart. GTK-rekey offload,
-  net-detect, API89/AX210 and MLD Sc/Bz WoWLAN stay unadvertised.
+  wake reasons and counter restoration or full restart. §§3.120–3.125 and
+  §3.181 add GTK-rekey and protocol offloads, net-detect and API89/MLD
+  WoWLAN; MLO is §3.166 and the module owners are §§3.172, 3.178.
 - **ml_baid** is implemented for source-advertised API77
   RX_BAID_ALLOCATION_CONFIG v1/v2 (§3.41), retaining the existing host
   reorder and RX-marker retirement contract.
@@ -6693,10 +6695,9 @@ stopped, the device is suspended or in D3, or firmware has failed, gettime
 returns EIO and adjfine returns EBUSY.
 
 Not covered: `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD; NARF's
-`HardwareClock` has no cross-timestamp hook), `set_hw_timestamp` /
-TIME_SYNC_CONFIG_CMD and the 802.11v TM/FTM timestamp notifications
-(time-sync.c). Hardware RX/TX timestamps of frames are not modelled. The
-module (`iwlwifi.ko`) registers no clock. Tests (unexecuted):
+`HardwareClock` has no cross-timestamp hook). `set_hw_timestamp` and the
+TM/FTM hardware frame timestamps are §3.154. The module (`iwlwifi.ko`)
+registers no clock. Tests (unexecuted):
 `drivers/wireless/iwlwifi/ptp`.
 
 ### 3.117 MU-MIMO air sniffer (B1; Gen2 and Gen3 monitor, implementation, validation pending)
@@ -7655,7 +7656,9 @@ at key offset 8 + n; removal flushes, removes the key, queues and REMOVE_STA.
 With `IWL_UCODE_TLV_CAPA_TDLS_CHANNEL_SWITCH`, TDLS_CONFIG_CMD (VER_1, 100
 octets: `IWL_MVM_TDLS_FW_TID` 4, SSN 0, `is_initiator`) follows each peer
 add/remove. A discovery request first sends SESSION_PROTECTION_CMD (with
-`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`; its notifications are consumed).
+`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`; its notifications are consumed), else
+a time event (§3.155). Discovery protection also works before the first
+TDLS peer is installed.
 Data to an enabled peer goes direct on its AC queue (DA SA BSSID, QoS on a
 WMM association, protected once keyed), never in an AP-path BA/A-MSDU
 batch; no-DS data from an authorized peer is delivered with the per-TID,
@@ -7663,8 +7666,7 @@ per-RX-queue PN check. A peer present turns PM and automatic SMPS off.
 Disassociation removes every peer before the AP station.
 
 Not covered: as §3.118 (HT/VHT links, BA, channel switch, buffer STA, peer
-PSM/U-APSD, teardown via the AP), discovery protection without session
-protection (mvm's time event), the AC of AP-path TDLS frames (they take the
+PSM/U-APSD, teardown via the AP), the AC of AP-path TDLS frames (they take the
 data path's TID), the signed qualification (no TDLS emission program, so
 TDLS stays unadvertised with `signed-tx-qualification`), and `iwlwifi.ko`.
 Tests (unexecuted): `drivers/wireless/iwlwifi/tdls`
@@ -7689,14 +7691,10 @@ Link grading already refuses a 2.4 GHz EMLSR link while BT is active
 (`iwl_mld_emlsr_disallowed_with_link`). No firmware command beyond the
 ordinary link deactivation is involved.
 
-**Not covered.** EMLSR exits Linux takes that NARF still lacks: low
-RSSI from the per-link statistics (stats.c `iwl_mld_update_link_sig`:
-EXIT_LOW_RSSI in EMLSR, an internal MLO scan below
-IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH outside it; only per-PHY loads of
-STATISTICS_OPER_NOTIF are consumed), low latency
-(`iwl_mld_emlsr_check_low_latency`, no MLO classification), CSA on a link
-(§3.93 keeps MLO out), the channel-load rescan
-(`iwl_mld_emlsr_check_chan_load`) and RFI. Test (unexecuted):
+**Other EMLSR triggers.** Per-link RSSI and traffic low latency are
+§3.167, channel-load exits and rescans are §3.168, and MLO CSA is §3.164.
+Linux's declared RFI exit reason has no trigger in the referenced mld
+implementation (§3.167). Test (unexecuted):
 `smoke_iwl_mld_emlsr_bt_exit_and_retry` (`drivers/wireless/iwlwifi/mlo`).
 
 ### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
@@ -7866,10 +7864,10 @@ power command the station power owner sends later. mld (Bz/Sc) never sets
 it, as Linux; Gen2 already did (§3.101). The module has no BIOS access and
 never sets it.
 
-**Not covered (rest of B23).** ECKV/DSBR/STEP into the Gen3 context-info
-(prph scratch), WRDD as a regulatory hint, WPFC in PHY_CONFIGURATION, UEFI
-OEM PNVM and reduced-power images, BIOS puncturing in channel admission and
-Linux's SAR profile selection remain open. Tests (unexecuted):
+**Remaining B23 ownership.** Gen3 context-info ECKV/DSBR/STEP and WPFC
+are §3.187, which also records the puncturing/SAR-selection applicability.
+WRDD as an initial regulatory hint, UEFI OEM PNVM/reduced-power images and
+the module's BIOS KABI remain open. Tests (unexecuted):
 `smoke_iwl_bios_scalar_tables_follow_linux` (extended).
 
 
@@ -8256,7 +8254,7 @@ reach userspace in NL80211_CMD_FRAME and FRAME_TX_STATUS.
 Not covered: the AP/GO and P2P interfaces (the timestamped frame paths are
 the station's), off-channel FTM/TM frames (§3.153), the PTP context element
 of the notification, `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD), and
-`iwlwifi.ko`. Tests (unexecuted): `wireless/hw_timestamp`
+`iwlwifi.ko`. Native tests (passed on both architectures, 2026-12-03): `wireless/hw_timestamp`
 `smoke_nl80211_set_hw_timestamp_parse`; `drivers/wireless/iwlwifi/time_sync`
 `smoke_iwl_time_sync_layouts`, `smoke_iwl_time_sync_hold_and_config`.
 
@@ -8464,9 +8462,13 @@ before it is published. Gen2 (context-info v1) has none of these fields
 and mvm unified images send no PHY_CONFIGURATION. The module has no BIOS
 access and keeps zeros.
 
-**Closed without code.** Linux 7.3 consumes the BIOS puncturing value
+**Version-specific applicability.** Linux 7.3 consumes the BIOS puncturing value
 only in LARI_CONFIG (`bios_wcpe_hdr`, already sent, §3.100);
-`iwl_puncturing_is_allowed_in_bios` has no caller. SAR profile
+`iwl_puncturing_is_allowed_in_bios` has no caller there. The original Linux
+7.2 parity reference still calls it from `mld/mcc.c`: FM follows the BIOS
+US/Canada enable bits, while WH disallows puncturing in those countries.
+NARF currently advertises no puncturing; enabling it must preserve that
+7.2 policy or explicitly select the later reference's behavior. SAR profile
 selection: the AX200/AX210 unified images select profile (1, 1) at
 init only (`iwl_mvm_sar_init`, already sent); the D3 reselect is for
 non-unified images; mld has no selection.
@@ -8480,6 +8482,37 @@ reduced-power image (`iwl_uefi_get_reduced_power`, scratch
 `smoke_iwl_bios_boot_config_follows_linux`
 (`drivers/wireless/iwlwifi/bios`).
 
+
+### 3.155 Gen2 TDLS discovery protection by time event (B3 gap; AX200/AX201 station)
+
+Linux: mvm/tdls.c `iwl_mvm_mac_mgd_protect_tdls_discover` (without
+`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`), mvm/time-event.c
+`iwl_mvm_protect_session`, fw/api/time-event.h (`iwl_time_event_cmd`
+MAC_TIME_EVENT_CMD_API_S_VER_2, `iwl_time_event_resp`, `iwl_time_event_notif`).
+
+When API77 firmware lacks CAPA 54, a TDLS discovery request (§3.152)
+uses TIME_EVENT_CMD (LONG_GROUP 0x29; unlisted or version 2):
+MAC 0/color 0, FW_CTXT_ACTION_ADD, `TE_BSS_STA_AGGRESSIVE_ASSOC`, apply now,
+`max_delay` 100 TU, interval 1, one repeat, no fragments, policy
+HOST_EVENT_START | HOST_EVENT_END | START_IMMEDIATELY, for
+`2 * dtim_period * beacon_int` TU. Protection state is initialized before
+discovery even when no TDLS peer exists yet. An exact successful response
+for the requested event/MAC retains the firmware UID; only an exact
+notification with that UID and MAC completes the bounded wait. Foreign
+notifications remain queued. Failure or HOST_EVENT_END retires that UID;
+replacement and disassociation remove an outstanding event before dropping
+its ownership. Transport and current link-power failures propagate; event
+refusal or a late start lets discovery proceed, as Linux does.
+
+Unlike Linux's sufficient-duration reuse, a repeated request replaces an
+outstanding event. Gen3 keeps session protection. Tests:
+`drivers/wireless/iwlwifi/tdls`
+`smoke_iwl_mvm_tdls_discovery_time_event_layout`,
+`smoke_iwl_mvm_tdls_time_event_ownership` and
+`smoke_iwl_mvm_tdls_first_discovery_native_event` (actual command/RX queues,
+no preinstalled peer, foreign UID preserved, acknowledged removal).
+These tests passed on x86_64 and aarch64 on 2026-12-03; firmware/RF
+acceptance remains separate.
 
 ## 4. References
 

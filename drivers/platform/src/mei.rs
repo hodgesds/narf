@@ -3378,7 +3378,7 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
         Ok(dev) => {
             let dev = Arc::new(dev);
             *CONTROLLER.lock() = Some(dev.clone());
-            let probed = PROBED.lock().clone();
+            let probed = *PROBED.lock();
             if let Some((device, cap)) = probed {
                 if IRQ_VECTOR.load(Ordering::Acquire) != 0 && route_msi(&device, &cap) {
                     dev.enable_interrupts();

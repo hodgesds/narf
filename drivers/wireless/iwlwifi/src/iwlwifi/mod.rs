@@ -101,6 +101,7 @@ mod context_v1;
 mod csa;
 pub mod csum;
 pub mod data_queue;
+mod debug_ini;
 #[cfg(feature = "builtin")]
 pub mod device;
 pub mod external_sme;
@@ -113,7 +114,10 @@ pub mod frame_api;
 mod ftm_initiator;
 #[cfg(feature = "builtin")]
 mod ftm_responder;
+#[cfg(feature = "builtin")]
+mod fw_coredump;
 mod fw_dump;
+mod fw_ini_dump;
 pub mod fw_loader;
 mod gen2_prepare;
 mod gen2_profile;
@@ -193,10 +197,6 @@ mod sc_mlo;
 mod sc_mlo_assoc;
 mod smps;
 mod twt;
-mod debug_ini;
-mod fw_ini_dump;
-#[cfg(feature = "builtin")]
-mod fw_coredump;
 pub use sc_mlo_assoc::MldLinkCandidate;
 #[cfg(feature = "builtin")]
 mod led;

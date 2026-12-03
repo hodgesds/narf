@@ -334,7 +334,7 @@ impl<P: Platform> Reader<'_, P> {
     /// `iwl_bios_get_mcc`: only China is accepted from WRDD.
     fn mcc(&mut self) -> Option<[u8; 2]> {
         let (_, _, value) = self.scalar(name::WRDD, Guid::Wifi, 0, Method::Wrdd, 0)?;
-        (value == MCC_CHINA).then(|| [(value >> 8) as u8, value as u8])
+        (value == MCC_CHINA).then_some([(value >> 8) as u8, value as u8])
     }
 
     /// `iwl_bios_get_pwr_limit`. Linux's ACPI SPLC reader compares the
@@ -407,7 +407,7 @@ impl<P: Platform> Reader<'_, P> {
     /// `iwl_uefi_get_uats_table` / `iwl_uefi_get_uneb_table`.
     fn map(&mut self, variable: &'static str) -> Option<Vec<u8>> {
         let bytes = self.platform.uefi(variable, Guid::Wifi)?;
-        (bytes.len() >= 1 + MAP_BYTES && bytes[0] == 1).then(|| bytes[1..1 + MAP_BYTES].to_vec())
+        (bytes.len() > MAP_BYTES && bytes[0] == 1).then(|| bytes[1..1 + MAP_BYTES].to_vec())
     }
 
     /// `iwl_uefi_get_puncturing`.

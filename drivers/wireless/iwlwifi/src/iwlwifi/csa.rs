@@ -75,8 +75,9 @@ impl Chandef {
         }
         let lower = primary.min(secondary);
         // 5 GHz HT40 pairs: 36/40 .. 140/144, then 149/153 .. 173/177.
-        if !two_ghz(primary)
-            && !(lower <= 140 && (lower - 36) % 8 == 0 || lower >= 149 && (lower - 149) % 8 == 0)
+        if !(two_ghz(primary)
+            || lower <= 140 && (lower - 36) % 8 == 0
+            || lower >= 149 && (lower - 149) % 8 == 0)
         {
             return None;
         }

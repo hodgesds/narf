@@ -52,6 +52,10 @@ the `dev_queue_xmit` of frames CSME sends. Errors are negative errnos
 (`errno::*`). `ConnInfo`, `CollocInfo`, `Nvm`, `akm::*`, `cipher::*` are
 `iwl-mei.h`'s types and values.
 
+`shmem::SharedArea` supplies the shared DMA area's byte length (`len`),
+`is_empty` (defaulting to `len() == 0`), bus address and checked read/write
+accessors. Queue admission still requires the complete SAP layout.
+
 ## 4. Invariants
 
 - No `MeiOps` call, MEI send or netdev transmit happens with iwlmei's state

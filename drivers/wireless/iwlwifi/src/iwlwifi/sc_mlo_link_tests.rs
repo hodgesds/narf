@@ -343,7 +343,8 @@ fn smoke_iwl_mld_silent_deactivation_and_link_channel() -> TestResult {
     let moved = two.with_link_channel(1, channel);
     if moved.association().channel != channel
         || moved.primary().channel != channel
-        || moved.secondary().map(|owner| owner.channel) != two.secondary().map(|owner| owner.channel)
+        || moved.secondary().map(|owner| owner.channel)
+            != two.secondary().map(|owner| owner.channel)
     {
         return TestResult::Fail("association link channel switch moved another owner");
     }

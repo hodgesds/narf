@@ -176,7 +176,7 @@ const MCS_NBITS: u32 = AVG_PKT_SIZE << 3;
 
 /// `MCS_N_KSYMS`: kilo-symbols for an average packet at `bps` bits/symbol.
 fn n_ksyms(bps: u32) -> u32 {
-    ((MCS_NBITS << 10) + bps - 1) / bps
+    (MCS_NBITS << 10).div_ceil(bps)
 }
 /// `MCS_DURATION` (HT/VHT, 4.0 / 3.6 us symbols) in 1024ths of a us.
 fn mcs_duration(streams: u32, sgi: bool, bps: u32) -> u32 {

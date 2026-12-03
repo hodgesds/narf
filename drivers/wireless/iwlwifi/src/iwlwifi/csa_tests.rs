@@ -348,15 +348,25 @@ fn smoke_iwl_csa_other_link_inactive_and_rnr() -> TestResult {
         // An inactive link learns its switch from another link's beacon.
         let mut st = Station::default();
         require(
-            st.process_link(Source::OtherLink, Ok(Some(target)), current, |_| true, false)
-                == Event::Start(target)
+            st.process_link(
+                Source::OtherLink,
+                Ok(Some(target)),
+                current,
+                |_| true,
+                false,
+            ) == Event::Start(target)
                 && st.active()
                 && st.blocked_tx,
             "other-link CSA starts on an inactive link",
         )?;
         require(
-            st.process_link(Source::OtherLink, Ok(Some(target)), current, |_| true, false)
-                == Event::None,
+            st.process_link(
+                Source::OtherLink,
+                Ok(Some(target)),
+                current,
+                |_| true,
+                false,
+            ) == Event::None,
             "a still-announced switch is already known",
         )?;
         require(
@@ -366,7 +376,10 @@ fn smoke_iwl_csa_other_link_inactive_and_rnr() -> TestResult {
             "a vanished announcement asks for the RNR check",
         )?;
         st.abort_switch();
-        require(!st.active() && !st.blocked_tx, "RNR abort clears csa_active")?;
+        require(
+            !st.active() && !st.blocked_tx,
+            "RNR abort clears csa_active",
+        )?;
         // An active link waits for its own beacon once a switch is known.
         let mut st = Station::default();
         require(
@@ -379,7 +392,10 @@ fn smoke_iwl_csa_other_link_inactive_and_rnr() -> TestResult {
                 && st.active(),
             "an active link ignores the other link once switching",
         )?;
-        require(st.firmware_started() && st.switching(), "firmware starts it")?;
+        require(
+            st.firmware_started() && st.switching(),
+            "firmware starts it",
+        )?;
         st.switched();
         // Deactivated before its first beacon: the other link completes it.
         require(

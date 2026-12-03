@@ -33,8 +33,8 @@ fn smoke_iwl_time_sync_layouts() -> TestResult {
     ftm[26] = 9;
     if measurement_token(&timing(7)) != Some(7)
         || measurement_token(&ftm) != Some(9)
-        || measurement_token(&timing(7)[..37]) != None
-        || measurement_token(&ftm[..43]) != None
+        || measurement_token(&timing(7)[..37]).is_some()
+        || measurement_token(&ftm[..43]).is_some()
     {
         return TestResult::Fail("TM/FTM frame recognition");
     }
@@ -113,11 +113,20 @@ fn smoke_iwl_time_sync_hold_and_config() -> TestResult {
     if released.frame[26] != 2 || released.times != Some((100, 200)) {
         return TestResult::Fail("released frame / times");
     }
-    // Token 1 was dropped; token 3 still waits.
-    if held.release(&Times { token: 1, ..times }).is_some()
+    // Token 1 was dropped; token 3 still waits. Inspect the queue without
+    // searching for token 1: Linux's find_skb drains every unmatched frame,
+    // so that search would itself discard token 3.
+    if held.frames.len() != 1
+        || held.frames.front().map(|frame| frame.frame[26]) != Some(3)
         || held.release(&Times { token: 3, ..times }).is_none()
+        || !held.is_empty()
     {
         return TestResult::Fail("hold order");
+    }
+    held.hold(received(timing(1)));
+    held.hold(received(timing(3)));
+    if held.release(&times).is_some() || !held.is_empty() {
+        return TestResult::Fail("unmatched notification did not retire obsolete frames");
     }
     // One peer; another while active is -ENOBUFS; no peer -EOPNOTSUPP.
     let host = Host::default();

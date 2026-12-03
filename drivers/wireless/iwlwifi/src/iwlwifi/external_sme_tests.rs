@@ -227,7 +227,7 @@ fn check_port_rx_follows_frame_allowed() -> Result<(), &'static str> {
     if netdev.take_rx().first().is_none_or(|rx| rx.to_owner) {
         return Err("netdev control port routed to nl80211");
     }
-    if Port::new(&security(false, true, false)).open != true {
+    if !Port::new(&security(false, true, false)).open {
         return Err("association without CONTROL_PORT not authorized");
     }
     Ok(())

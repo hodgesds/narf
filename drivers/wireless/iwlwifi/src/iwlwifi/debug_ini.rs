@@ -352,7 +352,7 @@ impl Ini {
             id &= REGION_ID_MASK;
         }
         let kind = data[12];
-        if id as usize >= MAX_REGION_ID || kind <= REGION_INVALID || kind >= REGION_NUM {
+        if id as usize >= MAX_REGION_ID || kind == REGION_INVALID || kind >= REGION_NUM {
             return Err(());
         }
         if kind == REGION_INTERNAL_BUFFER {

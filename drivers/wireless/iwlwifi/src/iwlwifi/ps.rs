@@ -890,8 +890,7 @@ impl Station {
     /// mvm `iwl_mvm_power_allow_uapsd`.
     fn allow_uapsd(&self, bss: &Bss) -> bool {
         self.misbehaving_ap != Some(bss.ap)
-            && !(self.p2p && self.oppps)
-            && !(self.p2p && !self.fw.p2p_scm_uapsd)
+            && (!self.p2p || !self.oppps && self.fw.p2p_scm_uapsd)
             && !self.concurrent_ap
     }
 

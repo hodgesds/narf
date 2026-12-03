@@ -1605,8 +1605,10 @@ impl JoinPlan {
     /// in-driver PSK and SAE owners (`Wpa2Psk`, `Wpa3Sae`) keep their own
     /// authentication. A multi-link plan is refused (no MLO MLME).
     pub fn authenticated_externally(&mut self) -> Result<&[u8], Error> {
-        if !matches!(self.security, SecurityMode::Open | SecurityMode::External { .. })
-            || self.sae.is_some()
+        if !matches!(
+            self.security,
+            SecurityMode::Open | SecurityMode::External { .. }
+        ) || self.sae.is_some()
             || self.mld.is_some()
         {
             return Err(Error::UnsupportedSecurity);

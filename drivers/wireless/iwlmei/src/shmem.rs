@@ -18,6 +18,9 @@ use crate::sap::{self, Dir, Queue, SAP_CONTROL_BLOCK_ID};
 /// CPU access to the shared area.
 pub trait SharedArea: Send + Sync {
     fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// The bus address CSME reaches the area at.
     fn dma_addr(&self) -> u64;
     /// `READ_ONCE` of the little-endian word at `offset`.

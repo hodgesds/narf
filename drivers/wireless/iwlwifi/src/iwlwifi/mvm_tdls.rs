@@ -49,6 +49,12 @@ const CAPA_TDLS_CHANNEL_SWITCH: usize = 13;
 const CAPA_SESSION_PROT_CMD: usize = 54;
 /// `SESSION_PROTECTION_NOTIF` (MAC_CONF_GROUP).
 const SESSION_PROTECTION_NOTIF: (u8, u8) = (3, 0xfb);
+/// `TIME_EVENT_CMD` (LONG_GROUP) and `TIME_EVENT_NOTIFICATION`
+/// (LEGACY_GROUP), fw/api/time-event.h.
+const TIME_EVENT_CMD: u8 = 0x29;
+const TIME_EVENT_NOTIFICATION: (u8, u8) = (0, 0x2a);
+/// `iwl_mvm_protect_session`'s `max_delay` (TU) for TDLS discovery.
+const TIME_EVENT_MAX_DELAY_TU: u32 = 100;
 
 /// The association's firmware TDLS peers (boxed in the data owner).
 pub(in crate::iwlwifi) struct Peers {
@@ -60,6 +66,42 @@ pub(in crate::iwlwifi) struct Peers {
     session_protection: bool,
     /// A discovery protection was requested: its notifications are ours.
     protecting: bool,
+    /// The firmware-assigned discovery time event, when session protection
+    /// is unavailable. Other MACs' time-event notifications are not ours.
+    time_event: Option<u32>,
+}
+
+/// `struct iwl_time_event_cmd` (VER_2) of `iwl_mvm_protect_session` on
+/// MAC 0 color 0: FW_CTXT_ACTION_ADD, TE_BSS_STA_AGGRESSIVE_ASSOC, apply
+/// now, `max_delay` 100 TU, interval 1, `duration` TU, one repeat, no
+/// fragments, policy START/END notifications | START_IMMEDIATELY.
+pub(super) fn time_event(duration_tu: u32) -> [u8; 36] {
+    let mut body = [0u8; 36];
+    let mut put = |at: usize, value: u32| body[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    put(4, 1);
+    put(16, TIME_EVENT_MAX_DELAY_TU);
+    put(24, 1);
+    put(28, duration_tu);
+    body[32] = 1;
+    body[34..36].copy_from_slice(&0x0803u16.to_le_bytes());
+    body
+}
+
+/// An accepted ADD response for MAC 0 and TE_BSS_STA_AGGRESSIVE_ASSOC.
+fn time_event_uid(body: &[u8]) -> Option<u32> {
+    if body.len() != 16
+        || u32::from_le_bytes(body[..4].try_into().ok()?) & 1 == 0
+        || body[4..8] != [0; 4]
+        || body[12..16] != [0; 4]
+    {
+        return None;
+    }
+    Some(u32::from_le_bytes(body[8..12].try_into().ok()?))
+}
+
+/// Exact notification size, assigned UID and MAC/color ownership.
+fn time_event_notification(body: &[u8], uid: u32) -> bool {
+    body.len() == 24 && body[8..12] == uid.to_le_bytes() && body[12..16] == [0; 4]
 }
 
 /// ADD_STA v12 (`struct iwl_mvm_add_sta_cmd`) for a TDLS peer: MAC 0
@@ -212,6 +254,29 @@ impl Owner {
             .as_mut()?
             .tdls
             .as_deref_mut()
+    }
+
+    /// Discovery precedes NEW_STATION, so protection must not depend on
+    /// already having installed a TDLS peer.
+    fn ensure_tdls_peers(&mut self) -> Result<(), &'static str> {
+        if self.tdls_peers().is_none() {
+            let parsed = super::super::parse_ucode(&self.firmware)
+                .map_err(|_| "invalid retained MVM firmware")?;
+            let peers = Box::new(Peers {
+                links: Links::new(),
+                config: parsed.api.has_capability(CAPA_TDLS_CHANNEL_SWITCH),
+                session_protection: parsed.api.has_capability(CAPA_SESSION_PROT_CMD),
+                protecting: false,
+                time_event: None,
+            });
+            self.power
+                .prepared
+                .as_mut()
+                .and_then(|p| p.mlme.data.as_mut())
+                .ok_or("MVM TDLS data owner absent")?
+                .tdls = Some(peers);
+        }
+        Ok(())
     }
 
     /// The BSSID while TDLS can run: the data owner's open port on a
@@ -375,9 +440,26 @@ impl Owner {
         if !self.tdls_peers().is_some_and(|peers| peers.protecting) {
             return;
         }
-        self.hardware
-            .notifications
-            .retain(|p| (p.header.group_id, p.header.cmd) != SESSION_PROTECTION_NOTIF);
+        let mut event = self.tdls_peers().and_then(|peers| peers.time_event);
+        self.hardware.notifications.retain(|p| {
+            let kind = (p.header.group_id, p.header.cmd);
+            if kind == SESSION_PROTECTION_NOTIF {
+                return false;
+            }
+            if kind == TIME_EVENT_NOTIFICATION
+                && event.is_some_and(|uid| time_event_notification(&p.payload, uid))
+            {
+                // HOST_EVENT_END or failure retires this event only.
+                if p.payload[16] & 2 != 0 || p.payload[20..24] == [0; 4] {
+                    event = None;
+                }
+                return false;
+            }
+            true
+        });
+        if let Some(peers) = self.tdls_peers_mut() {
+            peers.time_event = event;
+        }
     }
 
     /// Apply the netdev's TDLS actions in mac80211's order. Any native
@@ -457,22 +539,7 @@ impl Owner {
         control: &tdls::Control,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
-        if self.tdls_peers().is_none() {
-            let parsed = super::super::parse_ucode(&self.firmware)
-                .map_err(|_| "invalid retained MVM firmware")?;
-            let peers = Box::new(Peers {
-                links: Links::new(),
-                config: parsed.api.has_capability(CAPA_TDLS_CHANNEL_SWITCH),
-                session_protection: parsed.api.has_capability(CAPA_SESSION_PROT_CMD),
-                protecting: false,
-            });
-            self.power
-                .prepared
-                .as_mut()
-                .and_then(|p| p.mlme.data.as_mut())
-                .ok_or("MVM TDLS data owner absent")?
-                .tdls = Some(peers);
-        }
+        self.ensure_tdls_peers()?;
         let peers = self.tdls_peers().ok_or("MVM TDLS peers absent")?;
         if peers.links.find(mac).is_some() {
             return Ok(());
@@ -624,17 +691,20 @@ impl Owner {
 
     /// `mgd_protect_tdls_discover`: SESSION_PROTECTION_CMD for
     /// `2 * dtim_period * beacon_int` (`MSEC_TO_TU`) so the direct discovery
-    /// response can be heard. Without `IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`
-    /// mvm uses a time event, which this owner does not send.
+    /// response can be heard; without `IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`
+    /// the time event of `iwl_mvm_protect_session`.
     async fn tdls_protect(
         &mut self,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<(), &'static str> {
-        if !self
-            .tdls_peers()
-            .is_some_and(|peers| peers.session_protection)
-            || !matches!(self.hardware.version(3, 5).map(|v| v.0), None | Some(1 | 2))
-        {
+        self.ensure_tdls_peers()?;
+        let Some(session) = self.tdls_peers().map(|peers| peers.session_protection) else {
+            return Ok(());
+        };
+        if !session {
+            return self.tdls_protect_time_event(policy).await;
+        }
+        if !matches!(self.hardware.version(3, 5).map(|v| v.0), None | Some(1 | 2)) {
             return Ok(());
         }
         let bssid = self
@@ -656,6 +726,79 @@ impl Owner {
         }
         if let Some(peers) = self.tdls_peers_mut() {
             peers.protecting = true;
+        }
+        Ok(())
+    }
+
+    /// `iwl_mvm_protect_session(mvm, vif, duration, duration, 100, true)`:
+    /// TIME_EVENT_CMD (MAC_TIME_EVENT_CMD_API_S_VER_2) adding a
+    /// `TE_BSS_STA_AGGRESSIVE_ASSOC` event for the raw TU duration, then the
+    /// wait for its start notification within `max_delay`. A refused event
+    /// or a late start is only logged by mvm; discovery goes on.
+    async fn tdls_protect_time_event(
+        &mut self,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            self.hardware.version(1, TIME_EVENT_CMD).map(|v| v.0),
+            None | Some(2)
+        ) {
+            return Ok(());
+        }
+        let bssid = self
+            .station_tdls_bssid()
+            .ok_or("MVM TDLS association absent")?;
+        let (dtim, interval) = self
+            .beacons
+            .iter()
+            .find(|beacon| beacon.bssid == bssid)
+            .map(|beacon| (beacon.dtim, beacon.interval))
+            .ok_or("MVM TDLS BSS absent")?;
+        let duration = 2 * u32::from(dtim.max(1)) * u32::from(interval);
+        self.tdls_notifications();
+        self.remove_tdls_time_event().await?;
+        let reply = self
+            .qualified_link_command(1, TIME_EVENT_CMD, &time_event(duration), policy)
+            .await?;
+        let Some(uid) = time_event_uid(&reply) else {
+            return Ok(());
+        };
+        if let Some(peers) = self.tdls_peers_mut() {
+            peers.protecting = true;
+            peers.time_event = Some(uid);
+        }
+        let wait_ms = (u64::from(TIME_EVENT_MAX_DELAY_TU) * 1024).div_ceil(1000);
+        let deadline = narf_time::Deadline::after_ms(wait_ms);
+        loop {
+            let activity = self.hardware.activity();
+            self.check_link_power(&policy()?)?;
+            self.hardware.poll()?;
+            if self.hardware.notifications.iter().any(|p| {
+                (p.header.group_id, p.header.cmd) == TIME_EVENT_NOTIFICATION
+                    && time_event_notification(&p.payload, uid)
+            }) {
+                self.tdls_notifications();
+                return Ok(());
+            }
+            if deadline.expired() {
+                return Ok(());
+            }
+            activity.await;
+        }
+    }
+
+    /// Cancel an old discovery event before replacement or disassociation.
+    /// Keep its UID until the remove command has completed.
+    async fn remove_tdls_time_event(&mut self) -> Result<(), &'static str> {
+        let Some(uid) = self.tdls_peers().and_then(|peers| peers.time_event) else {
+            return Ok(());
+        };
+        let mut body = [0u8; 36];
+        put32(&mut body, 4, 2); // FW_CTXT_ACTION_REMOVE
+        put32(&mut body, 8, uid);
+        self.hardware.command(1, TIME_EVENT_CMD, &body).await?;
+        if let Some(peers) = self.tdls_peers_mut() {
+            peers.time_event = None;
         }
         Ok(())
     }
@@ -763,6 +906,7 @@ impl Owner {
 
     /// Disassociation removes every TDLS peer before the AP station.
     pub(super) async fn remove_tdls_peers(&mut self) -> Result<(), &'static str> {
+        self.remove_tdls_time_event().await?;
         while let Some(mac) = self
             .tdls_peers()
             .and_then(|peers| peers.links.links.first().map(|link| link.mac))

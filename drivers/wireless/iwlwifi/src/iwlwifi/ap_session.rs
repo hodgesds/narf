@@ -616,7 +616,7 @@ impl Session {
         // mvm/mld set_key on an AP vif: CCMP/GCMP/GCMP-256 data keys and
         // AES-CMAC/BIP-GMAC IGTKs (the AEAD suites only with the new RX API),
         // each matching the advertised RSNE.
-        let suite = (p.cipher >> 8 == 0x000f_ac).then_some(p.cipher as u8);
+        let suite = (p.cipher >> 8 == 0x0000_0fac).then_some(p.cipher as u8);
         let native = suite
             .filter(|&cipher| {
                 let mgmt = narf_wireless::rsn::mgmt_cipher_key_len(cipher).is_some();

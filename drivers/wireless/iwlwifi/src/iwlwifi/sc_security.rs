@@ -584,7 +584,7 @@ fn without_security_elements(mut ies: &[u8]) -> Vec<u8> {
         let Some(body) = rest.get(..usize::from(*len)) else {
             break;
         };
-        if !matches!(*id, 48 | 244) && !(*id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 1])) {
+        if !(matches!(*id, 48 | 244) || *id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 1])) {
             out.extend_from_slice(&ies[..2 + body.len()]);
         }
         ies = &rest[body.len()..];

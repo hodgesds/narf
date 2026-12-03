@@ -24,7 +24,7 @@ impl DumpIo for Fake {
     }
     fn read_mem(&mut self, address: u32, out: &mut [u8]) {
         for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
-            chunk.copy_from_slice(&(address + 4 * i as u32 ^ 0x5a00_0000).to_le_bytes());
+            chunk.copy_from_slice(&((address + 4 * i as u32) ^ 0x5a00_0000).to_le_bytes());
         }
     }
     fn read_prph(&mut self, address: u32) -> u32 {

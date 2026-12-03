@@ -104,7 +104,7 @@ pub fn unregister_driver(name: &str) {
             return;
         };
         let driver = bus.drivers.remove(pos);
-        let was_bound = bus.bound.iter().any(|n| *n == name);
+        let was_bound = bus.bound.contains(&name);
         bus.bound.retain(|n| *n != name);
         (driver, was_bound)
     };
@@ -115,7 +115,7 @@ pub fn unregister_driver(name: &str) {
 
 /// `true` while `name`'s probe has succeeded on the current interface.
 pub fn is_bound(name: &str) -> bool {
-    BUS.lock().bound.iter().any(|n| *n == name)
+    BUS.lock().bound.contains(&name)
 }
 
 /// `mei_cl_device_find` + `mei_cl_device_probe` for one driver.
@@ -123,7 +123,7 @@ fn try_probe(dev: &Arc<MeiDev>, driver: &'static MeiClDriver) {
     let Some(client) = dev.me_client_by_uuid(&driver.uuid) else {
         return;
     };
-    if BUS.lock().bound.iter().any(|n| *n == driver.name) {
+    if BUS.lock().bound.contains(&driver.name) {
         return;
     }
     if (driver.probe)(dev, client).is_ok() {

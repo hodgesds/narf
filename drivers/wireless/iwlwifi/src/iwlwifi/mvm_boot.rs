@@ -347,11 +347,11 @@ mod ibss;
 #[path = "mvm_monitor.rs"]
 pub(super) mod monitor;
 #[cfg(feature = "builtin")]
-#[path = "mvm_tdls.rs"]
-mod tdls_station;
-#[cfg(feature = "builtin")]
 #[path = "mvm_station_frames.rs"]
 mod station_mgmt;
+#[cfg(feature = "builtin")]
+#[path = "mvm_tdls.rs"]
+mod tdls_station;
 #[cfg(feature = "builtin")]
 #[path = "mvm_time_sync.rs"]
 mod time_sync_station;

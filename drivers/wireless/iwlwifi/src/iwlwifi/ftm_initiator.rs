@@ -464,6 +464,9 @@ struct Active {
 }
 
 /// A report for cfg80211, flushed outside the driver's state owner.
+// Keep a single allocation for the report batch; boxing Result would
+// require an additional allocation for each measurement report.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::iwlwifi) enum Event {
     Result(u64, PmsrResult),

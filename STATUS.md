@@ -746,11 +746,23 @@ every undefined symbol is a KABI export.
 the exact 28-id claim, refusal of a probe with no device context and clean
 unload.
 
-Not in the module build: AP/P2P/monitor, scheduled scan, MLO further links,
-roaming, WoWLAN/D3 and system PM, CQM events, checksum offload, and BIOS
-SAR/PPAG (no KABI for the device's ACPI objects). QEMU has no Intel Wi-Fi
-device: firmware boot, scan and association through the module are
-unverified until run on hardware.
+The parity work adds module CQM/station events and statistics, receive-only
+monitor mode, idle scheduled scan, Gen3 roaming, system PM and WoWLAN/D3
+including net-detect (§§3.170–3.178 of the Intel specification).
+AP/P2P, monitor injection, associated scheduled
+scan, MLO further links, Gen2 roaming and BIOS SAR/PPAG remain built-in-only;
+the module has no KABI for the device's ACPI/UEFI objects. QEMU has no Intel
+Wi-Fi device: module firmware boot, scan and association still require
+hardware acceptance. Gen2 TDLS discovery now also has the time-event
+fallback and initializes protection before its first peer (§3.155).
+
+The 2026-12-03 QEMU run selecting `drivers/wireless/iwlwifi,wireless`
+passes **1314 tests / 0 fail / 0 skip on each architecture**, x86_64 and
+aarch64. Built-in and module Clippy checks (including dependencies) and
+release `iwlwifi.ko` builds pass on both architectures. These are software
+checks; production-boot smoke and btrfs interoperability checks also pass on
+both architectures. Firmware/RF and external interoperability acceptance
+remain separate.
 
 ## i40e recovery, RSS and offloads
 

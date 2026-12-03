@@ -454,7 +454,7 @@ impl Device {
             .ibss
             .as_ref()
             .is_some_and(|session| session.maintenance_pending(now));
-        if management.is_err() || state.progress_ibss_transmit(cx.as_deref_mut()).is_err() {
+        if management.is_err() || state.progress_ibss_transmit(cx).is_err() {
             state.hardware.fail();
             state.needs_reset = true;
             state.clear_transmit();

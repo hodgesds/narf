@@ -787,11 +787,9 @@ impl Radio {
             return crate::future_heap::build(|| self.net_detect_suspend(*request)).await;
         }
         let associated = self.link_up();
-        if !self.terminal.load(Ordering::Acquire) {
-            if self.disassociate().await.is_err() {
-                self.suspended.store(false, Ordering::Release);
-                return Err("MVM suspend could not leave the BSS");
-            }
+        if !self.terminal.load(Ordering::Acquire) && self.disassociate().await.is_err() {
+            self.suspended.store(false, Ordering::Release);
+            return Err("MVM suspend could not leave the BSS");
         }
         if associated {
             let _ = self.report(

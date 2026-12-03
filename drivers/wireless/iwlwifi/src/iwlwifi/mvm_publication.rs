@@ -36,6 +36,9 @@ pub(super) struct Publication {
     pub(super) power: Arc<Power>,
     pub(super) generation: (Arc<AtomicU64>, u64),
 }
+// Publication already stores Power behind Arc. Boxing a variant adds an
+// allocation without reducing the size of a Publication.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Power {
     Station(PowerFence),
     #[cfg(feature = "builtin")]

@@ -296,8 +296,8 @@ fn smoke_iwl_debug_ini_dram_monitor() -> TestResult {
         return TestResult::Fail("dram_info differs from iwl_dbg_tlv_update_drams");
     }
     if ini.buffer_commands(1, &frags[1]).len() != 1
-        || ini.buffer_commands(1, &frags[1][..1]).len() != 0
-        || ini.buffer_commands(3, &frags[2]).len() != 0
+        || !ini.buffer_commands(1, &frags[1][..1]).is_empty()
+        || !ini.buffer_commands(3, &frags[2]).is_empty()
     {
         return TestResult::Fail("BUFFER_ALLOCATION commands differ from apply_buffer");
     }

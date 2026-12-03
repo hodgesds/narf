@@ -535,6 +535,9 @@ impl Connection {
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
+type ModelWowlanView = (u64, Option<(Vec<u8>, u64)>, u16);
+
+#[cfg(any(test, feature = "kernel-test"))]
 impl Connection {
     /// Fixture view: host PTK floor of `queue`/`tid`, GTK `id` material and
     /// floor, and the shared TX sequence counter.
@@ -543,7 +546,7 @@ impl Connection {
         queue: usize,
         tid: usize,
         id: usize,
-    ) -> Option<(u64, Option<(Vec<u8>, u64)>, u16)> {
+    ) -> Option<ModelWowlanView> {
         let replay = if queue == 0 {
             &self.replay
         } else {

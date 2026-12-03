@@ -382,7 +382,7 @@ impl Port {
     ) -> Option<bool> {
         let proto = u16::from_be_bytes([*ethernet.get(12)?, *ethernet.get(13)?]);
         let control = proto == self.control.ethertype;
-        if !self.open && !(control && ethernet.get(6..12) == Some(&local)) {
+        if !(self.open || control && ethernet.get(6..12) == Some(&local)) {
             return None;
         }
         Some(pairwise_key && !no_encrypt && !(control && self.control.no_encrypt))

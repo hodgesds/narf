@@ -539,7 +539,7 @@ fn decode_he_phy_data(
     let bits = |value: u32, mask: u32| (value & mask) >> mask.trailing_zeros();
     let (d0, d1, d2, d3, d4) = (phy.d0, phy.d1, phy.d2, phy.d3, u32::from(phy.d4));
     match info_type {
-        10 | 6 | 7 | 9 | 8 => {
+        6..=10 => {
             if info_type == 10 {
                 he[0] |= 0x0400 | 0x0800 | 0x1000 | 0x2000;
                 he[3] |= (bits(d2, 0x0000_000f)
@@ -570,7 +570,7 @@ fn decode_he_phy_data(
         he[3] |= bits(d0, 0x0000_0f00) as u16;
     }
     match info_type {
-        9 | 7 | 8 | 10 => {
+        7..=10 => {
             if let Some(mu) = he_mu.as_deref_mut() {
                 if info_type == 9 {
                     mu[0] |= (bits(d4, 0x0100) as u16) << 5;

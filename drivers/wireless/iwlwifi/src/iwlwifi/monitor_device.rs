@@ -38,10 +38,10 @@ impl Device {
     pub(super) fn monitor_set_mode(&self, mode: u32) -> Result<(), WirelessError> {
         let entering = mode == monitor_wire::IFTYPE;
         if entering && !self.monitor.capable
-            || !entering
-                && !(mode == 2
-                    || mode == 3 && self.ap_capable
-                    || matches!(mode, 8 | 9) && self.go_capable)
+            || !(entering
+                || mode == 2
+                || mode == 3 && self.ap_capable
+                || matches!(mode, 8 | 9) && self.go_capable)
         {
             return Err(WirelessError::NotSupported);
         }

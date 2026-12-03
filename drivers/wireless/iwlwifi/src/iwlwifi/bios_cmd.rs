@@ -431,7 +431,7 @@ pub(super) fn ap_type(extra: &Extra, cx: &Context<'_>, mld: bool) -> Option<Comm
 /// `iwl_mvm_sar_select_profile(1, 1)` layout choice.
 fn sar_layout_mvm(cx: &Context<'_>) -> u8 {
     match (cx.version)(id::REDUCE_TX_POWER).unwrap_or(3) {
-        version @ (8 | 9 | 10) => version,
+        version @ 8..=10 => version,
         _ if cx.facts.api(api::REDUCE_TX_POWER) => 5,
         _ if cx.facts.capa(capa::TX_POWER_ACK) => 4,
         _ => 3,
@@ -441,7 +441,7 @@ fn sar_layout_mvm(cx: &Context<'_>) -> u8 {
 /// `iwl_mvm_sar_geo_init` layout choice.
 fn geo_layout_mvm(cx: &Context<'_>) -> u8 {
     match (cx.version)(id::PER_CHAIN_LIMIT_OFFSET) {
-        Some(version @ (3 | 4 | 5)) => version,
+        Some(version @ 3..=5) => version,
         _ if cx.facts.api(api::SAR_TABLE_VER) => 2,
         _ => 1,
     }

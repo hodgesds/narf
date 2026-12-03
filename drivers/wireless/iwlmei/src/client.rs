@@ -643,9 +643,7 @@ impl Sap {
         let mut ask = false;
         {
             let mut st = self.st.lock();
-            let Some(b) = st.bound.as_mut() else {
-                return None;
-            };
+            let b = st.bound.as_mut()?;
             if b.csa_throttle_end.is_some_and(|t| t <= now) {
                 // iwl_mei_csa_throttle_end_wk
                 b.csa_throttle_end = None;

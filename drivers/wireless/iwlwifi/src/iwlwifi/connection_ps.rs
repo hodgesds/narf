@@ -417,9 +417,7 @@ impl Connection {
                 return Ok(());
             };
             ps.low_latency.complete(state, receipt.is_ok());
-            if ps.op == ps::OpMode::Mld {
-                receipt?;
-            } else if receipt.is_err() && hw.is_failed() {
+            if ps.op == ps::OpMode::Mld || receipt.is_err() && hw.is_failed() {
                 receipt?;
             }
         }
