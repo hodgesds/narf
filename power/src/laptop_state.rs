@@ -35,7 +35,8 @@ pub struct LaptopStateSnapshot {
     pub cpu_tdie_mc: Option<i32>,
     /// GPU package temperature in m°C (per SMU).
     pub gpu_temp_mc: Option<i32>,
-    /// Battery info (static, from _BIF).
+    /// Battery info (static, from the shared `_BIX`-first /
+    /// `_BIF`-fallback info path — see `battery::BatteryDevice::info`).
     pub battery_info: Option<BatteryInfo>,
     /// Battery state (dynamic, from _BST).
     pub battery_state: Option<BatteryState>,

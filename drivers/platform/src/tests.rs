@@ -5161,3 +5161,137 @@ kernel_test_in!(
     "drivers/platform/thermal-pm",
     smoke_thermal_pm_resume_level_zero_issues_no_on
 );
+
+// ── Power-service snapshot: shared _BIX/_BIF info path ─────────────
+// Refs #2725: the fused snapshot reads through the same
+// `BatteryDevice::info()` (_BIX first, _BIF fallback) as sysfs;
+// these tests pin the `power` → `narf_acpi` info conversion that
+// bridges the two shapes.
+
+fn smoke_power_service_info_conversion_bix() -> TestResult {
+    use crate::power_service::power_info_to_acpi_info;
+    use narf_acpi::battery::{BatteryTech, PowerUnit};
+    use narf_power::battery::BatteryInfo as PowerInfo;
+
+    let info = PowerInfo {
+        revision: 0,
+        power_unit: 0,
+        design_capacity: 50_000,
+        last_full_charge: 47_000,
+        technology: 1,
+        design_voltage: 12_000,
+        design_capacity_warning: 5_000,
+        design_capacity_low: 2_500,
+        cycle_count: 312,
+        measurement_accuracy: 80_000,
+        max_sampling_time_ms: 60_000,
+        min_sampling_time_ms: 1_000,
+        max_averaging_interval_ms: 60_000,
+        min_averaging_interval_ms: 1_000,
+        capacity_granularity_1: 100,
+        capacity_granularity_2: 100,
+        model_number: "Model-X".into(),
+        serial_number: "SN-12345".into(),
+        battery_type: "LIon".into(),
+        oem_info: "ACME-OEM".into(),
+    };
+    let out = power_info_to_acpi_info(&info);
+    if out.power_unit != PowerUnit::MilliWatt {
+        return TestResult::Fail("power_unit 0 must map to MilliWatt");
+    }
+    if out.technology != BatteryTech::Secondary {
+        return TestResult::Fail("technology 1 must map to Secondary");
+    }
+    if out.design_capacity != 50_000
+        || out.last_full_capacity != 47_000
+        || out.design_voltage_mv != 12_000
+        || out.design_capacity_warning != 5_000
+        || out.design_capacity_low != 2_500
+    {
+        return TestResult::Fail("_BIX-sourced numeric fields must convert losslessly");
+    }
+    if out.model_number != "Model-X"
+        || out.serial_number != "SN-12345"
+        || out.battery_type != "LIon"
+        || out.oem_info != "ACME-OEM"
+    {
+        return TestResult::Fail("_BIX-sourced string fields must convert losslessly");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/power-service",
+    smoke_power_service_info_conversion_bix
+);
+
+fn smoke_power_service_info_conversion_bif() -> TestResult {
+    use crate::power_service::power_info_to_acpi_info;
+    use narf_acpi::battery::{BatteryState, BatteryStatus, BatteryTech, PowerUnit};
+    use narf_power::battery::BatteryInfo as PowerInfo;
+
+    // A _BIF-sourced info: _BIX-only fields unknown, mA units,
+    // primary technology, and an unknown design capacity.
+    let info = PowerInfo {
+        revision: 0,
+        power_unit: 1,
+        design_capacity: 0xFFFF_FFFF,
+        last_full_charge: 47_000,
+        technology: 0,
+        design_voltage: 12_000,
+        design_capacity_warning: 5_000,
+        design_capacity_low: 2_500,
+        cycle_count: 0xFFFF_FFFF,
+        measurement_accuracy: 0xFFFF_FFFF,
+        max_sampling_time_ms: 0xFFFF_FFFF,
+        min_sampling_time_ms: 0xFFFF_FFFF,
+        max_averaging_interval_ms: 0xFFFF_FFFF,
+        min_averaging_interval_ms: 0xFFFF_FFFF,
+        capacity_granularity_1: 100,
+        capacity_granularity_2: 100,
+        model_number: "Model-X".into(),
+        serial_number: "SN-12345".into(),
+        battery_type: "LIon".into(),
+        oem_info: "ACME-OEM".into(),
+    };
+    let out = power_info_to_acpi_info(&info);
+    if out.power_unit != PowerUnit::MilliAmp {
+        return TestResult::Fail("power_unit 1 must map to MilliAmp");
+    }
+    if out.technology != BatteryTech::Primary {
+        return TestResult::Fail("technology 0 must map to Primary");
+    }
+    // The unknown design-capacity sentinel passes through intact
+    // (the `narf_acpi` shape reads 0xFFFFFFFF as unknown too).
+    if out.design_capacity != 0xFFFF_FFFF {
+        return TestResult::Fail("unknown design_capacity sentinel must survive conversion");
+    }
+    if out.last_full_capacity != 47_000 {
+        return TestResult::Fail("_BIF-sourced last_full_capacity must survive conversion");
+    }
+    // The snapshot's percent math on the converted pair: a
+    // _BIF-only battery at half charge reads 50%, not None.
+    let state = BatteryState {
+        status: BatteryStatus(BatteryStatus::DISCHARGING),
+        present_rate: 1_000,
+        remaining_capacity: 23_500,
+        present_voltage_mv: 11_200,
+    };
+    match state.percent_remaining(&out) {
+        Some(50) => {}
+        _ => {
+            return TestResult::Fail("converted _BIF info + _BST state must yield 50% remaining");
+        }
+    }
+    // Saturating conversion: absurd u64 values clamp to u32::MAX
+    // instead of wrapping.
+    let mut huge = info.clone();
+    huge.design_capacity = u64::MAX;
+    if power_info_to_acpi_info(&huge).design_capacity != u32::MAX {
+        return TestResult::Fail("u64::MAX design_capacity must saturate to u32::MAX");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/power-service",
+    smoke_power_service_info_conversion_bif
+);

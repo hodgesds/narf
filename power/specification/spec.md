@@ -2161,7 +2161,11 @@ remainder).
 The platform battery provider behind `StateProviders.battery`
 is itself multi-source. The composition root
 (`drivers/platform` power-service wiring) evaluates the ACPI
-control-method battery (`PNP0C0A`, `_BIF`/`_BST`) first; on
+control-method battery (`PNP0C0A`) through the shared info
+path (`narf_power::battery::BatteryDevice::info`: `_BIX` first,
+`_BIF` fallback, `_BST` for live state) — the same path the
+sysfs bridge reads, so the snapshot and sysfs cannot disagree
+about which method supplies the info (Refs #2725); on
 machines whose battery subsystem is an ACPI Smart Battery
 Subsystem (`ACPI0002`, ACPI §10.1) — which has no control-method
 battery at all — it falls back to the SBS driver

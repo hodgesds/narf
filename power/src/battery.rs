@@ -17,11 +17,27 @@
 //! `design_voltage`, all of it.
 //!
 //! # Hard rules
-//! - **No `_BIF` fallback.** `_BIX` (ACPI 4.0+, §10.2.2.2) is the
-//!   modern shape; firmware shipping on a Zen2 / Phoenix laptop
-//!   from 2020 onward always exposes it. If a board only ships
-//!   `_BIF`, the call returns `BatteryError::MethodMissing`. Hard
-//!   cutover per MEMORY.md.
+//! - **`_BIX` first, `_BIF` fallback (Linux order).** `_BIX` (ACPI
+//!   4.0+, §10.2.2.2) is the modern shape and is tried first, but
+//!   firmware that only ships `_BIF` (§10.2.2.1) still yields a
+//!   full `BatteryInfo` — the `_BIF` fields map onto the `_BIX`
+//!   shape (granularity 1/2 come from `_BIF` fields 7/8, which
+//!   `_BIF` does carry) with the genuinely `_BIX`-only fields
+//!   (`cycle_count`, measurement accuracy, sampling / averaging
+//!   times) marked unknown, exactly as Linux does in
+//!   `acpi_battery_get_info()` (`drivers/acpi/battery.c:582-672`,
+//!   "The _BIX method is broken, using _BIF"). The fallback also
+//!   triggers when `_BIX` is present but malformed, not just when
+//!   it is missing: a missing method and a malformed return are
+//!   distinct errors (`MethodMissing` vs `NotAPackage` /
+//!   `PackageTooShort` / `EvalFailed`), and `info_with_source()`
+//!   reports which method supplied the info. This is the one
+//!   canonical info path — the sysfs bridge, the platform
+//!   `PowerSource` driver, and the fused power-service snapshot
+//!   all read through `BatteryDevice::info()`, so the surfaces
+//!   can no longer disagree about which method a battery has.
+//!   (Refs #2725; the old hard cutover — "No `_BIF` fallback" —
+//!   is gone.)
 //! - **EC degrades gracefully.** Some platforms put battery telemetry
 //!   in EC space; if the sibling `narf_aml::ec` module isn't ready,
 //!   `status()` may surface `MethodMissing` until the EC opregion
@@ -32,7 +48,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_aml::eval::{evaluate_method, evaluate_method_value};
-use narf_aml::{find_all_devices_by_hid, Value};
+use narf_aml::{find_all_devices_by_hid, AmlError, Value};
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Notify fan-out ─────────────────────────────────────────────────
@@ -110,16 +126,19 @@ pub fn __reset_for_test() {
 #[derive(Clone, Debug)]
 pub struct BatteryDevice {
     /// Fully-qualified namespace path, e.g. `"\\_SB.PCI0.LPCB.EC0.BAT0"`.
-    /// `_BIX` / `_BST` are evaluated against `<path>._BIX` /
-    /// `<path>._BST`.
+    /// `_BIX` / `_BIF` / `_BST` are evaluated against
+    /// `<path>._BIX` / `<path>._BIF` / `<path>._BST`.
     pub path: String,
 }
 
 /// `_BIX` (Battery Information Extended) decoded fields.
 ///
-/// Spec: ACPI 6.5 §10.2.2.2. The package layout is documented as 21
-/// entries; this struct exposes the ones drivers and userspace
-/// actually consume. Fields whose interpretation depends on
+/// Spec: ACPI 6.5 §10.2.2.2. The package has 20 entries
+/// (indices 0..=19); this struct exposes the ones drivers and
+/// userspace actually consume. A `_BIF`-sourced `BatteryInfo`
+/// (see [`BatteryDevice::info`]) carries the same shape with the
+/// `_BIX`-only fields marked unknown (`0xFFFF_FFFF`, `revision`
+/// 0), as Linux does. Fields whose interpretation depends on
 /// `power_unit` (mA-vs-mW vs mAh-vs-mWh) are not unit-converted here
 /// — the caller decides. `mAh` / `mA` when `power_unit == 1`,
 /// `mWh` / `mW` when `power_unit == 0`.
@@ -227,30 +246,96 @@ pub struct BatteryStatus {
     pub present_voltage: u64,
 }
 
-/// Errors from `_BIX` / `_BST` evaluation.
+/// Errors from `_BIX` / `_BIF` / `_BST` evaluation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BatteryError {
     /// `_BIX` or `_BST` returned something other than `Package`.
     NotAPackage,
     /// Package is too short for the field we're decoding.
     PackageTooShort,
-    /// Method is missing from the namespace (e.g. firmware only
-    /// exposes `_BIF` and we don't fall back). Hard cutover.
+    /// Method is missing from the namespace (e.g. firmware exposes
+    /// neither `_BIX` nor `_BIF` for this device).
     MethodMissing,
+    /// The method exists but evaluating it failed for a reason
+    /// other than absence — EC / opregion field error, no return
+    /// value, unsupported opcode, recursion budget, and the like.
+    /// Distinct from `MethodMissing` on purpose: a present-but-
+    /// broken `_BIX` must be distinguishable from a missing one
+    /// (Refs #2725; the old code collapsed every AML error into
+    /// `MethodMissing`, which also hid the fallback trigger).
+    EvalFailed,
+}
+
+/// Which ACPI method supplied a [`BatteryInfo`].
+///
+/// The shared info path tries `_BIX` first and falls back to
+/// `_BIF` (Linux order, `drivers/acpi/battery.c:582-672`); the
+/// source is observable so callers — and tests — can tell a
+/// `_BIF`-only firmware from a `_BIX` one without re-evaluating.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BatteryInfoSource {
+    /// `_BIX` (ACPI 6.5 §10.2.2.2), the preferred shape.
+    Bix,
+    /// `_BIF` (ACPI 6.5 §10.2.2.1) fallback; `_BIX`-only fields
+    /// in the returned info are marked unknown.
+    Bif,
 }
 
 impl BatteryDevice {
-    /// Evaluate `<path>._BIX` and decode the package. Returns
-    /// `MethodMissing` if the namespace has no `_BIX` for this
-    /// device — we deliberately do NOT fall back to `_BIF`.
+    /// Evaluate one info method (`._BIX` or `._BIF`) and return its
+    /// raw package value. A missing method maps to
+    /// `MethodMissing`; any other evaluation failure maps to
+    /// `EvalFailed` so the two stay distinguishable.
+    fn eval_info_method(&self, method: &str) -> Result<Value, BatteryError> {
+        let mut path = self.path.clone();
+        path.push_str(method);
+        // The method must return a Package: a void method fails
+        // closed with `NoReturnValue` instead of reading as a
+        // fabricated zero (then a bogus decode).
+        evaluate_method_value(&path, &[]).map_err(|e| match e {
+            AmlError::MethodNotFound => BatteryError::MethodMissing,
+            _ => BatteryError::EvalFailed,
+        })
+    }
+
+    /// Try `_BIX` only (no fallback). `Ok` on a well-formed
+    /// package; `Err` distinguishes missing (`MethodMissing`),
+    /// present-but-broken evaluation (`EvalFailed`), and a
+    /// malformed return (`NotAPackage` / `PackageTooShort`).
+    fn try_bix(&self) -> Result<BatteryInfo, BatteryError> {
+        decode_bix(&self.eval_info_method("._BIX")?)
+    }
+
+    /// Try `_BIF` only (no fallback), mapping its 13 fields onto
+    /// the `_BIX` shape. Same error taxonomy as [`Self::try_bix`].
+    fn try_bif(&self) -> Result<BatteryInfo, BatteryError> {
+        decode_bif(&self.eval_info_method("._BIF")?)
+    }
+
+    /// Evaluate `<path>._BIX`, falling back to `<path>._BIF`
+    /// when `_BIX` is missing *or* present-but-broken — Linux
+    /// order (`drivers/acpi/battery.c:582-672`, "The _BIX method
+    /// is broken, using _BIF"). Returns the info together with
+    /// the method that supplied it.
+    ///
+    /// When both methods fail, the returned error is the more
+    /// informative of the two: a broken `_BIX` (decode / eval
+    /// failure) wins over a merely-missing `_BIF`, and a broken
+    /// `_BIF` wins when `_BIX` was simply absent; both missing
+    /// is `MethodMissing`. No values are fabricated — a battery
+    /// with neither method is an error, never a zeroed info.
+    pub fn info_with_source(&self) -> Result<(BatteryInfo, BatteryInfoSource), BatteryError> {
+        resolve_info(self.try_bix(), || self.try_bif())
+    }
+
+    /// Evaluate `<path>._BIX` with `_BIF` fallback (see
+    /// [`Self::info_with_source`]). This is the one canonical
+    /// info path: the sysfs bridge, the platform `PowerSource`
+    /// driver, and the fused power-service snapshot all read
+    /// through here, so the surfaces cannot disagree about
+    /// which method supplies a battery's info.
     pub fn info(&self) -> Result<BatteryInfo, BatteryError> {
-        let mut method = self.path.clone();
-        method.push_str("._BIX");
-        // `_BIX` must return a Package: a void method fails closed
-        // with `NoReturnValue` instead of reading as a fabricated
-        // zero (then a bogus decode).
-        let v = evaluate_method_value(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
-        decode_bix(&v)
+        self.info_with_source().map(|(info, _)| info)
     }
 
     /// Evaluate `<path>._BST` and decode the 4-tuple.
@@ -289,6 +374,50 @@ pub fn enumerate() -> Vec<BatteryDevice> {
         .collect()
 }
 
+/// Pure `_BIX`-first / `_BIF`-fallback selection over
+/// already-attempted reads, so the fallback contract is testable
+/// without a live AML namespace: `bix` is the `_BIX` attempt,
+/// `bif` is evaluated lazily and only when `_BIX` failed.
+///
+/// Error precedence when both fail: a broken `_BIX` (anything
+/// other than `MethodMissing`) is the diagnostic that wins — the
+/// firmware *has* a `_BIX` and it is unusable; a missing `_BIX`
+/// defers to the `_BIF` error instead, so a broken `_BIF` on a
+/// `_BIF`-only firmware is not hidden behind `MethodMissing`.
+fn resolve_info(
+    bix: Result<BatteryInfo, BatteryError>,
+    bif: impl FnOnce() -> Result<BatteryInfo, BatteryError>,
+) -> Result<(BatteryInfo, BatteryInfoSource), BatteryError> {
+    match bix {
+        Ok(info) => Ok((info, BatteryInfoSource::Bix)),
+        Err(bix_err) => match bif() {
+            Ok(info) => Ok((info, BatteryInfoSource::Bif)),
+            Err(bif_err) => Err(if bix_err == BatteryError::MethodMissing {
+                bif_err
+            } else {
+                bix_err
+            }),
+        },
+    }
+}
+
+/// Extract a string field from a package element, tolerating the
+/// Buffer form some firmware uses for the string fields: raw
+/// null-terminated buffers, trailing NUL dropped, invalid UTF-8
+/// read as empty. Any other shape reads as empty.
+fn package_string(pkg: &[Value], idx: usize) -> String {
+    match &pkg[idx] {
+        Value::String(s) => s.clone(),
+        Value::Buffer(b) => {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            core::str::from_utf8(&b[..end])
+                .map(String::from)
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Decode a `_BIX` return Value. Public so tests can exercise the
 /// decode against a synthetic package without touching the live
 /// AML namespace.
@@ -302,21 +431,6 @@ pub fn decode_bix(v: &Value) -> Result<BatteryInfo, BatteryError> {
     if pkg.len() < 20 {
         return Err(BatteryError::PackageTooShort);
     }
-    let s = |idx: usize| -> String {
-        match &pkg[idx] {
-            Value::String(s) => s.clone(),
-            Value::Buffer(b) => {
-                // Some firmware encodes the string fields as raw
-                // null-terminated buffers. Drop the trailing NUL and
-                // anything past it; treat invalid UTF-8 as empty.
-                let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-                core::str::from_utf8(&b[..end])
-                    .map(String::from)
-                    .unwrap_or_default()
-            }
-            _ => String::new(),
-        }
-    };
     Ok(BatteryInfo {
         revision: pkg[0].as_integer(),
         power_unit: pkg[1].as_integer(),
@@ -334,10 +448,66 @@ pub fn decode_bix(v: &Value) -> Result<BatteryInfo, BatteryError> {
         min_averaging_interval_ms: pkg[13].as_integer(),
         capacity_granularity_1: pkg[14].as_integer(),
         capacity_granularity_2: pkg[15].as_integer(),
-        model_number: s(16),
-        serial_number: s(17),
-        battery_type: s(18),
-        oem_info: s(19),
+        model_number: package_string(pkg, 16),
+        serial_number: package_string(pkg, 17),
+        battery_type: package_string(pkg, 18),
+        oem_info: package_string(pkg, 19),
+    })
+}
+
+/// Decode a `_BIF` return Value into the `_BIX` shape. Public so
+/// tests can exercise the fallback decode against a synthetic
+/// package without touching the live AML namespace.
+///
+/// `_BIF` layout (ACPI 6.5 §10.2.2.1, 13 fields): 0 power_unit,
+/// 1 design_capacity, 2 last_full_charge, 3 technology,
+/// 4 design_voltage, 5 design_capacity_warning,
+/// 6 design_capacity_low, 7 capacity_granularity_1,
+/// 8 capacity_granularity_2, 9 model_number, 10 serial_number,
+/// 11 battery_type, 12 oem_info.
+///
+/// Fields `_BIF` does not carry are marked unknown exactly as
+/// Linux does in `acpi_battery_get_info()`: `revision` 0,
+/// `cycle_count` / measurement accuracy / sampling and averaging
+/// times `0xFFFF_FFFF` (`ACPI_BATTERY_VALUE_UNKNOWN`). No range
+/// validation of `power_unit` / `technology` here — same leniency
+/// as `decode_bix`; range validation is #2735's scope.
+///
+/// Twin decoder: `narf_acpi::battery::decode_bif` decodes the
+/// same method into the `narf_acpi` shape (dropping the
+/// granularities); this one decodes into the `power` shape so the
+/// shared info path needs no cross-crate conversion.
+pub fn decode_bif(v: &Value) -> Result<BatteryInfo, BatteryError> {
+    let pkg = match v {
+        Value::Package(p) => p,
+        _ => return Err(BatteryError::NotAPackage),
+    };
+    if pkg.len() < 13 {
+        return Err(BatteryError::PackageTooShort);
+    }
+    // 0xFFFF_FFFF = "unknown" for the _BIX-only numeric fields.
+    const UNKNOWN: u64 = 0xFFFF_FFFF;
+    Ok(BatteryInfo {
+        revision: 0,
+        power_unit: pkg[0].as_integer(),
+        design_capacity: pkg[1].as_integer(),
+        last_full_charge: pkg[2].as_integer(),
+        technology: pkg[3].as_integer(),
+        design_voltage: pkg[4].as_integer(),
+        design_capacity_warning: pkg[5].as_integer(),
+        design_capacity_low: pkg[6].as_integer(),
+        cycle_count: UNKNOWN,
+        measurement_accuracy: UNKNOWN,
+        max_sampling_time_ms: UNKNOWN,
+        min_sampling_time_ms: UNKNOWN,
+        max_averaging_interval_ms: UNKNOWN,
+        min_averaging_interval_ms: UNKNOWN,
+        capacity_granularity_1: pkg[7].as_integer(),
+        capacity_granularity_2: pkg[8].as_integer(),
+        model_number: package_string(pkg, 9),
+        serial_number: package_string(pkg, 10),
+        battery_type: package_string(pkg, 11),
+        oem_info: package_string(pkg, 12),
     })
 }
 
@@ -482,6 +652,246 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/battery", smoke_battery_bst_state_bits);
+
+    fn smoke_battery_bif_decode_maps_to_bix_shape() -> TestResult {
+        // Synthetic _BIF package for the same Li-ion battery as
+        // the _BIX smoke test above: 50 Wh design, 47 Wh
+        // last-full, 12 V nominal, "Model-X / SN-12345 / LIon /
+        // ACME-OEM". _BIF has no revision / cycle count /
+        // measurement accuracy / sampling or averaging times, so
+        // those must read as Linux's unknown markers.
+        let pkg = Value::Package(vec![
+            Value::Integer(0),                     // power_unit = mW/mWh
+            Value::Integer(50_000),                // design_capacity (mWh)
+            Value::Integer(47_000),                // last_full_charge
+            Value::Integer(1),                     // technology = secondary
+            Value::Integer(12_000),                // design_voltage (mV)
+            Value::Integer(5_000),                 // warning
+            Value::Integer(2_500),                 // low
+            Value::Integer(100),                   // capacity_granularity_1
+            Value::Integer(100),                   // capacity_granularity_2
+            Value::String("Model-X".to_string()),  // model_number
+            Value::String("SN-12345".to_string()), // serial_number
+            Value::String("LIon".to_string()),     // battery_type
+            Value::String("ACME-OEM".to_string()), // oem_info
+        ]);
+        let bif = match decode_bif(&pkg) {
+            Ok(b) => b,
+            Err(_) => {
+                return TestResult::Fail("decode_bif rejected a well-formed 13-field package")
+            }
+        };
+        if bif.revision != 0 {
+            return TestResult::Fail("_BIF-sourced revision must be 0 (no revision field)");
+        }
+        if bif.design_capacity != 50_000 || bif.last_full_charge != 47_000 {
+            return TestResult::Fail("_BIF capacities mis-decoded");
+        }
+        if bif.design_voltage != 12_000 || bif.technology != 1 {
+            return TestResult::Fail("_BIF voltage/technology mis-decoded");
+        }
+        if bif.capacity_granularity_1 != 100 || bif.capacity_granularity_2 != 100 {
+            return TestResult::Fail("_BIF granularities mis-decoded");
+        }
+        // _BIX-only fields are unknown, not zero (a zero cycle
+        // count would claim a brand-new battery).
+        if bif.cycle_count != 0xFFFF_FFFF
+            || bif.measurement_accuracy != 0xFFFF_FFFF
+            || bif.max_sampling_time_ms != 0xFFFF_FFFF
+            || bif.min_sampling_time_ms != 0xFFFF_FFFF
+            || bif.max_averaging_interval_ms != 0xFFFF_FFFF
+            || bif.min_averaging_interval_ms != 0xFFFF_FFFF
+        {
+            return TestResult::Fail("_BIX-only fields must read unknown (0xFFFFFFFF) from _BIF");
+        }
+        if bif.model_number != "Model-X"
+            || bif.serial_number != "SN-12345"
+            || bif.battery_type != "LIon"
+            || bif.oem_info != "ACME-OEM"
+        {
+            return TestResult::Fail("_BIF string fields mis-decoded");
+        }
+        // Buffer-form strings (some firmware) must decode too.
+        let mut buf_pkg = match pkg {
+            Value::Package(p) => p,
+            _ => return TestResult::Fail("unreachable"),
+        };
+        buf_pkg[9] = Value::Buffer(vec![b'M', b'o', b'd', b'e', b'l', b'-', b'X', 0]);
+        let bif2 = match decode_bif(&Value::Package(buf_pkg)) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("decode_bif rejected a Buffer-form model string"),
+        };
+        if bif2.model_number != "Model-X" {
+            return TestResult::Fail("Buffer-form _BIF model string mis-decoded");
+        }
+        // A _BIF-sourced info still yields a real capacity ratio
+        // — this is what _BIF-only firmware reports through sysfs
+        // and the snapshot instead of 0/empty/Unknown.
+        let bst = Value::Package(vec![
+            Value::Integer(0b001),
+            Value::Integer(1_000),
+            Value::Integer(23_500),
+            Value::Integer(11_200),
+        ]);
+        let st = match decode_bst(&bst) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("decode_bst rejected a well-formed 4-tuple"),
+        };
+        let pct = (st.remaining_capacity * 100) / bif.last_full_charge;
+        if pct != 50 {
+            return TestResult::Fail("_BIF-only capacity ratio must be 50% (23500/47000)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/battery", smoke_battery_bif_decode_maps_to_bix_shape);
+
+    fn smoke_battery_bif_decode_rejects_short_pkg() -> TestResult {
+        let pkg = Value::Package(vec![Value::Integer(0), Value::Integer(0)]);
+        match decode_bif(&pkg) {
+            Err(BatteryError::PackageTooShort) => {}
+            _ => return TestResult::Fail("decode_bif accepted a 2-field package"),
+        }
+        match decode_bif(&Value::Integer(0)) {
+            Err(BatteryError::NotAPackage) => {}
+            _ => return TestResult::Fail("decode_bif accepted a non-Package value"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/battery", smoke_battery_bif_decode_rejects_short_pkg);
+
+    fn smoke_battery_info_fallback_selection() -> TestResult {
+        // Drives the pure fallback selector over all three
+        // firmware shapes (_BIX-present, _BIF-only, neither)
+        // plus the present-but-broken _BIX case, without a live
+        // AML namespace. Mirrors the Linux order in
+        // drivers/acpi/battery.c:582-672.
+        use core::cell::Cell;
+
+        fn bix_info() -> BatteryInfo {
+            BatteryInfo {
+                revision: 0,
+                power_unit: 0,
+                design_capacity: 50_000,
+                last_full_charge: 47_000,
+                technology: 1,
+                design_voltage: 12_000,
+                design_capacity_warning: 5_000,
+                design_capacity_low: 2_500,
+                cycle_count: 312,
+                measurement_accuracy: 80_000,
+                max_sampling_time_ms: 60_000,
+                min_sampling_time_ms: 1_000,
+                max_averaging_interval_ms: 60_000,
+                min_averaging_interval_ms: 1_000,
+                capacity_granularity_1: 100,
+                capacity_granularity_2: 100,
+                model_number: "Model-X".to_string(),
+                serial_number: "SN-12345".to_string(),
+                battery_type: "LIon".to_string(),
+                oem_info: "ACME-OEM".to_string(),
+            }
+        }
+        fn bif_info() -> BatteryInfo {
+            let mut info = bix_info();
+            info.cycle_count = 0xFFFF_FFFF;
+            info.measurement_accuracy = 0xFFFF_FFFF;
+            info
+        }
+
+        // Shape 1: _BIX present — it wins, and _BIF is never
+        // evaluated (Linux only evaluates _BIF when _BIX fails).
+        let bif_called = Cell::new(false);
+        let (info, src) = match resolve_info(Ok(bix_info()), || {
+            bif_called.set(true);
+            Ok(bif_info())
+        }) {
+            Ok(pair) => pair,
+            Err(_) => return TestResult::Fail("_BIX-present shape must succeed"),
+        };
+        if src != BatteryInfoSource::Bix || info.cycle_count != 312 {
+            return TestResult::Fail("_BIX-present shape must report the _BIX info");
+        }
+        if bif_called.get() {
+            return TestResult::Fail("_BIF must not be evaluated when _BIX succeeds");
+        }
+
+        // Shape 2: _BIF-only firmware — _BIX missing, _BIF
+        // supplies the info.
+        let (info, src) = match resolve_info(Err(BatteryError::MethodMissing), || Ok(bif_info())) {
+            Ok(pair) => pair,
+            Err(_) => return TestResult::Fail("_BIF-only shape must succeed via fallback"),
+        };
+        if src != BatteryInfoSource::Bif || info.last_full_charge != 47_000 {
+            return TestResult::Fail("_BIF-only shape must report the _BIF info");
+        }
+        if info.cycle_count != 0xFFFF_FFFF {
+            return TestResult::Fail("_BIF-sourced info must mark cycle_count unknown");
+        }
+
+        // Shape 2b: _BIX present but malformed — the fallback
+        // still triggers (missing-method is not the only trigger).
+        let (info, src) = match resolve_info(Err(BatteryError::PackageTooShort), || Ok(bif_info()))
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return TestResult::Fail("present-but-broken _BIX must still fall back to _BIF")
+            }
+        };
+        if src != BatteryInfoSource::Bif || info.design_capacity != 50_000 {
+            return TestResult::Fail("broken-_BIX shape must report the _BIF info");
+        }
+        let (_, src) = match resolve_info(Err(BatteryError::EvalFailed), || Ok(bif_info())) {
+            Ok(pair) => pair,
+            Err(_) => return TestResult::Fail("eval-broken _BIX must still fall back to _BIF"),
+        };
+        if src != BatteryInfoSource::Bif {
+            return TestResult::Fail("eval-broken _BIX must report the _BIF source");
+        }
+
+        // Shape 3: neither method — error, never fabricated info.
+        match resolve_info(Err(BatteryError::MethodMissing), || {
+            Err(BatteryError::MethodMissing)
+        }) {
+            Err(BatteryError::MethodMissing) => {}
+            _ => return TestResult::Fail("neither-method shape must fail with MethodMissing"),
+        }
+
+        // Error precedence: a broken _BIX wins over a missing
+        // _BIF (the firmware HAS a _BIX and it is unusable);
+        // a missing _BIX defers to the _BIF error instead.
+        match resolve_info(Err(BatteryError::PackageTooShort), || {
+            Err(BatteryError::MethodMissing)
+        }) {
+            Err(BatteryError::PackageTooShort) => {}
+            _ => {
+                return TestResult::Fail(
+                    "broken _BIX + missing _BIF must report the _BIX decode error",
+                )
+            }
+        }
+        match resolve_info(Err(BatteryError::MethodMissing), || {
+            Err(BatteryError::NotAPackage)
+        }) {
+            Err(BatteryError::NotAPackage) => {}
+            _ => {
+                return TestResult::Fail(
+                    "missing _BIX + broken _BIF must report the _BIF decode error",
+                )
+            }
+        }
+        match resolve_info(Err(BatteryError::EvalFailed), || {
+            Err(BatteryError::MethodMissing)
+        }) {
+            Err(BatteryError::EvalFailed) => {}
+            _ => {
+                return TestResult::Fail(
+                    "eval-broken _BIX + missing _BIF must report EvalFailed, not MethodMissing",
+                )
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/battery", smoke_battery_info_fallback_selection);
 
     fn smoke_battery_decode_rejects_short_pkg() -> TestResult {
         let pkg = Value::Package(vec![Value::Integer(0), Value::Integer(0)]);
