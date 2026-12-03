@@ -107,6 +107,14 @@ allowed to use SIMD, so signal code edits this image instead of restoring
 hardware FP registers underneath compiler-held values. The scheduler consumes that
 shared type directly; it does not define or cast a mirror layout.
 
+Local timer expiry runs with the interrupted PC/CPL and user registers
+published through `interrupts::with_interrupted_state`, before hard hrtimer
+callbacks can sample them. On x86 this includes LAPIC expiry on the hardirq
+stack, followed by the registered handler walk; aarch64's timer PPI scopes
+its direct expiry call. The snapshot is restored before EOI and the task-stack
+preemption/signal tail. Hardware acknowledge/EOI and timer re-arm ownership are
+unchanged. aarch64's user SP comes from the saved trap frame.
+
 On aarch64 the BSP selects the interrupt controller during early bring-up,
 before any IRQ is unmasked: it locates the boot devicetree
 (`narf_boot::aarch64::locate_dtb`), calls `narf_interrupts::aarch64::gic::probe`

@@ -455,9 +455,10 @@ pub fn in_flight(vector: u8) -> u32 {
 ///
 /// If the vector is soft-masked (`disable_irq`), this is a no-op —
 /// no counters move, no handlers run, no wakers fire.
+/// Inherits an enclosing [`with_interrupted_state`] scope, if any.
 #[inline]
 pub fn on_irq(vector: u8) {
-    on_irq_with_context(vector, 0);
+    dispatch_irq(vector);
 }
 
 /// Interrupted native register snapshot. x86 stores AX..SS at 0..12 and
@@ -491,13 +492,58 @@ pub fn on_irq_with_context(vector: u8, interrupted_ip: u64) {
 
 /// Dispatch an IRQ while publishing the complete interrupted userspace state.
 /// The snapshot is copied into per-CPU atomics before any handler runs and is
-/// cleared before return, so hard-IRQ consumers never retain a trap-frame
-/// pointer.
+/// restored before return, so nested dispatch cannot erase its caller's
+/// snapshot and hard-IRQ consumers never retain a trap-frame pointer.
 pub fn on_irq_with_user_state(
     vector: u8,
     interrupted_ip: u64,
     state: Option<&InterruptedUserState>,
 ) {
+    with_interrupted_state(interrupted_ip, state, || on_irq(vector));
+}
+
+/// Publish interrupted registers for a bounded, non-blocking local IRQ body.
+/// This includes architecture-local timer callbacks that run before (or without)
+/// the registered handler walk. No trap-frame pointer escapes the closure.
+///
+/// Masks local IRQs for the scope and restores their prior state afterward.
+/// Nested scopes restore the outer snapshot; a kernel/absent snapshot hides any
+/// outer user registers. The body must not schedule, migrate, or enable IRQs.
+/// NMI handlers must not use this maskable-IRQ context.
+pub fn with_interrupted_state<R>(
+    interrupted_ip: u64,
+    state: Option<&InterruptedUserState>,
+    body: impl FnOnce() -> R,
+) -> R {
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = current_cpu_index();
+        let previous_ip = INTERRUPTED_IP[cpu].load(Ordering::Acquire);
+        let previous_state = interrupted_user_state();
+        publish_interrupted_state(cpu, interrupted_ip, state);
+        let result = body();
+        publish_interrupted_state(cpu, previous_ip, previous_state.as_ref());
+        result
+    })
+}
+
+fn publish_interrupted_state(
+    cpu: usize,
+    interrupted_ip: u64,
+    state: Option<&InterruptedUserState>,
+) {
+    INTERRUPTED_USER_VALID[cpu].store(false, Ordering::Release);
+    INTERRUPTED_IP[cpu].store(interrupted_ip, Ordering::Release);
+    if let Some(state) = state.filter(|state| state.user) {
+        INTERRUPTED_USER_ABI[cpu].store(state.abi, Ordering::Relaxed);
+        INTERRUPTED_USER_SP[cpu].store(state.sp, Ordering::Relaxed);
+        for (dst, value) in INTERRUPTED_USER_REGS[cpu].iter().zip(state.regs) {
+            dst.store(value, Ordering::Relaxed);
+        }
+        INTERRUPTED_USER_VALID[cpu].store(true, Ordering::Release);
+    }
+}
+
+fn dispatch_irq(vector: u8) {
     let s = &SLOTS[vector as usize];
 
     // Soft mask check FIRST — gives `disable_irq` strict semantics: no
@@ -517,15 +563,6 @@ pub fn on_irq_with_user_state(
     // Per-CPU bump — current_cpu may return out-of-range during
     // very-early boot; clamp.
     let cpu = current_cpu_index();
-    INTERRUPTED_IP[cpu].store(interrupted_ip, Ordering::Release);
-    if let Some(state) = state.filter(|state| state.user) {
-        INTERRUPTED_USER_ABI[cpu].store(state.abi, Ordering::Relaxed);
-        INTERRUPTED_USER_SP[cpu].store(state.sp, Ordering::Relaxed);
-        for (dst, value) in INTERRUPTED_USER_REGS[cpu].iter().zip(state.regs) {
-            dst.store(value, Ordering::Relaxed);
-        }
-        INTERRUPTED_USER_VALID[cpu].store(true, Ordering::Release);
-    }
     s.per_cpu_fired[cpu].fetch_add(1, Ordering::Release);
 
     // Publish the dispatch marker for the lifetime of the chain
@@ -626,8 +663,6 @@ pub fn on_irq_with_user_state(
 
     s.in_flight.fetch_sub(1, Ordering::AcqRel);
     narf_lib::context::clear_current_irq_vector();
-    INTERRUPTED_IP[cpu].store(0, Ordering::Release);
-    INTERRUPTED_USER_VALID[cpu].store(false, Ordering::Release);
     narf_lib::context::exit_irq();
 }
 

@@ -110,6 +110,11 @@ pub fn on_irq_with_user_state(
     interrupted_ip: u64,
     state: Option<&InterruptedUserState>,
 );
+pub fn with_interrupted_state<R>(
+    interrupted_ip: u64,
+    state: Option<&InterruptedUserState>,
+    body: impl FnOnce() -> R,
+) -> R;
 pub fn interrupted_user_state() -> Option<InterruptedUserState>;
 
 #[cfg(target_arch = "x86_64")]
@@ -514,6 +519,17 @@ one load per delivery. `enable_irq` on a disabled vector unmasks its source
 again; `vector::alloc`/`reserve` reset the detector state and the hardware
 mask for the new owner and `vector::free` forgets the hardware mask. The
 local timer, IPIs and the other fixed vectors are never judged.
+
+`with_interrupted_state` publishes the interrupted PC and optional user register
+snapshot for a bounded local IRQ body, including local timer expiry before the
+registered handler walk. It masks local IRQs, restores the previous snapshot
+(including across nested scopes), then restores the caller's IRQ mask. The
+body must not schedule, migrate or enable IRQs; NMI handlers do not use this
+context. A kernel snapshot hides any enclosing user registers. `on_irq` inherits
+the enclosing snapshot; the explicit-context dispatch wrappers establish their
+own scope. Outside all scopes the PC is zero and user state is absent. Generic
+soft masking still suppresses registered handlers, wakers and fire counts;
+local clockevent service remains independent of that mask.
 
 ## 4. Invariants & safety properties
 

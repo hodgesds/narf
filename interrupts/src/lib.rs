@@ -45,9 +45,9 @@ pub use dispatch::{
     install as install_handler, install_handler_named, installed_handler_names, interrupted_ip,
     interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count, on_irq,
     on_irq_with_context, on_irq_with_user_state, on_nmi, remove_handler, remove_nmi_handler,
-    snapshot_counters, spurious_count, synchronize_irq, wakes_invoked, HandlerEntry,
-    InterruptedUserState, IrqCounterSnapshot, IrqStatus, NmiHandler, NmiHandlerId, SyncHandler,
-    NUM_VECTORS, PERCPU_FIRES_MAX,
+    snapshot_counters, spurious_count, synchronize_irq, wakes_invoked, with_interrupted_state,
+    HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus, NmiHandler, NmiHandlerId,
+    SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
 };
 pub use wait::{wait_for_irq, wait_for_irq_until, WaitForIrq};
 
