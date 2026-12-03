@@ -2716,6 +2716,9 @@ impl Rtl8127Nic {
             let Some(config) = &self.rss_config else {
                 return Err(NicError::UnsupportedOffload);
             };
+            // SAFETY: this controller owns BAR2; `recovering` gates
+            // the datapath while the reset runs, and the RSS key and
+            // indirection table come from this NIC's own `rss_config`.
             let ok = unsafe {
                 let mut regs = crate::features::MmioRegs(&self.mmio);
                 crate::features::apply_rss(
