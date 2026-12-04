@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-order client tickets, hardware fence translation and timeout recovery.
 //!
 //! Tickets survive ring resets. A reset test fence must never complete an

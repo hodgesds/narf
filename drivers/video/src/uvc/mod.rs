@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB Video Class (UVC) webcam driver.
 //!
 //! Implements the full UVC bring-up pipeline from USB class 0x0E device

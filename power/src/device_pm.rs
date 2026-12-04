@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device power-management registry.
 //!
 //! Drivers register a `(name, suspend_fn, resume_fn)` triple at

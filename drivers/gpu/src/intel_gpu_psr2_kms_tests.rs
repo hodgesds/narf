@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 PSR2 with selective fetch through the production Device/Guard
 //! path: qualification at the first latch (or the typed PSR1 fallback),
 //! a damaged present that keeps PSR2 running and programs the commit's

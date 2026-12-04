@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live plane updates on the whole staged chain (`chain`): a running
 //! scanout moves to new planes, takes and frees an overlay pipe, and is
 //! checked afterwards exactly as a scanout started with those planes,

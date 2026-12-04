@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Wave-30 + Wave-35 + Wave-37 process-model end-to-end smokes.
 //!
 //! Covers: fork → wait4 → signal delivery, all the way through the

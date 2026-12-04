@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! PCI function — Linux `atlantic/aq_pci_func.c`: `aq_pci_tbl`, the
 //! `hw_atl_boards[]` board table with every `aq_hw_caps_s` table
 //! (`hw_atl_a0_caps_*`, `hw_atl_b0_caps_*`, `hw_atl2_caps_*`),

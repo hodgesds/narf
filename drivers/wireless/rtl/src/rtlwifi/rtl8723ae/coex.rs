@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE Bluetooth-coexistence owner (pass 1).
 //!
 //! Linux `rtl8723ae/{hal_btc,hal_bt_coexist}.{c,h}` splits the 8723A

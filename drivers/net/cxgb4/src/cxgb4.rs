@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Chelsio T4/T5/T6 (cxgb4) Network Driver — EXPLICITLY NOT IMPLEMENTED.
 //!
 //! Decision (issue #799, peripherals program #746): the Chelsio

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Broxton / Gemini Lake port PLLs: one PLL per DDI, inside its DPIO PHY.
 //!
 //! MIT Linux v6.12 `display/intel_dpll_mgr.c` (`bxt_dp_clk_val`,

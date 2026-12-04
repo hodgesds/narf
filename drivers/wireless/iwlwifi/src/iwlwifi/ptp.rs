@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! PTP hardware clock over the firmware GP2 timer (Linux mld/ptp.c and
 //! mvm/ptp.c, "iwlwifi-PTP"): a µs GP2 read with wraparound tracking,
 //! `adjtime` as a software delta and `adjfine` as a scaled frequency

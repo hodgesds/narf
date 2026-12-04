@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Common Device::step regression over the actual RFH and native TX queues.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};

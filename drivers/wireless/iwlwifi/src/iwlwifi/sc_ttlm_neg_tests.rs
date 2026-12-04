@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Negotiated TTLM vectors authored from Linux mac80211 mlme.c
 //! (`ieee80211_parse_neg_ttlm`, `ieee80211_neg_ttlm_add_suggested_map`,
 //! `ieee80211_process_neg_ttlm_req/_res`, `ieee80211_apply_neg_ttlm`,

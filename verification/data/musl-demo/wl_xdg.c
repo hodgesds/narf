@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* xdg-shell on NARF — the window-management protocol real toolkits use.
  *
  * Core Wayland (wl_compositor/wl_surface/wl_shm) only moves pixels; it has

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12 GFXOFF references. Lock order is controller, then platform OWNER.
 //! The request-count state machine is shared with RDNA2; instances are separate.
 use crate::amdgpu_navi22_gfxoff::{Control, Controller};

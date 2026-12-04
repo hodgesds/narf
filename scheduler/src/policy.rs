@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pluggable scheduler-policy seam — Wave D of the modular-cores plan
 //! (`docs/PLUGGABILITY.md`). See
 //! [`specification/scheduling-policies.md`](../specification/scheduling-policies.md)

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Native load generators for the QEMU soak (run-soak.sh builds this static).
 //
 // What a shell or Python cannot do: several threads of ONE process inside

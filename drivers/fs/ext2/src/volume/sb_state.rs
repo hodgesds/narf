@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The superblock across a read-write mount, and the write gate.
 //!
 //! NARF writes ext4 metadata in place, never through the journal. It keeps

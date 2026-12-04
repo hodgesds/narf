@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 / Navi32 (DCN 3.2.0) and Navi33 (DCN 3.2.1) DCCG: the per-DPP
 //! clock dividers, the OTG pixel rate dividers, the DTBCLK DTO the HPO
 //! stream encoder needs, and the SYMCLK32 routing a UHBR link needs.

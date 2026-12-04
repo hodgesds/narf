@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Physical-frame migration — the compaction primitive that relocates a frame
 //! and repoints every mapping of it.
 //!

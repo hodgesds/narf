@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Client command submission on the Navi22 media rings: VCN 3.0 decode and
 //! encode (instance 0) and JPEG 3.0, through the generic `AMDGPU_CS` path
 //! (`amdgpu_navi22_cs` routes `AMDGPU_HW_IP_VCN_DEC/ENC/JPEG` here).

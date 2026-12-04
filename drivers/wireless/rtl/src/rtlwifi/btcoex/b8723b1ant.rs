@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723B single-antenna BT coexistence: `btcoexist/halbtc8723b1ant.{c,h}`
 //! (Linux 7.3-rc4, `glcoex_ver_8723b_1ant = 0x47`, 20130918).
 //!

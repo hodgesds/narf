@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Win8 Precision Touchpad (PTP) HID Feature reports — mode select +
 //! max-contact discovery for the multi-touch class driver.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD ATIF backlight codec — the `_DSM` surface, decoded.
 //!
 //! ATIF (AMD ACPI Total Interface) is a WMI-exposed `_DSM` surface

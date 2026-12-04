@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Independent Linux-listed raw field layout; actual identity/PHY/calibration
 //! source paths consume every image. No production RF measurements supplied.
 use super::*;

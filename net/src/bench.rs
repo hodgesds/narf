@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Datapath microbenchmark (P5 "net-bench").
 //!
 //! The P1–P5 datapath work targets line rate by cutting the *per-packet

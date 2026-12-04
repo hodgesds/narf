@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Lane life fixtures: TC / QoS register images and rate limits, and
 //! the device lifecycle (admin up/down, suspend/resume, shutdown,
 //! remove).

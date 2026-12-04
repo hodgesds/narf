@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HID 1.11 §6.2.2 Report Descriptor parser.
 //!
 //! ## Item format (HID 1.11 §5.3 — "Generic Item Format")

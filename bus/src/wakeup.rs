@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device wakeup flags: Linux `drivers/base/power/wakeup.c`
 //! (`device_set_wakeup_capable`, `device_wakeup_enable`,
 //! `device_wakeup_disable`, `device_set_wakeup_enable`) and

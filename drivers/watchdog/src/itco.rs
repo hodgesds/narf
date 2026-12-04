@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel TCO (iTCO) watchdog driver.
 //!
 //! The driver programs the TCO register block whose base comes from

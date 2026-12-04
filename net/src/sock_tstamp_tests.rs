@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SO_TIMESTAMPING` core (`net/tstamp`): the option's rules
 //! (`sock_set_timestamping`), a send's control messages
 //! (`__sock_cmsg_send`), the request keys (`_sock_tx_timestamp`,

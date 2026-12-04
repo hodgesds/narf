@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact source helpers bound before N21C measurement issuance. This
 //! conservatively invalidates a record on source-text changes; it is not
 //! executable signing, a compiler attestation or physical RF evidence.

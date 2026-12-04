@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The periodic driver watchdog as delayed work.
 //!
 //! Linux Realtek drivers run their dynamic-mechanism step from a work that

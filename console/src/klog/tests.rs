@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel tests for the record-based kernel log store.
 //!
 //! Most cases run on a PRIVATE heap-allocated [`Store`] so they can fill,

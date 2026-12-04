@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/rtc0` (+ `/dev/rtc` symlink) — Linux real-time-clock char device.
 //!
 //! Linux ref: `drivers/rtc/rtc-cmos.c` + `drivers/rtc/dev.c` (the RTC

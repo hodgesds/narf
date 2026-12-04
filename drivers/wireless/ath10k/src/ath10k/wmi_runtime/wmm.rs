@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! One-vdev STA WMM. Linux ath10k wmi.{c,h}, wmi-tlv.{c,h} and
 //! mac.c::ath10k_conf_tx define the native PDEV records and TXOP units.
 use super::{wire, Dialect, Error};

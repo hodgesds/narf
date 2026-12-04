@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AP-only GET_KEY snapshots through the original deferred request authority.
 //! Linux nl80211_get_key/get_key_callback: NEW_KEY reply with top-level and
 //! nested cipher/sequence/index, and no temporal key bytes.

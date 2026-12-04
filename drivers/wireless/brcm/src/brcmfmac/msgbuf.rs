@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! `brcmfmac` Common-ring + msgbuf protocol — Stage-1 + Stage-2.
 //!
 //! ## Common-ring (Stage-1)

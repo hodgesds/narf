@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB Type-C connector class.
 //!
 //! Linux ref: `drivers/usb/typec/class.c` + `include/linux/usb/typec.h`.

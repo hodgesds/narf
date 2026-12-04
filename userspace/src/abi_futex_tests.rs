@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — futex keying and wake filtering.
 //!
 //! `kernel/futex/core.c::get_futex_key` decides WHICH waiters a wake can

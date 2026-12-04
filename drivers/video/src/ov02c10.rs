@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2022 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/media/i2c/ov02c10.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! OV02C10 MIPI-CSI2 image sensor driver.
 //!
 //! 2 MP, 1928×1092, 2-lane MIPI-CSI2, I2C address 0x36.

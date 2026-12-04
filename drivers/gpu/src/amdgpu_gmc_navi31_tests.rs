@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixtures for the Navi31/32/33 GMC v11 owner, mirroring
 //! `amdgpu_gmc_navi48_tests.rs`.
 

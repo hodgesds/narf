@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! WoWLAN for the native Sc/Bz station MLD (mld/d3.c). Suspend first
 //! blocks EMLSR (`iwl_mld_block_emlsr_sync(IWL_MLD_EMLSR_BLOCKED_WOWLAN)`,
 //! keeping the primary link), so firmware sleeps on one link STA

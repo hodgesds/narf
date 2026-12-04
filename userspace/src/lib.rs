@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-userspace — process model, ELF loader shapes, relibc hand-off.
 //!
 //! Spec: `userspace/specification/spec.md` (Stage-4 primary

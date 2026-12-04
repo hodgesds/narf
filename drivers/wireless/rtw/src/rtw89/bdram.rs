@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! AX internal BD-RAM/index preparation. No system-memory ring is published.
 //! Linux pci.c::{ctrl_dma_all,poll_dma_all_idle,clr_idx_all_ax,
 //! reset_trx_rings,rst_bdram_ax,ctrl_txdma_ch_ax}, kept DMA-disabled here.

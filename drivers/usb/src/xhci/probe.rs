@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI probe helpers for xHCI host controllers.
 //!
 //! The PCI class triple for an xHCI controller is `0x0C / 0x03 / 0x30`

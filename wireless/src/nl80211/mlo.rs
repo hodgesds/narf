@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Non-AP MLD link control after association: NL80211_CMD_SET_TID_TO_LINK_MAPPING
 //! (cfg80211 `nl80211_set_ttlm`). The driver applies mac80211's negotiated
 //! TTLM rules (`ieee80211_req_neg_ttlm`).

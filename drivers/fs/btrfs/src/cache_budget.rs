@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Byte budgets of the driver's own caches, derived from the machine's RAM.
 //!
 //! The node cache and the verified extent-data cache used to be fixed counts

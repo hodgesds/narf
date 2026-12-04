@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! WMM negotiation, AP EDCA parameters and four access-category TX queues.
 //! Firmware AC order is BK, BE, VI, VO (fw/api/mac.h).
 

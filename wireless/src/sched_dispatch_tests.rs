@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual delegated grants, netlink parser and exact-source deferred ACKs.
 //! The held callback models only the driver boundary; native Sc firmware
 //! scheduling, cancellation and DMA ownership have separate driver fixtures.

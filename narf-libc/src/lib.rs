@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-libc — POSIX libc shim for NARF user binaries.
 //!
 //! Path B: an in-tree, `no_std`, no-alloc-by-default crate that

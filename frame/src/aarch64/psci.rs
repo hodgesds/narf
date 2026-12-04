@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PSCI conduit selection from the DT `/psci` node.
 //!
 //! The aarch64 boot path calls [`init_from_dtb`] before SMP

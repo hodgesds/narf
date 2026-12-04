@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Controller bring-up state machine.
 //!
 //! Vol 4 Part E §3 prescribes the post-Reset informational sequence

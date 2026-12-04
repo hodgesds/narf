@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM ioctl bridge smokes (Wave 36).
 //!
 //! Exercises [`crate::drm_ioctl_bridge::dispatch_card`] end-to-end:

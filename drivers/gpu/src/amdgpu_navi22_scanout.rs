@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Presentation of the lit Navi22 pipe: the back buffer, VSYNC page flips,
 //! the scanout position behind DRM vblanks, the hardware cursor and the
 //! pflip/vupdate interrupts, on top of the pipeline that activated the pipe

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel NTP discipline state — the `adjtimex(2)` / `clock_adjtime(2)`
 //! variables (`kernel/time/ntp.c`, Linux 7.3).
 //!

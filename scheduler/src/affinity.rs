@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU affinity types.
 //!
 //! Spec: `scheduler/specification/spec.md` §3.3. Stage-3 scope on the

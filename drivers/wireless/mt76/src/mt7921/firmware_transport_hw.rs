@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! PCI backend for x86_64 and aarch64.
 //! Linux reference: ecd997b0189a mt792x_dma.c.
 //!

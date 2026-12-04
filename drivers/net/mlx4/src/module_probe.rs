@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ConnectX-3 module: the built-in firmware and queue engine over the KABI.
 use crate::{
     mlx4,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The pixel-path half of an HDMI stream's output format on DCN3.0, for one
 //! pipe (OTG, OPP/FMT/DPG and MPC output `n` = pipe `n`):
 //!

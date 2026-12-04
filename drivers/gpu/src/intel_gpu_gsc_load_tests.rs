@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The media GT's GSC worker against a GSC firmware model. Literal layouts
 //! follow MIT Linux b90c984d: abi/gsc_command_header_abi.h (the 36-byte MTL
 //! GSC header), abi/gsc_mkhi_commands_abi.h, abi/gsc_pxp_commands_abi.h,

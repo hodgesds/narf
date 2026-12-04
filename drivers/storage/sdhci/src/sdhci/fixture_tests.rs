@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-level fixture for the SDHCI driver: a modelled SDHCI
 //! register file + SD / eMMC card behind the [`SdhciTransport`]
 //! seam, so the identify → publish → partition-scan conversation

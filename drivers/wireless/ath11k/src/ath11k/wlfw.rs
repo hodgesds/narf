@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The WLFW bring-up state machine: from MHI mission mode to
 //! FW_READY over QRTR/QMI, then `firmware_start` (wlan_ini →
 //! wlan_cfg → wlan_mode).

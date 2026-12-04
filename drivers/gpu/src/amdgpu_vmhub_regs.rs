@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD VM hub MMIO programming — write `MC_VM_CONTEXT*_PAGE_TABLE_*`
 //! registers for a given (hub, vmid) pair.
 //!

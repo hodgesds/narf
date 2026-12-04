@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cmd-db smokes. The table below is built from the layout text in
 //! `cmd_db.rs` (itself transcribed from Linux `cmd-db.c`), not from
 //! the code under test: one slave header with three entries.

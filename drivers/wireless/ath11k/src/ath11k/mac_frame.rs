@@ -1,3 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
+// Copyright 2003-2008, Jouni Malinen <j@w1.fi>
+// Copyright 2004, Instant802 Networks, Inc.
+// Copyright 2005, Devicescape Software, Inc.
+// Copyright 2006-2007 Jiri Benc <jbenc@suse.cz>
+// Copyright 2007, Michael Wu <flamingice@sourmilk.net>
+// Copyright 2013-2014 Intel Mobile Communications GmbH
+// Copyright (C) 2015 - 2017 Intel Deutschland GmbH
+// Copyright (C) 2018 - 2026 Intel Corporation
+// Copyright 2002-2005, Instant802 Networks, Inc.
+// Copyright 2005-2006, Devicescape Software, Inc.
+// Copyright 2007 Johannes Berg <johannes@sipsolutions.net>
+// Copyright (C) 2015-2017 Intel Deutschland GmbH
+// Copyright (C) 2018-2026 Intel Corporation
+// Copyright 2008 Johannes Berg <johannes@sipsolutions.net>
+// Copyright 2016 Intel Deutschland GmbH
+// Copyright (c) 2001-2002, SSH Communications Security Corp and Jouni Malinen
+// Copyright (c) 2002-2003, Jouni Malinen <jkmaline@cc.hut.fi>
+// Copyright (c) 2005, Devicescape Software, Inc.
+// Copyright (c) 2006, Michael Wu <flamingice@sourmilk.net>
+// Copyright (c) 2013 - 2014 Intel Mobile Communications GmbH
+// Copyright (c) 2016 - 2017 Intel Deutschland GmbH
+// Copyright (c) 2018 - 2026 Intel Corporation
+// Linux sources for portions of this file:
+// - net/mac80211/mlme.c (GPL-2.0-only)
+// - net/mac80211/util.c (GPL-2.0-only)
+// - net/wireless/scan.c (GPL-2.0-only)
+// - include/linux/ieee80211.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! 802.11 management frames and information elements for the ath11k
 //! station mac layer.
 //!

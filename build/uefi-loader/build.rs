@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use narf_boot_protocol::{BootBundle, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};

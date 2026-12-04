@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Panel Replay on the owned external DP routes behind
 //! `narf.intel.ext_panel_replay=1`, with the frontbuffer tracking that takes
 //! the sink out of replay when the console scanout changes.

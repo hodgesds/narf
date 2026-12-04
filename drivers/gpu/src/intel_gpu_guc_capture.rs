@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GuC engine error capture: ADS register lists, STATE_CAPTURE output and the
 //! device coredump's HW-engine snapshots.
 //!

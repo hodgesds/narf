@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 golden render state, built from named commands.
 //!
 //! Linux runs a "null" 3D state batch once on Gen9's render engine, records

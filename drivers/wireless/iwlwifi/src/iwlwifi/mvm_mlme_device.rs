@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Userspace MLME of the Gen2 (AX200/AX201, API77) device
 //! (`supports_userspace_mlme`): NL80211_CMD_AUTHENTICATE / ASSOCIATE /
 //! DEAUTHENTICATE / DISASSOCIATE as mac80211 mlme.c runs them over mvm. The

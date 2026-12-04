@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LED class — thin re-export from `narf-drivers-leds`.
 //!
 //! All types and registry functions are defined in the canonical

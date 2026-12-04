@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Access to ANOTHER address space's memory: Linux `access_remote_vm`
 //! (`mm/memory.c::__access_remote_vm`) and the page-pinning loop of
 //! `process_vm_rw_single_vec` (`mm/process_vm_access.c`), over NARF's

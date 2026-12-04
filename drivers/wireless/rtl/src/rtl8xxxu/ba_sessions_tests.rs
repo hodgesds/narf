@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 host Block Ack session regressions. Expectations follow mac80211
 //! `agg-rx.c`/`agg-tx.c` as rtl8xxxu `rtl8xxxu_ampdu_action` sees them;
 //! nothing here is a hardware receipt.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // ── Scheduling policy state (kernel/sched/syscalls.c) ──────────────────
 //
 // The policy half of Linux's `task_struct` — `policy`, `rt_priority`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The i386 System V IPC control structures (`include/asm-generic/compat.h`
 //! `struct compat_ipc64_perm` / `compat_semid64_ds` / `compat_msqid64_ds` /
 //! `compat_shmid64_ds`, `ipc/shm.c` `struct compat_shminfo64` /

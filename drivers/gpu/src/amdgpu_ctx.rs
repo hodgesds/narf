@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `DRM_IOCTL_AMDGPU_CTX` — `amdgpu_ctx_ioctl` (`amdgpu_ctx.c`).
 //!
 //! A submission context. Mesa allocates one per GL/Vulkan context and names it

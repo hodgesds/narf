@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // LSM self-attr smoke: the Linux 6.8 generic LSM syscalls. Confirm
 // lsm_list_modules reports NARF's active modules (capability + Landlock),
 // including the too-small-buffer E2BIG path; lsm_get_self_attr reports zero

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Station WMM negotiation and per-generation EDCA command payloads.
 //! Wire definitions: IEEE WMM Parameter/Information elements; Linux
 //! ecd997b0189a mlme.c::_ieee80211_sta_wmm_params and mt7921_mcu_set_tx.

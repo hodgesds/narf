@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek RTSX host-command-buffer engine.
 //!
 //! The RTSX command engine is a simple FIFO of 4-byte entries that are

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Multi-DSO dynamic-linking smoke. Links libb + liba + libc dynamically
  * (interp = /lib/ld-musl-x86_64.so.1, RUNPATH /lib). b_compute drives a
  * cross-DSO call chain (main -> libb::b_compute -> liba::a_add) and

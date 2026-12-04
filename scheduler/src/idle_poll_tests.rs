@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the polling-idle wake protocol and wake-time placement.
 //!
 //! The protocol checks drive one CPU index that no core ever ran on, so no

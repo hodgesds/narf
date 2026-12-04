@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Board metadata from atomfirmware, with no SKU-based memory guesses.
 
 fn word(bytes: &[u8], at: usize) -> Option<usize> {

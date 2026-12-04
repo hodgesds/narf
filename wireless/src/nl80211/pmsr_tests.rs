@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PEER_MEASUREMENT_START parsing (cfg80211 pmsr.c order), the GET_WIPHY
 //! capability nest, the RESULT nest and the socket-release abort.
 use super::*;

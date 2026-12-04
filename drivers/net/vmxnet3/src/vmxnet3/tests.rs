@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! vmxnet3 smokes — Stage 0 (PCI match) + Stage 1 (DriverShared
 //! sizing / DSAL+DSAH split) + Stage 2 (descriptor / queue-desc
 //! layout assertions) + Stage 3 (datapath decode + generation rules

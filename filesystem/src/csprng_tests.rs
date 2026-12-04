@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source-selection fixtures for the userspace CSPRNG floor (#1026).
 //!
 //! The matrix under test is seed-grade present / absent /

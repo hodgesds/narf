@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real atomic/legacy entry decoding, FIFO projection, GGTT and DSB execution.
 //! The native PCI model executes retained command pages; it does not supply
 //! fabricated primary completion or bypass production WC admission.

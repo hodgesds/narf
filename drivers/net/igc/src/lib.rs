@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Intel I225/I226 2.5GbE NIC — dual-build (built-in or loadable `.ko`).
 //!
 //! See `narf-drivers-net-e1000` for the reference pattern. The real driver in

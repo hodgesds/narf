@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux's HDMI FRL link training (link/protocols/link_hdmi_frl.c):
 //! hdmi_frl_perform_link_training's LTS:1-3 over SCDC, with the source's
 //! training patterns and TxFFE, its retries

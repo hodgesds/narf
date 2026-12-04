@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HCI opcode constants — Bluetooth Core Spec 5.3 Vol 4 Part E §7.
 //!
 //! Opcodes are composed as `(OGF << 10) | OCF`. We define the OGF

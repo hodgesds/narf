@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // adjtimex / clock_adjtime smoke. A read-only query (modes == 0) needs no
 // privilege and reports an undisciplined clock — STA_UNSYNC, hence
 // TIME_ERROR, with the 100 Hz tick and the read-only precision/tolerance

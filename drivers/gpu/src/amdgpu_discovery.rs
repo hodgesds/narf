@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2018 Advanced Micro Devices, Inc.
+// Copyright (C) 2018 Advanced Micro Devices, Inc.
+// Copyright 2018-2024 Advanced Micro Devices, Inc. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/include/discovery.h (MIT)
+// - drivers/gpu/drm/amd/include/soc15_hw_ip.h (MIT)
+// - drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMDGPU IP Discovery binary parser.
 //!
 //! Modern AMD GPUs (Navi2+, Phoenix/Strix APUs, every chip from
@@ -15,8 +26,7 @@
 //!
 //! ## Reference
 //!
-//! NARF is GPL-2.0-or-later as of 2026-05-20, so the parser is
-//! adapted directly from Linux:
+//! The parser is adapted from the Linux sources below.
 //!
 //! - `drivers/gpu/drm/amd/include/discovery.h` — wire-format
 //!   binary header / IP discovery header / die header / ip_v4

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Tiger Lake / Alder Lake-P/N Dekel Type-C PHY and its per-port PLL.
 //!
 //! Reference: Linux intel_dpll_mgr.c (icl_calc_mg_pll_state,

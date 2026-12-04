@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCIe driver-match registry.
 //!
 //! Each PCIe driver registers a `PciMatch` describing which devices

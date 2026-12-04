@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes for the BPF runtime.
 //!
 //! Positive *and* negative per behaviour, per `feedback_tests_are_the_value`.

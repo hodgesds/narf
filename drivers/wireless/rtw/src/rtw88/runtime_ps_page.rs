@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Source-scoped station TXBUF upload through the retained original beacon
 //! mapping. Firmware-only page0 upload remains a separate one-shot path.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `Subscriber<T>` — per-consumer cursor handle. Async `next()`
 //! parks until the producer publishes; `try_next()` is the
 //! non-blocking equivalent. On overflow the next call returns

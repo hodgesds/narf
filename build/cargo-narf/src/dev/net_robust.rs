@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host half of net-smoke's TCP robustness phases (guest half:
 //! `verification/data/musl-demo/netserve_smoke_x86_64.c`, section 8).
 //!

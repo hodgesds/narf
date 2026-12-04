@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi power-sequence command parser + per-chip power-on tables.
 //!
 //! The rtlwifi family encodes its power-state transitions as arrays of

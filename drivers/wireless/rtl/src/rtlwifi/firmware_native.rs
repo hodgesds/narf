@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Retained rtlwifi PCI authority for RTL8188EE MMIO firmware writes.
 use super::firmware_transport::{Error, Io};
 use core::sync::atomic::{AtomicBool, Ordering};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12.0.x (Navi48 12.0.1, Navi44 12.0.0) cold-start constants, RLC
 //! clear-state storage and RS64 execution.
 //! Sources: Linux gfx_v12_0.c, GC12 headers and NBIO7.7/NBIF6.3.1 headers.

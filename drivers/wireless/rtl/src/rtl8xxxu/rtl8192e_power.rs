@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8192EU RF enable/disable and card power-off, from Linux
 //! `rtl8xxxu/8192e.c` (`rtl8192e_enable_rf`, `rtl8192eu_power_off`,
 //! `rtl8192eu_active_to_lps`) and `core.c` (`rtl8xxxu_gen2_disable_rf`,

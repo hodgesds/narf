@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Checksum offload between the stack's frame-ring contract
 //! (`narf_net::TxMeta::csum_l4`, `narf_net::RxMeta`) and the TCL / RX
 //! descriptor bits.

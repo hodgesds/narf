@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native hpo_frl_link_enc3_disable: zero training pattern, link off, clock off,
 //! then restore RC compression. PHY firmware and root-clock shutdown are separate.
 use super::*;

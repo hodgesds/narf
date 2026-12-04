@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-driver smoke tests for `narf-drivers-virtio`. Tests register
 //! via `narf_kernel_test::kernel_test_in!` so the runner groups
 //! output by transport (`drivers/virtio/blk-pci`,

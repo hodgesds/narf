@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2 (GC 10.3) `AMDGPU_INFO` replies, following Linux
 //! `amdgpu_kms.c` for the RX 6000 ASIC profiles.
 //!

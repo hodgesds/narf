@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // setsockopt/getsockopt parity for the option sequences network daemons run
 // at startup, checked value-by-value and errno-by-errno against Linux.
 //

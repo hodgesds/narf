@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Suspend-to-idle (s2idle / "freeze") — the firmware-free system
 //! sleep state.
 //!

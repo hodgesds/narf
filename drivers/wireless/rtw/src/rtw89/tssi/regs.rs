@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Linux masks SHA256 e9e8732eea01623c6c20a2effd79fbc30827a52b2a1a721c9fec38ab6ed123e7
 pub(super) const B_ANT_RX_1RCCA_SEG0: u32 = 0x3c000;
 pub(super) const B_ANT_RX_1RCCA_SEG1: u32 = 0x3c0000;

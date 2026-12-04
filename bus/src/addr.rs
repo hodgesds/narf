@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): drivers/pci/ecam.c.
+
 //! Bus-address types.
 //!
 //! A `BusAddr` is the opaque key used by the registry to name a device.

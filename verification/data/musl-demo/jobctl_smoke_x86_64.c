@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Terminal (termios) completeness smoke. Allocate a pty, then verify the
 // terminal attributes round-trip through TCGETS/TCSETS — the default is
 // cooked (ICANON|ECHO), clearing them switches to raw mode and takes

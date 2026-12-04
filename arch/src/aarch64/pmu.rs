@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Arm PMUv3 cycle-counter backend.
 //!
 //! The architectural cycle counter is CPU-private and represented by bit 31

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The public multi-link (MLO) station surface: WIPHY_FLAG_SUPPORTS_MLO,
 //! the station EML/MLD iftype capabilities, CONNECT's MLO_SUPPORT flag
 //! (`CONNECT_REQ_MLO_SUPPORT`) and MLO link reporting in GET_INTERFACE,

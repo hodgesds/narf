@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Declarative macros for dual-build NARF drivers.
 //!
 //! A driver written against [`narf_driver!`] compiles two ways from one

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Userspace management frames of the API77 (AX200/AX201 mvm) station
 //! owner (station_frames.rs): the received Action frames mac80211 passes
 //! to `cfg80211_rx_mgmt` (rx.c `ieee80211_rx_h_userspace_mgmt`), collected

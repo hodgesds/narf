@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `narf_lib` for the module: the async mutex and the spin lock from
 //! `narf-module-rt`, and the allocation-domain name.
 //!

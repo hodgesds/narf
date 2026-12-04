@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA3 (Navi31/32/33) GFX11 CP/RLC/MES bring-up.
 //!
 //! The per-die CP stage for the 7000 series: which dies use MES-KIQ, the

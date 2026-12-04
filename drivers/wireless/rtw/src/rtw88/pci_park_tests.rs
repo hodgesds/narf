@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! No global bus mutation: exercise the exact policy used by all three PCI
 //! family entry points against inherited command state and config failures.
 use super::pci_park::{master_with, park_with, Error};

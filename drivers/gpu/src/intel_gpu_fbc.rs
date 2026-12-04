@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Framebuffer compression (FBC). The live owner covers FBC A on the fixed
 //! Pipe-A primary and is enabled only while that plane scans out a KMS-owned
 //! GEM framebuffer.

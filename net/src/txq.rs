@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transmit-queue backpressure: the contract between a multi-queue NIC
 //! driver and the stack, and the per-connection limit built on it.
 //!

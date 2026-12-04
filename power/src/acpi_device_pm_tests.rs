@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI device PM (`power/acpi`): power-resource reference counting,
 //! `_DSW` / `_PSW`, wakeup enable / disable, D-state transitions,
 //! `acpi_dev_pm_get_state` and `acpi_power_off_prepare`, against a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System suspend/resume of the owned card (`card_pm.rs`) against the
 //! register model. Written for the kernel-test harness.
 

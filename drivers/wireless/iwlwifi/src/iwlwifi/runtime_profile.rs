@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact API89 protocol admission; RX completion geometry is independent.
 use super::super::gen3_profile::Profile;
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCID-based domain enforcer — x86_64 fallback when CR4.PKS is
 //! unavailable (AMD silicon, pre-SPR Intel).
 //!

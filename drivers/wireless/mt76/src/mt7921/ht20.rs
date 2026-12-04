@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Narrow non-BA HT20 station profile, IEEE HT elements and CONNAC2 peer facts.
 //! Firmware layouts: mt76_connac_mcu.{c,h}; local HT MCS shape: mt76/mac80211.c.
 use super::firmware_transport::{Error, RadioInfo, ScanBss};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! OA conversations against literal Linux b90c984d xe_oa.c register,
 //! report and UAPI vectors: errno order, LRI emission, buffer landing,
 //! wrap/clear/head, status loss, authority and reset/suspend teardown.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A task waiting on a filesystem future must die on SIGKILL — and the
 //! operation it was waiting on must still reach its own completion.
 use super::*;

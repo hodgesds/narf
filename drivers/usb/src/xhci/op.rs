@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 Operational Register definitions (§5.4).
 //!
 //! Operational registers sit at `BAR0 + CAPLENGTH`. They are the

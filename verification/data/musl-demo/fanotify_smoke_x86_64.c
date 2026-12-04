@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // fanotify smoke: real event delivery via NARF's fs_notify dispatch.
 // Mark a file for FAN_OPEN|FAN_MODIFY|FAN_CLOSE_WRITE, then open/write/
 // close it and read back struct fanotify_event_metadata records — each

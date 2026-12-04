@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel HID Event Filter (`INT33D5` family) and Intel Virtual
 //! Buttons (`INT33D3` / `INT33D6`) drivers.
 //!

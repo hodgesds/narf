@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe EEE control/status — Linux-faithful model, live
 //! FW-PHY/ACI transports, X550 MAC EEE status read-only.
 //!

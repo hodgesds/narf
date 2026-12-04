@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GPIO-based Consumer Electronics Control (CEC) driver.
 //!
 //! Handles HDMI CEC communication via bit-banging on a single GPIO pin.

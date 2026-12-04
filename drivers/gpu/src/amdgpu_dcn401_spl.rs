@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 4.0.1 scaler parameters: a port of Linux's SPL (`dc/sspl/dc_spl.c`,
 //! `dc_spl_scl_filters.c`, `dc_spl_scl_easf_filters.c` and
 //! `spl_fixpt31_32`) for the planes the native display path scans out, as

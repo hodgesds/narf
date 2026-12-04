@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host payload inventory. This does not authorize firmware or qualify boards.
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};

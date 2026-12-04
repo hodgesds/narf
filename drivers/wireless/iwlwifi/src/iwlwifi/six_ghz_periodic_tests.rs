@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual retained UID/event/epoch ownership with mixed periodic6GHz.
 use super::super::six_ghz_tests as six;
 use super::*;

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Optional signed per-channel full-program record (N52C) for one noninitial
 //! RTL8852B 20MHz primary (2.4GHz 2..=13 or a typed 5GHz primary). A child
 //! of radio_policy.

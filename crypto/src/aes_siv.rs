@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-SIV (RFC 5297) deterministic authenticated encryption.
 //!
 //! Built from the AES-128-CMAC and AES-CTR primitives already in this crate.

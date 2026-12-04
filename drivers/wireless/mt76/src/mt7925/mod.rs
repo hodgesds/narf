@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MediaTek MT7925 (Wi-Fi 7 2x2, CONNAC3) PCIe — UNI MCU layer.
 //!
 //! Sibling of [`crate::mt7921`]: the CONNAC2 bring-up (PCI probe,

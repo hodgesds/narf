@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Secondary firmware-interface command owner: `interface_create` /
 //! `interface_remove` that wait on the native `BRCMF_E_IF` event, plus the
 //! host `fweh` dispatcher for secondary-bsscfg events.

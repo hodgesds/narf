@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Independent DBI/MDIO device model. Only hardware config is inert;
 //! all production ASPM command/poll/readback code executes unchanged.
 use super::*;

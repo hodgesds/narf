@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Registered wireless objects. A control-only P2P wdev has an actual
 //! typed interface/control grant, but no fabricated netdev or ifindex.
 use crate::*;

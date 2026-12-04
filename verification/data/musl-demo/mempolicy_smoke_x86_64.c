@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // NUMA memory-policy smoke. musl has no wrappers for the mempolicy
 // syscalls (those live in libnuma), so issue them raw. Set a default
 // policy, read it back, and apply a range policy via mbind. Success

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Stable-interface recovery: a retired generation hands its `wlan%d`
 //! netdev (ifindex, operator state, counters) to the next generation through
 //! `narf_net::iface::retire_for_rebind`/`rebind_name`, as mac80211

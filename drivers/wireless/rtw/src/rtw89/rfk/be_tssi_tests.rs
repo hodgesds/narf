@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 use super::super::super::operating_channel_c::Width;
 use super::super::super::txpower_8922a::PathEfuse;
 use super::*;

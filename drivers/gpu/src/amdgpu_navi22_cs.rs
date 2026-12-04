@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The RDNA2 card backend of the generic `AMDGPU_CS` / GEM / VA path:
 //! an `amdgpu_cs::Submitter` over the verified kernel queues
 //! (`amdgpu_navi22_submit`) of Navi 22's cold boot or Raphael's graphics

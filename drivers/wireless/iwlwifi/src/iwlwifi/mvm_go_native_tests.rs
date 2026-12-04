@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original API77 GO9, separate tag9 and actual Qu/NoA/TX9 owner.
 use super::*;
 use crate::iwlwifi::p2p_go_fixture as wire;

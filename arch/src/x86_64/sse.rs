@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SSE / FXSR enable. Required for SSE2 instruction execution and for
 //! `FXSAVE` / `FXRSTOR` context save (which the trap path will need
 //! once SSE registers are in scope across preemption).

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Extract Linux's RTL8411B MAC patch as deployment data, never as a git asset.
 
 Reference: Linux 7.3-rc4 drivers/net/ethernet/realtek/r8169_main.c,

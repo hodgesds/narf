@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel VT-d remap-engine register layout + caps decode + the
 //! root/context-entry, second-level page-table, and invalidation-
 //! queue encoders.

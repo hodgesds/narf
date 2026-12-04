@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf ci affected` — compute which CI jobs and kernel-test
 //! subsystems a change can affect, so CI can skip work a diff cannot
 //! influence.

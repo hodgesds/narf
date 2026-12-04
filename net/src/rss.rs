@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Receive-side scaling (RSS) as a first-class, driver-shared primitive.
 //!
 //! RSS spreads inbound flows across several RX queues — and, with one NAPI

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AML GPE block discovery + handler dispatch.
 //!
 //! Scans the AML namespace for `\\_GPE._Lxx` (level-triggered) and

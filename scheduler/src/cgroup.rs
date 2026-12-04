@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cgroup-v2 `cpu` / `cpuset` seam (feature `cgroup`).
 //!
 //! The cgroupfs controllers (`filesystem/src/cgroupfs/cpu.rs`,

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! mac80211 software-scan Probe Requests on the retained qualified channel.
 //! Uses the same source-backed legacy management rate and native TX receipts
 //! as authentication; broadcast destinations require no peer ACK.

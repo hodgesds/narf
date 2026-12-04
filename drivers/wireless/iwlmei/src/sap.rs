@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The SAP wire format: Linux `drivers/net/wireless/intel/iwlwifi/mei/sap.h`
 //! and `iwl-mei.h`, plus the shared-area layout `main.c` defines.
 //!

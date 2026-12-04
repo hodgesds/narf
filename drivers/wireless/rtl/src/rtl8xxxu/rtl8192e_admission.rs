@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8192EU production admission: after the owner reaches `RadioReady`
 //! (`rtl8xxxu_probe` → `rtl8xxxu_init_device`), the signed `N92P` record,
 //! the signed deployment regulatory policy and the network authority must

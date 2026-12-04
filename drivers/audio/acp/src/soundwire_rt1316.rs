@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2021 Realtek Semiconductor Corp.
+// Linux sources for portions of this file:
+// - sound/soc/codecs/rt1316-sdw.c (GPL-2.0-only)
+// - sound/soc/codecs/rt1316-sdw.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Realtek RT1316 SoundWire smart amplifier: attach-time init,
 //! SDCA power-state amp enable/disable and mute.
 //!

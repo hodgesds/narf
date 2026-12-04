@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GFX11 memory queue descriptor — `gfx_v11_0_gfx_mqd_init`
 //! (`gfx_v11_0.c`), laid out per `v11_structs.h`.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A2DP — Advanced Audio Distribution Profile (source + sink roles).
 //!
 //! This module implements the A2DP-specific layer that sits on top of

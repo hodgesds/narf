@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Download + build BusyBox at NARF's PML4[1] user vaddr.
 //!
 //! Steps (skipped entirely if musl-gcc isn't on PATH):

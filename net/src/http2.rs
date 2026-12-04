@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! HTTP/2 frame layer — clean-room.
 //!
 //! References (public-only):

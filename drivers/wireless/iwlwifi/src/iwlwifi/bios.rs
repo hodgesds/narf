@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! BIOS platform tables for both op-modes, following Linux
 //! `fw/regulatory.c` (the `GET_BIOS_TABLE` UEFI-first/ACPI-fallback
 //! dispatcher and DMI approval lists), `fw/acpi.c` and `fw/uefi.c`.

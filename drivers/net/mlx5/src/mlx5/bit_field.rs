@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bit-field reader/writer for big-endian-bit-numbered structures.
 //!
 //! mlx5 layouts (CQE op fields, EQ context, HCA caps) declare fields

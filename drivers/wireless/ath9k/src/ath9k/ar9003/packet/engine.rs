@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `station::Engine` for the AR9300 EDMA owner. The legacy station path
 //! (start, one queue-0 frame, delivery, HP/LP receive, interrupts, the
 //! port's periodic calibration and the terminal stop) delegates to the

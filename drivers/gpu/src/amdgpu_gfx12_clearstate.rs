@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/clearstate_gfx12.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 // GC12 clear-state extents from Linux clearstate_gfx12.h, compressed because
 // all 62 register defaults are zero. RLC consumes clusters, not PM4 packets.
 //

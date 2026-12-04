@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The HID group a report descriptor implies — Linux `hid_scan_report`
 //! (`drivers/hid/hid-core.c:925`), which `hid_add_device` runs through
 //! `hid_set_group` (`hid-core.c:2720`) before the device reaches the

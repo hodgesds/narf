@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed registration for device families projected into devtmpfs.
 //!
 //! Lookup and directory enumeration consult the same provider snapshots.

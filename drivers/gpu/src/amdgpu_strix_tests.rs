@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Strix Point bring-up: identity, firmware bundle, VCN routing, DCN 3.5
 //! profile and modeset selection, DMUB 3.5 preparation. Fixture-only —
 //! no Strix silicon is known to exist on the test bench, and the ColdBoot

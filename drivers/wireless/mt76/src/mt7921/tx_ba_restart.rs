@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! A midstream restart samples a real queued user MPDU. No invented RF
 //! traffic or guessed host sequence can advance this retained owner.
 use super::{Backend, Error, Session, Stage, State};

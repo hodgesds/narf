@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // setitimer(2) / getitimer(2) / alarm(2) smoke. Arm ITIMER_REAL for a
 // far-future one-shot and confirm getitimer reports a non-zero remaining
 // value, then re-arm a 50 ms one-shot and pause() until the kernel timer

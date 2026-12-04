@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LZ4 block-format codec — clean-room implementation.
 //!
 //! Encodes and decodes the LZ4 *block* format only — not the framed

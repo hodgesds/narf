@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RX 6000 ASIC identity and firmware inventory.
 //!
 //! PCI IDs follow Linux amdgpu_drv.c::pciidlist. These include professional

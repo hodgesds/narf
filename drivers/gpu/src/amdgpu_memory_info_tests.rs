@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Memory INFO replies through the real ioctl dispatcher and GEM owners.
 //! Linux reference: amdgpu_kms.c:amdgpu_info_ioctl, MEMORY / VRAM_GTT /
 //! VRAM_USAGE / VIS_VRAM_USAGE / GTT_USAGE. No hardware is accessed.

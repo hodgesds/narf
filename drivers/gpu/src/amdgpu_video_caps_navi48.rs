@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `AMDGPU_INFO_VIDEO_CAPS` for Navi48 (VCN 5.0.0): Linux soc24's
 //! `vcn_5_0_0_video_codecs_{encode,decode}_array_vcn0`, filtered to the
 //! codec directions whose native proof passed on this device. Codecs without

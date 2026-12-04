@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 #![cfg(target_arch = "x86_64")]
 //! Wave-5 "ctl3" fixtures: Atlantic's `aq_nic.c` messages name the
 //! interface through `AqNicInner` (`netdev_name(self->ndev)`), with

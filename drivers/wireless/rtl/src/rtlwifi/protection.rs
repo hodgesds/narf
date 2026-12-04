@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! NERT full-program RTS/CTS continuation; measured board data stays external.
 use super::{
     channel_power::{Calibration, Permission},

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device key offload on the retained owner: commit-time installs, token
 //! gating and the shared PN/replay state (unexecuted until the coordinated
 //! native run).

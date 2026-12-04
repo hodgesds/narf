@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ISO 9660 (ECMA-119) filesystem driver for NARF.
 //!
 //! Clean-room implementation. No GPL Linux `fs/isofs/*`, libcdio,

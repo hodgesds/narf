@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Passive native monitor ownership, from Linux mt7921/mcu.c sniffer TLVs
 //! and mac.c RXD groups. No station peer, key, injection or Ethernet owner.
 use super::{station::Command, Backend, Error, RadioInfo, Session, Stage, State};

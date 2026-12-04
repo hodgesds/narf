@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! TLV AP codecs. A submitted command is neither installed state nor air ACK.
 //! Linux7.2 wmi-tlv.c and mac.c; legacy20, RAW/nohwcrypt, one real AP vdev.
 use super::{wire, Error};

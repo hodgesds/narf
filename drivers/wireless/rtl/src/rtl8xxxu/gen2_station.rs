@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! One station transaction over the gen2 radio, shared by RTL8192EU
 //! and RTL8723BU: legacy, optional WMM and, against a WMM HT AP when the
 //! signed record admits MCS, optional HT20 (`Radio::ht_local`) with host

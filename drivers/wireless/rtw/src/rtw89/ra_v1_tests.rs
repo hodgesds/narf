@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Fixture tests for the BE RA v1 builder. Expected words are computed
 //! in the test from the Linux `fw.h` bit positions, never by calling
 //! the builder under test.

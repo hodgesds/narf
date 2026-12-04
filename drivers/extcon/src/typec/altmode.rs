@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Alt Mode negotiation — DisplayPort and Thunderbolt.
 //!
 //! ## DisplayPort Alt Mode (SVID 0xFF01)

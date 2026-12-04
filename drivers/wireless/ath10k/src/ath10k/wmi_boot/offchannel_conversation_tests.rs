@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native ROC plus real netdev delegation and source-lifetime captures. Cases
 //! author their own foreign/home events and management terminal indications.
 use super::super::super::offchannel_native as native;

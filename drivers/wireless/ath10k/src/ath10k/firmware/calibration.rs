@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Exact PCI-function calibration files, following Linux core.c
 //! ath10k_fetch_cal_file/download_cal_file/core_pre_cal_config.
 //! Signed registry inputs retain the same source owner as executable/BDF data.

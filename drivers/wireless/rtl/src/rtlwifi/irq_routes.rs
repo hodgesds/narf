@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! One retained signal for each allocated hardware vector. No singleton
 //! device, pointer cookie, allocation or table lock across a wake callback.
 use super::super::irq::Signal;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for rtsx (registration-only, -ENOSYS).
 const VENDOR: u16 = 0x10EC;
 const DEVICE: u16 = 0x5209;

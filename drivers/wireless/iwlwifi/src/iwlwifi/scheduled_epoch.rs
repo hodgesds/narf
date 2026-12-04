@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Private periodic-scan publication ordering; no firmware or RF authority.
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;

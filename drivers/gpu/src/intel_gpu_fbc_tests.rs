@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FBC A fixtures. Expected conversations and CFB arithmetic are
 //! hand-derived from the pinned `intel_fbc.c` functions cited in the
 //! module header.

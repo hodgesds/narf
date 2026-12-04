@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // process_vm_readv / process_vm_writev smoke. Both target the calling
 // process (a valid Linux self-copy), exercising the iovec gather/scatter
 // machinery: readv copies a source buffer into a destination buffer, and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display 35 (Xe3P_LPD) firmware primary readout and programming dialect.
 //!
 //! Pinned source: local Linux 7.0-rc7

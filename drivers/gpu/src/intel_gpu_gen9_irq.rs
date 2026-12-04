@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 (Skylake / Kaby Lake / Coffee Lake) interrupt routing.
 //!
 //! The Gen9 display + GT interrupt model (`display/intel_display_irq.c`,

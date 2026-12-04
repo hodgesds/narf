@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The network-device surface — Linux `atlantic/aq_main.c` (the
 //! `ndo_*` ops) over NARF's `narf_net` interface registry.
 //!

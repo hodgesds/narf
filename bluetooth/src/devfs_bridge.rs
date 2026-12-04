@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `/dev/rfcomm<N>` — devfs bridge for RFCOMM serial ports.
 //!
 //! Each bound RFCOMM channel creates a `/dev/rfcomm<N>` node backed by an

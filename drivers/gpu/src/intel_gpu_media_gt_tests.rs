@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native register-model tests for the MTL/Arrow standalone media GT owner.
 //! The model carries a live GT0 (graphics) register image next to the media
 //! GSI window; every test proves GT0 is never written or changed.

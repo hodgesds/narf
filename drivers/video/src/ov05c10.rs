@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! OV05C10 MIPI-CSI2 image sensor driver.
 //!
 //! 5 MP, 2592×1944, 2-lane MIPI-CSI2, I2C address 0x10.

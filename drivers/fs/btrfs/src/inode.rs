@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Inode items (`struct btrfs_inode_item`) and file-type mapping.
 
 use narf_filesystem::{FileType, FsError};

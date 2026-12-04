@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 H2C (Host-to-Card) command dispatch — Stage-6.
 //!
 //! The rtw89 firmware exposes a category/class/function command space.

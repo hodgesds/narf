@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.2 UHBR (128b/132b) link training on the HPO — Navi31/32/33.
 //!
 //! The link comes up in two halves, as Linux's DCN 3.1/3.2 HPO code does

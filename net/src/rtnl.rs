@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The routing-netlink lock — Linux `rtnl_lock()` / `rtnl_unlock()` /
 //! `rtnl_trylock()` / `rtnl_is_locked()` / `lockdep_rtnl_is_held()` /
 //! `ASSERT_RTNL()` (`net/core/rtnetlink.c`).

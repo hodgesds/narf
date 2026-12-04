@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Fixture tests for the MCI engine (`ar9003_mci.c` port).
 //!
 //! The fixture is a register-map mock: writes are logged, the two MCI

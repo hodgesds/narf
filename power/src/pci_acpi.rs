@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The ACPI platform of a PCI function: Linux `drivers/pci/pci-acpi.c`
 //! `acpi_pci_wakeup` (with `acpi_pci_propagate_wakeup`),
 //! `acpi_pci_power_manageable`, `acpi_pci_set_power_state`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end smokes for `/proc/sys/*` write-propagation.
 //!
 //! Each smoke follows the full path:

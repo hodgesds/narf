@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact source BE no-link register/CH12 adapter, packet gates still closed.
 use super::*;
 use crate::rtw89::{be_mlme, link_h2c_8922a as link, power::Io};

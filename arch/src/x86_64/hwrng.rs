@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 hardware RNG — RDSEED / RDRAND wrappers.
 //!
 //! RDSEED is the architectural entropy source (post-Broadwell Intel,

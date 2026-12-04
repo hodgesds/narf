@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixture tests for the datapath (lane data): descriptor encodings
 //! (LSO / VLAN context, checksum requests, the A0 builder), RX chain
 //! assembly and the page flip / reuse model, RSS register programming,

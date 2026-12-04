@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // /proc state letters, checked against Linux (`task_state_array`).
 //
 // A task blocked in a syscall is 'S' (TASK_INTERRUPTIBLE) in /proc/<pid>/stat

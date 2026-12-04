@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Radio steps of the retained RTL8723BE owner (`rtl8723be/init.rs`),
 //! mounted under `prepare`. Packet DMA, CR gates and IRQs stay closed.
 

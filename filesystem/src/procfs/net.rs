@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/net/*` — network-subsystem visibility files.
 //!
 //! Each file in this module registers under `net/` and renders a

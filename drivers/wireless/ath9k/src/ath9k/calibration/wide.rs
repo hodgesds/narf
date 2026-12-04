@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Fresh AR9285 HT40 calibration; Linux ar9002_calib.c/calib.c. Unlike HT20,
 //! both NF planes and the even/odd ADC gain/DC calibrations must complete.
 use super::*;

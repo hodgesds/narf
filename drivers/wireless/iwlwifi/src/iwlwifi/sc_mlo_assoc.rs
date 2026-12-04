@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Further affiliated links of a native multiple-link association. Linux
 //! mac80211 mlme.c `ieee80211_mgd_assoc`/`ieee80211_assoc_success` makes
 //! every accepted link *valid* but keeps only the association link

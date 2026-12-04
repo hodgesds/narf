@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // systemd-update-utmp's boot record: pututxline(/run/utmp) + updwtmpx
 // (/var/log/wtmp). systemd's write_entry_wtmp() does
 //

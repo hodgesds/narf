@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source-matched rtw8821c_mac_init; host DMA/MAC gates remain closed.
 use super::{u8, w16, w8};
 use crate::{ChipError as Error, RegIo as Io};

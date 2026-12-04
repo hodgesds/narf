@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Loadable-module registration path for i40e.
 //!
 //! Registration-only: the probe thunk returns `-ENOSYS` because the device

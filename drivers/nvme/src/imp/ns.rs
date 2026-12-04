@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Namespace scan and disk identity — the host-side logic of Linux
 //! `drivers/nvme/host/core.c` (`nvme_scan_work` → `nvme_scan_ns_list` /
 //! `nvme_scan_ns_sequential` → `nvme_scan_ns`, `nvme_identify_ns_descs`,

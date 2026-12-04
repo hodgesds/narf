@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Regular-file data I/O between an inode's page-cache mapping and the
 //! device — the ext2 `address_space_operations` (`->read_folio`,
 //! `->writepage`). The page cache, not this file, decides when these run.

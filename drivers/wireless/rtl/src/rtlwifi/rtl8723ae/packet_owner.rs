@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! AE native20MHz packet/H2C branch (NASR1 legacy or NASR2 HT20).
 //! Exact rtl8723ae/trx.c fields,
 //! hw.c IRQ literals/network/join envelope, fw.c reserved bytes/mailbox.

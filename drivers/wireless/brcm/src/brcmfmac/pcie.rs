@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! PCIe ownership, bounded BAR0 window access, AI core discovery, and
 //! interrupt parking. DMA remains disabled until an owned firmware/ring
 //! lifecycle exists. Parking mailbox interrupts is not a chip reset.

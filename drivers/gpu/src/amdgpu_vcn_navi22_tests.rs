@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register/memory model of two VCN 3.0 instances and JPEG 3.0. The model
 //! boots a VCPU only for the programmed TMR window with every tile powered
 //! and its reset released, decodes the public VCN decode (PACKET0 to the

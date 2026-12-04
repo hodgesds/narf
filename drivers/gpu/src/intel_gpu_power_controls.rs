@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-card userspace SLPC requests, serviced by the existing GT owner.
 //!
 //! Frequency names follow MIT Linux i915's gt_*_freq_mhz attributes; range,

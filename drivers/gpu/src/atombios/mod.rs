@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ATOMBIOS VBIOS parser — ATOM_ROM_HEADER + version string extraction.
 //!
 //! Parses the AMD ATOMBIOS image format used by every modern AMD GPU

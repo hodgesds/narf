@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host-side (no QEMU) write harness for NARF's ext4 driver.
 //!
 //! Runs the driver in a std process against image files made by the real

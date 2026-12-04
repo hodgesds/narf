@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 PSR1 through the production Device/Guard path: enabled after
 //! a latched KMS framebuffer, exited at every session start before any
 //! frame change, re-armed once the session's changes latched, disabled

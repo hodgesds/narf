@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VCN3 begin-use / delayed idle work, serialized by the platform owner.
 //! Keep the PSP image, VCPU context, writebacks and logical sequences across
 //! idle; reset only ring pointers when restoring the hardware.

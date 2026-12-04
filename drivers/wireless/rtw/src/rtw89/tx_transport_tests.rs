@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Shared native PCI transport tests; no hardware or global registry mutation.
 use super::mac::ChipId;
 use super::tx_transport::{parse_report, prepare_header, Error, Report, TxQueue};

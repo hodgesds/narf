@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native TLV P2P roles and firmware NoA facts. These codecs grant no RF,
 //! peer, key, pause or completion authority. The independent retained P2P
 //! owner must bind original physical/source/policy generations before use.

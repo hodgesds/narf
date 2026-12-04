@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 Event Ring + Event Ring Segment Table (§4.9.4 + §6.5).
 //!
 //! Each interrupter consumes events from a single Event Ring assembled

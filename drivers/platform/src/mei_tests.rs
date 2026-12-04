@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MEI client layer and GSC proxy smokes, run against the register-
 //! level CSME model in `crate::mei_model`. The pre-existing MEI smokes
 //! (match table, register layout, header and HBM encoding) stay in

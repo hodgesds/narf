@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 6 GHz band identity, HE 6 GHz Operation/Band Capabilities admission and
 //! the regulatory power-type check.
 use super::*;

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Owned service-ready/host-memory/INIT/READY orchestration for PCI WMI
 //! MAIN,10.1,10.2,10.2.4,TLV and10.4. Linux ath10k/wmi{,-tlv}.{c,h}.
 //! No station or HTT packet admission follows this initialization.

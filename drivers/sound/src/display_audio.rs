@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-audio sink — the shared ELD publication surface.
 //!
 //! SEAM — SHARED DISPLAY-AUDIO SINK (named for its consumers).

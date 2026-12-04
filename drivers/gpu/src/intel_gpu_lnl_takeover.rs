@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LNL/PTL retained headless takeover and shared-GGTT media ordering.
 //!
 //! MIT Linux b90c984d: xe_device.c::__xe_driver_flr documents reset of GT,

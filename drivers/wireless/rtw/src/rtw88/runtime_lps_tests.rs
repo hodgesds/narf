@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Real retained C21 firmware/reserved-DMA/CCMP/Device, private RF model only.
 use super::*;
 use crate::rtw88::{firmware_transport::runtime_lps, qualification, runtime_ps_scope::KIND};

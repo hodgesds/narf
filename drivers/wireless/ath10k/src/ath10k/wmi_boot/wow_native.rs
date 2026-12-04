@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Model TLV firmware WoW endpoint: records every GRP_WOW command, answers
 //! WOW_ENABLE with the HTC endpoint-0 SEND_SUSPEND_COMPLETE and
 //! WOW_HOSTWAKEUP_FROM_SLEEP with WOW_WAKEUP_HOST (`wmi-tlv.c`, `htc.c`);

@@ -1,0 +1,46 @@
+# Source license notices
+
+NARF's default license is `GPL-2.0-or-later`. The [GNU GPL version 2 text](LICENSE)
+also covers files marked `GPL-2.0-only`. Source headers carry SPDX and copyright
+notices. [REUSE.toml](REUSE.toml) supplies path-based notices for documentation,
+configurations, binaries, and fixtures, including upstream terms for bundled
+material with a separate license.
+
+| Identifier or exception | Text |
+| --- | --- |
+| `GPL-2.0-only`, `GPL-2.0-or-later` | [GNU GPL version 2](LICENSE) |
+| `BSD-2-Clause` | [BSD 2-Clause](LICENSES/BSD-2-Clause.txt) |
+| `BSD-3-Clause` | [BSD 3-Clause](LICENSES/BSD-3-Clause.txt) |
+| `BSD-3-Clause-Clear` | [BSD 3-Clause Clear](LICENSES/BSD-3-Clause-Clear.txt) |
+| `CC0-1.0` | [CC0 1.0](LICENSES/CC0-1.0.txt) |
+| `ISC` | [ISC](LICENSES/ISC.txt) |
+| `MIT` | [MIT](LICENSES/MIT.txt) |
+| `Linux-syscall-note` | [Linux syscall exception](LICENSES/Linux-syscall-note.txt) |
+
+The additional texts come from [Linux `LICENSES/` at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5/LICENSES).
+The copyright holders and years for permissively licensed portions are given
+in the relevant source headers and notices. The GPU [JPEG notices](drivers/gpu/JPEG-NOTICES)
+and [VCN notices](drivers/gpu/VCN-NOTICES) include the notices for their
+adapted code and fixtures. Bundled material may include further notices next
+to the files it covers.
+
+The Redis server fixture is built from [Redis 7.2.5](https://github.com/redis/redis/tree/7.2.5),
+including its [bundled dependencies](https://github.com/redis/redis/tree/7.2.5/deps).
+The libdrm modetest fixture comes from [libdrm 2.4.134](https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz).
+The Weston simple-shm sources include their full notices under
+[`verification/data/musl-demo/`](verification/data/musl-demo/).
+The compiled Wayland fixtures contain [Wayland](https://gitlab.freedesktop.org/wayland/wayland)
+and [libffi 3.4.6](https://github.com/libffi/libffi/tree/v3.4.6).
+
+## Linux kernel credits
+
+NARF thanks the Linux kernel contributors whose driver implementations,
+interfaces, and designs provide upstream code and technical references for
+this project. File headers identify the relevant Linux paths where known.
+A header marked “Related Linux source” credits the Linux counterpart for the
+same feature or interface. The per-file notices record the copyright and
+license terms of upstream material used in NARF.
+
+- [Linux kernel source tree at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5)
+- [Intel iwlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/intel/iwlwifi)
+- [Realtek rtlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi), [rtw88](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw88), and [rtw89](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw89)

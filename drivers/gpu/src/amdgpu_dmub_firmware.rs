@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DMCUB firmware preparation, before any GPU memory or registers are written.
 //!
 //! Wire references: Linux `amdgpu_ucode.h`, `amdgpu_dm_dmub.c`,

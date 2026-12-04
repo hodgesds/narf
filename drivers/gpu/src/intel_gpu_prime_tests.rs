@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Cross-device Intel PRIME against Linux xe_dma_buf.c (v7.4-rc4), over the
 // fake-LMEM BMG fixture of `vram_evict` and a modelled PCIe fabric:
 // 1. A VRAM export attached peer-to-peer maps the LMEM BAR bus addresses

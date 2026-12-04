@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! POSIX.1e ACL suite for `crate::posix_acl` and its wiring into
 //! `posix_access_ok_with_acl` / `MemFs`.
 //!

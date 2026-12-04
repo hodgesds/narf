@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MSI-X vector allocation + programming path for PCIe devices.
 //!
 //! Spec: `bus/specification/spec.md` §3 + §5. Stage 3 landed the

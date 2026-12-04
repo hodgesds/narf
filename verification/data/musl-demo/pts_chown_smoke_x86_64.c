@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A pty slave's owner and mode can be changed, as sudo's use_pty needs.
 //
 // sudo's get_pty() (src/get_pty.c) succeeds only

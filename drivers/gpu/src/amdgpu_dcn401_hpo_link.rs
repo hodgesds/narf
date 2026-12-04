@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401 HPO digital-link retirement, before the separate firmware PHY disable.
 //! Linux dcn31_hpo_dp_link_encoder.c: empty SAT with ACT, disable DPHY, clock last.
 use super::*;

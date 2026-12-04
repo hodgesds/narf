@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Sc firmware names bind actual CSR MAC/RF/step, never installed-file order.
 //! Linux iwl-csr.h, iwl-config.h and iwl-drv.c::iwl_drv_get_fwname_pre.
 use super::{transport::IwlMmio, ChipConfig, MacFamily};

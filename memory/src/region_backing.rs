@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sparse physical backing indexed by blocks of virtual page offsets.
 //!
 //! The logical length records the prefix admitted by callers; absent blocks

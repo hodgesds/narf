@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // execve of a set-user-ID / set-group-ID binary changes credentials exactly
 // the way Linux does (fs/exec.c::bprm_fill_uid + security/commoncap.c::
 // cap_bprm_creds_from_file + begin_new_exec/commit_creds), and every guard

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host tests. The KABI is replaced by `abi::host` stand-ins: a per-thread
 //! console transcript, the host heap and a per-thread clock moved by hand.
 

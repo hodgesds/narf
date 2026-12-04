@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! EHT (IEEE Std 802.11be-2024) Capabilities/Operation facts and non-MLO
 //! station negotiation for the 2.4/5GHz `JoinPlan` PHY path.
 //!

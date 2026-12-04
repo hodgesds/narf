@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real boot/GT/scheduler owners and raw native Xe dispatcher. The mailbox only
 // carries requests to the !Send device model, as existing userspace fixtures do.
 use super::*;

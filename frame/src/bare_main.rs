@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bare-metal kernel content for `narf-frame`. Included from
 //! `main.rs` as a module gated on `target_os = "none"`. Crate-
 //! level attributes (`#![no_std]`, `#![no_main]`, lint flags)

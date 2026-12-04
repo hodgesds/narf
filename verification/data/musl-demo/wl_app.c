@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* A real unmodified toolkit client on NARF — weston-simple-shm.
  *
  * Every prior wl_* test embedded its own hand-written client. This runs an

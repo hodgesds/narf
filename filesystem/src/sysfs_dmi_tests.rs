@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the DMI projections in sysfs: Linux `drivers/firmware/dmi-id.c`
 //! (`/sys/class/dmi/id`, the class device at `/sys/devices/virtual/dmi/id`)
 //! and the raw tables `dmi_scan.c::dmi_init` publishes under

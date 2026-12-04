@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned FIFO for fixed-mode Intel KMS. User memory and descriptor lookup are
 //! confined to admission; only retained buffers, fences and copied state cross
 //! the worker boundary. Linux drm_atomic_helper_setup_commit/commit_tail model.

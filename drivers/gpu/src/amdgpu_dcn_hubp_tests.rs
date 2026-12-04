@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_dml::{
     ClockState, Config, Memory, MemoryKind, Plane, Timing, DEFAULT_DENTIST_VCO_KHZ,

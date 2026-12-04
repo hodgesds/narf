@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU power-management syscall surface — clean-room.
 //!
 //! Hangs off the existing `narf-abi` Submission/Completion ring

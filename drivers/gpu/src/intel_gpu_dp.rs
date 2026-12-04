@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel external DisplayPort — full single-stream path (#1092).
 //!
 //! Everything an external DP sink needs that the eDP-shaped

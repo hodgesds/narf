@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Retained AP MAC/link, multi-peer TVQM/key and userspace-SME owner.
 //! Native protocol adapters grant no AP role without this complete owner.
 use super::{

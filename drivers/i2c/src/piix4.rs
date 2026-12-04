@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD PIIX4 / FCH SMBus host driver (KERNCZ, `1022:790b`).
 //!
 //! Ref: Linux `drivers/i2c/busses/i2c-piix4.c` and `i2c-piix4.h`,

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Thermal management (B19): Linux mvm/tt.c for AX200/AX201/AX210 and
 //! mld/thermal.c for Bz/Sc, with fw/api/phy.h layouts.
 //!

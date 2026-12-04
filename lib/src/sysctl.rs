@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-subsystem sysctl tunables.
 //!
 //! Most `/proc/sys` knobs live next to the subsystem that enforces them.

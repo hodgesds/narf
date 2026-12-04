@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual nl80211 parse/authority/dispatcher plus an explicitly held
 //! interface callback. Native MT76 MCU and DMA receipts have separate tests.
 use super::*;

@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright 2023, 2025 Advanced Micro Devices, Inc.
+// Copyright (C) 2022, 2023, 2025 Advanced Micro Devices, Inc. All rights reserved.
+// Copyright 2022 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - sound/soc/amd/ps/ps-sdw-dma.c (GPL-2.0-only)
+// - sound/soc/amd/ps/acp63.h (GPL-2.0-or-later)
+// - include/sound/acp63_chip_offset_byte.h (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! ACP 6.3 SoundWire DMA payload engine (issue #870, register map
 //! grounded by #1337): moves PCM samples between host memory and the
 //! SDW manager once the port is enabled, implementing

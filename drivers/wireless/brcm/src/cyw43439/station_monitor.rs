@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Monitor RX still requires the exact native inventory and every original
 //! overlapping signed rule. It does not acquire station transmit permission.
 use super::*;

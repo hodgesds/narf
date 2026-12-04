@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22/Navi48 ROM-register fallback, following amdgpu_soc15_read_bios_from_rom
 //! and smuio_v11_0.c / smuio_v11_0_6.c / smuio_v14_0_2.c. Reads leave the ROM_INDEX latch unchanged; no PCI ROM
 //! decode, reset, flash programming or ATOM execution is involved.

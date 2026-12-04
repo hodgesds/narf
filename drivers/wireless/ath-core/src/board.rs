@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMBIOS board-data-file (BDF) identification shared by the ath drivers.
 //!
 //! `ath11k_core_check_smbios` and its `SmbiosBdf` result lived in the ath11k

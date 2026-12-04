@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12 RS64 program counters after PSP authentication/RLC autoload, following
 //! Linux gfx_v12_0_config_gfx_rs64. No queue activation or execution claim.
 use crate::{

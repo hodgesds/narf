@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Negotiated PSK/SAE CCMP EAPOL processing for the live station path.
 //! Authenticate the original wire PDU before changing replay/key state.
 //! Retransmissions return cached replies without reinstalling keys.

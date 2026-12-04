@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The TPM custody anchor (power-suspend design §8.3, lane P6
 //! #1002): a [`KeyCustodyAnchor`] that seals the per-epoch slot
 //! master secret to the platform TPM, bound to the measured-boot

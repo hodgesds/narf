@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed physical claims shared by both kernel ioremap implementations.
 //! Pending installation and teardown keep their claims while the cache lock
 //! is released for page-table allocation and TLB shootdowns.

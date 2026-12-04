@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Existing Device/CE/HTT/RSNA paths under an explicit deployment assertion.
 use super::*;
 use narf_wireless::reg::RegFlags;

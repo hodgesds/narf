@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Report what libdrm ACTUALLY sees for NARF's DRM nodes.
 //
 // Mesa's `loader_is_device_render_capable()` is nothing but a drmGetDevice2()

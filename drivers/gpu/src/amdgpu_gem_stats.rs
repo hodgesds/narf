@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-card TTM-style counters. Register before client allocation so a frozen
 //! relocation commit only updates existing storage: no allocation or callbacks.
 use alloc::{sync::Arc, vec::Vec};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native production service models; literal vectors cite MIT Linux
 //! b90c984d615e8ce2af96f5b1411a962d83fed2ad xe_hwmon.c, xe_pcode_api.h,
 //! regs/{xe_mchbar_regs,xe_pcode_regs}.h. No host-extracted C or source slicing.

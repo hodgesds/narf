@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UVC payload header (§2.4.3.3) parser and frame reassembler.
 //!
 //! Every isochronous packet (and every bulk transfer in bulk-streaming

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fault→write coherence (#724): a page faulted in through one open
 //! must observe a later `write(2)` through another open.
 //!

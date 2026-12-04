@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! UVC class-specific control requests.
 //!
 //! Encodes the bmRequestType, bRequest, wValue, wIndex, and wLength

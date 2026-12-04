@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Nuvoton NCT6775/6776/6779/6791–6798 Super-I/O driver — clean-room.
 //!
 //! Reference: `linux/drivers/hwmon/nct6775_core.c` (Guenter Roeck —

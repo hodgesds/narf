@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Station-owned 8821A call sites. Original controller/grants remain beside
 //! the rings; cancellation closes the station epoch before any publication.
 use super::super::super::rtl8821ae::coex_runtime::Notify;

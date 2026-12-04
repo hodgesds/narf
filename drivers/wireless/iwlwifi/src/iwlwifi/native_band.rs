@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native NVM/UMAC/RFH band identity. Channel numbers alone are ambiguous.
 //! Linux iwl-nvm-parse.c and fw/api/{phy,rx,scan}.h: PHY bands 5=0,24=1,6=2.
 

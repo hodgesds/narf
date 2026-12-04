@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact Bz core103 source admission; the common MLD station owns DMA.
 use super::super::bz_profile::Profile;
 use super::*;

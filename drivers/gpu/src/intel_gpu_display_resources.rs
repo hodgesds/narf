@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display14.00 Pipe-A resource ownership on top of the display-14 resource
 //! transaction ([`crate::intel_gpu_xelpg_resources`]). MIT Linux b90c984d:
 //! intel_bw.c::mtl_find_qgv_points (0xffff disables SAGV), intel_pmdemand.c,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable FTDI USB-serial driver over the USB datapath C-ABI.
 //!
 //! The `.ko` half of this crate. It holds only an opaque device token and

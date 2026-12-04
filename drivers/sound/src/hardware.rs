@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hardware backends for the PCM card registry. The stream owns its DMA until
 //! the device has acknowledged STOP; a failed stop must retain that storage.
 

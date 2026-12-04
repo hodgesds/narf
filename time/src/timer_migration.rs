@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timer migration hierarchy — Linux `kernel/time/timer_migration.c`.
 //!
 //! An idle CPU should not wake for its unpinned (`BASE_GLOBAL`) wheel

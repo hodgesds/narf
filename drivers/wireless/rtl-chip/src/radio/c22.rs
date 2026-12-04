@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RTL8822C ("C22") channel/TRX register programming (`rtw8822c_set_channel`
 //! and `rtw8822c_config_trx_mode`), generic over [`RegIo`]: the 2.4/5 GHz BB
 //! heads, the 20/40/80 MHz tails, `_rf` RF18 and the measured readback checks.

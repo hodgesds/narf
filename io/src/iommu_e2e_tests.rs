@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end IOMMU + DMA buffer lifecycle smokes.
 //!
 //! Tests the full security invariant of NARF's framekernel architecture:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `wait_for_irq` future — bridges IRQ delivery to the async executor.
 //!
 //! Usage in a driver:

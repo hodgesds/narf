@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! GATT — Generic Attribute Profile (clean-room).
 //!
 //! Spec: Bluetooth Core Specification 5.3 Vol 3 Part G. Public

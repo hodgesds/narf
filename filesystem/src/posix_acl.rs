@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! POSIX.1e draft-17 Access Control Lists.
 //!
 //! A faithful port of Linux 7.0.0-rc7 `fs/posix_acl.c` plus the uapi

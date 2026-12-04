@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort Alt Mode — Stage-0 port driver.
 //!
 //! After the TCPM reaches `SinkState::Ready` / `SourceState::Ready`

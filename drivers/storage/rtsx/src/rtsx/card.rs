@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SD card state machine for the RTSX card reader.
 //!
 //! This module holds the per-slot card state (inserted / initialised /

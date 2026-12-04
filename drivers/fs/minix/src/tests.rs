@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-test entries for the MINIX driver.
 //!
 //! Pure-logic tests (no kernel runtime needed): superblock magic,

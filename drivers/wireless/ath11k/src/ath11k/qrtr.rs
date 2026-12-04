@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! QRTR (Qualcomm IPC Router) framing over the MHI `IPCR` channels
 //! (20 = host→device UL, 21 = device→host DL).
 //!

@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2011 Advanced Micro Devices, Inc.
+// Copyright 2020 Advanced Micro Devices, Inc.
+// Copyright 2019 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/pm/amdgpu_dpm.c (MIT)
+// - drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c (MIT)
+// - drivers/gpu/drm/amd/pm/swsmu/smu12/smu_v12_0.c (MIT)
+// - drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMD DPM (Dynamic Power Management) — P-state transitions
 //! driven by display + GFX + video workload signals.
 //!
@@ -25,7 +37,7 @@
 //! - Linux `drivers/gpu/drm/amd/include/amdgpu_smu.h` — power
 //!   levels + workload-mask flags
 //!
-//! GPL-2.0-or-later (matches NARF). Adapted directly.
+//! Portions of the DPM logic are adapted from these sources.
 //!
 //! ## Performance levels
 //!

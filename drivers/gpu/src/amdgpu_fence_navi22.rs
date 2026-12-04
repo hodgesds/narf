@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 kernel-queue fence waits. Engines write 32-bit sequence numbers
 //! (RELEASE_MEM, WRITE_DATA, SDMA FENCE) into owned VRAM writeback; waiters
 //! sample that memory under a hard deadline. Polling is the only mandatory

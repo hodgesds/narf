@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Dynamic-linked musl hello-world for the NARF linux-compat demo.
  *
  * Same C source shape as the static version (hello_musl_x86_64.c),

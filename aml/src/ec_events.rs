@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Embedded-Controller `_Qxx` event dispatch.
 //!
 //! When the EC fires the SCI line and the host issues `EC_CMD_QUERY`

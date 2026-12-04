@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SAE (WPA3-Personal) and PMF profiles for `FakeAp`.
 //!
 //! The AP side of SAE reuses the shared `narf_wireless::sae::SaeSession`

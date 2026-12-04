@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual coherent RX-prefix/copy and independent VIF management TX.
 //! Included as a child of the native Hardware backend with its owner batch.
 use super::super::p2p_management_capture::{Captured, Spec};

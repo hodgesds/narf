@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Batch 8 — POSIX message queues (`mq_*`) and inotify watches.
 //!
 //! Both are fd-backed objects living in the per-task fd table like every

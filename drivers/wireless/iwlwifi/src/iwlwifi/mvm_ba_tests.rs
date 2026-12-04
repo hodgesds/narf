@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual retained Gen2 worker + TFH/RFH BA conversations; no caller receipt
 //! or decrypted flag substitutes for native DMA and the independent CCM/AP.
 use super::*;

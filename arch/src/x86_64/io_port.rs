@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy I/O-port access. Needed for the 16550A UART at 0x3F8 before any
 //! MMIO mapping exists.
 

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* polltmo_hammer — timerfd/epoll churn + pure-timeout poll/epoll hammer.
  *
  * Regression pin for a load-dependent kernel slab double-free that

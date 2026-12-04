@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Mounted below prepare::station: explicit BE NBTH installation/lifecycle.
 //! Ordinary NAPC, EE NETH and original BB restoration never mint this grant.
 use super::*;

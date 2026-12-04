@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `narf-bpf-idle` — the BPF idle governor.
 //!
 //! The first real `struct_ops` consumer: it binds a verified BPF program set to

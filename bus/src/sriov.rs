@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI Express SR-IOV extended-capability programming (the bus half
 //! of PF SR-IOV enablement).
 //!

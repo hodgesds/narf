@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! WoWLAN D3 transport: Linux `pcie/gen1_2/trans.c::iwl_trans_pcie_d3_suspend`
 //! and `iwl_trans_pcie_d3_resume` for a unified image (`reset == false`), on
 //! the 22000 (AX200/AX201), AX210 and Bz/Sc families.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-CPU kernel storage + swapgs setup.
 //!
 //! The `syscall` instruction and user→kernel interrupts all arrive

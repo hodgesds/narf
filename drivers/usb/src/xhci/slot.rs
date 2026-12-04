@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 Slot Context + Endpoint Context + Input Context (§6.2).
 //!
 //! The Slot Context (§6.2.2) describes a single USB device's

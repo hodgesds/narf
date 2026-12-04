@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SOL_UDP` socket options for AF_INET / AF_INET6 UDP sockets:
 //! `udp_lib_setsockopt` / `udp_lib_getsockopt` (`net/ipv4/udp.c`), reached
 //! from `udp_setsockopt` and `udpv6_setsockopt` alike.

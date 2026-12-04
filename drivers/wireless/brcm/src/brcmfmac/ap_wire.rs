@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Primary-bsscfg AP wire records, pinned to Linux 7.3-rc4 cfg80211.c,
 //! fwil.h and fwil_types.h. Firmware owns authentication/association and
 //! beacon/TIM generation; no synthetic management frames represent its events.

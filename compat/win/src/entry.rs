@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-arch Win32 thread entry primitive.
 //!
 //! `enter_winprocess` is the per-arch trampoline that:

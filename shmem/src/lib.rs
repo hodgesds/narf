@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-shmem — userspace-mappable shared-memory handles.
 //!
 //! Named `Shmem` objects are kernel-allocated, page-aligned regions of coherent

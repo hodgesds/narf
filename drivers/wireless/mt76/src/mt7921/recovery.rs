@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Verified WFSYS reset followed by a fresh firmware/radio initialization.
 //! Linux references: mt792x_dma.c::mt792x_wfsys_reset,
 //! mt7925/pci_mac.c::mt7925e_mac_reset and mt7925/mac.c::mt7925_mac_reset_work.

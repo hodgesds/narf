@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Trusted Xe-HPG flat-CCS initialization, before GEM publication. MIT Linux
 //! b90c984d xe_migrate.c::{emit_copy_ccs,xe_migrate_clear}, instructions/
 //! xe_gpu_commands.h and xe_mi_commands.h. CPU zeroing the WC data does not

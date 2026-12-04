@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Regression smoke for blocking pipe writes. A pipe's buffer is finite
 // (NARF: 64 KiB); POSIX says a blocking write to a FULL pipe must BLOCK until
 // the reader drains room, never return a spurious 0. NARF previously had a

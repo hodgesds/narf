@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 cache topology — CPUID(4) / CPUID(0x8000_001D).
 //!
 //! Spec: `arch/specification/irq-cache-numa.md` §4.

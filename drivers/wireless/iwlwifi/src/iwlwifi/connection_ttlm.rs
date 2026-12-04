@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Negotiated TID-to-link mapping transport for the native MLD station
 //! owned by [`Connection`] (sc_ttlm_neg.rs): Protected EHT Action frames
 //! from the AP MLD admitted as rx.c `ieee80211_rx_h_action` does, handled

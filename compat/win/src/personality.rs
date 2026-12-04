@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Win32 process / thread personality: PEB + TEB.
 //!
 //! On Win32 amd64 the segment register `gs` is programmed to point at

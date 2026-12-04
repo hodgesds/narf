@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fresh unified-ring interrupt proof through the independent IH service.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

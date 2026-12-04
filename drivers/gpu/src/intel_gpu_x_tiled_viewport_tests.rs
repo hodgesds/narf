@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Pinned Linux b90c984d intel_compute_aligned_offset: X tiles are 512 bytes
 // by eight rows. A two-column pitch distinguishes this from linear panning.
 // These conversations retain the actual framebuffer/FIFO/GGTT/DSB owners.

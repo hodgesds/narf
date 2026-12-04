@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): arch/arm64/include/asm/cputype.h.
+
 //! aarch64 CPU identification — MIDR_EL1 + REVIDR_EL1 decode.
 //!
 //! Spec: `arch/specification/cpu-info-errata.md` §5.1.

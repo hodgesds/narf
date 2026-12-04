@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Legacy20 association after retained native authentication. Linux mvm/
 //! {mld-mac,link,sta}.c and mac80211 assoc_success; no carrier/data grant.
 use super::super::{

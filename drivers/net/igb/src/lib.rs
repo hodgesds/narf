@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+
 //! Intel I210 / I211 / 82576 / I350 1GbE NIC — dual-build (built-in or loadable `.ko`).
 //!
 //! Shares `narf-drivers-net-igc`'s advanced-descriptor datapath (advanced

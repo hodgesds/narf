@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Usermode helper — Linux `kernel/umh.c::call_usermodehelper(path, argv,
 //! envp, UMH_WAIT_EXEC)`.
 //!

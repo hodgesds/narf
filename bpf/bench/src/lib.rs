@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf-bench` — the sampling half of the perf protocol
 //!
 //! `verification/specification/spec.md` §8 splits a performance number into

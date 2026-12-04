@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCM substream — open / hw_params / prepare / trigger /
 //! pointer / close lifecycle, ALSA-style.
 //!

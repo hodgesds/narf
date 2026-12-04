@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! `hal_rx_desc_qcn9074` decode smoke. Field offsets are written out
 //! from Linux `rx_desc.h` (`__packed` layout), not from the Rust structs.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 FEAT_S1PIE / FEAT_S2PIE — Permission Indirect Encoding.
 //!
 //! Spec: `arch/specification/cpu-atomics-mitigations.md` §5.

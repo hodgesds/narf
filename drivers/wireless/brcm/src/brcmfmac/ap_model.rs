@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Independent firmware AP SME, observing actual msgbuf IOCTL/TX bodies.
 //! Expected offsets are authored from Linux7.3-rc4 fwil_types.h/cfg80211.c;
 //! no production AP wire encoder constructs expected records or receipts.

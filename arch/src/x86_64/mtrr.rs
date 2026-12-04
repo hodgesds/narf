@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Memory Type Range Registers (MTRR) — clean-room.
 //!
 //! Reference: **Intel SDM Vol 3 §12.11** ("Memory Type Range

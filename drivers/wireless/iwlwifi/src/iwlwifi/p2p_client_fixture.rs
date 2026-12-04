@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Independent P2P GO management facts around the real FakeAp RSNA owner.
 //! Only unprotected beacon/association metadata is appended; authenticated
 //! key/data frames retain their original real MIC/AES/PN conversation.

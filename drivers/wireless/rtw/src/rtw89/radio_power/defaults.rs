@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Original B static power SHA256 d8db5fb88a09dc7ae56f6bbe60c472a7e194b4dec260d5a0341afd317a6df276
 use super::Plan;
 pub(super) const DEFAULT: Plan = Plan {

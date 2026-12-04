@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native CONFIG v1/v2 BAIDs compose the same recipient reorder/PN owner
 //! and exact DEL_BA RX marker as the original ADD_STA48 dialect.
 use super::*;

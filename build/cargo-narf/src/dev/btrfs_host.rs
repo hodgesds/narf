@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke btrfs-host-rw`: the host-side (no QEMU) root-rw btrfs
 //! harness, `verification/btrfs-host`.
 //!

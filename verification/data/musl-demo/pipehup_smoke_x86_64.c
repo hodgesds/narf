@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Pipe hangup-on-writer-EXIT smoke. When the last writer of a pipe goes
 // away, the read end must report end-of-file to a waiter: poll(2)/epoll(7)
 // wake with POLLHUP (and/or POLLIN), and read(2) returns 0.

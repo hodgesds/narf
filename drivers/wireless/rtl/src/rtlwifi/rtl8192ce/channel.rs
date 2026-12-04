@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE 2.4 GHz channel switch and 20/40 MHz bandwidth.
 //!
 //! `core.c::rtl_op_config` order: `current_chan_bw` and `cur_40_prime_sc`

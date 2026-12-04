@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Memory-backed PF/firmware model. Exercises real AQ, HMC, RSS, queue and
 //! recovery code without accessing PCI configuration or a host NIC.
 use super::*;

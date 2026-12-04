@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DSM discovery and CFB placement fixtures. Register values are
 //! hand-encoded from the pinned field definitions cited in the module.
 

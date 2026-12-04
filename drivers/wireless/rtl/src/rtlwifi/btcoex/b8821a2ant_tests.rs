@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Literal RTL8821A two-antenna source-program cases over the actual Ctx/Hal
 //! boundary. Register/H2C models supply no physical coexistence qualification.
 use super::super::{btc::*, tests::FakeHal};

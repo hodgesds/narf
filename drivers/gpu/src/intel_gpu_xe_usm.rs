@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe USM device state (`xe->usm`) behind `narf.intel.svm=1`: address-space
 //! IDs, the GPU page-fault queue between the GuC producer and the fault
 //! service, and the resolutions the GT owner applies to running jobs. MIT

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Asynchronous-event codec for the CYW43439.
 //!
 //! The chip pushes *events* (link-up, scan-complete, deauth, etc.)

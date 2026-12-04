@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Real old/native stop proof, source card cycle, fresh firmware/key/DMA owner.
 use super::*;
 use crate::rtw88::{endpoints, power::reset_tests::cycle};

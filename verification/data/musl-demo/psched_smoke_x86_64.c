@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Process & scheduling smoke: vfork, execveat, rseq, faccessat2,
 // fchmodat2. The newer entries have no musl wrappers, so they're issued
 // raw. Success token "psched-ok".

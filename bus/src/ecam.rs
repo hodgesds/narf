@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ECAM segment mappings.
 //!
 //! PCIe configuration space is MMIO. It used to be reached by casting the

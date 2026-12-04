@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Fixture tests for the RTL8922A MLO link-lifecycle H2C builders.
 //! Expected words are computed in the test from the Linux `fw.h` /
 //! `cam.h` / `core.h` field layout, never by calling the encoder

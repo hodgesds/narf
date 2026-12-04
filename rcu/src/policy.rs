@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): kernel/rcu/Kconfig.
+
 //! Reclamation-policy selection.
 //!
 //! Spec: `rcu/specification/spec.md` §3.2. Consumers pick a variant per

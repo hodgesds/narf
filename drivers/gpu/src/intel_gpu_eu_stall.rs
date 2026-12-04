@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG and exact LNL EU-stall observation, pinned MIT Linux b90c984d xe_eu_stall.c,
 //! xe_observation.c and regs/xe_eu_stall_regs.h. Fixed host bounds, current
 //! perf authority, MCR ownership and retained DMA are part of the interface.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/sys/kernel/*` sysctl table — Linux-compatible kernel tunables.
 //!
 //! Every key is registered at boot via `register_all()`. Writable keys

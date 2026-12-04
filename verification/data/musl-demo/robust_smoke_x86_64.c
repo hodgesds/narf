@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // set_robust_list(2) / get_robust_list(2) smoke. Register a robust
 // futex list head and read it back, verifying the pointer + length
 // round-trip. Raw syscall() form (musl has no public wrappers).

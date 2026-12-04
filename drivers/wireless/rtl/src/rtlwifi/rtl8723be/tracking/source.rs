@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2012 Realtek Corporation.
 //! BE dm.c callback history and exact physical BBSWING program. No EE alias.
 use super::super::{

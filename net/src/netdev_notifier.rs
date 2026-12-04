@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The network device notifier chain — Linux `netdev_chain`
 //! (`net/core/dev.c`: `register_netdevice_notifier`,
 //! `unregister_netdevice_notifier`, `register_netdevice_notifier_net`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix (GC 11.0.1) cold boot: the sixteen-stage graphics bring-up in
 //! Linux order, mirroring [`crate::amdgpu_raphael_boot`] but with the Phoenix
 //! owners and MES-KIQ (`gfx_v11_0.c::gfx_v11_0_hw_init` +

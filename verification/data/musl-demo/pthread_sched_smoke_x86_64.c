@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // pthread_create with explicit scheduling attributes must succeed.
 //
 // Qt's QThread::start(priority) sets PTHREAD_EXPLICIT_SCHED plus a policy and

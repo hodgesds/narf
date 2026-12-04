@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // splice(2) smoke. Use a memfd as the source, splice it into a pipe
 // without a userspace copy, then read it back out the other end.
 // Success token "splice-ok".

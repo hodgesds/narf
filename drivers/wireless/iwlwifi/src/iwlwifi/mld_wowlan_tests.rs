@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Gen3 WoWLAN on the native MLD-API station: an associated AX210 API89
 //! (mvm/d3.c) or Bz core103 (mld/d3.c) station enters D3 through the exact
 //! command sequence of its op-mode, the fixture firmware answers resume

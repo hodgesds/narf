@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for the zero-copy transmit pools of a multi-queue device:
 //! every frame must be built in the pool of the queue it is posted on.
 //!

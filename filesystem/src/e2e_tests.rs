@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end block-stack smoke tests — filesystem/VFS half.
 //!
 //! These smokes exercise the full path:

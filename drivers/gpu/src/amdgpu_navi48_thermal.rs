@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned SMU14 THM/MP1 interrupt registers. Linux smu_v14_0_set_irq_state
 //! and smu_v14_0_irq_process, using thm_14_0_2 and mp_14_0_2 headers.
 use super::Limits;

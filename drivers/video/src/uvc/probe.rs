@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! USB class 0x0E match + interface enumeration.
 //!
 //! Walks a USB configuration descriptor blob to locate the Video Control

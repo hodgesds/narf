@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Station roaming (`WirelessNetIface::roam` / `roam_mlo`): disassociate
 //! from the current BSS, then reassociate to the target over a fresh native
 //! owner, requesting the target AP MLD's further links when CONNECT carried

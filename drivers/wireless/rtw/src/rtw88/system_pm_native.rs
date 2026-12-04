@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Fixed original C21/C22 PCI function through MAC-off, D3hot and fresh D0.
 use super::{
     functions::{Barrier, ResetClaim},

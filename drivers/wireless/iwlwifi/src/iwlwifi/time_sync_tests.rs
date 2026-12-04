@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwl_time_sync_cfg_cmd and the TM/FTM notification layouts, the frame
 //! match and the one-peer configuration rules (mvm/time-sync.c).
 use super::*;

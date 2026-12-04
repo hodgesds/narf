@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU views of a replaceable scanout. Publication changes are short locked
 //! operations; pixel access holds only an epoch reference, with IRQs enabled.
 //! This is a CPU lifetime barrier, not proof that display DMA has stopped.

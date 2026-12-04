@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! brcmfmac P2P wire encodings and action-frame policy (no I/O).
 //!
 //! Linux 7.3-rc4 sources mirrored here:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8188EE per-chip constants.
 //!
 //! RTL8188EE is a 1T1R 802.11n 2.4 GHz PCIe NIC shipped from ~2012 in

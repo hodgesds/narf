@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Verify the active X desktop uses a hardware-accelerated Intel Mesa context.
  * cc -Wall -Wextra intel-glx-renderer.c -o intel-glx-renderer -lGL -lX11
  * Run inside the desktop session. Exit 0 for Intel hardware, 1 for another

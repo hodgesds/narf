@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register models under pipe harvesting. `Renamed` sits between an owner
 //! and a model written for the unfused board: each access the owner makes
 //! to a pipe block's hardware instance reaches the model at its pipe

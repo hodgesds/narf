@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `NARF_KASLR_SLIDE`: pin the aarch64 kernel's KASLR slide in a linked image.
 //!
 //! The boot stub draws the slide from entropy unless the image's

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IOMMU detection + identity-mapping backend.
 //!
 //! Stage-3 Wave-3b: probe the platform for an IOMMU (AMD-Vi via

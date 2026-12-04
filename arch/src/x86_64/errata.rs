@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 CPU errata workarounds.
 //!
 //! Spec: `arch/specification/cpu-info-errata.md` §3.

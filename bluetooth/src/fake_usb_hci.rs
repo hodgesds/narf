@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fake USB HCI controller end-to-end fixture (#822).
 //!
 //! The peripherals programme endpoint (#746) needs the whole

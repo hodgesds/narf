@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained C21 reserved-page/IQK/TXAGC/awake owner through separately
 //! qualified legacy12/QoS. All measured numbers here belong to inert fixtures.
 use super::*;

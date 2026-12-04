@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! btrfs driver kernel tests.
 //!
 //! Pure-logic tests (checksum, on-disk decoders) run without any block device;

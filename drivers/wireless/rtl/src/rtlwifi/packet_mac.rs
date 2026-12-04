@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8188EE operational MAC profile while packet DMA is still parked.
 //! Linux rtl8188ee/hw.c::_rtl88ee_init_mac/_rtl88ee_hw_configure. CR and
 //! PCIe DMA admission are deferred to the retained native packet owner.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `HciTransport` binding for the PCIe controller.
 //!
 //! The DMA rings carry a single mixed stream: HCI events, ACL data

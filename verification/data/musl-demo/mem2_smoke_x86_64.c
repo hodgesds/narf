@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Memory family smoke: mlockall/munlockall, memfd_secret, move_pages,
 // set_mempolicy_home_node, migrate_pages, process_madvise. The NUMA +
 // secret-memory syscalls have no musl wrappers, so they're issued raw.

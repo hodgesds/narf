@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD ASF (Alert Standard Format) — SMBus-based out-of-band channel.
 //!
 //! ASF is an IPMI-like protocol layered over SMBus/I2C.  It provides

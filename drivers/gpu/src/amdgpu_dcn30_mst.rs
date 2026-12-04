@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 DisplayPort MST over 8b/10b on the DIO: one link trained
 //! in MST mode carries up to four streams, each from its own DIG frontend,
 //! as Linux's `link_set_dpms_on` → `allocate_mst_payload` and

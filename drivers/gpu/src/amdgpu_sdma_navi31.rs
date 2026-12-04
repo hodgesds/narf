@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31/32/33 (RDNA3, RX 7000) SDMA 6.0 owner.
 //!
 //! The discrete-RDNA3 SDMA block: one GFX ring per instance, eight queues

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Prime the normal USB supervisors before an installed root is mounted.
 //!
 //! The futures (one per xHCI controller; the root may sit behind any of

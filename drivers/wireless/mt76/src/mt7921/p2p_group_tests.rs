@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! P2P group roles on the physical BSS0 owner. mac80211 runs P2P_CLIENT as a
 //! STATION vif and P2P_GO as an AP vif with `vif->p2p` set
 //! (`ieee80211_setup_sdata`); CONNAC2 changes only the BSS-basic connection

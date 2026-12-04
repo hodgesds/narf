@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPA3-SAE — Simultaneous Authentication of Equals (clean-room).
 //!
 //! Spec: IEEE 802.11-2020 §12.4 (SAE). Public IEEE document. No

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy UAPI -> real FIFO -> retained WC/PTE/DSB cursor production path.
 //! The existing native PCI model executes actual command pages and latches
 //! cursor SURFLIVE on a later frame, independently of primary completion.

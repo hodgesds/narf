@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact endpoint ACPI D-state admission for power::pci_wake.
 //!
 //! Linux drivers/acpi/device_pm.c::acpi_dev_pm_get_state and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Watchdog device class + Intel TCO (iTCO) driver.
 //!
 //! This crate is the single registry point for watchdog devices on

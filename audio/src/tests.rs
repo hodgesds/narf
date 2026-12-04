@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Subsystem-level smoke tests for `narf-audio`.
 //!
 //! Round-trip tests that require concrete hardware backends (virtio-snd-pci)

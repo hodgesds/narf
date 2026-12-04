@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual NativeMmio + current PCI config under original publication gates.
 //! RAM ECAM/BAR are owned fixtures, not boolean source validators.
 use super::*;

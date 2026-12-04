@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Infinite waits use the existing syscall park/reexecute contract. Finite
 // relative deadlines remain in their original future across timer wakes.
 use super::*;

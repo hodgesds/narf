@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! NASR1/2/3: separately signed station programs. Neither NAPC nor NAQR
 //! authorizes these on-air effects. NASR includes its own measured worst-case
 //! station/coexistence power curves, not a reinterpretation of old NAPC rows.

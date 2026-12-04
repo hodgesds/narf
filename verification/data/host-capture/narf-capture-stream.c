@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Bound capture writes without per-line reads or shell printf's tiny writes. */
 #define _GNU_SOURCE
 #include <errno.h>

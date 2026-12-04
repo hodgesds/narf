@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Virtual-console keyboard/font ioctls and the `/dev/vcs*` nodes.
 //!
 //! `systemd-vconsole-setup` (and `loadkeys`, `setfont`, `kbd_mode`) walk a

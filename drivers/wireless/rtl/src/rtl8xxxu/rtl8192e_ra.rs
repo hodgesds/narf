@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8192EU gen2 firmware rate adaptation over H2C, from Linux
 //! `rtl8xxxu/core.c`: `rtl8xxxu_gen2_update_rate_mask`
 //! (`H2C_8723B_MACID_CFG_RAID`), `rtl8xxxu_gen2_report_connect`

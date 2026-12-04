@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Lane w2-pm: the driver's PCI power management on the PCI core
 //! (`narf_bus::wakeup`, `narf_power::pci_pm`) — `aq_ethtool_set_wol`'s
 //! `device_set_wakeup_enable`, `aq_pci_shutdown`'s `pci_wake_from_d3` +

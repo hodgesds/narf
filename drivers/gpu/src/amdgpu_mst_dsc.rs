@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! amdgpu_dm's MST DSC fairness search (amdgpu_dm_mst_types.c), ported to
 //! run directly in Rust with retained regression fixtures:
 //! `compute_link` is compute_mst_dsc_configs_for_link with

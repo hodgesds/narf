@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Owned PCIe dongle boot (BCM43602 and the `chip_profile` CR4/CA7 chips),
 //! staged against Linux brcmfmac/{chip,pcie}.c. No DMA or station admission:
 //! this hands validated firmware metadata to the retained common-ring owner.

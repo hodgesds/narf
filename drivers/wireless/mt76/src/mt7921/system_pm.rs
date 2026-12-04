@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! System suspend/resume of the retained CONNAC2 PCIe owner.
 //!
 //! Linux references (7.3-rc7, `drivers/net/wireless/mediatek/mt76`):

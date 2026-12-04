@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Image writer and the verify-before-any-execute reader
 //! (power-suspend design §3.3, §6.2).
 //!

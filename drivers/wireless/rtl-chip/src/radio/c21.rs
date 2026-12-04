@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RTL8821C ("C21") RF register primitives + TXAGC / retune programming,
 //! generic over [`RegIo`]. The C21 RF-A aperture is SIPI-write 0xc90 /
 //! direct-read 0x2800 (distinct from the C22 0x1808/0x3c00), and every SIPI

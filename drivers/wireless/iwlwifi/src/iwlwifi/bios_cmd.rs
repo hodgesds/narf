@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Firmware commands built from BIOS tables, following Linux `mvm/fw.c`
 //! (`iwl_mvm_lari_cfg`, `iwl_mvm_ppag_init`, `iwl_mvm_sar_init`,
 //! `iwl_mvm_sar_geo_init`, `iwl_mvm_sgom_init`, `iwl_mvm_tas_init`,

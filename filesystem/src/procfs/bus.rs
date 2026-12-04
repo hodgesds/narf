@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/bus/{pci,usb,input}/*` — bus-subsystem visibility files.
 //!
 //! Three subtrees registered under the dynamic procfs registry:

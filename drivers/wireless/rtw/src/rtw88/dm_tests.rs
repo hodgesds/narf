@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Native dm watchdog regressions against a byte-addressed register model.
 //! Expected register values are authored from the cited Linux sources.
 use super::dm::{self, Authority, Facts, Period, Sample, Tracker};

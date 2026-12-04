@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf(2)` introspection — `BPF_OBJ_GET_INFO_BY_FD` and the id family.
 //!
 //! Split out of `sys_bpf.rs` rather than bolted onto it: this is the half of

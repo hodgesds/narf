@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Native AR9285 HT tests. Synthetic signed records authorize only the model;
 //! they are not measured RF inputs and cannot be loaded by the real controller.
 use super::*;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! End-to-end GPU/DRM smoke tests: PCI probe → DRM modeset → framebuffer scanout.
 //!
 //! Each test drives the pure (non-MMIO) surface of the driver stack against

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The shared fake AP over ath11k's real CE/WMI/HTT and TCL/REO rings.
 //!
 //! Only the peer and firmware/device side are modelled: scan, association,

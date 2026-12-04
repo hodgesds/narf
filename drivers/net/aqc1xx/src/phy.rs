@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! PHY access over the MAC's MDIO interface — Linux `atlantic/aq_phy.c`
 //! (all of it): the MDIO busy wait and Clause-45 word access through
 //! the global MDIO interface registers, the firmware-shared MDIO

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 Capability Register definitions (§5.3).
 //!
 //! Capability registers sit at BAR0 + 0 and describe the controller's

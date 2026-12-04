@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 metadata-checksum primitives.
 //!
 //! `metadata_csum` uses CRC32C.  `csum_seed` changes only the seed used

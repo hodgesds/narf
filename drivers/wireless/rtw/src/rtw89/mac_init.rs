@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 MAC init sequence — Stage-5.
 //!
 //! Mirrors the structure of Linux's `rtw89_mac_init` (`mac.c:4248`) —

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Acer WMI platform driver.
 //!
 //! Covers Acer notebooks using the WMI interface.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Software TCP segmentation offload (GSO): split one large "super-frame"
 //! (a single TCP segment carrying up to `max_tso_bytes` of payload, as the
 //! stack hands to a TSO-capable NIC) into the sequence of MSS-sized wire

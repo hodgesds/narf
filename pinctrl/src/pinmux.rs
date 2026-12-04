@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic pin-mux config word encoding.
 //!
 //! Most ARM SoC pin-controllers expose a per-pin 32-bit config

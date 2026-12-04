@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One combined register model of the Navi22 display engine for end-to-end
 //! modeset tests: every DCN block, the DAL clock mailbox, NBIO/HDP and the
 //! VBIOS tables' register traffic land in one log, in global order.

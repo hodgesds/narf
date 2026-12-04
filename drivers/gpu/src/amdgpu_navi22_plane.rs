@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The Navi22 primary as amdgpu_dm hands it to DC: a linear XRGB/ARGB8888
 //! framebuffer (pitch and size) showing its SRC rectangle in a CRTC
 //! rectangle. [`plan`] is what a plane update needs before any register is

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned SMU 13.0.0 THM/MP1 interrupt registers and the THM fan sequences.
 //! Linux smu_v13_0_set_irq_state and smu_v13_0_irq_process, using
 //! thm_13_0_2 and mp_13_0_0 headers, and smu_v13_0_set_fan_speed_pwm/rpm.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The boot CPU's stack: how deep it has gone, and whether it ran off the end.
 //!
 //! `boot.S` paints the stack and the guard region below it with

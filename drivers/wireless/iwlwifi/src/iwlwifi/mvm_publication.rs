@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact firmware/PCI and qualified-power authority around a publication.
 use super::{mvm_boot::PowerFence, runtime::Authority};
 #[cfg(feature = "module")]

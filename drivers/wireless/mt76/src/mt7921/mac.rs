@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MT7921 MAC / power bring-up.
 //!
 //! The "MAC" name on CONNAC2 is misleading — this file owns the

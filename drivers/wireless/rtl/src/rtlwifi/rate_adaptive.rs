@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8188EE driver-controlled rate adaptation (Linux v7.2 rtlwifi
 //! `useramask`, `dm_type == DM_TYPE_BYDRIVER`).
 //!

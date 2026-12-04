@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Facade-level smoke test for the shared `firmware_asset` helper.
 //!
 //! The helper itself lives in `narf-drivers-wireless-core`, but this test

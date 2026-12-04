@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Process-directed signals in a multithreaded process (Linux shared pending).
 //
 // Linux keeps two pending sets: each thread's private `task->pending` and

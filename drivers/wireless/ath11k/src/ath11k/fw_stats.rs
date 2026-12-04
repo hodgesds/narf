@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Native pdev statistics used by ath11k_mac_handle_get_txpower. Firmware
 //! reports half-dBm, after target/CTL/regulatory/PSD minima. This is telemetry,
 //! never a transmit-power grant. Linux ath11k/{wmi.h,wmi.c,mac.c}.

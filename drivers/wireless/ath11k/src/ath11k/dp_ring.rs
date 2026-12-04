@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Data-path ring runtime — the TCL / WBM / REO / RXDMA rings on top of
 //! the HAL SRNG core, plus TX submit / completion and RX reap / decap.
 //!

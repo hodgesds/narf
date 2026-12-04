@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained kernel copy jobs. MIT Linux b90c984d xe_migrate.c::emit_copy,
 //! emit_xy_fast_copy, emit_mem_copy, xe_migrate_ccs_copy and xe_gpu_commands.h.
 //! This owns a private batch/PPGTT graph; it does not relocate a live binding.

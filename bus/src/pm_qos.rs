@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device PM QoS flags: Linux `drivers/base/power/qos.c` (`DEV_PM_QOS_FLAGS`
 //! requests, `__dev_pm_qos_flags` / `dev_pm_qos_flags`) for the one flag the
 //! kernel defines, `PM_QOS_FLAG_NO_POWER_OFF` (`include/linux/pm_qos.h`).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Demux routing against the live controller: events are injected
 //! through the same routing the interrupt handler and every ring poller
 //! use after popping an event off the ring.

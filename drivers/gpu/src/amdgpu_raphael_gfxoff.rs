@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raphael's GFX power gating and GFXOFF: `gfx_v10_0_set_powergating_state`
 //! for GC 10.3.6, over PMFW 13.0.5's `AllowGfxOff` / `DisallowGfxOff`
 //! (`smu_v13_0_gfx_off_control`).

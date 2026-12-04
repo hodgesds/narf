@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! MSS ingress control registers — Linux 7.4-rc5
 //! `atlantic/macsec/MSS_Ingress_registers.h` (see
 //! `mss_egress_registers.rs` for the bitfield representation).

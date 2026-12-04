@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Factual API89 test metadata from the installed Ty/So/Ma images.
 //! This creates no executable, PCI, board, key or emission authority.
 use alloc::{vec, vec::Vec};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained Navi48 unified MES12 firmware queues. Linux mes_v12_0.c and
 //! GC12/NBIO register headers define this path. No application queues yet.
 use crate::{

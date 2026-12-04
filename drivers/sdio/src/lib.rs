@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SDHCI SDIO host controller driver for NARF.
 //!
 //! Owned standard SDHCI PIO and ADMA2/SDMA execution, 3.3-V one-bit SDIO enumeration,

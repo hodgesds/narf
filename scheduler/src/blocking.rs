@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Blocking-I/O wake metadata. Placement and dispatch decisions remain policy
 //! callbacks; this module only publishes the exact scheduler-owned wakee.
 

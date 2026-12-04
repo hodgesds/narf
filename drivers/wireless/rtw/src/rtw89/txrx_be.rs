@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! BE-generation TX descriptor (TXWD_BODY_V2) and RX descriptor
 //! (RXDESC_SHORT_V2) codecs for RTL8922A.
 //!

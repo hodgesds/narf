@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-crate e2e fixture: AF_BLUETOOTH L2CAP socket over the real
 //! pump (issue #814).
 //!

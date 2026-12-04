@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): arch/arm64/kernel/cpufeature.c.
+
 //! aarch64 BTI (Branch Target Identification).
 //!
 //! Spec: `arch/specification/cpu-security.md` §2.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: the BTF blob parser.
 //!
 //! Surface: `narf_bpf_btf::Btf::parse` plus the per-type walks the

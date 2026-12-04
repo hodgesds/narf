@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/irq` smokes (group `filesystem/procfs/irq`). Expected strings come
 //! from Linux `bitmap_string` / `bitmap_list_string` and `kernel/irq/proc.c`.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-CPU software-event counters (the `perf_events` aggregation model).
 //!
 //! Each CPU increments its OWN cache-line-padded counter set, so the hot

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* loadgen — multithreaded TCP load generator for mt_echo_server.
  *
  * Opens C persistent connections spread across T client threads, each

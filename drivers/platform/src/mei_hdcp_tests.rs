@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MEI HDCP client smokes, run against the register-level CSME model in
 //! `crate::mei_model`. The command bytes are laid out from
 //! `include/drm/intel/i915_hdcp_interface.h` by hand here, never by the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned MST DP-to-HDMI endpoint limits. Capability fields and autonomous
 //! post-training state follow link_dp_capability.c; DSC policy follows
 //! get_conv_frl_bw/build_frl_mst_dsc_params. This source sends DP PPS/SDPs;

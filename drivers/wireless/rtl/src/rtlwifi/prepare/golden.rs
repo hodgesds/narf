@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Extracted actual Linux EE hw.c LLT/init_mac and reg.h.
 const LINUX_LLT: &[(u8, u16, u32)] = &[
     (8, 0x214, 0x1),

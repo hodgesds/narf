@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Mounted below interface: explicit original-owner BE NBTH lifecycle APIs.
 use super::*;
 use crate::rtlwifi::rtl8723be::tracking as thermal;

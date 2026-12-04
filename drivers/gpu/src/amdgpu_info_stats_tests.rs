@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Rust register and ioctl cases; expected wire values are literal
 //! Linux units, independent of the production sensor selector.
 use super::*;

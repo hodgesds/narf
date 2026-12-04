@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Literal AI/F1/F2 device behind actual SDHCI Card and SDPCM/BCDC. Only
 //! firmware bytes are modeled; no host Fullmac/Device/source method replaced.
 use crate::brcmfmac::runtime_tests::station_model::{ap_model::Profile, sdio_ap::Firmware};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Elan touchpad HID vendor driver.
 //!
 //! Elan ships touchpads on a slice of HP / Lenovo / Toshiba consumer

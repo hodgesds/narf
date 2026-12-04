@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM render nodes — `/dev/dri/renderDN`.
 //!
 //! Linux splits each DRM device into two character-device minors:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source NAT (masquerading) — single-IP NAT against the iface's
 //! current address. Egress (POST_ROUTING) rewrites
 //! `(src_ip, src_port) → (nat_src_ip, nat_src_port)`; ingress

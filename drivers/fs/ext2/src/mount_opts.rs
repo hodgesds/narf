@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 mount-parameter validation for a remount.
 //!
 //! `mount -o remount` / `fsconfig(FSCONFIG_CMD_RECONFIGURE)` hands the

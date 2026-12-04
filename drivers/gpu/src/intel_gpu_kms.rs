@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-card fixed-mode Intel KMS transactions. The async mutex is outermost:
 //! no Card/CONTROLLER/IRQ spinlock may survive a hardware-latch await.
 //! Display DMA owns front and pending GEM pages until independent retirement.

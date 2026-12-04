@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RMI4 core protocol — driver-side helpers built atop the
 //! transport-neutral `narf_input::rmi4` module.
 //!

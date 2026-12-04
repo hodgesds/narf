@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Keyboard backlight — vendor WMI / ACPI control.
 //!
 //! Keyboard backlights on modern laptops are exposed through

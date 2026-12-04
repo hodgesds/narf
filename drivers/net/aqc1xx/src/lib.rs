@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Aquantia/Marvell AQC1xx (Atlantic) NIC family — dual-build.
 //!
 //! A port of Linux `drivers/net/ethernet/aquantia/atlantic/`, one Rust

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Gen2 firmware/transport recovery. A terminal, failed native owner is
 //! restarted through `Owner::recover` (DMA-stopped transport, fresh queue and
 //! command owners, actual NVM/default replay) before the next scan, then a

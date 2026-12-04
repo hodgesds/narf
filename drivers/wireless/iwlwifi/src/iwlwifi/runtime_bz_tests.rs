@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Bz ALIVE7 / MLD INIT_PHY and exact ABI admission over real RAM queues.
 use super::super::bz_fixture::Case;
 use super::*;

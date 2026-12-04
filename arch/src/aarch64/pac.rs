@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 Pointer Authentication (PAC).
 //!
 //! Spec: `arch/specification/cpu-security.md` §1.

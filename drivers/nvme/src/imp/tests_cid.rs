@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CID-matched completion tracking smokes (#1619): a fake controller
 //! wired to RAM (BAR = coherent page, after `tests_dsm`) with
 //! pre-posted CQEs, driving the REAL `submit_raw_ms` loop — no QEMU

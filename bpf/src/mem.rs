@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The memory-subsystem seam, and an interpreter-only stub behind it.
 //!
 //! `bpf/specification/spec.md` §3.3 puts the real implementations in

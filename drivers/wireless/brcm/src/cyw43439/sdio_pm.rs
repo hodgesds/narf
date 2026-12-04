@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 SDIO system suspend/resume with the dongle kept powered
 //! (Linux 7.3-rc4 brcmfmac `bcmsdh.c::brcmf_ops_sdio_suspend` /
 //! `brcmf_ops_sdio_resume`, `brcmf_sdiod_freezer_on/off`,

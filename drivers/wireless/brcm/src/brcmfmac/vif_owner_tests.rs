@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Secondary-interface command owner over the scripted FullMAC seam:
 //! Linux 7.3-rc4 `brcmf_apsta_add_vif`/`brcmf_cfg80211_del_apsta_iface`
 //! request order, IF-event waits and `brcmf_setup_ifmodes` combinations.

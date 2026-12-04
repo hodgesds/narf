@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The transport's BT coexistence owner (coex.rs): `BT_CONFIG` at firmware
 //! start, notification intake on the receive path, the station links'
 //! inputs and, before AX210, the `BT_COEX_CI` / `BT_COEX_UPDATE_REDUCED_TXP`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end register-model proof: a client IB queued under a user VMID on
 //! each Navi22 kernel queue is fetched and executed through that VMID's
 //! translation, after a ring-side TLB flush, and its fence signals.

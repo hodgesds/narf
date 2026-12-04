@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ethernet-frame QoS classification shared by the ath drivers.
 //!
 //! `classify8021d` lived in the ath11k driver's `tx_hdr` module; promoted here

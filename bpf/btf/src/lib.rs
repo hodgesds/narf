@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf-btf` — a BTF blob parser
 //!
 //! `BPF_BTF_LOAD` hands the kernel a byte blob that a userspace loader built.

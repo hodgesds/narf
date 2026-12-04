@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Optional PMF over actual SDPCM/BCDC commands, events and BDC data.
 use super::super::optional_mfp_common::{self as common, Factory, Fixture};
 use super::*;

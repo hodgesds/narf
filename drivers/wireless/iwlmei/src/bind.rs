@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! iwlmei on the MEI client bus (x86_64): `iwl_mei_cl_driver`'s probe and
 //! remove (`iwl_mei_probe`, `iwl_mei_alloc_shared_mem`, `iwl_mei_enable`,
 //! `iwl_mei_remove`) and the receive path Linux runs from the MEI bus's rx

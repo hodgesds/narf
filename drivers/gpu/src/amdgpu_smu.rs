@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD System Management Unit (SMU) mailbox protocol.
 //!
 //! The SMU is the on-die microcontroller that governs DCN

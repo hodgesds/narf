@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel USB Bluetooth firmware setup (AX200 / AX210 class).
 //!
 //! Intel combo controllers enumerate in a bootloader mode that only

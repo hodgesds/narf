@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Generic Alpine-chroot launcher: prepare writable /tmp and /dev/shm mounts,
  * chroot into the mounted rootfs (/mnt, with /dev bind-mounted), and run
  * /probe.sh via the distro's busybox. Lets us iterate on "run real Linux

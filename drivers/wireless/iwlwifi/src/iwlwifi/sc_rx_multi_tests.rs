@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact extra-RFH/RSS command receipts and real per-ring DMA captures use
 //! the public Sc station worker, current keys, IPC and kernel network path.
 use super::*;

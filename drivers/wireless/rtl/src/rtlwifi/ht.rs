@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8188EE-only parked HT20/LGI+SGI program. Linux rtl8188ee/{hw,phy,rf,trx}.c.
 //! The optional signed measurement extends the exact retained legacy record;
 //! no factory gain, reporting dBm estimate or elapsed wait is a measurement.

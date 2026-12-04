@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Minimal Wayland compositor on NARF — the convergence of the rungs.
  *
  * A real (if tiny) compositor: a wl_display server exposing wl_compositor +

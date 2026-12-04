@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native all-plane disconnect, sharing timing/clock/PM ownership with Otg.
 //! Linux: mpc1_remove_mpcc, mpc2_assert_idle_mpcc, hubp2_set_blank_regs,
 //! dcn401_disable_plane_sequence and dcn32_hubp_pg_control.

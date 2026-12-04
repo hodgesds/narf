@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke cachyos-gate`: the pre-hardware validation gate for booting
 //! the host's installed CachyOS on NARF.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Integrated Sensor Hub (ISH) transport — ISHTP.
 //!
 //! Intel laptops expose their ambient-light / accelerometer / gyro /

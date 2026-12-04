@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `AMDGPU_INFO_VIDEO_CAPS` content for Navi22 (UVD/VCN 3.0.0), as Linux
 //! `nv_query_video_codecs` reports it for bare-metal Sienna Cichlid family
 //! parts: `sc_video_codecs_encode`, and `sc_video_codecs_decode_vcn0` unless

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Optional signed full joint fragment emitter program. Intended as a child
 //! of radio_policy, consumed by the actual retained native fragment owner.
 //! Existing N52B/A/T/P records and fingerprints keep their exact meaning.

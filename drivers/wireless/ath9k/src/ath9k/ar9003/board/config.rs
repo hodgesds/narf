@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Linux `pci.c::ath_pci_id_table` CUS198/CUS230 and
 //! `init.c::ath9k_init_pcoem_platform`. Inputs are the current PCI identity,
 //! never a guessed platform/GPIO property. The admitted AR9485 preparation

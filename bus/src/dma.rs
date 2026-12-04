@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-device DMA configuration from firmware: Linux `of_dma_configure`
 //! (coherence) plus `of_reserved_mem_device_init` (a `shared-dma-pool`).
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Original model of retained AV1 encoder command/output ownership.
 use super::*;
 use av1_encode_words as e;

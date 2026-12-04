@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Subsystem smokes for `narf-acpi` (Phase 12+ table parsers).
 //!
 //! Earlier-vintage acpi tests (SRAT, MADT, MCFG, HMAT, PMTT, GPE)

@@ -1,10 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2013 - 2018 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/i40e/i40e_lan_hmc.c (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_lan_hmc.h (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_hmc.c (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_hmc.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! i40e Host Memory Cache (HMC) — the backing store for LAN queue
 //! contexts.
 //!
 //! ## Reference
 //!
-//! Linux v7.3-rc4 (GPL-2.0; NARF is GPL-2.0-or-later so adaptation
-//! is permitted):
+//! The implementation uses these Linux v7.3-rc4 sources.
 //!
 //! - `i40e_lan_hmc.c` / `.h` — `i40e_calculate_l2fpm_size`,
 //!   `i40e_align_l2obj_base`, `i40e_init_lan_hmc`,

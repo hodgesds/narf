@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Per-ifidx FullMAC transport demultiplexing shared by the SDIO-BCDC
 //! (`cyw43439::runtime`) and PCIe-msgbuf (`brcmfmac::station_transport`)
 //! transports.

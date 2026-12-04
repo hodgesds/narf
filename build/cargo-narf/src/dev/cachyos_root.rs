@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke cachyos-root-smoke`: boot a CachyOS-layout btrfs root with
 //! systemd as PID 1 and wait for the getty login prompt.
 //!

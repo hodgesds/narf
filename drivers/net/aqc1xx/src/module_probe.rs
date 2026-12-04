@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Loadable-module entry points of the AQC1xx family: the `aq_pci_tbl`
 //! registration and the probe / exit glue around the shared driver.
 //!

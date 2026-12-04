@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-CPU staging buffers for XDP frame resizing.
 //!
 //! A bare RX frame has no slack: the driver hands the classifier a slice sized

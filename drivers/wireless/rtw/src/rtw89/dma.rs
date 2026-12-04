@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 PCI DMA-ring address tables and ring bookkeeping — Stage-2.
 //!
 //! Per-ring registers come in three "address sets":

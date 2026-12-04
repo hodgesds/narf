@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM card — one logical GPU as seen by userspace.
 //!
 //! In Linux this lives in `drivers/gpu/drm/drm_drv.c` and

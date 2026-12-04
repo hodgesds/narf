@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared surface for NARF Wi-Fi drivers.
 //!
 //! The driver-agnostic helpers factored out of the `narf-drivers-wireless`

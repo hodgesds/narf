@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Task-owned caller authority. Identity lookup is a control-path operation;
 //! dispatch borrows an already bound owner and never searches the task index.
 

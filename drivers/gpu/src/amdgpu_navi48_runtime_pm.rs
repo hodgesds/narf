@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 runtime power management: Linux `amdgpu_drv.c`
 //! `amdgpu_pmops_runtime_{idle,suspend,resume}` with
 //! `amdgpu_device_detect_runtime_pm_mode` (`amdgpu.runpm`), on the generic

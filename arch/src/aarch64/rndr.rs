@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 RNDR / RNDRRS — architectural hardware RNG.
 //!
 //! Spec: `arch/specification/cpu-arch-extensions.md` §4.

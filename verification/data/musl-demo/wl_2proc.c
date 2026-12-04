@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Two-process Wayland on NARF — the real desktop architecture.
  *
  * fork(): the parent is a compositor (named wl socket + event loop) that

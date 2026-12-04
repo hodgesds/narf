@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285 EEPROM-derived detector calibration. This programs no transmit
 //! permission: CTL/rate power, analog calibration and active PHY are separate.
 use crate::ath9k::{

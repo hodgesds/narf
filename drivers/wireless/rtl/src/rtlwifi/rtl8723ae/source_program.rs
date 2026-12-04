@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Conservative NASR content binding to selected actual source helpers.
 //! This identifies source inputs, not a signed executable, compiler/toolchain
 //! identity, full dependency graph, calibration measurement or physical proof.

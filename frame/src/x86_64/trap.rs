@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 trap frame + Rust-side dispatch.
 //!
 //! Each CPU exception has an asm stub (`trap_entry.S`) that:

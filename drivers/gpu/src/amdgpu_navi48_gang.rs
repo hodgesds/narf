@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12 graphics+compute gangs. Linux amdgpu_cs_job_idx groups by entity,
 //! the last IB chooses the leader, and amdgpu_job_run never replays a gang.
 use super::*;

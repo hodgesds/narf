@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native BIOS platform acquisition (`bios::Platform`). ACPI objects and the
 //! Intel Wi-Fi `_DSM` run through the delegated Power owner's exact-endpoint
 //! facade, never under the radio PCI grant alone; UEFI variables come from

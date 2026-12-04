@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2013 Realtek Corporation.
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
 //! Actual source antenna MMIO, PHY-derived statistics and2s SMART training.
 use super::*;
 use alloc::vec::Vec;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pipe B-D owner tests over the live-repartition register model; the
 //! port owner's steps between timings and enable are outside this owner.
 use super::*;

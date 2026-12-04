@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 loopback, MAC temperature and SFP module EEPROM — Linux
 //! `hw_atl_b0_set_loopback`, `hw_atl_b0_ts_ready_and_latch_high_get`,
 //! `hw_atl_b0_get_mac_temp`, `hw_atl_b0_read_module_eeprom` and the

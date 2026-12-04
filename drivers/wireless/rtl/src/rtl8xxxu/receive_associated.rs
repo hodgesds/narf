@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Physical associated-scan suspension. The logical station and software
 //! keys/BA sessions stay in Station; this unit restores the same native owner.
 use super::*;

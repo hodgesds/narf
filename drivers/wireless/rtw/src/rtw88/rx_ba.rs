@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Host recipient BA. Linux rtw88 RX_START/STOP are no-ops; no H2C ACK exists.
 use super::{packet_core::Frame, station::Error};
 #[cfg(feature = "module")]

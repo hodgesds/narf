@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Jumbo-frame MTU programming for the e1000/e1000e family (issue #802).
 //!
 //! Pure MTU policy: no MMIO, no allocation, so the fixtures below pin the

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Linux x86_64 syscall fixture: exercise the mounted encrypted root and fsync.
  * No host libraries, startup code, credentials, or NARF implementation helpers.
  */

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed RX authority retains its actual source/grant, not a control lease.
 use super::*;
 fn event_authority() -> Result<(), &'static str> {

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A blocking AF_UNIX stream send queues the whole payload before returning.
 //
 // Linux `unix_stream_sendmsg` (net/unix/af_unix.c) loops over the payload,

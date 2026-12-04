@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The running device: the data path wired into bring-up, and the
 //! runtime that owns the core + DP after it — Linux's `ath11k_dp_*`
 //! calls from `core.c`, the DP ext interrupts of `pcic.c`, the NAPI poll

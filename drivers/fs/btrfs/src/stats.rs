@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cheap per-filesystem counters of what transactions cost.
 //!
 //! They exist so a test (or a log line) can show that a commit's work

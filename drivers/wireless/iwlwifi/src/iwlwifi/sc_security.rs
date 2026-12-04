@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MLD station security negotiation and native key/PMF wire facts.
 //! Admission follows the shared supplicant plan; key flags follow Linux
 //! `mld/key.c::iwl_mld_get_key_flags`, SEC_KEY_CMD v1 and STA_CONFIG v2.

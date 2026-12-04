@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `MADV_GUARD_INSTALL` / `MADV_GUARD_REMOVE` smokes for `narf-memory`.
 //!
 //! Linux keeps a guard as a PTE marker (`mm/madvise.c`), so every path that

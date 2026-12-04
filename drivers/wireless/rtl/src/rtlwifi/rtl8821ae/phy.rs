@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE BB/RF enable and table configuration.
 //!
 //! Exact `rtl8821ae/phy.c::rtl8821ae_phy_bb_config` (BB enable, PHY_REG and

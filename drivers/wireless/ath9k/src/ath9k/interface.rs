@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! One shared retained AR9285 station for async control and synchronous stack
 //! progress. The radio supplies the actual DMA/host-close publication gate.
 use super::platform::WirelessNetIface;

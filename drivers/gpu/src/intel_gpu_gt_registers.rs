@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Graphics-GT and RCS0 MMIO workarounds, separate from saved LRC state.
 //!
 //! MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad: xe_wa.c gt_was /

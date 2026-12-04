@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux-shaped dentry cache and RCU pathname walk.
 //!
 //! A [`Dentry`] is the VFS name object: it has stable parent/name identity,

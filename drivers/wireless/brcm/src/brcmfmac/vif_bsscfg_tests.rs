@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Per-bsscfg Fullmac adapter over the scripted seam: Linux 7.3-rc4
 //! `fwil.c` `brcmf_fil_bsscfg_*` vs `brcmf_fil_iovar_*` addressing,
 //! `fweh.c` per-bsscfg event dispatch and `brcmf_get_ifp` data routing.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Exact-cookie cancel is terminal only after real native retirement and
 //! DEV/BSS reinitialization, with the same current request throughout.
 use super::*;

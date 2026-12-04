@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained RFH_QUEUE_CONFIG v1 and RSS_CONFIG v1 wire contracts.
 //! Linux fw/init.c::iwl_configure_rxq and mld/fw.c::iwl_mld_send_rss_cfg_cmd.
 //! Callers must retain every DMA allocation through terminal stop proof;

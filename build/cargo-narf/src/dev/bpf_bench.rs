@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf bench bpf` — boot the BPF benchmark suite, harvest the raw
 //! samples, and apply `verification/specification/spec.md` §8 to them.
 //!

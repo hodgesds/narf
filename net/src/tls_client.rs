@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TLS 1.3 client (RFC 8446) over the in-tree software crypto.
 //!
 //! A transport-agnostic, synchronous client: handshake + HKDF key

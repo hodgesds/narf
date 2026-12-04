@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! FTM initiator (`mvm/ftm-initiator.c`) for the families Linux drives
 //! with mvm: AX200/AX201 (API77) and AX210 (API89). `iwl_mvm_pmsr_capa`
 //! is advertised with `IWL_UCODE_TLV_CAPA_FTM_CALIBRATED`; Linux's mld

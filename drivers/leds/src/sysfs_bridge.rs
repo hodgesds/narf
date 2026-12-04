@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sysfs bridge: `/sys/class/leds/<name>/` per registered LED device.
 //!
 //! Wires every [`crate::LedDevice`] in the global registry into the

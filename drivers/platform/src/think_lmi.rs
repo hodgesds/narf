@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Think-LMI — Lenovo BIOS settings over WMI (ThinkPad).
 //!
 //! The full `Lenovo_BIOSElement` protocol from Lenovo's *BIOS

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Distinct N85P1 global full-program periodic-calibration qualification.
 //! No signed production asset or measured board values are supplied.
 use super::super::ht;

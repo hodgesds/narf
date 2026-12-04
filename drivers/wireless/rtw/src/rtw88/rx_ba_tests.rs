@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Authored on-air BA conversations through both retained native packet owners.
 use super::ht_tests::{self as ht, Fixture, AP, OWN};
 use alloc::{vec, vec::Vec};

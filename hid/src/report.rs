@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HID Report value codec.
 //!
 //! Given a parsed [`ReportDescriptor`](crate::ReportDescriptor) and

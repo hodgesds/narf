@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi TX/RX DMA-ring allocator + per-queue base programming.
 //!
 //! The rtlwifi family exposes 9 distinct TX rings (BK/BE/VI/VO + BEACON,

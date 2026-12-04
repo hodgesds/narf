@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native legacy RX: validate/copy a complete A-MSDU before buffer repost.
 use super::{
     storage::{write32, Storage, RX_BUFFER, RX_DESCRIPTOR, RX_SLOTS},

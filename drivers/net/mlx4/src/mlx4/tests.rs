@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mlx4 (ConnectX-3) driver smokes — co-located with the driver per
 //! project convention; results group under `drivers/net/mlx4`.
 //!

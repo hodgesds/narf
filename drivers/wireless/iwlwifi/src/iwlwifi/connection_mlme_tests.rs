@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Userspace MLME frames of the Gen3 station owner: the Authentication
 //! frame `ieee80211_mgd_auth` builds from NL80211_CMD_AUTHENTICATE, the
 //! response classification of `ieee80211_rx_mgmt_auth` (open, FT and the

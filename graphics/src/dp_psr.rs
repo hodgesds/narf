@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - drivers/gpu/drm/i915/display/intel_psr.c
+// - include/drm/display/drm_dp.h
+
 //! Panel Self-Refresh + Adaptive-Sync DPCD registers — clean-room.
 //!
 //! References (public-only):

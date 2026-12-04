@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked native BE GET_FEATURE register mailbox, separate from AX receipts.
 //! Primary source: mac.c::read_phycap/setup_phycap_part{0,1}, fw.c::msg_reg,
 //! fw_feat_tbl, rtw8922a.c h2c/c2h_regs/counter_reg and efuse_be.c cnv_state.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cancellation of a timed-out control TD on EP0 (DCI 1).
 //!
 //! A control transfer whose stage wait expires still owns EP0: its

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimal debugfs — runtime kernel-debug knobs under `/sys/kernel/debug`.
 //!
 //! Linux exposes scheduler tunables at `/sys/kernel/debug/sched/` (`features`,

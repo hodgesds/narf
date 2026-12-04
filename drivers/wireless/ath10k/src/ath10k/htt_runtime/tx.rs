@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Payload ownership ends at the HTT terminal TX indication, never CE completion.
 use super::storage::{write32, zero};
 use super::{Config, Error};

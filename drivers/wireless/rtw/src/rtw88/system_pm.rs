@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Async family suspend fan-out. Durable workers own retirement/rollback;
 //! cancellation of a foreground waiter never drops an in-flight native owner.
 use super::{

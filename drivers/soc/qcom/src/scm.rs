@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualcomm Secure Channel Manager (SCM) over the SMC calling convention.
 //!
 //! Linux `drivers/firmware/qcom/qcom_scm.c` + `qcom_scm-smc.c`. A call is

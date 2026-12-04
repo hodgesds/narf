@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Current authority and interface/mode identity for native async AP work.
 //! A netlink reply sink supplies liveness, never administrative authority.
 

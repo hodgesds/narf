@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2013 Realtek Corporation.
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
 //! NEAN full-program per-mux/thermal EE antenna diversity continuation.
 use super::{
     channel_power::{Calibration, Permission},

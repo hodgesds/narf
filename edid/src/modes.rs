@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright (c) 2006 Luc Verhaegen (quirks list)
+// Copyright (c) 2007-2008 Intel Corporation
+// Copyright 2010 Red Hat, Inc.
+// Copyright (C) 2006 Dennis Munsie <dmunsie@cecropia.com>
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/drm_edid.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Fixed mode tables for EDID modes that carry no timing of their own: CTA-861
 //! Video Identification Codes, VESA DMT (standard timings) and the
 //! established timings. Generated from Linux `drivers/gpu/drm/drm_edid.c`

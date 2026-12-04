@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device-PM fixtures for the native CM (#1028).
 //!
 //! The handler production registers (via `super::register`, exactly

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Fixture tests for the BE v2 interrupt mask. Expected values are
 //! computed in the test from the Linux `pci.c`/`pci.h`/`reg.h` bit
 //! positions, never from the module under test.

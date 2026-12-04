@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! link.c station deadlines. No timer or setter fabricates a hardware receipt.
 use super::Error;
 const SHORT: u64 = 1_000;

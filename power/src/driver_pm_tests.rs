@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use core::sync::atomic::AtomicU32;
 use narf_bus::{BusAddr, BusKind, DeviceId};

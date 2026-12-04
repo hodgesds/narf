@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2009-2014 Realtek Corporation.
 //! RTL8723BE/RTL8192DE internal link preparation. Endpoint/parent policy is
 //! still owned by aspm_native; these commands never write the shared bridge.

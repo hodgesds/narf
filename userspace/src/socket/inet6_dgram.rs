@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AF_INET6 `SOCK_DGRAM` compatibility state.
 //!
 //! This module owns native 128-bit bind/connect/demux state. It intentionally

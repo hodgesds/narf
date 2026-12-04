@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822CE Wake-on-WLAN, Linux 7.3-rc4 `rtw88/wow.c` + `fw.c` WoW H2Cs.
 //!
 //! Only `rtw8822c.c` declares `wow_fw_name`/`wowlan_stub`; RTL8821C/8822B

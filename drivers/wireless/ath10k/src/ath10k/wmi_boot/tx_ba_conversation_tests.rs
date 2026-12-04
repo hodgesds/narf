@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Firmware-owned TX Block Ack (Linux v7.2 mac.c::ath10k_ampdu_action denies
 //! every mac80211 TX action; TX_AMPDU_SETUP_IN_HW). The host obligations are
 //! an HT/QoS peer, QoS descriptor TIDs and several MPDUs of one TID in flight;

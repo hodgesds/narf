@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sysfs bridge: `/sys/class/backlight/<name>/` for the panel owner.
 //!
 //! Wires the panel owner elected by the subsystem's single-owner

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 use super::super::super::{
     firmware_transport_tests::{initialized_firmware, Fake, Op},
     management_runtime::{Candidate, SecurityMode},

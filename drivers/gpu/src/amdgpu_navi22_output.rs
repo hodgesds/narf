@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 connector color state and side-effect-free TMDS admission. DRM
 //! requests never acquire the asynchronous hardware owner or perform DDC.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! seccomp(2): strict mode and classic-BPF syscall filters
 //! (`kernel/seccomp.c`).
 //!

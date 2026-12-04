@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Physical and virtual address newtypes.
 //!
 //! Keeping these distinct at the type level is load-bearing: a raw `usize`

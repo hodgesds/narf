@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for the APU SMU telemetry owner (#1698).
 //!
 //! Spec-fixture discipline: the fake DMA buffer stands in for the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native TMDS transmitter disable after frontend and timing-clock retirement.
 //! Park only PHY-fed frontend symclk routes (dccg401_disable_symclk_se), then
 //! issue dcn10_link_encoder_disable_output's DMUB command and observe hardware.

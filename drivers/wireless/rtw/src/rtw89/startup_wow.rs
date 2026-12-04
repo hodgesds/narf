@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B WoW firmware swap on the one retained Startup, Linux 7.3-rc4
 //! `wow.c::rtw89_wow_swap_fw`. The WoW image is selected from the file the
 //! running normal image came from, through the same trusted registry

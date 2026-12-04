@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<unistd.h>` — `getopt` argv parser.
 //!
 //! POSIX `getopt(argc, argv, optstring)` walks argv looking for

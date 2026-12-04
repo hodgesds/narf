@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed driver-parameter surface.
 //!
 //! NARF's answer to Linux's sysfs: a cap-gated **typed** read/write

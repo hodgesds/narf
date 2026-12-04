@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 2.1 / 3.1.4 / 3.1.5 / 3.2.0 / 3.2.1 / 3.5.0 DMUB command transport. ABI
 //! checked against Linux display/dmub/inc/dmub_cmd.h and
 //! dmub_dcn20.c/dmub_dcn21.c/dmub_dcn31.c/dmub_dcn314.c/dmub_dcn32.c/dmub_dcn35.c.

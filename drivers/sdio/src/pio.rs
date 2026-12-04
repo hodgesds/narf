@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Owned SDHCI command/PIO execution. Linux reference: sdhci.c
 //! sdhci_send_command, sdhci_transfer_pio and the block PIO helpers.
 //! PIO keeps PCI bus mastering disabled and has no borrowed DMA lifetime.

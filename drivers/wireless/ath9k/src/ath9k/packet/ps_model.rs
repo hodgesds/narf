@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Device-side RTC/clock behavior over actual register state. Uses the same
 //! source power transition implementation as Native; never returns a fake
 //! sleep/wake receipt to the driver.

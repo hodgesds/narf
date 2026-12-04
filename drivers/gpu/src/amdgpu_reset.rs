@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD GPU reset paths: TDR (Timeout Detection and Recovery), soft
 //! reset (per-engine), and full reset (BACO — Bus Active Compute Off).
 //!

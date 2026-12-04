@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Volatile-write-cache flush and clean controller shutdown — the register
 //! protocol of Linux `nvme_disable_ctrl(ctrl, shutdown = true)` /
 //! `nvme_wait_ready` and the quiesce order of `nvme_shutdown` →

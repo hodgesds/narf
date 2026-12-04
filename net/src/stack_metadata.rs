@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual grants contain the metadata mutation, not only a prior name check.
 use super::*;
 use crate::iface::admin::{self, Binding, Change, Effects};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD GPU bridge — wires DP Alt Mode → AMD display engine.
 //!
 //! Implements [`DpAltModeGpuBridge`] for the AMD GPU driver, registered

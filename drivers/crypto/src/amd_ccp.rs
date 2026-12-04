@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD CCP (Crypto Co-Processor) v5 driver.
 //!
 //! The CCP is a hardware crypto engine embedded in AMD SoCs alongside the

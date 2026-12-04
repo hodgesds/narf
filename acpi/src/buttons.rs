@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI fixed-feature buttons — power + sleep.
 //!
 //! ACPI 6.5 §4.8: the platform exposes two fixed-feature buttons

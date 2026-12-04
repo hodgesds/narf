@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host-to-host XDomain: the USB4 connection-manager-to-connection-
 //! manager protocol, the XDomain property directory, and the
 //! ThunderboltIP networking service bound on top of it.

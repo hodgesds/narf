@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The credential-management surface the suspend service (lane
 //! P1) consumes. This crate owns the token conversation; P1 owns
 //! key custody — the seam is exactly these functions:

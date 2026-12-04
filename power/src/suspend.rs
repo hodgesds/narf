@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Suspend-to-RAM / resume — Stage-4 structural shape.
 //!
 //! # PCIe device save/restore

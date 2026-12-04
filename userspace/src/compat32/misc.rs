@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! i386 entry points whose compat structure, 32-bit time or split 64-bit
 //! argument differs from the native call (`syscall_32.tbl`'s
 //! `compat_sys_*` and `sys_ia32_*` columns), served by the native handler

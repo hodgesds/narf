@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree platform devices.
 //!
 //! Linux binds Qualcomm SoC blocks (the WCSS remoteproc, the ath11k

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The orphan file and the orphan list (`fs/ext4/orphan.c`): an inode whose
 //! last link went while it was still open is recorded on disk, in the same
 //! journal transaction as the unlink, so a crash before its release is

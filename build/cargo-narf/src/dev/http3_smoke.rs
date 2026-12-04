@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Deterministic HTTP/3 acceptance for a live QEMU distro guest.
 //!
 //! The fixture deliberately implements only the server half needed for this

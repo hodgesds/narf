@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852A channel DPK: rtw8852a_rfk.c `rtw8852a_dpk` for the non-DBCC
 //! PHY_0 (`_kpath` = RF_AB), both paths, on one typed [`Profile`].
 //!

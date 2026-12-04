@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded socket-message scratch storage. Small native iovec/control arrays
 //! and payloads stay on the syscall stack; larger messages retain a fallible
 //! heap fallback. Every byte exposed to a copy or protocol handler is initialized.

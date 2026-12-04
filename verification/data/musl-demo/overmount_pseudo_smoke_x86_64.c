@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Mounting a pseudo filesystem onto an occupied mountpoint stacks a new mount.
 //
 // Linux attaches every mount(2) of a new filesystem on top of whatever is

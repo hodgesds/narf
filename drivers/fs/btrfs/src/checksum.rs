@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! btrfs block checksums and the CRC32C directory-name hash.
 //!
 //! Metadata and data blocks use the checksum selected by the superblock:

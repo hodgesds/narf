@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UDF Descriptor structures — Descriptor Tag, Anchor Volume
 //! Descriptor Pointer, Volume Descriptor Sequence members,
 //! Logical Volume / Partition / File Set Descriptors.

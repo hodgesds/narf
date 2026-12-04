@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cgroup-v2 `io` controller seam (feature `cgroup`).
 //!
 //! Exposes a single fn-pointer hook the cgroupfs `io` controller

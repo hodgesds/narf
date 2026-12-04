@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The MSS (MACsec security) block access layer — a port of Linux
 //! 7.4-rc5 `atlantic/macsec/macsec_api.c` + `macsec_api.h`.
 //!

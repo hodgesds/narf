@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FAT Filesystem Driver for NARF.
 //!
 //! Clean-room implementation. No GPL Linux `fs/fat/*` or LGPL FatFs

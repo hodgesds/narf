@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes for the linear acquire/release kfunc surface.
 //!
 //! Separate from [`crate::tests`] because what these pin is one property: that

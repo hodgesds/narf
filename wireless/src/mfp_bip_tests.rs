@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BIP-GMAC-128/256 against IEEE 802.11ac D7.0 M.9.1 (broadcast
 //! Deauthentication, hostap `wlantest/test_vectors.c`); BIP-CMAC-128
 //! against the existing CMAC MFP path; replay, forgery and key checks.

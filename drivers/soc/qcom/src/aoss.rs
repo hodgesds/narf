@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AOSS QMP: the message channel to the always-on subsystem.
 //!
 //! Linux counterpart: `drivers/soc/qcom/qcom_aoss.c` (`qmp_open`,

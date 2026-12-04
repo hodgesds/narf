@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 / Navi32 (DCN 3.2.0) and Navi33 (DCN 3.2.1) modeset owner.
 //!
 //! The owner resolves the DCN profile from discovery, refuses anything

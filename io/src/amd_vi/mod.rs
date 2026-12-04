@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD-Vi (AMD I/O Virtualization Technology) silicon backend for
 //! [`crate::iommu::IommuHw`].
 //!

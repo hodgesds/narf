@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Firmware/board ownership and boot preparation, based on Linux
 //! ath10k/core.c. BMI_DONE remains the runtime HIF owner's responsibility.
 

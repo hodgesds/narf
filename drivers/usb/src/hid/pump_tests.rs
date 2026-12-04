@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The HID input pumps run each binding with the per-controller
 //! registry unlocked. Its lock is IRQ-safe: holding it across a
 //! binding's pump kept interrupts off on CPU0 for the whole event-ring

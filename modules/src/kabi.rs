@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The kernel ABI a loadable module may call.
 //!
 //! Until this file existed, KSYMTAB was empty — there was not one

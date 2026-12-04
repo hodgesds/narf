@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! POSIX-shaped fd-control helpers — `dup` / `dup2` / `fcntl` /
 //! `pipe` / `stat` / `fstat`.
 //!

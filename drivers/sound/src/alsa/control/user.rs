@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Userspace-owned controls. OPERATIONS serializes changes; the separate data
 //! mutex is never held over backend I/O. Copies use the calling process context.
 use super::*;

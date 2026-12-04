@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDCP over DP MST, behind `narf.intel.hdcp=1`: the stream side of
 //! `intel_dp_mst_hdcp_shim` (`intel_dp_mst_toggle_hdcp_stream_select`,
 //! `intel_dp_mst_hdcp_stream_encryption`,

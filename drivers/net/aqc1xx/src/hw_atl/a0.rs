@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Atlantic A0 hardware ops — Linux `hw_atl/hw_atl_a0.c`
 //! (`hw_atl_ops_a0`, D-series revision 1).
 //!

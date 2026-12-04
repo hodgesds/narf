@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `struct xdp_buff` / `struct xdp_frame` as a native-XDP driver builds them
 //! (Linux `include/net/xdp.h`, the multi-buffer helpers of
 //! `net/core/filter.c`).

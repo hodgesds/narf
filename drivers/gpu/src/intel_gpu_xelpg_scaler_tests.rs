@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 panel-fitter window, scaler admission, PS_* image and
 //! nearest-neighbour coefficients, worked by hand from Linux b90c984d
 //! intel_pfit.c / skl_scaler.c / drm_rect.c.

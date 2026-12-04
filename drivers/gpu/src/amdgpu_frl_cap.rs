@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux's HDMI FRL capacity check (dml/dml1_frl_cap_chk.c), as
 //! hpo_enc3_validate_hdmi_frl_output feeds it: whether `lanes` FRL lanes at
 //! a nominal rate carry a timing with its audio, uncompressed

@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2013 Realtek Corporation.
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
 //! Separately signed EE TXAGC thermal continuation. No board samples supplied.
 //! Linux rtl8188ee/dm.c uses TXAGC, not the alternative BBSWING method.
 use super::{

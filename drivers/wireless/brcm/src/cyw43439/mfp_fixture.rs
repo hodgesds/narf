@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Independent native WPA2 RSN snapshots; never cryptographic PMF evidence.
 use alloc::{vec, vec::Vec};
 

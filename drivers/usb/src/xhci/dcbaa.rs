@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device Context Base Address Array (xHCI 1.2 §6.1).
 //!
 //! The DCBAA is a 256-entry array of 64-bit physical pointers. Entry

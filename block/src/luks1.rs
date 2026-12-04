@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read-only LUKS1 metadata parsing and passphrase-based keyslot unlock.
 //!
 //! This module deliberately does not format volumes or edit keyslots. Its

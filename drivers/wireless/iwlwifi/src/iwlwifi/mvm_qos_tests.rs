@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Tag5 `QOS_TIDS` program: per-TID DQA queues for all four access
 //! categories, 802.1D classification and receipt-fenced retirement.
 use super::super::super::mvm_boot::feature_bits;

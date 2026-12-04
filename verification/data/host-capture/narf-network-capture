@@ -1,4 +1,8 @@
 #!/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Read-only native network evidence, independent of the graphical capture.
 # --once is also useful for collecting a Linux baseline before rebooting.
 umask 077

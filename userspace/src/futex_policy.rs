@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime selection of ordinary futex wake ordering.
 //!
 //! Policies rank eligible registrations; the futex core owns matching,

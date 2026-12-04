@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Directory Entry structures.
 //!
 //! Based on Microsoft FAT Gen1 Specification (v1.03), pages 23-33.

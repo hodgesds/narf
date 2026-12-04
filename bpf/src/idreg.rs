@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The kernel-wide id registries — what `BPF_*_GET_NEXT_ID` walks and what
 //! `BPF_*_GET_FD_BY_ID` resolves.
 //!

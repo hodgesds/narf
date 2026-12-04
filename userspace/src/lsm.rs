@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Batch 25 — generic LSM self-attribute syscalls (Linux 6.8):
 //! `lsm_list_modules` / `lsm_get_self_attr` / `lsm_set_self_attr`.
 //!

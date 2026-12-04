@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! JEDEC JC-42.4 (jc42) DIMM thermal sensor driver.
 //!
 //! JC42.4-compliant temperature sensors sit on the SPD/SMBus of DDR3/DDR4

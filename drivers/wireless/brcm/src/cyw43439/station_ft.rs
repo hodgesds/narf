@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Fast BSS Transition (802.11r) with the firmware supplicant.
 //!
 //! Linux brcmfmac `cfg80211.c::brcmf_set_key_mgmt` maps the supplicant's

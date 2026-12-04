@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real Collector/descriptor conversations; literal Xe2 masked register and
 //!64-byte record vectors from Linux b90c984d xe_eu_stall.c and register ABI.
 use super::*;

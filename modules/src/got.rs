@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 GOT slots for `R_X86_64_GOTPCREL` and its relaxable forms.
 //!
 //! The kernel target builds with `-Z plt=no`, so LLVM reaches a symbol it

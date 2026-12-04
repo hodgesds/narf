@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Tier-1.5 freelist allocator over `mmap`.
 //!
 //! Replaces the prior bump-on-`brk` cursor: `free` now actually

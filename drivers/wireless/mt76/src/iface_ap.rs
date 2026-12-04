@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Concrete AP control publication. The shared request grant, native BSS
 //! receipt and completed net-interface identity are independent owners.
 use super::*;

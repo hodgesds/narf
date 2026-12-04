@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCIe AER + DPC integration for AMD GPUs.
 //!
 //! Each bound AMD GPU registers an `ErrorCallback` with the narf-bus

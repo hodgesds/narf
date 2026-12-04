@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPA3 SAE-PK (Public Key) — the station-side verification framing.
 //!
 //! SAE-PK layers a public-key authentication onto the SAE (Dragonfly)

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT page-cache coherence matrix (#742): the read-only column.
 //!
 //! exFAT content is immutable within a mount today — `write` and

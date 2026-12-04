@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Original-source AP frontend. Dynamic socket/interface work stays outside
 //! Radio; the native transition sees only fixed guards and original policy.
 use super::*;

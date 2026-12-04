@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Broxton / Gemini Lake display power for one port.
 //!
 //! MIT Linux v6.12 `display/intel_display_power_map.c` (`bxt_power_wells`,

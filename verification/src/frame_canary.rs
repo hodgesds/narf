@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMP allocator canary churn: every live CPU allocates frames (order 0, 1
 //! and 3) and 32 KiB heap buffers (the size of a kernel stack), fills each
 //! with a pattern derived from the word's own address, and checks the pattern

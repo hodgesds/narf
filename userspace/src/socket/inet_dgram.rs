@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AF_INET `SOCK_DGRAM` (UDP) for userspace sockets.
 //!
 //! Every errno below is traced to the Linux implementation, cited by file

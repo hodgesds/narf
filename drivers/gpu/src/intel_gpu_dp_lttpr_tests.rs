@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for the per-hop 8b/10b LTTPR training against a scripted
 //! link of LTTPRs and a DPRX. Every expected access and train-set byte is
 //! derived from Linux 7.4 `intel_dp_link_training.c`

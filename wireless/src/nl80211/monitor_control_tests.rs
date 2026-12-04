@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Literal monitor nl80211 admission through the real generic-netlink router.
 use super::*;
 use crate::{monitor::Channel, WirelessError, WirelessNetIface};

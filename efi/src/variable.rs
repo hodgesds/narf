@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UEFI variable storage codecs — UEFI 2.10 §8.2 + §32.
 //!
 //! Variable Attributes, well-known GUIDs (Global, Image Security

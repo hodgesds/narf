@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 // Frozen reference data; source provenance is recorded in this file and rtw88/REFERENCE_FIXTURES.md.
 // Actual Linux mac.c firmware callbacks; reserved-page PCI DMA is a separate backend.
 const LINUX_FW: &[(u8, u8, u16, u32)] = &[

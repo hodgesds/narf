@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Uninterruptible kernel waits — Linux's `TASK_UNINTERRUPTIBLE` for async
 //! kernel code, so the hung-task detector (`kernel/hung_task.c`
 //! `check_hung_uninterruptible_tasks`) can see a kernel task, not only a

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Module build: no monitor receive owner can be captured.
 //!
 //! Built in, `monitor_scope.rs` binds a monitor capture to the native source,

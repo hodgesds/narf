@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime used by the wired drivers' shared hardware code. Module DMA
 //! carries separate CPU and bus addresses; neither may stand in for the other.
 

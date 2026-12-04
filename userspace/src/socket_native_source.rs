@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact actual generic socket source; never keep SocketFile alive for an AP.
 use super::*;
 impl GenericReplyEndpoint {

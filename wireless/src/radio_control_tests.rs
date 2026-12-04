@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real delegated grants and registry generations for native radio control.
 //! Native started-wdev/CNM/RF receipts are separate driver preconditions.
 use super::super::{RadioControlAuthority, RadioInterfaceIdentity};

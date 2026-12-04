@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA4 VCN5 unified queue with static bootstrap and proved DPG restore.
 //! PSP owns the image in TMR. This owner retains stack/context/shared/ring
 //! memory across cancellation and failure; a successful stop proves retirement.

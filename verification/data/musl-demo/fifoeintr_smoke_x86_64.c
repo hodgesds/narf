@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A blocking FIFO open must be interruptible by a signal. fifo(7): an
 // O_RDONLY open with no writer sleeps in wait_for_partner, which Linux
 // makes interruptible — a caught signal aborts the open with -EINTR

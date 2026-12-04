@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::drm::ioctl::{dispatch, mode_to_wire, DrmIoctlResult};
 use crate::drm::render_node::DrmFileCtx;

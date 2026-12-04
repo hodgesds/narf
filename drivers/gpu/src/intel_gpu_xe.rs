@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Xe per-open VM/queue ABI over the owned GuC RCS0/BCS0 backend.
 //! MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad: xe_vm.c,
 //! xe_exec_queue.c, xe_exec.c, xe_sync.c and xe_wait_user_fence.c.

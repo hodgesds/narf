@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The loader's writable-Btrfs cache sequence, through mmap/close/munmap and
 //! the actual file-demand fault hook. No host disk is attached to this test.
 

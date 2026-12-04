@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k station-mode mac layer: what Linux `ath11k/mac.c` + `reg.c`
 //! do for a WCN6855 station, driven the way mac80211 / cfg80211 drive
 //! them (NARF has neither).

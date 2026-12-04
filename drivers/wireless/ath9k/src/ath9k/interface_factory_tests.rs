@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Native factory field order composition. Every generation runs actual
 //! reset/EEPROM/PHY/calibration before its Packet/Radio/Device and DHCP.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU temperature provider for the power service (#1186, #914 remainder).
 //!
 //! `LaptopStateSnapshot.gpu_temp_mc` ("GPU package temperature, per SMU")

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Genuine station/unassociated NLO handoffs and current RF-policy refusal.
 use super::*;
 use narf_wireless::{NetDetectConfig, NetDetectMatch, NetDetectScanPlan, ScanRandomMac};

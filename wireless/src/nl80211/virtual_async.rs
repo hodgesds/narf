@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact source-bound control-only NEW/DEL with terminal publication leases.
 use super::*;
 use crate::ap_control::{RadioControlAuthority, RadioControlRetirement};

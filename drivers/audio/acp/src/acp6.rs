@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Compatibility surface for the retired generic ACP scaffold.
 //!
 //! Physical devices are registered through `acp63`, using Linux's

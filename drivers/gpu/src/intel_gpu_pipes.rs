@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pipe / transcoder / plane register codec — clean-room.
 //!
 //! Reference: **Tiger Lake PRM Vol. 14 §"Display Engine"** —

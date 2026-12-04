@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NHI high-speed DMA data rings for the ThunderboltIP netdev:
 //! one frame-mode TX/RX ring pair per bound peer, implementing
 //! the [`super::tbnet::DataLink`] seam over the same BAR as

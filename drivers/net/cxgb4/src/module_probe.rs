@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for cxgb4.
 //!
 //! Refusal-only (issue #799): cxgb4 is explicitly not implemented —

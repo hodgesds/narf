@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native legacy SST black video: optc401_enable/disable_crtc and
 //! enc401_stream_encoder_dp_unblank / enc1_stream_encoder_dp_blank.
 use super::*;

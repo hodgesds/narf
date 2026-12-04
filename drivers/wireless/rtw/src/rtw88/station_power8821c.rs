@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! C21 full awake legacy station qualification, distinct from parked N21P.
 //! No asset or physical power/response measurement is supplied by this driver.
 use super::{calibration8821c::Error as QError, firmware_transport::Error, operating8821c};

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (AX200/AX201, API77 mvm) `set_hw_timestamp`
 //! (`iwl_mvm_set_hw_timestamp`; time_sync.rs, mvm_time_sync.rs): the
 //! configuration as an owner operation, its resend by maintenance after a

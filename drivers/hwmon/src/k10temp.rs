@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD Zen CPU temperatures via the root complex's SMN mailbox.
 //!
 //! Reference: Linux `drivers/hwmon/k10temp.c`, `arch/x86/kernel/amd_node.c`

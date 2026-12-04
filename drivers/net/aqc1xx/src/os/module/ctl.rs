@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module's control plane over the KABI op channels
 //! (`modules/src/kabi_ctl.rs`): ethtool, the `ETHTOOL_GDRVINFO` facts and
 //! hwmon, plus `narf_drivers_hwmon` for `aq_drvinfo.c`.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Production WC/GGTT transport conversations using the native display model.
 use super::*;
 use crate::intel_gpu_kms::{tests::MockPlatform, Platform};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 (GC 10.3.2) kernel queues: shared register layout, BAR2 doorbells,
 //! VRAM-backed ring storage, and the GFX ring owner. GC 10.3.2 runs without
 //! MES: the gfx ring is programmed directly (`gfx_v10_0_cp_gfx_resume`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDCP debugfs fixtures (`drivers/gpu/intel_hdcp`). The names and texts
 //! are laid out from Linux 7.4-rc4: `drm_connector_enum_list` and
 //! `drm_connector_init` ("%s-%d", from 1), `intel_hdcp_sink_capability_show`

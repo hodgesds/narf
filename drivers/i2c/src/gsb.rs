@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GenericSerialBus OpRegion dispatcher (audit #5 real impl).
 //!
 //! AML's `OperationRegion(GSB, GenericSerialBus, 0, ...)` field

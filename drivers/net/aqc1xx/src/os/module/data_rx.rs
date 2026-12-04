@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module build's registry adapter: `narf_net::registry()` and the
 //! ring consumers' copies, over `narf_netif_publish_rings` and the queue /
 //! ring exports (kernel side `modules/src/kabi_data_rx.rs`).

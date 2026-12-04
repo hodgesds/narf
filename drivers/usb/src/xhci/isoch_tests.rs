@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the pure pieces of the isochronous path (#886):
 //! the Isoch TRB encoding and the DCI→endpoint-index validation.
 //! The MMIO/doorbell sequences and the cache maintenance itself

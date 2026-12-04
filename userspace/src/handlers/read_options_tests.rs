@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual syscall dispatch of per-invocation read status. Linux read(2),
 //! readv(2), pread64/preadv and dup/F_SETFL share an open file description;
 //! stream threshold policy must never be copied into a numeric fd or FileOps.

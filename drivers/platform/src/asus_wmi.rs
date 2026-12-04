@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! ASUS WMI platform driver (asus-wmi + asus-nb-wmi).
 //!
 //! Covers ASUS ROG, ZenBook, VivoBook, TUF, and ExpertBook families.

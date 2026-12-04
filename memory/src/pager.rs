@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-C of the pluggable-policy pass: the `Pager` policy seam.
 //!
 //! NARF has historically had no swap path. The only way a page leaves

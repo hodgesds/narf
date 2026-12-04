@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! The control-only P2P_DEVICE vdev (`WMI_VDEV_TYPE_STA`, subtype P2P_DEV).
 //!
 //! Linux 7.3-rc4 `mac.c::ath10k_add_interface` for

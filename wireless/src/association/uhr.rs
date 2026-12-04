@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UHR (IEEE P802.11bn, draft D1.3) Capabilities/Operation facts and
 //! admission on top of EHT.
 //!

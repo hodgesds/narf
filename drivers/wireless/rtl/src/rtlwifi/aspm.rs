@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Source-matched RTL8188EE internal ASPM preparation. PCIe policy and
 //! Link Control remain owned by the exact native PCI function adapter.
 use super::firmware_transport::{Error, Io};

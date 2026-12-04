@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Filesystems that require the calling task's namespace or descriptor table.
 use super::*;
 use narf_filesystem::{FileSystemType, FsError, FsInstance, MountRequest};

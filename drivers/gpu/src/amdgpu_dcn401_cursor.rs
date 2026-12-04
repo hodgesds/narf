@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 hardware cursor on a live scanout, on every pipe of the
 //! stream whose plane it overlaps. Linux: amdgpu_dm_plane_get_cursor_position
 //! (the CRTC position and hotspot DC gets), program_cursor_attributes and

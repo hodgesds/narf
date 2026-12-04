@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! +HTC QoS DATA receive: the HT Control field after QoS Control is skipped
 //! and the Order bit is masked from the CCMP AAD (mac80211 `ccmp_gcmp_aad`).
 use super::*;

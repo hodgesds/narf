@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Queued I/O submission: the blk-mq + `nvme-pci` model.
 //!
 //! One [`IoQueue`] per NVMe I/O SQ/CQ pair. Each has its own command-id

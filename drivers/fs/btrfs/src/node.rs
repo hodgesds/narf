@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VFS nodes: `BtrfsNode` implements both `FileOps` and `DirOps` (a btrfs inode
 //! is one or the other by mode), and `BtrfsVolume` implements `FsInstance`.
 //!

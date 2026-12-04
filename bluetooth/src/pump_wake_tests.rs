@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The HCI pump task is event-driven (`bluetooth/pump`): an idle step parks
 //! the task until the transport reports a completion, an API call touches
 //! the slot, or a stop arrives — never a timer, never a spin (Linux btusb:

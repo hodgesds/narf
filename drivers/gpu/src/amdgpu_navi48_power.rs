@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 runtime power monitor. A task refreshes PMFW telemetry through the
 //! retained SMU owner (Linux caches the same metrics table for sysfs reads),
 //! reports throttling, lost protection and software-CTF temperatures, and

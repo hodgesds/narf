@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Michael MIC for TKIP data frames.
 //!
 //! The construction is deliberately kept separate from TKIP's RC4 key

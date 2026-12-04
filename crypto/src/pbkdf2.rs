@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PBKDF2 (RFC 8018 §5.2) with HMAC-SHA-1, HMAC-SHA-256 and HMAC-SHA-512.
 //!
 //! ```text

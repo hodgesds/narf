@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B MAC_0/PHY_0 channel MAC and BB programming from the shared B
 //! [`operating_channel::Profile`] (rtw8851b.c has the B SCO tables, SCO
 //! mapping and 2.4/5GHz 20/40/80MHz support): `rtw8851b_set_channel_mac`,

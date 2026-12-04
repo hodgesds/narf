@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Orchestrated native Navi48 modeset on legacy DP SST and TMDS HDMI
 //! connectors: one display (the first answering DisplayPort sink, else the
 //! first HDMI sink), or every lightable sink as one configuration of up to

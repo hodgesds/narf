@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! RAM register/record fixtures. Verified signer markers test the format
 //! and real capability invocations; they are not measured board records.
 use super::*;

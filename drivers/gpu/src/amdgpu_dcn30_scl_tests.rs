@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `resource_build_scaling_params` on DCN3.0 against values worked by hand
 //! from Linux's formulas (`calculate_recout`, `calculate_scaling_ratios`,
 //! `dpp3_get_optimal_number_of_taps`, `calculate_init_and_vp`).

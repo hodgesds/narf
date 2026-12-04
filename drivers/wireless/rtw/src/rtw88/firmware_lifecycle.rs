@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Retain the exact native firmware owner before its first device publication.
 use super::firmware_transport::{Error, Info, Io, Owner};
 #[cfg(feature = "module")]

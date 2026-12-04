@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Power-service composition — wires this crate's real event sources
 //! and state providers into `narf_power::service`, and installs the
 //! action executor that owns the suspend authority.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Prepared off-channel Null frames, not an Ethernet or key API.
 //! mac80211/mlme.c::ieee80211_send_nullfunc sets DONT_ENCRYPT and requests
 //! TX status only with REPORTS_TX_ACK_STATUS, which RTL8xxxu does not set.

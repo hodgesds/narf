@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 use super::ppe::parse_assoc_ppe;
 use narf_kernel_test::{kernel_test_in, TestResult};
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic IRQ-vector dispatch + waker bridge.
 //!
 //! Stage-3 / Stage-4 driver-readiness piece: every IRQ that lands in

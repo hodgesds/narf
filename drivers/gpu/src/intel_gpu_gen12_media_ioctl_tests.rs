@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real Xe ioctl -> private VM/reservation -> main GuC media engine lifecycles.
 use super::*;
 use crate::intel_gpu_engine::Engine;

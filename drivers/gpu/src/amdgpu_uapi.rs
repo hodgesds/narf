@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.
+// Copyright 2000 VA Linux Systems, Inc., Fremont, California.
+// Copyright 2002 Tungsten Graphics, Inc., Cedar Park, Texas.
+// Copyright 2014 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - include/uapi/drm/amdgpu_drm.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMDGPU DRM UAPI - mechanical translation from Linux kernel 7.3.0-rc4
 //! This file is a mechanical mirror of include/uapi/drm/amdgpu_drm.h
 //! DO NOT hand-edit; regenerate from the C header instead

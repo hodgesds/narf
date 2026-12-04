@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI peer-to-peer DMA distance: whether a client function can master DMA
 //! straight into a provider function's BAR, and through which path.
 //!

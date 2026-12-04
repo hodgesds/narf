@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! virtio-gpu command builders / decoders. Pure-data — no MMIO,
 //! no DMA. Wire format from VirtIO 1.2 §5.7.6 (control commands).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>

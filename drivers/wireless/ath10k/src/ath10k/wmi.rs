@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! WMI (Wireless Management Interface) — ath10k's firmware command set.
 //!
 //! After HTC connects the `WMI_CONTROL` service, the host talks to

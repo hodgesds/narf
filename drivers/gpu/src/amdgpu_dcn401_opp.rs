@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native OPP/FMT/DPG preparation under the DCN401 timing owner's lifetime.
 //! Linux uses dcn10_opp.c/dcn20_opp.c with native DCN4 register banks.
 use super::*;

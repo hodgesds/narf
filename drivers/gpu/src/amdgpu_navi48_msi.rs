@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One retained, checked PCI MSI route for native Navi48 IH7. The PCI MSI
 //! layout follows bus::msi; NBIO controls follow nbio_v7_7/nbif_v6_3_1.c.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as ip, amdgpu_ih7 as ih, amdgpu_psp_ring::bank};

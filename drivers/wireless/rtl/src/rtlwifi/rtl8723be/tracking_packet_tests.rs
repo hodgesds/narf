@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Native BE thermal cases: real Prepared/Port/Memory, source BB/LSSI/IQK and
 //! current capability closures. Initial radio/peer metadata deliberately bypass
 //! over-air MLME and physical boot qualification; constant NBTH curves are

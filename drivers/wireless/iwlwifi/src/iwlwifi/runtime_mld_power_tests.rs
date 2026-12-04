@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual platform-granted AML -> decoded BIOS -> TFH/RFH power receipts.
 //! All MMIO/config/firmware endpoints are owned RAM, never physical RF proof.
 use super::super::super::mld_power::{InputStatus, Inputs};

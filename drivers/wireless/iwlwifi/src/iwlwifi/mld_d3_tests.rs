@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Authored Gen3 D3 command/notification layouts (`fw/api/d3.h`,
 //! `fw/api/datapath.h`) against the versions the installed AX210 API89,
 //! Bz c103 and Sc c107 images advertise. No vendor image or device.

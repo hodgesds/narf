@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Authored active scan requests over the actual retained HTC/WMI/HTT owner.
 //! Expected packets use reviewed Rust wire vectors and explicit field values.
 use super::*;

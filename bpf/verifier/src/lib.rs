@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf-verifier` — BPF static verification
 //!
 //! Proves a BPF program memory-safe before it is allowed to run. Pure logic:

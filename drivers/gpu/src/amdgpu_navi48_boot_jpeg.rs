@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! JPEG's boot/recovery proof cycle under the retained shared-media owner.
 use super::*;
 use crate::amdgpu_jpeg_navi48 as jpeg;

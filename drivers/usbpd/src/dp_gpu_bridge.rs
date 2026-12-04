@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort Alt Mode → GPU bridge — Stage-1 plumbing.
 //!
 //! When DP Alt Mode reaches the Configure / Active state on a USB-C

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — inode identity `(st_dev, st_ino)`.
 //!
 //! On Linux every file has an inode on some superblock, and the pair names

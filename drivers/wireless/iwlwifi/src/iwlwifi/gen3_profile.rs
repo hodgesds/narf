@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API89 MVM/MLD-style station facts, separate from descriptor geometry.
 //! Used only after exact native PCI/MAC/RF and executable admission.
 //! Linux cfg/ax210.c, pcie/drv.c, iwl-drv.c and mvm/{mld-mac,link,mld-sta}.c.

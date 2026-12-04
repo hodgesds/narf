@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC 10.3.2 register offsets used by the Navi22 kernel queues. Linux
 //! gfx_v10_0.c includes gc_10_1_0_offset.h plus its local `_Sienna_Cichlid`
 //! overrides; sdma_v5_2.c includes gc_10_3_0_offset.h. Every value below was

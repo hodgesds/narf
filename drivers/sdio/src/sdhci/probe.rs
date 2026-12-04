@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
+// Linux sources for portions of this file:
+// - drivers/mmc/host/sdhci-pci-core.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! PCI probe for SDHCI controllers: class 0x080500, BAR0 MMIO map.
 //!
 //! Reference:

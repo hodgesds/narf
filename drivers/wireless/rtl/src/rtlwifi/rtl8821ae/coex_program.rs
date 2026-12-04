@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Optional, separately signed RTL8821A complete coexistence program.
 //! N21C is a measured worst-case conducted peak over every admitted rate,
 //! complete source algorithm state and transition at one exact programmed

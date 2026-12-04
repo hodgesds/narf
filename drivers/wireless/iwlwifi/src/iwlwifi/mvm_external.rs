@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! External-supplicant RSNA of the API77 station owner (AX200/AX201):
 //! mvm/mac80211.c `__iwl_mvm_mac_set_key` → mvm/sta.c
 //! `iwl_mvm_send_sta_key` (ADD_STA_KEY, the same 76-octet v2/v3 command the

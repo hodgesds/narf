@@ -1,5 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2014 Realtek Corporation.
+// Linux source references (see LICENSES.md):
+// - drivers/net/wireless/realtek/rtlwifi/rtl8192ee/table.c
 // Reviewed Rust hardware table data generated mechanically from Linux
 // drivers/net/wireless/realtek/rtlwifi/rtl8192ee/table.c (all arrays).
 // source sha256: d3bc9536614b71b471b440e0f770e2651f906f224d2f1f0b70488e3e4807937e

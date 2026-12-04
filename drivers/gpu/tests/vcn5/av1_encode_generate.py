@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Reproduce original AV1 encoder/parser fixtures with pinned libaom3.13.1.
 Use an unchanged generic-CPU aomenc build. The native encoder model does not
 implement AV1; independently decoded bytes are only fixture/oracle evidence.

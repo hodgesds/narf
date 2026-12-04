@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! systemd-udevd manager↔worker protocol conformance.
 //!
 //! udev's manager and its workers speak a four-layer protocol, and every

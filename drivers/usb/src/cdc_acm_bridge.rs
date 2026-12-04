@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! devfs bridge for CDC-ACM ports (#753): publishes one
 //! `/dev/ttyACM<N>` character device per bound ACM function,
 //! mirroring the vendor-USB-serial bridge's node behaviour with

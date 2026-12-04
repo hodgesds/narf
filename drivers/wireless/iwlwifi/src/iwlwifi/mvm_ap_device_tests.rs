@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original API77 netdev AP conversations. The device side consumes only
 //! posted TFH bytes/RFH buffers; it never reads Session or key/port booleans.
 use super::*;

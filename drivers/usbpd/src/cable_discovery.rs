@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SOP' / SOP'' cable discovery — drives the decode-only `sop_prime`
 //! codec from a live TCPM port and exposes the resulting cable
 //! identity to policy and connection-manager layers (#1215).

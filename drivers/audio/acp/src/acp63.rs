@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix ACP 6.3 PDM capture, native (no DSP firmware).
 //! References: Linux sound/soc/amd/ps/{pci-ps,ps-common,ps-pdm-dma}.c
 //! and include/sound/acp63_chip_offset_byte.h. SoundWire-only configurations

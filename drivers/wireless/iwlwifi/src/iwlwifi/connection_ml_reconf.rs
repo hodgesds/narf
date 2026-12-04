@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! AP-initiated Multi-Link reconfiguration for the native MLD station
 //! owned by [`Connection`] (sc_ml_reconf.rs): mlme.c
 //! `ieee80211_ml_reconfiguration` reads each beacon's Reconfiguration

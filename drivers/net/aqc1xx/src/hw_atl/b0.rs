@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Atlantic B0/B1 hardware ops — Linux `hw_atl/hw_atl_b0.c`
 //! (`hw_atl_ops_b0`; `hw_atl_ops_b1` is a `#define` alias in
 //! `hw_atl_b0.h`). `hw_atl2` reuses the ring, IRQ, offload and RSS-hash

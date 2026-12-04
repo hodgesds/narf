@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UDP generic segmentation offload (`UDP_SEGMENT`, Linux 4.18+): one
 //! `sendmsg` hands the stack a payload of several `gso_size`-byte datagrams
 //! and the stack emits them as separate UDP datagrams, the last one possibly

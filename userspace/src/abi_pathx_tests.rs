@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — path/fs *at + utimes group.
 //!
 //! The path/fs syscalls the first pass skipped: the `*at` directory-fd

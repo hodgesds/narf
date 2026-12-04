@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The numeric abstract domain: one reduced product, one `normalize()`.
 //!
 //! Linux tracks **six** overlapping views of every scalar — a tnum, a signed

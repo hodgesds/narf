@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek codec fixup data — per-chip init coef tables and
 //! per-laptop pin-override quirks.
 //!

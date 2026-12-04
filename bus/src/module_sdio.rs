@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SDIO function-driver registration for loadable modules.
 //!
 //! `bus` sits below the SDIO stack, so it cannot reach the SDIO function-driver

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! CONNAC3 EHT (802.11be) station profile and native records (MT7925 only).
 //!
 //! Local capability: Linux mt7925/main.c `mt7925_init_eht_caps` (station

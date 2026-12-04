@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exec pathname failures in the installed-root view used by distro boots.
 #![cfg(feature = "kernel-test")]
 

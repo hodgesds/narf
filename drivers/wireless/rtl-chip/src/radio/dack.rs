@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One-shot fresh RTL8822C ADC/DAC DC calibration, Linux rtw8822c.c, generic
 //! over [`RegIo`]. No cached vector restore/recovery is claimed. Failed
 //! sampling, hardware writes or convergence are terminal rather than Linux's

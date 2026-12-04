@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Focused distro integration gate: prove that real systemd-udevd persists the
 # primary DRM device's seat tag and that real logind consumes it. Plasma is an
 # acceptance test downstream of this contract, not the diagnostic mechanism.

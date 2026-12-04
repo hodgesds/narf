@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display audio for the laptop DCN path (DCN 2.0 / DCN 3.1.4):
 //! the DTO / AFMT / ACR / Azalia programming that turns a modeset on
 //! an external HDMI/DP connector into a live audio endpoint.

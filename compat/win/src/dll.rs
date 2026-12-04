@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! DLL loading — design surface only.
 //!
 //! M0 ships built-in thunk sets (`thunks::kernel32`) that the loader

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Keep a PM operation alive when its caller cancels. Normal callers poll
 //! inline, including boot-time sync/async bridges; only cancellation hands
 //! the unfinished operation to the executor for rollback/completion.

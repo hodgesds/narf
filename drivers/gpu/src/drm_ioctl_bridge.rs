@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Bridge between the generic `FileOps::ioctl` syscall path and the
 //! DRM-specific dispatcher in [`crate::drm::ioctl`].
 //!

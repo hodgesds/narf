@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FUSE protocol — opcode + structure shapes for Stage-4 virtiofs.
 //!
 //! Spec: `filesystem/specification/spec.md` (Stage-4 virtiofs).

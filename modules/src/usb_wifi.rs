@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the USB Wi-Fi module exports (`kabi.rs`,
 //! "USB Wi-Fi modules"): the per-device heartbeat a USB function's module
 //! drives its executor from, its station interface, and the

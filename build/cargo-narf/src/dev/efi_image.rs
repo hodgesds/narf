@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native, self-contained EFI images. Existing Limine image commands retain
 //! their established layout while this path gains hardware acceptance.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retire one firmware HDMI stream before native APU modesetting.
 //!
 //! This is deliberately narrower than the global DCN30 GOP reset: only a

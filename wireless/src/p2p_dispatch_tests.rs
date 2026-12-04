@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual generic-netlink permission/namespace/WDEV resolution and deferred
 //! callback boundaries. Native BSS/CNM receipts have separate MT76 tests.
 use super::*;

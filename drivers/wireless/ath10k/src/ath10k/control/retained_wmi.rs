@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Cooperative WMI for an outer retained scan owner. Credits/sequence live in
 //! Session, and CE3 occupancy/bounce DMA live in HIF. Dropping a public waiter
 //! cannot discard either receipt or reopen/reuse an outstanding source slot.

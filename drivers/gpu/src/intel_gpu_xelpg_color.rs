@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display 14+ external output colour (`narf.intel.hdmi14_ext=1`): deep
 //! colour (10 and 12 bpc) on the HDMI and DP routes, and the YCbCr 4:4:4
 //! pipe output Linux selects for a DP protocol converter.

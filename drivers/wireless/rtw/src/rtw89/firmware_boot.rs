@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained AX WCPU reset/download progression, Linux fw.c/mac.c.
 //! Requires completed, exclusive PCIe/BDRAM/DLE/HFC+CH12 preparation. This
 //! private prerequisite neither enables ordinary packet DMA nor admits a NIC.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real GuCGt timeout -> privileged immutable execution capture -> full reset.
 // Retained LRC/ring snapshots follow pinned MIT Linux b90c984d
 // xe_devcoredump.c and xe_guc_submit.c; NARF's fixed file format is native.

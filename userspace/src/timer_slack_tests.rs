@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `select_estimate_accuracy` against fs/select.c, case by case, and the
 //! per-park slack choice a poll/select/epoll timeout makes.
 

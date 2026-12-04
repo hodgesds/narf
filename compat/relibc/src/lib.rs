@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! relibc compatibility shim.
 //!
 //! Redox's relibc is the Rust-implemented POSIX libc most Rust

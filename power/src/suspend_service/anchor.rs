@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The key-custody anchor abstraction (power-suspend design §3.2).
 //!
 //! The suspend service depends only on this trait. Anchor

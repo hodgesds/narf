@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-ipc — Narf-Ring: SPSC shared-memory rings.
 //!
 //! Spec: `ipc/specification/spec.md`. Stage-3 Wave 1 subset: a single

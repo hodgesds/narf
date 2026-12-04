@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-model tests for the DCN3.0 audio owner. Literal offsets are the
 //! `dcn_3_0_0_offset.h` ids for the instance under test.
 use super::*;

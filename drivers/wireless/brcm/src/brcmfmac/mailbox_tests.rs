@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! PCIe mailbox interrupt and mailbox-data smokes over the msgbuf model.
 use super::*;
 use crate::brcmfmac::irq::{fallback_ms, Signal};

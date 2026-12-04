@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Standalone Media GT (GT1) telemetry and sysfs attributes.
 //!
 //! Exposes GT1 telemetry for Meteor Lake and Arrow Lake under:

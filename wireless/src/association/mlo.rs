@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Non-AP MLD identity and Basic Multi-Link negotiation (one associated link,
 //! optionally with affiliated per-STA profiles for further links).
 //! Layout: pinned Linux7.2 ieee80211-eht.h (MLE size/common/profile checks),

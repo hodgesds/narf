@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ICM (host context memory) support: the virtual↔physical mapping
 //! (VPM) mailbox shared by `MAP_FA` / `MAP_ICM_AUX` / `MAP_ICM`, the
 //! `INIT_HCA` input mailbox encoder, and a sequential ICM layout

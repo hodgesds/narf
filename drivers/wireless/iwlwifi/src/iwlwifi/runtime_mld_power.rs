@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Optional BIOS power preparation for the current native MLD firmware owner.
 //! Every command uses the ordinary correlated RFH/TFH path. Once publishing
 //! begins, cancellation/errors require reset; a new read cannot erase limits.

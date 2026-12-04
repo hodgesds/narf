@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! End-to-end ath11k tests: FW_READY → QMI firmware start → CE / HTC /
 //! WMI → DP rings + HTT → mac layer → `wlan%d`, then scan, a WPA2-PSK
 //! connect with EAPOL over the real DP rings, data TX / RX through the

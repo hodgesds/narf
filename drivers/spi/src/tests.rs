@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Subsystem smokes for `narf-drivers-spi`.
 //!
 //! Tests are pure fn() -> TestResult; no live hardware required.

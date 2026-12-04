@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Identity, plain MSI, ASPM and mapped-DMA bridges for module-owned PCI
 //! functions, against a synthetic configuration space (`ecam::__test_windows`)
 //! shaped like a WCN6855: vendor 17cb device 1103, subsystem 17aa:9309, an MSI

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! C21 ch1/20 IQK and separately qualified awake radio continuations.
 //! Linux rtw8821c.c/fw.c/mac.c/ps.c; the IQK envelope alone grants no packets.
 use super::chip_bridge::bridge;

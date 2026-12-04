@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU idle selection, residency feedback, and hardware entry.
 
 use super::{CState, CStateIdx, IdleGovernor, Power, PowerError};

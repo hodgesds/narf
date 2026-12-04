@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8188EU first-channel setup with MAC TX/RX closed.
 //! Linux rtl8xxxu/8188e.c::rtl8188eu_config_channel (20MHz branch) and
 //! 8188f.c::rtl8188f_set_crystal_cap. This is not regulatory TX authority.

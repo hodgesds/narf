@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Durable, per-fd readiness with a lost-wake-free wait primitive.
 //!
 //! # The bug class this eliminates

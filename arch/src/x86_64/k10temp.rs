@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD k10temp — CPU temperature via SMN (System Management Network).
 //!
 //! On Family 0x17 / 0x19 the Northbridge exposes a SMN port through

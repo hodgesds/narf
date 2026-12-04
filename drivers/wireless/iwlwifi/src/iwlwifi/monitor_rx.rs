@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Monitor-mode receive metadata: one REPLY_RX_MPDU_CMD descriptor becomes
 //! mac80211's `ieee80211_rx_status` and then a radiotap+MPDU capture.
 //! Linux mvm/rxmq.c (`iwl_mvm_rx_mpdu_mq`, `iwl_mvm_rx_fill_status`,

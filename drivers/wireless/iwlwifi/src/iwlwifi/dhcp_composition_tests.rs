@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Sc c103 post-INIT station composition. The device side observes the real
 //! TFH publication and writes receipts/MPDUs into posted RFH buffers. Device,
 //! Connection, queues, RSNA, carrier, IPC and DHCP are production code. PCI,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! AVX10 — converged AVX-512 / AVX2 vector ISA enumeration.
 //!
 //! Spec: `arch/specification/cpu-perf-niche.md` §5.

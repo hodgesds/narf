@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 SDIO reset authority over the actual SDHCI `Card`, signed
 //! selection and AI/CM3 loader; only device bytes are modeled
 //! (`sdio_ap_model`). Written for the kernel-test harness.

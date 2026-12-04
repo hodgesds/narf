@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-72 — per-task Linux-style namespaces beyond CLONE_NEWNS.
 //!
 //! Three more namespace flavours stack on top of the Wave-67

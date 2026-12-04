@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — proc group, audit pass 2.
 //!
 //! Additional process/thread-management coverage that drives handler

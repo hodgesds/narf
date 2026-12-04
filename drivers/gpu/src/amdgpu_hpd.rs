@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD hotplug (HPD) state machine.
 //!
 //! Bridges the IH ring's HPD cookies into KMS connector state

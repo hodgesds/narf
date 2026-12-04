@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AVDTP signalling-session state machine (profile layer).
 //!
 //! The low-level codec (packet encoders / decoders / constants) lives

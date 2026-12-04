@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `epoll_create1(2)`, `epoll_ctl(2)`, `epoll_wait(2)` — interest-set
 //! based I/O event notification.
 //!

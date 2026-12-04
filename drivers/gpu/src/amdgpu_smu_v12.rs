@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU 12.0 (Renoir / Lucienne / Cezanne) per-version opcode table.
 //!
 //! The PPSMC message-id space is per-silicon-family. SMU 12 (Renoir)

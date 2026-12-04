@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Stable interface ownership and replaceable, exclusively rebuilt hardware.
 //! Workers lease an Arc for a bounded operation; recovery withdraws publication
 //! and waits for every lease before touching DMA or queue configuration.

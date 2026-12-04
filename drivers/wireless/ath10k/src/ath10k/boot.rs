@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! PCIe boot transport: owned DMA32 rings, CE7 diagnostics, target setup
 //! and real CE0/CE1 BMI exchanges. No WLAN interface is claimed here.
 //!

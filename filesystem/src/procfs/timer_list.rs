@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/timer_list` — Linux `kernel/time/timer_list.c`.
 //!
 //! Every CPU's eight hrtimer clock bases with each queued timer in

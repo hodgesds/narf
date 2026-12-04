@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! All-owned-RFH MLD BAID retirement. Firmware echoes an opaque host cookie,
 //! type and BAID after each queue's prefix (Linux mld/{agg,rx}.c,rx.h).
 use super::super::scan_api;

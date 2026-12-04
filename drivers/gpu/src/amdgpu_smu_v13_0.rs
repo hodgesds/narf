@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU 13.0.0 (Navi31 / Navi32 / Navi33 discrete, MP1 13.0.0) per-version
 //! opcode table.
 //!

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE HT station profile.
 //!
 //! Mirrors `rtl8192ee/ht.rs`: the local TX MCS set names MCS8-15 only

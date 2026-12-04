@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Client page-table placement against Linux `amdgpu_vm_pt_create`: on a
 //! dGPU every PD/PT lives in VRAM, its PDEs and the context base carry
 //! `amdgpu_gmc_vram_mc2pa` addresses with VALID and no SYSTEM bit

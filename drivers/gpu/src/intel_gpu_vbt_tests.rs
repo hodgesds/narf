@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native tests for the VBT parser: synthetic VBT, OpRegion and option
 //! ROM images built from the `intel_vbt_defs.h` / `intel_opregion.c`
 //! layouts (offsets transcribed independently of the parser and checked

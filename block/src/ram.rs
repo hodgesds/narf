@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-memory `BlockDevice` backed by a heap `Vec<u8>`.
 //!
 //! Purpose: drive higher-level filesystems (FAT, ext, iso9660) in

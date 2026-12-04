@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Client IB submission on the Navi22 kernel queues under a user VMID.
 //!
 //! Mirrors the emit order of Linux `amdgpu_ib_schedule` + `amdgpu_vm_flush`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPDP (Meteor Lake / Arrow Lake), Xe2_LPD (Lunar Lake) and
 //! Xe3_LPD (Panther Lake) HDMI TMDS output.
 //!

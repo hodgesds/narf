@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Real retained Device/USB/MLME/RSNA across associated passive visits.
 use super::*;
 use crate::rtl8xxxu::{ht_runtime::Grant, packet_codec, ps_null};

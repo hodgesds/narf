@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Control-only nl80211 P2P_DEVICE WDEV (iftype 10) of the ath10k netdev.
 //!
 //! Linux 7.3-rc4: cfg80211 `NEW_INTERFACE` for P2P_DEVICE creates only the

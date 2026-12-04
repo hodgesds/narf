@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2 SDMA0 cold-start and translated VRAM write/copy/fence proof.
 //! Register/packet sources: Linux sdma_v5_2.c, gc_10_3_0_{offset,sh_mask}.h,
 //! navi10_sdma_pkt_open.h. No host DMA, user submissions, IRQs or recovery.

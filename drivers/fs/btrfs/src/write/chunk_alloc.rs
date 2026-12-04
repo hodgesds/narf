@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Incremental chunk allocation (Linux `btrfs_alloc_chunk` +
 //! `btrfs_chunk_alloc_add_chunk_item` + `btrfs_make_block_group`).
 //!

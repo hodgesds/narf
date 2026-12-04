@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Signed per-board RTL8192EE power envelope (2.4 GHz, 20/40 MHz, 2T2R).
 //!
 //! The Linux index ([`super::txpower::index`], `_rtl92ee_get_txpower_index`)

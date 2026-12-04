@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Contiguous VHT160 geometry, native phymodes, peer flags and VDEV_START
 //! channel words, authored from Linux ath10k mac.c / wmi.c.
 use super::*;

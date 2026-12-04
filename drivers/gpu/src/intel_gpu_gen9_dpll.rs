@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 (Skylake / Kaby Lake / Coffee Lake / Whiskey Lake /
 //! Comet Lake) DPLL manager — the SKL WRPLL + CFGCR1/2 half
 //! the Gen11 DPLL module explicitly left to this lane

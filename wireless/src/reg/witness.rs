@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Station-client passive-channel witness (cfg80211 `beacon_found`).
 //!
 //! Linux 7.3-rc4 marks a 20 MHz channel `IEEE80211_CHAN_RADAR` when any

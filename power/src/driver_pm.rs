@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime and system PM for a PCI driver that owns its hardware/PCI ordering.
 //! The async system phase drains runtime transitions before gating IRQs; saved
 //! firmware and DMA state remain driver-owned. Endpoint PME is polled during

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for wakes staged on a CPU that does not reach a scheduling point.
 //!
 //! A woken task is held in one of three places: `READY[cpu]`, the parked set

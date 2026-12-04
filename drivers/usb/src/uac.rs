@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB Audio Class 1.0 / 2.0 — descriptor parsing, topology walk,
 //! bind conversation, and sound-card publication (clean-room).
 //!

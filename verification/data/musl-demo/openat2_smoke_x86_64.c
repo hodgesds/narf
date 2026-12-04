@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // openat2(2) smoke. Create a file with open(), then re-open it via
 // openat2 with an open_how struct and read the contents back. open_how
 // is defined locally so the test doesn't depend on <linux/openat2.h>.

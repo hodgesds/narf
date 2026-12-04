@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Tests for Graphics Main GT (GT0) telemetry and sysfs attributes.
 
 use alloc::{format, sync::Arc};

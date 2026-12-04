@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native wireless family host (family `WIFI`, version 2).
 //!
 //! The cfg80211 glue that makes Wi-Fi `.ko` datapaths work. A loadable

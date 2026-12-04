@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `pids` controller — limit the number of processes in a subtree.
 //!
 //! The simplest real v2 controller: a counter plus a limit. The core

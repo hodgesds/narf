@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Direct legacy DP SST training: native DC source patterns/drive programming,
 //! board-routed DPCD transactions and fresh CR/EQ/link-loss checks. LTTPRs are
 //! used as Linux's DCN401 does (always VBIOS-aware): transparent unless the

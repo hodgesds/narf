@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TDLS (IEEE 802.11z) rules shared by mac80211-style drivers with
 //! external setup (`WIPHY_FLAG_TDLS_EXTERNAL_SETUP`, wpa_supplicant runs
 //! the TPK handshake):

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native chain selection from calibrated firmware SERVICE_READY and the
 //! actual INIT resource masks. Linux wmi.c5582..5590/mac.c5036..5070.
 use super::*;

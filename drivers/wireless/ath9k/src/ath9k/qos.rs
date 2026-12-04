@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! AR9285-only measured four-AC EDCA and eight-TID transmit scheduling.
 //!
 //! Linux references (7.2): `init.c::ath9k_init_queues` (one DATA QCU per

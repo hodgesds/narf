@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU 14.0.1 (Strix Point) per-version opcode table.
 //!
 //! SMU 14.0.1 is the power-management firmware variant shipped on Strix

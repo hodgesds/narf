@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The kernel's own symbol table, read from the image.
 //!
 //! `cargo narf build kallsyms` fills the linker-reserved `.kallsyms` section after the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ALPS PS/2 touchpad absolute-mode protocol, versions 1–8.
 //!
 //! The device behind the i8042 AUX channel is usually more than a

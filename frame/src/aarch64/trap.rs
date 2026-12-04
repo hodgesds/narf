@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 trap-handler Rust dispatch.
 //!
 //! The EL1 vector table (`vec.S`) saves 31 GPRs on the current stack,

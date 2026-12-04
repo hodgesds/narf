@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192EE `_rtl92ee_init_mac` remainder and `_rtl92ee_llt_table_init`.
 //!
 //! Probe already ran the enable prefix and `RTL8192E_NIC_ENABLE_FLOW`

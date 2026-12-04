@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! mac80211 MLME retries in the station join (net/mac80211/mlme.c):
 //! `IEEE80211_AUTH_MAX_TRIES` / `IEEE80211_ASSOC_MAX_TRIES`, a retry at once
 //! after a TX status without ACK, a retry after the reply timeout, and the

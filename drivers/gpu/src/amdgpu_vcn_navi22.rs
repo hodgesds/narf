@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 VCN 3.0 media engines: both decode/encode instances and the JPEG
 //! 3.0 decoder. Sources: Linux vcn_v3_0.c (`vcn_v3_0_start`, `_stop`,
 //! `_mc_resume`, `_disable_clock_gating`, `_disable_static_power_gating`),

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2019 Realtek Semiconductor Corp.
+// Linux sources for portions of this file:
+// - sound/soc/codecs/rt711.c (GPL-2.0-only)
+// - sound/soc/codecs/rt711-sdw.c (GPL-2.0-only)
+// - sound/soc/codecs/rt711.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Realtek RT711 SoundWire headset codec: HDA-verb transport,
 //! attach-time init, jack-detect enable and polled jack detection.
 //!

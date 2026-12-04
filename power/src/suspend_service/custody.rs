@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! KEYS-domain custody for suspend key material.
 //!
 //! The suspend service's secrets (the per-epoch slot master secret and

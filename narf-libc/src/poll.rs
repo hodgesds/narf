@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<poll.h>` + `<sys/select.h>` + `<sys/epoll.h>` + `<sys/eventfd.h>`
 //! + `<sys/timerfd.h>` + `<sys/signalfd.h>` — I/O multiplexing.
 //!

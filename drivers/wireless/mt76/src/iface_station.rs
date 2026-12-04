@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The station helpers both netdevs share: scan channel plans, scan-result
 //! translation, join validation and resolution. Moved verbatim from
 //! `iface.rs` so the built-in `Mt76Iface` and the module's station netdev

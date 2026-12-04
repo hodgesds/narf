@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! N8BP parser/permission regressions. Every bound here is a synthetic
 //! dimensional value for arithmetic checks only, never a qualified board
 //! curve, and is never registered for real hardware.

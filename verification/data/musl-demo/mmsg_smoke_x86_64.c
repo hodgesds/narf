@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sendmmsg(2) + recvmmsg(2) smoke. Over an AF_UNIX stream socketpair,
 // send two 2-byte messages in one sendmmsg, then receive them back in
 // one recvmmsg (each recv buffer sized to one message so the stream

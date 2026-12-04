@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDCP component hand-off — the meeting point between the MEI HDCP
 //! client on the CSME and the Intel display driver's HDCP 2.2 code.
 //!

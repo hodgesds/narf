@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-open Intel GEM storage. Host pages are owned by the object, not its
 //! handle: CPU mappings, VM bindings and submitted jobs retain the same Arc.
 //! Xe-LP and Xe-LPG integrated GPUs both use system-memory objects here.

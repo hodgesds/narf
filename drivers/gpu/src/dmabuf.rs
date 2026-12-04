@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DMA-buf — cross-driver shareable GPU buffer primitive.
 //!
 //! A kernel-side analogue of Linux's `drivers/dma-buf/dma-buf.c`.

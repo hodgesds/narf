@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw registered-card SSEU queries over actually published main-GuC engines.
 // Linux b90c984d i915_gem_context.c::lookup_user_engine/get_sseu,
 // intel_engine_cs.c:1279-1280 and intel_context.c:401 whole-device defaults.

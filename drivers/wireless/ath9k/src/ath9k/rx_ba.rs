@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Exact AR9285 recipient BA. Linux ath9k main.c RX_START/STOP do no HW
 //! programming; recv.c requires NULL tails because MAC can acknowledge BA
 //! while copying into host/FIFO. Host ordering precedes original CCMP/PN.

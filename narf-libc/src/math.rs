@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<math.h>` — minimum-viable IEEE-754 math surface.
 //!
 //! Stage-4 scope (no libm dependency, no_std-friendly):

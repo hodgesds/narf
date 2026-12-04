@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PL011 UART backend for aarch64 (QEMU `virt` at 0x0900_0000 by default).
 //!
 //! Register layout (offsets from MMIO base):

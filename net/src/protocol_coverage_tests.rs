@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Protocol-coverage smokes for `narf-net`.
 //!
 //! A coverage pass over the crate found whole protocol surfaces with a

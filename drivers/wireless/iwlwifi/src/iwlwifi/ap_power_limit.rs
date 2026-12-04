@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The AP's advertised transmit-power limit (Country, Power Constraint and
 //! Cisco DTPC elements), as Linux mac80211 derives it. Pure IE parsing:
 //! shared by the platform power owner (`mld_power`), the station

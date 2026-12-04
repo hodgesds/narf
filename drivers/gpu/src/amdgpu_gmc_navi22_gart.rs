@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VMID0 GART: gmc_v10_0_gart_init/gart_enable, amdgpu_gart.c bind/unbind,
 //! gfxhub_v2_1/mmhub_v2_0 init_gart_aperture_regs and setup_vmid_config.
 //! Like Linux, the 512 MiB table lives in owned VRAM; its entries point at

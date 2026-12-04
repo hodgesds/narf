@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The suspend policy engine (power-suspend design §10, lane P8
 //! #1006): policy levels, the admin floor, enrollment and
 //! re-enrollment flows, and recorded-policy enforcement at resume.

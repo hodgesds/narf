@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf` — the BPF kernel runtime
 //!
 //! Program lifecycle, the `kfunc!` / `struct_ops!` extension macros and their

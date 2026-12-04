@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The per-connector HDCP debugfs files of an Intel card, behind
 //! `narf.intel.hdcp=1` (MIT Linux 7.4-rc4
 //! `drivers/gpu/drm/i915/display/intel_hdcp.c`):

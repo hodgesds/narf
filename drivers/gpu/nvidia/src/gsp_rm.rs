@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP boot step 3 — GSP-RM VRAM layout: WPR2 framebuffer map, the
 //! `GspFwWprMeta` descriptor, and the RADIX3 page table (Turing).
 //!

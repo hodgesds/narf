@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-owned PCI PME -> fixed ACPI GPE -> SCI wake ownership.
 //!
 //! This module never claims native Root Port PME service or manufactures a

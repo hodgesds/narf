@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B/RTL8852C/RTL8851B SCC post-WCPU MAC preparation. Packet DMA
 //! and IRQs stay closed. The RTL8852C branches live in `mac_runtime/c.rs`;
 //! RTL8851B is the B sequence with its own `n51` branches (below).

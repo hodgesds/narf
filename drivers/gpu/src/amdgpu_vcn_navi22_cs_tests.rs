@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Model tests for the Navi22 media CS checks (`vcn_v3_0_dec_msg`,
 //! `amdgpu_jpeg_dec_parse_cs`, the session table) and for the media ring
 //! frames against Linux's emit order, written out here with literal opcodes

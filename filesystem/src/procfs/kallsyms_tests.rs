@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/kallsyms` kernel tests: format, order, perf's reference symbols,
 //! the address rule per `kptr_restrict`, and the open-time credential rule.
 //!

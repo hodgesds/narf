@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! XSK map targets — Linux `net/xdp/xskmap.c` (`xsk_map_update_elem`,
 //! `__xsk_map_lookup_elem`, `xsk_map_redirect`) and `net/xdp/xsk.c`
 //! (`xsk_rcv_check`, `xsk_rcv`, `__xsk_rcv`, `__xsk_map_redirect`,

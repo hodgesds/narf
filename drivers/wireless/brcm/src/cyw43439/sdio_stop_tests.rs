@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Literal native F0/F1/EROM/CM3 stop through the real SdioTransport and
 //! SDPCM Runtime. Card-level SDHCI/CCCR/CPU-route failures are independently
 //! exercised by the two native drivers/sdio/card prerequisite cases.

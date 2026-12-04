@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE power-on (`rtl92d_phy_set_poweron` + the
 //! `_rtl92de_init_mac` power prefix) and power-off
 //! (`rtl92de_card_disable` + `_rtl92de_poweroff_adapter`).

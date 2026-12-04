@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! P2P cases shared by the actual transport models: the BCM43602
 //! CR4/msgbuf firmware model (`vif_msgbuf_tests.rs`) and the CYW43439
 //! SDIO/SDPCM/BCDC model (`ap_native_sdio_tests.rs`). Both models answer

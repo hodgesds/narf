@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel PCH LPSS I2C controller — Synopsys DesignWare core, INT3xxx /
 //! 80860Fxx / 808622xx ACPI HIDs.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Negotiated TID-to-link mapping (TTLM) for the native Sc/Bz station
 //! MLD, as Linux mac80211 runs it for iwl mld (`IWL_MLD_CAPA_OPS`).
 //!

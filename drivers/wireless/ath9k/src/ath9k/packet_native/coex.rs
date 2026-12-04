@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! The MCI power programmer runs inside actual retained record CapOps.
 //! Its raw transport rechecks PCI/current host authority per access, while
 //! the normal packet path checks the last completely verified rate table.

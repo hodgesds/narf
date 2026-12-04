@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Linux7.3-rc4 rtw88 power commands and station reserved-page layout.
 //! These bytes carry no PCI, association, RF or DMA publication authority.
 use super::firmware_transport::Info;

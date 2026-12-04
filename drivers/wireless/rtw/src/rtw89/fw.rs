@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! AX firmware preparation contracts. The parser and owned file selector live
 //! in `fwdl` and `prepared`; `firmware_registry` obtains verified snapshots.
 //! Preparation does not establish power, secure-fuse, DMA or WCPU readiness.

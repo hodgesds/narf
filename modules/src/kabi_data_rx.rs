@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the module registry adapter (`narf_netif_publish_rings`
 //! and the queue-info / ring exports, `kabi.rs`): a module interface's
 //! `narf_net::Interface` with its frame rings, like built-in Atlantic's

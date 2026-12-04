@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Single-stream SubVP expansion from DML21 core_dcn4's phantom descriptor
 //! expansion and PMO metadata. The caller supplies a MALL capacity owned by
 //! this display; a successful calculation alone never enables firmware.

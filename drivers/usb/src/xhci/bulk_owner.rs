@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One retained coherent page and one published bulk TD per endpoint.
 //!
 //! A token is a receipt, not ownership of hardware DMA. Dropping it or a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared-GGTT GuC TLB invalidation: the tracker and request protocol on
 //! their own, then the production `SharedArena` over a RAM-backed 16 MiB BAR0
 //! with current capability authority. Register and wire values follow MIT

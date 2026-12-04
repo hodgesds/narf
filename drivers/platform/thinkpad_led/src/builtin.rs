@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Builtin backend: the ThinkPad LED setters, called directly.
 //!
 //! Moved verbatim from lane 2's `drivers/platform/src/thinkpad_acpi.rs`

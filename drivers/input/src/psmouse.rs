@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2008-2010 Henrik Rydberg
+// Copyright (c) 1999-2002 Vojtech Pavlik
+// Copyright (c) 2003-2004 Dmitry Torokhov
+// Copyright (C) 2001 Stefan Gmeiner <riddlebox@freesurf.ch>
+// Copyright (c) 1997 C. Scott Ananian <cananian@alumni.priceton.edu>
+// Copyright (c) 1998-2000 Bruce Kalk <kall@compass.com>
+// Copyright (c) 2003 Neil Brown <neilb@cse.unsw.edu.au>
+// Copyright (c) 2003-2005 Peter Osterlund <petero2@telia.com>
+// Copyright (c) 2004 Dmitry Torokhov <dtor@mail.ru>
+// Copyright (c) 2005 Vojtech Pavlik <vojtech@suse.cz>
+// Copyright (c) 2009 Sebastian Kapfer <sebastian_kapfer@gmx.net>
+// Linux sources for portions of this file:
+// - drivers/input/input-mt.c
+// - drivers/input/mouse/psmouse-base.c
+// - drivers/input/mouse/synaptics.c
+// - drivers/input/mouse/alps.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! PS/2 pointing-device protocol extensions.
 //!
 //! The device behind the i8042 AUX channel is usually more than a

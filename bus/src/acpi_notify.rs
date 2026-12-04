@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Notify event-bus topic — migrated to `narf-event-bus`.
 //!
 //! Stage-4 structural shape. The platform firmware delivers Notify

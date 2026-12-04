@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Actual BE station queue -> coexistence/LPS H2C -> native descriptor boundary.
 use super::super::packet::be8723::tests::{station_fixture, BePort, Block};
 use super::*;

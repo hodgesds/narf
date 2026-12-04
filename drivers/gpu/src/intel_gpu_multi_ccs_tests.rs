@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Production multi-CCS conversations. Independent literal vectors from MIT
 // Linux b90c984d xe_gt_ccs_mode.c, xe_hw_engine.c, xe_lrc.c and GuC ADS ABI.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Full-register SMC Calling Convention conduit — clean-room.
 //!
 //! Reference: **"SMC Calling Convention"** v1.5 (Arm DEN0028E), §2.6

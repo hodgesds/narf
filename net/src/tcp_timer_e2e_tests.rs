@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timer-wheel + RTO + congestion end-to-end smokes for NARF TCP.
 //!
 //! ## What this file covers

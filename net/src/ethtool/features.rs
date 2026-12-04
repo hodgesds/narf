@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interface offload policy shared by ioctl and Generic Netlink.
 use super::{get, nic, put};
 use crate::iface::NetIfaceEntry;

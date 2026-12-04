@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The module build's retained rtlwifi PCI authority (`rtl.ko`): the
 //! built-in `firmware_native::PciIo` API over the KABI.
 //!

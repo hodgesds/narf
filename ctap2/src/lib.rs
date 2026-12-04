@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # narf-ctap2 — FIDO2/CTAP2 client for suspend tokens
 //!
 //! A transport-agnostic CTAP2 client in the running system:

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Host-supplicant fallback (userspace 4-way / 802.1X) for the FullMAC station.
 //!
 //! Linux brcmfmac without a firmware-supplicant profile

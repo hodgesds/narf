@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Wake-on-LAN for the Intel X710/XL710 (`i40e`) family (issue #792).
 //!
 //! Linux reference: `drivers/net/ethernet/intel/i40e/i40e_ethtool.c`

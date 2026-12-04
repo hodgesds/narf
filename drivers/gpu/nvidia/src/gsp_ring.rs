@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP RPC rings + init handshake — the final live-boot step.
 //!
 //! Sets up the shared host↔GSP message queues, sends the two init

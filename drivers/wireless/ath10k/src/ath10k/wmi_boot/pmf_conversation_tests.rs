@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Actual CE/HTT/RSNA/netdev WPA2-PMF and WPA3-SAE conversations against
 //! the shared FakeAp (verification spec, WPA3 and PMF profiles). The AP
 //! side protects robust frames with its own PTK/IGTK; nothing here reuses

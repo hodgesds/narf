@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! XDP framework tests (group `net/xdp`): `dev_xdp_attach`'s flags, modes
 //! and errnos, the BPF-link slots, `xdp_buff` multi-buffer helpers, generic
 //! redirect checks, the `netdev` genl family's `dev-get` and rtnetlink

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BPF iterators — `BPF_LINK_CREATE(BPF_TRACE_ITER)` and `BPF_ITER_CREATE`.
 //!
 //! A BPF iterator runs a program once per object in a target set and serves the

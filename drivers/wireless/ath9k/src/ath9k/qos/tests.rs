@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Native retained AR9285 four-AC/eight-TID transmit: actual WMM response,
 //! QCU/DCU programs and DMA receipts. Model records are synthetic test-only
 //! inputs, never physical RF measurements.

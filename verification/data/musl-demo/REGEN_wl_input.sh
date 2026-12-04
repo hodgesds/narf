@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_input` — a two-process libwayland
 # compositor+client exercising the **wl_seat** input-delivery path
 # (wl_seat/wl_keyboard/wl_pointer) on a mapped xdg_toplevel. Rung 9 of

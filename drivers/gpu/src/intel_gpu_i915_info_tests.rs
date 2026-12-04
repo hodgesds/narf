@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native i915 discovery copies and context lookup against immutable observed
 // fuses. Independent literals follow Linux b90c984d i915_getparam.c,
 // get_sseu/intel_sseu_from_device_info and the UAPI's 32-byte SSEU structure.

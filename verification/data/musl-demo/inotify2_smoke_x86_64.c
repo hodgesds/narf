@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // inotify event-delivery smoke. Unlike inotify_smoke (which only checks
 // watch-descriptor bookkeeping), this verifies NARF now generates real
 // filesystem-change events: watch a directory, then create / write /

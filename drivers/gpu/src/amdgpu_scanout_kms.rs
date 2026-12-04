@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact amdgpu prepare_fb targets, decoded once before any async work.
 //! Placement admission spans target resolution, migration and the commit's
 //! pin handoff; the KMS spinlock is held only for snapshots and commit.

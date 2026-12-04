@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 Pipe-A KMS services while an external output is lit on Pipe B:
 //! the multi-pipe layout the Pipe B–D owner programs and publishes. Flips,
 //! the cursor and color prove Pipe A's share of that layout and never touch

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-nvme — NVMe host driver.
 //!
 //! Spec: `drivers/nvme/specification/spec.md` + NVMe base spec rev 1.4

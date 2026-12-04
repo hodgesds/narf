@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe Wake-on-LAN — WUFC / WUC / WUS / IPAV (+ IP4AT/IP6AT).
 //!
 //! Grounding: Intel 82599 Datasheet rev. 2.0 §8.2.3.24.1 (WUC at

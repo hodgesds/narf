@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Host side of the QEMU soak (run-soak.sh).
 
 Everything listens on 127.0.0.1 only; the guest reaches it through QEMU's

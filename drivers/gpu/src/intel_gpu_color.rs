@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned TGL+ Pipe-A CSC/LUT transactions with exact display profiles.
 //! MIT Linux b90c984d615e: intel_color.c::ilk_csc_convert_ctm,
 //! ilk_update_pipe_csc, icl_color_commit_noarm/arm and tgl_color_funcs;

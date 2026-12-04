@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IA-32 emulation end to end (`verification/ia32-*`): Linux
 //! `CONFIG_IA32_EMULATION` behaviour checked with real user code.
 //!

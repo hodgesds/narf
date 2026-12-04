@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Station channel-switch following: CSA/ECSA element and action parsing
 //! (spectmgmt.c), the mlme.c state machine and the firmware notification
 //! and command encodings (fw/api/mac-cfg.h).

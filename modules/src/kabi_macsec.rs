@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the MACsec offload exports (`kabi.rs`):
 //! `narf_macsec_set_offload` / `_clear_offload` (`netdev->macsec_ops`) and
 //! the live-SecY queries an offload makes (`narf_macsec_secy_get`,

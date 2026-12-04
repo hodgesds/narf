@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Authenticated regulatory bootstrap shared by independently booted drivers.
 use super::{parse_policy, RegulatoryDomain};
 use narf_capabilities::{Cap, CapError, CapOp, Read};

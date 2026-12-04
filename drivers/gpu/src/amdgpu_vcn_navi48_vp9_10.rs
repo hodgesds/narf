@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained Profile2 keyframe proof with Mesa Tier3 unified-DT; models do not decode VP9.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

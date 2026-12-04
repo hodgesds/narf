@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2000-2001 Vojtech Pavlik
+// Copyright (c) 2006-2010 Jiri Kosina
+// Copyright (c) 1999 Andreas Gal
+// Copyright (c) 2000-2005 Vojtech Pavlik <vojtech@suse.cz>
+// Copyright (c) 2005 Michael Haboustak <mike-@cinci.rr.com> for Concept2, Inc
+// Copyright (c) 2006-2012 Jiri Kosina
+// Linux sources for portions of this file:
+// - drivers/hid/hid-input.c (GPL-2.0-or-later)
+// - drivers/hid/hid-core.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! USB HID Consumer Control (Usage Page 0x0C) driver — clean-room.
 //!
 //! ## References

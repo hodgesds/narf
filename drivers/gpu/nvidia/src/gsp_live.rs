@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP live boot orchestration — the single runnable entry point.
 //!
 //! Chains the pieces built across the GSP lanes into one sequence and

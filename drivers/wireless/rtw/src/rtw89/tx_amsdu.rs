@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Directional RTW8852B TX A-MSDU facts; no RX capability or RF authority.
 pub(super) const MAX_BODY: usize = 5000; // rtw8852b_chip_info.max_amsdu_limit
 /// RTL8852A A-MSDU ceiling (`rtw8852a_chip_info.max_amsdu_limit`): A

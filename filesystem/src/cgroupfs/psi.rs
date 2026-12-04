@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pressure Stall Information (PSI).
 //!
 //! Unlike the resource controllers, the `*.pressure` files are core v2

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GFX11 (RDNA3 Navi31/32/33) command submission: the
 //! [`amdgpu_cs::Submitter`](crate::amdgpu_cs::Submitter) over the graphics
 //! and compute rings, its fences, and its context switch.

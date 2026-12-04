@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! Linux r8169 down/up, rtlgen_resume, WoL and revision-specific PM.
 //! Control ownership spans the transition; no IRQ-off lock spans a wait.
 use super::*;

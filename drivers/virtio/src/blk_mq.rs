@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Queued virtio-blk submission (Linux `virtio_blk.c` on blk-mq): many
 //! requests in flight on the one virtqueue, each with its own descriptor
 //! chain and header/status slot, completions matched by chain head on

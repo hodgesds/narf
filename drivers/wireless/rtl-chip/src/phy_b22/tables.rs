@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2018-2019 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw88/rtw8822b_table.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 // Frozen RTL8822B PCIe table selections generated verbatim from Linux
 // rtw8822b_table.c by phy.c::rtw_parse_tbl_phy_cond/check_positive
 // (intf PCIe, pkg 15, cut 0 -> 15, rfe_defs 2/3/5). Do not edit by hand.

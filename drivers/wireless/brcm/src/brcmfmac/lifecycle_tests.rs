@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! BCM43602 removal, dead-firmware stop and generation swap over the
 //! msgbuf model behind a published station shell.
 use super::*;

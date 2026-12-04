@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Active probes over the public retained API77 Device and actual TFH/RFH
 //! command transport. Firmware sees literal probe, SAR and device-power bytes.
 use super::*;

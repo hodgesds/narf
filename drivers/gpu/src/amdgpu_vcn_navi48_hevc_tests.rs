@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use hevc_words as d;
 

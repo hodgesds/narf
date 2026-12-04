@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 SMMUv3 register layout + caps decode.
 //!
 //! Spec: `arch/specification/iommu-interconnect.md` §4.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 #![no_std]
 
 //! Intel Low Power Subsystem (LPSS) PWM controller driver.

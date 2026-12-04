@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // `mount -o remount` the way systemd-remount-fs runs it, twice over.
 //
 // util-linux 2.39+ (libmount) remounts through the new mount API — strace of

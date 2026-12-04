@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hash-to-Curve for NIST P-256 — RFC 9380 §6.6.
 //!
 //! Implements `hash_to_curve` for the suite `P256_XMD:SHA-256_SSWU_RO_`

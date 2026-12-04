@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Literal inert firmware conversations over real posted command/TFH/RFH
 //! queues and the actual control-WDEV frontend. No model opens a host gate.
 use super::*;

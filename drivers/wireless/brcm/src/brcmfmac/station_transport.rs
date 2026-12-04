@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Owned msgbuf adapter for the common FullMAC station lifecycle. Events are
 //! decoded from actual posted DMA replies; there are no synthetic credits/ACKs.
 use crate::{

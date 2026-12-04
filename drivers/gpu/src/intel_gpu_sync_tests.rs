@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Included in intel_gpu_render::tests: native wire and shared PRIME coverage.
 use crate::intel_gpu_fence::{CompletionFence, JobError};
 use crate::intel_gpu_gem::reserve_gpu;

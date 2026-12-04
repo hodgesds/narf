@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Firmware-internal roaming over the common FullMAC station: Linux
 //! brcmfmac `brcmf_dongle_roam`, `brcmf_notify_roaming_status` and
 //! `brcmf_bss_roaming_done` literals.

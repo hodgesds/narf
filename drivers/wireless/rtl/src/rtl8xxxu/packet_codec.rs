@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8188EU native MPDU/descriptor framing, from Linux rtl8xxxu/{core.c,rtl8xxxu.h}.
 //! The rxdesc16 name is a generation identifier: its physical size is 24,
 //! including DW4 and TSFL. Packet aggregation uses 128-byte record alignment.

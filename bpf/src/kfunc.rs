@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The `kfunc!` macro and the boot-time kfunc registry.
 //!
 //! NARF has exactly one way to call into the kernel from a BPF program.

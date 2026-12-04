@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Literal source PCI quirks and their actual inactive board/PHY program.
 use super::*;
 use crate::ath9k::ar9003::board::Config;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cached dGPU telemetry and bounded DG2/BMG power requests, serviced by the
 //! retained GT reset/power owner.
 //!

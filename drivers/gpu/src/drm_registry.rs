@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM card registry — global `Arc<dyn DrmCard>` table.
 //!
 //! Every GPU driver calls `register_drm_card` at probe success and gets

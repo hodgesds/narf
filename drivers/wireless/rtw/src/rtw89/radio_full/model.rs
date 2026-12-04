@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! One current-epoch device register model through every real radio component.
 //! IQK and TSSI/DPK use the same owned BB/RF Vec backings, never stage receipts.
 use super::super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real GuCGt/CT/owned firmware-BO log streaming conversations. Control wire
 // vectors are from MIT Linux b90c984d intel_guc_log.c + guc_log_abi.h.
 use super::*;

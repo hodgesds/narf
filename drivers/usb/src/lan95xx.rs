@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2007-2008 SMSC
+// Linux sources for portions of this file:
+// - drivers/net/usb/smsc95xx.c (GPL-2.0-or-later)
+// - drivers/net/usb/smsc95xx.h (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! SMSC/Microchip LAN95xx USB 2.0 10/100 Ethernet driver — register-level.
 //!
 //! Core driver for the LAN9500 / LAN9500A / LAN9512 / LAN9514 /

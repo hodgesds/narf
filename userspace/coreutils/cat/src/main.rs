@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NARF coreutil: cat
 //!
 //! Concatenates files to stdout. With no arguments, reads stdin (fd 0)

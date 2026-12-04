@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Nova Lake display-35.00 LT-PHY protocol model.
 //!
 //! Linux selects LT PHY through `HAS_LT_PHY(display)`, which is exactly

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SO_TIMESTAMPING` for every socket family: the option itself, a send's
 //! `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control messages, the error queue the
 //! reports land on (`sock_queue_err_skb`, shared with the ICMP errors of

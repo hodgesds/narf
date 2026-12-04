@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded sequence ordering for original native MPDUs before CCMP/PN.
 //! The driver owns BA negotiation, peer/TID identity, PHY/CRC admission,
 //! current key epochs and every delivery decision. An item here is opaque;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: the ELF64 loader parser.
 //!
 //! Surface: `narf_userspace::elf::parse` — the first code that

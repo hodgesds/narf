@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual Xe GEM_CREATE -> trusted BCS0 CCS copy -> hardware retirement ->
 // handle publication. The independent sideband model starts metadata dirty.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `ro_after_init` — RW during boot, RO once init completes.
 //!
 //! A handful of data structures (IDT, GDT, vector tables, security

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN312, DCN314 and DCN315 display clock manager. The display clock interface is a
 //! mailbox on MP1 that is distinct from the GFX SMU's own message space, and
 //! its message ids are the VBIOSSMC set, not PPSMC.

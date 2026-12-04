@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for the HD Audio controller driver.
 //!
 //! Registration-only: the probe thunk returns `-ENOSYS` because the device

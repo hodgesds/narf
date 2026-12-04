@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* AF_UNIX stream forwarder stress, shaped like Firefox's wayland-proxy.
  *
  * Firefox runs its Wayland traffic through an in-process proxy:

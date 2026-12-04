@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A hub's ports are walked only when the hub has something to report,
 //! as Linux's `hub_event` runs for a hub whose `event_bits` were set by
 //! `hub_irq` (its status-change URB completed) — not on a timer. A hub

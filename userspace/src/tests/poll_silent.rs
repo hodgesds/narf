@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A blocking poll/select sleeps on its files' wait queues: no periodic
 //! rescan timer exists for any provider that has a wake source. The one
 //! exception is a provider that declares `FileOps::poll_requires_rescan`

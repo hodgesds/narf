@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! One-shot PCI AX cold-power sequences; no DMA or station admission.
 //! Linux rtw8852a.c tables, rtw8852{b,c}.c and rtw8851b.c pwr_on_func,
 //! mac.c reset_pwr_state_ax and write_xtal_si_ax.

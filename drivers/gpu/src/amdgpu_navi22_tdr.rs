@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 kernel-queue hang detection. Linux arms a drm_sched job timer
 //! (`adev->{gfx,compute,sdma}_timeout`, 2 s by default since
 //! `amdgpu_device_get_job_timeout_settings`) when a job reaches the ring and

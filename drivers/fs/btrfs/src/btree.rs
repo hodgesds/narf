@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic btrfs B-tree engine: node decoding, key search, ordered iteration.
 //!
 //! btrfs stores every object (chunks, roots, inodes, dir entries, file extents)

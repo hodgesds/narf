@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 BHI controls — `IA32_SPEC_CTRL.BHI_DIS_S`.
 //!
 //! Spec: `arch/specification/cpu-compute-confidential.md` §4.

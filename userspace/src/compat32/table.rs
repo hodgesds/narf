@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The i386 system-call table (`arch/x86/entry/syscalls/syscall_32.tbl`).
 //!
 //! [`super::dispatch`] reaches this after seccomp and the TLS calls; it

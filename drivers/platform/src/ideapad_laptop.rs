@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! IdeaPad / Yoga laptop platform driver.
 //!
 //! Covers Lenovo IdeaPad and Yoga (non-ThinkPad) laptop families via the

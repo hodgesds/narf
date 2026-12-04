@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The external-supplicant station commands against a stub driver:
 //! every new command's success path and its Linux errnos, in
 //! `nl80211_*`'s check order (`net/wireless/nl80211.c`, `util.c`

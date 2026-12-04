@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Gen12 platform selection reaches the actual GuC/ADS/LRC/PPGTT owners.
 // Independent literals: Linux b90c984d xe_lrc.c gen12_{rcs,xcs}_offsets,
 // xe_ring_ops.c, xe_guc_ads.c Wa1607983814 and xe_wa_oob.rules.

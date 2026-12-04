@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `namespaces` test group (mechanically split from the original flat `tests` module).
 
 #![allow(unused_imports)]

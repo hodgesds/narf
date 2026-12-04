@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A TSSI H2C body (torvalds/linux @ cbbddb6).
 //!
 //! `rtw89_fw_h2c_rf_tssi` (fw.c:9086) sends `struct rtw89_h2c_rf_tssi`

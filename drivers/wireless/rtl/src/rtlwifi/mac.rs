@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi MAC-init layer — TRX FIFO boundary, queue mapping, CR open.
 //!
 //! Mirrors the chip-independent body of `_rtl<ver>_init_mac` and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Errno-conformance smokes for the in-kernel socket layer and netlink
 //! responders, each checked against the Linux function that produces the
 //! same error. Every smoke names the Linux source it mirrors.

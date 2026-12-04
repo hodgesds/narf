@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB-C ownership tests using the production PHY and external-route models.
 use super::tests::FakePhy;
 use super::*;

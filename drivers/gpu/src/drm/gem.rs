@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! GEM — Graphics Execution Manager buffer-object lifecycle.
 //!
 //! GEM is the kernel-side buffer-object (BO) framework used by DRM.

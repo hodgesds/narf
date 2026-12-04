@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Lid Switch driver — clean-room.
 //!
 //! Spec: ACPI 6.5 §9.4.1 (Control-Method Lid Device, `_HID = "PNP0C0D"`).

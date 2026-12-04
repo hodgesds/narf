@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hazard-pointer reclamation.
 //!
 //! Spec: `rcu/specification/spec.md` §3.6. Hazard pointers give bounded

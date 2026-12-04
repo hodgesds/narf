@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke btrfs-cycles`: many btrfs mount → write → sync → unmount →
 //! remount → verify cycles in ONE boot per guest, on a CachyOS-shaped root.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The expected tree: what every reader (NARF after a remount, Linux's
 //! debugfs) must see after a workload.
 

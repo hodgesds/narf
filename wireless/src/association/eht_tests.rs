@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::association::he::LocalHe;
 use crate::association::phy::{HtGi, HtWidth, LocalHt, LocalPhy, LocalVht};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Receive Packet Steering and Receive Flow Steering: Linux
 //! `net/core/dev.c` (`get_rps_cpu`, `set_rps_cpu`, `enqueue_to_backlog`,
 //! `process_backlog`, `netif_receive_skb_internal`),

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi RX path — descriptor poll + payload decode + ring refill.
 //!
 //! The RX ring is a fixed array of 32-byte descriptors.  Each slot's

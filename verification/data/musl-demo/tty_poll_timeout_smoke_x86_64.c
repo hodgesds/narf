@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A readiness wait on a terminal (and an inotify fd) must honour its timeout.
 //
 // fish 4 queries the terminal at startup (kitty keyboard protocol, XTVERSION,

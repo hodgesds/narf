@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //
 // drivers/wwan/src/usb_mbim.rs — USB CDC-MBIM binding
 //

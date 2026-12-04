@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Explicit bounded nondeep LPS under the exact original retained station.
 #[cfg(feature = "module")]
 #[allow(unused_imports)]

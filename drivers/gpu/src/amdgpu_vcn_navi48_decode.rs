@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained, fixed IGT AVC picture test. Physical codec acceptance is separate
 //! from this module's packet, storage and completion models.
 use super::*;

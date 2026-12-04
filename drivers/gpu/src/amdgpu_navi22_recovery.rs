@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 device recovery coordinator, after Linux `amdgpu_device_gpu_recover`
 //! for a single dGPU whose reset method is mode1 (MP1 11.0.11):
 //!

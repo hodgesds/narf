@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! System suspend/resume of the retained owner (Linux mt7921_pci_suspend /
 //! mt7921_pci_resume, mt792x_wpdma_reinit_cond, mt792x_reset fallback).
 use super::*;

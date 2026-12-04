@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2002 by Theodore Ts'o
+// Copyright (C) 1992, 1993, 1994, 1995 Remy Card (card@masi.ibp.fr)
+// Copyright (C) 1991, 1992 Linus Torvalds
+// Linux sources for portions of this file:
+// - fs/ext4/hash.c (GPL-2.0-only)
+// - fs/ext4/namei.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! ext3/4 HTREE directory indexing — read path.
 //!
 //! When `compat::DIR_INDEX` is set in the superblock and a directory's
@@ -31,7 +40,7 @@
 //! follow `block` to either a leaf (plain dirent block) or another
 //! `dx_node` if `indirect_levels > 0`.
 //!
-//! Sources (post-relicense — NARF is GPL-2.0+ as of 2026-05-20):
+//! Linux sources for the hash and directory index.
 //! - Linux `fs/ext4/namei.c`  — `struct dx_root`, `struct dx_node`,
 //!   `struct dx_entry`, `dx_probe`.
 //! - Linux `fs/ext4/hash.c`   — `__ext4fs_dirhash`, `TEA_transform`,
@@ -224,7 +233,7 @@ pub fn dx_find_entry_node(block: &[u8], target_hash: u32) -> Option<DxEntry> {
 
 /// The Tiny Encryption Algorithm round function used by the default
 /// (TEA) htree hash. Implementation derived from Linux
-/// `fs/ext4/hash.c::TEA_transform` (GPL-2.0). buf[0..2] are the
+/// `fs/ext4/hash.c::TEA_transform` (GPL-2.0-only). buf[0..2] are the
 /// running state; in[0..4] is the 16-byte input chunk.
 fn tea_transform(buf: &mut [u32; 4], inp: &[u32; 4]) {
     const DELTA: u32 = 0x9E37_79B9;

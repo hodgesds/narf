@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! `brcmfmac` PCIe shared-memory map — TCM ("BAR2 / dongle RAM")
 //! protocol the firmware publishes at the address written into the
 //! last 4 bytes of the firmware blob's RAM region.

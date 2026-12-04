@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 9p page-cache coherence matrix (#742): the scenarios that fit a
 //! versioned, server-owned filesystem.
 //!

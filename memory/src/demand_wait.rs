@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wait for the owner of a same-page demand fault (Linux folio wait).
 //!
 //! The region lock serializes claim retirement with waiter registration.

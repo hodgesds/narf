@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2001, 2002 Andy Grover <andrew.grover@intel.com>
+// Copyright (C) 2001, 2002 Paul Diefenbaugh <paul.s.diefenbaugh@intel.com>
+// Linux sources for portions of this file:
+// - drivers/acpi/ac.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! ACPI AC Adapter (`ACPI0003`) — `_PSR` presence + notification stream.
 //!
 //! Spec: ACPI 6.5 §10.3 AC Adapters and Power Source Objects.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! QCA6174 hw3.2 / QCA9377 hw1.1 ROM clock setup. Ordering follows
 //! Linux ath10k/hw.c::ath10k_hw_qca6174_enable_pll_clock exactly.
 

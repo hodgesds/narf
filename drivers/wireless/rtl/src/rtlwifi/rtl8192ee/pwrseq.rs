@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2014 Realtek Corporation.
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
 // Generated mechanically from Linux rtlwifi/rtl8192ee/pwrseq.{c,h}.
 // source sha256 (pwrseq.h): ae6be07839cd6b7a015502964472ef75608f859192969d8eaa667cb415f287b9
 use crate::rtlwifi::power::*;

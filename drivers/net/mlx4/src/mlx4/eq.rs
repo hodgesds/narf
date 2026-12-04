@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Event Queue (EQ) context, EQE decoder, and consumer-index doorbell.
 //!
 //! Reference: ConnectX-3 PRM §16.3 ("Event Queue Context") +

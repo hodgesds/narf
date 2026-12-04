@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smoke for the `narf_led_submit` kfunc.
 //!
 //! Registers under `bpf/leds` (so `cargo narf test test --subsystem bpf` prefix-matches).

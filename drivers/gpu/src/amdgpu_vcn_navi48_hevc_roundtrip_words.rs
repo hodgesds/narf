@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed encoder SPS/PPS parameters and dynamic output length for roundtrip.
 //! This constructor is intentionally not a client bitstream parser.
 use super::Error;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Linux kernel credits: see LICENSES.md.
+
 // VCN5 packet sequence adapted from IGT 2.4 tests/amdgpu/amd_vcn.c:
 // Copyright 2023 Advanced Micro Devices, Inc.
 // Copyright 2014 Advanced Micro Devices, Inc.

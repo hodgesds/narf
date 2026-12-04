@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Image hook for the QEMU soak (`run-soak.sh`): what the CachyOS smoke image
 # needs on top of `base` to carry a desktop-like load.
 #

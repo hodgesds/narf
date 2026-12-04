@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reservations within an explicitly owned, CPU-visible VRAM range, and
 //! (`UnmappedPool`) within owned VRAM past the CPU-visible BAR.
 //!

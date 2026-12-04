@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pure opt-in CCK-only14 geometry/planning; no native/factory/host RF grant.
 use super::*;
 use crate::station_security::RawFrame;

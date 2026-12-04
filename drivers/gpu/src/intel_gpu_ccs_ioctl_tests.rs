@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // A compressed primary committed through the KMS presenter
 // (`narf.intel.ccs=1`): display 14 `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`
 // on the i915 personality. Independent literals from Linux 7.4-rc4

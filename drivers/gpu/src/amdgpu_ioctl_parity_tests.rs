@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! amdgpu private-ioctl errnos and semantics against Linux
 //! (amdgpu_ctx.c, amdgpu_cs.c, amdgpu_gem.c).
 use crate::amdgpu_ctx::{dispatch as ctx_dispatch, CtxState};

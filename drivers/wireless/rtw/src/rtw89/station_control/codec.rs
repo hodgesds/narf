@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact AX-v0 MAC0/MACID0 fields. No firmware/radio or key authority.
 fn word(bytes: &mut [u8], index: usize, value: u32) {
     bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());

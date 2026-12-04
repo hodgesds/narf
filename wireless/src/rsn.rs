@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RSN (Robust Security Network) Information Element (clean-room).
 //!
 //! Spec: IEEE Std 802.11-2020 §9.4.2.24. Public IEEE document.

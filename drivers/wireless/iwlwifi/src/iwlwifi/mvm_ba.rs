@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native Qu/API77 Block Ack ownership. TLC43 owns TX negotiation/retries;
 //! recipient agreements use ADD_STA48 or BAID_ML_SUPPORT CONFIG v1/v2,
 //! with the same host reorder and retirement owner (Linux mvm/sta.c).

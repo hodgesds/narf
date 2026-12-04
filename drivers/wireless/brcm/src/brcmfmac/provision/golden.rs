@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 // Independent Python struct/hashlib NBSP v1 encoder; synthetic test identities only.
 const MANIFEST_BYTES: [u8; 1248] = [
     0x4e, 0x42, 0x53, 0x50, 0x01, 0x00, 0x10, 0x00, 0xe0, 0x04, 0x00, 0x00, 0x02, 0x00, 0x68, 0x02,

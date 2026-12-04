@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Source B terminal emission closure. These finite MMIO operations can run
 //! from Drop, even after calibration permission is revoked. Device authority
 //! is still required. They neither finish XTAL shutdown nor prove RF/DMA idle.

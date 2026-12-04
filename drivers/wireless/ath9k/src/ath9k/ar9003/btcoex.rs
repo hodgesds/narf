@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Bluetooth coexistence glue (`btcoex.c`): scheme selection, the MCI
 //! defaults, the WLAN weight tables, the 2WIRE/3WIRE enable/init paths
 //! and the scheme dispatcher.

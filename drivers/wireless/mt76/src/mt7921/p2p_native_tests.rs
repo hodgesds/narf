@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Literal native CNM/release-feature regressions for the next role batch.
 //! Not registered until the runtime source graph is wired coherently.
 use crate::mt7921::{

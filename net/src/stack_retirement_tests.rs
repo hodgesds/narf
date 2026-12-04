@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Final-ACK receipts use actual revoked grants and exact removed entries.
 use super::*;
 fn withdrawn() -> Result<(), &'static str> {

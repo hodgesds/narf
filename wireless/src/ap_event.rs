@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed AP receive delivery to the exact requesting socket. The retained
 //! grant supplements actual native copy/RF/peer proof; it supplies none.
 use super::*;

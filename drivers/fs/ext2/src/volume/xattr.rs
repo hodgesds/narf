@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext2/3/4 extended attributes, including POSIX ACLs — `fs/ext4/xattr.c`
 //! and `fs/ext4/acl.c`.
 //!

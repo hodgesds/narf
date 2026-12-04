@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real Xe/GuC/PPGTT GPU joins. Literal semaphore encoding is from pinned
 // MIT i915 intel_guc_submission.c; stores/flushes from xe_ring_ops.c.
 use super::*;

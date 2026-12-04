@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded GC12.0.0/12.0.1 wave32 compute proof, on the retained VMID0 test pages.
 //! PM4 logical SH offsets follow Mesa 26.0 ac_cmdbuf.c/si_compute.c;
 //! these are NOT the physical GC12 MMIO register offsets.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The LED engine worker: periodic delayed work that advances the trigger
 //! engine ([`crate::triggers::tick`]) and applies queued external commands.
 //!

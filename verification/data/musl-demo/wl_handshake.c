@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Minimal libwayland handshake: a wl_display server advertising a
  * wl_compositor global, and a client that connects over a socketpair,
  * gets the registry, and receives the global. Proves the Wayland wire

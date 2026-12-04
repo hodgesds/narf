@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Station WoWLAN over the TLV WMI dialect (Linux `wow.c`, `wmi-tlv.c`).
 //!
 //! Only `wmi-tlv.c` implements the `gen_wow_*` ops; MAIN/10.x/10.4 images

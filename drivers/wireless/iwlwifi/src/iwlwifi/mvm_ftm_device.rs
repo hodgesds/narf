@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (AX200/AX201, API77 mvm) FTM initiator frontend (ftm_initiator.rs,
 //! mvm_ftm.rs): `iwl_mvm_start_pmsr` / `iwl_mvm_abort_pmsr` as ordered
 //! owner operations, the LOCATION_GROUP RX ahead of the station receive,

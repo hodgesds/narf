@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Data checksums (the CSUM tree).
 //!
 //! btrfs stores one checksum for every `sectorsize` block of file data in a

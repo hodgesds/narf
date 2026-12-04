@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Queue ownership. Every posted TX packet remains owned through its final
 //! DD, or a successful device-wide DMA quiesce. An error is never a fence.
 

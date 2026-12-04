@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Distinct TID protocol/native ownership; expected wire fields are literal
 //! Linux mt76_connac_mcu_{wtbl,sta}_ba_tlv and mac80211 ADDBA fields.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — `SO_TIMESTAMPING` on inet sockets
 //! (`syscall_abi/tstamp`): the option (`sock_set_timestamping`,
 //! `sk_getsockopt`), a send's `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control

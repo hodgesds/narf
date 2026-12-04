@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMDGPU GFX / compute / SDMA / VCN ring submission scaffolding — clean-room.
 //!
 //! Reference: AMD KGD (Kernel-mode Graphics Driver) public ring

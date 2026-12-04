@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Workqueues — Linux `kernel/workqueue.c` (concurrency-managed workqueues).
 //!
 //! A [`WorkStruct`] is a deferred function call. [`queue_work`] puts it on a

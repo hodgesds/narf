@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source-matched `rtw8822b.c::rtw8822b_mac_init`; host DMA/MAC gates remain
 //! closed. Every `WLAN_*`/`FAST_EDCA_*` value `rtw8822b.c` defines is
 //! numerically identical to the RTL8821C set, so the same frozen value table

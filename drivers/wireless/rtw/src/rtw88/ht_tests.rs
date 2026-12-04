@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Composed native HT cases shared by the two exact-chip fixture adapters.
 //! Expected protocol/register values are authored literals, never production encoders.
 use super::*;

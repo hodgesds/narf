@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HPET periodic-mode `ClockEvent` backend.
 //!
 //! Wires HPET periodic-mode arming (`narf_time::hpet::arm_periodic`)

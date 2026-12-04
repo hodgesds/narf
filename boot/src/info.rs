@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BootInfo types. Post-validation, callers treat these as trusted.
 
 use narf_memory::{PhysAddr, VirtAddr};

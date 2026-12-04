@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module manifest.
 //!
 //! Parsed from the `.modinfo` section's NUL-separated key=value list.

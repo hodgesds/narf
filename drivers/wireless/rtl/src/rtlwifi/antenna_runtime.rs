@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Retained native source automatic EE hardware/SMART antenna transitions.
 use super::super::super::{antenna, radio, tracking};
 use super::*;

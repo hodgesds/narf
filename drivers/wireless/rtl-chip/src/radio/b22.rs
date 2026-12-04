@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RTL8822BE ("B22") BB/RF register programming after the PHY tables, generic
 //! over [`RegIo`]: the `rtw8822b_phy_set_param` tail (`finish_set_param`), the
 //! `rtw8822b_set_channel` program and the measured readback checks. No step

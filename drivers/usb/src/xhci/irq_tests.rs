@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the interrupter service order (Linux `xhci_irq` /
 //! `xhci_handle_events`). The fake records every register access and
 //! demux step the service makes, so the order — EINT, IMAN.IP, drain,

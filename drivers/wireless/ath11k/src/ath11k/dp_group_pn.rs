@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Host replay detection for group-addressed data (the multicast PN/TSC
 //! check).
 //!

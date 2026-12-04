@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Deterministic peers for wireless driver conversation tests (#706, A2).
 //!
 //! The kit speaks ordinary 802.11 management/EAPOL and Ethernet/DHCP. Native

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 SMP bring-up via INIT-SIPI-SIPI.
 //!
 //! `start_aps()` mirrors the aarch64 PSCI flow but for x86_64:

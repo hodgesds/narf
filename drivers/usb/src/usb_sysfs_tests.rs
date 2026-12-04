@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB sysfs smokes: root hubs, devices nested under hubs, interfaces,
 //! the uevents and the /sys/bus/usb and /sys/dev/char links.
 

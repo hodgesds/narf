@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RPMB (Replay Protected Memory Block) authenticated-frame protocol —
 //! clean-room.
 //!

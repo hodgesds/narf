@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! What ath11k needs from the kernel, under one name in both builds.
 //!
 //! The driver logic (MHI, QMI/QRTR, CE, HTC, WMI, HAL, DP, MAC) is written

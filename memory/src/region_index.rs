@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fallible ordered index used by the base-page VMA table.
 //!
 //! `alloc::collections::BTreeMap` has no API for reserving the nodes an

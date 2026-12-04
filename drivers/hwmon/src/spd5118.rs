@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SPD5118 — the JEDEC DDR5 SPD hub's temperature sensor.
 //!
 //! Port of Linux `drivers/hwmon/spd5118.c` (hwmon half). Every DDR5

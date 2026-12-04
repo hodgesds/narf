@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The engine owner behind the RDNA2 client path.
 //!
 //! `amdgpu_navi22_cs` serves an RDNA2 card's clients on the verified kernel

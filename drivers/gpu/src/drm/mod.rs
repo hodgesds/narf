@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM — Direct Rendering Manager kernel-mode-setting framework.
 //!
 //! This module provides the NARF DRM subsystem — a minimal but

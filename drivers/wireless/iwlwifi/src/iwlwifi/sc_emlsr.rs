@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! EMLSR (enhanced multi-link single radio) policy for the native Sc/Bz
 //! station MLD. Pure decision state mirroring Linux 7.3 iwlwifi
 //! mld/{mlo.c,mlo.h,iface.h,constants.h} and fw/api/{mac-cfg,datapath}.h.

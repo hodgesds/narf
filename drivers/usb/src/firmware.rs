@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-upload helper for USB class drivers.
 //!
 //! Several USB chips load their runtime firmware via a bulk-OUT

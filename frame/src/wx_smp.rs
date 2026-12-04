@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMP exercise for the JIT-text W^X seal.
 //!
 //! Spec: `bpf/specification/spec.md` §8.6.

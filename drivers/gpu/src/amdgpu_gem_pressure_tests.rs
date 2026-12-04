@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! What GEM does when memory is short: how system backing walks the buddy
 //! orders (ttm_pool_alloc), and where a synchronous relocation copies a
 //! buffer (ttm_bo_move_memcpy runs under the buffer's reservation, a

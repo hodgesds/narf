@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // System V semaphores + message queues smoke. Exercises the create →
 // op → control → remove flow for both. semctl is issued raw (it is a
 // varargs/union-semun call) while the data ops use the musl wrappers.

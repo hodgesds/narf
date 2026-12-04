@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // epoll wakes an X server's clients exactly the way os/ospoll.c arms them.
 //
 // Xwayland answered every client slowly on NARF (xprop took seconds; fish,

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 administrative IFF_UP/IFF_DOWN (mac80211 `ieee80211_open` /
 //! `ieee80211_stop` → `drv_start`/`drv_stop` → `rtl8xxxu_start`/
 //! `rtl8xxxu_stop`) with scheduler-owned native USB work, as the RTL8188EU

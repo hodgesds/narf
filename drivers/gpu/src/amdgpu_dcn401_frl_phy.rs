@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native FRL transmitter DISABLE followed by dccg401_disable_hdmicharclk.
 //! Firmware owns RDPCS. Only fresh lane/TX-clock readback permits root parking.
 use super::super::super::{CLOCK as OTG_CLOCK, CONTROL as OTG_CONTROL};

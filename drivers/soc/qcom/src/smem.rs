@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualcomm shared memory (SMEM) manager.
 //!
 //! Linux `drivers/soc/qcom/smem.c`. SMEM is a carve-out shared by every

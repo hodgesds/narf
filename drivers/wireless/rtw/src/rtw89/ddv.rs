@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! AX physical EFUSE reads with one retained owner for uncertain operations.
 //! Linux efuse.c: DDV uses CTRL0x30/RDY29/ADDR[26:16], bank0 on8852A,
 //! PMC/isolation power-cut controls elsewhere and burst on8852B cutA.

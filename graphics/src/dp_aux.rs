@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - drivers/gpu/drm/display/drm_dp_helper.c
+// - include/drm/display/drm_dp.h
+
 //! DisplayPort AUX channel + DPCD register set (clean-room).
 //!
 //! References (public-only):

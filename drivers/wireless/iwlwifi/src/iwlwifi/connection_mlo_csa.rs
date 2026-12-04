@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! MLO channel-switch following for the native Sc/Bz station MLD. mac80211
 //! follows a CSA per link (mlme.c `ieee80211_sta_process_chanswitch` with
 //! the link's own `link->u.mgd.csa` state) and iwl mld adds the EMLSR

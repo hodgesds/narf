@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Child of the exact firmware PCI backend: no new device/cap/ring owner.
 use super::{barrier, dma_address, Native, Registers, State};
 use crate::rtw88::{

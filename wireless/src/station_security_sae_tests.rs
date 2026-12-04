@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPA3-SAE / PMF station owner: AKM 8 4-way with IGTK, CCMP-protected
 //! unicast robust management frames and BIP group management frames.
 use super::*;

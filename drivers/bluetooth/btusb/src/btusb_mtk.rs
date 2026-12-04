@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MediaTek USB Bluetooth firmware setup (MT7921 / MT7922).
 //!
 //! MT792x controllers boot a ROM patcher: the host downloads the

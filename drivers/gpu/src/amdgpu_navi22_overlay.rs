@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The Navi22 slave (overlay) pipe: its lease from the six-pipe pool and its
 //! front end (HUBP + DPP + MPCC, no OPP of its own — the overlay's pixels
 //! reach the primary's OPP through the MPCC tree).

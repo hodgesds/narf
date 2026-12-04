@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-process FB connection registry.
 //!
 //! Each `(pid, scanout)` connection gets a unique `FbHandleId`. The

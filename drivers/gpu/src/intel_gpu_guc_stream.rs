@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded GuC event/crash relay with one source flush/cursor/ack owner.
 //!
 //! MIT Linux b90c984d: i915 intel_guc_log.c relay/control actions and

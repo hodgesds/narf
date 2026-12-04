@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-table pointers the bootloader handed over, kept for
 //! consumers that run long after `parse_raw` (the SMBIOS / DMI scan in
 //! `firmware/smbios/`).

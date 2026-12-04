@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! AHB bring-up smokes over the `ipq6018.dtsi` / `sc7280.dtsi`-shaped
 //! fixtures: the DT composition and the Linux step order with unwind.
 //! Fixture-only; nothing has run on IPQ / WCN6750 silicon.

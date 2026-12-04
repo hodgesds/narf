@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! QXL Virtual GPU Driver.
 //!
 //! Provides a basic driver for the QXL paravirtualized graphics card

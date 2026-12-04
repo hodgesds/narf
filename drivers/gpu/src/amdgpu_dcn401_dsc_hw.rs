@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 Display Stream Compression on a pipe's own DSC (pipe n's
 //! DSC is DSC n, dcn20_acquire_dsc by pipe index, fed from pipe n's OPP
 //! instance; with ODM 2:1, 3:1 or 4:1 each segment's pipe's OPP feeds that

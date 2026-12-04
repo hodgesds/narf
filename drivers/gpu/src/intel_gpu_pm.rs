@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel GPU power management: suspend/resume sequencing and
 //! honest PCI D-state transitions (Q9, #1015).
 //!

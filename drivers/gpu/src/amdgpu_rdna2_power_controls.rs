@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime RX 6000 power controls behind the DRM card's sysfs attributes:
 //! Linux `power_dpm_force_performance_level` and `pp_features`.
 //!

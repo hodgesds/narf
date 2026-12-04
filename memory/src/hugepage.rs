@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hugepage pool — 2 MiB and 1 GiB pages, separate from the buddy.
 //!
 //! The buddy's `MAX_ORDER = 10` caps it at 4 MiB blocks. Workloads

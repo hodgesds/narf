@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ordered SDMA5.2 kernel VRAM work. A reset never completes a clear:
 //! the whole front request is replayed before any later recycled-range clear.
 use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};

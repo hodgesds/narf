@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interrupt affinity: Linux `kernel/irq/manage.c` `irq_update_affinity_hint`
 //! (`__irq_apply_affinity_hint(irq, m, false)`), the `desc->affinity_hint` a
 //! driver publishes for each of its vectors and user space (`irqbalance`,

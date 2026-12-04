@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The context an i386 call is handed to a native handler through when its
 //! arguments, or the layout the handler must use, differ from what the
 //! gate supplied.

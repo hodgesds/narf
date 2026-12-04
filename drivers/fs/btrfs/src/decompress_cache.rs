@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Verified extent-data cache: decompressed extents and uncompressed windows.
 //!
 //! A compressed btrfs extent (CachyOS: `compress=zstd:1`, up to 128 KiB of

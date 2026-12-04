@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Associated passive visits over the same native station/key/BA owners.
 use super::super::{receive_runtime::ScanConfig, service_runtime::Environment};
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phantom lifecycle. It aliases the retained main surface; no allocation or
 //! client fence may retire until firmware is disabled and this pipe drains.
 use super::*;

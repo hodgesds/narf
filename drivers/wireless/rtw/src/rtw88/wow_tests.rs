@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822CE WoW source-sequence fixtures against a register model. Expected
 //! values derive from Linux 7.3-rc4 `rtw88/wow.c`, `fw.c`, `fw.h`, `reg.h`.
 use super::super::firmware_transport::preflight_image;

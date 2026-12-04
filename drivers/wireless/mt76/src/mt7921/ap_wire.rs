@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Source-backed AP BSS, peer WTBL and embedded beacon TXD requests.
 //! Linux mt7921/mcu.c mt7921_mcu_uni_add_beacon_offload and
 //! mt76_connac_mac.c mt76_connac2_mac_write_txwi, BSS0/OMAC0/global WCID0.

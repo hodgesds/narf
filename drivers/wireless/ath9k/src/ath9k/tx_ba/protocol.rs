@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! One source-bound BE/TID0 sender. No key, PN or radio authority is created.
 use super::{Grant, MAX_MEMBERS, RETRIES};
 use crate::ath9k::packet::Error;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe query results describe observed resources, never hypothetical engines.
 use crate::{
     intel_gpu_engine::Engine,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Nonblocking EC gate admission for strict firmware receipts. The actual
 //! transaction body remains the same bounded EC command/address/data path.
 

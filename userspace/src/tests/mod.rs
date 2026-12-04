@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-crate kernel-test entries for `narf-userspace`.
 
 #[cfg(feature = "kernel-test")]

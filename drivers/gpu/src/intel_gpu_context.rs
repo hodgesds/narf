@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RCS default-context commands and non-terminated command-streamer steering.
 //!
 //! MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad: xe_wa.c lrc_was,

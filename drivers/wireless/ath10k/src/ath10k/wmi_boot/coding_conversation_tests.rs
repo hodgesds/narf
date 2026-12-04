@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! HT LDPC and one-stream RX STBC over the retained native station owner.
 //! Firmware `ht_cap_info` LDPC 0x0040 / RX_LDPC 0x1000 / TX_LDPC 0x2000 /
 //! RX_STBC 0x0030, IEEE LDPC 0x0001 / TX STBC 0x0080 / RX STBC 0x0300,

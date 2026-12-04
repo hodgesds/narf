@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-network-namespace netfilter state.
 //!
 //! Namespace id zero is the initial network namespace.  Non-zero ids are

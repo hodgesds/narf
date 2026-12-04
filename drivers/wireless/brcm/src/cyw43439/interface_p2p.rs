@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Control-only Fullmac P2P_DEVICE WDEV (Linux `p2p.c`
 //! `brcmf_p2p_add_vif` / `brcmf_p2p_create_p2pdev` /
 //! `brcmf_p2p_start_device` / `brcmf_p2p_stop_device` /

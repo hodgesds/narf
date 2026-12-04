@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RPMh RSC + vote smokes. Expected register addresses come from the
 //! `rpmh-rsc.c` tables transcribed in `rpmh.rs` (2.7: command stride
 //! 20, control 0x14, msgid 0x30, addr 0x34, data 0x38, enable 0x1c;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `fsync` beside running operations: it waits for the operation in flight,
 //! not for the queue behind it; it returns at once for a file with nothing
 //! new; and concurrent `fsync`s share one commit.

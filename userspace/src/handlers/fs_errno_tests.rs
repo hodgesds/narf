@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The errnos a damaged or limit-bound filesystem reports, through each
 //! syscall's mapper: Linux's EFSCORRUPTED (EUCLEAN), EFSBADCRC (EBADMSG),
 //! EMLINK and ENAMETOOLONG, never the mapper's fallback.

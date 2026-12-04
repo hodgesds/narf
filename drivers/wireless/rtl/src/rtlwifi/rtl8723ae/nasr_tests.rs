@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Native retained firmware/factory/IQK/LCK/PA -> separately signed NASR.
 //! This is a child of runtime_tests::retained_tests::supervision_tests.
 use super::super::super::super::station_policy::{self, Program as StationProgram};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-domain heap for module allocations.
 //!
 //! Module images cannot carry an MTE allocation tag: instruction fetch and

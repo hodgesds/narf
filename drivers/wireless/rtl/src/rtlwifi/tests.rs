@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! rtlwifi smoke tests.
 //!
 //! All smokes are pure-data (no live MMIO): PCI-ID table coverage, EFUSE

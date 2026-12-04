@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! EMLSR policy vectors authored from Linux mld/mlo.c semantics; they
 //! exercise decisions only and claim no firmware or RF behaviour.
 use super::*;

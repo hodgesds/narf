@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 PSP13.0.0 ring claim, kind gates, and the step-1 ring dispatch
 //! sequence, with no device I/O.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 RSS — Linux `hw_atl_b0_hw_rss_hash_set`, `hw_atl_b0_hw_rss_set`,
 //! `hw_atl_b0_hw_init_rx_rss_ctrl1`. `hw_atl2` uses the key half
 //! (`hw_atl2_ops.hw_rss_hash_set`); A0's ops are the same algorithm

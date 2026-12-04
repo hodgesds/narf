@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native TMDS HDMI black video on a prepared link: optc401_enable_crtc, the
 //! second setup_dio_stream_encoder FIFO reset of dcn401_enable_stream (now with
 //! symclk live), then dcn30_set_avmute(false). Stopping mutes first and holds

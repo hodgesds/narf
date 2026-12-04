@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native HDMI FRL link start, training patterns and FFE, as Linux's
 //! enable_link_hdmi_frl drives them on DCN401. The PHY, HDMICHARCLK and
 //! the HPO FRL link encoder come up by firmware (hpo_frl_link_enc3_enable_

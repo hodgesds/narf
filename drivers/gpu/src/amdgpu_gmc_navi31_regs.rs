@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31/32/33 (GC 11.0.x, MMHUB 3.0.0) and Strix Point (GC 11.5.0,
 //! MMHUB 3.0.1/3.0.2) GMC register tables.
 //!

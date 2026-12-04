@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module platform: the built-in platform's names over `narf-module-rt` and
 //! the KABI (`modules/src/kabi.rs`).
 //!

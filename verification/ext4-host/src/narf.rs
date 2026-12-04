@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Mounting and reading an ext4 image through NARF.
 //!
 //! The image is registered in the block registry as a partition (so every

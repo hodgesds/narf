@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // renameat2(2) smoke. Exercises RENAME_NOREPLACE: renaming to a
 // non-existent name succeeds, renaming over an existing name fails
 // with EEXIST. Uses /dev/shm (writable tmpfs) and the raw syscall()

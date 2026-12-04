@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // /proc/self/fd/N is a magic link: following it jumps to the fd's own file,
 // even when that file is a symlink opened with O_PATH|O_NOFOLLOW.
 //

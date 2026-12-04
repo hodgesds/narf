@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 backplane access — window paging codec.
 //!
 //! Reference: **CYW43439 datasheet Rev. 03 §6.5 ("Backplane access

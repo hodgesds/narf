@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact 22000 firmware selection from discovered MAC/RF identity.
 //! Linux cfg/22000.c and iwl-drv.c::iwl_drv_get_fwname_pre.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

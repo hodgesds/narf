@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2013 Intel Corporation
+// Linux sources for portions of this file:
+// - include/drm/intel/pciids.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Intel PCI identities shared by built-in and loadable registration.
 
 /// Intel Corporation (PCI Special Interest Group ID).

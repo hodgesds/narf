@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Queued virtio-blk smokes against QEMU's `virtio-blk-pci` (`vblk0`):
 //! several requests at the device at once through the registry device's
 //! queue, data intact under interleaved writers, and a dropped request

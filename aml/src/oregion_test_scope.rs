@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 #[derive(Debug)]
 pub(crate) struct TestRegions {
     regions: alloc::vec::Vec<super::OpRegionInfo>,

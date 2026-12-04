@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401 VUPDATE_NO_LOCK interrupt source ownership. The independent IH
 //! service alone enables, acknowledges and masks these OTG register bits.
 //! Linux irq_service_dcn401.c vupdate_no_lock_int_entry and generic set/ack.

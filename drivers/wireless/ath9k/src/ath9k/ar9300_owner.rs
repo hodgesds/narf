@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9380/AR9390 (`0x0030` PCIe, `hw.h::AR9300_DEVID_PCIE`), AR9580
 //! (`0x0033`, `hw.h::AR9300_DEVID_AR9580`), AR9462 (`0x0034`,
 //! `hw.h::AR9300_DEVID_AR9462`) and AR9565 (`0x0036`,

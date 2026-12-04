@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Ethernet → 802.11 data frames for a station vif — what mac80211 does
 //! between `ieee80211_subif_start_xmit` and `ath11k_mac_op_tx` when the
 //! vdev's TX encapsulation is NATIVE_WIFI (Linux's default

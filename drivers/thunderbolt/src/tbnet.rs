@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ThunderboltIP netdev: an Ethernet-class [`narf_net::Interface`]
 //! whose frames cross a host-to-host XDomain link as ThunderboltIP
 //! data frames.

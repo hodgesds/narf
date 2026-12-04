@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Serialize the complete synchronous admission/power/publication transaction.
 use core::sync::atomic::{AtomicBool, Ordering};
 struct Claim<'a>(&'a AtomicBool);

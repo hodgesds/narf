@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux generic-netlink control-family responder.
 //!
 //! `libnl` and tools such as `iw` discover generic-netlink families by

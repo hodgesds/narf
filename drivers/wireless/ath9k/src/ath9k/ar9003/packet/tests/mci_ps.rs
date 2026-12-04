@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! RAM-only signed-format inputs; no board measurement, over-air result or
 //! physical qualification is asserted. The reactive AP reads actual EDMA
 //! payload/controls and supplies native status/RX descriptors. The same

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Extent-tree backreference maintenance: Linux's delayed-ref semantics for
 //! tree blocks and data extents that may be shared with snapshots.
 //!

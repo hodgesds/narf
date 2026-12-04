@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Gen9/Gen11/Gen12 RC6 — render power conservation and the
 //! coarse power-gating configuration that feeds it.
 //!

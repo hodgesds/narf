@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Associated scans retain station RX, key/control work and packet retirement.
 //! Firmware owns off-channel dwell and returns to the operating channel
 //! (Linux mt7921_hw_scan / mt76_connac_mcu_hw_scan).

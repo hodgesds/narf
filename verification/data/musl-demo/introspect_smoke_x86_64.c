@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Process-introspection smoke: pidfd_getfd + kcmp, issued raw via
 // syscall(2) (musl gates/omits these wrappers). Open a pidfd on ourselves,
 // clone a pipe read-end out of our own process through it, confirm the

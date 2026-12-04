@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! 5GHz TX A-MSDU admission, RA-report size bound and ADDBA A-MSDU bits.
 use super::super::super::packet_format::{
     transmit_profile, Aggregation, DataProfile, Queue, VhtRates, MAX_MPDU, MAX_TX_MPDU,

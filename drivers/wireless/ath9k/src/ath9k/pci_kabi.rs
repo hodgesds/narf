@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! The module build's PCI binding (`ath9k.ko`): every chip owner's built-in
 //! `probe` bus half over the KABI instead of `narf_bus`, then that owner's
 //! own `bring_up` — the same code the built-in probe runs.

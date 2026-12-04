@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact GO group transmit PN. Real host CCMP/GCMP uses native encryption
 //! bypass; no firmware PN estimate or receive replay floor is reported as
 //! GTK RSC. GCMP (IEEE 802.11-2020 12.5.5, mac80211 wpa.c

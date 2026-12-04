@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Keyrings smoke: add_key / request_key / keyctl against NARF's in-kernel
 // key store. No musl wrappers exist for these (keyutils is a separate
 // library), so they're issued raw. Exercises the full lifecycle: add, read

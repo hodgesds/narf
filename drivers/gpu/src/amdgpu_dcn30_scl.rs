@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.0 scaling geometry: `resource_build_scaling_params` (`dc_resource.c`)
 //! as DC runs it on DCN3.0, where `use_spl` is off, for one pipe of a linear
 //! RGB primary that amdgpu_dm placed with `amdgpu_dm_plane_fill_dc_scaling_info`

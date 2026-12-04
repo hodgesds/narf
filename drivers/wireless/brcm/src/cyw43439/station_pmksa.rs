@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Firmware PMKSA/PMKID cache (`pmkid_info`).
 //!
 //! Linux brcmfmac `cfg80211.c` keeps a host `brcmf_pmk_list_le` of at most

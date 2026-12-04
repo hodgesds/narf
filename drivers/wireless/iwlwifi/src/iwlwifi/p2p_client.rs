@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Physical P2P client7 planning and current role-owned beacon NoA.
 //! Protocol device addresses never replace the actual local/BSSID key owner.
 use super::{

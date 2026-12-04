@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A concrete reference interpreter, for differential testing.
 //!
 //! This is the whole reason the verifier is a dependency-free crate. An

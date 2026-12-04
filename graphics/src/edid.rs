@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VESA E-EDID 1.4 parser — clean-room.
 //!
 //! Reference: VESA Enhanced Extended Display Identification Data

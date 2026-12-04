@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Peer measurement (cfg80211 `net/wireless/pmsr.c`, the
 //! `cfg80211_pmsr_*` structures of `include/net/cfg80211.h`): the FTM
 //! request a driver's `start_pmsr` receives, the results it reports and

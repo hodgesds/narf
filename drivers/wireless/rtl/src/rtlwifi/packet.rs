@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Native RTL8188EE linked-descriptor packet ownership, initially polled.
 //! No host receipt implies AP acknowledgement. OWN clear is the vendor's
 //! terminal host/DMA receipt; publication, RX and stop keep exact DMA owners.

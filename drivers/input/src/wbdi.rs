@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Windows Biometric Device Interface (WBDI) descriptor recogniser
 //! + Microsoft OS Descriptor 2.0 codec — clean-room.
 //!

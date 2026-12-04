@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `wow::Io` on the retained station firmware owner, Linux 7.3-rc4
 //! `rtw88/wow.c` (`rtw_wow_swap_fw`, `rtw_wow_config_*_rsvd_page`) over the
 //! native swap window (`reserved_page::Backend` swap mode + `pci_swap.rs`).

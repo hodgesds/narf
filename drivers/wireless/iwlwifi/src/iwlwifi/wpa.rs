@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi WPA2/RSN — HMAC-SHA1 primitive + 4-way handshake glue.
 //!
 //! Stage 4: provides the `HmacSha1` adapter that fulfils the

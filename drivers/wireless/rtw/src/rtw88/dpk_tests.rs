@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822C DPK calibration/tracking regressions against a byte-addressed
 //! register model. Expected values are derived from Linux
 //! `rtw8822c.c::rtw8822c_do_dpk`/`rtw8822c_dpk_track`.

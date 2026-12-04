@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! PCI facts shared by the built-in binding (`pci.rs`) and the module's
 //! (`pci_kabi.rs`): probe errors, the identity register reads, the probe
 //! window check, the L1 remap planner, and the per-chip names and

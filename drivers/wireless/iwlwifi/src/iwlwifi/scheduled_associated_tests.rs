@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Associated MLD periodic scans retain the actual serving-link/key/port
 //! owner. Firmware execution is modeled; native TFH/RFH/leases are real.
 use super::super::super::super::{bz_fixture, gen3_fixture};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw CURSOR2 -> Card projection/FIFO -> real Gen12 WC/GGTT/DSB/latch.
 // LUT and joint primary/color capability remains deliberately absent.
 use super::*;

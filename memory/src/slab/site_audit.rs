@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Allocation-site attribution for live heap memory (`/proc/narf/slab_sites`).
 //!
 //! The per-class counters say *which size* holds the heap; this says *who*.

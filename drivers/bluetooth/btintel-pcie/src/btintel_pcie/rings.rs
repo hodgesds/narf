@@ -1,9 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2024 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/bluetooth/btintel_pcie.c (GPL-2.0-or-later)
+// - drivers/bluetooth/btintel_pcie.h (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Intel PCIe Bluetooth DMA rings — the HCI transport.
 //!
 //! ## Reference
 //!
-//! Linux v7.3-rc4 `drivers/bluetooth/btintel_pcie.{c,h}` (GPL-2.0;
-//! NARF is GPL-2.0-or-later so adaptation is permitted):
+//! Linux v7.3-rc4 `drivers/bluetooth/btintel_pcie.{c,h}` supplies the
 //! `struct ctx_info`, `tfd`, `urbd0`, `frbd`, `urbd1`, `rfh_hdr`,
 //! `btintel_pcie_alloc`, `btintel_pcie_init_ci`,
 //! `btintel_pcie_prepare_tx` / `_rx`, `btintel_pcie_send_sync`,

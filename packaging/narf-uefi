@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Install the package-owned NARF UEFI payload on a mounted EFI System
 # Partition. The loader, kernel, and primary config are isolated under
 # EFI/NARF. boot/limine/limine.conf is a marked fallback for GRUB chainloads

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multi-queue block dispatch.
 //!
 //! Spec: `block/specification/spec.md` (Stage-4 deliverable — the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Regulatory: firmware reg rules → regdomain → wiphy channel flags →
 //! `WMI_SCAN_CHAN_LIST_CMDID` parameters.
 //!

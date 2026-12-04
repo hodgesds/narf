@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained child of prepared_8922a: retain its original owner alongside checked
 //! ring/RX storage, with no ordinary Prepared API exposed through this wrapper.
 use super::Prepared8922a;

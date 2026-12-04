@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Station statistics: rate_n_flags decoding (iwl_mvm_set_sta_rate), the
 //! RX signal, TX status accounting, the v15 / OPER / PART1 statistics
 //! layouts and the published GET_STATION / GET_SURVEY records.

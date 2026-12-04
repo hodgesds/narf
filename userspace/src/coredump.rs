@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Userspace ELF coredump generator.
 
 use crate::handlers::{poll_blocking, resolve_cwd_path, resolve_parent_dir_async};

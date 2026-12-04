@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG I1 threshold actor. MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad
 //! xe_hwmon.c::{xe_hwmon_pcode_read_i1,xe_hwmon_pcode_write_i1,
 //! xe_hwmon_power_curr_crit_read,xe_hwmon_power_curr_crit_write}, xe_pcode_api.h.

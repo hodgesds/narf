@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real NEW/DEL dispatch, registration and exact-socket terminal ownership.
 //! Held callbacks model only the shared boundary; native MCU tests are separate.
 use super::*;

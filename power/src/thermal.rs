@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Thermal zones + throttling.
 //!
 //! Spec: `power/specification/spec.md` (Stage-4 deliverable per

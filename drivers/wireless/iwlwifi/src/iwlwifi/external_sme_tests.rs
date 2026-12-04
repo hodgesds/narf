@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! External-supplicant contract: CONNECT element handling
 //! (`ieee80211_mgd_assoc` / `ieee80211_send_assoc`), the controlled port
 //! (rx.c `ieee80211_frame_allowed`, `ieee80211_deliver_skb_to_local_stack`;

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build the mt-echo server (musl-static, for NARF) + the host loadgen,
 # and verify the server is a static ELF.
 #

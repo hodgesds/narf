@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The resume environment (power-suspend design §6): the early
 //! context that stands up before any restored state is trusted,
 //! locates the suspend image, drives its factors through the

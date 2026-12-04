@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 use super::*;
 
 fn smoke_mvm_shared_memory_native_query_retains_owner_and_reports_opaque_fifos() -> TestResult {

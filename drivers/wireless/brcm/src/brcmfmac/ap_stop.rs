@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Denial-only stop/cancellation under the original native physical lease.
 //! Failed/missing receipts retain the Runtime's mappings; host metadata or a
 //! completed-prefix drain never proves firmware MAC/FIFO/DMA quiescence.

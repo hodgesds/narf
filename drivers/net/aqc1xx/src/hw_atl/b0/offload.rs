@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 offloads — Linux `hw_atl_b0_hw_offload_set` (TX/RX checksum,
 //! LSO, outer VLAN tag mode, LRO). `hw_atl2` uses it unchanged
 //! (`hw_atl2_ops.hw_set_offload`, the tail of `hw_atl2_hw_init`).

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Serialized B firmware scheduler register mailbox; actual firmware owns the
 //! CTN register after WCPU startup. Direct writes are not a scheduler receipt.
 use super::power::{self, Io};

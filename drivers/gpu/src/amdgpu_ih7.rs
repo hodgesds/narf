@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Navi48 OSSSYS7 interrupt-vector rings. Register source: Linux
 //! ih_v7_0.c, amdgpu_ih.c and osssys_7_0_0 headers. This owner initially polls;
 //! host interrupt delivery stays disabled until an MSI route is installed.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf(2)` — `BPF_OBJ_PIN` (6) and `BPF_OBJ_GET` (7).
 //!
 //! Pinning is what lets a BPF object outlive the process that made it. A

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native APU DisplayPort/HDMI bring-up: choose a mode from the sink's
 //! EDID, reserve a scanout, derive the mode math, and drive every block in the
 //! order Linux's `dcn20_hwseq.c` enable-stream path uses.

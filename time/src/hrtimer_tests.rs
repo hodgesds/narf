@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the per-CPU hrtimer bases (`time/hrtimer`).
 //!
 //! They run against the live per-CPU bases of the test CPU, alongside the

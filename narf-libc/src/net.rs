@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<arpa/inet.h>` byte-order + IPv4 address parsing surface.
 //!
 //! Path-B scope (Stage 4 Tier 3m): the load-bearing subset a user

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Owned linear RGB surface staging for native DCN401. Linux references:
 //! hubp401_program_surface_config, hubp401_set_viewport and
 //! hubp401_program_surface_flip_and_addr. Fetch remains blank and disconnected.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native encoding of explicit deployment board facts. No firmware extraction.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};

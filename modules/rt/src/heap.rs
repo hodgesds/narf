@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The module heap: `alloc` over `narf_kmalloc` / `narf_kfree`.
 //!
 //! The kernel heap does not record a block's layout, which is exactly the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host tests for the IR and CFG.
 //!
 //! The CFG's job here is narrower than Linux's `check_cfg()`, which exists to

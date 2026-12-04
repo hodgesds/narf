@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `DRM_IOCTL_XE_MADVISE` behind `narf.intel.svm=1`. MIT Linux 7.4-rc4
 //! `xe_vm_madvise.c` (`xe_vm_madvise_ioctl`, `madvise_args_are_sane`,
 //! `madvise_preferred_mem_loc`, `madvise_atomic`, `madvise_pat_index`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native HDCP fixtures (`drivers/gpu/intel_hdcp`).
 //!
 //! Every expected value is laid out by hand from the Linux sources

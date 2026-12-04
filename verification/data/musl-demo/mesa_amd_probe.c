@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Mesa AMD driver probe for NARF (Navi22 milestone 9).
 //
 // One binary, five subcommands, each printing grep-able `MESAPROBE` lines.

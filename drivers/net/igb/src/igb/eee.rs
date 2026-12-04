@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+
 //! EEE (Energy Efficient Ethernet, IEEE 802.3az) advertisement +
 //! ethtool get/set for the igb copper parts (82576, I350, I210/I211
 //! copper). Fiber/SerDes/SGMII parts have no copper PHY to negotiate

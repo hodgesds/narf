@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 display system suspend: the owned internal panel turned off before
 //! system sleep and relit after it, on Skylake, Kaby Lake, Coffee Lake and
 //! Comet Lake (display 9) and on Broxton and Gemini Lake (Gen9 LP). Opted in

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RSAES-OAEP-SHA256 (RFC 8017 §7.1) for RSA-3072.
 //!
 //! HDCP 2.x §1.3 wraps the master key `km` to the receiver's RSA-3072

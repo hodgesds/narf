@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The production generation supervisor, firmware/LLT/radio/packet owners
 //! and real DHCP client. The PCI register and DMA device remain inert.
 use super::super::super::super::super::super::{

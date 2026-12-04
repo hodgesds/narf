@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register and delay seams.
 //!
 //! [`RegIo`] is a 32-bit register window (Linux `readl`/`writel` on an

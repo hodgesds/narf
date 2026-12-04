@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — PID-namespace argument translation.
 //!
 //! Every syscall that takes a pid ARRIVING from userspace must resolve it in

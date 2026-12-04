@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Space allocator for the COW write path.
 //!
 //! When the volume has a **free-space tree** (`space_cache=v2`), the allocator

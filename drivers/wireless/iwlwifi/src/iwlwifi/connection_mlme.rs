@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Userspace MLME of the Gen3 station owner (`NL80211_CMD_AUTHENTICATE` /
 //! `ASSOCIATE`, AX210 mvm API89 and Bz/Sc mld). mac80211 mlme.c drives the
 //! exchange: `ieee80211_mgd_auth` → `ieee80211_prep_connection` (the AP STA

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! FullMAC single-station commands over retained BCDC or msgbuf runtimes.
 //! References: Linux brcmfmac/{common,cfg80211}.c and fwil_types.h.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux nfnetlink conntrack and nftables responder.
 //!
 //! `conntrack -L` sends an `IPCTNL_MSG_CT_GET` dump to

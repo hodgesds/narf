@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Antigua interrupt moderation — Linux `hw_atl2_hw_interrupt_moderation_set`.
 //!
 //! Owner in wave 1: lane data.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Boot-time diagnostic status panel.
 //!
 //! Paints a fixed-position summary of input-chain state into the

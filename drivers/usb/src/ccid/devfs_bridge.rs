@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/ccid<N>` devfs bridge for USB CCID smart-card readers.
 //!
 //! The CCID class driver ([`crate::ccid`]) binds readers and models

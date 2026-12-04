@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Upper / lower device links — Linux `dev->adj_list` (`net/core/dev.c`):
 //! `netdev_upper_dev_link`, `netdev_master_upper_dev_link`,
 //! `netdev_upper_dev_unlink` (`__netdev_upper_dev_link` /

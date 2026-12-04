@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The original API77 physical netdev parents the common actual control
 //! child. Original capabilities and every arbitrary power/source callback
 //! remain outside State; the child retains native work after waiter drop.

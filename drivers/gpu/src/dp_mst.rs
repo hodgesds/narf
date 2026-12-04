@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort MST sideband messaging and bandwidth math, ported from
 //! Linux's drm_dp_mst_topology.c / drm_dp_helper.c. Native Rust tests
 //! exercise production paths with retained static regression fixtures.

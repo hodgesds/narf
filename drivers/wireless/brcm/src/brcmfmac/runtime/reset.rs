@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Device reset and the dead-firmware stop proof.
 //!
 //! Linux v7.2 `pcie.c::brcmf_pcie_reset_device` (called by

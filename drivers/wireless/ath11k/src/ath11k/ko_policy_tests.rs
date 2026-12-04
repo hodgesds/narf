@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! `ath11k.ko` decisions ([`super::ko_policy`]) against Linux. Every
 //! expected value names its Linux origin; none is read back from the code
 //! under test.

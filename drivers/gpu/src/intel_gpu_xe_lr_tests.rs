@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Long-running Xe VMs (`DRM_XE_VM_CREATE_FLAG_LR_MODE`):
 // 1. Flag validation matrix on `VM_CREATE` (2, 3 valid; 4 invalid; 6 deferred to FAULT_MODE).
 // 2. Forbid fence-export `SYNCOBJ`/`TIMELINE_SYNCOBJ` out-syncs on `VM_BIND` and `EXEC`.

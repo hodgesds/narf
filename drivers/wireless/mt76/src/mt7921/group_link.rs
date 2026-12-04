@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The concurrent P2P group vif's station owner. Linux mt7921 keeps one
 //! `mt792x_vif` (BSS/OMAC/WMM from `mt7921_add_interface`) and one
 //! `mt792x_sta` (peer WCID from `mt76_wcid_alloc`) per vif; NARF opens the

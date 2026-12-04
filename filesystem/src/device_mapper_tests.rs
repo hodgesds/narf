@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device-mapper ABI lifecycle and secret-buffer regression tests.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};

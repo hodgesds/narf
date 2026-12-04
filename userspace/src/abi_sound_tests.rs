@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ALSA requests through the syscall boundary. Errno precedence comes from
 //! /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c; numeric values
 //! come from /usr/src/linux/include/uapi/asm-generic/{errno-base,errno}.h.

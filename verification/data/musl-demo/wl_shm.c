@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* libwayland wl_shm buffer test for NARF.
  *
  * The real test of fd-passing THROUGH the Wayland protocol (not just a

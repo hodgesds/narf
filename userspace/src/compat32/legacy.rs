@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The i386 entries that predate 64-bit time and 32-bit ids: the
 //! `*_time32` forms (`old_timespec32`, `old_timeval32`, `old_utimbuf32`)
 //! and the 16-bit uid/gid calls (`kernel/uid16.c`). Each is the native call

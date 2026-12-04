@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux DRM PRIME and VirtIO-GPU fence-fd ioctl ABI.
 //!
 //! Mesa opens the DRM **render** node (`/dev/dri/renderD1NN`) for its GBM/EGL

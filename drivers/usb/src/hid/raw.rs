@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raw HID over USB: the usbhid half of hidraw.
 //!
 //! Linux binds usbhid to every HID-class interface. Each becomes a

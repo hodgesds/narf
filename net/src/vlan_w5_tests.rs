@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VLAN device tests for the wave-5 ports (group `net/vlan`): the VLAN
 //! ethtool ops (`vlan_ethtool_ops`) and the GVRP / MVRP applicants
 //! (`net/802/garp.c`, `net/802/mrp.c`), the vconfig ioctls

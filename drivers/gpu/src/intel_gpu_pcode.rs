@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GT pcode mailbox codec — Gen12 display reads and the CDCLK
 //! frequency-request write.
 //!

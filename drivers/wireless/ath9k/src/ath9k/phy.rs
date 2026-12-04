@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285 baseband register preparation from Linux ar5008_phy.c,
 //! ar9002_phy.c, ar9002_hw.c, ar9002_initvals.h and eeprom_4k.c. Calibration and
 //! channel admission are separate stages; PHY activation stays disabled.

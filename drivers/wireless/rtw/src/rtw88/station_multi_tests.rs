@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained firmware/radio/CCMP/packet owners on the production
 //! multi-function publisher, with separate original qualification caps.
 use super::*;

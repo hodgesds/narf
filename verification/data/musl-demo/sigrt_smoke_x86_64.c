@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // RT-signal regression smoke — covers the three signal fixes behind the
 // stress-ng --sigrt hang. Success token "sigrt-ok".
 //

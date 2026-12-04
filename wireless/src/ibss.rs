@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IBSS (ad-hoc) protocol rules shared by drivers: cfg80211's
 //! `nl80211_join_ibss` / `__cfg80211_join_ibss` parameter contract and
 //! mac80211 `ibss.c` (probe-response/beacon construction, BSSID creation,

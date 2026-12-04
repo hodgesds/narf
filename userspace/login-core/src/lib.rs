@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Password hashing + `/etc/shadow` verification for NARF getty/login.
 //!
 //! Pure logic, no syscalls: this is the part of the login flow that can be

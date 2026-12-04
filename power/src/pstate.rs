@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! P-state driver — Intel HWP / SpeedStep + AMD legacy P-states.
 //!
 //! Spec: `power/specification/cpu-power.md` §1. Detection is

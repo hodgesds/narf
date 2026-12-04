@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9462 legacy20 station autosleep. N46S is a separate measured program,
 //! bound to the actual N46A preparation, completed calibration and selected
 //! power tables. It neither borrows AR9285 HT authority nor supplies any

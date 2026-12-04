@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Fresh reset/EEPROM/20->40 calibration with actual periodic ADC/IQ/PA/NF
 //! and retained T4/QoS/key/native descriptors. No board measurements supplied.
 use super::*;

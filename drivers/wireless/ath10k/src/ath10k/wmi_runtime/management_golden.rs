@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 // Full local Linux C management generators; no Rust encoder used.
 const AUTH_MAIN: &[u8] = &[
     0x6, 0x70, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x8, 0x9, 0xa, 0xb, 0xc, 0x0, 0x0, 0x0, 0x0, 0x0,

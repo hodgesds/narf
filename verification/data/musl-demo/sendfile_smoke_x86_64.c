@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sendfile(2) smoke. Use a memfd as the source file (avoids needing a
 // writable FS path), write a payload into it, then sendfile it into a
 // pipe and read it back out the other end. Success token "sendfile-ok".

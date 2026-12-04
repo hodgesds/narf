@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-mailbox decoders — `QUERY_FW`, `QUERY_DEV_CAP`, `QUERY_ADAPTER`.
 //!
 //! Each HCR command returns its result in a 4-KiB output mailbox whose bytes

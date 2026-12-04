@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `io` controller — block-I/O weight + per-device accounting.
 //!
 //! Presents the cgroup-v2 io interface:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Synchronous device-owner bridge to CPU alias revocation.
 use crate::FsError;
 use alloc::sync::Arc;

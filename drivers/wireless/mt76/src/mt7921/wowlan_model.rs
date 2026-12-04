@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Explicit test-only platform model for native WoW lifecycle regressions.
 //! A default model has no platform route; fixture
 //! admission never becomes a production backend input or Power grant.

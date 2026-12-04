@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 userspace MLME owner exchanges against the native model: one
 //! AUTHENTICATE (open, then an SAE commit that waits for userspace) from
 //! the active link, and one ASSOCIATE through the shared plan's external

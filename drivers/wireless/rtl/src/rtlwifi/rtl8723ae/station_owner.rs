@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Actual NASR-qualified original-port and closed-ring continuation. Station
 //! MLME/packet opening remains closed until its own AE dispatch is composed.
 use super::{

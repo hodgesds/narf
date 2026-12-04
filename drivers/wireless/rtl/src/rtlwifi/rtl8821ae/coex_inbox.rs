@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Bounded original RX reports. MP waits poll arrivals only; ordinary
 //! dispatch takes deferred reports first. No report is its own new arrival.
 

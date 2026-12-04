@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Gen12 DMC — Display Microcontroller firmware:
 //! container parsing, validation, program load, and the
 //! DC-state handoff the loaded program enables.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 // Fixed Rust descriptor reference vectors; see REFERENCE.md and provenance.json.
 pub const DESC_BYTES: usize = 96;
 pub const TX_STATUS_OFFSET: usize = 56;

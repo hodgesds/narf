@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Epoch variant — crossbeam-style reclamation.
 //!
 //! Spec: `rcu/specification/spec.md` §3.4. Each `pin()` snapshots the

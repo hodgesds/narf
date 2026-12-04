@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ATOM_FIRMWARE_INFO table walker — clean-room.
 //!
 //! Reference: AMD `AtomBios.h` (MIT-licensed; structure

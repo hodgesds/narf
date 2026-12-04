@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained API77 PHY ownership for the inactive MLD link. This preparation
 //! never activates a link, allocates a packet queue or authorizes transmission.
 use super::super::{boot_context::put32, firmware_api::FirmwareApi, station_api::Nvm};

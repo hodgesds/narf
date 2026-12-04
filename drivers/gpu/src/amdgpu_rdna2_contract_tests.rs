@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Internal inventory and serialized-ABI contracts. These execute the actual
 //! profile/admission functions; external source or hardware conformance is not
 //! established by these tests.

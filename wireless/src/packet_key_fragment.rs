@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Explicit CCMP fragment authentication and opaque key-color reassembly.
 //! Ordinary Key methods keep refusing fragments. No native/source/port grant.
 use super::*;

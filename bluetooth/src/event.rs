@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HCI Event codes + decoders — Bluetooth Core Spec 5.3 Vol 4 Part E §7.7.
 
 extern crate alloc;

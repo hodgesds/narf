@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-endpoint xHCI Transfer Ring (§4.9 + §6.4.1).
 //!
 //! A Transfer Ring carries Normal / Setup-Stage / Data-Stage /

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22/Navi48 cold-boot GDDR6 training (Linux psp_v{11,14}_0).
 //! Long training overwrites the bottom 32 MiB of VRAM. Its preimage and the
 //! training cache live in the owner, including across cancelled futures.

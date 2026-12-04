@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek RTL2832U DVB-T / SDR USB receiver driver.
 //!
 //! Extremely popular for Software Defined Radio (RTL-SDR).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM ioctl dispatch + wire-format structs.
 //!
 //! Implements the minimal set of DRM ioctls needed to drive a

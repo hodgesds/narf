@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG PUNIT PMT energy, using the GPU's own BAR0 and SoC remapper.
 //! Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad:
 //! xe_vsec.c::{bmg_telemetry,xe_guid_decode,xe_pmt_telem_read},

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Mounted below the module's `firmware_native`: the scalar adapter the
 //! RTL8723AE/RTL8821AE terminal parks drive (the built-in `park_native`),
 //! each access re-checking the function's command gate and identity.

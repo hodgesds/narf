@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real GuCGt/CT/scheduler + common physical recovery coordinator. The mailbox
 // transports actual native submissions; no fixture signals a fence or creates
 // Ready. This is not physical PCI/Owner/firmware-file/S3 execution coverage.

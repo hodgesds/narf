@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CMAC-AES128 (NIST SP 800-38B).
 //!
 //! CMAC is a block-cipher-based MAC that uses one block cipher

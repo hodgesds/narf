@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::{fake_pcie, FakeWindow};
 use crate::pci::{self, PciError, PciPowerState};
 use narf_capabilities::{Cap, Write};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_smu_navi22_telemetry::{Layout, Metrics};
 use narf_kernel_test::{kernel_test_in, TestResult};

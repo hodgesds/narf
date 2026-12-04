@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phase-1 provisional acceptance. **Now accepts nothing; delete it.**
 //!
 //! This existed because `narf_bpf_verifier::verify` returned

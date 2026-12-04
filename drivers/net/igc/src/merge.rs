@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! IEEE 802.3 MAC Merge software verification; Linux net/ethtool/mm.c.
 use super::hardware::Registers;
 use narf_net::nic::{Preemption, PreemptionStatus};

@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2011, Tom Herbert <therbert@google.com>
+// Linux sources for portions of this file:
+// - lib/dynamic_queue_limits.c (GPL-2.0-only)
+// - include/linux/dynamic_queue_limits.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Dynamic byte queue limits — Linux `lib/dynamic_queue_limits.c` and
 //! `include/linux/dynamic_queue_limits.h` (BQL).
 //!

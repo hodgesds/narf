@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — kernel-AIO (libaio) group.
 //!
 //! Exercises the synchronous libaio backend (see [[narf-libaio-sync-backend]]):

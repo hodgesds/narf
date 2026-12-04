@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Memory key (mkey) — Stage 13.
 //!
 //! Reference: public Mellanox PRM §8.4 ("Memory Translation +

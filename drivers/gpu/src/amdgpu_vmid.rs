@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2017 Advanced Micro Devices, Inc.
+// Copyright 2016 Advanced Micro Devices, Inc.
+// Copyright 2021 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/amdgpu_ids.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/gmc_v9_0.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMD VMID (virtual memory ID) management.
 //!
 //! Each AMD GPU exposes 16 VMIDs per VM hub (the on-die MMU
@@ -17,7 +28,7 @@
 //! - Linux `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_offset.h`
 //!   — MMHUB register offsets
 //!
-//! GPL-2.0-or-later (matches NARF). Adapted directly.
+//! Portions of the VMID logic are adapted from these sources.
 //!
 //! ## VM hubs
 //!

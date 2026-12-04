@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cisco VIC Ethernet NIC — dual-build (built-in or loadable `.ko`).
 //!
 //! Explicit refusal marker, not a driver (issue #798): the enic datapath

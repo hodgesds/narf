@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timer-driven samples use the interrupted context, never the callback IP.
 use super::*;
 use narf_linux_perf_uapi::{

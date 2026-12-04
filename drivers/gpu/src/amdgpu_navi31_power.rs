@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 runtime power state. The last telemetry sample, the board limits,
 //! throttling/protection reporting and the Linux amdgpu hwmon ABI
 //! (amdgpu_pm.c `hwmon_attributes`) from that sample. Fan control stays

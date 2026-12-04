@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Real native RTL8188EU Device/Service/Station/USB composition. Only the EP0
 //! and bulk endpoints are inert models. Firmware/IQK, signed-metadata parsing,
 //! MAC admission, management/RSNA, software CCMP, Narf-Rings, stack dispatch and

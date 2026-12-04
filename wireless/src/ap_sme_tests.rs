@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual GET_WIPHY route: firmware SME is a capability u32, including zero.
 use super::*;
 use narf_net::netlink_generic::{build_replies_with_endpoint, ReplyOptions, RequestContext};

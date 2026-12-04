@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A blocking read of /dev/tty waits for input, as sudo's password prompt needs.
 //
 // sudo (tgetpass) and su (PAM's conversation) read the password from

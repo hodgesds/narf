@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The i386 socket calls whose structures differ from the native ones
 //! (`net/compat.c`, `net/socket.c`): `struct compat_msghdr` and
 //! `compat_mmsghdr` with their `compat_iovec` arrays and `compat_cmsghdr`

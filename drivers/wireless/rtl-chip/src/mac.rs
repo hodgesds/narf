@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic rtw88 MAC/FIFO bring-up (`mac.c::rtw_mac_init` /
 //! `rtw8822c.c::rtw8822c_mac_init`), generic over [`RegIo`]. DMA, MAC TX/RX and
 //! the host queues are deliberately held closed pending RF ownership — the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The register window the Navi22 display owners share.
 //!
 //! Every DCN, DCCG, DIO, HUBBUB, DAL-mailbox and VBIOS-table owner reaches

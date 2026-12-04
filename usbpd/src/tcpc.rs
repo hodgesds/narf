@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Type-C Port Controller interface (TCPCI 2.0).
 //!
 //! A TCPC is the chip that sits next to the Type-C connector and

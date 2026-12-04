@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Country-specific WMM constraints: Linux v7.2 net/mac80211/util.c
 //! `ieee80211_regulatory_limit_wmm_params` applied to the native EDCA rows.
 use super::*;

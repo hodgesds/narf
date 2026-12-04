@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Asynchronous submission queues behind registry devices (Linux blk-mq's
 //! `request_queue` + `queue_limits`, reduced to what a driver must expose).
 //!

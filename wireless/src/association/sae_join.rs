@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPA3-Personal (SAE) admission and Authentication-frame exchange for the
 //! shared `JoinPlan`.
 //!

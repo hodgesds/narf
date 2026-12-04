@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! AMD/ATI GPU HDMI/DP ports: emulated ELD, CEA channel allocation and
 //! jack-driven routing. Linux references: sound/hda/codecs/hdmi/atihdmi.c
 //! (get_eld_ati, atihdmi_pin_set_slot_channel), hdmi.c

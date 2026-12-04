@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU packet and gen2 rate-adaptation pieces that differ from the
 //! RTL8192EU ones.
 //!

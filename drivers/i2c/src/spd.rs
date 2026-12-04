@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SPD EEPROM client instantiation from SMBIOS memory devices.
 //!
 //! Port of Linux `i2c_register_spd` (drivers/i2c/i2c-smbus.c). Memory

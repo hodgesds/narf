@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Readahead population: `readahead(2)` and `MADV_WILLNEED` fill the
 //! shared page cache (#731).
 //!

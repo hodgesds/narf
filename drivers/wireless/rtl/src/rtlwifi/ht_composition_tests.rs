@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Composed retained RTL8188EE HT20/LGI native station regressions.
 use super::super::super::super::super::super::ht;
 use super::*;

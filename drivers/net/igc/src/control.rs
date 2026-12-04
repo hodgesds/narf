@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! IGC control plane. Linux reference: igc_ethtool.c/igc_main.c at ecd997b0189a.
 use super::*;
 use narf_net::nic::{Diagnostic, NicControl, Settings, Statistic};

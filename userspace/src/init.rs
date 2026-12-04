@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PID-1 ("init") orchestration.
 //!
 //! After the kernel reaches userspace-ready state — root filesystem

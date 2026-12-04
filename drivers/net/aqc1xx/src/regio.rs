@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Register access for both builds — Linux `aq_hw_utils.c`
 //! (`aq_hw_read_reg` / `aq_hw_write_reg` / `aq_hw_{read,write}_reg_bit` /
 //! `aq_hw_{read,write}_reg64` without the unplug detection, which

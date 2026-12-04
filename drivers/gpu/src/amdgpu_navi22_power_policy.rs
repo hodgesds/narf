@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2 power-saving policy. Linux enables GFXOFF, GC/hub clock and
 //! power gating, memory/fabric DPM and deep sleep on sienna_cichlid by
 //! default (`amdgpu_pp_feature_mask`, `adev->cg_flags`/`pg_flags` in nv.c,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! X25519 Diffie-Hellman (RFC 7748 §5) over the in-tree Curve25519 field.
 //!
 //! The Montgomery ladder runs on `narf_crypto::curve25519::FieldElement`

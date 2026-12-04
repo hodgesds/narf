@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPDP (Meteor Lake) Type-C port ownership and AUX power.
 //!
 //! A Type-C PHY is shared between display, USB and Thunderbolt. Before

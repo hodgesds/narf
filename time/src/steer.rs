@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The NTP-steered timekeeper — Linux's `tk->tkr_mono` next to `tkr_raw`.
 //!
 //! NARF's kernel runs on the counter: [`crate::now_cycles`], every

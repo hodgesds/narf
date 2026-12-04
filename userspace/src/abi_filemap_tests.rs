@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Page-cache coherence of file mappings, against a real ext2 volume.
 //!
 //! Linux keeps ONE `address_space` per inode and every path into the file —

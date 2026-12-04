@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB4 NHI ring zero. Register/descriptor layout: Linux nhi_regs.h and
 //! nhi.c. Control packets are raw 256-byte frames, including CRC32C.
 use alloc::sync::Arc;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.2 Display Stream Compression — Navi31/32/33, 4 engines.
 //!
 //! The engine is the DCN 2.0 DSC engine (`dsc2_construct`), the same one

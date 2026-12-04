@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cfg80211's management-frame registrations (`wdev->mgmt_registrations`,
 //! net/wireless/mlme.c) for a driver that lets nl80211 own them
 //! ([`crate::WirelessNetIface::mgmt_rx_stypes`]):

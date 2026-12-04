@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-11 (Ice Lake / Elkhart Lake / Jasper Lake) DC
 //! states: the DC-state mask, the allowed mask and the
 //! target, plus the small state machine that programs them.

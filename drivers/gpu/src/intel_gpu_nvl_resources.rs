@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Nova Lake-S display-35 output-resource planning.
 //!
 //! The plan is deliberately pure: it binds source-qualified LT ports to their

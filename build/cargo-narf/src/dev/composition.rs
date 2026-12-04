@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! External kernel-crate composition.
 //!
 //! A composition is deliberately an input beside the NARF checkout, not a

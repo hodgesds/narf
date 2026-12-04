@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host-side (no QEMU) root-rw harness for NARF's btrfs driver.
 //!
 //! Runs the driver in a std process against image files: CachyOS-shaped

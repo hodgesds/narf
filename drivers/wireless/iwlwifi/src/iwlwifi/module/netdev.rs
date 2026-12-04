@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The module build's station netdev and wiphy (`iwlwifi.ko`).
 //!
 //! Built in, `device::Device` is the MLD station: a `WirelessNetIface` with

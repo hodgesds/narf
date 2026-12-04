@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Directory items (`struct btrfs_dir_item`): name → inode resolution.
 //!
 //! A directory has two parallel item streams keyed on its inode objectid:

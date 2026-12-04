@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `modetest` (libdrm's KMS test tool) —
 # a real third-party DRM client used to validate /dev/dri/card0 against
 # the actual libdrm ioctl encodings (Rung 4 of docs/DESKTOP_LINUX_PLAN.md).

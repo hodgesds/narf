@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8821CU USB transport (Linux rtw88/usb.c) register-model and framing
 //! cases. Inert software models only: no USB device is touched.
 use super::usb::{self, Endpoints, Registers, Speed, QSEL_BEACON, QSEL_H2C, QSEL_MGMT, TX_DESC};

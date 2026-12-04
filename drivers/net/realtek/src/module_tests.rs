@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
 #[test]

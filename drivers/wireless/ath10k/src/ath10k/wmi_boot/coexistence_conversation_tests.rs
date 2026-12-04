@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Real retained CE/HTT/RSNA/netdev conversations for 2.4GHz20/40 SME.
 use super::super::super::coexistence_native;
 use super::*;

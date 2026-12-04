@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright(c) 2009-2014 Realtek Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtlwifi/rtl8723be/fw.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! `rtl8723be/fw.c::reserved_page_packet` (`TOTAL_RESERVED_PKT_LEN` 1024:
 //! eight 128-byte pages — beacon 0..=1, PS-Poll 2, Null 3, probe response
 //! 4..=5, QoS-Null 6, BT-QoS-Null 7), generated verbatim from the Linux

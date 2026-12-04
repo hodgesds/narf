@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual checked MMIO transaction; the Session's timer/grants are tested
 //! separately through native AP bootstrap, not invented by this fixture.
 use super::*;

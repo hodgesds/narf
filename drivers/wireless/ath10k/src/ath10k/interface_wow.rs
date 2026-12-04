@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Station WoWLAN host state and the system-sleep holder (Linux `wow.c`
 //! `ath10k_wow_op_{suspend,resume}` under `conf_mutex`).
 //!

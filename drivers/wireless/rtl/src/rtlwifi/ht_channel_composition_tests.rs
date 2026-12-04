@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact-channel signed programs over actual reset/RF/HT/RSNA/DHCP owners.
 use super::super::super::super::super::super::{fallback, ht};
 use super::channel_tests::{idle_receipt, peer_channel};

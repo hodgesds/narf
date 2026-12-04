@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! US-QWERTY key-to-ASCII translation, shared by the console line
 //! discipline (`filesystem::console_tty`) and the boot credential prompt.
 //!

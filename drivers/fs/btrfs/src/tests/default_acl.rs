@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A btrfs directory's default POSIX ACL reaches the inodes created in it.
 //!
 //! Linux: `btrfs_new_inode_prepare` runs `posix_acl_create(dir, &mode,

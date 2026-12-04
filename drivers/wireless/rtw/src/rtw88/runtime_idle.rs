@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Unassociated IPS: a durable original-function worker owns actual native
 //! stop/off/fresh-start receipts. Foreground cancellation requests resume.
 use super::system_pm_worker::{self, Control, Phase};

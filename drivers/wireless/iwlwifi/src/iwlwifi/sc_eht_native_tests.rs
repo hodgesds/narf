@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Authored RF/ALIVE/PNVM and AP facts reach native TFH/RFH, WPA3/PMF,
 //! directional TLC/STA programs and the controlled-port DHCP path.
 use super::super::super::{bz_fixture, sc_eht};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native RX rings, TXD/PID, DMA and TX_FREE authority in every receipt order.
 use super::*;
 fn txs(pid: u8, tid: u8, sequence: u16) -> Vec<u8> {

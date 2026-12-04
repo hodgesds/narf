@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual TXPATH_FLUSHv2 response ownership for AP peer retirement. The
 //! firmware response proves a native prefix; an empty ACK releases nothing.
 use super::*;

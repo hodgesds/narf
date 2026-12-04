@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes, registered through `narf-kernel-test`.
 //!
 //! The exhaustive coverage lives in `tests.rs` and runs on the host, which is

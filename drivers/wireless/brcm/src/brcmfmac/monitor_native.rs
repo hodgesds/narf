@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Actual native monitor configuration/format receipts, not metadata claims.
 //! The public opaque Armed token can only be created after source-qualified
 //! firmware capability, monitor-filter and exact channel readbacks.

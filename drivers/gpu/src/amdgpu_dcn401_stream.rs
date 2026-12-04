@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DP video blanking, before PHY/encoder retirement. Linux DCN401
 //! installs enc1_stream_encoder_dp_blank and dcn31_hpo_dp_stream_enc_dp_blank.
 //! Link, stream and timing clocks remain owned and enabled as inherited.

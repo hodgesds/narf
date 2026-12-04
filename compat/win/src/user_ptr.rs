@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cap-checked user-pointer accessor.
 //!
 //! Win32 thunks dereference user-VA pointers handed to them by the

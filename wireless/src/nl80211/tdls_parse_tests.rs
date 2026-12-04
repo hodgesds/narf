@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TDLS request contract: `nl80211_set_station` for a TDLS peer
 //! (`cfg80211_check_station_change`, TDLS_PEER_SETUP) and the wiphy
 //! TDLS advertisement.

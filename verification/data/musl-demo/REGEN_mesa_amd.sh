@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build Mesa 26.2.4 with the AMD hardware drivers — gallium radeonsi, Vulkan
 # RADV, the amdgpu winsys, libdrm_amdgpu 2.4.134 — for NARF's musl userspace
 # (milestone 9 of the Navi22 / RX 6750 XT bring-up).

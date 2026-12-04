@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE path-A IQ calibration and its DM trigger.
 //!
 //! Exact register effects of `rtl8821ae/phy.c::_rtl8821ae_phy_iq_calibrate`:

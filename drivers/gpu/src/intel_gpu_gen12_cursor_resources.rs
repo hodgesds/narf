@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed unjoined S1/S2 Gen12 cursor reservation. MIT Linux b90c984d:
 //! skl_watermark.c::{skl_cursor_allocation,skl_crtc_allocate_plane_ddb,
 //! tgl_compute_sagv_wm,skl_need_wm_copy_wa}, intel_crtc.c::intel_crtc_bw_*.

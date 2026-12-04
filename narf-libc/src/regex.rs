@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<regex.h>` POSIX regex skeleton.
 //!
 //! NARF doesn't ship a regex engine in narf-libc — full POSIX BRE/

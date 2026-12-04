@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 2.1 / 3.1.4 direct-load lifecycle, following Linux
 //! dmub_dcn20.c/dmub_dcn31.c/dmub_srv.c.
 //!

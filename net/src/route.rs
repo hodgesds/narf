@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! IPv4 Forwarding Information Base (FIB) — routing table, longest-prefix-
 //! match lookup, and source-address selection.
 //!

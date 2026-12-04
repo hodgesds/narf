@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14.00 DBUF slices, MBUS joining and per-pipe/per-plane DDB.
 //!
 //! MIT Linux b90c984d `display/skl_watermark.c`, display 14 (not DG2):

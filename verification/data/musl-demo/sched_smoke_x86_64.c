@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Scheduler-policy smoke. musl deliberately stubs the
 // sched_{get,set}scheduler / sched_rr_get_interval wrappers to
 // -ENOSYS (it doesn't do realtime scheduling), so issue the raw

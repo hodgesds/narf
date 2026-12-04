@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read repair: rewrite a bad mirror copy from a good one (Linux
 //! `btrfs_repair_io_failure` in `fs/btrfs/bio.c`, called for metadata by
 //! `btrfs_repair_eb_io_failure` from `btrfs_read_extent_buffer` and for data

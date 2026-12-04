@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Board routing for Navi22/DCN3.0, Phoenix/DCN3.1.4 and Navi48/DCN4.0.1, plus the APU memory
 //! and reference-clock inventory. AUX, HPD and transmitter identities are
 //! independently decoded from connector records and the GPIO pin LUT.

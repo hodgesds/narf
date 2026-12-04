@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Host AP power-save buffering and U-APSD delivery for an RTL8852B softAP.
 //!
 //! RTL8852B firmware never gains `RTW89_FW_FEATURE_NOTIFY_AP_INFO` (fw.c

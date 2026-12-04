@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): drivers/acpi/resource.c.
+
 //! AML resource template (_CRS) and PCI routing table (_PRT) decoders.
 //!
 //! Pure byte/struct decoders — no global state, no hardware side effects.

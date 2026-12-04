@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8XXXU rate control and MCS index encoding.
 //!
 //! The TX descriptor's DW4 "data rate" field is an 8-bit index into a

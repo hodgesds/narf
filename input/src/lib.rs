@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND (GPL-2.0-only WITH Linux-syscall-note)
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 1999-2002 Vojtech Pavlik
+// Copyright (c) 2015 Hans de Goede <hdegoede@redhat.com>
+// Linux sources for portions of this file:
+// - include/uapi/linux/input-event-codes.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! narf-input — shared input event types + per-device event ring.
 //!
 //! This crate is the contract between input drivers (i8042 PS/2,

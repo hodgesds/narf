@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host KABI/device model for the *compiled module* paths. Bus addresses are
 //! deliberately unrelated to CPU pointers. Register layouts are checked
 //! against Linux r8169_main.c / mlx4 (not driver encoder round trips).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Radiotap injection parsing: mac80211 tx.c `ieee80211_monitor_start_xmit`
 //! (radiotap/802.11 extent checks) and `ieee80211_parse_tx_radiotap`, over a
 //! port of net/wireless/radiotap.c's iterator without vendor namespaces

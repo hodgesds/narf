@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Remote-processor lifecycle shared by [`crate::wcss`] and [`crate::pas`].
 //!
 //! Linux `remoteproc_core.c` `rproc_boot` = load (`ops->load`) + start

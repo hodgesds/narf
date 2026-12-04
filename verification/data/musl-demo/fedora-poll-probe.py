@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Does a blocking wait actually block?
 
 WirePlumber's main loop is GLib's, and GLib polls PipeWire's loop by putting

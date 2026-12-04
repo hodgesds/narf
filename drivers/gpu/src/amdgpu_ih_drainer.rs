@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live IH ring drainer for AMD hotplug (HPD) — #1785.
 //!
 //! The #1712 seam (`AmdGpu::handle_hotplug_event` + `poll_hotplug`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Owned DMA transport for AX210/Bz/Sc. Buffers belong to the transport
 //! until a matching completion, or until bus mastering is stopped.
 

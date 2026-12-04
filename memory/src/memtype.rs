@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! User-mapping memory types (Linux `pgprot_writecombine` & co.) and the
 //! rule that keeps them from aliasing RAM.
 //!

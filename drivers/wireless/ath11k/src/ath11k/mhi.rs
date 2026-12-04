@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Modem Host Interface (MHI) — wire-level definitions.
 //!
 //! Everything the host and the device agree on: the MHI / BHI / BHIe

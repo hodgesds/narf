@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Original Linux EE fw.c/fw.h/base.h sha256: eef0ac59981230ed08f117369cce2768ea691e3e940c62f7122cf29ab6b393c8
 const LINUX_MAILBOX: &[(u8, u16, u32)] = &[
     (8, 0x1f0, 0x0),

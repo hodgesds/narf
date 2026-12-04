@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimum-viable AML namespace builder.
 //!
 //! AML (ACPI Machine Language) is the bytecode that DSDT + SSDT

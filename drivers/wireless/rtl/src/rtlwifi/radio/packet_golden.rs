@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Original Linux trx.h/trx.c sha256: 7d7bd1a11d2724476ef2e4912de3d8970abffabfa00e3e064034e84dc9be428d
 const LINUX_MANAGEMENT: [u32; 12] = [
     0x8c200020, 0x1200, 0x0, 0x1230000, 0x500, 0x1ff00, 0x0, 0x20, 0x123400, 0x0, 0x223400, 0x0,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe ethtool surface — driver info + statistics snapshot.
 //!
 //! NARF's ethtool surface lives in `narf_net::iface`: probe records

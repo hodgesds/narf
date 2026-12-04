@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The nl80211 user TX power limit: mac80211 `ieee80211_set_tx_power`'s
 //! mapping (AUTOMATIC clears, LIMITED/FIXED cap at whole dBm, other levels
 //! refused) and its bound on the planned link power in 1/8 dBm, which

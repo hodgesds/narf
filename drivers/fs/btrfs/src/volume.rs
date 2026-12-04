@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Mounted btrfs volume: block I/O, chunk-map bootstrap, logical reads.
 //!
 //! Read call chain mirrors `/usr/src/linux/fs/btrfs`: `open_ctree` reads the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `udf_parse_param` (`fs/udf/super.c`).
 //!
 //! UDF is the one format in this family that DOES record POSIX metadata —

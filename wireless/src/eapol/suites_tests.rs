@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The cipher / protocol-dependent supplicant rules (`suites.rs`) against
 //! a hostapd-side authenticator written out here: frames built field by
 //! field in hostapd `__wpa_send_eapol` order, MICs with the RFC-pinned

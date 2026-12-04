@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! NAQR1 exact-program companion and factory-capped native preparation plans.
 //!
 //! NAQR is a new NARF-local wire contract. Old NAPC v1/v2 remains unchanged

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Module build of the signed deployment board selection: the same NBSP v1
 //! manifest ([`super::MANIFEST`]), the same record parser and matching, and
 //! the same per-asset rules as the built-in reads — but over the KABI

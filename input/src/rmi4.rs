@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Synaptics RMI4 — Register Mapping Interface, version 4 (clean-room).
 //!
 //! References (public-only):

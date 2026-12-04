@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Endpoint-owned D3hot transitions. BARs and PCIe controls are restored with
 //! mastering disabled; the driver alone decides when rebuilt DMA may run.
 use super::*;

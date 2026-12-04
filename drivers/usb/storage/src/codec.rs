@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bulk-Only Transport and SCSI wire codec (USB MSC BOT 1.0; SBC-3, SPC-4).
 //!
 //! No kernel dependencies and no library calls: every builder is a `const

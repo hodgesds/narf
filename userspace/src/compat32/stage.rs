@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native-layout scratch space on an i386 caller's own user stack.
 //!
 //! Some compat entry points hand a native handler a structure the handler

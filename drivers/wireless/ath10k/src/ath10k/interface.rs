@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! One retained legacy RAW station shared by async control and bounded native
 //! packet drains. DHCP never depends on a worker, executor poll or block_on.
 use super::{

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 raw ICMP and UDP sockets (Linux net/ipv4/raw.c).
 
 use super::*;

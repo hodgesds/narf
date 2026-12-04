@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Offline tests for the host-owned group-addressed replay check
 //! (`dp_group_pn`) and the spectral applicability gate (`hw::spectral`).
 //!

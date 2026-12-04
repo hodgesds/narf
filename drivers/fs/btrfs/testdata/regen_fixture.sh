@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Regenerate the committed btrfs test fixtures.
 #
 # The driver's unit tests mount these under a `RamBlockDevice`. They are built

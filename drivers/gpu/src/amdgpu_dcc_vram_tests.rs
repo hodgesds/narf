@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GFX12 DCC VRAM placement: gmc_v12_0_get_dcc_alignment and
 //! amdgpu_vram_mgr_new's GFX12_DCC | VRAM_CONTIGUOUS rounding, against the
 //! Linux vectors (tests/amdgpu_dcc_vram), and GEM_CREATE placing a DCC

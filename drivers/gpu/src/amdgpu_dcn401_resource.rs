@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401's pipe acquisition as Linux DC runs it (dc_resource.c,
 //! dcn32_resource.c, dcn20_resource.c, dc_state.c and DML2's
 //! map_dc_pipes_with_callbacks), over a resource context of pool pipe

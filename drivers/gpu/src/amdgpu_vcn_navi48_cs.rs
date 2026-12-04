@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VCN5 client frames, vcn_v5_0_0's vcn_v2_0 unified ring emitters.
 //! Used only with a separately owned MMHUB VMID and pinned job resources.
 use super::*;

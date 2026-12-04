@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Runtime interrupt delivery for the retained PCIe owner: Linux
 //! `pci.c::ath10k_pci_init_irq` (MSI first), `ath10k_pci_hif_start`
 //! (`ath10k_pci_irq_enable`) and `ath10k_pci_hif_stop`/`ath10k_pci_free_irq`.

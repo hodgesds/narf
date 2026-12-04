@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel IPU3 (Pixel Visual Core) — explicit refusal marker (#811).
 //!
 //! The IPU3 CSS pipeline bring-up is NOT implemented: there is no

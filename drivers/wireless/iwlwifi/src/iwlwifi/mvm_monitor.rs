@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! API77 (AX200/AX201) NL80211_IFTYPE_MONITOR listener on the retained MVM
 //! owner. The API77 tables speak the MLD-API MAC/LINK commands with the
 //! legacy station and PHY commands, so this follows Linux mvm/mld-mac80211.c

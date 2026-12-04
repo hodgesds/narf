@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Native protocol regressions with literal source wire vectors. These model
 //! the exclusive host boundary; they do not qualify an actual SPI controller.
 use super::*;

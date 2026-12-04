@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! WPA3-SAE and PMF: SAE authentication over the shared plan, the
 //! `MCU_CIPHER_BIP_CMAC_128` IGTK record, robust-management protection on
 //! TX/RX and the SA Query responder, against the shared `FakeAp` profiles.

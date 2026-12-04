@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU RF enable (with its BT-coexistence handover) and card power-off.
 //!
 //! Linux references (GPL-2.0-or-later, Linux 7.3-rc4):

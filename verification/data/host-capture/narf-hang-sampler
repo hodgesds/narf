@@ -1,4 +1,8 @@
 #!/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Leave the last seconds before a hang on disk.
 #
 #   narf-hang-sampler [interval-seconds] [nic]        (defaults: 2, eth0)

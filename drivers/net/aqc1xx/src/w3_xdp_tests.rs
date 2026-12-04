@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixture tests for wave 3 lane xdp: the XDP receive path in the clean
 //! loop (`__aq_ring_xdp_clean` / `aq_xdp_run_prog`), XDP_TX on the RX page,
 //! multi-buffer `xdp_buff`s, redirect counting, the ring-held program,

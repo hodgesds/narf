@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native kernel test fixtures for Intel GPU Display HDR Metadata & Output Colorimetry.
 
 use alloc::{collections::BTreeMap, vec::Vec};

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE operational MAC while packet DMA is still parked.
 //!
 //! Linux `rtl8192ce/hw.c::_rtl92ce_init_mac` after the power prefix

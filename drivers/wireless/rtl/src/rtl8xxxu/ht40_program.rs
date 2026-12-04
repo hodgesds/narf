@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! A sealed native EU20/40 program is minted only after parked real I/O and
 //! literal gain/BB/RF readback. Geometry and signed bytes alone cannot mint it.
 use super::ht40_geometry::Geometry;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Toshiba TC358743 HDMI to MIPI CSI-2 bridge driver.
 //!
 //! Extremely common in HDMI capture adapters (e.g., for Raspberry Pi).

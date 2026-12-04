@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Nova Lake-S Display 35 buffer allocation for unscaled XR24 primary scanout.
 //!
 //! Linux 7.0-rc7 selects xe2_lpd_display for GMD 35.00: four 1024-block

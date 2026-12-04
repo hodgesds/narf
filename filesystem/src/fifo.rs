@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Named pipes (FIFOs, `S_IFIFO`).
 //!
 //! A FIFO is a filesystem inode ([`FifoNode`]) that owns ONE shared byte

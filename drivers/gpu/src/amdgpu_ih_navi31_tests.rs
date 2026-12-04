@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the Navi31 IH v6 ring owner (see `amdgpu_ih_navi31`).
 //! Same Fake-Io pattern as `amdgpu_ih_navi22_tests`: the register file is
 //! fabricated, the ring memory is a Vec, and every golden is a literal

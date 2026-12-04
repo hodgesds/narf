@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 command set and wire-format codec.
 //!
 //! Implements the TPM 2.0 command/response wire format defined in

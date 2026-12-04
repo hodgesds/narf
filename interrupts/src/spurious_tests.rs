@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The unhandled-IRQ detector (Linux `kernel/irq/spurious.c`
 //! `note_interrupt`, "irq N: nobody cared").
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Built-in platform: the kernel's own crates, re-exported unchanged.
 //!
 //! Driver files name kernel services as `crate::platform::<crate>::...`

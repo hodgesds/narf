@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Board-routed DP/eDP and HDMI sink discovery through retained DCN4 owners.
 //! No encoder/clock/timing writes or implied modesetting readiness.
 use crate::{

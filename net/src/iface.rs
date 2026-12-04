@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Lightweight per-interface registry used by the kernel-side TCP
 //! stack. NIC drivers register a `(mac, send_fn)` pair at probe
 //! time; the stack uses the registered iface to push outbound

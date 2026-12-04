@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Smart Battery Subsystem (SBS) driver — clean-room.
 //!
 //! Specifications (SBS Implementers Forum + ACPI):

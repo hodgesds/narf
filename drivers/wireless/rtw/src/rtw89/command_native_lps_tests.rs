@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Actual Native/NativeIo publication and retained queue with explicit inert
 //! authenticated-record/controller/RFK boundaries, as native RF tracking.
 //! No real attach, hardware DMA, calibration or measurement is claimed.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UDP GSO (`UDP_SEGMENT`) transmit smokes.
 //!
 //! Each case sends through the real IPv4 (`udp_send_from`) or IPv6

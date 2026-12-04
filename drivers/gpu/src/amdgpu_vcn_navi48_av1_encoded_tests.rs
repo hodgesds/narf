@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use av1_encoded::inspect;
 const LOSSLESS: &[u8] = include_bytes!("../fixtures/vcn5/av1_encode/parser-lossless.obu");

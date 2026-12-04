@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // W|X mappings for JIT engines — what V8 does with its code range.
 //
 // V8 reserves its code range PROT_NONE and then makes it RWX in one step:

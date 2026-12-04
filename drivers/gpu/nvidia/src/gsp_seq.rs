@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP CPU sequencer — execute the `GSP_RUN_CPU_SEQUENCER` commands.
 //!
 //! During boot the GSP firmware sends the host a `RUN_CPU_SEQUENCER`

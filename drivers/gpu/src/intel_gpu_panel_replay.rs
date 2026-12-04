@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Panel Replay (DP 2.0 / eDP 1.5) behind `narf.intel.panel_replay=1`.
 //!
 //! Pinned source: Linux 7.4-rc4 `i915/display/intel_psr.c`

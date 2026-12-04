@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // getrandom(2) smoke. Exercises the getrandom syscall end-to-end via
 // a real musl binary: fill a buffer and verify the full length came
 // back with some non-zero entropy. Uses the raw syscall() form so the

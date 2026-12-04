@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 HDMI FRL video: the single HPO FRL stream encoder (VPG4)
 //! on a trained FRL link, as Linux brings it up: hpo_enc401_set_hdmi_
 //! stream_attribute (pixel format, active/blank, borrow mode, packets per

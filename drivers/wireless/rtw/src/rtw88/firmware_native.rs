@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! One retained cold-power RTL8822CE capability and firmware continuation.
 use super::{
     firmware_lifecycle::{Lifecycle, Status},

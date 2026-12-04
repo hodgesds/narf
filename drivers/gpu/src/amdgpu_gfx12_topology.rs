@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read GC12 harvesting under exclusive GRBM index ownership, and the
 //! address configuration userspace asks for (`GB_ADDR_CONFIG`).
 //! Source: Linux gfx_v12_0_get_cu_info, gfx_v12_0_setup_rb,

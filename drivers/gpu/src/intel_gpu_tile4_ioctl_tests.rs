@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native UAPI/FIFO/WM/GGTT/DSB conversations. Hardware executes the actual WC
 // command pages; independent literals come from Linux b90c984d intel_fb.c,
 // skl_compute_wm_params/plane_wm/transition_wm and icl_plane_update_noarm.

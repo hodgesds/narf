@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Durable progress through a modeset's teardown. Completed native steps are
 //! never replayed; the unfinished step still enforces its own hardware guards.
 use super::{ColdBoot, Modeset, ModesetError, Selection};

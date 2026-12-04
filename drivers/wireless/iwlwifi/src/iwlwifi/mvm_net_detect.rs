@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2/API77 WoWLAN net-detect: Linux `mvm/d3.c::iwl_mvm_netdetect_config`
 //! (an unassociated vif's scheduled scan run by firmware in D3) and the
 //! resume half of `__iwl_mvm_resume` (`iwl_mvm_scan_stop(NETDETECT)`,

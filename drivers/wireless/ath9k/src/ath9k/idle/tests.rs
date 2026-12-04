@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Actual Device/Radio/Packet/DMA retirement followed by the same D0 sleep
 //! helper and fresh reset/EEPROM/PHY/calibration/MAC generation. Model
 //! register behavior and synthetic H assets are not physical qualification.

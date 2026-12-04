@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exercise the real controller gate with a descheduled holder and masked
 //! waiter. No controller is registered and no device or DMA buffer is touched.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<pthread.h>` no-op shim — single-threaded enough for libstdc++.
 //!
 //! NARF's user mode is single-threaded today; we don't run a real

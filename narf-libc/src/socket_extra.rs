@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<sys/un.h>` + `<sys/socket.h>` extra struct surface.
 //!
 //! Real C programs reach for `struct sockaddr_un`, `struct msghdr`,

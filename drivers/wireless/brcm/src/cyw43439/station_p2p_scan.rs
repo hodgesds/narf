@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! P2P escan of the primary station (Linux 7.3-rc4 `cfg80211.c`
 //! `brcmf_cfg80211_scan` with `p2p.c` `brcmf_p2p_scan_prep`,
 //! `brcmf_p2p_run_escan` and `brcmf_p2p_escan`).

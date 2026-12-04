@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2012 - 2014 Realtek Corporation. All rights reserved.
 //! RTL8821AE hardware access for the source RTL8821A coexistence programs.
 //! No RTL8723B RF, mailbox or LPS implementation is used by this adapter.

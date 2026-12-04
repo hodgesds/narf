@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Calibration-only RTL8822BE ("B22") measured emission authorization for the
 //! firmware-offloaded `rtw8822b_do_iqk` program on channel 1 / 20 MHz, 2T2R.
 //!

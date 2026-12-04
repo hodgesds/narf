@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source-cited native I1/window transactions through real published sysfs
 //! callbacks and Monitor::service_mmio. Literal vectors: MIT Linux
 //! b90c984d615e8ce2af96f5b1411a962d83fed2ad xe_hwmon.c, xe_pcode_api.h,

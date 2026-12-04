@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 ioremap — map device-MMIO phys ranges into a fresh
 //! kernel virtual address that's not in the boot identity map.
 //!

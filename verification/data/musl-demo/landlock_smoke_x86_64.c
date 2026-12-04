@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Landlock smoke: real path-based access enforcement. Build a ruleset that
 // handles READ_FILE|WRITE_FILE, allow those rights beneath one file, then
 // restrict_self and prove enforcement: the allowed file still opens, but a

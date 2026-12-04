@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
 // Original Linux rtl8188ee/fw.c sha256: d90fd1bf703c643b31a8de097676135068fcba5ce03bed8402bb19f973760f0b
 pub(super) const TEMPLATE: [u8; 768] = [
     0x80, 0x0, 0x0, 0x0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0, 0xe0, 0x4c, 0x76, 0x0, 0x42, 0x0,

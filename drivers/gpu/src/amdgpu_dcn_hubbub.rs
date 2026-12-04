@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.1.2 / 3.1.4 / 3.1.5 DCHUBBUB: how the configurable return buffer (CRB) is
 //! split between each pipe's detile buffer (DET) and the compressed buffer,
 //! and the arbiter's urgency, self-refresh and DRAM-clock-change watermarks.

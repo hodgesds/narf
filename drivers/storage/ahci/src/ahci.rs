@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AHCI HBA driver (Intel ICH9 + compatible).
 //!
 //! Spec: AHCI 1.3.1 — Serial ATA Advanced Host Controller Interface.

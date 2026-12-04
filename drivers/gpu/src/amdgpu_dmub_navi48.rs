@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN4.0.1 DMUB lifecycle after PSP authentication. Linux dmub_dcn401.c reset,
 //! dmub_dcn401.c windows and dmub_srv.c layout. No secure-window writes,
 //! direct firmware loading, native modeset or implicit reset.

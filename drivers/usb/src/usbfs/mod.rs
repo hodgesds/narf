@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! usbfs: `/dev/bus/usb/BBB/DDD`, a port of Linux `drivers/usb/core/devio.c`.
 //!
 //! Every addressed device and every root hub has a character node (major

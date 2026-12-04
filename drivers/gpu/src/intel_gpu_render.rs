@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel render-node UAPI over per-open GEM/context/VM namespaces.
 //!
 //! Production GuC cards identify as Xe and accept its exact ioctl encodings

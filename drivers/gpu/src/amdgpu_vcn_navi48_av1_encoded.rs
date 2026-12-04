@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded frame-OBU parser for the native encoder's fixed reduced-still keyframe.
 //! Sequence parameters come from the separately preserved Mesa-built prefix.
 //! This intentionally refuses inter frames, extra OBUs, QM/segmentation/deltaQ,

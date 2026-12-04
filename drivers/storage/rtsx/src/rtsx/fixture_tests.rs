@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-level fixture for the RTSX driver: a modelled chip +
 //! SD card behind the [`RtsxTransport`] seam, so the whole
 //! probe → identify → block-device conversation runs end to end in

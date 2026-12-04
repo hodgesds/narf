@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Register-bus models: validate physical offsets and posted-write ordering.
 use super::registers::{self, Error, Io};
 use super::regs::*;

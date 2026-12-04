@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Unified block-device registry.
 //!
 //! Adapter trait that lets the kernel address NVMe / virtio-blk-pci /

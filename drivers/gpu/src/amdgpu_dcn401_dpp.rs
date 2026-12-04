@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401 RGB conversion and scaler preparation. Native references:
 //! dpp401_dpp_setup, dpp35 FCNV and dpp3 CM programming, and
 //! dpp401_dscl_set_scaler_manual_scale with SPL's scaler data

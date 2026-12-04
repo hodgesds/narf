@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU 13.0.4 (Phoenix / HawkPoint1) per-version opcode table.
 //!
 //! SMU 13.0.4 is the power-management firmware variant shipped on

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! PS continuation consumes the real freshly calibrated H3 owner and retains
 //! all existing optional child source/readback and cold-generation fences.
 use super::*;

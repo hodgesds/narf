@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Module build: the original native AP source does not exist.
 //!
 //! Built in, `ap_source.rs` retains the PCI/SDIO device authority a native

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2023 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/media/i2c/ov01a10.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! OV01A1S MIPI-CSI2 image sensor driver.
 //!
 //! 1 MP, 1280×800, 1-lane MIPI-CSI2, I2C address 0x60.
@@ -40,8 +46,7 @@ pub const STREAM_OFF: u8 = 0x00;
 //
 // Ported verbatim from Linux `ov01a10.c::ov01a10_global_setting[]`
 // (global init) and `mipi_data_rate_720mbps[]` (1-lane 400 MHz PLL).
-// The values encode silicon-specific tuning; they are not copyrightable
-// functional logic.
+// The values encode silicon-specific tuning.
 
 /// One register write: `(address, value)`.
 pub type RegEntry = (u16, u8);

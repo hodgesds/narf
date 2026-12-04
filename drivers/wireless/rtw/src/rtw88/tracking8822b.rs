@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822BE ("B22") thermal power tracking: Linux 7.3-rc4
 //! `rtw8822b.c::rtw8822b_pwr_track` (`power_track_type` 0) over
 //! `rtw8822b_phy_pwrtrack`, `_pwrtrack_path`, `_pwrtrack_set`,

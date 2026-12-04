@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! N2xQ all-AC/all-TID WMM routing regressions. Composed cases run through
 //! the actual retained C21/C22 station; narrow cases need no station model.
 //! The N2xQ records are private inert fixture inputs, not measured assets.

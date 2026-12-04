@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! bochs-display driver (`-device bochs-display` on QEMU q35).
 //!
 //! PCI vendor 0x1234, device 0x1111. Two BARs:

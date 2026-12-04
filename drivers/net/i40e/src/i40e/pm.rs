@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! i40e suspend / resume register plans (issue #793).
 //!
 //! The register conversation `Hardware::suspend` / `Hardware::resume`

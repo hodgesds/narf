@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_xdg` — a two-process libwayland
 # compositor+client exercising the **xdg-shell** window-management protocol
 # (xdg_wm_base / xdg_surface / xdg_toplevel). Rung 8 of

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Reversible RTL8852B WoW TRX halt/restart on the one retained Native
 //! (`wow.c::rtw89_wow_enable_trx_{pre,post}` / `disable_trx_{pre,post}`).
 //! The owner keeps PCI bus mastering, every ring/buffer mapping, the IRQ

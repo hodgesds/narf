@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI Express capability surface (cap ID 0x10) + Function-Level Reset.
 //!
 //! Spec: PCIe base 5.0 §7.5.3. The PCI Express capability is the

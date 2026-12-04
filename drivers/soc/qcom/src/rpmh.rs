@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
+// Copyright (c) 2023-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/soc/qcom/rpmh-rsc.c (GPL-2.0-only)
+// - drivers/soc/qcom/rpmh.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RPMh resource state coordinator (RSC) + the proxy-vote layer on top.
 //!
 //! Linux counterparts: `drivers/soc/qcom/rpmh-rsc.c` (TCS programming),

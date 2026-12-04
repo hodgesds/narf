@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HID Usage Table 1.4 — selected page + usage constants.
 //!
 //! Only pages we actively decode get a name here; full coverage

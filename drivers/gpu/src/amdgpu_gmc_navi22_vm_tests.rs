@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GART, user GPUVM and isolation models over the GMC register fake.
 use super::tests::{bar, fixture_hub, fixture_sized, fixture_with, run, Fake, VRAM};
 use super::*;

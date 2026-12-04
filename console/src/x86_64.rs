@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 16550A UART backend via legacy I/O ports.
 //!
 //! Register layout (offsets from `base`, on ports):

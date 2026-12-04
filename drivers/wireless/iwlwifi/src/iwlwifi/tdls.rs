@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! TDLS peers of the station interface (B3). mac80211 tdls.c, cfg.c and
 //! the TDLS cases of tx.c/rx.c come from `narf_wireless::tdls`; this file
 //! holds what the Intel drivers add: the synchronous admission the

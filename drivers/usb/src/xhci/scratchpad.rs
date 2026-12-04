@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Scratchpad Buffer Array (xHCI 1.2 §4.20).
 //!
 //! When `HCSPARAMS2.MAXSCRATCHPAD_BUFS > 0` the controller wants the

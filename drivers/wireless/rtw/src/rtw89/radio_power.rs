@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact B fixed WW 2.4/5GHz 20/40/80MHz power *configuration*, and the
 //! RTL8852A variant of the same program from its static TX-power tables
 //! (`radio_power/tables_a.rs`, `rtw8852a_table.c`), never a dBm

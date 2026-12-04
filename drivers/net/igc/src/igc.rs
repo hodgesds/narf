@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Intel I225/I226 native Ethernet driver.
 //! Protocol reference: ~/git/linux ecd997b0189a, drivers/net/ethernet/intel/igc.
 //! Advanced queues, checked offloads and DMA ownership through completion/reset.

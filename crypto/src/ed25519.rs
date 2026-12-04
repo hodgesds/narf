@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # Cleanroom Ed25519 Implementation
 //!
 //! Implementation of the Ed25519 digital signature algorithm according to RFC 8032.

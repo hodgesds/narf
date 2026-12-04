@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_navi48_sources::{classify, CLIENT_DCN, CLIENT_GFX, CLIENT_VMC};
 use core::{cell::Cell, task::Context};

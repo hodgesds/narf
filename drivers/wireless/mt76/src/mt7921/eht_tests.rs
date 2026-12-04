@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native EHT station capability, records, P-RXV admission and teardown
 //! over the production Session (Linux mt7925_init_eht_caps / sta_eht_tlv),
 //! plus the per-chip 160 MHz station path on MT7925.

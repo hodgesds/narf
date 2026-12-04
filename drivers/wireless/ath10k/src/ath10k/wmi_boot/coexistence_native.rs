@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Independent literal firmware observations for OBSS and one native restart.
 //! No production coexistence/channel encoder supplies an expected byte.
 use super::*;

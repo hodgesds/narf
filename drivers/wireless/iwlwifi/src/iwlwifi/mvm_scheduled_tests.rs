@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-selected API77 periodic profiles over actual TFH/RFH and public
 //! current-capability controls. Firmware/radio execution stays modeled.
 use super::*;

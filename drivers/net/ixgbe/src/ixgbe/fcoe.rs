@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe FCoE programming — Ethertype filters, FCRETA redirection,
 //! FCoE RX control (CRC offload), DDP context setup/teardown, WWN
 //! composition, and RX completion classification.

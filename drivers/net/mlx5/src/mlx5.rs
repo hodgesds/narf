@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mlx5 — Mellanox / NVIDIA ConnectX-4/5/6/7 HCA driver.
 //!
 //! Spec: `drivers/net/specification/mlx5.md` (Stage 1).

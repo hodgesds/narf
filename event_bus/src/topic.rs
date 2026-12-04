@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Topic names — fixed 96-byte buffer, hierarchical dot-separated
 //! tokens, max 5 segments. Names hash via FxHash for fast lookup;
 //! the registry stores `(name_hash, name)` so the producer side is

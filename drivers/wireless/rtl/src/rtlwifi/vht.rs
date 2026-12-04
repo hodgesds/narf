@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! 802.11ac (VHT) enable for RTL8821AE.
 //!
 //! Both chips are Wi-Fi 5 silicon, but the BB / MAC paths only carry

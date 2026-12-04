@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native API77 interface conversations after ALIVE/unified init. The real
 //! configure/scan/MLME/power/RSNA/packet/retirement paths run through TFH/RFH.
 use super::super::{firmware_parser_tests, runtime::model, rx_rfh::CompletionFormat};

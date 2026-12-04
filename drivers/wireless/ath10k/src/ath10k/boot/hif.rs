@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Owned runtime CE storage. CE0/1 remain in the original BMI owner;
 //! these allocations must be retained before BMI_DONE can activate firmware.
 use super::{allocate, PciBoot};

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822BE ("B22") BB/RF programs after the PHY tables.
 //!
 //! The pure-register sequences — the `rtw8822b_phy_set_param` tail

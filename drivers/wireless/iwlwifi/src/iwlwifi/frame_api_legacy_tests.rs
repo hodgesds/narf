@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! TKIP/WEP receive (`iwl_mvm_rx_crypto`/`iwl_mld_rx_crypto`, mac80211
 //! `ieee80211_tkip_decrypt_data`, `ieee80211_rx_h_michael_mic_verify`,
 //! `ieee80211_wep_decrypt`) and transmit helpers.

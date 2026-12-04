@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-arch IRQ vector allocator.
 //!
 //! x86_64: hands out IDT vectors in `48..=239`, except 128 (32–47 are

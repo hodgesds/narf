@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Initial station MLME transport. A CE receipt never retires referenced DMA.
 use super::{wire, Error};
 use crate::ath10k::{

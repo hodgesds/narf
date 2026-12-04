@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe RSS/VMDq register-map authority — MRQC / RSSRK / RETA.
 //!
 //! Single source of truth for the three registers, shared by the RSS

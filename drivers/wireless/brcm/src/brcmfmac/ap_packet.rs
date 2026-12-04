@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Fixed original Ethernet/control owners through the completed native input
 //! prefix and matching msgbuf terminal. Firmware retains CCMP/PN/replay/SCB.
 use super::{

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GICv3 ITS + redistributor LPI programming model.
 //!
 //! Arch-neutral and MMIO-free: register layouts, `GITS_BASERn`

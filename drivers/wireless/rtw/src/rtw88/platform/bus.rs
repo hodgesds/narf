@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `narf_bus` for the module: the PCI types, uninhabited.
 //!
 //! The module build carries no PCI function (the rtw88 PCIe ids are

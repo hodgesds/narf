@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/sys/*` sysctl framework.
 //!
 //! Sysctls are key-value tunables exposed under `/proc/sys/<path>`.

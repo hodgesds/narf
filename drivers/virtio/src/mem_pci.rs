@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! virtio-mem over modern virtio-PCI (VirtIO 1.2 §5.14).
 //!
 //! Queue 0 carries PLUG/UNPLUG/STATE requests. Host acknowledgements are

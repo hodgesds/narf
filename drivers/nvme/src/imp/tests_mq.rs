@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Queued-submission smokes (`mq` / `req`): the per-command slot
 //! lifecycle against the RAM-backed fake controller (every arch), and
 //! real concurrency against QEMU's NVMe — many commands in flight at once,

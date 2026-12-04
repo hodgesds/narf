@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HE 6 GHz band facts: the HE 6 GHz Band Capabilities element (element ID
 //! extension 59, IEEE802.11ax-2021 9.4.2.263), the 6 GHz Operation
 //! Information of HE Operation (9.4.2.249), and the station admission

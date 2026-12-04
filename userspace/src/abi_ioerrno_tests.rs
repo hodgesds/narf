@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — I/O **errno** group.
 //!
 //! The other `abi_*_tests` groups mostly assert what a syscall *does*. This

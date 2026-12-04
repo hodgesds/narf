@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 // Qualcomm Copyright (c) 2018-2021. Layouts from Linux ath11k/rx_desc.h.
 //! `struct hal_rx_desc_qcn9074` — the RX descriptor of QCN9074, IPQ5018
 //! and WCN6750 (`hw_params.hal_desc_sz`, `ath11k_hw_qcn9074_rx_desc_*`

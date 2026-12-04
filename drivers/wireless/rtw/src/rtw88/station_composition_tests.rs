@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained firmware/calibration/packet/Device through kernel DHCP.
 //! Synthetic radio assets stay inside the private model and grant no device authority.
 use super::radio_tests::RadioIo;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Byte-level vectors for the MTL GSC / GSC-headered HuC formats and the
 //! GSC HECI protocol, built from the MIT Linux b90c984d structure layouts
 //! (xe_uc_fw_abi.h, abi/gsc_*.h, instructions/xe_gsc_commands.h).

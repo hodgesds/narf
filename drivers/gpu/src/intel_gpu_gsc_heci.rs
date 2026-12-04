@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSC-only formats of the MTL/Arrow media GT: the GSC firmware image and its
 //! GSC_FW_LOAD batch, and the GSC HECI packet protocol (MKHI compatibility
 //! query, PXP 4.3 HuC authentication). Sources are listed in the parent

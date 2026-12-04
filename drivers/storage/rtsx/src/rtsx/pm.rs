@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RTSX device power management (#839).
 //!
 //! System suspend/resume through the `narf_power::device_pm` fan-out

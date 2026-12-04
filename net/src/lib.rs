@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-net — frame-ring contract, interface registry, loopback.
 //!
 //! Spec: `net/specification/spec.md` §3 (frame-ring contract, interface

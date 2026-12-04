@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 CRTC color management on a scanout's DPPs and MPCCs, as
 //! amdgpu_dm maps DRM's CRTC properties on DCN 4.0.1 (no plane color, no
 //! degamma LUT) and dcn401_program_pipe programs them:

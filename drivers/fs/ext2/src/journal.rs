@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! JBD2, the ext3/ext4 journal: the on-disk format, superblock validation,
 //! and recovery, as Linux does them.
 //!

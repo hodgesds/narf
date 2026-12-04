@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel symbol table — the set of symbols modules may link against.
 //!
 //! Mirrors Linux's `__ksymtab` / `EXPORT_SYMBOL` mechanism:

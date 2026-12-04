@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A fixture FIDO2 authenticator, written **independently** of
 //! the client in this crate: its own hand-rolled CBOR, its own
 //! AES-CBC, HMAC via `narf-crypto`'s HKDF module (a different code

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware blob registry — backing storage + cap → blob lookup.
 //!
 //! Storage shape is one `Vec<Entry>` per priority tier:

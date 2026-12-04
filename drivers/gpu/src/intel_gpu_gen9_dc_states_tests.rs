@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 `DC_off` service fixtures. The fake is a plain register file with a
 //! write log; the DMC program is the Gen9 DMC fixture container, streamed in
 //! by the production `load_program`. Expected values are hand-derived from

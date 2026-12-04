@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the kernel sleep primitives' Linux semantics (`time/sleep`):
 //! which timer each sleep arms and with how much slack, that timers whose
 //! slack windows overlap expire in one interrupt, that wheel timers in one

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Per-access-category host data-path telemetry for the FullMAC station.
 //!
 //! Linux brcmfmac classifies every transmitted frame with

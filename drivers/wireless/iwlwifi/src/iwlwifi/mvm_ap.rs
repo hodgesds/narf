@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The original API77 Hardware owner enters the common retained AP session.
 //! No proxy netdev, copied board table or legacy station grant substitutes.
 use super::{Owner, Phase};

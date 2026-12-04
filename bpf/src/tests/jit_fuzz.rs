@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generated differential fuzzing of the BPF JIT against the interpreter.
 //!
 //! Every other JIT-vs-interpreter comparison in the tree is a *hand-written*

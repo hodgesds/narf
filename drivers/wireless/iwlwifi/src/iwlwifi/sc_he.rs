@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Native MLD HE20/40/80/160 STA/LINK/TLC facts.
 //! Source: Linux mld/{sta,link,tlc}.c and fw/api/{mac,mac-cfg,rs}.h.
 //! These codecs establish neither NVM/MCC HE permission nor radio authority.

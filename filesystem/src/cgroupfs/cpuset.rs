@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cpuset` controller — pin a cgroup to a set of CPUs / memory nodes.
 //!
 //! Stores `cpuset.cpus` / `cpuset.mems` (requested) and computes

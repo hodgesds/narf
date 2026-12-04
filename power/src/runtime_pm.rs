@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime power management core: Linux `drivers/base/power/runtime.c`.
 //!
 //! A [`RuntimePmDevice`] carries the per-device runtime-PM state Linux keeps

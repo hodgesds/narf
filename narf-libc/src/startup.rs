@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `__libc_start_main` — the Rust-side of the SysV C startup
 //! contract. Parses argc/argv/envp/auxv off the SysV-AMD64 entry
 //! stack, calls user `main`, then `exit`s with the returned status.

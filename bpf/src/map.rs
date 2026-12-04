@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BPF maps — the four keyed kinds.
 //!
 //! `bpf/specification/spec.md` §3.4: five native kinds behind an ~8-method

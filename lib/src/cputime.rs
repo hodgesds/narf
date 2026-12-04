@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pure CPU-time arithmetic shared by the scheduler's accounting and the
 //! `/proc` and syscall layers that report it (Linux `kernel/sched/cputime.c`,
 //! `include/linux/jiffies.h`). Kept here, free of any clock or per-CPU

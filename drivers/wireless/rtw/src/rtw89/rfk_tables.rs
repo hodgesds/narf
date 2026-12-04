@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // Copyright(c) 2019-2022 Realtek Corporation
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Original B RFK recipe SHA256 7c7f1561a243091ba603bae4c475e09b361c7bc4829c3458f6bc39e8bde30d1d
 use super::rfk::Entry;
 #[rustfmt::skip]

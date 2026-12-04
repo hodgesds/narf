@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Inert F1/F2 device bytes behind the actual Card/SDHCI register model.
 //! This supplies no source validator or production constructor. F0/CIS/R5,
 //! command/PIO bounds and actual Controller/Card source lifetimes stay owned

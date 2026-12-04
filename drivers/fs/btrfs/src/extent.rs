@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! File data: `EXTENT_DATA` items (`struct btrfs_file_extent_item`) and the
 //! read path.
 //!

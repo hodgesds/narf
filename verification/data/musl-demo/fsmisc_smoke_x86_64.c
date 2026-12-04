@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Filesystem-misc smoke (legacy x86_64 entries): creat, lchown, utime,
 // utimes. Success token "fsmisc-ok".
 //

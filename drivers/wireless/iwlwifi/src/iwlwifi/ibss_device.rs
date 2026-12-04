@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 (Sc/Bz MLD, API89) NL80211_IFTYPE_ADHOC netdev mode. Like AP and
 //! monitor, IBSS is an alternative role of this single netdev, switched
 //! while down. JOIN_IBSS selects a cached IBSS (`ieee80211_sta_find_ibss`)

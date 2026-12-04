@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Data buffers: the only way the write, truncate, punch and read paths get a
 //! buffer whose size follows file data.
 //!

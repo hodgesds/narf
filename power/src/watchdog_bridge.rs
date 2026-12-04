@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Watchdog device-file bridge — `/dev/watchdog0`, `/dev/watchdog`, and
 //! `/sys/class/watchdog/watchdog<N>/`.
 //!

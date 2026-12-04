@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 use super::bacam_v1;
 use super::chip_8922a;
 use super::dma::{TxBd, TXBD_OPT_LS, TXCH_NUM};

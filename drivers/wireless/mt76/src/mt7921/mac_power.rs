@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! CONNAC2 probe power sequence. Linux ecd997b0189a:
 //! mt7921/pci.c::mt7921_pci_probe and mt792x_dma.c::mt792x_wfsys_reset.
 use super::{mac::PowerError, regs::*};

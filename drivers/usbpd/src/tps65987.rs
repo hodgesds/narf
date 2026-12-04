@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TI TPS65987DDH USB Type-C / PD Controller (clean-room).
 //!
 //! Reference (public-only):

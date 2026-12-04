@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-CPU race smoke for the timer migration hierarchy (`time/tmigr`).
 //!
 //! Real APs race `activate` / `deactivate` / `handle_remote` on one private

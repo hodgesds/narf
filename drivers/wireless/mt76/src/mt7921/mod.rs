@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MediaTek MT7921 / MT7922 / MT7961 Wi-Fi 6E (CONNAC 2.0) PCIe.
 //!
 //! Targets the MediaTek silicon shipping in current AMD-Zen / Phoenix

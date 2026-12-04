@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! AHB HIF smokes: line mapping (`ath11k_ahb_config_irq` /
 //! `_config_ext_irq`, `ath11k_pcic_config_irq`), the handler / tasklet /
 //! NAPI masking protocol, `CE_HOST_IE` gating at start / stop and a CE

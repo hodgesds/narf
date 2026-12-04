@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 use super::msgbuf::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 fn smoke_brcmf_linux_literal_tx_frame_descriptor() -> TestResult {

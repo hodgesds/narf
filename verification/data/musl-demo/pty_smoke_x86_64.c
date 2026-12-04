@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* PTY smoke for the NARF linux-compat demo.
  *
  * Exercises NARF's /dev/ptmx + /dev/pts/N + TIOCSPTLCK + TIOCGPTN +

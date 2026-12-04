@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw atomic -> actual Card projection/FIFO -> retained Gen12 route/PTE/CSC.
 // MIT Linux b90c984d intel_color.c: tgl_color_funcs and icl_color_commit_*.
 // Gen12 exposes CTM alone; no MTL PAT/DSB, native LUT or cursor claim.

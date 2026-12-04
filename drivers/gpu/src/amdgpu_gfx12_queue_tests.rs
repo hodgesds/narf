@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_navi48_interrupts as interrupts;
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};

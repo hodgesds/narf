@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE station MAC registers for the retained packet owner.
 //!
 //! Exact `rtl8821ae/hw.c`: `_rtl8821ae_set_media_status` (STATION),

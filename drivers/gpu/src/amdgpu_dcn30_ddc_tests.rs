@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-model tests for the DCN3.0 native DDC owner. The model implements
 //! the documented engine behaviour Linux relies on: AUX_SW_DATA index loads and
 //! auto-increment, the AUX_SW_GO request/reply frame, DC_I2C_DATA's circular

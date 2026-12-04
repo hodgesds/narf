@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! User protection-key (PKU) control.
 //!
 //! `CR4.PKE` makes the architectural `RDPKRU` and `WRPKRU` instructions

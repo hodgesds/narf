@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Machine Check Architecture (MCA / MCE) — clean-room.
 //!
 //! Reference: **Intel SDM Vol 3 Chapter 16** ("Machine-Check

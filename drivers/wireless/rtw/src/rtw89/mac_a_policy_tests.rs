@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 // Explicit inert authenticated boundary used only by Native adapter cases.
 pub(in crate::rtw89) fn model() -> (Qualification, Cap<FirmwareBlob, Read>) {
     let cap = Cap::bootstrap();

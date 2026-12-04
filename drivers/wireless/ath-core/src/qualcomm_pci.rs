@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Verified PCI parking before Qualcomm/Atheros MMIO, including rejected
 //! software profiles and additional radios the singleton cannot own.
 use narf_bus::pci::cmd::{BUS_MASTER, INTX_DISABLE, MEM_SPACE};

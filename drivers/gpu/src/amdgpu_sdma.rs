@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD SDMA (System DMA) ring bring-up.
 //!
 //! SDMA is the asynchronous DMA copy engine. Bigger than the

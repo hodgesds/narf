@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Explicit network-service launch authority. A typed stack-attach reply is
 //! installed before the task can run; ordinary socket() then derives its
 //! interface/namespace authority from that grant. UIDs convey no grant.

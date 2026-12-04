@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Generic PWM panel backlight (`pwm_bl`-style device, issue #957).
 //!
 //! Binds a panel to a [`narf_pwm::PwmDevice`] channel: the brightness

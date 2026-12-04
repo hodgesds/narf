@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Process-owned Linux resource limits.
 //!
 //! Linux's `task_rlimit` uses READ_ONCE for individual words; get/setrlimit

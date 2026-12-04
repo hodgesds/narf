@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause-Clear
+// Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath11k/wmi.h (BSD-3-Clause-Clear)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! WMI identifier tables, generated from Linux
 //! `drivers/net/wireless/ath/ath11k/wmi.h`.
 //!

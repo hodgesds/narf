@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 use super::super::super::{
     connection::Beacon, firmware_api::FirmwareApi, gen2_profile, runtime, rx_rfh, station_api::Nvm,
 };

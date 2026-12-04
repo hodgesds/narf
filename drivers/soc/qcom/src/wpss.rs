@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPSS proxy power: the AOSS load-state message and the RPMh proxy
 //! votes around a TrustZone-PAS WLAN subsystem (WCN6750) start/stop.
 //!

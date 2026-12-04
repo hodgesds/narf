@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-CCMP — CTR-with-CBC-MAC frame encryption (clean-room).
 //!
 //! Spec: IEEE Std 802.11-2020 §12.5.3 (CCMP). Public IEEE document.

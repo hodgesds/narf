@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live plane updates of a running DCN401 scanout: planes moved, scaled,
 //! reblended, given another format or surface, added (an overlay taking
 //! free pipes) or removed (its pipes freed), with the timing running

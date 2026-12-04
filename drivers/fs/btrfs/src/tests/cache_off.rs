@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `btrfs.data_cache=0`: every extent-data lookup misses. A miss must only
 //! cost time — the read decompresses or re-reads what the cache would have
 //! held — and never leave a read waiting.

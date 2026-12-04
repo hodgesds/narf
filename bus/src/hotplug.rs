@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCIe Native Hot Plug event dispatch.
 //!
 //! Spec: `bus/specification/spec.md` §3.4 — Stage 3 covers the event

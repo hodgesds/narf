@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared harness for the Linux syscall ABI conformance test groups
 //! (`abi_*_tests.rs`). Gated under `linux-compat`.
 //!

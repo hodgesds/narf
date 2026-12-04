@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Authored noncontainer bytes exercise API2 rejection and API1 fallback.
 use super::{parse_api_n, FwApi, FwError};
 use alloc::vec;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the PTP exports (`kabi.rs`): a module's hardware clock
 //! (`narf_phc_register` / `_unregister`, `narf_phc_clock_event`) and the
 //! wall clock it initialises from (`narf_wall_time`). Its hardware

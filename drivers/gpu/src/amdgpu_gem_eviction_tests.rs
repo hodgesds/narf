@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Which buffers the evictions see: on an LRU card (`set_lru_eviction`,
 //! Navi48) every live buffer of the card, as TTM walks its LRU, so one
 //! only a framebuffer holds (CREATE_DUMB, ADDFB2, the handle closed) moves

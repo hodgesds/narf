@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-window regressions. These exercise the production programmer
 //! against private aligned RAM, without touching the live HPET singleton.
 

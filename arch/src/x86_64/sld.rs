@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Split Lock Detect — IA32_TEST_CTRL.
 //!
 //! Spec: `arch/specification/cpu-atomics-mitigations.md` §1.

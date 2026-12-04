@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-hid — transport-neutral HID 1.11 codec (clean-room).
 //!
 //! ## Sources (public only)

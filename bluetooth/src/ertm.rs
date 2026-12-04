@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! L2CAP Enhanced Retransmission Mode (ERTM, mode 0x03) and Streaming
 //! Mode (0x04) framing — clean-room.
 //!

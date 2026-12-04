@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display layouts verified against Linux dcn_3_0_0/dcn_3_1_2/dcn_3_1_4/dcn_3_1_5/
 //! dcn_3_2_0/dcn_3_2_1/dcn_3_5_0 headers and dcn30/dcn31/dcn314/dcn315/dcn32/dcn321
 //! resource tables. Register compatibility is block-specific.

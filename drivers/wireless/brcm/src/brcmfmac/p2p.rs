@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! brcmfmac P2P device (discovery bsscfg) owner: discovery state,
 //! remain-on-channel, action-frame TX/RX and P2P probe-request delivery.
 //!

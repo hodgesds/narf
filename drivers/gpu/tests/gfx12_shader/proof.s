@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // One wave32: s[0:1] = output address, s2 = salt, v0 = workitem X.
 // Store salt XOR (lane * 4), with explicit VALU and global-store waits.
 .text

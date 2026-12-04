@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cryptographic helpers for the CTAP2 PIN/UV auth protocol and
 //! the `hmac-secret` extension, built only on `narf-crypto`
 //! primitives plus the `aes` block cipher (the same RustCrypto

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! C22 actual retained firmware/radio/packet/DHCP adapter for distinct N22H.
 use super::*;
 use crate::rtw88::firmware_transport::Error;

@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2009-2012 Realtek Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtlwifi/rtl8192ce/table.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8192CE / RTL8188CE register tables, generated verbatim from Linux
 //! `rtl8192ce/table.c` (scratchpad `gen_tables.py`). `*_2T*` arrays serve
 //! `IS_92C_SERIAL` (2T2R) parts, `*_1T*` the RTL8188CE (1T1R); the MAC and

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (AX200/AX201, API77 mvm op-mode) station power save and CQM RSSI
 //! for the native station's prepared data owner (ps.rs). MAC power and the
 //! beacon filter follow mvm/power.c `iwl_mvm_power_update_mac` on the

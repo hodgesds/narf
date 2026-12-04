@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `BPF_MAP_TYPE_RINGBUF` — a single multi-producer / single-consumer stream.
 //!
 //! A ring buffer is not a keyed map: it has no key, no value width, and none of

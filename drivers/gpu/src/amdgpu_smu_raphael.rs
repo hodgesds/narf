@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raphael's SMU 13.0.5 graphics mailbox: the `smu_v13_0_5_ppt.c` messages a
 //! GFX bring-up needs, sent with `smu_cmn.c`'s `smu_msg_v1_ops` protocol.
 //!

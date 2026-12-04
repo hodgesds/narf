@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // User FP/SIMD context-switch regression. Competing processes keep distinct
 // x87 and YMM0 values live across a raw sched_yield(2), forcing NARF to save
 // and restore the complete XSAVE image across preemption, migration, and peer

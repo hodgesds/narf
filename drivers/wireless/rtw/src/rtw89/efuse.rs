@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! AX factory identity through the DDV EFUSE read/power lifecycle.
 //!
 //! Linux `rtw89/efuse.c` defines DDV power-cut sequencing and two-byte

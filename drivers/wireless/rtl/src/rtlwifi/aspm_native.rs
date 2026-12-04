@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Endpoint-only ASPM following the actual enabled upstream platform policy.
 //! The shared bridge and common-clock configuration remain platform-owned.
 use super::super::aspm;

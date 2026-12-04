@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module-management syscalls.
 //!
 //! Linux ref: `linux/kernel/module/main.c::SYSCALL_DEFINE3(init_module)`

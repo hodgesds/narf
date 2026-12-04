@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! NLO owner, a child of passive_scan. It shares the
 //! existing real channel-power and associated-domain helpers without
 //! issuing an unrelated host scan to manufacture progress.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Real separate DEV/BSS contexts while the production home station keeps
 //! its native peer/key/BA/copy-time epoch. Hardware observations are modeled;
 //! parent/child/daemon/source grants are the actual concrete registration.

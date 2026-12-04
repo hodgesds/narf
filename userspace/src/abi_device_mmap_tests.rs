@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Revocable device mappings through the real `mmap(2)` path.
 //!
 //! `sys_mmap` must install the VM relocation hook before asking the device

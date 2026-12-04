@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic RTL8822C PHY table programming (`phy.c` and the frozen
 //! `rtw8822c_table.c` selections), generic over [`RegIo`]. The builtin driver
 //! and the loadable `.ko` apply the identical table byte stream — the inactive

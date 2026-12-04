@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Relocation (balance) and device replace copy what they read verified:
 //! a corrupt copy is repaired from a good one, or rebuilt from its RAID5/6
 //! full stripe, and never propagated into the new copies (Linux relocation

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-power — CPU idle states + DVFS governors + per-driver runtime PM.
 //!
 //! Spec: `power/specification/spec.md`. Stage 2 lands C-state registration

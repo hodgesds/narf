@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (API77, AX200/AX201) NL80211_IFTYPE_MONITOR netdev mode. As on the
 //! Gen3 netdev (monitor_device.rs), iwlwifi's interface limits never pair a
 //! monitor with another vif, so the netdev switches its single role while

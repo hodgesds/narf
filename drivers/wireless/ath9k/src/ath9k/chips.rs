@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Per-chip ath9k PCI profiles: silicon revision decode
 //! (`hw.c::ath9k_hw_read_revisions`, `ath9k_hw_init`'s accepted versions),
 //! PCI device inventory (`hw.h` / `pci.c::ath_pci_id_table`) and the factory

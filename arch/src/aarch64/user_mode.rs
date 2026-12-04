@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 user-mode (EL0) entry, resume, setjmp / longjmp.
 //!
 //! Mirror of `narf_arch::x86_64::user_mode`. Each primitive is the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Monitor-mode receive: the rxdma1 monitor destination path of Linux
 //! `drivers/net/wireless/ath/ath11k/dp_rx.c` (the multi-pdev parts with
 //! `hw_params.rxdma1_enable && supports_monitor`: IPQ8074, IPQ6018 and

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2009-2012 Realtek Corporation.
 //! RTL8723AE 1T1R IQK source program and recovery image.
 //!

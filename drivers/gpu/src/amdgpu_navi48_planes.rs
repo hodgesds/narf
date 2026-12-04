@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Seamless plane changes of a running Navi48 display: amdgpu_dm's
 //! non-modeset plane commit (amdgpu_dm_commit_planes) through
 //! dc_update_planes_and_stream. DML admits the configuration again with

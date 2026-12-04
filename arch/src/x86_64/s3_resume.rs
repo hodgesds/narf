@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 S3 resume context save/restore.
 //!
 //! On S3 entry the CPU loses CR0/CR3/CR4/RFLAGS, the GDT and IDT

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — the transparent-hugepage sysfs knobs.
 //!
 //! CachyOS ships `/usr/lib/tmpfiles.d/thp.conf`

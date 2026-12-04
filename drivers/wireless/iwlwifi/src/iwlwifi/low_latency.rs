@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Traffic-driven low-latency mode (B13) for one station MAC: mvm/utils.c
 //! TCM (`iwl_mvm_rx_handle_tcm` / `iwl_mvm_tx_pkt_queued` counting,
 //! `iwl_mvm_calc_tcm_stats`, `iwl_mvm_tcm_iter`, `iwl_mvm_update_low_latency`,

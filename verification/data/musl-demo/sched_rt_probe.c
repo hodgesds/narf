@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Live FIFO/RR regression probe. Build: musl-gcc -O2 -static -pthread.
  * Run as a privileged user in a disposable guest, on Linux or NARF.
  * Every test pins to one allowed CPU; an alarm bounds a broken scheduler. */

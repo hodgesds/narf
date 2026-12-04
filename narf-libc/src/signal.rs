@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<signal.h>` — `signal(2)` user-side handler installation.
 //!
 //! The kernel's synchronous signal-delivery path (see

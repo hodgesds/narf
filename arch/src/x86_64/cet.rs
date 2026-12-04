@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CET — Control-flow Enforcement Technology.
 //!
 //! Spec: `arch/specification/security-hardening.md` §1.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Netfilter — hook points, verdict dispatch, packet context.
 //!
 //! Modeled after Linux's `net/netfilter/core.c`. Five hook points per

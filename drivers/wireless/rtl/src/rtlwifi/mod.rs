@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Realtek rtlwifi PCIe Wi-Fi family.
 //!
 //! Covers the legacy Realtek PCIe Wi-Fi generation that shipped circa

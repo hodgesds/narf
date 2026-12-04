@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 (RTL8192EU / RTL8723BU) station netdev publication over one
 //! retained native USB owner, after `wait_admit` qualified this exact
 //! device (signed `N92P`/`N8BP` record, signed regulatory policy, network

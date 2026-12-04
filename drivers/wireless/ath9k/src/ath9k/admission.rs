@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9287 (`0x002d`/`0x002e`) signed board admission record `N87A` v1, the
 //! AR9280 (`0x0029`/`0x002a`) dual-band record `N80A` v1 and the AR5008-PHY
 //! three-chain records `N54A` v1 (AR5416 `0x0023` / AR5418 `0x0024`) and

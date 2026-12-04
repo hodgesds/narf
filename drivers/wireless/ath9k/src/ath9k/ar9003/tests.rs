@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 use super::eeprom::{restore, BlockHeader, Limits, Source, Store};
 use super::ini::{RxGain, Tables, TxGain};
 use super::templates::{AR9300_DEFAULT, AR9300_EEPROM_BYTES, AR9300_X112, TEMPLATES};

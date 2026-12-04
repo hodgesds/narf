@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Preemptive scheduling: a CPU-bound child must not stall the parent.
 // The parent forks a child that spins in a tight loop with NO syscalls,
 // then nanosleeps for 200 ms and checks (via CLOCK_MONOTONIC) that the

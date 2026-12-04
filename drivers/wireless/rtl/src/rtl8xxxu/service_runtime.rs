@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! One retained RTL8188EU station lifecycle. The asynchronous join and the
 //! synchronous network drain operate on the same native/RSNA owners.
 use super::{

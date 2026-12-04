@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Embedded Controller (EC) driver.
 //!
 //! Reference: ACPI 6.5 §12 (Embedded Controller Interface). Linux's

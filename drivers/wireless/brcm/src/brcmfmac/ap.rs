@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Bounded primary-bsscfg FullMAC AP owner. Firmware is the AP SME and owns
 //! CCMP/replay/SCB internals; host epochs bind actual consumed native records
 //! and copies, never invent hardware key IDs, PNs or firmware generations.

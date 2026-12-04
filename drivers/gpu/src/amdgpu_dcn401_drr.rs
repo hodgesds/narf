@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 dynamic refresh (DRR) on a live scanout's timing generator.
 //! Linux: dcn10_set_drr -> optc401_set_drr. Native ownership uses
 //! optc1_set_vtotal_min_max and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Accumulated clear-on-read counters from Linux igc_regs.h (ecd997b0189a).
 use super::hardware::Registers;
 use alloc::{string::String, vec::Vec};

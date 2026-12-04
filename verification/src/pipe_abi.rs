@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real userspace Linux-ABI pipe assertions, shared with the host Linux oracle.
 use narf_kernel_test::{kernel_test_in, TestResult};
 

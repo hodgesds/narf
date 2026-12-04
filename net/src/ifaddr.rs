@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Per-interface IPv4 address table.
 //!
 //! Each network interface can hold multiple IPv4 addresses (uncommon but

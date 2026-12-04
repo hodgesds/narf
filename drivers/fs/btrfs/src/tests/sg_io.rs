@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The member I/O path ([`crate::bio`]): requests go to the device over the
 //! caller's pages, concurrently, nothing held across the round trip.
 

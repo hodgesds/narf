@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smoke tests for `narf-drivers-platform-thinkpad-led`.
 //!
 //! Coverage (all hardware-independent — QEMU emulates no ThinkPad):

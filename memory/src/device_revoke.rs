@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Revocation of user CPU mappings of a device aperture, and their refault.
 //!
 //! Linux revokes a buffer object's CPU mappings with `ttm_bo_unmap_virtual`

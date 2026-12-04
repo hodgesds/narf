@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - net/ipv4/inet_hashtables.c
+// - net/ipv4/udp.c
+
 //! Ephemeral-port allocator for unbound `connect()` auto-bind.
 //!
 //! References (clean-room):

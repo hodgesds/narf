@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exercise the real publication/invalidation paths, including weak-reference
 //! retirement. These tests manipulate owner metadata, not page tables.
 use super::*;

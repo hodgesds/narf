@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Native Rust transport fixtures. RF receipts are device-side inputs, never
 //! inferred from the production driver's completion state or expected data.
 use super::*;

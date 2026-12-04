@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Bounded recipient BA protocol/reorder owner. Source: Linux mt76/agg-rx.c,
 //! mt76_connac_mcu.{c,h}, mt7921/mcu.c, mt7925/mcu.c; mac80211/agg-rx.c;
 //! IEEE ADDBA/DELBA/compressed BAR.

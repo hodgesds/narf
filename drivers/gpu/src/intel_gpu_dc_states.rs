@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display power services for display 14 (Meteor Lake / Arrow Lake):
 //! the "DC off" power well and its reference counting, DC5/DC6 entry
 //! with a lit panel, and ownership of the MTL DMC program those states

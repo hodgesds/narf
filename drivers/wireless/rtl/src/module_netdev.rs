@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The module build's netdev and wiphy (`rtl.ko`), for either driver.
 //!
 //! Built in, a published station (rtlwifi's native PCIe device, rtl8xxxu's

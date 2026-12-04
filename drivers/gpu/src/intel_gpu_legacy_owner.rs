@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Execlists GT owner for Gen9 (Skylake .. Comet Lake) and Gen11 (Ice,
 //! Elkhart and Jasper Lake): the render backend Linux's default i915
 //! configuration runs on these parts, with no GuC submission.

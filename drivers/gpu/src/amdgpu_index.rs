@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The legacy MM_INDEX register port uses aligned BYTE addresses.
 //!
 //! Driver register IDs remain DWORD offsets, like Linux RREG32/WREG32.

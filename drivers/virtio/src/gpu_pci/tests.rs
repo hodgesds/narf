@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! virtio-gpu-pci smokes — clean-room, sourced from VirtIO 1.2 §5.7.
 //!
 //! Stage 1: PCI match table contains both transitional ids

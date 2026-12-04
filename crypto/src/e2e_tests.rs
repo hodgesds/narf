@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end smoke tests for the NARF crypto stack.
 //!
 //! These tests exercise the **public API surface** that real consumers

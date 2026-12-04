@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi Bluetooth coexistence — applicable to 8723AE, 8723BE,
 //! 8821AE (combo Wi-Fi + BT silicon).
 //!

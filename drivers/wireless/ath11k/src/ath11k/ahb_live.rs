@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The production [`AhbBringUp`]: `ath11k_ahb_probe` → `ath11k_core_init`
 //! → `rproc_boot` → QMI → `ath11k_core_qmi_firmware_ready` on a live SoC.
 //!

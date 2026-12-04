@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Direct-map offset — the one place crates that sit below `narf-memory`
 //! in the dependency graph can turn a physical address into a
 //! kernel-reachable one.

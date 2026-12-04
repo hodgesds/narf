@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192EE BD-ring owner model tests (written, unexecuted).
 use super::super::super::super::rtl8192ee::trx;
 use super::super::super::{Chip, Error, Phase, Prepared};

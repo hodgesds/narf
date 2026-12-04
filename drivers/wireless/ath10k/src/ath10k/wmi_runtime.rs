@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Retained ath10k WMI vdev/passive-scan owner over the real HTC/HTT runtime.
 //! Creating a scan vdev does not authorize station traffic or a controlled port.
 use crate::ath10k::{

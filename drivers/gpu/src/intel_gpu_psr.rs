@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 Panel Self Refresh (PSR1, and PSR2 with selective fetch) on
 //! the KMS-owned Pipe-A eDP.
 //!

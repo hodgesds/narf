@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `kernel32.dll` — minimum-viable Win32 surface.
 //!
 //! Each function here matches the Microsoft signature exactly so a

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Original native PCI/firmware ownership retained by a copied AP event.
 //! No endpoint lookup, capability grant or arbitrary provider callback occurs
 //! at this final boundary. Native register paths retain their own invocation.

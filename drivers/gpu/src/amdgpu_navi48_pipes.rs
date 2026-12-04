@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The pipes of a Navi48 configuration as Linux DC acquires them: amdgpu_dm's
 //! atomic check over `amdgpu_dcn401_resource::DcState` (a copy of the
 //! current state, its changed planes and streams removed, the new streams

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Radio/channel steps of the retained RTL8192CE / RTL8188CE owner
 //! (`rtl8192ce/init.rs`, `rtl8192ce/channel.rs`), mounted under `prepare`.
 //! Packet DMA, CR gates and IRQs stay closed.

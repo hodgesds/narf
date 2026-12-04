@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Durable worker owns actual native old-DMA/card-off/fresh-firmware receipts.
 //! Synthetic PCI sleep is modeled; these cases do not create physical evidence.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One retained Navi31 (RDNA3) identity owner, entered by the framebuffer
 //! boot handoff. Navi31 executes ordered bring-up stages through the
 //! retained [`crate::amdgpu_navi31_boot::ColdBoot`]; Navi32/33 keep the

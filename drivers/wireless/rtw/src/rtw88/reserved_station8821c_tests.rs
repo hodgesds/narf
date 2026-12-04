@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! One real reserved-DMA owner through C21 radio, packet and station admission.
 //! Synthetic signed records exist only inside this inert transport fixture.
 use super::*;

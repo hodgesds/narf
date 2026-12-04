@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2012 Realtek Corporation.
 //! RTL8821A two-antenna coexistence: halbtc8821a2ant.{c,h}.
 //! Local source C SHA256 ffbdd27e82137e67073afbdd2218d2f89de0c3628d24ec5701b94d0920611390.

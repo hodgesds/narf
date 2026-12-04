@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Variable refresh (FreeSync / DP Adaptive-Sync) policy shared by the native
 //! AMD display owners: the sink's refresh range, whether a mode may vary its
 //! refresh, and the vertical totals the timing generator stretches between.

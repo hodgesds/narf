@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # Cleanroom HKDF-SHA-256 Implementation
 //!
 //! Implementation of HMAC-based Key Derivation Function according to RFC 5869.

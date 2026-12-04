@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Native coexistence state machine regressions against a byte-addressed register model.
 //! Expected register values and H2C words are authored from Linux rtw88
 //! `coex.c`, `rtw8822c.c` and `rtw8821c.c`.

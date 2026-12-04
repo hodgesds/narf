@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC 10.3 graphics timeout evidence. Called only after the watchdog reports
 //! a hang, under the platform owner and a GFXOFF reference. Like Linux's
 //! gfx_v10_0_dump_ip_state, reads status without changing selectors or CP/VM

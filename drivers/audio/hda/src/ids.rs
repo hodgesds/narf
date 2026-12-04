@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDA controller PCI ids.
 //!
 //! Compiled in both the built-in and the module build, so the `.ko`'s

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NVMe controller character devices (`/dev/nvme<C>`) — admin passthrough.
 //!
 //! Linux exposes each NVMe controller as a character device

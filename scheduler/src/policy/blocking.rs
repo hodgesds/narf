@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ClassScheduler's CPU-time-bounded blocking-I/O preference.
 
 use super::{CpuId, DispatchReason, RunQueue, TaskHandle, TaskRuntime, WakeReason};

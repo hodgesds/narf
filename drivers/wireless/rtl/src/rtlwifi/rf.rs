@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! rtlwifi RF / radio init + IQ / LC calibration scaffold.
 //!
 //! After the BB block is brought up by [`super::phy::open_bb_for_table_load`]

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA2 memory hubs: VMID0 bring-up for an owned VRAM test aperture, then
 //! the GART (`gart` child) and per-client GPUVM contexts (`vm` child).
 //! Linux gfxhub_v2_1.c / mmhub_v2_0.c / gmc_v10_0.c, and on Raphael

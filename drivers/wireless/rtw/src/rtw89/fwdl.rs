@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Checked AX firmware containers and raw section segmentation.
 //!
 //! Linux rtw89/fw.h defines v0 header32/section16 and v1 header48/section16.

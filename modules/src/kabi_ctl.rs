@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the control-plane exports (`kabi.rs`): ethtool
 //! (`narf_netif_set_ethtool_callback`), the `ETHTOOL_GDRVINFO` facts
 //! (`narf_netif_set_driver_info`, `narf_netif_set_fw_version`), hwmon

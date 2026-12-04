@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-virtio — Virtqueue (Split Virtqueue) implementation.
 //!
 //! Spec: VirtIO 1.2 §3.2.1 "Split Virtqueues".

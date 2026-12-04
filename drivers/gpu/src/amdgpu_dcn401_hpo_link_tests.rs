@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_dcn_inventory::{Connector, Path};
 #[path = "amdgpu_dcn401_hpo_phy_tests.rs"]

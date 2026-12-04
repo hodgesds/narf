@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM atomic modeset state-machine end-to-end tests (Wave 36).
 //!
 //! Exercises the full atomic path:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): drivers/char/tpm/tpm-interface.c.
+
 //! TPM 2.0 command surface — Stage-4 structural shape.
 //!
 //! Spec: `crypto/specification/spec.md` (Stage-4 TPM 2.0 integration

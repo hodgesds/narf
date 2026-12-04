@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture images: a CachyOS-shaped tree written to the host, packed into a
 //! fresh ext4 image by the real `mkfs.ext4 -d`, with the host's default
 //! feature set (e2fsprogs >= 1.47: metadata_csum, orphan_file, 64bit,

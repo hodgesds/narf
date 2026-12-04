@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Waits a fatal signal ends (Linux `mutex_lock_killable`,
 //! `down_write_killable`): a filesystem's lock waits on behalf of a syscall
 //! give up when the calling task has been sent SIGKILL.

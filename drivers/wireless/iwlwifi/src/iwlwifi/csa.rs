@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Station channel-switch following (B11): the mac80211 side (spectmgmt.c
 //! `ieee80211_parse_ch_switch_ie`, mlme.c `ieee80211_sta_process_chanswitch`,
 //! `ieee80211_csa_switch_work`, `ieee80211_chswitch_post_beacon`,

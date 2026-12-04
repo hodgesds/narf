@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SET_WIPHY fragmentation threshold, scan RANDOM_SN and
 //! START/STOP_SCHED_SCAN through the generic-netlink entry point.
 use super::*;

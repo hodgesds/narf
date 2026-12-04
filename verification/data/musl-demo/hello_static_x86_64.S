@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Direct-syscall hello-world for the NARF linux-compat demo.
 //
 // No libc. No PT_INTERP. No PT_TLS. The kernel's ELF loader stages a

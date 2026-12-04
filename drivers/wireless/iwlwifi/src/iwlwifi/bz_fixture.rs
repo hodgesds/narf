@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Inert factual metadata from installed Bz core103 inventories.
 //! No executable, physical radio execution or platform authority is supplied.
 use alloc::{vec, vec::Vec};

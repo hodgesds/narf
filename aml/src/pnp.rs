@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PnP device query: match devices by `_HID`, filter by `_STA`,
 //! decode `_CRS` resources.
 //!

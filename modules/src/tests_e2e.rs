@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end loadable-kernel-module smoke tests.
 //!
 //! The 21 unit smokes in `tests_smoke.rs` cover individual loader

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Caller Probe Request IEs through the native `vndr_ie` iovar.
 //!
 //! Expected bytes are literal Linux `brcmf_vndr_ie` records

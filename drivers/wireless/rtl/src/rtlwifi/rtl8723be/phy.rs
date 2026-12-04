@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723BE BB/RF register access and the `table.c` configuration walks.
 //!
 //! Exact Linux `rtl8723com/phy_common.c` + `rtl8723be/{phy,rf}.c` register

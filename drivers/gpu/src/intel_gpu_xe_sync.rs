@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe sync arrays retain exact payloads and signal cores before any await.
 use crate::{
     drm::syncobj::{self as so, DmaFence, SyncObjCore, SyncObjTable},

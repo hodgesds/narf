@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `sched_getattr(2)` — `kernel/sched/syscalls.c`.
 
 #[allow(unused_imports)]

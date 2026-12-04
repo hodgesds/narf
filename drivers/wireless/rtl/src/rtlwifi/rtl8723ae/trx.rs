@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE TX/RX descriptors (legacy linked-ring flow).
 //!
 //! Linux `rtl8723ae/trx.{c,h}`: 64-byte TX ring entries whose first 40

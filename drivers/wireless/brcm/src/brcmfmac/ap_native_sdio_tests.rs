@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Actual SDHCI Card -> signed AI/CM3 loader -> F1/F2 -> SDPCM/BCDC ->
 //! public common Device AP controls. Only inert device bytes are modeled.
 use super::*;

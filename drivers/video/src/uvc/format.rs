@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Pixel-format decoders.
 //!
 //! MJPEG and H.264 are passed through as opaque byte streams; the

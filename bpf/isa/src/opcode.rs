@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: (GPL-2.0-only WITH Linux-syscall-note) AND GPL-2.0-or-later
+// Copyright (c) 2011-2014 PLUMgrid, http://plumgrid.com
+// Linux sources for portions of this file:
+// - include/uapi/linux/bpf_common.h (GPL-2.0-only WITH Linux-syscall-note)
+// - include/uapi/linux/bpf.h (GPL-2.0-only WITH Linux-syscall-note)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Raw BPF opcode constants and their structured enum forms.
 //!
 //! The encoding is Linux's, verbatim — see `bpf/specification/spec.md` §2 for

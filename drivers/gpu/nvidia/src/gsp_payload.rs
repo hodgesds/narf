@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP RPC payloads — `GspSystemInfo` and `PACKED_REGISTRY_TABLE`.
 //!
 //! These are the two RPCs the host fire-and-forgets at the GSP during

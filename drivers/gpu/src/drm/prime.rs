@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM PRIME — handle ↔ fd bridge to dma-buf.
 //!
 //! PRIME is the per-fd cache that maps DRM GEM handles to dma-buf

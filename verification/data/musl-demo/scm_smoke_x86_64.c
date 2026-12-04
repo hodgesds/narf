@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* AF_UNIX SCM_RIGHTS fd-passing smoke for the NARF linux-compat demo.
  *
  * The foundational Wayland transport primitive: a compositor and its

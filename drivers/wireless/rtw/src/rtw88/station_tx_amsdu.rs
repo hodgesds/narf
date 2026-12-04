@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! 5GHz TX A-MSDU producer: mac80211 `tx.c::ieee80211_amsdu_aggregate`
 //! (`TX_AMSDU`, `SUPPORTS_AMSDU_IN_AMPDU` set by `main.c::rtw_register_hw`
 //! for C21/C22 `amsdu_in_ampdu`) gated by

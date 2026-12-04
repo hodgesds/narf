@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! HTT (Host ↔ Target data-path messages) — the `HTT_DATA_MSG` HTC
 //! service the data path is configured through.
 //!

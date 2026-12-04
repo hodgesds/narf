@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Isochronous transfer scheduling and bulk endpoint fallback.
 //!
 //! This module manages the transfer ring for UVC streaming:

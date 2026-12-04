@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! RTL8127 PHY access — OCP register window, firmware interpreter,
 //! and the PHY-config table walker.
 //!

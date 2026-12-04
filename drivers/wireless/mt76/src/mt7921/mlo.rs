@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MT7925 multi-link operation (MLO): the MLD station lifecycle on
 //! top of the UNI TLV layer (`crate::mt7925::mcu`).
 //!

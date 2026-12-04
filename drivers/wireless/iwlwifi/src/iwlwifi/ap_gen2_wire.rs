@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API77's actual legacy command/RX consumer. Retaining these ABI facts
 //! grants no AP role, power, key, beacon or controlled-port authority.
 //! Linux mvm/{sta,phy-ctxt}.c and fw/api/{sta,phy-ctxt}.h.

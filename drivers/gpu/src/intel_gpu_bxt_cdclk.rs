@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Broxton / Gemini Lake CDCLK: the DE PLL and the CD2X divider.
 //!
 //! MIT Linux v6.12 `display/intel_cdclk.c` (`bxt_cdclk_table`,

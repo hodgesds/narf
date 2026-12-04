@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Real Linux cryptsetup client smoke. Uses only disposable guest disks. */
 #define _GNU_SOURCE
 #include <errno.h>

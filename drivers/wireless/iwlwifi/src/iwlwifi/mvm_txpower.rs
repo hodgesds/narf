@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The nl80211 user TX power limit on the API77 station link (AX200/AX201):
 //! mac80211 `ieee80211_set_tx_power` sets `user_power_level`,
 //! `__ieee80211_recalc_txpower` makes `bss_conf.txpower` the minimum of the

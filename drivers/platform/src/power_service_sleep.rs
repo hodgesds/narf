@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned asynchronous sleep requests. Every completion belongs to its own
 //! Arc, so an older task cannot overwrite a newer request's observed result.
 

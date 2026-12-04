@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for two concurrent external routes
 //! (`narf.intel.ext_routes=2`): DP on TC1 and HDMI on DDI B beside the lit
 //! panel, lit, retrained, torn down and relit independently, with the

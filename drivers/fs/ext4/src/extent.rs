@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 extent tree — re-exports the shared read decoders from
 //! `drivers/fs/ext2/extent.rs` and adds the **write** path: build a
 //! new extent leaf, insert it into a level-0 tree, split when full,

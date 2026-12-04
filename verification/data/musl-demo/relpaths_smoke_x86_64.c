@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Relative-path *at coverage. After chdir into a writable dir, every
 // filesystem mutation issued with a RELATIVE path (mkdir/open-create/
 // rename/symlink/readlink/stat/unlink/rmdir, all AT_FDCWD under musl)

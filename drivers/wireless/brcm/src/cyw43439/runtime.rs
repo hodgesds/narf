@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Live SDPCM/BCDC F2 service. References: Linux brcmfmac/{sdio,bcdc}.c.
 //! One serialized IOCTL owns its transaction until completion; event/data
 //! traffic can never satisfy its waiter. Host FIFO access is explicit.

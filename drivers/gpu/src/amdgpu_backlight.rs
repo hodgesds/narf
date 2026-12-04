@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! AMD GPU backlight control via DCN BL_PWM.
 //!
 //! Modern AMD laptop iGPUs drive the panel backlight through a

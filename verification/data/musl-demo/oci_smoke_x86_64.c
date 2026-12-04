@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // OCI-container smoke. A *minimal but faithful* OCI runtime: it reads
 // an OCI bundle (a `config.json` runtime-spec subset plus a `rootfs/`)
 // that the kernel seeds at `/oci`, then performs the standard container

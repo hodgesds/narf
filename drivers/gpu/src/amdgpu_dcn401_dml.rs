@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN4.0.1 scanout admission for up to four pipes: the DML21 mode-support and
 //! mode-programming path that Linux runs for Navi48 (`dml2_core_dcn4_calcs.c`,
 //! `dml2_dpmm_dcn4.c`, `dml2_mcg_dcn4.c`, `dml2_pmo_dcn4_fams2.c` stutter

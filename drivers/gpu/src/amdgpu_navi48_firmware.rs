@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! An RDNA4 die's complete signed IP firmware set. Linux amdgpu_ucode.{h,c},
 //! amdgpu_mes.c, gfx_v12_0.c, sdma_v7_0.c and psp_gfx_if.h define these layouts.
 //! Names come from the per-IP table in `amdgpu_rdna4` (GC 12.0.0 / 12.0.1,

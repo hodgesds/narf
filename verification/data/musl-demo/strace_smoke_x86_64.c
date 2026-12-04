@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Live PTRACE_SYSCALL smoke — a real userspace strace loop. Exercises the
 // end-to-end ptrace path the kernel-test unit test can't (it drives the state
 // machine directly, with no live user frame): TRACEME, the tracee's initial

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Every open file has an inode: (st_dev, st_ino) is nonzero, stable, and
 // Linux-shaped for each kind of file.
 //

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Compat (IA-32) user pointers and structure access.
 //!
 //! An i386 pointer is a 32-bit register, so `compat_ptr()` only

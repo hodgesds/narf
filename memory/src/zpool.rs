@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Compressed page pool.
 //!
 //! Stores compressed copies of 4 KiB pages indexed by an opaque

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Speculative-execution mitigations: IBRS / IBPB / STIBP / SSBD.
 //!
 //! Reference: **Intel SDM Vol 4 §2.16** + **AMD APM Vol 2 §3.16**

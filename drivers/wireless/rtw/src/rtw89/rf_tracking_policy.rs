@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Optional signed expanded periodic-DPK program for this exact full radio.
 //! Loaded after the optional A-MSDU record so the combined program is measured.
 use super::super::rf_tracking::Window;

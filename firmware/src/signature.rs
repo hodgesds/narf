@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-blob signature trailer + verification.
 //!
 //! Spec: `firmware/specification/spec.md` §6. Each blob ends with

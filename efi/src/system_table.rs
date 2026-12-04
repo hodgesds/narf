@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `EFI_SYSTEM_TABLE` + `EFI_TABLE_HEADER` decoders — UEFI 2.10 §4.
 //!
 //! The EFI System Table is the kernel's entry point into firmware

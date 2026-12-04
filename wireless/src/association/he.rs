@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HE (IEEE802.11ax-2021) Capabilities/Operation facts and station
 //! negotiation for the 2.4/5GHz `JoinPlan` PHY path.
 //!

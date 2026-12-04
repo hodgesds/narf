@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2000-2006 Tigran Aivazian <aivazian.tigran@gmail.com>
+// Copyright (C) 2012 Fenghua Yu <fenghua.yu@intel.com>
+// Copyright (C) 2008-2011 Advanced Micro Devices Inc.
+// Copyright (C) 2013 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - arch/x86/kernel/cpu/microcode/intel.c (GPL-2.0-or-later)
+// - arch/x86/kernel/cpu/microcode/amd.c (GPL-2.0-only)
+// - arch/x86/kernel/cpu/microcode/core.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! CPU microcode loading.
 //!
 //! Two register interfaces, vendor-specific:
@@ -17,7 +28,7 @@
 //! address straight to the CPU. Blobs are typically pulled from
 //! `narf-firmware` (kernel firmware-blob registry) at boot.
 //!
-//! Linux references (GPL-2.0-or-later, adapted directly):
+//! Linux microcode loader sources:
 //!   - `arch/x86/kernel/cpu/microcode/intel.c`
 //!   - `arch/x86/kernel/cpu/microcode/amd.c`
 //!   - `arch/x86/include/asm/microcode_amd.h`

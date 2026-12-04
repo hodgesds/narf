@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 NV (Non-Volatile) index management.
 //!
 //! NV indices are persistent storage slots inside the TPM. They are

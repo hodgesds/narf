@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! nv.c::nv_allowed_read_registers, GC 10.1 header shared by GC 10.3.
 //! All Linux entries are unindexed: no GRBM selector writes are needed.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as discovery};

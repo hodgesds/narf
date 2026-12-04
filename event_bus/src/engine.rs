@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SPMC ring engine — one producer, many cursored consumers.
 //!
 //! The Disruptor publish step minus the publisher-waits-on-slowest

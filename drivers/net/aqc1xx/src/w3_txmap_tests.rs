@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixtures for wave-3 lane txmap: frames the stack builds in per-queue
 //! zero-copy pools mapped in place (Linux maps the skb in `aq_nic_map_skb`:
 //! `dma_map_single(skb->data)`), `NETDEV_TX_BUSY` handing the frame back for

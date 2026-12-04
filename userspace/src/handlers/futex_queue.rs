@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FIFO bucket queue with reusable, generation-checked waiter slots.
 //!
 //! Links are slot indexes, so growing the arena cannot invalidate them.

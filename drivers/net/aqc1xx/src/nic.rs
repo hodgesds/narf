@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The NIC state machine — Linux `atlantic/aq_nic.c`.
 //!
 //! [`AqNic`] is `struct aq_nic_s`: the board's `aq_hw_ops`, the

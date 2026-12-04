@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RTL8125 / RTL8168 RX descriptor + PHY/EEPROM auxiliary codec
 //! (clean-room).
 //!

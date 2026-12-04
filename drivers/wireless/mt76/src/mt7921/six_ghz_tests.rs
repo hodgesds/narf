@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! 6 GHz station operation over the production Session: grant/power type,
 //! CLC env_6g, 6 GHz channel switch/limits/BSS/RLM records, STA_REC_HE_6G
 //! and teardown (Linux v7.2 mt7921 6E; shared `JoinPlan::prepare_6ghz`).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux Bluetooth Management (mgmt) API — the `HCI_CHANNEL_CONTROL` protocol
 //! that `bluetoothd` / `btmgmt` drive adapters through.
 //!

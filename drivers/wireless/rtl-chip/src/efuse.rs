@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic physical-EFUSE decode, shared by the builtin driver and
 //! the loadable `.ko`. The sparse physical stream (per-word-group headers +
 //! enables + later overrides) decodes into the dense logical map both the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k AHB / platform glue — IPQ8074, IPQ6018, IPQ5018, WCN6750.
 //!
 //! Linux `drivers/net/wireless/ath/ath11k/ahb.c` (+ the AHB rows of

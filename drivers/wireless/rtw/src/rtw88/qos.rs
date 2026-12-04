@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Separately qualified all-TID WMM routing (`N2xQ`) across BE/BK/VI/VO.
 //!
 //! Host-side equivalents of the steps Linux rtw88 relies on:

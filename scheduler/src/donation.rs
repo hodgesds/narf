@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pluggable donation-policy seam — Wave E of the modular-cores plan
 //! (`docs/PLUGGABILITY.md`). Mirrors the `policy::Scheduler` shape one
 //! wave earlier:

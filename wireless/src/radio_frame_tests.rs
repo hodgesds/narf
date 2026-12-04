@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual station IFINDEX deferred FRAME boundary; no native RF/ACK fabricated.
 use super::*;
 use narf_net::netlink_generic::{build_replies_with_endpoint, ReplyOptions, RequestContext};

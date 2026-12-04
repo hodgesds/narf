@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-test smokes for the Qualcomm SoC layer.
 //!
 //! Expected values are hand-derived from the Linux sources named in each

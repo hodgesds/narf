@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! AE MAC station/cache helpers only. No RF-sleep/reclamation admission.
 //! rtl8723ae/hw.c source register/cache operations, including its extra
 //! DWORD BCN_CTRL clear in _set_media_status (absent from CE).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi PHY / BB init scaffold.
 //!
 //! Each chip ships a large table of `(reg_addr, value)` pairs that the

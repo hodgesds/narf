@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (AX200/AX201, API77 mvm op-mode) station statistics for the
 //! native station's prepared data owner (station_stats.rs): mac80211's
 //! accounting for the AP station, the TLC rate and the TLV statistics v15

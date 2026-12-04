@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::hibernate::payload::{Pages, PayloadSource, ARCH_RECORD_LEN};
 use crate::suspend_service::{

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WMI core — shared MOF/GUID helpers shared across vendor platform drivers.
 //!
 //! This module provides the GUID encoding, WMI method argument packing, and

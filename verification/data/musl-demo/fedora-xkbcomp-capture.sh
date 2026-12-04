@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Diagnostic wrapper for the Fedora Plasma acceptance image.  Xwayland feeds
 # a generated keymap to xkbcomp on stdin; save those exact bytes before the
 # compiler sees them so a producer defect can be distinguished from pipe or

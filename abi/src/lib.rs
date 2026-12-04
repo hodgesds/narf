@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-abi — kernel↔user ABI surface.
 //!
 //! Spec: `abi/specification/spec.md` (Stage 3). This crate pins the wire

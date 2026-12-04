@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* evdev → wl_seat bridge on NARF — real input hardware path to a window.
  *
  * Rung 9 (wl_input) proved the *Wayland* side: a compositor delivering

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PBKDF2-HMAC-SHA1 (RFC 2898 §5.2).
 //!
 //! Used for WPA2-Personal PMK derivation: per IEEE 802.11-2020 §J.4.1,

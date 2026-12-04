@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Trap text and the panic report still reach the UART when the console
 //! lock cannot be had: held by this CPU (a trap or panic in the middle of
 //! its own write), held by a CPU the panic stopped, or held by a holder

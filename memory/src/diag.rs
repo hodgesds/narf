@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed-region kernel diagnostic state.
 //!
 //! A lock-free, alloc-free, IRQ-safe state bag that subsystems

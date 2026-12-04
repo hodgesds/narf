@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! `firmware-N.bin` tests: the container parse against files written out
 //! byte by byte from Linux `fw.h` / `hw.h` (`ATH11K_FIRMWARE_MAGIC` + NUL,
 //! padding to 4, `struct ath11k_fw_ie { __le32 id; __le32 len; u8

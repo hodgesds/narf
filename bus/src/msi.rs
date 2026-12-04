@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy MSI (Message-Signaled Interrupt) capability — cap ID 0x05.
 //!
 //! Spec: PCIe base 5.0 §7.7.1. MSI predates MSI-X and is what most

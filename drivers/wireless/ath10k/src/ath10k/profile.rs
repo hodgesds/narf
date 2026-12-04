@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Exact PCI/BMI profiles from Linux ath10k/core.c and hw.h.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {

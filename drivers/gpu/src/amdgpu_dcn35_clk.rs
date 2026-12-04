@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Strix Point's MP1 14.0 display mailbox and DPM table.
 //!
 //! This is the `dcn35_smu.c` / `dcn35_clk_mgr.c` protocol, not the GFX

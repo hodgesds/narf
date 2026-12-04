@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi channel set + bandwidth set primitives.
 //!
 //! Changing channels on the rtlwifi family is a 3-step dance:

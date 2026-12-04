@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! `brcmfmac` per-ring DMA buffer + doorbell IO.
 //!
 //! Each of the five common rings (and any number of TX flow-rings)

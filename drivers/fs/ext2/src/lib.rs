@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext2 Filesystem Driver for NARF.
 //!
 //! Clean-room implementation. No GPL Linux `fs/ext2/*` or `fs/ext4/*`,

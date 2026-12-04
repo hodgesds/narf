@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Latency sketches — approximate quantiles in bounded memory.
 //!
 //! Spec: `tracing/specification/spec.md` §3.2 (live aggregates: Welford

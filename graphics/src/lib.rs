@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-graphics — framebuffer + pixel + drawing primitives.
 //!
 //! This crate stays neutral on which device backs the framebuffer

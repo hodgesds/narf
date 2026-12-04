@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The module build's Gen2 (AX200/AX201) station netdev and wiphy.
 //!
 //! Built in, `mvm_device::Device` publishes the retained API77 MVM owner

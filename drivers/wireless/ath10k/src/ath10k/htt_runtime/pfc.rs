@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! 10.4 peer-flow-control ownership. Linux7.2 htt.h, htt_rx.c and htt_tx.c.
 //!
 //! A host queue entry owns a prepared native MSDU ID, not an air receipt.

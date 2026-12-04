@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live RX 6000 / RX 9000 INFO queries. References: gfx_v10_0_get_gpu_clock_counter,
 //! amdgpu_info_ioctl, sienna_cichlid_ppt.c and smu_v14_0_2_ppt.c in Linux.
 //! The platform owner serializes these reads with reset and the SMU mailbox.

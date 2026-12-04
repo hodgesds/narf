@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8192EU txdesc40 / rxdesc24 / C2H codec regressions. Expected words
 //! are derived from Linux `rtl8xxxu/core.c` (`rtl8xxxu_tx`,
 //! `rtl8xxxu_fill_txdesc_v2`, `rtl8xxxu_parse_rxdesc24`) by hand; nothing

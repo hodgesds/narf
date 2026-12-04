@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Net → executor readiness notification.
 //!
 //! The TCP stack runs in a low crate (`narf-net`); the user-task

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: MINIX filesystem image parsing (mount + walk).
 //!
 //! Surface: `MinixVolume::mount` over a RAM disk built from the

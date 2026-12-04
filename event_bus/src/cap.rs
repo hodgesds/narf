@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cap-type markers wiring the three new `CapKind`s
 //! (`TopicRegistry`, `EventPublisher`, `EventSubscriber`) into
 //! `narf_capabilities::Cap<T, R>`.

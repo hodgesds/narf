@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MSI-X state across a power loss (`bus/msix`): `pci_save_state`'s MSI-X
 //! snapshot and `__pci_restore_msix_state`, against a synthetic
 //! configuration space and a RAM table. Expected values are Linux's

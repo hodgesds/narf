@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic PCI / PCIe capability-list walker.
 //!
 //! The PCI base spec § 6.7 defines a singly-linked list of "extended

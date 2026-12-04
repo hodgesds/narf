@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 DPM/fan message builders and DPM-table decoding (SMU 13.0.0).
 //!
 //! Message ids are Linux smu_v13_0_0_ppsmc.h; the clock map is

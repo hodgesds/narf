@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE per-chip constants.
 //!
 //! RTL8821AE is a 1T1R 802.11ac (Wi-Fi 5) PCIe NIC covering both 2.4 GHz

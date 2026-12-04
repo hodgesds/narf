@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native station operations behind Linux messages.
 //!
 //! Permission follows Linux generic netlink: every mutating command here is

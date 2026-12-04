@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 5GHz channel facts shared by the C21/C22 `set_channel` programs and the
 //! factory TX power ceilings. Pure Linux 7.3-rc4 tables only:
 //! `main.h::IS_CH_5G_BAND_{1,2,3,4}`, `phy.c::rtw_get_channel_group`,

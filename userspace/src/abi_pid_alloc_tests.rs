@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux PID allocation semantics: cyclic allocation, the RESERVED_PIDS wrap,
 //! `/proc/sys/kernel/ns_last_pid`, `/proc/sys/kernel/pid_max`, and clone3
 //! `set_tid` bounds.

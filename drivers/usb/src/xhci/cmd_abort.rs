@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Command-ring abort after a command timeout.
 //!
 //! The controller executes the Command Ring strictly in order. A

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Actual registration/OpenStopTarget/executor/native USB park and wake.
 //! Only physical EP0/bulk/AP replies and entropy are inert fixture inputs.
 use super::*;

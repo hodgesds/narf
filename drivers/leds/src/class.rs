@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LED class registry — `LedDevice` trait + global name-keyed registry.
 //!
 //! Every LED that the kernel manages registers here. Consumers (sysfs

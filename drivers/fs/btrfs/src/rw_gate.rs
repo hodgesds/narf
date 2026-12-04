@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Mount-time read-write safety gate.
 //!
 //! The analogue of Linux's `fs/btrfs/disk-io.c` `open_ctree` /

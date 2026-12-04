@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //EEPROM_size=376 modal_offset=52 modal_size=68
 const GOLDEN_0:&[[u32;2]]=&[
 [0x9964,0x89abcdef],

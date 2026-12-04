@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! End-to-end block-stack smoke tests — NVMe + AHCI full walk-up path.
 //!
 //! These smokes exercise the register-layout, command encoding, and

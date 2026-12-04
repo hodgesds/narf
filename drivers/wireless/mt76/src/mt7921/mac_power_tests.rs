@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The real probe sequence over a stateful HIF register window, including
 //! checked fixed/L1 translations. No elapsed-wall-clock waits in this model.
 use super::{mac::PowerError, mac_power, registers, regs::*};

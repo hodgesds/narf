@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual delegated capability/registration/UP revocations at a native fence.
 use super::*;
 use alloc::task::Wake;

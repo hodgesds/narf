@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Original SDIO PIO owner retirement. No power rail, reset/reboot or DMA
 //! receipt is inferred from a local failed flag or from CPU IRQ quarantine.
 use super::*;

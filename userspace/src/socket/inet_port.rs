@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-family UDP port reservations.
 //!
 //! IPv4 and IPv6 retain separate receive-demux tables, but Linux allocates

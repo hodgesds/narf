@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi IRQ routing — HISR0 / HISR1 + HIMR mask programming.
 //!
 //! The rtlwifi family routes interrupts through two 32-bit ISR

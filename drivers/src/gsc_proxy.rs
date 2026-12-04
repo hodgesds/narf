@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSC proxy component hand-off — the meeting point between the MEI
 //! GSC proxy client and the Intel display device's GSC worker.
 //!

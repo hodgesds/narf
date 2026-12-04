@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The id tables `rtl.ko` registers.
 //!
 //! Self-contained (no crate paths) on purpose: `modules/src/tests_e2e.rs`

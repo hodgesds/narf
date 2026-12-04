@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `.narf_versions` — per-symbol CRC expectations carried by a `.ko`.
 //!
 //! Linux ref: `scripts/mod/modpost.c::handle_modversions` emits the

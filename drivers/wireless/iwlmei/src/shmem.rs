@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The SAP shared area: the control block and the four cyclic queues of
 //! Linux `iwlwifi/mei/main.c` (`iwl_mei_init_shared_mem`,
 //! `iwl_mei_write_cyclic_buf`, `iwl_mei_add_data_to_ring`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 Display Stream Compression on DisplayPort SST: DCN3.0
 //! carries DCN2.0's DSC engine (`dcn20_dsc.c`, one engine per pipe, DSC n
 //! fed by OPP n) and the DIO stream encoder's DSC half, as Linux's

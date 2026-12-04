@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FTDI USB-serial driver — dual-build.
 //!
 //! * [`codec`] — the FTDI wire codec (request codes, baud divisors, modem

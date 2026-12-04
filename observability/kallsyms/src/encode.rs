@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Build-time encoder (host only, `alloc` feature).
 //!
 //! Linux reference: `scripts/kallsyms.c` — `sort_symbols`/`compare_symbols`

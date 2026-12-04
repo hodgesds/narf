@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One catalog of mountable filesystem types for all mount APIs.
 //!
 //! Lookup is side-effect free: it never opens a device or builds a superblock.

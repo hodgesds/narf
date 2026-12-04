@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The versioned C encoding of the control-plane op channels: the channel
 //! plumbing, ethtool (`NicControl`) and hwmon (`HwmonDevice`). The PTP
 //! hardware clock and MACsec records build on it (`kabi_ptp_abi.rs`,

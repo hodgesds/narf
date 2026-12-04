@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel CPU statistics shared below the scheduler — Linux
 //! `include/linux/kernel_stat.h` (`kstat_softirqs`) and the
 //! `rq->nr_iowait` half of `kernel/sched/core.c`.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723BE IQ calibration over the S0/S1 antenna paths.
 //!
 //! Exact `rtl8723be/phy.c` + `rtl8723com/phy_common.c`:

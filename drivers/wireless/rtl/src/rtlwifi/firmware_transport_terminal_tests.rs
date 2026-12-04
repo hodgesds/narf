@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Real PacketIo/source-cap/scalar/park closures over inert registers and
 //! CURRENT BusDeviceCap operations. No physical PCI, reset, on-air or DMA-idle
 //! receipt is simulated. The successful CPU-owner fixture bypasses download.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Monitor-mode receive (`dp_mon`): the rxdma1 monitor destination path
 //! on an IPQ8074-profile DP (RAM-backed HAL, the device side modelled
 //! on the HTT SRING_SETUP rings). Fixture-only; nothing here has run on

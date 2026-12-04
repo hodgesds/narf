@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! 802.1d priority, WMM access category and AX queue selection.
 //!
 //! Host-side equivalents of the mac80211/cfg80211 steps rtw89 relies on:

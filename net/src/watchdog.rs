@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Net-device transmit watchdog — Linux `dev_watchdog`
 //! (`net/sched/sch_generic.c`) and `ndo_tx_timeout`.
 //!

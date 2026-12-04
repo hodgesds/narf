@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-sound — sound card registry, PCM substream model,
 //! mixer surface, and the ALSA/filesystem bridges.
 //!

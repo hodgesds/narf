@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared Realtek USB transport primitives.
 //!
 //! The bus-generic USB transport that both the rtl8xxxu driver and rtw88's USB

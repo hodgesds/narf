@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! BCM43602 CR4/msgbuf → FullMAC station → Device → real kernel DHCP/IP.
 //! This is compiled as an interface child only for its private test seam;
 //! production ACTIVE_PCIE, board registration and firmware trust are untouched.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux amdgpu_ras as it applies to Navi48 (MP0 14.0.3, GC 12.0.1, UMC 8.14,
 //! NBIF 6.3.1, VCN/JPEG 5.0.0) on bare metal, nothing more.
 //!

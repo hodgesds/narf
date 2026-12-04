@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTL8852C 6GHz station facts: the HE 6GHz Band Capabilities, the 6GHz
 //! probe-request content and the regd.c TPE constraint of an AP's Transmit
 //! Power Envelope elements. Pure parsing/encoding: no channel, transmit or

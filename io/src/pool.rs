@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Recycling DMA-buffer pool.
 //!
 //! At 10/40/100G a NIC burns through millions of RX/TX buffers a second;

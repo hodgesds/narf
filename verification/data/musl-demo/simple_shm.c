@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT */
+/* Linux kernel credits: see LICENSES.md. */
+
 /*
  * VENDORED, UNMODIFIED upstream source — DO NOT EDIT below this header.
  *

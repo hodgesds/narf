@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMAP — Supervisor Mode Access Prevention.
 //!
 //! CR4 bit 21. When set, any data access (load or store) from a

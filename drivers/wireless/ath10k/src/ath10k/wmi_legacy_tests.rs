@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 fn smoke_ath10k_legacy_wmi_ids_match_linux_main_enum() -> TestResult {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 6 GHz `JoinPlan` (`six_ghz::plan`, `JoinPlan::prepare_6ghz`): admission
 //! under the regulatory power type, channel/width derivation, EHT 320MHz,
 //! the 6 GHz security rule and the association-request elements.

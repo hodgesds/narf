@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixture tests for wave 2 lane rx: the skb metadata on the stack's
 //! receive entry, per-queue RX publication and the XDP `ndo_bpf` /
 //! `ndo_xdp_xmit` hooks. Expected values come from the Linux 7.4-rc5

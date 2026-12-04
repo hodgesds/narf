@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! COSE_Key support (RFC 8152 §7) for the two key shapes CTAP2
 //! moves around: EC2 P-256 keys — credential public keys in
 //! attested credential data and ephemeral key-agreement keys in

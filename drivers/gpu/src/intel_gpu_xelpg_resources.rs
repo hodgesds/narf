@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14.00 (Meteor/Arrow Lake) display-resource transactions.
 //!
 //! Compute (pure) → check (typed refusal before any write) → commit (source

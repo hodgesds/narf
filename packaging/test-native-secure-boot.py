@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Exercise native package installation under enforcing Secure Boot OVMF.
 
 Keys are ephemeral test keys, never release keys. No host firmware/ESP changes.

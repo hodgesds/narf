@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! nl80211 command permissions through the generic-netlink layer, as Linux
 //! `genl_family_rcv_msg` applies each `nl80211_ops` entry's `.flags`.
 

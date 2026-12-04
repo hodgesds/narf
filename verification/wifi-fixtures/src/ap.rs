@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use alloc::{vec, vec::Vec};
 use narf_wireless::association::channel::CHANNELS_5GHZ;
 use narf_wireless::eapol::{self, HmacPrimitive, KeyFrame, Ptk};

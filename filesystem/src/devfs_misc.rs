@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Miscellaneous `/dev` nodes: `/dev/full`, `/dev/btrfs-control`.
 //!
 //! Linux ref: `drivers/char/mem.c full_read` / `full_write`.

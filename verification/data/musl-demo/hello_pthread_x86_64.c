@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Threading demo for the NARF linux-compat smoketest.
  *
  * Spawns one pthread, both print, joins. End-to-end exercises clone +

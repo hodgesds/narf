@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // ── Signal wakers ───────────────────────────────────────────────────
 
 const SIGNAL_WAKE_SHARDS: usize = 64;

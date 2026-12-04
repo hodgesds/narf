@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0 DSC: the policy needs FEC, an ODM half compresses half the line
 //! with half the slices, and the engine's register image is
 //! `dsc_write_to_registers`' for DCN2.0's layout.

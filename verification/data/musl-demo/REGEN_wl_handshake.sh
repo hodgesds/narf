@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_handshake` — a minimal libwayland
 # client+server registry handshake over a socketpair. Rung 7 of
 # docs/DESKTOP_LINUX_PLAN.md: proves the Wayland wire protocol + transport

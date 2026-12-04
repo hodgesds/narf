@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-section relocator: walks `.rela.<section>` entries, resolves
 //! each referenced symbol, and patches the target bytes.
 //!

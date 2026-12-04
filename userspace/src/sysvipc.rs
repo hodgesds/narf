@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System V IPC — semaphores (`sem*`) and message queues (`msg*`).
 //!
 //! Self-contained side-table implementations (independent of the container

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! API77 native RSNA/key owner. Linux mvm/{sta,rxmq,mac80211}.c and
 //! fw/api/{sta,rx,tx}.h. Crypto verification never substitutes for firmware
 //! key, RX-epoch or positive EAPOL TX receipts.

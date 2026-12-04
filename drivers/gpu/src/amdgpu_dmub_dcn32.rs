@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.2 (Navi31 / Navi32 3.2.0, Navi33 3.2.1) DMUB owner: attach, reset
 //! and mailbox setup, following Linux `dmub_dcn32.c`.
 //!

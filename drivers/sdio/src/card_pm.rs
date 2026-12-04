@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System suspend/resume of an owned SDIO card and its SDHCI host.
 //!
 //! Linux composition (7.3-rc4): the function driver requests host PM flags

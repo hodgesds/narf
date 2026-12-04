@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cisco VIC (enic) Ethernet driver — explicit refusal marker.
 //!
 //! The real datapath is NOT implemented and is deferred out of the

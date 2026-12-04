@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Production ring allocation on a synthetic non-coherent device.
 //!
 //! No non-coherent silicon or QEMU machine is available, so the device's

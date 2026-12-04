@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Shared FullMAC virtual-interface wire layer and firmware interface
 //! registry (both BCM43602 msgbuf and CYW43439 BCDC use these encodings).
 //!

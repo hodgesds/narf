@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Credential gaps smoke: real/effective/fs uid+gid distinction, exercised with
 // Linux-LEGAL transitions (NARF enforces the kernel/sys.c privilege model:
 // setreuid/setregid may only move an id to one already in {real, effective,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDMI FRL DSC on the HPO FRL stream encoder: the CVTEM packets against
 //! Linux's hpo_enc401_hdmi_set_dsc_config, and link_set_dsc_on_stream's
 //! order after FRL training and at retirement.

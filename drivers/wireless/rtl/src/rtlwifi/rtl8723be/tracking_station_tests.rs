@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Source-only shared NBTH station/publication cases. The real original
 //! RF/Prepared actor supplies inert radio/peer metadata; no physical boot,
 //! over-air association or measured qualification is claimed.

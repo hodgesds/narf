@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext2 directory mutation surface — create / mkdir / unlink / rmdir
 //! / rename / hardlink / symlink, built on top of the splice helpers in
 //! `dir::splice` and the block / inode allocators in `volume`.

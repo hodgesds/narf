@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux gc_10_3_0 and mmhub_2_0_0 register headers, base index zero.
 //! `inv_*` name invalidation engine 17 (the GART/CPU engine); `ctx` and the
 //! page-table registers name context 0. Per-VMID strides are each hub's own,

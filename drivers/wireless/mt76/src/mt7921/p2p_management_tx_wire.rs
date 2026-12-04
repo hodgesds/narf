@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native control-device management bytes, independent of AP/station roles.
 //! Linux mt76_connac_mac.c410..622 / mt76_connac2_mac.h OWN_MAC and TXP.
 //! This codec creates no started wdev, CNM, RF, capture, key or port grant.

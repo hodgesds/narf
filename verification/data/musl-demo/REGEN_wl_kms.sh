@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_kms` — a two-process libwayland
 # compositor+client presenting via **DRM/KMS page-flip**. Rung 10 of
 # docs/DESKTOP_LINUX_PLAN.md: instead of blitting straight to /dev/fb0, the

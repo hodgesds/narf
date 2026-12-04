@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stateless Address Autoconfiguration — RFC 4862 + RFC 8981.
 //!
 //! References (public-only):

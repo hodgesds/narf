@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Retained PCIe common-ring/msgbuf control owner. Local Linux references:
 //! brcmfmac/{pcie,msgbuf,commonring}.c. Initial profile shared v5/v6,
 //! TCM indices, one serialized IOCTL, eight response/eight event buffers.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Opt-in client-address-space compute proof. Hardware completion alone is
 //! insufficient: two independent roots map the same VA to different BOs.
 //! Retained storage survives cancellation, timeout and reset uncertainty.

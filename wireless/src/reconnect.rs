@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Connection profiles retained across a driver's automatic recovery.
 //!
 //! Linux keeps the `net_device` across `ieee80211_restart_hw`; mac80211's

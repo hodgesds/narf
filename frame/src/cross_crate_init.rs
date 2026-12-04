@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-crate fn-pointer hook installation, factored out of
 //! `bare_main.rs` so the boot-time wiring is in one readable place
 //! instead of scattered through 2.5 KLOC of staged setup.

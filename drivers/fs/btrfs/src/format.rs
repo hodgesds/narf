@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! btrfs on-disk format: constants, little-endian decoders, keys, superblock.
 //!
 //! Field layouts and offsets follow the authoritative kernel definitions in

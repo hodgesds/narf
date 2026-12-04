@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Multi-pdev bring-up pieces for IPQ8074 / IPQ6018 / QCN9074: per-pdev
 //! DP rings with the rxdma1 monitor rings and their HTT SRING_SETUP
 //! batch, the `ath11k_init_wmi_config_ipq8074` resource config and the

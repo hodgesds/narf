@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Access to another process's memory: the syscall-layer halves of Linux's
 //! `ptrace_access_vm` (`kernel/ptrace.c`), `process_vm_readv`/`writev`
 //! (`mm/process_vm_access.c`) and `/proc/<pid>/mem` (`fs/proc/base.c`).

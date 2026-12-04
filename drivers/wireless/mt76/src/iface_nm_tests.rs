@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! NetworkManager's Wi-Fi device discovery against the MT7922 interface.
 //!
 //! NetworkManager creates no device at all for a wireless link whose

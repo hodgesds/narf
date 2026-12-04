@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Revocable CPU mapping lifetime: published PRIME and GEM views move between
 //! VRAM and GTT through the real address-space revocation transaction, while
 //! unpublished views, address leases, unknown (fork) aliases, allocation and

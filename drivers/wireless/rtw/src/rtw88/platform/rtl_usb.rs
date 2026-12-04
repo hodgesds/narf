@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `narf_drivers_wireless_rtl_usb` for the module: the Realtek USB
 //! transport traits rtw88's USB backend is written against
 //! (`usb_firmware::Backend<C: ControlIo, P: Io>`), with the built-in

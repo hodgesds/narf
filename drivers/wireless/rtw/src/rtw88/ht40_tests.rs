@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! N2xB 2.4GHz HT40: record admission, regulatory 40MHz span, Linux BW40
 //! BB/MAC/RF programs, and the descriptor/RA/PHY-status 40MHz fields.
 use super::radio_tests::RadioIo;

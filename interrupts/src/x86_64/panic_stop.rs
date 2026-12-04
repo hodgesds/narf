@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stop every other CPU when one panics — Linux `panic()` →
 //! `panic_other_cpus_shutdown()` → `smp_send_stop()`
 //! (`arch/x86/kernel/smp.c::native_stop_other_cpus`).

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // ppoll(2) smoke. Write a byte into a pipe, then ppoll the read end
 // with a timespec timeout and verify POLLIN comes back. Success token
 // "ppoll-ok".

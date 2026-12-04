@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 probe construction regressions (pure frames). Expectations follow
 //! 802.11 management frame layout (Probe Request: FC + Duration + DA +
 //! SA + BSSID + Sequence Control, then SSID, Supported Rates, Extended

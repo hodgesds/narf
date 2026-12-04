@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Boot a real Fedora 43 (glibc) userland — and its KDE Plasma desktop — on
  * the NARF kernel.
  *

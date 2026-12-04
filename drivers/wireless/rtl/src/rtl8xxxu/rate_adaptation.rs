@@ -1,4 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2014 - 2016 Jes Sorensen <Jes.Sorensen@gmail.com>
+// Copyright(c) 2007 - 2011 Realtek Corporation. All rights reserved.
+// Copyright (c) 2014 - 2017 Jes Sorensen <Jes.Sorensen@gmail.com>
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtl8xxxu/8188e.c (GPL-2.0-only)
+// - drivers/net/wireless/realtek/rtl8xxxu/core.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8188EU host rate adaptation, ported from Linux `rtl8xxxu/8188e.c`
 //! (`rtl8188e_rate_decision`, `rtl8188e_handle_ra_tx_report2`,
 //! `rtl8188e_arfb_refresh`, power training) and the station-side RSSI

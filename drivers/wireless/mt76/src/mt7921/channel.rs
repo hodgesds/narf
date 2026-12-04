@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Legacy 20 MHz channel geometry from Linux mt76/mac80211.c.
 //! 6 GHz channel numbers overlap the 2.4/5 GHz numbering, so they never enter
 //! [`band`]; a 6 GHz channel is always carried with an explicit

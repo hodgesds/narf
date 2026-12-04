@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generation dispatch for the APU display clock and memory-buffer owners.
 //! The pipeline keeps one sequence; each owner implements its actual protocol.
 use crate::{

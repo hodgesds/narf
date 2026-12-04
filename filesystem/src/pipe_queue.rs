@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sleepable ownership for payload work; lockless snapshots for poll/close.
 use crate::pipe_buffer::PipeBufs;
 use crate::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};

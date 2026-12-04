@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen12 latency-based plane watermarks + DBUF allocation.
 //!
 //! Lane 1 (#1010) programmed the PRM's pre-OS-boot basics: a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 cache geometry from CTR_EL0.
 //!
 //! Spec: `arch/specification/cpu-info-errata.md` §5.2.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 PSP graphics payload selection. Layouts/order follow Linux
 //! amdgpu_ucode.h, amdgpu_ucode.c, amdgpu_rlc.c and psp_gfx_if.h.
 //! Parsing validates structure, not signatures; PSP authenticates payloads.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Exact AR9285 primary/extension/RF centers (Linux hw.c). Geometry is only
 //! a source fact; full-program qualification and actual calibration grant RF.
 use super::identity::BringUpError;

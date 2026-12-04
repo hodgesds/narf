@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module NVMe driver: a polled NVMe host that publishes each
 //! controller's first namespace as a module-backed disk.
 //!

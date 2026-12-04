@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ConnectX-3 PF ownership/reset sequence from Linux mlx4 main.c/reset.c.
 //! PCI header restoration stays kernel-owned, including for module drivers.
 use crate::{BusDevice, BusDeviceCap, MmioRegion};

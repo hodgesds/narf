@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native production modeset/resource conversations. Linux register literals
 //! are repeated independently here; the model supplies only ACK/power mirrors.
 use super::*;

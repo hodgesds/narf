@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe OA observation streams, pinned MIT Linux
 //! b90c984d615e8ce2af96f5b1411a962d83fed2ad xe_oa.c, xe_oa_types.h,
 //! regs/xe_oa_regs.h, xe_observation.c and xe_query.c::query_oa_units.

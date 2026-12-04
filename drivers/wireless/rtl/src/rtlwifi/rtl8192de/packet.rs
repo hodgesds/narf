@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE packet owner: TX descriptor fill and RX descriptor query.
 //!
 //! Linux `rtl92de_tx_fill_desc` / `rtl92d_rx_query_desc` over the

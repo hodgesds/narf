@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 1996 Paul Gortmaker (drivers/char/rtc.c)
+// Copyright (C) 2006 David Brownell (convert to new framework)
+// Linux sources for portions of this file:
+// - drivers/rtc/rtc-cmos.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! CMOS RTC (MC146818-compatible) — read, write, and alarm.
 //!
 //! Reference: **Motorola "MC146818 Real-Time Clock plus RAM"**

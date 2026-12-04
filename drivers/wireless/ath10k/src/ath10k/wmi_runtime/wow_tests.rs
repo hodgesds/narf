@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! TLV WoWLAN wire, program and wake-event cases (Linux `wow.c`,
 //! `wmi-tlv.c`); unexecuted until the coordinated native run.
 use super::*;

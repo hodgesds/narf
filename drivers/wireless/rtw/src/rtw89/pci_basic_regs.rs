@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Frozen PCI basic-configuration constants from Linux rtw89/pci.h and reg.h.
 pub const ADDR_SEL_PINOUT_DIS_VAL: u32 = 0x3c4;
 pub const BAC_OOBS_SEL: u32 = 0x10;

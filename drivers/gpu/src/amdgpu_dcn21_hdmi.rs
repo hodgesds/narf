@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Renoir-family DCN2.1 clock and fixed-DET adapters.
 //!
 //! Sources: Linux `rn_clk_mgr{,_vbios_smu}.c`, `smu12_driver_if.h`,

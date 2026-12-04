@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI NHI discovery. Modern USB4 controllers use class 0x0c0340;
 //! older Intel PCI identities remain explicit matches. Native ownership and
 //! DMA enablement are deferred to the Late-stage connection manager.

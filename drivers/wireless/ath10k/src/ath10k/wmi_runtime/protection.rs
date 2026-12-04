@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native VDEV RTS/CTS intent, following ath10k/mac.c::set_rts_threshold,
 //! recalc_rtscts_prot and mac_set_cts_prot. CE submission is not an air ACK.
 use super::*;

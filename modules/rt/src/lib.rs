@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-free runtime for NARF loadable modules.
 //!
 //! A `.ko` crosses into the kernel only through the primitive C KABI. That is

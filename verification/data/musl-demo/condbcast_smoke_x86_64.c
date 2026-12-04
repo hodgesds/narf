@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // pthread_cond_broadcast handoff smoke — the FUTEX_REQUEUE path.
 //
 // musl's condvar puts each private-cond waiter to sleep on its own

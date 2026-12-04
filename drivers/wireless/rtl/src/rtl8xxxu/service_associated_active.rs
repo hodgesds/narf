@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Connected active-scan request admission over the retained station owner.
 use super::*;
 use crate::rtl8xxxu::{probe_runtime::Prepared, station_runtime::ActiveRequest};

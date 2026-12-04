@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Conversation fixtures for [`crate::fixture_tpm::FixtureTpm`]
 //! and byte pins for the sealing-minimum codec additions
 //! (#1002).

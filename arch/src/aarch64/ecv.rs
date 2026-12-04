@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/arm64/tools/sysreg
+// - drivers/clocksource/arm_arch_timer.c
+
 //! aarch64 ECV — Enhanced Counter Virtualization.
 //!
 //! Spec: `arch/specification/cpu-mem-encrypt-virt.md` §3.

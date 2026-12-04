@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! APU platform singleton — the #1698 attach (tracker #2467).
 //!
 //! The APU SMU telemetry owner (`amdgpu_smu_apu_telemetry`) existed

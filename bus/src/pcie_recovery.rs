@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCIe error-recovery state machine.
 //!
 //! Implements the driver-facing error-recovery callbacks plus the

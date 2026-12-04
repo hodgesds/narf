@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG20.01 PF Wa22019338487 + Wa16023588340 lifecycle.
 //!
 //! MIT Linux b90c984d: xe_gt.c::{xe_gt_enable_host_l2_vram,

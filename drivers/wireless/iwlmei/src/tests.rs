@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! iwlmei smokes: the SAP layouts against Linux's struct sizes, and the
 //! `main.c` / `net.c` state machine against a CSME stand-in that reads and
 //! writes the shared area the way the firmware does.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wire conversations for the same USB WMT path used by native setup.
 use super::*;
 use alloc::{collections::VecDeque, vec, vec::Vec};

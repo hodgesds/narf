@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Original fixed Main8 lossless keyframe and bounded parsed-keyframe builder.
 //! Mesa VCN5 tier3/unified-DT. Decoder CDF notice in ../VCN-NOTICES.
 use super::Error;
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: NARF contributors
+// SPDX-License-Identifier: CC0-1.0
 pub(super) const STREAM: &[u8] = &[
     0x12, 0x00, 0x0a, 0x06, 0x18, 0x1d, 0xbf, 0xff, 0x80, 0x01, 0x32, 0xb4, 0x01, 0x90, 0x00, 0x00,
     0x00, 0x4b, 0x1a, 0xd5, 0x33, 0xda, 0x5f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf2, 0x08,
@@ -17,6 +23,7 @@ pub(super) const STREAM: &[u8] = &[
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0x40,
 ];
+// SPDX-SnippetEnd
 pub(super) const DEFAULT_CDF: &[u8] = include_bytes!("../fixtures/av1/default_cdf.bin");
 pub(super) const TARGET_BYTES: u64 = 256 * 128 * 3 / 2;
 pub(super) const FRAME_CONTEXT_BYTES: u64 = 20480;

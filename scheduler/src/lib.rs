@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-scheduler — cooperative async executor.
 //!
 //! Spec: `scheduler/specification/spec.md`. Stage-1 subset per STAGE1.md

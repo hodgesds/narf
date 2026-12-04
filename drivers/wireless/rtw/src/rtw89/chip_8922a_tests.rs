@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Fixture tests for the RTL8922A chip container. Every value below is
 //! copied from the Linux `rtw8922a_chip_info` text, not from the
 //! container under test: the test re-derives the numbers from the

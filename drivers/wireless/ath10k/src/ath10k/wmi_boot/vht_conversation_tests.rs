@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Actual CE/HTT/RSNA/netdev VHT conversations. The device model's expected
 //! VHT element, PEER_ASSOC words and VDEV_START channel are authored from
 //! Linux v7.2 ath10k mac.c/wmi.c and mac80211 vht.c, not the encoder.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PE32+ image parser.
 //!
 //! Parses just enough of the Microsoft *PE Format* spec to drive the

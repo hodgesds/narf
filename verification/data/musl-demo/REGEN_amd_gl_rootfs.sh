@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Stage the from-source Mesa AMD build (REGEN_mesa_amd.sh) into a
 # NARF-mountable Alpine rootfs: radeonsi + RADV for amdgpu nodes, with the
 # software fallback (llvmpipe / kms_swrast / lavapipe) and the QEMU virgl

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original API77 netdev uses the common AP role/SME/key/data owner.
 //! Socket/provider callbacks execute before native State; terminal Work owns
 //! cleanup independently of borrowed nl80211 waiter cancellation.

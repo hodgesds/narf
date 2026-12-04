@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! N2xC TX coding (LDPC/STBC) regressions. Composed cases run through the
 //! actual retained C21/C22 HT station; narrow cases need no station model.
 //! The N2xC records are private inert fixture inputs, not measured assets.

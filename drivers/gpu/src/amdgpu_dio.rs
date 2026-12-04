@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN314/DCN315 DIO link encoder and DMUB PHY commands for SST DisplayPort.
 //! Register fields follow Linux dcn10_link_encoder.c/dcn31_dio_link_encoder.c;
 //! firmware payloads follow dmub_cmd.h and atomfirmware.h.

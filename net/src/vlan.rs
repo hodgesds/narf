@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 802.1Q / 802.1ad VLAN devices: Linux `net/8021q` (`vlan.c`, `vlan_dev.c`,
 //! `vlan_core.c`, `vlan_netlink.c`).
 //!

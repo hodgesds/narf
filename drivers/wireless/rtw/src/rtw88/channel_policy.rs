@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Noninitial 2.4GHz/20MHz operating channels for the retained C21/C22
 //! station: per-channel Linux programs, a separately signed per-channel
 //! N2xO record over the exact base qualification, and the retune sequence.

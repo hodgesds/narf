@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMDGPU PM4 (Packet Manager 4) packet builder — clean-room.
 //!
 //! Reference: AMD Vega ISA + PM4 Packet Format Reference (public,

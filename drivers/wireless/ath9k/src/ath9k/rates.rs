@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Legacy rate selection and native four-series retry ownership. The adaptive
 //! policy is NARF's; descriptor codes/feedback follow ath9k ar9002_mac.c/mac.h.
 

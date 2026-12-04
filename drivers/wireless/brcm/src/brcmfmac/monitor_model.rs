@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Firmware half of actual native monitor IOCTLs and flagged RX. Literal
 //! expected values/records come from Linux7.3-rc4, not production encoders.
 use alloc::{collections::VecDeque, vec, vec::Vec};

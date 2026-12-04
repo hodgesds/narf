@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualcomm MDT/MBN split-firmware loader.
 //!
 //! Linux `drivers/soc/qcom/mdt_loader.c`. An `.mdt` file is an ELF32

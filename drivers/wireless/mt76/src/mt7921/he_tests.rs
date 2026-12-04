@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native HE station admission, records, P-RXV admission and teardown over
 //! the production Session (Linux mt7921_init_he_caps / sta_he_tlv / bss_he).
 use super::*;

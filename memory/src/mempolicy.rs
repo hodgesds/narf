@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NUMA memory-policy steering for the frame allocator.
 //!
 //! Linux's `set_mempolicy(2)` / `mbind(2)` choose which NUMA node a

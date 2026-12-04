@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // setxattr(2) / getxattr(2) / listxattr(2) smoke. Create a file, attach
 // a user.* extended attribute, read it back (both the size-probe and the
 // copy paths), and confirm the name shows up in listxattr. Success token

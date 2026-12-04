@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! usbfs smokes: every ioctl through `FileOps::ioctl_user`, over a modelled
 //! controller pipe and a modelled user address space. Errnos and their
 //! check order follow `drivers/usb/core/devio.c`.

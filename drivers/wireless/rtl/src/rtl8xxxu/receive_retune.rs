@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Idle-only channel changes over one retained physical radio/USB claim.
 //! RXDMA idle alone does not empty its FIFO: a complete cold NIC restart
 //! retires the old receive stream before any new channel label is published.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! API77 v5 host TX-power preparation behind the inactive/disabled peer.
 //! Linux mvm/{fw,mac80211}.c and fw/{regulatory.c,api/power.h}.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Await a large sub-future in its own stack frame.
 //!
 //! An `async fn` that awaits another inlines the callee's poll into its

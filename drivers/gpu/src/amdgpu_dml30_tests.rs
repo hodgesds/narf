@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reference vectors for the DCN3.0 port. The expected values come from a
 //! double-precision transliteration of the same Linux functions
 //! (`display_mode_vba_30.c`, `display_rq_dlg_calc_30.c`, `dcn30_fpu.c`

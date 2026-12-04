@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix and Strix Point OSSSYS6 interrupt-vector rings. Register source: Linux
 //! `ih_v6_0.c` and the `osssys_6_0_0` offset / shift-mask headers. This
 //! owner initially polls; host interrupt delivery stays disabled until an

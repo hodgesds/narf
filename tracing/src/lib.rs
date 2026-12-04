@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-tracing — static USDT-style probe markers + flight-recorder rings.
 //!
 //! Spec: `tracing/specification/spec.md` §3.1 (static markers) and

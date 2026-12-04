@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Congestion control — pluggable policy trait, with CUBIC (RFC 9438)
 //! and NewReno (RFC 5681) implementations shipped in tree.
 //!

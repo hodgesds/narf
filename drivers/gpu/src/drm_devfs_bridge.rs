@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! DRM devfs bridge — `/dev/dri/card<N>` + `/dev/dri/renderD<N+128>`.
 //!
 //! Installs a `DriDir` delegate via `narf_filesystem::devfs::register_dri_dir`

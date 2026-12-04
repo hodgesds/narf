@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.1.4 HUBP request, latency and throttle register encoding: the RQ, DLG
 //! and TTU register values Linux derives in `display_rq_dlg_calc_314.c` from the
 //! mode math in [`crate::amdgpu_dml`].

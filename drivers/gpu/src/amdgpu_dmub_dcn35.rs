@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.5 (Strix Point) DMUB owner: attach, reset and mailbox setup,
 //! following Linux `dmub_dcn35.c`.
 //!

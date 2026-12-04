@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Factory identity from rtlwifi's physical programming records.
 //!
 //! Linux: `rtlwifi/efuse.c::{efuse_power_switch,read_efuse_byte,read_efuse}`

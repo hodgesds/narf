@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 HDMI TMDS stream: the DIG frontend/backend and VPG register
 //! half of Linux's HDMI enable, around the VBIOS STREAM_SETUP and transmitter
 //! tables that `amdgpu_navi22_bios` runs, plus the HDMI 2.0 decisions and the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualified MTL/Arrow full-AUX SDR panel backlight. MIT Linux b90c984d:
 //! display/drm_dp_helper.c::drm_edp_backlight_{probe_max,enable,disable},
 //! include/drm/display/drm_dp.h. No PWM/product/luminance-mode admission.

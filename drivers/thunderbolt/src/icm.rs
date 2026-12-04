@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy ICM (firmware connection manager) coexistence: detection
 //! and stand-down. **No ICM protocol lives here, by design.**
 //!

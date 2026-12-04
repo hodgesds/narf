@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285-only optional measured HT20/1SS long-GI qualification.
 //! No measurement or signed asset is supplied by this implementation.
 use super::{

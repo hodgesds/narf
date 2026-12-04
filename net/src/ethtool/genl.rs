@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux ethtool Generic Netlink adapters for the native control surface.
 use super::*;
 use crate::netlink_generic::{GenlOperation, GenlReply, RequestContext, GENL_UNS_ADMIN_PERM};

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! API77 link activation over an already-bound PHY and TX-disabled AP peer.
 //! Linux mvm/{link,mld-mac80211,mac-ctxt,power}.c and fw/api/mac-cfg.h.
 //! This stage never clears STA_FLG_DISABLE_TX or exposes a packet producer.

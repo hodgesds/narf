@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke ext4-rootrw-interop`: prove that `narf.disks=root-rw` with
 //! `rd.luks.prompt=console` unlocks a LUKS1 root from the keyboard and
 //! writes the ext4 inside it so that e2fsprogs finds nothing wrong.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ThinkPad LED driver — dual-build (built-in or loadable `.ko`).
 //!
 //! The LED half of `drivers/platform/thinkpad_acpi` (lane 2's corrected

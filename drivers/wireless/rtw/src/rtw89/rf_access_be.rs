@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A RF-v2 HWSI/direct transactions (phy.c::{read,write}_rf_v2),
 //! phy_be.c CR base0x20000 and rtw8922a.c rf_base_addr{0xe000,0xf000}.
 //! Source success for an analog write is issuance; the next operation checks

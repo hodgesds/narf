@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR5416 PCI (`0x0023`), AR5418 PCIe (`0x0024`) and AR9160 PCI (`0x0027`)
 //! probe and dual-band 20 MHz legacy station owner (AR5008 PHY ops).
 //!

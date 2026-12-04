@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VCN/JPEG idle transitions under the retained platform owner.
 use super::*;
 const IDLE_NS: u64 = 1_000_000_000; // Linux VCN_IDLE_TIMEOUT

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sync(2) + syncfs(2) + personality(2) smoke. sync() returns, syncfs
 // on stdout succeeds, and personality(0xffffffff) queries the current
 // execution domain (PER_LINUX). Uses raw syscall() for syncfs and

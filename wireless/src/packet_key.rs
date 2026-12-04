@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Checked software CCMP ownership for native station paths.
 //! The protocol layer owns header/AAD/nonce formatting. This owner adds strict
 //! header/CCMP bounds, peer binding, per-key/TID replay and non-wrapping TX PN.

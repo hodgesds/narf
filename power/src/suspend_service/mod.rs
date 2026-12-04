@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The suspend service: KEYS-domain custody for hibernate images
 //! (power-suspend design §3, issue #997).
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Task-owned procfs identity, with immutable inherited image snapshots.
 //!
 //! The directory binds early loader/kernel-task publications to the same owner

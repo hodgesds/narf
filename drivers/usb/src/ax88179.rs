@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ASIX AX88179 USB 3.0 to 10/100/1000M Gigabit Ethernet driver — core
 //! + audit item 2.
 //!

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Exact qualified source RTS descriptor program; no CTS-to-self inference.
 use super::{firmware_transport::Error, ht, rx_ba_power, tx_ba_power};
 #[cfg(feature = "module")]

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 9P2000 `NinepNode` — VFS adapter that drives the protocol layer.
 //!
 //! Implements `narf_filesystem::DirOps` + `FileOps` over a per-fid

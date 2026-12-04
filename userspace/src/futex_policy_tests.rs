@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exercise runtime policy replacement through real futex dequeue paths.
 use super::*;
 use crate::futex_policy::{self as policy, FutexPolicyError, FutexWaiterInfo, FutexWakePolicy};

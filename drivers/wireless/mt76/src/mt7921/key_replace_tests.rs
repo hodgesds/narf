@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Association-preserving PTK0 replacement follows the Linux mt792x
 //! `NL80211_EXT_FEATURE_CAN_REPLACE_PTK0` contract (mt792x_core.c
 //! `mt792x_init_wiphy`): no firmware DISABLE_KEY window, one in-place

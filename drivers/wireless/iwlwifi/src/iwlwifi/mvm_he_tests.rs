@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native HE command receipts and original +HTC RX geometry, retaining
 //! the ordinary firmware-key/PN, controlled-port and measured-power owners.
 use super::super::super::mvm_boot::feature_bits;

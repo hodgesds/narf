@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AML Mutex / Event runtime + Notify dispatch.
 //!
 //! Provides the runtime state for AML `Mutex` and `Event` objects,

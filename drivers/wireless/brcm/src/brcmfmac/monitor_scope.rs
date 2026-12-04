@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Original monitor receive owner. Interface observations carry no grant:
 //! actual native device/firmware authority and current signed receive policy
 //! remain independent of administration and AF_PACKET token identity.

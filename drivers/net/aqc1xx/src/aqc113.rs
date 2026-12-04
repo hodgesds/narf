@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! AQC113 family (`hw_atl2`) facade.
 //!
 //! The driver is one Linux-shaped core (`pci.rs` → `nic.rs` →

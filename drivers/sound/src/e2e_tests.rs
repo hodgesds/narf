@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end smokes for NARF's audio stack.
 //!
 //! Each smoke walks a full user-visible path through the driver layers:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DDI (Digital Display Interface) port programming — clean-room.
 //!
 //! Reference: **Tiger Lake PRM Vol. 12 §"Display DDI"**.

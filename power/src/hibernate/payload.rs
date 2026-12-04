@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The hibernation payload (S4 lane 6): the plaintext the sealed image
 //! carries, Linux's `swsusp_info` header plus its page data.
 //!

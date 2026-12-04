@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): drivers/hwmon/spd5118.c.
+
 //! JEDEC Serial Presence Detect (SPD5) decoder for DDR5 — clean-room.
 //!
 //! References (public-only):

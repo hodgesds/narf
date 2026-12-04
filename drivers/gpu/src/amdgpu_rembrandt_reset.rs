@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Rembrandt's mode 2 reset, after `nv_asic_mode2_reset`.
 //!
 //! `nv_asic_reset_method` picks AMD_RESET_METHOD_MODE2 for MP1 13.0.1/13.0.3.

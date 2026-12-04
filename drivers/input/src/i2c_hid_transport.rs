@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! I2C-HID as a transport of the HID device registry
 //! ([`narf_input::hid_device`]): the `hid_ll_driver` half of Linux's
 //! `drivers/hid/i2c-hid/i2c-hid-core.c`, so a bound HID-over-I2C device —

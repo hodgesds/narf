@@ -12,7 +12,8 @@ interface. The goal is to contain kernel faults without giving up the
 shared-memory performance of a monolithic kernel or the software
 ecosystem built around the Linux ABI.
 
-GPL-2.0-or-later. See [`LICENSE`](LICENSE).
+NARF's default license is GPL-2.0-or-later. See [`LICENSE`](LICENSE) and
+the [source notices](LICENSES.md).
 
 ---
 
@@ -414,8 +415,13 @@ please donate to them: [https://narf.org/](https://narf.org/).
 
 ## License
 
-GPL-2.0-or-later as of 2026-05-20. Code that landed before the
-relicense was originally MPL-2.0 and was authored as clean-room. New
-code after the relicense may cite and adapt directly from GPLv2-compatible
-projects (Linux, U-Boot, GPL BSD drivers). See `LICENSES/` for SPDX
-entries.
+NARF adopted GPL-2.0-or-later on 2026-05-20. The full GPL version 2 text
+is in [`LICENSE`](LICENSE). Source file headers and accompanying notices
+identify upstream copyright holders, license terms, and exceptions that
+apply to individual files. The [license index](LICENSES.md) links
+to the additional license texts and Linux kernel credits.
+
+Code written before the relicense was originally MPL-2.0 and carries its
+historical clean-room provenance where documented. For attribution of
+adapted code and NARF material used in generated source, see
+[Source attribution](AGENTS.md#source-attribution).

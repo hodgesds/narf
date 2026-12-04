@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Execute a VBIOS command table through NARF's ATOM interpreter
 //! (`drivers/gpu/src/amdgpu_atom_vm.rs`, included verbatim) against a
 //! recording fake register bus, as `amdgpu_atom_asic_init` would on the

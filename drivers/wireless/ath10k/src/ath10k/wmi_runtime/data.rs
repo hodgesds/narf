@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Retained RAW-mode station packets. Firmware receipts, RSNA and packet keys
 //! have separate ownership; an associated peer alone never admits Ethernet.
 use super::hw_keys;

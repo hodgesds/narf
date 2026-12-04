@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned kernel-VMID0 firmware session IB test, amdgpu_vcn_unified_ring_test_ib.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI laptop lid switch.
 //!
 //! ACPI 6.5 §9.5.1: laptop lid devices implement `_LID` returning

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end HDMI 2.0 modesets on the combined Navi22 register model: the
 //! SCDC handshake in `enable_link_hdmi`'s place, deep colour through the PHY
 //! PLL, encoder and FMT, and YCbCr 4:2:0 through OTG, FMT, OCSC and DPG.

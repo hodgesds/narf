@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The USB supervisor's wait between cycles, event-driven as Linux's
 //! `hub_wq` is: `hub_event` runs only when kicked — `hub_irq` when a
 //! hub's status-change URB completes, the roothub after a Port Status

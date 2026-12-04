@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! The module build's netdev: the station shell's stack side over the KABI.
 //!
 //! Built in, `interface::publish` registers the shell with the kernel

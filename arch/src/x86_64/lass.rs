@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel LASS — Linear Address Space Separation.
 //!
 //! Spec: `arch/specification/cpu-arch-extensions.md` §5.

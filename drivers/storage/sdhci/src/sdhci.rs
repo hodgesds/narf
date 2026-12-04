@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SD Host Controller — clean-room.
 //!
 //! Reference: **"SD Host Controller Simplified Specification"

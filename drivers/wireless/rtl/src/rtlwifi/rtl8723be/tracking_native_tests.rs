@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Explicit native lifecycle cases over the existing inert original RF/DMA
 //! actor. Published metadata bypasses real registries/over-air boot only;
 //! original/joint caps, lease drain, actual install/restore are production code.

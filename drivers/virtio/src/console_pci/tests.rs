@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-driver smokes for `virtio-console-pci`. Registered under
 //! `drivers/virtio/console_pci`.
 

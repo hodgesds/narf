@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 DSC decision, VDSC image, PPS SDP and FEC. Expected values
 //! come from Linux (b90c984d, rechecked against 7.4-rc4, whose search picks
 //! the same configurations for every sink here; the 7.4-only bpp delta has

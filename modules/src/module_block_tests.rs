@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes for module-backed disks (`module_block.rs`).
 //!
 //! No module text runs here. Disks are registered under the kernel's own

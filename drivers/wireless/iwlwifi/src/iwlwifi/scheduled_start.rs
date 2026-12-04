@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The Gen3 (UMAC) scheduled-scan firmware owner's shared steps, for the
 //! built-in device (`sc_scheduled.rs`, `mld_net_detect.rs`) and the
 //! loadable module (`module/scheduled.rs`): channel and address selection,

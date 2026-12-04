@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RMI4-over-SMBus transport driver.
 //!
 //! Wraps the [`crate::rmi4_core::Rmi4Transport`] register protocol

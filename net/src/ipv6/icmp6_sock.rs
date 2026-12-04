@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ICMPv6 socket — Echo (Ping6) + raw type-filtered receive.
 //!
 //! References (public-only):

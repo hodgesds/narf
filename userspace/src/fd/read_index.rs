@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RCU lookup view of a shared descriptor table.
 //!
 //! The writer-owned FdTable keeps the strong file/description references.

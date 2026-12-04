@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! CONNAC2 6 GHz station operation (MT7922 / MT7921 6E parts).
 //!
 //! Admission, channel and power type come from the shared

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Linux AX power fields; independently evaluated from reg.h/mac.h.
 pub const B_AX_AFSM_PCIE_SUS_EN: u32 = 0x1000;
 pub const B_AX_AFSM_WLSUS_EN: u32 = 0x800;

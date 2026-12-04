@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 output: per-datagram header policy (Don't-Fragment, IP ID), the
 //! datagram size limit, and fragmentation of datagrams larger than the MTU.
 //!

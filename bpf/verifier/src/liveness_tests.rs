@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host tests for the liveness and precision dataflows.
 //!
 //! Both are the same lattice fixpoint with different seeds, so the tests check

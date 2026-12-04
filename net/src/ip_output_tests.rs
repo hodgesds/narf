@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 output fragmentation smokes.
 //!
 //! Each case sends through a real socket path (`udp_send`, `udp_send_from`,

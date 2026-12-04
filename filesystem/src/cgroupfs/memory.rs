@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `memory` controller — memory accounting + limits.
 //!
 //! Real charge/uncharge accounting wired to the page/frame allocator

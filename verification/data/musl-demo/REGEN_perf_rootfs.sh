@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build an Alpine/musl rootfs containing the unmodified upstream Linux perf CLI.
 #
 # Output: target/narf-vblk.img (the virtio-blk image used by cargo narf).

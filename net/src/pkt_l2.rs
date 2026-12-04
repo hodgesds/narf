@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IEEE 802.1Q VLAN tag + 802.1AB LLDP — clean-room.
 //!
 //! References (public-only):

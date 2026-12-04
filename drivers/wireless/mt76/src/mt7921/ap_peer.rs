@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! AP peer reservation and bounded legacy association admission.
 //! Native record and controlled-port publication remain separate receipts.
 use crate::mt7921::{ap_wire, firmware_transport::Error};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native HPO transmitter DISABLE after digital-link retirement. RDPCS is
 //! firmware-owned: software observes lane/TX-clock shutdown, then parks only
 //! the selected SYMCLK32_LE route (Linux dccg401_disable_symclk32_le).

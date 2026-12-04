@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* AF_UNIX server/client wake smoke in a Wayland compositor's exact shape.
  *
  * libwayland's server never blocks in accept(2) or read(2). It parks in

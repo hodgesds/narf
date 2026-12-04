@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 9P2000 wire format codec.
 //!
 //! Pure-function encoder / decoder for every T-message and R-message

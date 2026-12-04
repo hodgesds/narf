@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CalculateDETBufferSize from Linux DML21's dml2_core_dcn4_calcs.c,
 //! with DC's minimize_det_reallocation and without DET overrides.
 use super::*;

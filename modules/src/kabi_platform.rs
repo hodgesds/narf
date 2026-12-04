@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Platform-driver KABI family (tracker #2448).
 //!
 //! The kernel-side implementation behind the `narf_register_acpi_driver`,

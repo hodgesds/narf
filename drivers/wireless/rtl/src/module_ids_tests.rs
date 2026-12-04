@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `module_ids` against the drivers' own id tables.
 
 use super::module_ids::{PCI_DEVICES, PCI_VENDOR, USB_IDS};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Endpoint PCI Power Management Event registers.
 //!
 //! This is a child of `pci`, not a PCIe Root Port service. The caller owns

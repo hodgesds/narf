@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_dcn401_otg::tests::hdmi_link as hdmi;
 use crate::amdgpu_frl_cap::FrlCap;

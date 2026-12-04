@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Exercise the receive prerequisite at a model-only post-HT-admission seam.
 //! These tests deliberately do not claim an HT MLME or firmware peer exists.
 use super::*;

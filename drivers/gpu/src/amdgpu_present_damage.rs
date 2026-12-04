@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Which rows of a CPU-copying presenter's staged scanout buffers already
 //! hold a dumb framebuffer's current contents, so a DIRTYFB frame copies
 //! only the rows that changed since the buffer it is copied into last held

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Break the TMDS OTG/symclk dependency without disabling a live transmitter.
 //! Native optc401_disable_crtc followed by optc1_enable_optc_clock(false).
 use super::*;

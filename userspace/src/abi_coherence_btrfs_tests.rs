@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! btrfs page-cache coherence matrix (#742): the scenarios FAT's
 //! matrix pinned down, ported to btrfs's fixtures.
 //!

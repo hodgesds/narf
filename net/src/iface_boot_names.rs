@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Apply early Ethernet name assignments before drivers publish their netdevs.
 
 use alloc::{string::String, vec::Vec};

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sched_setattr / sched_getattr smoke. musl ships no wrappers for these,
 // so issue them raw with a hand-rolled struct sched_attr. Set a policy +
 // nice + priority, read them back. Success token "schedattr-ok".

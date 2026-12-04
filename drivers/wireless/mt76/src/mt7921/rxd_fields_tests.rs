@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Literal CONNAC2 RXD3 CH_FREQ/ADDR_TYPE separation, from connac2_mac.h.
 //! Address-type observations are preserved; they never become channel bits
 //! or a software-created decryption/native-interface authority.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Actual retained EE thermal meter and quiescent TXAGC/calibration updates.
 use super::super::super::{radio, tracking};
 use super::*;

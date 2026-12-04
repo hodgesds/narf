@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic Linear Framebuffer parameters.
 //!
 //! Consumes framebuffer parameters provided by the bootloader (UEFI GOP, VBE, etc.).

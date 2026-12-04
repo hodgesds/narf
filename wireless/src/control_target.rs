@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Identity observations for a netdev or an actual control-only wdev.
 //! Neither representation supplies administrative/native packet authority.
 use super::*;

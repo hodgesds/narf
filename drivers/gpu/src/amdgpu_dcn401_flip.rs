@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 double-buffered page flip of a live single-pipe scanout.
 //! Linux: hubp401_program_surface_flip_and_addr (VSYNC flip type; the low
 //! address write publishes the high half) inside the pipe-control lock, and

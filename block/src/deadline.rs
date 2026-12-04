@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Deadline scheduling design credit to Jens Axboe.
+// Linux reference (v7.4-rc5): block/mq-deadline.c, copyright (C) 2016 Jens Axboe.
+
 //! Single-queue deadline scheduler.
 //!
 //! Spec: `block/specification/spec.md` (Stage 3 deliverable). The
@@ -22,9 +27,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::{BlockOp, BlockRequest};
 
 /// Number of consecutive read dispatches allowed before a pending
-/// write is serviced. 5 matches the Linux deadline scheduler default
-/// — low enough that writes aren't unbounded, high enough that
-/// read-heavy workloads don't context-switch per-request.
+/// write is serviced. Linux mq-deadline uses the analogous
+/// `writes_starved` tunable. NARF sets its bound to five.
 pub const STARVE_BOUND: u32 = 5;
 
 /// Lane a request lives in. A separate `BlockOp::Trim` lane could be

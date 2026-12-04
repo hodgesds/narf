@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI bus layer of system sleep: Linux `drivers/pci/pci-driver.c`
 //! `pci_pm_{suspend,suspend_noirq,resume_noirq,resume}`,
 //! `pci_pm_{freeze,freeze_noirq,thaw_noirq,thaw}` and

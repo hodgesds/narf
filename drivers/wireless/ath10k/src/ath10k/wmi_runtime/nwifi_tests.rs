@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native-WiFi decap conversion cases (mac.c `ath10k_tx_h_nwifi`, htt_rx.c
 //! `ath10k_htt_rx_h_undecap_nwifi`); unexecuted until the coordinated
 //! native run.

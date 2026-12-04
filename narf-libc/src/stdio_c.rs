@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! C-ABI veneer over the existing `stdio` Rust-shaped surface.
 //!
 //! The pre-existing `stdio.rs` exposes `fopen`/`fread`/`fwrite`/etc.

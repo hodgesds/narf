@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared helpers for NARF storage drivers.
 //!
 //! The leaf modules the storage drivers and smokes share: SD/MMC protocol

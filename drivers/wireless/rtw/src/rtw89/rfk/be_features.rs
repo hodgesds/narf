@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A RFK features from the retained selected NORMAL suit:
 //! fw.c::fw_feat_tbl/rtw89_fw_iterate_feature_cfg and fw.h W1 fields.
 use super::super::{download_plan::DownloadPlan, mac::ChipId};

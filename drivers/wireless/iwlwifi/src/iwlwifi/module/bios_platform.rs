@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! BIOS acquisition through the bound module device's fixed firmware KABI.
 use super::bios::{self, Guid, Method, Platform, Profile};
 use super::bios_abi as abi;

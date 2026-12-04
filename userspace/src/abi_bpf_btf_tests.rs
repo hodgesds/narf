@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — `bpf(2)`'s `BPF_BTF_LOAD`.
 //!
 //! The parser itself is tested to death on the host in `narf-bpf-btf`

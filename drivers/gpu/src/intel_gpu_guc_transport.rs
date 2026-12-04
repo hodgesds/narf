@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe-LPG graphics-GuC CT ownership and MMIO registration.
 //!
 //! References: MIT i915 `intel_guc.c`, `intel_guc_ct.c`, `intel_guc_reg.h`

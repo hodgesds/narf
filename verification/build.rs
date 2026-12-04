@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Build narf-testbin (the Rust user binary) and expose its ELF
 //! bytes to the kernel_test harness via a compile-time env var.
 //!

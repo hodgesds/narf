@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright 2019 Advanced Micro Devices, Inc.
+// Copyright 2014 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/nvd.h
+// - drivers/gpu/drm/amd/amdgpu/soc15d.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! PM4 packet definitions for AMD RDNA GPU command processor.
 //!
 //! Mechanically translated from:

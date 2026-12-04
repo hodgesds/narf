@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The Gen3 station's cfg80211_rx_mgmt collection over real v3 MPDUs.
 use super::super::super::rx::RxPacketHeader;
 use super::super::super::{boot_context::put16, boot_context::put32, runtime::Packet};

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // socketpair(2)-across-fork(2) smoke. `sockpair_smoke` only round-trips
 // bytes inside ONE process, which leaves the case every service manager
 // actually depends on untested: create a pair, fork, and have the child

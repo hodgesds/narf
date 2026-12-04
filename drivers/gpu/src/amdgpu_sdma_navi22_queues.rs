@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Production SDMA 5.2.2 gfx queues on both Navi22 engines (`sdma_v5_2_start`,
 //! `sdma_v5_2_gfx_resume_instance`, ring/IB tests, doorbells through BAR2 and
 //! the NBIF SDMA doorbell ranges). Any earlier SDMA owner (the cold-boot

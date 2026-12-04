@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Core-PMU identity on hybrid Intel parts (Linux arch/x86/events/core.c
 //! `init_hw_perf_events` hybrid registration and intel/core.c
 //! `intel_pmu_init_hybrid` / `init_hybrid_pmu`).

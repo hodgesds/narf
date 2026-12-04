@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - drivers/usb/typec/tcpm/tcpm.c
+// - include/linux/usb/pd_vdo.h
+
 //! USB Type-C SOP' / SOP'' cable VDM extensions — clean-room.
 //!
 //! References (public-only):

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/sys/net/*` — network sysctl keys.
 //!
 //! Implements the Linux `/proc/sys/net/{core,ipv4,ipv6}` sysctl surface.

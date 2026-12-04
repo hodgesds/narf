@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES Key Wrap (RFC 3394) with a 128-bit KEK.
 //!
 //! The EAPOL-Key Key Data encryption of IEEE 802.11-2020 §12.7.2 (Key

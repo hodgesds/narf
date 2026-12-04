@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Direct-syscall hello-world for NARF's IA-32 compat ABI.
 //
 // An ELFCLASS32 EM_386 static executable: no libc, no PT_INTERP. The ELF32

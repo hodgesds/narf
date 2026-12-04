@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2017, The Linux Foundation. All rights reserved.
+// Copyright (c) 2018, The Linux Foundation. All rights reserved.
+// Copyright (c) 2023, The Linux Foundation. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/clk/qcom/gcc-ipq8074.c (GPL-2.0-only)
+// - drivers/clk/qcom/gcc-ipq6018.c (GPL-2.0-only)
+// - drivers/clk/qcom/gcc-ipq5018.c ((GPL-2.0-only OR BSD-2-Clause))
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Global Clock Controller: the reset and branch-clock bits the WCSS
 //! remoteproc and the WiFi block use.
 //!

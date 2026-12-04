@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-testbin — no_std user binary for NARF's user-mode test.
 //!
 //! Links at user virt `0x0000_0080_0000_1000` via the sibling

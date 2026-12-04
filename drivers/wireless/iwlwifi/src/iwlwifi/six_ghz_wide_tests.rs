@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native6GHz wide/320 source, channel, power and original-RFH compositions.
 use super::super::super::{bz_fixture, six_ghz_span::Span};
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The driver's own caches stay bounded in bytes, give memory back to the
 //! reclaim shrinker, and its per-inode tables track open files rather than
 //! every file ever touched.

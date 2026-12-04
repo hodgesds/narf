@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Atlantic (`hw_atl`) firmware utilities — Linux
 //! `hw_atl/hw_atl_utils.c`: FLB/RBL soft reset, MIF download and the
 //! B0/B1 mailbox upload (`hw_atl_utils_fw_{downld,upload}_dwords`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT directory node + file/dir ops.
 //!
 //! Clean-room. Directory walk reassembles the §7.4 file directory

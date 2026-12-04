@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The in-driver supplicant beyond CCMP-128 (audit SEC-1): the mixed-mode
 //! WPA/WPA2 router (CCMP pairwise, TKIP group), GCMP-256 / CCMP-256,
 //! TKIP pairwise (legacy mode, Key Descriptor Version 1) and WPA1, against

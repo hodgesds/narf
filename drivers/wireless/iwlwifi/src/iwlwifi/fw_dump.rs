@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Firmware error logs (B28): Linux fw/dump.c `iwl_fwrt_dump_error_logs`,
 //! which mvm (`iwl_mvm_nic_error` -> `iwl_mvm_dump_nic_error_log`) and mld
 //! (`iwl_mld_nic_error`) run on a firmware error before anything else.

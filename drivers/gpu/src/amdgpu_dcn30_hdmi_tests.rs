@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-, DDC- and EDID-model tests for the DCN3.0 HDMI owner. Literal
 //! offsets are the `dcn_3_0_0_offset.h` ids of the instance under test.
 use super::*;

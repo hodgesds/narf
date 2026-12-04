@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PHY bitrates as cfg80211 computes them for `struct rate_info`
 //! (`cfg80211_calculate_bitrate_ht/_vht/_he`, net/wireless/util.c), in
 //! units of 100 kb/s. Every index is bounds-checked: an out-of-table MCS,

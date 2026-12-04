@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Placement planning on a lit Navi22 stream.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};

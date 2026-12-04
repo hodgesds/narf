@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! P2P discovery/connection owners over the scripted FullMAC seam (both
 //! families): Linux 7.3-rc4 `p2p.c` request order, wire layouts, events.
 //! Written cases; their execution is pending.

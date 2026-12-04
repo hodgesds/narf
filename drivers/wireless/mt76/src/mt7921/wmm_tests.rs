@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native production MLME/EDCA/QoS tests. Literal wire cases are independent
 //! of the encoder; the reactive AP adapter appends actual received WMM IEs.
 use super::*;

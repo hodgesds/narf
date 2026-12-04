@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): arch/x86/kernel/cpu/common.c.
+
 //! x86_64 CPU identification — vendor + brand + family/model/stepping.
 //!
 //! Spec: `arch/specification/cpu-info-errata.md` §1.

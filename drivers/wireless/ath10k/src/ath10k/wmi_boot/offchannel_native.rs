@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Independent WMI scan/peer and HTT/DMA observations. No production encoder
 //! constructs any expected packet. Ordinary station fixtures remain unchanged.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Synthetic pixel output validates ownership/checksum rules, not JPEG decoding.
 use super::*;
 use decode_words as d;

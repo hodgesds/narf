@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree discovery of the Arm Generic Interrupt Controller.
 //!
 //! Arch-neutral and allocation-free: [`detect`] is a pure function of a

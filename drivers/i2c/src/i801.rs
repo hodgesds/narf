@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel 82801 (ICH/PCH) SMBus controller driver.
 //!
 //! Ref: Linux `drivers/i2c/busses/i2c-i801.c`.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic rfkill state surface — radios as state, not keycodes.
 //!
 //! Before this module, the laptop drivers decoded the airplane-mode

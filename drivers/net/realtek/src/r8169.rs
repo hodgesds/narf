@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! Realtek RTL8168 / RTL8111 family driver — PCIe Gigabit Ethernet
 //! controller used on a wide swathe of consumer / laptop boards
 //! (including the user's AMD Ryzen 7 PRO 8840HS Phoenix laptop).

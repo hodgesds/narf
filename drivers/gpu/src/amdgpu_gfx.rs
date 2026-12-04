@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD GFX (CP — Command Processor) ring bring-up.
 //!
 //! After PSP loads the GFX firmware and SMU powers up the GFX

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Event tables of the Intel core PMUs (Linux arch/x86/events/intel/core.c
 //! `intel_perfmon_event_map`, the per-uarch `*_hw_cache_event_ids` /
 //! `*_hw_cache_extra_regs`, `*_extra_regs`, `*_event_constraints`,

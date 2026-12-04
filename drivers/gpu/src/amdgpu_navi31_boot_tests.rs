@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 ColdBoot sequence pins: stage order, failure, cancellation,
 //! and the fail-closed mapping for stages whose owners do not exist yet.
 //! The retained-owner path (a bound Navi31 card) is exercised by the boot

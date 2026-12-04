@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Opted-in fresh BMG whole-device incarnation; no CPU alias or migration.
 //! MIT Linux b90c984d xe_device.c549–604, xe_gsc.c523–534, xe_vram.c63–173.
 //! Early boot FLR is NARF policy, not Linux's probe sequence. The device-wide

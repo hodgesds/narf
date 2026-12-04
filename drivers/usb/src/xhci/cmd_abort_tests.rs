@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the command-ring abort (Linux
 //! `xhci_handle_command_timeout` / `xhci_abort_cmd_ring` /
 //! `xhci_handle_stopped_cmd_ring`). The fake executes its command ring

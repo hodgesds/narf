@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Concrete shared Intel AP host metadata; full callbacks stay outside native State.
 use super::runtime::Hardware;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};

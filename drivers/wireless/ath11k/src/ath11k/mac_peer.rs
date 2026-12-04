@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! HT / VHT capabilities, channel-definition selection and
 //! `WMI_PEER_ASSOC_CMDID` parameters for the AP peer.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `CgroupFs` — Linux cgroup-v2 unified hierarchy, mounted at
 //! `/sys/fs/cgroup`.
 //!

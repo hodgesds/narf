@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Plasma's phase-zero fonts/style initialization runs xrdb synchronously.
 # Keep the optional X11 resource merge from blocking the Wayland desktop when
 # Xwayland has failed before servicing the request.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf_extable` — PC-keyed exception table for JIT-compiled BPF text.
 //!
 //! Spec: `bpf/specification/spec.md` §4.3, §5.

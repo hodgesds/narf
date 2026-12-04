@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Idle local-timer interrupt rate (`time/idle-rate`).
 //!
 //! An idle Linux desktop takes 28–201 local timer interrupts per CPU per

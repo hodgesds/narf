@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained kernel-VMID0 fixed IDR encode proof; models do not encode pixels.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

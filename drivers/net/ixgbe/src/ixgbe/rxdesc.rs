@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe advanced RX descriptors (one-buffer mode) + completion decode.
 //!
 //! Grounding: Linux `union ixgbe_adv_rx_desc` (`ixgbe_type.h:2903`),

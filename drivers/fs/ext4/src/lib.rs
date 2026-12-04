@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 Filesystem Driver for NARF.
 //!
 //! ext4 is the ext family's flagship layout: extent trees in place

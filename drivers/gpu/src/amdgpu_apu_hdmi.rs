@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! AMD APU HDMI TMDS output. The plane and bandwidth calculation
 //! remain the APU pipeline's; this owner supplies native DDC, the PHY PLL,
 //! DIG/VPG and VBIOS transmitter operations. Linux references:

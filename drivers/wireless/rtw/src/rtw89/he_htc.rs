@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! HE A-Control insertion and the AX firmware rate-report fallback fence.
 //! Linux rtw89 core.c::__rtw89_core_tx_check_he_qos_htc/_adjust_he_qos_htc,
 //! phy.c::rtw89_phy_c2h_ra_rpt_iter and fw.h::rtw89_c2h_ra_rpt.

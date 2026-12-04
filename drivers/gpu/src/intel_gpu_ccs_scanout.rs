@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Compressed primary layouts behind `narf.intel.ccs=1`.
 //!
 //! Pinned source: Linux 7.4-rc4 `include/uapi/drm/drm_fourcc.h`

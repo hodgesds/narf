@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! KASLR — kernel + userspace ASLR.
 //!
 //! Picks a random virtual-address slot for the kernel image base

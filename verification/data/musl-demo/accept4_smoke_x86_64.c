@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // accept4(2) smoke. Mirrors net_smoke (AF_INET loopback TCP, server
 // in a pthread) but the server accepts the connection via accept4(2)
 // with SOCK_CLOEXEC | SOCK_NONBLOCK rather than accept(2). Proves the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IEEE 802.1Q Multiple Registration Protocol applicant (Linux
 //! `net/802/mrp.c`) and its MVRP application (`net/8021q/vlan_mvrp.c`).
 //!

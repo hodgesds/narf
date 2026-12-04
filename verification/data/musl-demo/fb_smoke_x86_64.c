@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Framebuffer smoke for the NARF linux-compat demo.
  *
  * Exercises the device-mmap keystone end-to-end from stock musl:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Synthetic EDID generation for NARF's synthesised DRM connectors.
 //!
 //! NARF's virtio-gpu / bochs connectors are software constructs with no

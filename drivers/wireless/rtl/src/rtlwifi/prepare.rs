@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact linked PCI descriptor/FIFO prerequisite for the retained rtlwifi
 //! profiles (RTL8188EE, RTL8821AE, RTL8192CE, RTL8723BE, RTL8192DE). Linux
 //! rtl8188ee/, rtl8821ae/, rtl8192ce/, rtl8723be/ and rtl8192de/ hw.c/trx.h.

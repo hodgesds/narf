@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen12 Wa22011802037 before GRDOM_FULL, after GuC is stopped.
 //!
 //! MIT Linux b90c984d: i915/gt/intel_engine_cs.c __intel_engine_stop_cs,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! GCMP-128/256 and CCMP-256 with BIP-GMAC-128/256 and BIP-CMAC-256: the
 //! supplicant's selected ciphers (its RSNE in the CONNECT elements) drive
 //! the shared plan's RSNE, the 4-way key lengths, the STA_REC_KEY_V2

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SCDC reception state and bounded HDMI link-loss recovery. A lock proves
 //! reception of TMDS, not that a compositor has presented an image.
 use super::{scdc, ScdcStatus, Stream};

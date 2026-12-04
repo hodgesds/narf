@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Serialized native BE H2C/RFK-report control ownership over retained CH12.
 //! Source: fw.c::h2c_pkt_set_hdr, pci.c::fwcmd_submit, phy.c::rfk_report_prep
 //! and ::rfk_report_wait. The RFK report has no command tag; only one current

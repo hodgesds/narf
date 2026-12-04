@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<complex.h>` + `<fenv.h>` minimum-viable surface.
 //!
 //! C99 complex types (`double _Complex`, `float _Complex`,

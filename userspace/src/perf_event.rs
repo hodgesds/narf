@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
 use crate::fd::{self, FdEntry};

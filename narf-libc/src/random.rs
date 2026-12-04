@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<sys/random.h>` + `<sys/uio.h>` — random byte source and
 //! scatter/gather I/O.
 //!

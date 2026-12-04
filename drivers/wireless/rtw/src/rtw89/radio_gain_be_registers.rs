@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! rtw8922a.c::rtw8922a_set_lna_tia_gain / ::rtw8922a_set_rpl_gain.
 use super::GainRegister;
 pub(super) const BB_GAIN_LNA: &[GainRegister] = &[

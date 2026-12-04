@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ethernet port command encoders / decoders — `SET_PORT` and `QUERY_PORT`.
 //!
 //! Reference: ConnectX-3 PRM §9.4 (command reference), specifically

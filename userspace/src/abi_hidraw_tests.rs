@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/hidrawN` through the syscall boundary: open, read, write, ioctl,
 //! ppoll and close as libfido2 drives a FIDO token, with a CTAPHID
 //! authenticator (`narf_ctap2::fixture_token`) behind a scripted HID

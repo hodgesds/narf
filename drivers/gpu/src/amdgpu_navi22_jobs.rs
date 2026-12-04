@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! API completion and physical retirement are separate on the native RDNA2
 //! queues. Only observed writebacks can retire memory; reset/loss errors
 //! wake clients while every unconfirmed resource remains quarantined.

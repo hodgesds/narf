@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xen PVH `hvm_start_info` parser.
 //!
 //! Used by the QEMU `-kernel` direct-boot path (the only ELF64 entry

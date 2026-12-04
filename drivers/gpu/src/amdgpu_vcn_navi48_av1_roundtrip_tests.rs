@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use av1_320_words as d;
 const STREAM: &[u8] = include_bytes!("../fixtures/vcn5/av1_encode/reference-frame.obu");

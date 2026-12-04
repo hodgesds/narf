@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //
 // drivers/nfc/src/nxp_pn553.rs — NXP PN553 I2C vendor driver scaffold
 //

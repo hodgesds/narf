@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Per-DSO TLS smoke. Links libtls.so dynamically and reads/writes its
  * thread-local state across the call boundary: the counter increments from
  * its initial value, the array sums correctly, and a write is visible on a

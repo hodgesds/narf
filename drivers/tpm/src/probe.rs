@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI-based TPM identification — `MSFT0101` device matching.
 //!
 //! ## Parser ownership (composition, #934)

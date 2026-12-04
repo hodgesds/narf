@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Protected first-failure GuC diagnostic bundles, captured before GT teardown.
 //!
 //! MIT Linux b90c984d xe_devcoredump.c::{devcoredump_snapshot,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes for the module USB datapath (`module_datapath.rs`).
 //!
 //! None of these load module text: contexts are minted with

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB control-transfer builder consumed by class drivers.
 //!
 //! Class drivers like rtl8xxxu, hub, msc, cdc-acm need to send the

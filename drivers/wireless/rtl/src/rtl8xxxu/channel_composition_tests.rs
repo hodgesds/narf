@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Actual Device/firmware/USB/MLME/RSNA/DHCP over a channel-sensitive device.
 //! The AP stays on6. Hardware FIFOs survive USB Stop and are cleared only by
 //! the actual observed cold NIC reset, never by a channel-label assignment.

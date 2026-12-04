@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! AHB netdev registration smokes: an AHB-attached core (IPQ6018
 //! shape, no ring MSI) must register an initial netdev through
 //! `register_ahb` the same way a PCI core does through `register_pci`,

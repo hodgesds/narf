@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interval-notifier smokes (`crate::mmu_notifier`): registration and range
 //! filtering, the read_begin/read_retry protocol, every firing address-space
 //! operation, invalidation before frame release, fork/COW, exit, migration,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native single-PF B0 Ethernet steering (Linux mlx4/mcg.c).
 
 use super::{wire, CmdOp, Mlx4Error, Mlx4Eth};

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained API77 non-QoS legacy20 data service. Linux mvm/{sta,tx,rs-fw,
 //! mac-ctxt}.c: normal data TID0, LINK EDCA and native TLC v2/v3/v4.
 //! Association never grants a secured port or permission to bypass SAR.

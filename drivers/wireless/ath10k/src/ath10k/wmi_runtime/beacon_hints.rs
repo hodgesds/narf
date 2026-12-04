@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Per-radio native observations lifting only the factory World NO_IR layer.
 //! Linux7.2 ath/regd.c and cfg80211 reg.c; signed host rules stay separate.
 //!

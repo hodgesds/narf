@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! CONNAC2 network-list offload wire requests consumed by native suspend.
 //! Linux mt76_connac_mcu.{c,h}, mt76_connac.h and cfg80211 core's default
 //! one-plan profile. Channel permission and host RNG belong to the retained

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 PSR2 with selective fetch, against register and sink models.
 //! Every expected value is written out from intel_psr_regs.h,
 //! skl_universal_plane_regs.h, intel_cursor_regs.h, intel_display_regs.h and

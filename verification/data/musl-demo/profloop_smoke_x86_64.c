@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // CPU interval timers to a CPU-bound task. A program that arms
 // setitimer(ITIMER_PROF) and spins with NO syscalls must receive SIGPROF
 // once it has consumed enough user+sys CPU time; same for ITIMER_VIRTUAL

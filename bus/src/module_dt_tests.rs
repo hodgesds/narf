@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end test for the loadable-module Devicetree shim: a registered
 //! module match drives a real `dt_match::probe_blob` walk through the module
 //! probe call gate.

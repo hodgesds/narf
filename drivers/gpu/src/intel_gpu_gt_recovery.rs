@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Driver-local physical global-reset availability and retained recovery policy.
 //!
 //! A positive publication requires this coordinator's real private-PPGTT store

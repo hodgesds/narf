@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Vectors for the 6 GHz link-grade RSSI adjustment, worked by hand from
 //! Linux mld/link.c and mac80211 parse.c / mlme.c; they claim no RF
 //! behaviour.

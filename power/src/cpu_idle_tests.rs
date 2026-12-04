@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use crate::cpu_idle::decode_cst;
 use alloc::vec;
 use narf_aml::Value;

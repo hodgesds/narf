@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sethostname(2) + setdomainname(2) smoke. Set the host and domain
 // names, then read them back via gethostname (musl routes this through
 // uname) and uname's domainname field. Success token "host-ok".

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Event scheduling and timekeeping of the perf_event core, as plain data.
 //!
 //! Linux keeps one `perf_event_context` per task and per CPU, schedules the

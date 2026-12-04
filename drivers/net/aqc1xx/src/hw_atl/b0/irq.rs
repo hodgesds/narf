@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 interrupt ops — Linux `hw_atl_b0.c`: `hw_atl_b0_hw_irq_enable`,
 //! `_hw_irq_disable`, `_hw_irq_read`, `_hw_interrupt_moderation_set`.
 //!

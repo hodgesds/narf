@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A connect() to a listening AF_UNIX socket must wake a poller on it.
 //
 // kwin starts Xwayland on demand: it listens on the X11 sockets itself

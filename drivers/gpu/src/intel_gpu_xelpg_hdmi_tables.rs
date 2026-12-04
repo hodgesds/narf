@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright © 2023 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/display/intel_cx0_phy.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 // @generated from Linux b90c984d drivers/gpu/drm/i915/display/intel_cx0_phy.c
 // by a mechanical extractor: `mtl_c10_hdmi_tables[]` in source order and the
 // TMDS entries of `mtl_c20_hdmi_tables[]` (the FRL entries carry x10 clocks and

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked BE-only ring/FWCMD owner. Existing AX/BE source APIs intact.
 //! All ring, RX and pending payload mappings move into this owner; dropping an
 //! owner without its own checked stop/reset receipt pins them, never frees them.

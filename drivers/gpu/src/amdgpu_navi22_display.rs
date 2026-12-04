@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 connector detection over the native DCN3.0 DDC owner.
 //!
 //! The board's connectors come from the VBIOS display-object table

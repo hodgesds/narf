@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained 10-bit P010 AV1 keyframe proof with Mesa Tier3 unified-DT; models do not decode AV1.
 use super::*;
 use crate::amdgpu_navi48_interrupts::Observer;

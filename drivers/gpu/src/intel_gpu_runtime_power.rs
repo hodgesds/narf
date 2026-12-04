@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-card runtime-PM policy through the actual PCI/GT owner.
 //!
 //! MIT Linux b90c984d drivers/base/power/sysfs.c control_store,

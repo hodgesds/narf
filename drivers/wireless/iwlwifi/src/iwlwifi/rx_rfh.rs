@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi receive descriptors for the Receive Flow Handler (RFH).
 //!
 //! From 9000-series silicon onward the receive path is the RFH, not

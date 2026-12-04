@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SecurityMode::External`: an external supplicant's RSNA through the
 //! shared plan (mac80211 `ieee80211_mgd_assoc` with `req->ie` and
 //! `req->crypto`, `ieee80211_send_assoc`).

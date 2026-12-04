@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! XDP attach — a BPF program ahead of the network bypass table.
 //!
 //! `net/src/bypass/classifier.rs` has named this seam since it was written

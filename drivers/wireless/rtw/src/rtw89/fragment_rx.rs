@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Open-link plaintext defragmentation only; the native station supplies every
 //! current peer/source/header/CRC fact. Secure links use their original Security
 //! cache instead, so plaintext cannot gain a cryptographic/controlled port proof.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual raw Xe ownership over the source BMG whole-device incarnation and
 // the existing real MERT/GuC/CT/LRC/PPGTT device model. No fixture fence signal.
 use super::super::super::mert::Rig as PowerRig;

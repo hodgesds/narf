@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Distinct full-program N46P/N48P/N65P measurements. No A/S/D upgrade.
 use super::Settings;
 #[cfg(feature = "module")]

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WPSS power-sequence smokes: the `qcom_q6v5_pas.c` start / handover /
 //! stop order from `wpss.rs`, checked against the same RSC + AOSS fakes
 //! as the module tests, rebuilt locally so this file stands alone.
