@@ -186,12 +186,16 @@ So the surface is small and grows deliberately. Today:
 | `narf_monotonic_ns` | `() -> u64` | monotonic clock |
 | `narf_register_pci_driver` | `(*const u8, usize, u16, u16, usize) -> i32` | register a PCI ID and C-ABI probe callback |
 | `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
+| `narf_register_sdio_driver` | `(*const u8, usize, u16, u16, u8, usize) -> i32` | register an SDIO function-driver match: vendor/device ids, function F1..=F7, C-ABI probe callback |
+| `narf_register_dt_driver` | `(*const u8, usize, *const u8, usize, usize) -> i32` | register a Devicetree driver match on one `compatible` string; C-ABI probe callback |
+| `narf_pci_prepare_probe` | `(u64) -> i32` | park inherited PCI decoding/mastering and enter D0 before BAR/DMA setup; refused once live resources exist |
 | `narf_pci_enable` | `(u64, u16) -> i32` | enable command bits on the callback's device |
 | `narf_bar_map` | `(u64, u8) -> u64` | map a BAR and return an opaque handle |
 | `narf_bar_len` | `(u64, u64, *mut u64) -> i32` | length of a mapped BAR handle |
 | `narf_mmio_read32` | `(u64, u64, u64, *mut u32) -> i32` | bounded BAR read |
 | `narf_mmio_write32` | `(u64, u64, u64, u32) -> i32` | bounded BAR write |
 | `narf_mmio_wait32` | `(u64, u64, u64, u32, u32, u64) -> i32` | responsive masked register wait; 1 ns–1 s |
+| `narf_dma_retain_on_teardown` | `(u64, u32) -> i32` | keep DMA allocations pinned after teardown if drain cannot be proven; retain=1 before exposing ring addresses; requires `DmaBuffer` |
 | `narf_dma_alloc` | `(u64, usize) -> u64` | coherent allocation in the selected domain; requires `DmaBuffer` |
 | `narf_dma_addr` | `(u64, u64, u64, *mut u64) -> i32` | device-visible address at a checked offset |
 | `narf_dma_write` | `(u64, u64, u64, *const u8, usize) -> i32` | bounded copy into DMA memory |
@@ -205,14 +209,31 @@ So the surface is small and grows deliberately. Today:
 | `narf_pcie_aspm` | `(u64, u16, *mut u16) -> i32` | set Link Control's ASPM field (bits 1:0) only; writes the previous field |
 | `narf_pci_config_write32` | `(u64, u16, u32) -> i32` | config dword in the device-specific window 0x40..0x100 (dword-aligned); `-1` (EPERM) inside the PM, MSI, MSI-X or PCI Express capability or any capability header; vendor-specific bodies writable; requires `BusDevice` |
 | `narf_pci_command` | `(u64, u16, u16, *mut u16) -> i32` | clear then set Command bits (decode 0x2, master 0x4, INTx disable 0x400 only) and write the readback; requires `BusDevice` |
+| `narf_usb_spawn_poller` | `(u64, usize, u64) -> i32` | spawn one 1 ms periodic task-context callback for the USB function behind `dev`; the USB counterpart of `narf_spawn_poller`; requires `BusDevice` |
+| `narf_usb_netif_register_with_context` | `(u64, *const u8, usize, *mut u32) -> i32` | register one copy-mode Wi-Fi station interface (`wlan%d`) for the USB function behind `dev`; requires `NetIface` |
+| `narf_usb_netif_rx` | `(u64, u32, *mut u8, usize) -> i32` | deliver one received Ethernet frame to the stack on the interface registered for `dev`; requires `NetIface` |
 | `narf_pci_firmware_query` | `(u64, u32, u32, *mut u8, usize, *mut usize) -> i32` | fixed Intel Wi-Fi BIOS query on the calling module's bound PCI device; requires `BusDevice`; source 1 ACPI key 1..12, source 2 Intel Wi-Fi DSM function 0..255, source 3 EFI catalog key 1..17; see below |
+| `narf_mlx4_reset` | `(u64) -> i32` | claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state |
 | `narf_msix_enable` | `(u64) -> i32` | discover/retain MSI-X; `-95` when unsupported; requires `BusDevice` |
+| `narf_device_pm_register` | `(u64, usize) -> i32` | register a NIC PM callback `extern "C" fn(device, event) -> errno`, pinned through the live module/domain gate; requires `BusDevice` |
+| `narf_pci_power` | `(u64, u32, u32) -> i32` | saved PCI/MSI-X lifecycle for module NICs: park, D3hot, restore D0, enable DMA, query PME / ASPM policy, disable unsafe endpoint L1; requires `BusDevice` |
 | `narf_msix_claim` | `(u64, *mut u16) -> i32` | allocate/program one kernel IRQ vector |
 | `narf_irq_set_handler` | `(u64, u16, usize, u64) -> i32` | attach `extern "C" fn(u64) -> i32`; callback runs in task context |
 | `narf_spawn_poller` | `(u64, usize, u64) -> i32` | immediate then 1-ms task-context callback; non-zero return retires it |
 | `narf_register_device_pm` | `(u64, usize, u64) -> i32` | system suspend/resume and shutdown callback `extern "C" fn(cookie, event, arg) -> i32` (see [System sleep and shutdown](#system-sleep-and-shutdown)); `-22` null callback, `-19` not this module's live device, `-16` already registered; requires `BusDevice` |
+| `narf_spawn_budgeted_poller` | `(u64, usize, u64) -> i32` | budgeted task poller: return 1 for more work, 0 to sleep 1 ms, otherwise retire; requires `BusDevice` |
+| `narf_spawn_irq_poller` | `(u64, u16, usize, u64) -> i32` | IRQ-woken budgeted poller with a 100-ms watchdog fallback; requires `BusDevice` |
+| `narf_irq_mask_on_entry` | `(u64, u16, u64, u64) -> i32` | clear a validated device mask register in the hard IRQ stub; requires `BusDevice` |
+| `narf_netif_set_rx_drain` | `(u64, u32, usize) -> i32` | packet-only, nonblocking callback for synchronous network waits; returns 1 on packet progress; requires `NetIface` |
 | `narf_netif_register` | `(u64, *const u8, usize, *mut u32) -> i32` | register a copy-mode Ethernet interface and TX callback; requires `NetIface` |
 | `narf_netif_register_with_context` | `(u64, *const u8, usize, *mut u32) -> i32` | TX callback receives `(dev_token, frame, len)`; use for multiple devices per module; requires `NetIface` |
+| `narf_netif_register_with_metadata` | `(u64, *const u8, usize, *mut u32) -> i32` | register metadata-aware copy-mode TX (nic_protocol ABI v1); requires `NetIface` |
+| `narf_netif_set_control` | `(u64, u32, usize) -> i32` | install RTL8125 v1 NIC controls on a metadata-aware interface; requires `NetIface` |
+| `narf_netif_set_link` | `(u64, u32, u32) -> i32` | publish physical carrier for this module's own device and ifindex; IFF_UP unchanged; requires `NetIface` |
+| `narf_netif_enable_tx_queue` | `(u64, u32, u32) -> i32` | enable FIFO TX backpressure; TX callbacks must only copy/enqueue, never wait; requires `NetIface` |
+| `narf_netif_tx_complete` | `(u64, u32, u32, u64) -> i32` | complete an ordered TX batch; validates packet and byte counts; requires `NetIface` |
+| `narf_netif_tx_quiesce` | `(u64, u32) -> i32` | stop TX admissions and drain active enqueue callbacks before a reset; requires `NetIface` |
+| `narf_netif_tx_reset` | `(u64, u32, u32) -> i32` | discard pending TX accounting after quiesce; running=1 reopens, 0 fails permanently, 2 resumable stopped queue; requires `NetIface` |
 | `narf_netif_rx` | `(u64, u32, *mut u8, usize) -> i32` | synchronously deliver copied RX bytes to the registered interface |
 | `narf_netif_name` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | the kernel's name of this module's interface (`eth%d`); `-105` with the needed length when short; requires `NetIface` |
 | `narf_netif_rx_meta` | `(u64, u32, *mut u8, usize, u32, u32, u32, u32, u32, u64) -> i32` | `narf_netif_rx` with the skb fields: queue (`u32::MAX` none), VLAN (bit 16 a stripped tag, low 16 its TCI), checksum (bit 0 L3, bit 1 L4, bits 4..7 `CHECKSUM_UNNECESSARY` level + 1, bits 16..31 `gro_segs`), hash, hash type (0 none, 1 L2, 2 L3, 3 L4), timestamp (`u64::MAX` none); requires `NetIface` |
@@ -254,6 +275,20 @@ So the surface is small and grows deliberately. Today:
 | `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
 | `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 5 `pci_save_state`; on any bound function, registered or not: 4 `device_set_wakeup_enable(arg)` (`-22` without PM wake capability); requires `BusDevice` |
 | `narf_pci_pm_unregister` | `(u64) -> i32` | withdraw `narf_pci_pm_register`; requires `BusDevice` |
+| `narf_netif_link_state` | `(u64, u32, *mut u32) -> i32` | administrative state of this module's own device/interface as one flags word (link-up, carrier, radiotap link layer); requires `NetIface` |
+| `narf_netif_set_link_layer` | `(u64, u32, u32) -> i32` | switch a down, carrier-free interface's link representation: 0 Ethernet, 1 radiotap; requires `NetIface` |
+| `narf_netif_monitor_begin` | `(u64, u32, *mut u64) -> i32` | begin AF_PACKET monitor publication on this module's own device/interface; returns an opaque token; requires `NetIface` |
+| `narf_netif_monitor_frame` | `(u64, u64, *const u8, usize) -> i32` | publish one radiotap+MPDU buffer only to AF_PACKET, under a monitor token; requires `NetIface` |
+| `narf_netif_monitor_end` | `(u64, u64) -> i32` | end the capture a monitor token issued and drop its handle; requires `NetIface` |
+| `narf_wireless_open` | `(u64, u32, u32, *mut u64) -> i32` | open a versioned permanent wireless host on this module's existing probe device; requires `NetIface` |
+| `narf_wireless_open_with_event` | `(u64, u32, u32, usize, *mut u64) -> i32` | open a versioned permanent wireless host with a per-session event callback for native-to-module control-plane events; requires `NetIface` |
+| `narf_wireless_submit` | `(u64, u64, u32, *const u8, usize, *mut u64) -> i32` | copy one bounded family-protocol request into retained host work; only poll's terminal result completes it; requires `NetIface` |
+| `narf_wireless_poll` | `(u64, u64, u64, *mut u8, usize, *mut usize) -> i32` | poll once: -EAGAIN pending, -ENOBUFS reports required bytes, zero consumes a copied result; requires `NetIface` |
+| `narf_wireless_cancel` | `(u64, u64, u64) -> i32` | request cancellation of a wireless operation; native resources stay retained until terminal completion; requires `NetIface` |
+| `narf_wireless_close` | `(u64, u64) -> i32` | withdraw the wireless service and request native teardown; requires `NetIface` |
+| `narf_firmware_open` | `(*const u8, usize, *mut u64, *mut usize) -> i32` | resolve a vendor firmware blob by name and retain it for this module; requires `Firmware` |
+| `narf_firmware_read` | `(u64, u64, *mut u8, usize, *mut usize) -> i32` | copy up to `len` bytes of an open firmware handle starting at `offset`; requires `Firmware` |
+| `narf_firmware_close` | `(u64) -> i32` | release a firmware handle; unload releases any still-open handle; requires `Firmware` |
 | `narf_mmio_read64` | `(u64, u64, u64, *mut u64) -> i32` | one 8-byte-aligned 64-bit register read (`readq`); `-22` for a bad handle, offset or alignment |
 | `narf_mmio_write64` | `(u64, u64, u64, u64) -> i32` | one 8-byte-aligned 64-bit register write (`writeq`) |
 | `narf_netif_set_ethtool_callback` | `(u64, u32, u32, usize, u64, *const u8, usize) -> i32` | the interface's ethtool ops (and the ndo hooks routed through `NicControl`): an op channel (see "Control plane" below) of encoding `version`, with its `ETH_SS_PRIV_FLAGS` names NUL-terminated back to back; `-71` for another version; requires `NetIface` |
@@ -310,6 +345,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_mmio_read16` | `(u64, u64, u64, *mut u16) -> i32` | bounded, 2-byte-aligned 16-bit BAR read |
 | `narf_mmio_write8` | `(u64, u64, u64, u8) -> i32` | bounded 8-bit BAR write |
 | `narf_mmio_write16` | `(u64, u64, u64, u16) -> i32` | bounded, 2-byte-aligned 16-bit BAR write |
+| `narf_firmware_signer` | `(u64, *mut u8, usize) -> i32` | copy the verified signer key (32 bytes) of open firmware; -ENODATA when unsigned; requires `Firmware` |
 | `narf_register_acpi_driver` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | register an ACPI driver: name, NUL-separated HID list, probe/remove callbacks; one driver per module; requires `PlatformDriver` |
 | `narf_unregister_acpi_driver` | `() -> i32` | unregister this module's ACPI driver; `-ENODEV` when none; requires `PlatformDriver` |
 | `narf_aml_evaluate_method` | `(*const u8, usize, *const u8, usize, *const u8, usize, *mut u8, usize, *mut usize) -> i32` | evaluate an AML method by path; args/results are flat 32-byte quads; `-105` (`-ENOSPC`) with the required length when short; requires `PlatformDriver` |
@@ -873,7 +909,7 @@ contexts, disks and interfaces before unmapping the image.
 | Cap requirements | `EXPORT_SYMBOL_GPL` ± LSM hooks | Per-symbol `required_cap` + manifest declare |
 | Isolation | None (driver in TCB) | PKS/MTE per-domain |
 | ABI versioning | per-symbol CRC + `vermagic` | per-symbol CRC + per-kernel `kernel_abi` hash |
-| Signature | Linux-signing-keys / PKCS#7 | `sign::ModuleVerifier` (Phase 1 no-op; Ed25519 pending) |
+| Signature | Linux-signing-keys / PKCS#7 | `sign::Ed25519Verifier` (Ed25519-over-BLAKE3, fail-closed: unsigned / untrusted-signer / invalid-signature images rejected; unsigned loads only under the developer/CI-only `module-allow-unsigned` feature) |
 | Parameters | `module_param!` macro | `.narf_kparams` section + `params::find` |
 
 ## Diagnostics
