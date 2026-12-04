@@ -1779,6 +1779,59 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
 #[cfg(feature = "cgroup")]
 kernel_test_in!("syscall_abi/perf", smoke_perf_software_cgroup_switch_counts);
 
+#[cfg(feature = "kernel-test")]
+fn perf_exclusive_gate_follows_group_lifetime() -> TestResult {
+    use crate::perf_event::exclusive_event_count_for_test as count;
+    use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUSIVE, PERF_ATTR_FLAG_REMOVE_ON_EXEC};
+
+    with_setup(|| {
+        let open = |flags| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                config: PERF_COUNT_SW_DUMMY,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                flags,
+                ..PerfEventAttr::default()
+            };
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            )
+            .filter(|&fd| fd >= 0)
+            .ok_or("could not open dummy group leader")
+        };
+        let baseline = count();
+        let ordinary = open(0)?;
+        if count() != baseline {
+            return Err("ordinary leader enabled exclusive conflict scans");
+        }
+        let first = open(PERF_ATTR_FLAG_EXCLUSIVE)?;
+        let second = open(PERF_ATTR_FLAG_EXCLUSIVE | PERF_ATTR_FLAG_REMOVE_ON_EXEC)?;
+        if count() != baseline + 2 {
+            return Err("exclusive group leaders were not both counted");
+        }
+        crate::perf_event::on_exec(FAKE_TASK, &[], "/test");
+        if count() != baseline + 1 {
+            return Err("exec did not unpublish exactly one exclusive leader");
+        }
+        let _ = call(Syscall::Close.raw(), a0(second as u64));
+        if count() != baseline + 1 {
+            return Err("close unpublished the removed exclusive leader twice");
+        }
+        let _ = call(Syscall::Close.raw(), a0(first as u64));
+        let _ = call(Syscall::Close.raw(), a0(ordinary as u64));
+        if count() != baseline {
+            return Err("closing the last exclusive leader left the gate enabled");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    perf_exclusive_gate_follows_group_lifetime
+);
+
 /// The context-switch hook's fast gates (Linux `perf_sched_events` plus the
 /// per-task `perf_event_ctxp` test) follow event lifetime exactly: a
 /// task-bound event marks its target, an inherited child is marked at fork and

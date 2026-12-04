@@ -391,6 +391,9 @@ fn publish_perf_event(registry: &mut Vec<Weak<PerfEventFile>>, file: &Arc<PerfEv
     let _gate = PERF_EVENT_GATE_LOCK.lock();
     file.registered.store(true, Ordering::Release);
     registry.push(Arc::downgrade(file));
+    if file.is_exclusive() {
+        EXCLUSIVE_PERF_EVENTS.fetch_add(1, Ordering::Release);
+    }
     // Under the registry lock, like the snapshot that records it: a cached
     // drain snapshot either holds this event or sees a newer generation.
     PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
@@ -427,6 +430,9 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     if !file.registered.swap(false, Ordering::AcqRel) {
         return;
     }
+    if file.is_exclusive() {
+        EXCLUSIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    }
     if file.target_task != u64::MAX {
         for &task in &inherited.live {
             perf_task_filter_remove(task);
@@ -450,6 +456,16 @@ fn unpublish_perf_event(file: &PerfEventFile) {
     if ACTIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel) == 1 {
         narf_lib::perf::set_enabled(false);
     }
+}
+
+/// Published group leaders that requested exclusive use of the PMU. The
+/// registry lock serializes publication with placement. An event that is
+/// closing can keep the count positive until Drop, which only costs a scan.
+static EXCLUSIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "kernel-test")]
+pub(crate) fn exclusive_event_count_for_test() -> usize {
+    EXCLUSIVE_PERF_EVENTS.load(Ordering::Acquire)
 }
 
 /// Registered events bound to a task (`pid != -1`). Linux's
@@ -4470,19 +4486,21 @@ fn group_sched_in(
     in_irq: bool,
 ) -> bool {
     debug_assert!(leader.is_group_leader());
-    let mut conflict = false;
-    for weak in registry {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        conflict |= event_group_id(&event) != leader.id
-            && (leader.is_exclusive() || event.is_exclusive())
-            && event_active_on_cpu(&event, cpu);
-        if in_irq {
-            irq_put(cpu, event);
-        }
-        if conflict {
-            return false;
+    if EXCLUSIVE_PERF_EVENTS.load(Ordering::Acquire) != 0 {
+        let exclusive = leader.is_exclusive();
+        for weak in registry {
+            let Some(event) = weak.upgrade() else {
+                continue;
+            };
+            let conflict = (exclusive || event.is_exclusive())
+                && event_group_id(&event) != leader.id
+                && event_active_on_cpu(&event, cpu);
+            if in_irq {
+                irq_put(cpu, event);
+            }
+            if conflict {
+                return false;
+            }
         }
     }
 
@@ -4677,6 +4695,9 @@ fn ctx_sched_pass(
     for pass in 0..2 {
         let mut ordinal = 0;
         for weak in registry {
+            if pass == 1 && ordinal == start {
+                break;
+            }
             let Some(event) = weak.upgrade() else {
                 continue;
             };
@@ -4688,9 +4709,14 @@ fn ctx_sched_pass(
                 }
             }
             put(event);
+            // Once can_add_hw clears, the remaining groups all wait for
+            // the next rotation. Release the IRQ reference before leaving.
+            if merge.rotate_necessary {
+                return true;
+            }
         }
     }
-    merge.rotate_necessary
+    false
 }
 
 /// Scheduler PMU context hook. Runs outside scheduler queue locks and brackets
