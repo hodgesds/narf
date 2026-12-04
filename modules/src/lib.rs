@@ -71,6 +71,7 @@ pub mod symbols;
 pub mod syscalls;
 pub mod sysfs_module;
 pub mod usb_wifi;
+pub mod versions;
 
 #[cfg(test)]
 mod tests;

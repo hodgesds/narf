@@ -453,7 +453,15 @@ left for KSYMTAB.
 Each export carries a CRC computed from its signature. If the kernel's
 signature changes, your module is refused at load with a CRC mismatch
 rather than being called with the wrong stack layout. You do not have
-to do anything to opt into that.
+to do anything to opt into that: `cargo narf build build-module`
+writes the CRC your module was built against for every symbol it
+imports into a `.narf_versions` section in the `.ko`, and the loader
+checks each entry against the kernel's registered CRC at relocation
+time, failing the load with `CrcMismatch` — naming the symbol and
+both CRCs — on a disagreement. A `.ko` without a `.narf_versions`
+section, or an imported symbol with no entry in it, is likewise
+rejected: rebuild the module through `build-module` to gain the
+section. No force-load escape hatch exists.
 
 Referencing a symbol that is *not* exported is a load-time failure, not
 a link-time one: the relocator reports `SymbolNotFound` naming the

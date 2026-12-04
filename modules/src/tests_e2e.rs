@@ -39,8 +39,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_capabilities::CapKind;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::elf::header::{ET_REL, SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB};
-use crate::elf::symbols::{SHN_ABS, STB_GLOBAL, STT_FUNC};
+use crate::elf::header::{
+    ET_REL, SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS, SHT_RELA, SHT_STRTAB, SHT_SYMTAB,
+};
+use crate::elf::symbols::{SHN_ABS, SHN_UNDEF, STB_GLOBAL, STT_FUNC};
 use crate::syscalls::{
     sys_delete_module, sys_init_module, sys_init_module_with_params, ModuleSyscallError,
 };
@@ -109,13 +111,20 @@ fn fresh_state(abi: u32) {
 //   sec 3: .symtab
 //   sec 4: .modinfo (PROGBITS, ALLOC)
 //   sec 5: .text    (PROGBITS, ALLOC|EXEC) — dummy bytes
+//   sec 6: .rela.text (SHT_RELA, optional entries)
+//   sec 7: .narf_versions (PROGBITS, non-ALLOC; omitted when the spec
+//          asks for it, so the loader must reject the image)
 //
 // Symbol table (idx 0 reserved, then ABS lifecycle):
 //   1: narf_module_init   (ABS, st_value = init_addr)
 //   2: narf_module_exit   (ABS, st_value = exit_addr)
+//   3+: undefined symbols from the spec, in order
 //
-// No relocations — the loader's `apply_all_relas` walks the SHT
-// looking for `SHT_RELA` and finds none.
+// Most smokes carry no relocations — the loader's `apply_all_relas`
+// walks the SHT looking for `SHT_RELA` and finds an empty section.
+// The CRC smokes add one undefined symbol plus one absolute
+// relocation against it, so the load actually resolves through the
+// versions table.
 
 #[derive(Debug, Default)]
 struct SmokeElfSpec {
@@ -125,6 +134,18 @@ struct SmokeElfSpec {
     /// Address `narf_module_exit` resolves to (ABS symbol). 0 = no
     /// exit symbol.
     exit_addr: u64,
+    /// Undefined symbols to add to the symtab (SHN_UNDEF). They are
+    /// appended after the lifecycle symbols, so with both init and
+    /// exit present the first undef is index 3.
+    undefs: Vec<&'static str>,
+    /// Relocations against `.text`: (r_offset, sym_idx, ty, addend).
+    relas: Vec<(u64, u32, u32, i64)>,
+    /// `.narf_versions` entries: (symbol name, expected CRC).
+    versions: Vec<(&'static str, u32)>,
+    /// Omit the `.narf_versions` section entirely (negative tests).
+    omit_versions: bool,
+    /// `.text` contents; empty means the default single nop.
+    text: Vec<u8>,
 }
 
 fn build_smoke_elf(spec: &SmokeElfSpec) -> Vec<u8> {
@@ -143,6 +164,10 @@ fn build_smoke_elf(spec: &SmokeElfSpec) -> Vec<u8> {
     shstr.extend_from_slice(b".modinfo\0");
     let n_text = shstr.len() as u32;
     shstr.extend_from_slice(b".text\0");
+    let n_relatext = shstr.len() as u32;
+    shstr.extend_from_slice(b".rela.text\0");
+    let n_versions = shstr.len() as u32;
+    shstr.extend_from_slice(b".narf_versions\0");
 
     // .strtab + .symtab.
     let mut strtab = Vec::<u8>::new();
@@ -176,6 +201,21 @@ fn build_smoke_elf(spec: &SmokeElfSpec) -> Vec<u8> {
         );
     }
 
+    // Undefined symbols, appended after the lifecycle symbols.
+    for name in &spec.undefs {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        push_sym(
+            &mut symtab,
+            off,
+            (STB_GLOBAL << 4) | STT_FUNC,
+            SHN_UNDEF,
+            0,
+            0,
+        );
+    }
+
     // Section contents — pre-record offsets.
     let off_shstrtab = out.len();
     out.extend_from_slice(&shstr);
@@ -187,9 +227,39 @@ fn build_smoke_elf(spec: &SmokeElfSpec) -> Vec<u8> {
     out.extend_from_slice(&spec.modinfo);
     let off_text = out.len();
     // A single nop so .text is non-empty (loader allocates a buffer
-    // and uses bytes.as_ptr() as target_addr; we want a stable addr).
-    out.push(0x90);
-    let text_len: u64 = 1;
+    // and uses bytes.as_ptr() as target_addr; we want a stable addr),
+    // or the caller's bytes when a relocation needs room to land.
+    let text_bytes: Vec<u8> = if spec.text.is_empty() {
+        alloc::vec![0x90]
+    } else {
+        spec.text.clone()
+    };
+    out.extend_from_slice(&text_bytes);
+    let text_len: u64 = text_bytes.len() as u64;
+
+    // `.rela.text`: one 24-byte entry per requested relocation.
+    let off_rela = out.len();
+    for (r_offset, sym_idx, ty, addend) in &spec.relas {
+        let info = ((*sym_idx as u64) << 32) | (*ty as u64);
+        out.extend_from_slice(&r_offset.to_le_bytes());
+        out.extend_from_slice(&info.to_le_bytes());
+        out.extend_from_slice(&(*addend as u64).to_le_bytes());
+    }
+    let rela_len: u64 = (spec.relas.len() * 24) as u64;
+
+    // `.narf_versions`: one `{ u32 crc; char name[64]; }` entry per
+    // imported symbol. Empty by default — an image with no imports
+    // needs no entries, but the section itself must be present or
+    // the loader rejects the load with `MissingVersions`.
+    let off_versions = out.len();
+    let versions_bytes = if spec.omit_versions {
+        Vec::new()
+    } else {
+        crate::versions::encode_table(&spec.versions)
+            .expect("test versions entry name does not fit the section format")
+    };
+    out.extend_from_slice(&versions_bytes);
+    let versions_len: u64 = versions_bytes.len() as u64;
 
     while out.len() % 8 != 0 {
         out.push(0);
@@ -269,8 +339,40 @@ fn build_smoke_elf(spec: &SmokeElfSpec) -> Vec<u8> {
         16,
         0,
     );
+    // sec 6: .rela.text. sh_link = symtab idx (3), sh_info = .text idx (5).
+    push_shdr(
+        &mut out,
+        n_relatext,
+        SHT_RELA,
+        0,
+        0,
+        off_rela as u64,
+        rela_len,
+        3,
+        5,
+        8,
+        24,
+    );
+    // sec 7: `.narf_versions` (PROGBITS, non-ALLOC: the loader reads
+    // it from the file bytes and never maps it). Omitted entirely
+    // when `omit_versions` is set.
+    if !spec.omit_versions {
+        push_shdr(
+            &mut out,
+            n_versions,
+            SHT_PROGBITS,
+            0,
+            0,
+            off_versions as u64,
+            versions_len,
+            0,
+            0,
+            1,
+            0,
+        );
+    }
 
-    let shnum: u16 = 6;
+    let shnum: u16 = if spec.omit_versions { 7 } else { 8 };
     let shentsize: u16 = 64;
     let shstrndx: u16 = 1;
     write_header(
@@ -375,6 +477,7 @@ fn standard_test_elf(name: &str, abi: u32) -> Vec<u8> {
         modinfo: build_modinfo(name, abi, None),
         init_addr: smoke_init as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     })
 }
 
@@ -490,6 +593,7 @@ fn e2e_symbol_export_visible() -> TestResult {
         modinfo: build_modinfo("e2e_export", abi, None),
         init_addr: smoke_init_with_export as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     });
 
     if sys_init_module(&elf).is_err() {
@@ -580,6 +684,7 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
         modinfo: build_modinfo("e2e_cleanup", abi, None),
         init_addr: smoke_init_cleanup as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     });
 
     let _m = match sys_init_module(&elf) {
@@ -644,6 +749,7 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
         modinfo: build_modinfo("e2e_cleanup", abi2, None),
         init_addr: smoke_init_cleanup as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     });
     if sys_init_module(&elf2).is_err() {
         return TestResult::Fail("re-load failed");
@@ -705,6 +811,7 @@ fn e2e_bad_manifest_rejected() -> TestResult {
         modinfo: bad_modinfo,
         init_addr: smoke_init as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     });
 
     match sys_init_module(&elf) {
@@ -782,6 +889,7 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
         modinfo: build_modinfo("e2e_cap_load", abi, Some("BlockDevice:Write")),
         init_addr: smoke_init as usize as u64,
         exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
     });
     if sys_init_module(&elf).is_err() {
         return TestResult::Fail("module with declared cap should load");
@@ -791,6 +899,166 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e", e2e_cap_gate_blocks_undeclared);
+
+// ── Per-symbol CRC enforcement ───────────────────────────────────────
+//
+// The versions table is the only thing standing between a module
+// built against an old signature and a call with the wrong stack
+// layout. These smokes drive a synthetic ELF with one undefined
+// symbol plus one absolute relocation against it, so the load
+// actually resolves through the table: the manifest hash matches
+// (fresh ABI, stamped in the manifest), isolating the CRC gate
+// from the whole-table hash gate the way the stamp-new-hash
+// technique does for a real `.ko`.
+
+/// Absolute 64-bit relocation for the running arch. Range-unlimited
+/// on both, so these smokes exercise the version check and not the
+/// veneer path.
+#[cfg(target_arch = "aarch64")]
+const ABS64_RELOC: u32 = crate::elf::reloc::R_AARCH64_ABS64;
+#[cfg(not(target_arch = "aarch64"))]
+const ABS64_RELOC: u32 = crate::elf::reloc::R_X86_64_64;
+
+/// A kernel export the CRC smokes resolve against. Registered by
+/// each test after `fresh_state`, with the CRC the matching test
+/// carries in its versions entry.
+const CRC_PROBE_NAME: &str = "narf_crc_probe";
+const CRC_PROBE_ADDR: usize = 0x1234;
+const CRC_PROBE_CRC: u32 = 0xABCD;
+/// A deliberately stale CRC: what a module built against an older
+/// signature of the probe would carry.
+const CRC_STALE: u32 = 0x9999;
+
+/// Synthetic ELF importing `narf_crc_probe` through one absolute
+/// relocation, with the given versions entries (or no versions
+/// section at all when `omit_versions` is set).
+fn crc_probe_elf(
+    name: &str,
+    abi: u32,
+    versions: &[(&'static str, u32)],
+    omit_versions: bool,
+) -> Vec<u8> {
+    build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo(name, abi, None),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        text: alloc::vec![0u8; 8],
+        undefs: alloc::vec![CRC_PROBE_NAME],
+        // symtab: 1 = init, 2 = exit, 3 = the undefined probe symbol.
+        relas: alloc::vec![(0, 3, ABS64_RELOC, 0)],
+        versions: versions.to_vec(),
+        omit_versions,
+        ..Default::default()
+    })
+}
+
+fn e2e_crc_match_loads() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    crate::symbols::export(CRC_PROBE_NAME, CRC_PROBE_ADDR, CRC_PROBE_CRC);
+    let elf = crc_probe_elf("e2e_crc_ok", abi, &[(CRC_PROBE_NAME, CRC_PROBE_CRC)], false);
+    let module = match sys_init_module(&elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("module with a matching versions entry should load"),
+    };
+    if !INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("matching-CRC module init did not run");
+    }
+    drop(module);
+    if sys_delete_module("e2e_crc_ok").is_err() {
+        return TestResult::Fail("matching-CRC module failed to unload");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_crc_match_loads);
+
+fn e2e_crc_mismatch_rejects_load() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    crate::symbols::export(CRC_PROBE_NAME, CRC_PROBE_ADDR, CRC_PROBE_CRC);
+    let elf = crc_probe_elf("e2e_crc_bad", abi, &[(CRC_PROBE_NAME, CRC_STALE)], false);
+    let err = match sys_init_module(&elf) {
+        Err(e) => e,
+        Ok(_) => return TestResult::Fail("stale-CRC module loaded"),
+    };
+    if err.to_errno() != -8 {
+        return TestResult::Fail("stale-CRC load must surface -ENOEXEC");
+    }
+    match err {
+        ModuleSyscallError::Load(crate::loader::LoadError::Relocator(
+            crate::relocator::RelocatorError::CrcMismatch {
+                symbol,
+                expected,
+                got,
+            },
+        )) => {
+            if symbol != CRC_PROBE_NAME || expected != CRC_PROBE_CRC || got != CRC_STALE {
+                return TestResult::Fail("CrcMismatch names the wrong symbol or CRCs");
+            }
+        }
+        _ => return TestResult::Fail("stale-CRC module failed with the wrong error"),
+    }
+    if INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("stale-CRC module init ran before the load was refused");
+    }
+    if crate::registry::contains("e2e_crc_bad") {
+        return TestResult::Fail("stale-CRC module was registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_crc_mismatch_rejects_load);
+
+fn e2e_missing_version_entry_rejects_load() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    crate::symbols::export(CRC_PROBE_NAME, CRC_PROBE_ADDR, CRC_PROBE_CRC);
+    // Versions section present, but with no entry for the imported
+    // symbol: the load is rejected rather than resolved unchecked.
+    let elf = crc_probe_elf("e2e_crc_noentry", abi, &[], false);
+    match sys_init_module(&elf) {
+        Err(ModuleSyscallError::Load(crate::loader::LoadError::Relocator(
+            crate::relocator::RelocatorError::MissingVersion(symbol),
+        ))) if symbol == CRC_PROBE_NAME => {}
+        Err(_) => {
+            return TestResult::Fail("module with no versions entry failed with the wrong error");
+        }
+        Ok(_) => return TestResult::Fail("module with no versions entry loaded"),
+    }
+    if INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("module with no versions entry ran init");
+    }
+    if crate::registry::contains("e2e_crc_noentry") {
+        return TestResult::Fail("module with no versions entry was registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_missing_version_entry_rejects_load);
+
+fn e2e_missing_versions_section_rejects_load() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    crate::symbols::export(CRC_PROBE_NAME, CRC_PROBE_ADDR, CRC_PROBE_CRC);
+    let elf = crc_probe_elf("e2e_crc_nosect", abi, &[], true);
+    let err = match sys_init_module(&elf) {
+        Err(e) => e,
+        Ok(_) => return TestResult::Fail("module without a versions section loaded"),
+    };
+    if err.to_errno() != -8 {
+        return TestResult::Fail("missing versions section must surface -ENOEXEC");
+    }
+    match err {
+        ModuleSyscallError::Load(crate::loader::LoadError::MissingVersions) => {}
+        _ => return TestResult::Fail("missing versions section failed with the wrong error"),
+    }
+    if INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("module without a versions section ran init");
+    }
+    if crate::registry::contains("e2e_crc_nosect") {
+        return TestResult::Fail("module without a versions section was registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_missing_versions_section_rejects_load);
 
 // ── Smoke 8: rustc-built `.ko` load → execute → unload ─────────────────
 
@@ -1354,6 +1622,7 @@ fn counting_elf(name: &str, abi: u32, init: extern "C" fn() -> i32) -> Vec<u8> {
         modinfo: build_modinfo(name, abi, None),
         init_addr: init as usize as u64,
         exit_addr: counting_exit as usize as u64,
+        ..Default::default()
     })
 }
 

@@ -35,6 +35,10 @@ use crate::manifest::{Manifest, ManifestError};
 //   sec 5: .text (always-present, holds optional init/exit bytes)
 //   sec 6: .rela.text (optional)
 //   sec 7: .narf_kparams (optional)
+//   sec 8: second .modinfo (optional)
+//   sec 9: .narf_versions (always present unless omitted, so images
+//          going through `load_image` pass the fail-closed versions
+//          gate; empty when the image imports no symbols)
 // ───────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -49,6 +53,10 @@ struct ElfBuilder {
     // (target_section_idx, r_offset, sym_idx, ty, addend)
     relas: Vec<(u32, u64, u32, u32, i64)>,
     kparams: Vec<u8>,
+    /// `.narf_versions` entries: (symbol name, expected CRC).
+    versions: Vec<(String, u32)>,
+    /// Omit the `.narf_versions` section entirely (negative tests).
+    omit_versions: bool,
     /// A SECOND `.modinfo` section. rustc emits one section per
     /// `#[link_section = ".modinfo"]` static — seven for the reference
     /// module — and they are merged only by `ld -r`. This lets a smoke
@@ -117,6 +125,18 @@ impl ElfBuilder {
         self.kparams = raw.to_vec();
         self
     }
+    /// One `.narf_versions` entry: the CRC the module expects for
+    /// this imported symbol.
+    fn version_entry(mut self, name: &str, crc: u32) -> Self {
+        self.versions.push((name.into(), crc));
+        self
+    }
+    /// Omit the `.narf_versions` section entirely. The loader rejects
+    /// such an image with `MissingVersions` before any relocation.
+    fn omit_versions(mut self) -> Self {
+        self.omit_versions = true;
+        self
+    }
     /// Split the manifest across a second `.modinfo` section.
     fn modinfo2(mut self, raw: &[u8]) -> Self {
         self.modinfo2 = raw.to_vec();
@@ -152,6 +172,8 @@ impl ElfBuilder {
         shstrtab.extend_from_slice(b".rela.text\0");
         let off_name_kparams = shstrtab.len();
         shstrtab.extend_from_slice(b".narf_kparams\0");
+        let off_name_versions = shstrtab.len();
+        shstrtab.extend_from_slice(b".narf_versions\0");
 
         // .strtab content. Index 0 is the empty name; we append every
         // symbol name with a NUL terminator and remember its offset.
@@ -192,6 +214,22 @@ impl ElfBuilder {
             rela.extend_from_slice(&(*addend as u64).to_le_bytes());
         }
 
+        // Build the .narf_versions section: one `{ u32 crc; char
+        // name[64]; }` entry per imported symbol. Empty by default —
+        // an image with no imports needs no entries, but the section
+        // itself must be present or the loader rejects the load.
+        let version_refs: Vec<(&str, u32)> = self
+            .versions
+            .iter()
+            .map(|(n, c)| (n.as_str(), *c))
+            .collect();
+        let versions = if self.omit_versions {
+            Vec::new()
+        } else {
+            crate::versions::encode_table(&version_refs)
+                .expect("test versions entry name does not fit the section format")
+        };
+
         // Append section contents in order so we can record offsets.
         let off_shstrtab = out.len();
         out.extend_from_slice(&shstrtab);
@@ -209,6 +247,8 @@ impl ElfBuilder {
         out.extend_from_slice(&self.kparams);
         let off_modinfo2 = out.len();
         out.extend_from_slice(&self.modinfo2);
+        let off_versions = out.len();
+        out.extend_from_slice(&versions);
 
         // Align to 8 before section header table.
         while out.len() % 8 != 0 {
@@ -333,7 +373,27 @@ impl ElfBuilder {
             0,
         );
 
-        let shnum: u16 = 9;
+        // sec 9: `.narf_versions` (PROGBITS, non-ALLOC: the loader
+        // reads it from the file bytes and never maps it). Omitted
+        // entirely when `omit_versions` is set, so the loader must
+        // reject the image with `MissingVersions`.
+        if !self.omit_versions {
+            push_shdr(
+                &mut out,
+                off_name_versions as u32,
+                SHT_PROGBITS,
+                0,
+                0,
+                off_versions as u64,
+                versions.len() as u64,
+                0,
+                0,
+                1,
+                0,
+            );
+        }
+
+        let shnum: u16 = if self.omit_versions { 9 } else { 10 };
         let shentsize: u16 = 64;
         let shstrndx: u16 = 1;
 
@@ -794,6 +854,121 @@ fn smoke_elf_rejects_missing_modinfo() -> TestResult {
     }
 }
 kernel_test_in!("modules/elf", smoke_elf_rejects_missing_modinfo);
+
+/// A `.ko` without a `.narf_versions` section is rejected before any
+/// relocation, fail closed — even when it imports no symbols.
+fn smoke_loader_rejects_missing_versions_section() -> TestResult {
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::AcceptAll));
+    let abi = crate::symbols::kernel_abi();
+    let bytes = ElfBuilder::new_native()
+        .modinfo(&modinfo_text("noversions", abi))
+        .text(&[0xC3u8])
+        .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+        .omit_versions()
+        .build();
+    match crate::loader::load_image(&bytes) {
+        Err(crate::loader::LoadError::MissingVersions) => TestResult::Pass,
+        Err(_) => TestResult::Fail("image without .narf_versions failed with the wrong error"),
+        Ok(_) => TestResult::Fail("image without .narf_versions loaded"),
+    }
+}
+kernel_test_in!(
+    "modules/versions",
+    smoke_loader_rejects_missing_versions_section
+);
+
+/// The `.narf_versions` table parser: a valid section parses and
+/// looks up, an empty section is an empty table, and each malformed
+/// shape is rejected with the reason the loader surfaces as
+/// `LoadError::BadVersions`.
+fn smoke_versions_table_parses_and_rejects() -> TestResult {
+    use crate::versions::{parse_versions_section, VersionsError, VERSION_NAME_LEN};
+
+    let bytes =
+        match crate::versions::encode_table(&[("narf_printk", 0xABCD), ("narf_kmalloc", 0x1234)]) {
+            Some(b) => b,
+            None => return TestResult::Fail("test versions fixture did not encode"),
+        };
+    let table = match parse_versions_section(&bytes) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("valid versions section did not parse"),
+    };
+    if table.len() != 2
+        || table.lookup("narf_printk") != Some(0xABCD)
+        || table.lookup("narf_kmalloc") != Some(0x1234)
+        || table.lookup("narf_absent").is_some()
+    {
+        return TestResult::Fail("versions table lookup returned the wrong entries");
+    }
+
+    if !parse_versions_section(&[])
+        .map(|t| t.is_empty())
+        .unwrap_or(false)
+    {
+        return TestResult::Fail("empty versions section should parse as an empty table");
+    }
+
+    // Size not a multiple of the entry size.
+    let mut bad = bytes.clone();
+    bad.push(0);
+    if !matches!(
+        parse_versions_section(&bad),
+        Err(VersionsError::Malformed(_))
+    ) {
+        return TestResult::Fail("versions section with a partial entry was accepted");
+    }
+
+    // Name with no NUL terminator inside its 64 bytes.
+    let mut unterminated = Vec::new();
+    unterminated.extend_from_slice(&0xABCDu32.to_le_bytes());
+    unterminated.extend(core::iter::repeat_n(b'x', VERSION_NAME_LEN));
+    if !matches!(
+        parse_versions_section(&unterminated),
+        Err(VersionsError::Malformed(_))
+    ) {
+        return TestResult::Fail("versions entry without a NUL terminator was accepted");
+    }
+
+    // Duplicate name with a different CRC.
+    let dup =
+        match crate::versions::encode_table(&[("narf_printk", 0xABCD), ("narf_printk", 0x9999)]) {
+            Some(b) => b,
+            None => return TestResult::Fail("duplicate-name fixture did not encode"),
+        };
+    if !matches!(
+        parse_versions_section(&dup),
+        Err(VersionsError::Malformed(_))
+    ) {
+        return TestResult::Fail("duplicate name in versions section was accepted");
+    }
+
+    // Entry count above the bound.
+    let mut many: Vec<(&str, u32)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..(crate::versions::MAX_VERSION_ENTRIES + 1) {
+        names.push(format!("narf_v{i:05}"));
+    }
+    for (i, name) in names.iter().enumerate() {
+        many.push((name.as_str(), i as u32));
+    }
+    let over = match crate::versions::encode_table(&many) {
+        Some(b) => b,
+        None => return TestResult::Fail("over-bound fixture did not encode"),
+    };
+    if !matches!(
+        parse_versions_section(&over),
+        Err(VersionsError::Malformed(_))
+    ) {
+        return TestResult::Fail("versions section above the entry bound was accepted");
+    }
+
+    TestResult::Pass
+}
+kernel_test_in!("modules/versions", smoke_versions_table_parses_and_rejects);
 
 fn smoke_manifest_parse_well_formed() -> TestResult {
     let raw = b"name=hello\nversion=0.2.0\nlicense=GPL-2.0-or-later\nauthor=Test\ndescription=A test module\ntarget_domain=net\nkernel_abi=0x12345678\nrequired_caps=NetIface:Write,DmaBuffer:Invoke\n";
@@ -1538,6 +1713,8 @@ fn smoke_real_module_failures_are_not_foreign() -> TestResult {
     let compression = ModuleSyscallError::Load(LoadError::Compression(
         crate::compression::CompressionError::Truncated,
     ));
+    let missing_versions = ModuleSyscallError::Load(LoadError::MissingVersions);
+    let bad_versions = ModuleSyscallError::Load(LoadError::BadVersions("test"));
     let not_found = ModuleSyscallError::NotFound;
     if already.is_foreign_image() {
         return TestResult::Fail("AlreadyLoaded must not classify as foreign");
@@ -1547,6 +1724,15 @@ fn smoke_real_module_failures_are_not_foreign() -> TestResult {
     }
     if compression.is_foreign_image() || compression.to_errno() != -8 {
         return TestResult::Fail("claimed compressed module failure must surface as ENOEXEC");
+    }
+    // A recognised NARF module that fails version checks is a real
+    // failure, not a foreign image: it must surface -ENOEXEC, never
+    // the success no-op.
+    if missing_versions.is_foreign_image() || missing_versions.to_errno() != -8 {
+        return TestResult::Fail("missing versions section must surface as ENOEXEC");
+    }
+    if bad_versions.is_foreign_image() || bad_versions.to_errno() != -8 {
+        return TestResult::Fail("malformed versions section must surface as ENOEXEC");
     }
     if not_found.is_foreign_image() {
         return TestResult::Fail("NotFound must not classify as foreign");
@@ -1623,6 +1809,7 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
         .text(&[0u8; 16])
         .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
         .undef_sym("narf_smoke_provided", 1u8 << 4)
+        .version_entry("narf_smoke_provided", 0)
         .add_rela(5, 8, 2, ABS64_RELOC, 0)
         .build();
 
@@ -1656,11 +1843,20 @@ fn smoke_kernel_owned_symbols_create_no_dependency() -> TestResult {
     // `__reset_for_test` restores the kernel ABI surface, so this resolves
     // against a genuinely kernel-owned export.
     let name = crate::kabi::NAMES[0];
+    // The fixture must carry the export's real CRC, or the loader's
+    // version check — not the dependency edge — decides this load.
+    let crc = match crate::symbols::resolve(name, None, &crate::manifest::Manifest::default()) {
+        Ok(r) => r.crc,
+        Err(_) => {
+            return TestResult::Fail("could not read the kernel export's CRC for the fixture");
+        }
+    };
     let bytes = ElfBuilder::new_native()
         .modinfo(&modinfo_text("kernel-only", abi))
         .text(&[0u8; 16])
         .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
         .undef_sym(name, 1u8 << 4)
+        .version_entry(name, crc)
         .add_rela(5, 8, 2, ABS64_RELOC, 0)
         .build();
 
