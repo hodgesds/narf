@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Payload model: fixed-size POD `Event` trait + an opt-in
 //! `ArenaHandle` for variable-size attachments.
 //!

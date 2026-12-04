@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! EDID-over-AUX helper — reads a panel's EDID block via the
 //! DisplayPort AUX channel's I²C-over-AUX transport, then hands
 //! the bytes to the cross-vendor `narf-graphics::edid` parser.

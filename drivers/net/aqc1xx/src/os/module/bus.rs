@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! `narf_bus`, `narf_io`, `narf_driver_runtime`, `narf_interrupts`,
 //! `narf_power`, `narf_drivers` and the platform-table crates for the
 //! module build: the PCI function behind the probe's device token.

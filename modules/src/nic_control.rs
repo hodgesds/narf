@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pinned control upcalls; no module pointer escapes into the net registry.
 use alloc::sync::Arc;
 type Callback = extern "C" fn(u64, u32, *mut u8, usize) -> i32;

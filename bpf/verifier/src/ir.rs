@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Decode → basic blocks → CFG, with dominators and SCCs.
 //!
 //! This is the layer that lets NARF *lower once*. Linux verifies the raw

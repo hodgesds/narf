@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen12 combo-PHY signal levels — Tiger Lake / Rocket Lake /
 //! Alder Lake-S/P/N / DG1 (display 12).
 //!

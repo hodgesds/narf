@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic rtw88 station port/MAC/DCF programming
 //! (`mac80211.c::rtw_vif_port_config` / `rtw_ops_bss_info_changed` and the
 //! adjacent `fw.c` register setup), generic over [`RegIo`]. The builtin

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `narf_net` for the module: the frame and netdev shapes the station shell
 //! (`interface.rs`) is written against, with its stack hooks routed to the
 //! module's netdev (`iface_module.rs`).

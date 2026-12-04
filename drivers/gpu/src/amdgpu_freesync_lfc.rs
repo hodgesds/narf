@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux modules/freesync BTR hysteresis, multiplier and per-VUPDATE state.
 use super::{drr, effective_range, Drr, Timing, VrrRange};
 

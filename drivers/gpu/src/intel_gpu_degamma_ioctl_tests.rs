@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual atomic UAPI -> retained FIFO -> pre-CSC RAM/DSB, Linux b90c984d.
 use super::*;
 fn dg_bytes(curve: bool) -> Vec<u8> {

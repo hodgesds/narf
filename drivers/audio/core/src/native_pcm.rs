@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared cyclic PCM storage and accounting for native HDA/ACP DMA.
 
 use core::sync::atomic::{fence, Ordering};

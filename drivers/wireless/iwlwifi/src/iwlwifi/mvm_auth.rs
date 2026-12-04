@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! One retained, unassociated open-system authentication exchange. Linux
 //! mvm/sta.c::iwl_mvm_sta_modify_disable_tx, mvm/tx.c and fw/api/{sta,tx,rs}.h.
 //! Only this private producer may use the temporary station0/TID15 TX window.

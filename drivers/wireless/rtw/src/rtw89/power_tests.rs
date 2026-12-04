@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Frozen Linux reference traces plus native cancellation/authority fault injection.
 use super::{
     mac::ChipId,

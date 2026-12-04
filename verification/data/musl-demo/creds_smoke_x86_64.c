@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Credentials-family smoke. Exercises getresuid / getresgid /
 // setresuid / setgroups / getgroups end-to-end. NARF tracks a single
 // uid/gid surfaced as all three real/effective/saved slots, and has no

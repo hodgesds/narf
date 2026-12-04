@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTL8922A EHT operation: width programming and EHT PHY programs.
 //!
 //! Mirrors Linux `rtw89/rtw8922a.c` (torvalds/linux @ cbbddb6) for the

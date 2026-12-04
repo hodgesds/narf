@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The kernel console ttys: the VT tty and the 8250 UART's tty (`ttyS0`).
 //!
 //! Linux gives the serial port and the virtual terminals separate

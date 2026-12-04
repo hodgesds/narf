@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf-isa` — the BPF instruction set
 //!
 //! Encoding, decoding, and disassembly of BPF instructions. This crate is the

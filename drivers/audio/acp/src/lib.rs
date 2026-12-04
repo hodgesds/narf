@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD Audio Co-Processor — dual-build (built-in or loadable `.ko`).
 //!
 //! The driver body compiles only for the built-in build: ACP 3.x and 6.3 PDM

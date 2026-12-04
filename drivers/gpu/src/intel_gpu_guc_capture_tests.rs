@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native GuC error-capture conversations: ADS list bytes, STATE_CAPTURE
 //! extraction and matching, the manual fallback and snapshot text. Vectors
 //! are from MIT Linux b90c984d xe_guc_capture.c and abi/guc_capture_abi.h.

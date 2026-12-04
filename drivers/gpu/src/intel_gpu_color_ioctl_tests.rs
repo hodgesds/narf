@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Decoded UAPI -> owned production FIFO -> real Device/Guard/CSC IO path.
 //! Only PCI/power and the native register clock are substituted.
 use super::*;

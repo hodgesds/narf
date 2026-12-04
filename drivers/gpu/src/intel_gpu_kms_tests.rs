@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native conversations through the production Device/Guard/Presenter/PollIo
 //! path. Register vectors follow MIT Linux b90c984d, intel_display_regs.h;
 //! only the platform boundary and the next display tick are modeled.

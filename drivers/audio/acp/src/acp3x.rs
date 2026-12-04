@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Renoir / Lucienne / Cezanne ACP 3.x PDM capture, native (no DSP
 //! firmware). The ACP on these APUs is the 3.x generation of the same
 //! block the Phoenix ACP 6.3 engine (`acp63`) drives: the WOV/PDM, ATU

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 #![cfg(target_arch = "x86_64")]
 //! Wave-2 "ctl" fixtures: the per-op ethtool set hooks reaching the
 //! Atlantic firmware on every request. Expected values are Linux 7.4's

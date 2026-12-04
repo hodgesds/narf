@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD-Vi backend smokes (`io/iommu/amdvi`).
 //!
 //! Synthetic IVRS tables, Linux bit-for-bit DTE / command encodings, and

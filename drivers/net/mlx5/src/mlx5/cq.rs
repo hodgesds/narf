@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Completion Queue (CQ) context + `CREATE_CQ` input layout.
 //!
 //! Reference: public Mellanox PRM §16.3 ("Completion Queue Context")

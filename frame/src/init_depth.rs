@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! How much stack each initcall takes.
 //!
 //! The initcalls run on the kernel init stack (`run_on_kernel_stack`). Before

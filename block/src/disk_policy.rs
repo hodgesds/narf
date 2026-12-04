@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Block-layer disk write policy (`narf.disks=`).
 //!
 //! A bare-metal NARF boot must never write to a disk except as the operator

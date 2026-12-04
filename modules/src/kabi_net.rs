@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the module netdev, CPU and PCI PM exports (`kabi.rs`:
 //! `narf_netif_name`, `narf_netif_rx_meta`, `narf_netif_set_link_info`,
 //! `narf_netif_set_offloads`, `narf_netif_set_hw_features`,

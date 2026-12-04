@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The `rtl92ee_hw_init` tail after the firmware download.
 //!
 //! Linux order (`rtl8192ee/hw.c::rtl92ee_hw_init`) from

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NXP I3C Master Controller driver.
 //!
 //! Based on the NXP I3C register map found in i.MX 93 and MCX N series.

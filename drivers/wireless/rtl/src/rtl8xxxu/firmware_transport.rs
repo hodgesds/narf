@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Live RTL8188EU/RTL8192EU power and firmware transport over vendor USB
 //! control. RTL8192EU chip steps live in `rtl8192e_init`.
 //!

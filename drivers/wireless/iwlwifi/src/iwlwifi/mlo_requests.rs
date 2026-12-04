@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The native MLD `Device`'s nl80211 link-control requests, checked
 //! synchronously as mac80211 does and applied by the maintenance worker:
 //! SET_TID_TO_LINK_MAPPING (`ieee80211_req_neg_ttlm`, connection_ttlm.rs).

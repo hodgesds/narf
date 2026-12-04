@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // System V shared-memory smoke. Create a segment, attach it twice, and
 // confirm the two attachments share storage (a write through one is
 // visible through the other) — real frame sharing. Then detach both and

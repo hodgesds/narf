@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Separate live calibration state; the initial H receipt is immutable.
 //! The sole Packet/Native owner supplies its current source/PCI adapter
 //! and actual software+hardware quiet boundary.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Xe wire ABI. MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 //! include/uapi/drm/xe_drm.h. Decode fixed byte offsets, never Rust padding.
 use crate::drm_uapi::{iow, iowr, DRM_IOCTL_BASE as D};

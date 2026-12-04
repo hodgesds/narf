@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Prepared software-scan Probe Requests, separate from peer management TX.
 //! Linux mac80211/scan.c::ieee80211_send_scan_probe_req and util.c builder;
 //! rtl8xxxu/core.c advertises max_scan_ssids=1.

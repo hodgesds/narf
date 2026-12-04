@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Decisions the module build (`ath11k.ko`, `iface_module.rs`) takes,
 //! kept free of the KABI so the built-in kernel tests can pin them against
 //! Linux. The module binds only WCN6855 (`pci_kabi.rs`), so the hardware

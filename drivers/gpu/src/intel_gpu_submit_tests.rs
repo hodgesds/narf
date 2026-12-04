@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native submit dependencies use the actual GuC CT state machine and fences.
 use super::*;
 use crate::intel_gpu_exec_sync::SyncRequest;

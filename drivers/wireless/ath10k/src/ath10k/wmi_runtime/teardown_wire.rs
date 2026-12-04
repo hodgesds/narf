@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native station teardown commands and correlated firmware event envelopes.
 use super::*;
 

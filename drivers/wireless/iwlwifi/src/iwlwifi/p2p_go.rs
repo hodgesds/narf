@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! P2P GO wire identity and source-owned native NoA projection.
 //! Actual role/receive/publication owners precede native NoA authority.
 use alloc::{sync::Arc, vec, vec::Vec};

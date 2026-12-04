@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end fixtures for the CTAP2 client, driven against the
 //! independent fixture authenticator ([`crate::fixture_token`])
 //! and against fully scripted pipes whose expected bytes are

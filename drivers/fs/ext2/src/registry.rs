@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One mounted volume per block device.
 //!
 //! Linux finds an existing superblock for the device (`get_tree_bdev` →

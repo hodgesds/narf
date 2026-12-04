@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PSP14 SRAM transport shared by VCN5 and JPEG5, with no RDNA2 fallback.
 pub(crate) trait Sram {
     async fn load(

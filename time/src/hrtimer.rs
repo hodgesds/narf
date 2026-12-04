@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! High-resolution timers — Linux `kernel/time/hrtimer.c`.
 //!
 //! Every CPU owns an [`HrTimerCpuBase`] (`struct hrtimer_cpu_base`) with

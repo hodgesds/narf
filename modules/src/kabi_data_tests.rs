@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! In-kernel smokes for the module netdev datapath (`kabi_data*.rs`), group
 //! `modules/kabi`.
 //!

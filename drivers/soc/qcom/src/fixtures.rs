@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RAM/MMIO fixtures for the Qualcomm SoC layer (kernel-test only).
 //!
 //! Shared with consumers' tests (ath11k AHB): an FDT builder, a

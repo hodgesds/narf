@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! e1000 / e1000e family driver — Intel 8254x and 8257x Gigabit
 //! Ethernet controllers.
 //!

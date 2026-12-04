@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux MMC host front-ends that are SDHCI-compatible variants: their
 //! identity tables, quirk sets and register-access ops, applied as one
 //! `Registers` adapter in front of the owned aperture.

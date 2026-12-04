@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): lib/fonts/font_8x8.c.
+
 //! 8x8 monochrome ASCII font.
 //!
 //! Hand-rolled glyphs for printable ASCII 0x20..=0x7E. Format:

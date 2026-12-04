@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Root-hub port reset → Enable Slot → Address Device → Get Device
 //! Descriptor → Get Configuration Descriptor → Configure Endpoint
 //! flow. Re-exports the async helpers on [`Xhci`] for callers that

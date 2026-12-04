@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // File-handle smoke: name_to_handle_at + open_by_handle_at round-trip.
 // Encode a file into an opaque handle, then re-open it by handle and read
 // the contents back; also check the too-small-buffer EOVERFLOW path and

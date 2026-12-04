@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Checked WMM v1 information/parameter elements. IEEE wire facts only;
 //! selecting queues, admission control, power and association are driver duties.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix, Navi22, Navi31 and Navi48 boot VRAM inventory. References: Linux
 //! amdgpu_ttm.c, amdgpu_atomfirmware.c, atomfirmware.h and the DCN 3.1.4,
 //! 3.0.0, 3.2.0 and 4.1.0 register headers.

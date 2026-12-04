@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multi-producer / single-consumer lock-free ring.
 //!
 //! Algorithm: Dmitry Vyukov's bounded MPMC/MPSC ring, specialised

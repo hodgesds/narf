@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live USB4 router enumeration. Bounded capability chains and topology depth;
 //! router identities are scoped by NHI domain, never by a global last device.
 use super::{

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 use super::super::radio_power_c::{
     ID_LMT_2GHZ, ID_LMT_5GHZ, ID_LMT_6GHZ, ID_LMT_RU_2GHZ, ID_LMT_RU_5GHZ, ID_LMT_RU_6GHZ,
     ID_TX_SHAPE_LMT, WW,

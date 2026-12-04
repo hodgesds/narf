@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored dynamic-musl `simple_shm` — the UNMODIFIED upstream
 # weston `clients/simple-shm.c` (weston tag 9.0.0, commit
 # 04d3ae265d8d8f84352c8dac21ec40b2fe07e7d2). It is a minimal wl_shm +

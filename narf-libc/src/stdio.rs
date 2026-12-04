@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! POSIX `FILE*` layer — buffered, error-tracking, EOF-aware I/O on
 //! top of the raw fd primitives in [`crate::io`] and the syscall
 //! wrappers in [`narf_user_runtime`].

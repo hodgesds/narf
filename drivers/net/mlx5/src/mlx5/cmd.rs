@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mlx5 command-mailbox interface — Stage 2.
 //!
 //! The HCA's bring-up + steady-state control plane runs through a

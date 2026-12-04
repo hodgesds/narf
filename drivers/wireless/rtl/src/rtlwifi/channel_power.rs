@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Retained 8188EE legacy20 channel/factory gains. Linux hw.c/phy.c/rf.c.
 //! A reporting index-to-dBm estimate cannot mint transmit permission: actual
 //! per-board signed upper envelopes qualify every final conducted gain.

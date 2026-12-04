@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for the display-14+ deep colour and YCbCr 4:4:4 helpers
 //! (`narf.intel.hdmi14_ext`). Every value is derived from Linux 7.4
 //! (`drm_edid.c`, `intel_display.c`, `intel_hdmi.c`, `intel_ddi.c`,

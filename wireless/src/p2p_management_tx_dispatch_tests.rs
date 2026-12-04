@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real WDEV/namespace/deferred FRAME route. The callback is a boundary
 //! model; native TXS and dual packet retirement are tested in MT76 itself.
 use super::*;

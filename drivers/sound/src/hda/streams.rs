@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stream descriptors + Buffer Descriptor List (BDL).
 //!
 //! HDA §3.3.41 (per-stream registers) and §3.6.2 (BDL layout).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN4.0.1 UCLK P-state support with displays lit: Linux DML21's
 //! `dml2_top_soc15_build_mode_programming` from the latency phase through
 //! the UCLK P-state phase (`dml2_pmo_dcn4_fams2.c`), the stutter phase and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE per-chip constants.
 //!
 //! RTL8192CE (and its closely-related RTL8192DE) is a 2T2R 802.11n PCIe NIC.

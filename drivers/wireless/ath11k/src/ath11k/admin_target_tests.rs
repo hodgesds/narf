@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The production captured-target helper over actual native runtime fixtures.
 //! Retained events never look up the ambient TEST_DEV successor.
 use super::*;

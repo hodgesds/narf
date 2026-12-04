@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Production HDCP: the DRM connectors that carry "Content Protection",
 //! the external routes behind them, the HDCP 2.2 firmware transport and
 //! the service that runs the HDCP operations, all behind

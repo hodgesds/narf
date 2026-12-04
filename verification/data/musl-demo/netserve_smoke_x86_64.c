@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Off-box network-stack smoke. The guest half of the live TCP/UDP/DNS test:
 //
 //   1. bind 0.0.0.0:7777, accept one host-forwarded TCP connection, echo it;

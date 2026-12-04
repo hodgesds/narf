@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained ordinary-owner DPK tracking. Initial RFK's CMAC-closed gate stays
 //! unchanged: this is a separate exact register surface, not calibration IO.
 use super::*;

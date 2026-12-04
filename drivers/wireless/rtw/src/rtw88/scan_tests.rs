@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Channel1 software-scan plan and native probe descriptor admission.
 use super::{
     packet_format::{self, Queue, MAX_MPDU},

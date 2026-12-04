@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 `setjmp` / `longjmp` for the S3 suspend/resume bridge.
 //!
 //! The wake trampoline runs in a context with no live Rust stack

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Class-driver-facing [`USBDevice`] abstraction.
 //!
 //! `USBDevice` is the handle a USB class driver (rtl8xxxu, btusb,

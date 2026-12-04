@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Summarise one soak run directory (target/soak/<name>) from its serial log.
 
   soak-report.py <run-dir>               the summary

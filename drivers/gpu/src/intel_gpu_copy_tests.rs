@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Literal BCS commands execute through the real GuC/CT/LRC/PPGTT owners.
 use super::*;
 use crate::intel_gpu_exec::copy::CopyRequest;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native KMS preparation tests use an owned BAR and no native presenter.
 //! Successful pins are exercised directly; ioctl failure paths never reach
 //! a real scanout or substitute a CPU blit for a GEM framebuffer.

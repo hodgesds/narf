@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Execution-context tracking — IRQ depth.
 //!
 //! Tracks whether the calling CPU is currently servicing an IRQ.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Process-controlled VT handoff and wait regressions. Reference:
 //! Linux drivers/tty/vt/vt_ioctl.c: change_console, vt_reldisp,
 //! complete_change_console, VT_SETMODE and VT_WAITACTIVE.

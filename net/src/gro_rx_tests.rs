@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Software GRO on the receive path (`napi_gro_receive` →
 //! `dev_gro_receive`, net/core/gro.c), ahead of RPS
 //! (`netif_receive_skb_internal`, net/core/dev.c) and of the receive core

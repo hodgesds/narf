@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GFX10 clear-state block (Linux `clearstate_gfx10.h`, `gfx10_cs_data`) and
 //! the CSB stream built by `gfx_v10_0_get_csb_buffer` / `gfx_v10_0_cp_gfx_start`.
 //! Stored sparsely like the GFX11 table in `amdgpu_clearstate.rs`: the extents

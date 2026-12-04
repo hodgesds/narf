@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8188EU post-table MAC configuration and LC/IQ calibration.
 //! Source: Linux rtl8xxxu/core.c::rtl8xxxu_init_device and 8188e.c fops.
 //! MAC TX/RX remain closed until a retained packet/station owner activates

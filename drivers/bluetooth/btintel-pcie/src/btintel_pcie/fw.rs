@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Bluetooth firmware download over the PCIe DMA transport.
 //!
 //! The controller comes out of reset running a ROM bootloader that

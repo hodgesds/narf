@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The MACsec offload's op-channel records (`kabi_ctl_abi.rs` has the
 //! channel and its plumbing). Shared source, like `kabi_ctl_abi.rs`: the
 //! kernel (`kabi_macsec.rs`) and a module's OS layer compile it, its mount

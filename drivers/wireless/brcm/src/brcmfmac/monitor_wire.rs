@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Strict native flagged-radiotap profile. Format observations grant no
 //! device/configuration/receive authority; the actual retained native owner
 //! must qualify the capability reply and current packet/channel independently.

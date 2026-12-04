@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The PMFW watermark range table for DCN 3.0 (Navi22). Linux builds it in
 //! `dcn3_fpu_build_wm_range_table` (dcn30_fpu.c) and hands it to PMFW from
 //! `dcn30_init_hw` through `dcn3_notify_wm_ranges` (dcn30_clk_mgr.c):

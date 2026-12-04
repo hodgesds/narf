@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The AHB HIF: [`CeHif`] over [`AhbIo`] with interrupts from per-line
 //! GIC SPIs ([`AhbIrq`]).
 //!

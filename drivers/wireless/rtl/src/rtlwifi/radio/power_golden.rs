@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Fixed EFUSE/PG gain references; historical sources: Linux hw.c/phy.c/rf.c.
 type LinuxPowerCase = (u8, u8, u8, [u8; 4], [u8; 8]);
 const LINUX_POWER: &[LinuxPowerCase] = &[

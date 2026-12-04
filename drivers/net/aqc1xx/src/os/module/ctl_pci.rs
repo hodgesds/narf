@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module build's PCI control plane: the function's Devicetree node
 //! (`narf_pci_of_node_props`), its legacy INTx line (`narf_pci_intx_*`),
 //! the shutdown and remove upcalls (`narf_pci_register_shutdown` /

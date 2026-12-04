@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Immutable A/B/C PHY tables retained from the same verified firmware container.
 //!
 //! RTL8852B keeps its static rtw8852b_table.c fallback. RTL8852C mirrors

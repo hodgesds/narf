@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Mellanox ConnectX-3 (`mlx4`) Ethernet driver core.
 //!
 //! Brings the HCA up through the legacy HCR command interface

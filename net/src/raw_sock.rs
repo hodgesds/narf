@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AF_PACKET sockets: the protocol hooks, receive queues, transmit path and
 //! device-event handling behind `socket(AF_PACKET, …)`.
 //!

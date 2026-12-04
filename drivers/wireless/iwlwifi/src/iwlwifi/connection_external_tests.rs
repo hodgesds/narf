@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The Gen3 station owner's external-supplicant port: received EAPOL is
 //! retained for the control port with its real protection state
 //! (`RX_FLAG_DECRYPTED`), closed-port data never reaches the stack, and TX

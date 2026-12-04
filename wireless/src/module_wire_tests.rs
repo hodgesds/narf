@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `WIFI` v2 extension records: each encoder's output decodes back to the
 //! same value, and the decoders refuse every malformed variant.
 use super::*;

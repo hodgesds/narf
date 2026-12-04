@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD Graphics Memory Controller (GMC) — GART + VM scaffold.
 //!
 //! GMC is the GPU's memory translation block. It implements two

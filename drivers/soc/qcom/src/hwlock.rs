@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualcomm TCSR mutex hardware spinlock.
 //!
 //! Linux `drivers/hwspinlock/qcom_hwspinlock.c`, `qcom,tcsr-mutex` layout

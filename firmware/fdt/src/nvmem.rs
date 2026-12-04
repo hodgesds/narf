@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NVMEM consumer cell resolution for reserved-memory providers.
 //!
 //! Mirrors Linux `drivers/nvmem/core.c` (`of_nvmem_cell_get`,

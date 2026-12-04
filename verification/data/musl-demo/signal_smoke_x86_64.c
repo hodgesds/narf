@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Signal-delivery smoke. Linux delivers a pending, unblocked signal at the
 // next return-to-userspace, so the *correct* way to wait for a self-sent
 // signal is the block → raise → sigsuspend idiom: block SIGUSR1, raise it

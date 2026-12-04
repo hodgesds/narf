@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU identity, multi-function EFUSE, power sequence, gen2 firmware
 //! start and pre-firmware queue setup through the retained EP0 owner.
 //!

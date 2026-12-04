@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0/B1 PTP clock and timestamp ops — Linux `hw_atl/hw_atl_b0.c`:
 //! `hw_atl_b0_get_ptp_ts`, `_adj_params_get`, `_mac_adj_param_calc`,
 //! `_adj_sys_clock`, `_set_sys_clock`, `_ts_to_sys_clock`,

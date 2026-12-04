@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HCI event/ACL pump — the driver task that composes the host stack.
 //!
 //! Until this module landed, the Bluetooth host stack (L2CAP, ATT /

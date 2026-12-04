@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Thermal composition — hand controllable hwmon fan channels to the
 //! `narf_power::thermal` active-cooling governor as cooling devices.
 //!

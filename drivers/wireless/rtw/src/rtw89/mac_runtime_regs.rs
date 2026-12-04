@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Linux macro SHA256 7426111495585fb1dbb073756257380e5f190a6e91f81b6253c90eec6219e99b
 pub(super) const B_AX_ADDR_CAM_CLR: u32 = 0x100;
 pub(super) const B_AX_ADDR_CAM_EN: u32 = 0x1;

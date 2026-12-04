@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8188EU register subset checked against local Linux rtl8xxxu/regs.h.
 pub(super) const BEACON_DMA_ATIME_INT_TIME: u32 = 0x2;
 pub(super) const CAM_CMD_POLLING: u32 = 0x80000000;

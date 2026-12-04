@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! X.509 certificate parsing and chain verification (RFC 5280).
 //!
 //! Minimal, purpose-built for TLS 1.3 server authentication (RFC 8446

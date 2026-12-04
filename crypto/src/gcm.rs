@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-GCM and GMAC (NIST SP 800-38D) with a 96-bit nonce and a 128-bit
 //! tag, for 802.11 GCMP-128/256 (IEEE 802.11-2020 §12.5.5) and
 //! BIP-GMAC-128/256 (§12.5.4): a 128- or 256-bit key selects the variant.

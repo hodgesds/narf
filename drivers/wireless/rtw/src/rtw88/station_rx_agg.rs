@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Linux `main.c::rtw_watch_dog_work` -> `rtw_hci_dynamic_rx_agg(rtwdev,
 //! tx_unicast_mbps >= 1 || rx_unicast_mbps >= 1)` for the retained station.
 //! The period's unicast DATA byte counts (`RTW_TP_SHIFT`: bytes/2s -> Mbps)

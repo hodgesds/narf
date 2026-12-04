@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 WoWLAN net-detect over the transport, for both builds: the D3
 //! framing of the scheduled scan that mld_net_detect.rs (built in) and the
 //! module's Gen3 radio (module/net_detect.rs) run. Linux: AX210 API89

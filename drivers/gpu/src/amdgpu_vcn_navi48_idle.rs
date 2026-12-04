@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained VCN5 static-power idle, separate from destructive recovery.
 use super::*;
 impl<I: Io> Engine<I> {

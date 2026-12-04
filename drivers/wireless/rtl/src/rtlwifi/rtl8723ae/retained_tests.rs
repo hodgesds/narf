@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Actual native firmware/cold owner transfers and checked accesses.
 //! This is a child of existing runtime_tests and reuses its full register/RF
 //! actor and real firmware/cold trajectories, not an extracted algorithm.

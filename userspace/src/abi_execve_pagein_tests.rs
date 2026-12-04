@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Demand-paged exec: the loader maps a file-backed image's PT_LOAD
 //! segments as FILE_DEMAND regions and reads nothing inside execve —
 //! every page faults in on first touch after the new image starts,

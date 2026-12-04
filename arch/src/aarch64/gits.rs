@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 GICv3 ITS — Interrupt Translation Service.
 //!
 //! Spec: `arch/specification/irq-cache-numa.md` §3.

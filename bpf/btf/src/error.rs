@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Rejection reasons, and the errno each maps to.
 //!
 //! Every rejection is a distinct [`Reason`] rather than a bare "invalid",

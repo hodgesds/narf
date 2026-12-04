@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Diagnostic wrapper for the Fedora Plasma acceptance image.
 #
 # The classic session's ksmserver StartServiceJob is the recorded boundary:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen11 (Ice Lake / Elkhart Lake / Jasper Lake) SAGV
 //! control: the QGV-point restriction pcode request that
 //! enables and disables SAGV on display 11, and the reply

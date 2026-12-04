@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-device event queue with ring-buffer semantics — the NARF analogue of
 //! Linux's evdev character-device layer.
 //!

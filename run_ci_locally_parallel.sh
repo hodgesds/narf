@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # run_ci_locally_parallel.sh — PARALLEL local CI gate (correctness, not perf).
 #
 # ./run_ci_locally.sh remains the REFERENCE gate; this script runs the same

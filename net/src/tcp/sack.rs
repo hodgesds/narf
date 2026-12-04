@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Selective Acknowledgement — RFC 2018.
 //!
 //! ## Wire format (RFC 2018 §3, §4)

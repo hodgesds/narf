@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPDP (Meteor Lake / Arrow Lake) owned hotplug detection.
 //!
 //! Display version 14 moves Type-C hotplug out of the GEN11 DE HPD block

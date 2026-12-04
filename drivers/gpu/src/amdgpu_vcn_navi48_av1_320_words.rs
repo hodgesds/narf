@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded 320x128 Main8 decoder descriptor for the native AV1 encoder roundtrip.
 //! Actual compact Addrlib layout: Y 384/UV 192 samples, UV 49152, target 73728 B.
 pub(super) use super::av1_words::{Keyframe, Phase};

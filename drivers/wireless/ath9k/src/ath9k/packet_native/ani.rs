@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Original native AR9003 ANI transport. The source latch encloses every
 //! actual access; only this serialized owner bypasses its changing ANI
 //! receipt. All fixed power/clock/RFkill/PCI receipts remain required.

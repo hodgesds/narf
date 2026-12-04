@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the SMBus layer: `smbus::emulate`, the piix4 host driver
 //! against a register model, client instantiation and SPD planning.
 

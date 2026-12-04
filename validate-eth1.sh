@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Validate eth1/mlx4 gateway ARP and external connectivity on bigminus.
 #
 #   Run as root INSIDE the narf boot:   sh /data/data2/narf/validate-eth1.sh

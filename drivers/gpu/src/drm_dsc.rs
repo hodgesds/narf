@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM's VESA DSC helpers (`drivers/gpu/drm/display/drm_dsc_helper.c`,
 //! Linux b90c984d), shared by the AMD DCN and Intel VDSC paths:
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 
 fn smoke_gen12_external_drain_gate_raw_fifo_refuses_new_arm_without_dma_or_success() -> TestResult {

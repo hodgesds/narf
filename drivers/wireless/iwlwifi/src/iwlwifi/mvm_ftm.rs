@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The API77 (AX200/AX201) owner's FTM initiator commands and RX
 //! (ftm_initiator.rs): TOF_RANGE_REQ_CMD / TOF_RANGE_ABORT_CMD on the
 //! retained transport and the LOCATION_GROUP notifications, ahead of the

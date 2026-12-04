@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mlx5 multi-block mailbox chain — Stage 4.
 //!
 //! Long command payloads (more than 480 bytes of input or output)

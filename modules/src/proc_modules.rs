@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! /proc/modules adapter.
 //!
 //! Linux ref: `linux/kernel/module/procfs.c::m_show` (`procfs.c:74`)

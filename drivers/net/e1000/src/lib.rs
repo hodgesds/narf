@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel 8254x/8257x (e1000/e1000e) NIC driver — dual-build.
 //!
 //! One source, two builds (see this crate's `Cargo.toml`):

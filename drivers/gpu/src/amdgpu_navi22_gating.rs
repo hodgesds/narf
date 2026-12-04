@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA2 clock gating: `nv_common`, GMC10, navi10 IH, GFX10 and SDMA5.2
 //! sequences selected by each ASIC's `nv_common_early_init` flags.
 //! VCN/JPEG idle work remains owned by the media engine. SDMA uses the

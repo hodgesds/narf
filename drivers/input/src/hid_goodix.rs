@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Goodix touchpads — GT7868Q (Linux `hid-multitouch`).
 //!
 //! There is no Goodix-specific I2C-HID touchpad driver in Linux:

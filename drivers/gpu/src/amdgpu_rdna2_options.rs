@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Canonical RDNA2 boot options and compatibility with their Navi22 names.
 //!
 //! Every functionally complete feature is on by default: native display

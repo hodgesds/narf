@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE firmware image and paged MMIO download.
 //!
 //! `rtl8192ce/sw.c::rtl92c_init_sw_vars` selects one of

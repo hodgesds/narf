@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Frozen reference data; source provenance is recorded in this file and rtw89/REFERENCE_FIXTURES.md.
 // Copyright(c) 2019-2020 Realtek Corporation
 // Original Linux table/selector SHA256 b5ff4992da105a766537f9553f08bda151c952ac45c3a4d2ceab7477e0b729db

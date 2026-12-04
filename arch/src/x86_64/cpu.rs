@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU-identity primitive.
 //!
 //! `current_cpu()` returns the executing logical-CPU index in the

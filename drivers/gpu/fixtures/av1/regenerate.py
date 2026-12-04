@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Regenerate the original fixed AV1 keyframe using pinned primary tools."""
 from pathlib import Path
 import argparse,hashlib,struct,subprocess,tempfile

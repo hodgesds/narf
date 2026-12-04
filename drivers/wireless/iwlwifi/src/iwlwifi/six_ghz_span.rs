@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Native contiguous6GHz ownership, including both EHT320 rasters. Linux
 //! iwl-nvm-parse.{h,c}, cfg80211 chan.c and mld/phy.c define these facts.
 use super::native_band::{Band, Channel};

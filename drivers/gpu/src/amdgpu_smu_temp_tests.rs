@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_navi22_power::{Sample as Sample22, Snapshot as Snapshot22};
 use crate::amdgpu_navi31_power::Snapshot as Snapshot31;

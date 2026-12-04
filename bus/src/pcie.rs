@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Arch-neutral PCIe ECAM walker.
 //!
 //! Both x86_64 (q35 ECAM at `0xb000_0000`) and aarch64 (QEMU virt

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pure admission/resource tests; register writes are covered by the shared
 //! DDC/HDMI models. Family values are taken from the respective DCN headers.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel DDI AUX channel MMIO transport — Gen12 (TGL/ADL/RPL).
 //!
 //! Bridges the vendor-neutral [`dp_aux`] framing layer to the Intel

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MSI-X for the module build: `iwl_msix`'s [`Interrupts`] and [`Activity`]
 //! over the KABI.
 //!

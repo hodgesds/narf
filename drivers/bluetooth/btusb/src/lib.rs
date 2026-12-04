@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB Bluetooth HCI controller driver (btusb) — dual-build (built-in or `.ko`).
 //!
 //! The driver body compiles only for the built-in build: [`btusb`] (endpoint

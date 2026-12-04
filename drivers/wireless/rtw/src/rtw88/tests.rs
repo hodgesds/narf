@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTW88 smoke tests — co-located per project convention.
 //!
 //! All smokes are pure-data: PCI match table presence, register-

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for the DP tunnel BW allocation against a scripted USB4
 //! DP IN adapter whose connection manager grants or refuses requests. Every
 //! expected access and number is derived from Linux 7.4 `drm_dp_tunnel.c`

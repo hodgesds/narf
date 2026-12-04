@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/arm64/tools/sysreg
+// - arch/arm64/kvm/nested.c
+
 //! aarch64 NV / NV2 — Nested Virtualization.
 //!
 //! Spec: `arch/specification/cpu-mem-encrypt-virt.md` §4.

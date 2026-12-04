@@ -1,4 +1,8 @@
 #!/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Mirror the kernel log and every thread's wait to another machine over UDP.
 #
 #   narf-netlog HOST PORT [interval-seconds]          (interval default: 2)

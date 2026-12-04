@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded AML execution for callers that need a real firmware receipt.
 //!
 //! The compatibility evaluator remains unchanged. This opt-in interpreter

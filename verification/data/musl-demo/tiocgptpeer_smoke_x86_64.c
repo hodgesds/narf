@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // TIOCGPTPEER opens a pty master's slave, as openpty() and sudo's use_pty do.
 //
 // sudo 1.9 runs commands in a new pty by default (use_pty) and gets it from

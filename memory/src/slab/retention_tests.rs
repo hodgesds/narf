@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retention smokes: the heap must give back what a burst of allocations
 //! took, measured in frames per size class rather than in time.
 //!

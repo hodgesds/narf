@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* DRM/KMS dumb-buffer modeset smoke for NARF.
  *
  * Exercises the DRM_IOCTL_MODE_* path end-to-end from stock musl:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek USB Bluetooth firmware setup (RTL8761 / RTL8852 / RTL8822).
 //!
 //! Realtek controllers boot a ROM patcher: the host reads the ROM

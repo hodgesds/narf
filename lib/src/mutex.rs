@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Async `Mutex<T>` — futures-friendly mutual exclusion driven by
 //! the scheduler waker.
 //!

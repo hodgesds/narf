@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 GFXOFF control with Linux's `amdgpu_gfx_off_ctrl` semantics
 //! (amdgpu_gfx.c, amdgpu_device.c `amdgpu_device_delay_enable_gfx_off`):
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe driver smokes — co-located per project convention.
 //!
 //! Stage 1: PCI match table + register-decoder structural tests.

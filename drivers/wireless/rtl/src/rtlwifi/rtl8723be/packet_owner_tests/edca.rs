@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Literal Linux policy and actual native RX/TX/watchdog composition.
 use super::*;
 use dm::edca::{Edca, Vendor, REG_EDCA_BE_PARAM};

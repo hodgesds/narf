@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Public station worker, real WPA2/PMF cryptography, descriptor/RPQ producer.
 //! The independent AP reassembles only after authenticating each on-air MPDU;
 //! no post-MIC header rewrite or protocol/key/port shortcut is used.

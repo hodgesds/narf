@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The mic-mute level computation (pure, testable in both builds).
 //!
 //! Level, not a pattern: the LED is on while the mic is muted, off

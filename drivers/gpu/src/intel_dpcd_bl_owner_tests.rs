@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native panel/MMIO conversations through the actual retained owner, shared
 //! IntelAux transport, arbitration and worker. No protocol callbacks replace
 //! probe, readback, mode/enable programming or PPS/T8 completion.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! GCMP-128/256 and BIP-GMAC-128/256 station keys: the negotiated suites'
 //! key lengths through the 4-way handshake, SEC_KEY_CMD v1 cipher flags
 //! (Linux mld/key.c `iwl_mld_get_key_flags`, fw/api/datapath.h) and the AP

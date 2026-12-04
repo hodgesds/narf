@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Strix Point (GC 11.5.0) cold boot: the sixteen-stage graphics bring-up in
 //! Linux order, mirroring [`crate::amdgpu_phoenix_boot`] but with the
 //! Strix owners (`gfx_v11_0.c::gfx_v11_0_hw_init` +

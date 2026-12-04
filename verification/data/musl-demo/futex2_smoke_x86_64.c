@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Futex wait semantics smoke: the futex2 family (futex_waitv 449,
 // futex_wake 454, futex_wait 455, futex_requeue 456) AND the classic
 // futex(2) FUTEX_WAIT / FUTEX_WAIT_BITSET / FUTEX_LOCK_PI waits, all issued

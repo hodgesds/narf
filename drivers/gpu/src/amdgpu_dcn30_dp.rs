@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 DisplayPort SST over the DIO: the link-encoder (DIG
 //! backend/DP PHY logic) and stream-encoder (DIG frontend, MSA, SDPs) halves
 //! Linux drives around the VBIOS transmitter table and native AUX.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Owned 22000 APM/NIC preparation before context-v1 DMA publication.
 //! Linux pcie/gen1_2/trans{,-gen2}.c and mvm/ops.c; no device rings here.
 use super::{gen2_profile::Profile, regs};

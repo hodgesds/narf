@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The station extensions of the `WIFI` v2 host, module build.
 //!
 //! Built in, the Gen3 `Device` and the Gen2 `mvm_device::Device` raise

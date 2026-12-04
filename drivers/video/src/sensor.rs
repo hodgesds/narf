@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MIPI-CSI sensor driver trait + I2C transport bridge.
 //!
 //! Cameras on Ryzen laptops connect via MIPI-CSI-2 to the platform

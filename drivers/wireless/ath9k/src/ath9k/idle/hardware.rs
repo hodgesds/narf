@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285 D0 idle FULL_SLEEP, pinned Linux main.c::ath_ps_full_sleep and
 //! hw.c::ath9k_set_power_sleep. This is not PCI D3 or system suspend.
 use crate::ath9k::identity::{BringUpError, RegisterIo};

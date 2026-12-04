@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native recipient BA control receipts. Linux mt7921_mcu_uni_rx_ba calls
 //! mt76_connac_mcu_sta_ba: WTBL_SET/WTBL_BA first, then STA_REC_BA; on
 //! MT7925 mt7925_mcu_uni_rx_ba sends one UNI STA_REC_BA (no WTBL).

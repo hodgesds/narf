@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.1.2, 3.1.4 and 3.1.5 display mode math: the geometry, buffer and clock
 //! derivation that Linux performs in DML. Rembrandt uses `dcn3_1_ip` /
 //! `dcn3_1_soc` (`dcn31_fpu.c`) and `display_mode_vba_31.c`. DCN 3.1.4's parameters are

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # `narf-bpf-jit` — native code generation for verified BPF programs
 //!
 //! Takes a [`VerifiedProgram`] and emits machine code into a buffer the caller

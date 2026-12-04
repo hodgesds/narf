@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! System suspend/resume without WoWLAN.
 //!
 //! Linux v6.10 without a WoWLAN configuration: mac80211 `ieee80211_suspend`

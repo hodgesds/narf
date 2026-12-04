@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: FAT filesystem image parsing (mount + walk).
 //!
 //! Surface: `FatVolume::mount` over a RAM disk built from the raw

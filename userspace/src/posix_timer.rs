@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-73 — POSIX per-process timers (`timer_create` / `timer_settime`
 //! / `timer_gettime` / `timer_delete`) + `clock_nanosleep`.
 //!

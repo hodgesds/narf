@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Side-effect-free constraint solving. Enumerate format/rate/channel/period
 //! count, then intersect the monotonic bounds on period frames. This handles
 //! coupled byte/time/frame constraints without probing hardware or allocating

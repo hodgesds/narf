@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // BMG COPY1 conversations through production GuC/ADS/LRC/PPGTT ownership.
 // Literal identities follow MIT Linux b90c984d xe_hw_engine/xe_guc_ads,
 // xe_lrc xe2_bcs_offsets, xe_ring_ops and xe_irq_regs.

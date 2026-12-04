@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HOGP client: HID over GATT on a GATT-client (central) connection.
 //!
 //! Sources (public-only, no Linux source consulted):

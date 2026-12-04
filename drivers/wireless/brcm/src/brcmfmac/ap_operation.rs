@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Dropping an AP control requests terminal cleanup; it does not release a
 //! native ID/mapping or leave a forever-busy live BSS after its waiter vanished.
 use super::{ap::Session, ap_scope::Epoch};

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! TDLS peers of the API77 (AX200/AX201) station owner (B3). mac80211's
 //! rules and frames come from `narf_wireless::tdls` through the shared
 //! `tdls::Control` the netdev answers nl80211 with; this file applies the

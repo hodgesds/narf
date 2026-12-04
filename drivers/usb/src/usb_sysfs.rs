@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! sysfs for USB devices: what udev and libusb read.
 //!
 //! The layout follows Linux. Under the xHCI's PCI kobject sit:

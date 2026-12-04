@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Run Linux cryptsetup and mount against NARF and verify encrypted Btrfs writes.
 
 All disks and credentials are disposable fixture files. No host mappings,

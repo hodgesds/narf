@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Compose distinct N85T4 with actual fresh H3 calibration/native owners.
 use super::*;
 fn smoke_ar9285_large_tx_actual_ht40_both_extensions_directional_sgi_density_and_dhcp() -> TestResult

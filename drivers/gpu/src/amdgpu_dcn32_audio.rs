@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31/32/33 DCN 3.2 audio: the DCCG audio wall clock and the DP/UHBR
 //! LPCM blanking budget. The HD-Audio function beside the GPU owns the
 //! controller and the ATI codec; what the display programs is the Azalia

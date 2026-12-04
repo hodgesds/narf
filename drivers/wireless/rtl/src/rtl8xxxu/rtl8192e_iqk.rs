@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8192EU LC calibration and two-path IQ calibration as
 //! `rtl8xxxu_init_device` runs them (`fops->phy_lc_calibrate`, then
 //! `fops->phy_iq_calibrate`).

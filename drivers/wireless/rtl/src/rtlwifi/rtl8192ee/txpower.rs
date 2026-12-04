@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192EE TX power from the factory map and the TXAGC writes.
 //!
 //! - [`Efuse::from_logical`] is `_rtl8192ee_read_power_value_fromprom` +

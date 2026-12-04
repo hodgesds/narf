@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Fedora Plasma session entry point for the NARF desktop image.
 #
 # This stays on Plasma's classic startup path.  It is the path that starts

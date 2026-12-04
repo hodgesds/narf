@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed source-bound control for native CNM/P2P work (next batch).
 //! The private shared identity code creates no additional grant.
 use super::*;

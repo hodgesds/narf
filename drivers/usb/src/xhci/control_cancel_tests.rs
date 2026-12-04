@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the EP0 timeout-cancellation coordinator. The fake
 //! bus models what the coordinator can observe of a controller: the EP0
 //! output-context state/dequeue, command completion codes, and the

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* wl_seat input delivery on NARF — a window that *responds*.
  *
  * A drawn window is useless if it can't receive input. Real toolkits bind

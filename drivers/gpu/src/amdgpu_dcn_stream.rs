@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 and Phoenix DCN3.1.4 DisplayPort stream encoder: the main stream attributes a sink
 //! needs to interpret the pixels, the M/N rate ratio, and the video stream
 //! enable. Offsets and fields are `dcn_3_1_4_offset.h`/`dcn_3_1_4_sh_mask.h` at

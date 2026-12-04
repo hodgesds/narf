@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned interrupt routing for native audio controllers. Firmware routing is
 //! optional; the bounded service timer also handles devices without an IRQ route.
 use alloc::sync::Arc;

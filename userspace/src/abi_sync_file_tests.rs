@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux sync_file and dma-buf implicit-sync ioctl ABI.
 //!
 //! Chromium's GPU process reads every fence back through

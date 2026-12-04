@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Watchdog device class: trait + global registry.
 //!
 //! Mirrors the Linux watchdog class registry shape

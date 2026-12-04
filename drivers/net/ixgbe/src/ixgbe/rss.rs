@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe RSS programming — MRQC / RSSRK / RETA.
 //!
 //! Grounding: Intel 82599 Datasheet rev. 2.6 (322429-007)

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded compressed-module envelope.
 //!
 //! Compression is deliberately outside the ELF payload. A production image

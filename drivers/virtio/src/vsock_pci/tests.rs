@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): net/vmw_vsock/virtio_transport.c.
+
 //! virtio-vsock-pci smokes — clean-room, sourced from VirtIO 1.2 §5.10.
 //!
 //! Stage 1: PCI match table + §5.10.4 device-cfg decode round-trip.

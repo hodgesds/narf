@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 native AUX, hardware DDC/I2C and HPD — the register path
 //! Linux drives on DCN3.0, not the DMUB inbox.
 //!

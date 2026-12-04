@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-kernel-test — zero-dep kernel-test framework.
 //!
 //! Holds the `KernelTest` struct, the `kernel_test!` /

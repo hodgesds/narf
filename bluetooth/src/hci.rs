@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HCI packet codec.
 //!
 //! Bluetooth Core Spec 5.3 Vol 4 Part E §5.4 lists four packet types,

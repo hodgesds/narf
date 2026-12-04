@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MLD EAPOL key-data checks. Primary sources: hostap wpa.c
 //! blob5a05a991b9f95ae0411bdc136bc3ef6ddd0ecb6a and Android wpa_common.h
 //! commit073b9ad1b7e6876417fe0927c6364245ecf26d8b (BSD-compatible wire defs).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real MLO handshakes, original physical admission and class-specific crypto.
 use super::*;
 use crate::association::mlo::{BasicMultiLink, Context, Local};

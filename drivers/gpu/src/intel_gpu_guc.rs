@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GuC firmware layout and coherent command-transport buffers for Xe-LPG.
 //!
 //! References: MIT i915 `intel_uc_fw_abi.h`,

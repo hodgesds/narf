@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-35 owned modeset fixtures: the display-14 modeset model
 //! (`intel_gpu_modeset_xelpg::tests::MtlFake`) presenting Nova Lake-S, with
 //! the LT PHY's message bus, P2P status, lane status and MacCLK registers of

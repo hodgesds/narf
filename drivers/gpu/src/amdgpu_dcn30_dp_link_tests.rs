@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AUX/sink-model tests of the DCN3.0 DP link layer against Linux DC's
 //! sequences (capabilities and LTTPR modes, TPS selection, CR/EQ with
 //! adjust requests, post-LT adjust, hop-by-hop repeaters, retries,

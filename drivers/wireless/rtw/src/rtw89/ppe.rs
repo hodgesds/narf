@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Assoc PPE pads from peer association IEs (issue #1882).
 //!
 //! Mirrors Linux `rtw89/fw.c` `rtw89_fw_h2c_assoc_cmac_tbl_g7`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Lunar Lake display-preserving GT owner fixtures (§17 10.5). Expected
 //! values are worked by hand from Linux b90c984d (xe_device.c, xe_gt.c,
 //! xe_guc.c, xe_regs.h, xe_gt_regs.h, intel_display_device.c,

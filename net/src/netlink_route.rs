@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `NETLINK_ROUTE` (rtnetlink) dump responder.
 //!
 //! systemd-udevd and systemd-networkd (plus `ip link` / `ip addr`) open a

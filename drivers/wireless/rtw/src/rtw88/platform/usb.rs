@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! `narf_drivers_usb` for the module: the USB error, port speed and
 //! endpoint-index helpers the rtw88 USB transport names. The transfers
 //! themselves are `narf_usb_*` requests (`usb_kabi.rs`).

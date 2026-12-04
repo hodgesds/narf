@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Crash consistency: replay prefixes of the recorded device stream with the
 //! volatile write cache's possible outcomes, and require each crashed image
 //! to be a clean btrfs that NARF remounts with exactly a committed state.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FTDI FT232R/FT2232H/FT4232H USB-to-serial adapter driver — clean-room.
 //!
 //! ## Hardware overview

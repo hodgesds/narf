@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture images: a CachyOS-shaped root made by `mkfs.btrfs --rootdir`
 //! (no privileges), and the committed sparse fixtures in
 //! `drivers/fs/btrfs/testdata/`.

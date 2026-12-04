@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Synaptics RMI4-over-HID transport driver.
 //!
 //! Wraps the [`crate::rmi4_core`] register protocol around the HID

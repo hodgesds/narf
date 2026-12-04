@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // MTL/Arrow media-GT HuC conversations through the production MediaGuc,
 // GuCGt, GuCBoot and scheduler owners on the GuC model. Literal identities
 // follow MIT Linux b90c984d: xe_uc.c::xe_uc_load_hw, xe_huc.c::{xe_huc_init,

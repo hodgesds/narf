@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ECDSA signature verification over NIST P-256 (FIPS 186-4 §6.4).
 //!
 //! Used by WPA3 SAE-PK to authenticate an AP's public key. The inputs

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Radar (DFS) and NO_IR channels: a station follows an AP it heard there,
 //! scans stay passive, and the station follows the AP's Channel Switch
 //! Announcement in place (or leaves when it cannot).

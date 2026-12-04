@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCIe passthrough preflight for testing a discrete AMD GPU under QEMU.
 //!
 //! Booting NARF with a real card attached needs the host set up in four

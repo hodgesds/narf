@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ELF64 and (x86_64) i386 ELF32 parser.
 //!
 //! Spec: `userspace/specification/spec.md`. Turns a byte slice

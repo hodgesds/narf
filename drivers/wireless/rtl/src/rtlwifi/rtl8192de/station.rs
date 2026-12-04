@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE station-mode register chains (`rtl92de_set_network_type`,
 //! `rtl92de_set_check_bssid`, `rtl92d_linked_set_reg` helpers,
 //! `rtl92de_set_hw_reg` / `rtl92d_set_hw_reg` / `rtl92de_get_hw_reg`).

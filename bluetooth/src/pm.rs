@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-controller power-management state (issue #820).
 //!
 //! The Bluetooth stack used to track power as a bare mgmt settings

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! HT/VHT station negotiation. Wire layouts follow Linux ieee80211.h and
 //! iwlwifi mld/{tlc,sta,link}.c, fw/api/{rs,phy-ctxt,mac-cfg}.h.
 

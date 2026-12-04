@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixtures for the suspend service's TPM lifecycle surface
 //! (`power/suspend-service/tpm-lifecycle`, issue #1003, design
 //! §8.3/§4.3).

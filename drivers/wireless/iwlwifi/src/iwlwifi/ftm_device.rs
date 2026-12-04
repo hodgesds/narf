@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 FTM initiator frontend (ftm_initiator.rs) for the AX210 family
 //! Linux drives with mvm (`iwl_mvm_start_pmsr` / `iwl_mvm_abort_pmsr`,
 //! the LOCATION_GROUP RX handlers, `iwl_mvm_ftm_restart` on a firmware

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192EE station MAC registers for the retained packet owner.
 //!
 //! Exact `rtl8192ee/hw.c`: `_rtl92ee_set_media_status` (STATION),

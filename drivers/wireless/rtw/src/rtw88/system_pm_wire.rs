@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Linux7.3-rc4 rtw88/pci.c DBI CLKREQ-pad transaction for C22 RFE6.
 //! This component grants no suspend, device, clock or RF authority.
 use super::power::{Io, PowerError};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! ethtool operations — Linux `atlantic/aq_ethtool.c` (every member of
 //! `aq_ethtool_ops`) over NARF's `narf_net::nic::NicControl`, plus the
 //! ndo hooks NARF routes through the same trait (`aq_main.c`'s

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k firmware diagnostics that Linux exposes through debugfs rather
 //! than nl80211: per-dialog TWT control and radar-detector diagnostics.
 //!

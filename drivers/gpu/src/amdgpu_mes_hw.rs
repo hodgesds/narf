@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MES hardware bring-up — `mes_v11_0_enable` and the register reads around it.
 //!
 //! [`crate::amdgpu_mes`] is the MES *protocol*: packets, the ring that carries

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31/32/33 OSSSYS 6.0.0 interrupt handler rings, host delivery and
 //! SOC21 IV dispatch. Linux ih_v6_0.c, amdgpu_ih.c, amdgpu_irq.c,
 //! nbio_v4_3.c / nbif_v6_3_1.c / nbio_v6_3_2.c / nbio_v7_7.c /

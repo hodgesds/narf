@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD DCCG (Display Clock Generator) — multi-display PLL programming.
 //!
 //! When two CRTCs run at different refresh rates whose pixel clocks

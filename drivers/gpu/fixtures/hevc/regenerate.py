@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Regenerate the original Main8 fixture using the pinned tools in README.md."""
 import argparse
 import hashlib

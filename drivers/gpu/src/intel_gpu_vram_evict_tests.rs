@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // dGPU VRAM eviction and migration:
 // 1. Alchemist (DG2) bidirectional Flat-CCS metadata save on VRAM->sysmem eviction
 //    and restore on sysmem->VRAM migration through real BCS0 commands & PPGTT.

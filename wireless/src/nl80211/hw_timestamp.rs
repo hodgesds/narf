@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NL80211_CMD_SET_HW_TIMESTAMP (`nl80211_set_hw_timestamp`,
 //! `NL80211_FLAG_NEED_NETDEV_UP`, `GENL_UNS_ADMIN_PERM`) and the wiphy's
 //! NL80211_ATTR_MAX_HW_TIMESTAMP_PEERS. The driver's result is the ACK

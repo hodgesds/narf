@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
+// Linux sources for portions of this file:
+// - drivers/mmc/host/sdhci.c (GPL-2.0-or-later)
+// - drivers/mmc/host/sdhci.h (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! SDHCI DMA mode selection and the ADMA2 descriptor table.
 //!
 //! Pure functions over byte slices so the layout is testable without a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Optional retained VCN5 transport/power cycle before publishing client work.
 use super::*;
 use crate::amdgpu_navi48_dispatch as dispatch;

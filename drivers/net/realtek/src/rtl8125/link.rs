@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! RTL8125 PHY link handling, compared with genphy_read_status,
 //! rtlgen_decode_physr, phy_check_link_status and rtl_enable_tx_lpi.
 use super::*;

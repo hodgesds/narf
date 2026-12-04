@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raw HCI socket bridge — the `HCI_CHANNEL_RAW` / `HCI_CHANNEL_USER` data
 //! path. Userspace sends HCI Command/ACL packets (prefixed with the one-byte
 //! HCI packet-type indicator) and drains HCI Event packets for a controller

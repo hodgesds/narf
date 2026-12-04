@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Host rate adaptation (`rtl8xxxu/8188e.c`) regressions. Pure state, so
 //! these run on both architectures without device fixtures.
 use super::packet_codec::{self, Kind};

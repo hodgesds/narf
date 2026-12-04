@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `DRM_IOCTL_AMDGPU_BO_LIST` — `amdgpu_bo_list.c`.
 //!
 //! A BO list names the buffers a submission touches, created ahead of the

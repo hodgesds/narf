@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed-mode KMS for an external-only Gen12 board still scanning the GOP
 //! framebuffer. The CPU copies to the handoff, as in Linux simpledrm.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `isofs_parse_param` (`fs/isofs/inode.c`).
 //!
 //! ISO 9660 stores no POSIX metadata either, so `uid=`, `gid=`, `mode=` and

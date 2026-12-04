@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B channel IQK: rtw8851b_rfk.c `rtw8851b_iqk(PHY_0)` on RF path A
 //! (`_kpath` = RF_A, `RTW8851B_IQK_SS` 1) for one typed B [`Profile`],
 //! wideband as Linux `_iqk_init` leaves it (`is_nbiqk`, `iqk_sram_en`

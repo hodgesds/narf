@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! No operation reported successful may be lost at commit: admission must
 //! refuse with ENOSPC what the commit could not fit.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Thunderbolt switch (router) enumeration + topology.
 //!
 //! A Thunderbolt domain is a tree of switches. The host's NHI sits at

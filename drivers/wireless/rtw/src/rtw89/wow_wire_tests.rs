@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Literal Linux 7.3-rc4 layouts for the RTL8852B WoW codecs. Unexecuted
 //! until the native validation run.
 use super::*;

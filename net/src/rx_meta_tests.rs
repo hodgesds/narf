@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The stack's metadata receive entry (`iface::on_rx_frame_meta` /
 //! `on_native_rx_meta` / `RxBatch::receive_meta`): the skb fields a Linux
 //! driver sets before `napi_gro_receive` reach the protocol handlers.

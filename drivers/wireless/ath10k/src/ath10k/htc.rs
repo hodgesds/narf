@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! HTC (Host Target Communication) — ath10k's framing layer.
 //!
 //! HTC sits between the Copy Engines and WMI/HTT. Every message the

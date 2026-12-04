@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<pwd.h>` + `<grp.h>` — single-user account database.
 //!
 //! NARF runs a single-user model: there is exactly one user

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Independently authored H2 records through the retained C22 radio, actual
 //! packet Core, native TXBD/CCX/RXD and original public station interface.
 use super::*;

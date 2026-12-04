@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A MAC pre-init owner: the full `pwr_on_func` tail, the
 //! MAC-reset power-state machine, the BE XTAL-SI accessor, and the
 //! chip-version (`cid`) retention.

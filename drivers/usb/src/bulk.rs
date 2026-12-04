@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bulk-transfer dispatch for USB class drivers.
 //!
 //! Class drivers like rtl8xxxu's TX/RX path, msc's CBW/CSW, cdc-ncm's

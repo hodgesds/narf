@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree GIC detection smokes (`gic_dt::detect`). Pure blob
 //! parsing, so they run on both architectures.
 

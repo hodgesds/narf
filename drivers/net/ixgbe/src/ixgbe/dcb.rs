@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe DCB programming — MTQC mode + packet-buffer partitioning +
 //! RX/TX arbiters + PFC + TC statistics.
 //!

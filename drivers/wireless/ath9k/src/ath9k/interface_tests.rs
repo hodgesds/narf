@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Production Device/Radio/Packet, actual Narf-Rings and kernel DHCP. The
 //! shared AR9285 fixture reacts only after reading actual doorbell DMA.
 use super::*;

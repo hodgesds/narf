@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Monitor -> owned BAR0 PMT/remapper models. Literal vectors cite
 //! Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad xe_vsec.c, xe_hwmon.c,
 //! regs/{xe_pmt,xe_soc_remapper_regs}.h and platform/intel/pmt header decoder.

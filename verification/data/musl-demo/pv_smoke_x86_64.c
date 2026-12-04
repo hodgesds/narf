@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // preadv(2) + pwritev(2) smoke. Write two iovecs to a memfd at an
 // explicit offset with pwritev, then read them back into two iovecs at
 // the same offset with preadv. Success token "pv-ok".

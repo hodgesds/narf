@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `exfat_parse_param` (`fs/exfat/super.c`).
 //!
 //! Like FAT, exFAT stores no POSIX metadata, so the mount options are the

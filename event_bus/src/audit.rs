@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Audit log topic. Every cap mint / revoke against a privileged-root
 //! topic publishes one `AuditEvent` on `system.security.audit`.
 //!

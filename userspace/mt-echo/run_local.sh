@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # run_local.sh — LOCAL validation of the mt-echo workload on this host.
 #
 # Builds the server + loadgen, then runs the SERVER and the LOAD GEN on

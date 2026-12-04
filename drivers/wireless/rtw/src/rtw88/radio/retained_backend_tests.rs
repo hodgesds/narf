@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Exercise the actual reserved-page owner around the complete C22 radio
 //! continuation; RadioIo supplies only the device-side register receipts.
 use super::*;

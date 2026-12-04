@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP-RM image build — allocate the DMA buffers and lay out the
 //! GSP-RM image, RADIX3 page tables, bootloader, signature, and
 //! `GspFwWprMeta` that the booter DMAs into WPR2.

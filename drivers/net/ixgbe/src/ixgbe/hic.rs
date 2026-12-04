@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! Host-interface command (HIC) transport, SW/FW semaphore, and
 //! PHY token for the firmware-controlled PHYs (X550EM_A, E610).
 //!

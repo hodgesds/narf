@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A kernel write into a read-only, not-yet-resident file mapping is EFAULT.
 //
 // read(2) into a PROT_READ MAP_PRIVATE file mapping: Linux's copy_to_user

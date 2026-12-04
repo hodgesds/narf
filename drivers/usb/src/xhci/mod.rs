@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 USB 3.x host controller driver — clean-room.
 //!
 //! ## References (public, non-GPL only)

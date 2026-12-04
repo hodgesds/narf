@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module-side AML quad codec (no `alloc`, no kernel crates).
 //!
 //! The twin of the kernel-side codec in `modules/src/kabi_platform.rs`:

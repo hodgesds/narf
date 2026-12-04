@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMUIO 14.0.2's free-running GPU clock counter — Linux
 //! smuio_v14_0_2_get_gpu_clock_counter, what `AMDGPU_INFO_TIMESTAMP`
 //! returns on Navi48. It ticks at the VBIOS reference clock DEV_INFO

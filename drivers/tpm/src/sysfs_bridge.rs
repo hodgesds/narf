@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/sys/class/tpm/tpm0/` sysfs kobject tree for the NARF TPM driver.
 //!
 //! Populates the following attributes under `/sys/class/tpm/tpm0/`:

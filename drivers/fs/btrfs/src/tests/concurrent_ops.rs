@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Operations of different inodes side by side on several CPUs: each holds
 //! its own inode's and directory's locks and joins the running transaction
 //! beside the others, and a commit closes it (`crate::txn_gate`).

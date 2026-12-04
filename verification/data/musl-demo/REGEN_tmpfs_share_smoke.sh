@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the tmpfs MAP_SHARED coherence smoke.
 #
 # Statically linked on purpose: the dynamically-linked musl cases need

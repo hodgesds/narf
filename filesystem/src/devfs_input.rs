@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `/dev/input/` subdirectory and per-device event-file nodes.
 //!
 //! Bridges the `narf-input` evdev event-routing layer (Wave 12) to

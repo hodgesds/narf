@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD MES (Micro Engine Scheduler) v11 — Phoenix scheduler bring-up.
 //!
 //! On GFX11 hardware (Phoenix HawkPoint, Strix), AMD shipped a new

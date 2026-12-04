@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! External-supplicant association of the Gen3 station owner (AX210 mvm
 //! API89, Bz/Sc mld): keys from `NL80211_CMD_NEW_KEY`/`DEL_KEY`, the
 //! controlled port and control-port TX, applied on the ordered maintenance

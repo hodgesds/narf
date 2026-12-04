@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // devpts mounts are independent instances with their own options (Linux 4.7+).
 //
 // fs/devpts/inode.c: every devpts mount is a new pts_fs_info with its own

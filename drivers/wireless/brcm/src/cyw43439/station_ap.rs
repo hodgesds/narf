@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! The primary AP owner borrows the initialized physical transport; it never
 //! aliases a station BSSID, credential, key or current RF grant as an AP.
 use super::*;

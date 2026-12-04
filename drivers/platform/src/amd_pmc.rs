@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD PMC: the SoC power-management controller's S0i3 hints around
 //! suspend-to-idle, after Linux's `drivers/platform/x86/amd/pmc/pmc.c`.
 //!

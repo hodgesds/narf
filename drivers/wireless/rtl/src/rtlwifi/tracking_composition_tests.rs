@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Actual retained EE thermal RF/TXAGC/IQK/LCK and native DHCP/RSNA fixtures.
 use super::*;
 use crate::rtlwifi::{channel_power::Calibration, protection, tracking};

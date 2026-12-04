@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-initramfs — initramfs staging static + boot-path handoff.
 //!
 //! Spec: `initramfs/specification/spec.md`.

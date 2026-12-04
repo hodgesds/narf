@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The image file (S4 lane 6): Linux's swap-file hibernation, with a file of
 //! its own on the persistent filesystem.
 //!

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - drivers/hwtracing/coresight/coresight-etm4x-core.c
+
 //! aarch64 ETE — Embedded Trace Extension.
 //!
 //! Spec: `arch/specification/cpu-arch-extensions.md` §2.

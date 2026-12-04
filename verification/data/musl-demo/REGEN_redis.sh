@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the committed `redis_server_x86_64` binary that NARF embeds and
 # runs as a real off-box server daemon (the S2 server milestone).
 #

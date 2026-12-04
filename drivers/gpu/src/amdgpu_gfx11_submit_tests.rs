@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the GFX11 submitter: per-die tables, the frame
 //! encoder against `gfx_v11_0.c`, fences, context switch, preamble install,
 //! and end-to-end submission on a fixture ring backend. No hardware is

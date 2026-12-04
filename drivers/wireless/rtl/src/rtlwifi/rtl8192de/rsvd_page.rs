@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright(c) 2009-2012 Realtek Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtlwifi/rtl8192de/fw.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8192DE reserved-page packet (`rtl92d_set_fw_rsvdpagepkt`).
 //!
 //! Linux v6.1 `rtl8192de/fw.c:595` (page defines + template `fw.c:479-593`,

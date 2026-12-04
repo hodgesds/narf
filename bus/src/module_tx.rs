@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Opt-in, nonblocking copy-mode TX queues for module netdevs.
 //! The admission lock spans the short module enqueue callback and host record
 //! publication, so a completion on another CPU cannot overtake its charge.

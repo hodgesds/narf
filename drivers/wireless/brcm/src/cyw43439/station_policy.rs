@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Live host-policy observation, separate from firmware/RF quiescence.
 use super::{channel, channel_ceiling, occupied_power, Fullmac, Station};
 use crate::cyw43439::runtime::Error;

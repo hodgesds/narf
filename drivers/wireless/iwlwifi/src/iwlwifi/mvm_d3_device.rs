@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (AX200/AX201) WoWLAN net-detect glue of the native interface:
 //! `mvm/d3.c::__iwl_mvm_suspend` for an unassociated vif with
 //! `wowlan->nd_config` (`iwl_mvm_netdetect_config`), reusing the scheduled

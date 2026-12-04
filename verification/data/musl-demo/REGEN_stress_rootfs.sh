@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build an Alpine rootfs containing stress-ng and perf for the nightly
 # `stress-ng-under-KASAN` CI job (.github/workflows/ci.yml).
 #

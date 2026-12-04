@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Source-supported SET_BEACON replaces native vendor IE templates. Native
 //! standard beacon/TIM/rate/security parameters remain the original BSS.
 use super::{

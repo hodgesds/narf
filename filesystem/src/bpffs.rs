@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpffs` — the filesystem BPF objects are *pinned* into.
 //!
 //! Linux mounts one instance of this at `/sys/fs/bpf`; `bpf(BPF_OBJ_PIN)`

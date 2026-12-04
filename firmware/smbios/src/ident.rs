@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DMI system identification: the strings Linux `dmi_scan.c`'s
 //! `dmi_decode` saves from the BIOS, system, baseboard and chassis
 //! structures (`dmi_ident[]`), which `dmi_get_system_info` hands out and

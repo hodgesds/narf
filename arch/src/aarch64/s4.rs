@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 hibernation (S4): Linux's `swsusp_arch_suspend`,
 //! `swsusp_arch_suspend_exit` and `_cpu_resume` (`arch/arm64/kernel/
 //! hibernate.c`, `hibernate-asm.S`), reduced to what NARF's EL1 needs.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! W^X — Write XOR Execute policy.
 //!
 //! A mapping that is simultaneously writable and executable is a

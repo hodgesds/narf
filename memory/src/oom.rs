@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Out-of-memory killer seam + async reaper.
 //!
 //! When the frame pool is exhausted and in-kernel reclaim (page-cache

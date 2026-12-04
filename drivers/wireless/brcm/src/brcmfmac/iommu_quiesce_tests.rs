@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! IOMMU-backed DMA quiescence smokes (`brcmfmac.md` "IOMMU-backed
 //! quiescence"). The msgbuf model drives the actual `Runtime` stop proofs;
 //! DMA blocking goes through the real `narf_io::iommu` block/restore API

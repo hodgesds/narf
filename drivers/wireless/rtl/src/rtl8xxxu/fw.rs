@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Firmware identity and the retired synchronous-loader boundary.
 //!
 //! Runtime loading lives in `firmware_transport`: the retained async owner

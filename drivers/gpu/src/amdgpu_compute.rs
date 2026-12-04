@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD compute-queue submission via KIQ (Kernel Interface Queue).
 //!
 //! Compute queues on modern AMD GPUs are managed through the CP

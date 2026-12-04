@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Vendor WMI hotkey dispatch — Dell, HP, Lenovo.
 //!
 //! Each OEM embeds a per-vendor GUID in its ACPI `_WDG` table.

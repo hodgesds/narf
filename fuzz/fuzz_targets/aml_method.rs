@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: the AML (DSDT/SSDT) namespace builder.
 //!
 //! Surface: `narf_aml::__parse_body_for_test` — the namespace

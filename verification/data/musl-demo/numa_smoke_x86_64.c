@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // NUMA sysfs smoke: confirms /sys/devices/system/node exposes the
 // per-node topology userspace tools (numactl/libnuma) read. Checks:
 //   - /sys/devices/system/node/online        — "0-1" (two nodes)

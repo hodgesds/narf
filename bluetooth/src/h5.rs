@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! H5 — Three-Wire UART HCI transport — clean-room.
 //!
 //! Reference: **Bluetooth Core Specification 5.3, Vol 4 Part D

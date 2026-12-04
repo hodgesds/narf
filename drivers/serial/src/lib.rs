@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Serial drivers for NARF.
 //!
 //! Provides the 8250/16550 UART driver for standard PC serial ports

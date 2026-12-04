@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2006-2007 Pierre Ossman
+// Linux sources for portions of this file:
+// - include/linux/mmc/sdio.h (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! SDIO Card Common Control Registers (CCCR) and Function Basic
 //! Registers (FBR) layout.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi PCIe transport — BAR0 MMIO programming for gen2
 //! direct-DMA section loads and gen3 IML / context-info-v2 boot.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc` synthetic filesystem — every read produces text on
 //! demand from a closure. POSIX has no `/proc`; Linux's shape is
 //! the de-facto standard and the one tooling expects (ps, top,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The firmware loader, module build, under the built-in
 //! `narf_drivers_wireless_core::firmware_asset` names (`crate::firmware_asset`).
 //!

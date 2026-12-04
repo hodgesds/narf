@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // LD_PRELOAD ioctl recorder for Mesa/libdrm bring-up on NARF.
 //
 // NARF has no strace-equivalent that follows a non-child tracee, and the

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Original-receiver native monitor lifecycle. Metadata UP is no hardware
 //! grant: actual retained source, mode/policy/format/filter/channel receipts
 //! and the separate original AF_PACKET token all remain mandatory.

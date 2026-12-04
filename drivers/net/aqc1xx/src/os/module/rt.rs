@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module backend's own state: the executor every upcall runs, the
 //! DMA attribution token, and the interrupt-vector slots.
 //!

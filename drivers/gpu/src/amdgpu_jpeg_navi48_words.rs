@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/jpeg_v4_0_3.c
+// - drivers/gpu/drm/amd/amdgpu/jpeg_v4_0_3.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 // JPEG packets adapted from Linux jpeg_v4_0_3.{c,h}:
 // Copyright 2022 Advanced Micro Devices, Inc.
 // Kernel pitch IB adapted from amdgpu_jpeg.c:

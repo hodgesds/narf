@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — remounting an existing mount.
 //!
 //! `systemd-remount-fs` runs `mount -o remount /` on every boot, with the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Root port change acknowledgement. The controller raises a Port
 //! Status Change Event only when a PORTSC change bit goes from 0 to 1
 //! (xHCI 1.2 §4.19.2), so a supervisor woken by those events — not by a

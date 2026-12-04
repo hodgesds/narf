@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained fixed64x64 ARGB cursor DMA. MIT Linux b90c984d intel_cursor.c:
 //! i9xx_cursor_update_arm (CTL,POS,BASE ordering), intel_cursor_regs.h,
 //! skl_watermark.c::skl_cursor_allocation. DSB terminal+next-vblank and live

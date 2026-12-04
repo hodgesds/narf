@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Source-cited fixed WMI PS packets over the retained native HTC/CE owner.
 use super::*;
 use alloc::sync::Arc;

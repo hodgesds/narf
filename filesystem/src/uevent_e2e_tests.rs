@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! End-to-end smokes for sysfs uevent hotplug broadcast.
 //!
 //! Walks the full path a udev/systemd-tmpfiles consumer would see:

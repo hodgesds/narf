@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB4 native host interface and connection manager — dual-build.
 //!
 //! PCI discovery includes AMD Pink Sardine and Intel USB4 class controllers.

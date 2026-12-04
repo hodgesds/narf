@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B Wake-on-WLAN source codecs only: wowlan stub, pattern CAM
 //! entries, the MAC/WOW H2C bodies, the security-CAM key body, the wake
 //! reason register and the AOAC C2H report. Nothing here owns MMIO, H2C

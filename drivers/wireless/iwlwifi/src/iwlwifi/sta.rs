@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi station table — Stage 5 STA_ADD / ADD_STA_KEY commands.
 //!
 //! Implements the firmware command encoders for:

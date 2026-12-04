@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PD message framing.
 //!
 //! USB-PD 3.1 §6.2.1 defines a 16-bit message header that prefixes

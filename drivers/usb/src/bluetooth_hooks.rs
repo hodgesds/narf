@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hooks the USB Bluetooth driver (`narf-drivers-bluetooth-btusb`) installs.
 //!
 //! btusb used to live in this crate, and the host stack called into it at

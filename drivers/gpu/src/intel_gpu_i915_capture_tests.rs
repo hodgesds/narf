@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw registered i915 ioctls -> actual retained GuC/PPGTT jobs -> native BO
 // payload capture. Source literals deliberately do not reuse bit/query/param
 // constants. ENABLE is executed on its first consumption; only its ACK is lost.

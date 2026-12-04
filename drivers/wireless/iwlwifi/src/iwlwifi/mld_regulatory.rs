@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! MCC v8 facts and mac80211's regulatory EDCA intersection.
 use alloc::sync::Arc;
 use narf_wireless::reg::{RegulatoryDomain, WmmRule};

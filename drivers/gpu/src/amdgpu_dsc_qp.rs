@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux's DSC rate-control QP tables (dc/dml/dsc/qp_tables.h), generated
 //! from it: per (bpp, colour mode, depth) the minimum and maximum QP of
 //! each of the 15 buffer ranges, in 0.5 bpp steps from the first entry.

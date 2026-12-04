@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native production capture/store/sysfs conversations. Fixed status offsets
 //! and field masks are independent MIT Linux b90c984d xe_guc_capture.c /
 //! xe_engine_regs.h vectors. No C extraction or hardware-address dumps.

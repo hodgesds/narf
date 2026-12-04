@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained MLD-API monitor MAC/link/PHY/station owner (Sc/Bz MLD and the
 //! API89 mvm MLD-API consumer). Linux mld/mac80211.c
 //! (`iwl_mld_mac80211_add_interface` → `iwl_mld_add_vif`,

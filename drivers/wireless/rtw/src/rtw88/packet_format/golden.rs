@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 // Frozen reference data; source provenance is recorded in this file and rtw88/REFERENCE_FIXTURES.md.
 // Frozen Linux rtw88 PCI TX/RX/CCX reference vectors; see REFERENCE.md.
 pub const LINUX_GEOMETRY: [usize; 4] = [40, 16, 24, 8];

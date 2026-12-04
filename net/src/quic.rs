@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! QUIC v1 + HTTP/3 codec — clean-room.
 //!
 //! ## Sources (public only)

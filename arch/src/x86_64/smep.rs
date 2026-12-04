@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMEP — Supervisor Mode Execution Prevention.
 //!
 //! CR4 bit 20. When set, an instruction fetch from a user-accessible

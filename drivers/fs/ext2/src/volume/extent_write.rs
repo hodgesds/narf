@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! ext4 extent-tree WRITE path: allocate a block for a logical block that
 //! is a hole (or inside an uninitialized extent), and free a whole tree.
 //!

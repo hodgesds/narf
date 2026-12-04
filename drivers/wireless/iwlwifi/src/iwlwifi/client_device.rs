@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Retained original Radio8 FRAME work on the actual station owner.
 use super::super::{ap_host as host, p2p_client_request as source};
 use super::*;

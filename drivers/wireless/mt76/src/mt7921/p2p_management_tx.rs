@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Unkeyed management TX on an actual started device and live CNM lease.
 //! Power/SKU receipts, packet retirement and peer ACK remain distinct facts.
 use super::p2p_management_power::Plan;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-PCI-function GT startup and scheduling service. No singleton GT BAR or
 //! ambient firmware bytes: every instance retains its card, PCI authority,
 //! runtime-PM hold, GGTT arena and complete GuCGt graph through stop/reset.

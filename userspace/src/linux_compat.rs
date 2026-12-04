@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-70 Linux-compat surface: signalfd4(2) + memfd_create(2) with
 //! file sealing. Gated behind the `linux-compat` feature so a strictly-
 //! NARF-native build can opt out.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD ACP 6.3 SoundWire binding: the ACP's SDW manager instances,
 //! bound for the SoundWire configurations of 1022:15e2 rev 0x63 that
 //! [`crate::acp63`] leaves unbound (its probe requires the PDM mux;

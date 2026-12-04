@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG paired PL1/PL2 and interval ownership through real sysfs + MMIO.
 //! Literal values: MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad
 //! xe_hwmon.c PL1_HWMON_ATTR/PL2_HWMON_ATTR, TIME_UNIT/PWR_UNIT and

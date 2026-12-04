@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE firmware-event mailbox (C2H commands over MMIO).
 //!
 //! This is the 8723AE-only route in the spec's C2H event inventory: Linux

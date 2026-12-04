@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pinned Mesa26.2.4 GFX12 META rectangle draw, not a compute clear.
 //! The primary harness generates actual ACO NGG/PS and Addrlib3 linear CB
 //! state, geometry rings, draw and pixel-completion PM4 for both GC12 dies.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Firmware bytes only behind native SDHCI/F1/F2/SDPCM/BCDC. This adapter
 //! never replaces the host Fullmac/Station/Device or mints source authority.
 use super::{ap_model, Firmware as Base};

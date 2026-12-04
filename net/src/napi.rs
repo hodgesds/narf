@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared NAPI poll loop and adaptive interrupt moderation.
 //!
 //! NAPI is the "poll under load, interrupt when idle" receive discipline every

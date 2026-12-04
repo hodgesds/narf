@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! GFX12 framebuffer modifiers as amdgpu exposes them on the native
 //! RX 9070 XT (GC 12.0.1, DCN 4.0.1) card, and the framebuffer checks that
 //! go with them. Linux references:

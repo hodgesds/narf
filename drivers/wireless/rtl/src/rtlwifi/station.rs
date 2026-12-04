@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! One retained channel1 legacy station. The logical owner, MLME, pending
 //! replies and key history stay beside the actual Prepared DMA/mailbox owner.
 use super::{

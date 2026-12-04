@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Pure `rtlwifi/base.c::rtl_watchdog_wq_callback` four-period traffic
 //! arithmetic. Hardware causes and frame admission remain chip-owned.
 

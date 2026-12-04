@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Source power transitions over raw current-cap MMIO. This interface is
 //! deliberately below Native::access: a wake cannot recurse through a read
 //! that already assumes AWAKE. Callers retain source +PCI invocations.

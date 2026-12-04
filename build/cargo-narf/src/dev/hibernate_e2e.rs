@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke hibernate-e2e`: hibernate NARF on one boot and resume it on
 //! the next (S4 lane 9).
 //!

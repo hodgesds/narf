@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Typed native Navi48 (SOC21) interrupt-vector sources. Pure decoding: no
 //! MMIO, no acknowledgement and no completion. Client IDs follow Linux
 //! soc15_ih_clientid.h; source IDs follow ivsrcid/gfx/irqsrcs_gfx_12_0_0.h,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel HDMI/DP display codecs through the display-audio component. Linux
 //! references: sound/hda/codecs/hdmi/intelhdmi.c (the codec ids and models,
 //! intel_haswell_enable_all_pins, intel_haswell_fixup_enable_dp12,

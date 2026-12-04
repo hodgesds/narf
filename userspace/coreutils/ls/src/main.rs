@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! NARF coreutil: ls
 //!
 //! Lists the contents of a directory (default: ".").

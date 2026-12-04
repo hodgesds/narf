@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual raw atomic/FIFO -> Device/Guard -> WC GGTT command pages -> native
 // source0/leaf1 DSB and primary latch. Linux b90c984d independent literals:
 // XR30 30335258 / enabled primary82000000; XR24 34325258 /84000000.

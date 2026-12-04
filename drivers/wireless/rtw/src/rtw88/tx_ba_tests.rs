@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained C21/C22 originator conversations; fixture qualifications are
 //! test-only signed inputs, never physical measurements or real board assets.
 use super::ht_tests::{self as ht, Fixture, AP, OWN};

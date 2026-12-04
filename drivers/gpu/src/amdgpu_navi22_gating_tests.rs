@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-model tests: every Navi22 clock-gating sequence against the
 //! writes Linux's `amdgpu_device_set_cg_state` issues for navy_flounder.
 use super::*;

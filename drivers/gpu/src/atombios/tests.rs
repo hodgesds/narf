@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smoke tests for the `atombios` parser.
 //!
 //! All smokes work against a synthetic in-memory VBIOS image so they

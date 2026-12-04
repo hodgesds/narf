@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TCB + segment-arrival processing + the public stack API.
 //!
 //! This is the orchestrator that ties together:

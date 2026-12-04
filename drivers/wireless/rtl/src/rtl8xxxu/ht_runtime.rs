@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8188EU-only, parked HT20/LGI emission program.
 //! Linux rtl8xxxu/8188e.c::rtl8188eu_parse_efuse deliberately does not import
 //! the FU/EE HT20 nibble: the zero-initialized EU difference remains zero.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! rtlwifi BT-coexistence glue tests (software models only; no BT
 //! firmware, antenna or coexistence behaviour on hardware is implied).
 

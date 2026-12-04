@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Qualified legacy20 channel changes use verified retirement and a fresh
 //! physical generation. No old key, packet ring or cached BSS migrates.
 use super::*;

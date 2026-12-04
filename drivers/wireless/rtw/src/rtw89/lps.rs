@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained B clock-gated transition, with independent actual native receipts.
 //! A dropped operation leaves a closed transition in this same owner. Neither
 //! a metadata preference nor a copied wake bit reopens ordinary publication.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Prolific PL2303HX/HXA/HXD/X/EA USB-to-serial adapter driver — clean-room.
 //!
 //! ## Hardware overview

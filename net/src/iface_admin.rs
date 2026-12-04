@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pure interface metadata changes and detached, registration-owned effects.
 //! PUBLISH is acquired before the exact Registry/IFACES mutation, and all
 //! registry/IRQ locks are released before any ndo callback runs.

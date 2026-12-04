@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! XDomain fixtures: two production engines wired back-to-back
 //! over an in-memory channel pair.
 //!

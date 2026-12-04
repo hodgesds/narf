@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Fedora KDE/systemd launcher for NARF's ext2 test image.
 exec 2>&1
 echo "fedora-shell-ran"

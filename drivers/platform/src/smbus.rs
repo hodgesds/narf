@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel ICH SMBus controller — clean-room.
 //!
 //! Reference: **"Intel I/O Controller Hub 9 (ICH9) Family

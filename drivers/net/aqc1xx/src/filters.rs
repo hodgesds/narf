@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! RX flow / VLAN filters — Linux `atlantic/aq_filters.c`, plus the
 //! `aq_ndo_vlan_rx_add_vid` / `aq_ndo_vlan_rx_kill_vid` entry points of
 //! `aq_main.c`.

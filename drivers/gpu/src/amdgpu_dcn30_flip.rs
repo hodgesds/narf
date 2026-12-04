@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0 double-buffered page flip, scanout position and display interrupt
 //! enables of one live pipe. Offsets and fields are `dcn_3_0_0_offset.h` /
 //! `dcn_3_0_0_sh_mask.h` at DCN base index 2 (HUBPREQ stride 0xdc, OTG stride

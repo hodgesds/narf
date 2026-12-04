@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 // Native Linux teardown generators, enum IDs and packed event declarations.
 const DOWN_MAIN: &[u8] = &[0x7, 0x50, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0];
 const DELETE_MAIN: &[u8] = &[

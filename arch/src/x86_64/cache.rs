@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/x86/kernel/cpu/cacheinfo.c
+// - arch/x86/include/asm/special_insns.h
+
 //! x86_64 cache geometry + line-write/flush instructions.
 //!
 //! Spec: `arch/specification/cpu-info-errata.md` §2.

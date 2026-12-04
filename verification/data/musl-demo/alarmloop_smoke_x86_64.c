@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Preemptive SIGALRM to a CPU-bound task. A program that arms a real
 // interval timer (setitimer ITIMER_REAL) and then spins in a tight loop
 // with NO syscalls must still receive SIGALRM. NARF raises it straight

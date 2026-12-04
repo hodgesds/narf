@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! 6 GHz further links of the native Sc/Bz MLD station (B27). mac80211
 //! mlme.c `ieee80211_mgd_assoc` requests every affiliated link the AP MLD
 //! offers, 6 GHz included (`ieee80211_determine_our_sta_mode` per link), and

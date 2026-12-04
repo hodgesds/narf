@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display version 20 — Xe2_LPD (Lunar Lake): identification, per-device
 //! display admission, and the display-20 deltas the display-14 (Xe_LPD+,
 //! Meteor/Arrow Lake) chain dispatches on.

@@ -3,7 +3,7 @@ name = "narf-linux-perf-uapi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "GPL-2.0 WITH Linux-syscall-note"
+license = "GPL-2.0-only WITH Linux-syscall-note"
 repository.workspace = true
 
 [lib]

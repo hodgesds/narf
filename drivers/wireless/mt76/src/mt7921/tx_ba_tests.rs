@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual retained originator protocol/control/data, with native firmware replies.
 #[path = "tx_ba_tid_tests.rs"]
 mod tid_tests;

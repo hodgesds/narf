@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! The module build's PCI binding (`brcmfmac.ko`): the built-in `pcie.rs`
 //! probe and `native_runtime.rs` provisioning, step for step, over the KABI
 //! instead of `narf-bus` / `narf-interrupts` / `narf-io`.

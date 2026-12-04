@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright 2007 Rafael J. Wysocki <rjw@sisk.pl>
+// Copyright 2005 Andi Kleen <ak@suse.de>
+// Copyright 2004 Pavel Machek <pavel@suse.cz>
+// Linux sources for portions of this file:
+// - arch/x86/power/hibernate_asm_64.S (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! x86_64 hibernation restore (S4): Linux's `restore_image` and
 //! `core_restore_code` (`arch/x86/power/hibernate_asm_64.S`).
 //!

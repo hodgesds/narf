@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Sc TLC/FIFO intersection; reports supply no transmit authority.
 //! Linux mld/tlc.c::iwl_mld_handle_tlc_notif and
 //! iwl_mld_get_amsdu_size_of_tid; fw/api/{rs,txq}.h.

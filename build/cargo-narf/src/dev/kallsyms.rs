@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel symbol table (`/proc/kallsyms`) generation.
 //!
 //! Linux builds its table with a multi-pass link (`scripts/link-vmlinux.sh`):

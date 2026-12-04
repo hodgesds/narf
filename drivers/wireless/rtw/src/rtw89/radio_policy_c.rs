@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Signed measured full RTL8852C radio program records, the C counterpart of
 //! `radio_policy` (B `N52B` v2 + `N52C`), with their own magics, names and
 //! identities so no B record or identity ever admits C (or vice versa).

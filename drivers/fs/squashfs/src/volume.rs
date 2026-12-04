@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! SquashFS volume I/O, metadata streams, inode decoding and data reads.
 //!
 //! Linux reference call chains:

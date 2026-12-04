@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! HE station TWT policy (B12): the MAC_CONFIG client `data_policy` TWT
 //! bits (fw/api/mac.h `iwl_mac_data_policy`), as mvm/mac-ctxt.c
 //! `iwl_mvm_mac_ctxt_cmd_sta_get_twt_policy` (mvm/mld-mac.c, HE only) and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GICv3 ITS (Interrupt Translation Service) bring-up and MSI mapping.
 //!
 //! On aarch64 with GICv3+ITS the MSI delivery path is:

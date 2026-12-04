@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Negotiated firmware WMM (`wme_ac_sta`) and all-priority SDPCM data.
 //! Expected maps are worked by hand from Linux brcmfmac
 //! `brcmf_wifi_prioritize_acparams`/`brcmf_map_prio_to_prec`.

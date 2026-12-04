@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Conservative metadata admission for the exact native SDIO AP profile.
 //! Native START/SCB/key/port receipts remain independently mandatory.
 use super::{

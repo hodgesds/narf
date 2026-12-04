@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The station owner's SAE PMKSA cache: what wpa_supplicant's `pmksa_cache`
 //! holds for SAE when the driver runs SAE itself (a full-offload driver
 //! caches it in firmware). After a full SAE exchange the PMK and PMKID are

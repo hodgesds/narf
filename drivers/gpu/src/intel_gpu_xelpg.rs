@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPG display PHY layer — Meteor Lake (MTL).
 //!
 //! The Xe-LPG display engine replaces Gen12's combo-PHY + DPLL

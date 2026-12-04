@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Task-owned character/syscall counters (`task_struct::ioac`).
 //!
 //! Updates never acquire a lock or mask interrupts. Atomics permit remote

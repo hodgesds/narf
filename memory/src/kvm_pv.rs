@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! KVM paravirtual guest features: `PV_SEND_IPI` and `PV_TLB_FLUSH`.
 //!
 //! Under KVM every x2APIC ICR write is a vmexit, so a fixed-IPI broadcast to

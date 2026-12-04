@@ -1,0 +1,151 @@
+version = 1
+
+# Project terms for files without an embedded notice. Later entries cover
+# fixtures and other material with separate provenance.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "NARF contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+SPDX-FileComment = "Linux kernel credits are recorded in LICENSES.md."
+
+[[annotations]]
+path = "packaging/LIMINE-LICENSE"
+SPDX-FileCopyrightText = "2019-2026 Mintsuki and contributors"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+# Converted from the two public certificates in Linux net/wireless/certs.
+# The identities, original revision, and fingerprints are in firmware/regdb/README.md.
+[[annotations]]
+path = "firmware/regdb/trusted-certs.pem"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "GPL-2.0-only"
+SPDX-FileComment = "Linux net/wireless/certs/sforshee.hex and net/wireless/certs/wens.hex"
+
+[[annotations]]
+path = ["firmware/regdb/regulatory.db", "firmware/regdb/regulatory.db.p7s"]
+SPDX-FileCopyrightText = [
+    "2008 Luis R. Rodriguez <mcgrof@gmail.com>",
+    "2008 Johannes Berg <johannes@sipsolutions.net>",
+    "2008 Michael Green <Michael.Green@Atheros.com>",
+]
+SPDX-License-Identifier = "ISC"
+SPDX-FileComment = "Unmodified wireless-regdb 2026.09.03 files. See firmware/regdb/LICENSE."
+
+[[annotations]]
+path = "drivers/gpu/fixtures/jpeg5/jpeg_bitstream.bin"
+SPDX-FileCopyrightText = ["2017 Advanced Micro Devices, Inc.", "2023 Advanced Micro Devices, Inc."]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "IGT GPU Tools 2.4. See drivers/gpu/fixtures/jpeg5/LICENSE and manifest.json."
+
+[[annotations]]
+path = "drivers/gpu/fixtures/vcn5/*.bin"
+SPDX-FileCopyrightText = ["2017 Advanced Micro Devices, Inc.", "2023 Advanced Micro Devices, Inc."]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "IGT GPU Tools 2.4. See drivers/gpu/fixtures/vcn5/LICENSE and manifest.json."
+
+[[annotations]]
+path = "drivers/gpu/fixtures/vcn5/encode/frame.bin"
+SPDX-FileCopyrightText = ["2014 Advanced Micro Devices, Inc.", "2023 Advanced Micro Devices, Inc."]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "IGT GPU Tools 2.4. See drivers/gpu/fixtures/vcn5/encode/LICENSE and manifest.json."
+
+[[annotations]]
+path = [
+    "drivers/gpu/fixtures/av1/default_cdf.bin",
+    "drivers/gpu/fixtures/vcn5/av1_encode/cdf.bin",
+    "drivers/gpu/fixtures/vcn5/av1_encode/headers.bin",
+    "drivers/gpu/fixtures/vcn5/hevc_encode/headers.bin",
+]
+SPDX-FileCopyrightText = "Advanced Micro Devices, Inc."
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "Mesa VCN material. See drivers/gpu/VCN-NOTICES and the fixture manifests."
+
+[[annotations]]
+path = "drivers/gpu/fixtures/vcn5/hevc_encode/reference.hevc"
+SPDX-FileCopyrightText = ["Advanced Micro Devices, Inc.", "NARF contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later AND MIT"
+SPDX-FileComment = "Original picture and x265-encoded slice with Mesa headers. See the fixture README and drivers/gpu/VCN-NOTICES."
+
+[[annotations]]
+path = ["drivers/gpu/JPEG-NOTICES", "drivers/gpu/VCN-NOTICES"]
+SPDX-FileCopyrightText = ["Advanced Micro Devices, Inc.", "NARF contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later AND MIT"
+
+[[annotations]]
+path = "drivers/gpu/tests/gfx12_render/MESA_LICENSE.txt"
+SPDX-FileCopyrightText = "Mesa contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["drivers/wireless/mt76/src/mt7921/scan_reference.bytes", "drivers/wireless/mt76/src/mt7921/power_order.bytes"]
+SPDX-FileCopyrightText = ["2020 MediaTek Inc.", "NARF contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later AND BSD-3-Clause-Clear"
+SPDX-FileComment = "Linux mt76_connac_mcu output captured by the NARF fixture harness. See scan_reference.json."
+
+[[annotations]]
+path = "drivers/wireless/mt76/src/mt7921/amsdu_reference.bytes"
+SPDX-FileCopyrightText = "NARF contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+SPDX-FileComment = "Generated regression-case packet bytes. Linux oracle source paths and hashes are recorded in amsdu_reference.json."
+
+# The JSON records quote the upstream Makefile header as provenance data.
+[[annotations]]
+path = [
+    "drivers/wireless/ath10k/src/ath10k/wmi_runtime/mlme/provenance.json",
+    "drivers/wireless/ath10k/src/ath10k/wmi_runtime/teardown/provenance.json",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "NARF contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+SPDX-FileComment = "Records Linux ath10k source hashes and conformance vectors."
+
+# Programs built from NARF test sources and statically linked with musl.
+[[annotations]]
+path = [
+    "verification/data/musl-demo/hello_musl_x86_64",
+    "verification/data/musl-demo/mt_echo_server_x86_64",
+]
+SPDX-FileCopyrightText = ["NARF contributors", "Rich Felker and musl contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later AND MIT"
+
+[[annotations]]
+path = "verification/data/musl-demo/simple_shm_x86_64"
+SPDX-FileCopyrightText = [
+    "2011 Benjamin Franzke",
+    "2010 Intel Corporation",
+    "2012 Collabora, Ltd.",
+    "Wayland contributors",
+    "1996-2024 Anthony Green, Red Hat, Inc. and others",
+]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "Weston 9.0.0 simple-shm with Wayland and libffi. See simple_shm.c and REGEN_simple_shm.sh."
+
+[[annotations]]
+path = [
+    "verification/data/musl-demo/mini_compositor_x86_64",
+    "verification/data/musl-demo/wl_*_x86_64",
+]
+SPDX-FileCopyrightText = [
+    "NARF contributors",
+    "Wayland contributors",
+    "1996-2024 Anthony Green, Red Hat, Inc. and others",
+]
+SPDX-License-Identifier = "GPL-2.0-or-later AND MIT"
+SPDX-FileComment = "NARF test programs with Wayland and libffi. See the corresponding regeneration scripts."
+
+[[annotations]]
+path = "verification/data/musl-demo/modetest_x86_64"
+SPDX-FileCopyrightText = ["2008 Tungsten Graphics", "2008 Intel Corporation", "libdrm contributors"]
+SPDX-License-Identifier = "MIT"
+SPDX-FileComment = "libdrm 2.4.134 modetest and libdrm sources. See REGEN_modetest.sh."
+
+[[annotations]]
+path = "verification/data/musl-demo/redis_server_x86_64"
+SPDX-FileCopyrightText = [
+    "2006-2020 Salvatore Sanfilippo and Redis contributors",
+    "1994-2012 Lua.org, PUC-Rio",
+    "Marc Alexander Lehmann (liblzf)",
+]
+SPDX-License-Identifier = "BSD-3-Clause AND BSD-2-Clause AND MIT"
+SPDX-FileComment = "Redis 7.2.5 with bundled libraries. See REGEN_redis.sh and LICENSES.md."

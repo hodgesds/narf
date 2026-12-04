@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Optional chip-specific C21/C22 legacy-rate/WMM qualification. No measured
 //! asset is supplied; the base N21S/N22Cv2 alone never authorizes this path.
 use super::{

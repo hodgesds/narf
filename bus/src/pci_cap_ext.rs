@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI Express extended capability list walker (offset 0x100..0xFFF).
 //!
 //! Spec: PCIe base 5.0 §7.6. The extended cap list is a separate

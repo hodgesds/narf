@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/fb0` — Linux-compatible framebuffer device node.
 //!
 //! Exposes the active NARF scanout as a standard Linux framebuffer:

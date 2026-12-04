@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sparse test images assembled from reviewed Rust literals.
 //!
 //! No binary fixture files or host extraction are involved. These inputs test

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Inode identity for files that are not backed by an on-disk inode.
 //!
 //! On Linux every open file has an inode on some superblock, and

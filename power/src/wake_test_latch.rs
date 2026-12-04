@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Scoped generic-latch isolation. Retained device evidence is deliberately
 //! untouched, allowing tests to model the real pre-park generic clear.
 

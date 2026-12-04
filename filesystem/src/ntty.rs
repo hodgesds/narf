@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The n_tty line discipline — the one cooked/raw input engine shared by
 //! every NARF tty: the system console (`console_tty`) and pseudoterminals
 //! (`devfs_pty`).

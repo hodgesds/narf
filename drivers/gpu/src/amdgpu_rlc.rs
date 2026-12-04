@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RLC (RunList Controller) firmware-header and autoload-table decoding.
 //!
 //! Reference: `drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h`

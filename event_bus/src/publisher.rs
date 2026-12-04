@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `Publisher<T>` — single-owner handle to publish into a topic ring.
 //!
 //! Holding a `Publisher<T>` proves prior authorisation (the cap was

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Boot a real Linux distro userland on the NARF kernel.
  *
  * NARF mounts a real Alpine Linux 3.21 rootfs (ext2 on virtio-blk) at /mnt.

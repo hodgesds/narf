@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B AP host CCMP owner and retained temporal-key history (shared
 //! shape with the mt7921 AP owner). rtw89 keeps `RTW89_ADDR_CAM_SEC_NORMAL`
 //! with no security CAM entry while this owner handles packets, so every

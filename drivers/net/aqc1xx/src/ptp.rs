@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! PTP hardware clock and timestamping — Linux `atlantic/aq_ptp.c`.
 //!
 //! [`AqPtp`] is `struct aq_ptp_s`; it lives in `AqNicInner::aq_ptp`

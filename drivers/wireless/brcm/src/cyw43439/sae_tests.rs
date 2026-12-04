@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! WPA3-Personal SAE firmware offload over the common FullMAC station.
 //! Literals follow Linux brcmfmac `cfg80211.c::brcmf_cfg80211_connect`,
 //! `cyw/core.c::brcmf_cyw_set_sae_pwd`, `wcc/core.c::brcmf_wcc_set_sae_pwd`

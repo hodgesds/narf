@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // inotify smoke. Create an instance, add a watch (and confirm re-adding
 // the same path returns the same wd while a different path gets a new
 // one), then remove the watch and confirm a double-remove fails. Events

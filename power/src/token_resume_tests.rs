@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel smokes for the token resume ceremony (`power/token-
 //! resume`, issue #1001, lane P5): P3's fixture authenticator
 //! driven through the REAL resume path — enrollment through

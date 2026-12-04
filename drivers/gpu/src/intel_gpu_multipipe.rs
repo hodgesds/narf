@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multi-pipe display arbitration — pipe ownership, DBUF
 //! partitioning and per-pipe scanout windows (#1017, tracker
 //! #1093 lane Q11).

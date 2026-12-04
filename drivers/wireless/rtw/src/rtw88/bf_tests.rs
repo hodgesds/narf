@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! SU and MU beamformee programs against a byte-addressed register model.
 //! Expected values are authored from Linux `bf.c` / `rtw8822c.c`.
 use super::super::firmware_transport::{Error, Io};

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Station power save: device power (`POWER_TABLE_CMD`), per-MAC power
 //! (`MAC_PM_POWER_TABLE`), beacon filtering / beacon abort
 //! (`REPLY_BEACON_FILTERING_CMD`) and client U-APSD.

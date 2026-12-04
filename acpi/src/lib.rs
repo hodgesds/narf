@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimal ACPI table walker.
 //!
 //! Today's scope: locate the RSDP (passed by the bootloader via

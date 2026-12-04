@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Native BCDC occupied40MHz admission. A fixture reply is not a claim that
 //! actual CYW43439 firmware/radio supports40MHz;20-only replies retain HT20.
 use super::*;

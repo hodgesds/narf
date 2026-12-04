@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Gen2 WPA3-SAE/PMF conversations with an independently authored AP and
 //! firmware model: SAE (hunting-and-pecking and H2E) from the AP's own
 //! `SaeSession`, a SHA-256-KDF/AES-CMAC authenticator delivering GTK and

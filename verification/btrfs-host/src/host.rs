@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The host stand-ins a kernel crate graph needs to run in a std process.
 //!
 //! None of this is a shim inside a kernel crate: it is what the harness

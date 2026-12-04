@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux wireless-regdb v20 (`net/wireless/reg.c` fwdb_*).
 //! Authentication belongs to the firmware build: these parsers never confer it.
 use super::{RegFlags, RegRule, RegulatoryDomain, WmmRule};

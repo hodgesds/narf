@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native CNM token/grant ownership (next role-owner batch).
 //! The owner records firmware observations only. Actual PCI, RF policy,
 //! current interface/request and native packet retirement remain separate.

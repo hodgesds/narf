@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual coherent descriptors and independent TXS/DMA/TX_FREE receipts.
 use super::*;
 fn report(wcid: u8, tid: u8, pid: u8, ack: bool) -> Vec<u8> {

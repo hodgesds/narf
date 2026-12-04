@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The native Navi48 displays as DRM KMS state on the amdgpu card: CRTC k is
 //! display k, id 1 + 3k, whose stream runs on the head pipe DC acquires for
 //! it (amdgpu_dm's acrtc gets its OTG from the stream's OTG master pipe,

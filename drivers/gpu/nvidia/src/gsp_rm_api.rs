@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP-RM object model over RPC — the post-`INIT_DONE` foundation.
 //!
 //! Once the GSP firmware is up, the host drives the GPU by allocating

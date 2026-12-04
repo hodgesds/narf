@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SOL_IP` socket options — split out of the parent `sockopt` module with no
 //! behaviour change. Dispatch, shared helpers, and option-name constants stay
 //! in `sockopt.rs`; this file holds just the IP_* set/get methods.

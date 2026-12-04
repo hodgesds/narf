@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 hot-plug sense and live legacy DP link status.
 //! Linux: the HPD GPIO opened in interrupt mode (hw_gpio.c clears the pad
 //! MASK so the HPD block owns the pin) and dcn10_link_encoder_enable_hpd;

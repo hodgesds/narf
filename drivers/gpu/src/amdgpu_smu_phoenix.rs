@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix SMU 13.0.4 graphics mailbox: the `smu_v13_0_4_ppsmc.h` messages a
 //! GFX bring-up needs, sent over the `C2PMSG_66` (argument) / `82` (message)
 //! / `90` (response) MMIO mailbox through the shared `amdgpu_smu`

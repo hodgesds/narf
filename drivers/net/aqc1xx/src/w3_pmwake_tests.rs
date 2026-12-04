@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Wave-3 lane pmwake fixtures (`drivers/net/aqc113`): the descriptor
 //! rings allocated against the PCI function's DMA device
 //! (`dma_alloc_coherent(aq_nic_get_dev(aq_nic), ..)` in `aq_ring_alloc` /

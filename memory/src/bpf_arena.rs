@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf_arena` — the BPF program heap.
 //!
 //! Spec: `bpf/specification/spec.md` §3.3, §4.1, §5; design rationale in the

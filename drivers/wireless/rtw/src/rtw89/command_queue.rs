@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Retained CH12 DMA ownership with Linux's eight-command multi-tag delay.
 use super::mac::ChipId;
 use alloc::{collections::VecDeque, vec::Vec};

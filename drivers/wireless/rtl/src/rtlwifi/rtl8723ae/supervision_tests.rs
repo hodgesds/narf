@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! One coherent native firmware/RF/physical-EFUSE trajectory. No extracted
 //! source tests, fake stop receipt, global regulatory mutation or RF hardware.
 use super::super::super::{

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 audio on a running TMDS, FRL or DP stream: the display half
 //! only (the HD-Audio controller and codec stream the samples).
 //!

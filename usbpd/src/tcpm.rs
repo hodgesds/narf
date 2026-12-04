@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Type-C Port Manager — sink-role state machine.
 //!
 //! USB-PD 3.1 §8.3.3.3 prescribes the sink Policy Engine state

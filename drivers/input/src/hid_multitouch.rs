@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HID Multi-Touch class driver — clean-room.
 //!
 //! This is the transport-neutral multi-touch class driver. The

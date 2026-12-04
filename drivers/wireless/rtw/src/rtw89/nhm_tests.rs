@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Fixture tests for RTL8852A NHM noise monitoring. Expected values are
 //! Linux literals (`rtw8852a.c` / `reg.h` / `phy.c` @ 05441d6), written
 //! out in the test, never read from the module under test — except

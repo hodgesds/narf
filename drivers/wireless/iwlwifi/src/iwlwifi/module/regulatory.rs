@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The kernel's regulatory domain, for the module build.
 //!
 //! Built in, the station's RF policy (`mld_policy`, `reg_source`) reads

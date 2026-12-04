@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The transport's firmware error-log dump (fw_dump.rs): the error-table
 //! addresses of the running image, and `iwl_fwrt_dump_error_logs` on a
 //! firmware error, read from device SRAM and peripheral registers under

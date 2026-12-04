@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel PCIe Bluetooth controller — dual-build (built-in or loadable `.ko`).
 //!
 //! The driver body lives in [`btintel_pcie`] and compiles only for the

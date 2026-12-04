@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Exercise the dbus-run-session fd handoff shape:
 //
 //   close_range(3, UINT_MAX, CLOSE_RANGE_CLOEXEC)

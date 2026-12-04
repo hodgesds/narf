@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Actual register-mailbox PHY capability receipt on the retained Native.
 use super::*;
 use crate::rtw89::{firmware_phycap::Receipt, power, scheduler_mailbox};

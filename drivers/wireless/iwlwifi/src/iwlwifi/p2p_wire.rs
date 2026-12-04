@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! P2P grant wire contracts from Linux7.3-rc7 fw/api/time-event.h.
 //! ABI selection is metadata only. The native owner must separately retain
 //! the actual admitted device/source, MAC/link/STA allocation, current PHY,

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B radio calibration inputs from one completed native factory owner.
 //!
 //! Mirrors Linux 7.3-rc4 rtw8851b.c `rtw8851b_efuse_parsing_tssi`,

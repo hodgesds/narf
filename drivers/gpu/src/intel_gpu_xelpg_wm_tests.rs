@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 `wm_level_disabled` (`skl_wm_check_vblank`) and the Pipe-A
 //! Wa_14015648006 provider. Expected values are worked by hand from Linux
 //! b90c984d skl_watermark.c / skl_prefill.c, independently of this

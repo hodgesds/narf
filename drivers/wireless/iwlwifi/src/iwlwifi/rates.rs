@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Negotiated legacy rates and firmware TLC v6 rate adaptation.
 use super::boot_context::{put16, put32};
 use alloc::vec::Vec;

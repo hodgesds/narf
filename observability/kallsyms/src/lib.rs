@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Compact kernel symbol table — the bytes `cargo narf` writes into the image's
 //! `.kallsyms` reservation after linking, and the allocation-free decoder the
 //! kernel reads them back with for `/proc/kallsyms`.

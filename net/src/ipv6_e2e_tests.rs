@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end IPv6 smokes: NDP + SLAAC + RA + DAD integration.
 //!
 //! Walks the orchestration path that the 21 unit smokes in `ipv6/` test

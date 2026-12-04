@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Taking DCN3.0 over from the GOP: the part of Linux `dcn30_init_hw` that
 //! runs before the first native modeset and retires whatever the firmware
 //! left lit, in Linux's order.

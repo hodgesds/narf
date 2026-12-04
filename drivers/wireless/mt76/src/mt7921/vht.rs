@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Bounded5-GHz CONNAC2 VHT RX/TX1/2 profile and native records.
 //! Linux mt7921_init_work/mt76_init_sband register <=80-MHz VHT, with
 //! contiguous160 only for actual MT7922. NIC TLVs must still report

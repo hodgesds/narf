@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2008 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/atom.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/atom.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! ATOMBIOS bytecode VM.
 //!
 //! Companion to `amdgpu_atombios.rs`: that module locates a command

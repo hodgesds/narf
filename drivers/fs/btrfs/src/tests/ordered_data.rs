@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Data written outside the transaction (Linux ordered extents): a write
 //! carves its extents, writes the data holding no transaction lock, and only
 //! then stages the file-extent items — so other operations and commits never

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Per-channel software dwell over retained physical owners. The display
 //! cache owns metadata only; joining always consumes the current RX owner.
 use super::*;

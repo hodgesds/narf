@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Client-free compute partition changes, serviced by the retained GT owner.
 //!
 //! MIT Linux b90c984d xe_gt_ccs_mode.c holds drm.filelist_mutex from its

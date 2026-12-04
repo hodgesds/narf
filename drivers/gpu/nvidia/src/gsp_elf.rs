@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP-RM firmware extraction — ELF sections + the RISC-V bootloader.
 //!
 //! The acquired `gsp.bin` is an ELF64 whose `.fwimage` section is the

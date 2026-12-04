@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! wpa_supplicant's `-Dnl80211` sequence against a handshake-offloading
 //! driver, end to end: capability probing, mode set, scan, a WPA2-PSK
 //! CONNECT carrying the PMK, and the CONNECT + PORT_AUTHORIZED events the

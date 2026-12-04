@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Task priority + scheduling class.
 //!
 //! Spec: `scheduler/specification/spec.md` §3.3 + §3.4.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `FixtureTpm` — a spec-shaped TPM 2.0 command core for test
 //! fixtures (#1002), in the spirit of the #946 keystone model:
 //! it answers through the production [`TpmTransport`] seam with

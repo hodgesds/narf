@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* KMS page-flip presentation on NARF — the architecturally-correct present.
  *
  * The earlier compositors (wl_2proc/wl_multi/wl_xdg) presented by mmapping

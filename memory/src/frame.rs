@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Physical frames + per-NUMA-node frame allocator.
 //!
 //! Wave-2 subset of `memory/` spec §3 with Wave-3 NUMA awareness:

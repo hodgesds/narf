@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned USB4 DisplayPort paths. Configuration writes are recorded for reverse
 //! rollback; no enabled firmware path is overwritten. Reference: Linux path.c,
 //! tunnel.c, switch.c and usb4.c in /usr/src/linux/drivers/thunderbolt.

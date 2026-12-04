@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Root tree: locating subvolume tree roots.
 //!
 //! The root tree (superblock `root`) maps a tree's objectid to a `ROOT_ITEM`

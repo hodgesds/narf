@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! 6 GHz link-grade RSSI adjustment (B27): Linux mld/link.c
 //! `iwl_mld_get_link_grade` adds `iwl_mld_get_dup_beacon_rssi_adjust`,
 //! else `iwl_mld_get_psd_eirp_rssi_adjust`, else 4 dB to a nonzero 6 GHz

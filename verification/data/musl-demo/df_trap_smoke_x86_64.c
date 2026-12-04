@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Regression for x86 trap entry inheriting userspace's direction flag.
 //
 // SYSCALL clears DF through IA32_FMASK, but an interrupt gate does not. A

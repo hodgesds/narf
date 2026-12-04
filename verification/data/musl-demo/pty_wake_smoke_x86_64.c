@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A write to one side of a pty must wake a reader parked on the other side.
 //
 // fish writes its terminal queries to the pty slave and waits for konsole's

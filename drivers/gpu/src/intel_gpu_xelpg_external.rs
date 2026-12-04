@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPDP/Xe2_LPD/Xe3_LPD owned external DP SST route (Meteor/Arrow,
 //! Lunar, Panther and Wildcat Lake USB-C).
 //!

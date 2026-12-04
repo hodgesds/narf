@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! spd5118 smokes: register codecs, probe against an SPD5118 hub
 //! model, and the published sysfs attributes (shows, stores, errnos).
 

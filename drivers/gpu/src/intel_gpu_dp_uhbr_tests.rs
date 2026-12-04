@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for the 128b/132b link layer against scripted DP 2.0
 //! sinks. Every expected sequence and number is derived from Linux 7.4
 //! (`intel_dp_link_training.c`, `drm_dp_helper.c`, `intel_dp.c`,

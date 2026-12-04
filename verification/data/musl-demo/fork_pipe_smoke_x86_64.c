@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // End-to-end fork(2) + blocking pipe-read regressions.
 //
 // These cases deliberately make the parent enter read(2) while the pipe is

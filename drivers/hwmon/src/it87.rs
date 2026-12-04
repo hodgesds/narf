@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ITE IT87xx Super-I/O Hardware Monitor driver.
 //!
 //! Ref: Linux `drivers/hwmon/it87.c`.

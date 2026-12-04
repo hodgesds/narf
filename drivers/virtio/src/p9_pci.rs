@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! virtio-9p (transitional / legacy) PCI driver — clean room.
 //!
 //! VirtIO 1.2 §5.9 ("9P transport") describes the device-specific

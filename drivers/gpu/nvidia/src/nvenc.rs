@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NVENC — video encoder engine. Same Falcon shape as NVDEC.
 //!
 //! ## Reference

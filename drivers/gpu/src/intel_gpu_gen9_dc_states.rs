@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-9 (Skylake / Kaby Lake / Coffee Lake / Whiskey
 //! Lake / Comet Lake) DC states: the DC-state mask, the
 //! allowed mask and the target, plus the small state machine

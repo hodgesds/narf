@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Basic-block boundaries and per-block instruction counts.
 //!
 //! Shared by every backend on purpose. The fuel bound is a *cross-backend*

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<search.h>` + `<utmp.h>` + `<crypt.h>` — three small headers
 //! grouped into one module because none of them carry enough surface
 //! to merit their own file.

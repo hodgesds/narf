@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `_CRS` bus-speed composition + DesignWare SCL timing derivation,
 //! shared by the two DW-core drivers in this crate (AMD FCH
 //! `amd_fch` and Intel LPSS `lpss`) — issue #772.

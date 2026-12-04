@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Independent native device side of the documented Xe-HPG CCS transfer.
 //! Decodes instructions fetched through real production PPGTT pages; metadata
 //! lives in a model-only VRAM sideband so a CPU data clear cannot pass this test.

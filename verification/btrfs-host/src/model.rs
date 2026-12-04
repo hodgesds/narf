@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The expected state of one subvolume: inodes (so hard links alias) and
 //! directory entries. Cheap to clone — file contents are shared `Arc`s — so a
 //! copy can be kept for every commit the crash pass may land on.

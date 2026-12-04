@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Software [`IommuHw`] model for tests (io, bus and driver crates).
 //!
 //! It walks the real NARF page tables the way a unit would, but has no

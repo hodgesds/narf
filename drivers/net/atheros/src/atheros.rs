@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Atheros AR81xx (atl1c) Gigabit Ethernet driver.
 //!
 //! Covers the Attansic / Atheros L1c / L2c family that ships on a

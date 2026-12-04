@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interrupt-IN polling for USB class drivers.
 //!
 //! Interrupt endpoints (HID boot keyboard reports, rtl8xxxu's 56-byte

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel RTM_ALWAYS_ABORT — TSX kill-switch.
 //!
 //! Spec: `arch/specification/cpu-mem-encrypt-virt.md` §2.

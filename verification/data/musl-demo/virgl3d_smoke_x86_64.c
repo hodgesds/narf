@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // virgl3d_smoke: prove REAL 3D rendering through the whole stack —
 // /dev/dri/renderD128 → NARF VIRTGPU ioctls → virtio-gpu-gl controlq →
 // host virglrenderer → host GPU — with a pixel readback check.

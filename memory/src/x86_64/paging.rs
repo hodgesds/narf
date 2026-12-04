@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 page-table types and helpers (Stage 1 subset).
 //!
 //! Spec: `memory/specification/spec.md` §3 + §5. Stage-1 lands the

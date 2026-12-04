@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Authored NVM/firmware/AP HE facts traverse the real Sc Device, native
 //! TFH/RFH, key receipts, CCMP replay owner, IPC and kernel DHCP stack.
 use super::*;

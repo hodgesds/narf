@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel KMS transactions: copy requests once, wait without IRQ-safe locks,
 //! and publish software state/signalling only after witnessed display latch.
 //! Fixed-mode primary presentation; Linux drm_atomic_uapi.c/drm_crtc.c and

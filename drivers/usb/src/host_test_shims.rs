@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host-only definitions for the kernel-provided symbols the USB lib-test
 //! binary links against (#1579, #2139).
 //!

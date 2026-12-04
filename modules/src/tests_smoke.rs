@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module-loader smoke tests.
 //!
 //! These run under `cargo narf test test`'s in-tree QEMU smoke suite.

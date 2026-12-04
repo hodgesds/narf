@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Native source-program tests, using a register/H2C boundary rather than C
 //! compilation or source extraction. No hardware acceptance follows.
 use super::super::{btc::*, tests::FakeHal};

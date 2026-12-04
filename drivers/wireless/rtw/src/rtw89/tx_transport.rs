@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Bounded AX native TX ownership and PCI descriptor preparation.
 //!
 //! Linux `rtw89/pci.c::{rtw89_pci_txwd_submit,rtw89_pci_release_txwd_skb,

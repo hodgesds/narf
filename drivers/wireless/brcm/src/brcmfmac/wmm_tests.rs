@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Negotiated firmware WMM and per-FIFO msgbuf station flows.
 //! Linux brcmfmac `flowring.c` keeps one station flow per
 //! `brcmf_flowring_prio2fifo` FIFO, creates it with the first frame's

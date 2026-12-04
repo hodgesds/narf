@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD CCP (Crypto Co-Processor) driver crate.
 //!
 //! Exports the `amd_ccp` module which implements the CCP v5 queue engine,

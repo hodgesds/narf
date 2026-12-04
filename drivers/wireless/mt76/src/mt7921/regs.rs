@@ -1,8 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2023 MediaTek Inc.
+// Copyright (C) 2020 MediaTek Inc.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/mediatek/mt76/mt792x_regs.h
+// - drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+// - drivers/net/wireless/mediatek/mt76/mt792x.h
+// - drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
+// - drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! MediaTek MT7921 / MT7922 / MT7961 (CONNAC 2.0) register map.
 //!
-//! Adapted from Linux's `drivers/net/wireless/mediatek/mt76/` tree
-//! (GPL-2.0). NARF has been GPL-2.0-or-later since 2026-05-20 so
-//! direct adaptation is in-policy.
+//! Adapted from Linux's `drivers/net/wireless/mediatek/mt76/` tree.
+//! The upstream MediaTek sources are licensed under BSD-3-Clause-Clear.
 //!
 //! Specifically:
 //!

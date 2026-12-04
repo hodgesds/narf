@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! The P2P GO netdev (`NL80211_IFTYPE_P2P_GO`, iftype 9) of the ath10k
 //! radio.
 //!

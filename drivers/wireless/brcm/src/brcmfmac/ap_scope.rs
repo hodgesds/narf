@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Fixed original AP/peer/DATA copy generations. Dynamic socket/provider
 //! work is completed by the frontend before this callback-free final fence.
 use super::{ap_native::Scope, ap_source::Source, runtime::Error};

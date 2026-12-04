@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CTAPHID transport framing (FIDO2 CTAP2 specification, CTAPHID
 //! section) over a 64-byte HID report pipe.
 //!

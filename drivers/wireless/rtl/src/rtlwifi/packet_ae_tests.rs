@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE native packet/station owner over a register-file and DMA model.
 //! Written; not yet executed (no QEMU in this lane).
 #[path = "rtl8821ae/coex_native_tests.rs"]

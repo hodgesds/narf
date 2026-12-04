@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Recoverable-trap probe state.
 //!
 //! Linux-style exception-table pattern: arm a probe with a recovery

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 TX descriptor (TXWD_BODY) and RX descriptor (AX_RXD) encoders
 //! + H2C command header — Stage-3.
 //!

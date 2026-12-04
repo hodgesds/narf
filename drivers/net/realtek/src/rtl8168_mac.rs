@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
+// Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
+// Copyright (c) a lot of people too. Please respect their work.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8168/8111 revision-specific MAC initialization.
 //!
 //! Reference: /usr/src/linux (Linux 7.3-rc4),

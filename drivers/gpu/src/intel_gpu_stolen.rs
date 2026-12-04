@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 data stolen memory (DSM): discovery, reserved-range
 //! exclusion, a read-only exclusivity proof against the page allocator,
 //! and bounded first-fit placement of display-owned ranges (the FBC

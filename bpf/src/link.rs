@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BPF links — an *owning* handle for an attach.
 //!
 //! `attach::attach_probe` and `attach_xdp::attach` install a program and then

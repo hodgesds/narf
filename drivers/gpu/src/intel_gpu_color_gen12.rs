@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MIT Linux b90c984d intel_color.c: icl_gamma_mode, glk_load_degamma_lut,
 //! icl_program_gamma_{superfine,multi}_segment, icl_read_lut_multi_segment.
 //! Display12 fine/coarse data cannot be reliably read back. Its complete

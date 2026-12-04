@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Migration of `NO_CPU_ACCESS` buffers between VRAM past the BAR and private
 //! system backing (`amdgpu_gem::VramTransfer`), as the RX 6000 path does:
 //! SDMA0 copies each chunk through a CPU-visible stage. Copies share the

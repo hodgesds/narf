@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-task TLS staging — initial-exec model on x86_64 SysV-AMD64.
 //!
 //! When a binary carries a `PT_TLS` segment we have to set up a

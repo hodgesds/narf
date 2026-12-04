@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The soak integrity worker's sequence at the btrfs layer: two handles of
 //! one file, overlapping writes through either.
 

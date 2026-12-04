@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Concrete P2P-client group netdev metadata lifecycle: legacy NEW/DEL of
 //! iftype 8 on the actual registered parent, its own Ethernet entry and
 //! vif slot, role admission and worker-ordered native retirement.

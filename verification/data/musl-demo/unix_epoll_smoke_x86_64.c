@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* AF_UNIX blocking serve smoke — regression for a blocking recv on a unix
  * socket returning a spurious EOF instead of waiting for data.
  *

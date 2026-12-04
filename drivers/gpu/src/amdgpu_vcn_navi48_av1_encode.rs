@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained kernel-VMID0 AV1 encode + independent decode roundtrip; models do not run codecs.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

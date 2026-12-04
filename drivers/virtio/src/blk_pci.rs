@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! virtio-blk over modern virtio-PCI transport.
 //!
 //! The driver shape mirrors `blk.rs` (virtio-mmio); the only

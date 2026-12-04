@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 probe regressions. No physical card or firmware writes required.
 use crate::{
     amdgpu::{self, AmdGpu, Family, AMD_VENDOR, NAVI48},

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 SMU14 cold boot: version handshake, firmware-owned board table and
 //! bounded GFX DPM/protection policy. Linux smu_v14_0{,_2_ppt}.c,
 //! smu14_driver_if_v14_0.h and smu_v14_0_2_pptable.h define this wire format.

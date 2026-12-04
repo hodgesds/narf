@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! Realtek RTL8127 / RTL8127A 10 Gigabit Ethernet driver — Stage-1
 //! cut, extended with the Linux compared feature set: probe +
 //! reset + TX/RX rings + one MSI-X vector, plus TX checksum

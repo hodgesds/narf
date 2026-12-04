@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Original-authority firmware-SME AP frontend. Dynamic endpoint checks and
 //! prepared events execute outside State; only retained fixed proofs reach
 //! the actual native owner and final copied publication.

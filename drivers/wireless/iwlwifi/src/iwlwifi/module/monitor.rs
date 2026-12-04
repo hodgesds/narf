@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Monitor mode in the module build, for both radios: the netdev side of
 //! the built-in `monitor_device.rs` (Gen3) and `mvm_monitor_device.rs`
 //! (Gen2) over the `WIFI` host's `SET_IFTYPE` / `SET_MONITOR_CHANNEL`

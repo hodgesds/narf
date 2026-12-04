@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Type-C connector global registry.
 //!
 //! Separate from `class::REGISTRY` (which stores `Arc<dyn ExtconDevice>`)

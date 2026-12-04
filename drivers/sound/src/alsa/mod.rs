@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux 64-bit ALSA UAPI. Wire layouts follow include/uapi/sound/asound.h
 //! (validated against /usr/src/linux, Linux 7.3-rc4); x86_64 and aarch64
 //! share these sizes and offsets.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Separately qualified 5GHz VHT80 record (`N2xV`) and its 80MHz program.
 //!
 //! Record format, factory/regulatory admission, the Linux

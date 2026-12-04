@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Atomic validation and native firmware-owned AP template replacement.
 use super::{ap::Session, ap_wire, Error, Hif, HostMemory, HttMemory, Radio};
 use crate::ath10k::platform::ap_control::ApEmissionAuthority;

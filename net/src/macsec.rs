@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IEEE 802.1AE MACsec: Linux `drivers/net/macsec.c` and the offload
 //! contract of `include/net/macsec.h` (`struct macsec_ops`,
 //! `struct macsec_context`, the SecY / SC / SA objects and statistics).

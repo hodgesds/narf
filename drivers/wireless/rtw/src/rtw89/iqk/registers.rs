@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Original Linux RTL8852B IQK SHA256 6521eb327d2a867125e53f81f5a9737cc90fddef608e0246d6fca3807510b8b3
 pub(super) const B_ANAPAR_15: u32 = 0xffff0000;
 pub(super) const B_ANAPAR_PW15: u32 = 0xff000000;

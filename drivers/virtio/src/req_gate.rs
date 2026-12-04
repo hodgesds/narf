@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-device request gate: mutual exclusion for a device's shared
 //! request scratch WITHOUT masking interrupts while waiting.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained media client publication and reset phases under the platform owner.
 use super::*;
 use crate::{amdgpu_navi48_dispatch as dispatch, amdgpu_vcn_navi48 as vcn};

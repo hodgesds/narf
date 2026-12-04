@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native Xe ioctl -> actual GuC/CT/private PPGTT conversations. No fence is
 // completed by the fixture: device stores and retirement/reset establish it.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ordered cold-boot firmware bring-up for Navi22. The caller supplies an
 //! exclusive pool and trained VRAM or an explicit training inventory. The
 //! only reset is the explicitly prepared reset-on-init of a posted card (Linux

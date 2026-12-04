@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-domain IOVA allocator.
 //!
 //! A simplified Linux `drivers/iommu/iova.c` (`struct iova_domain`):

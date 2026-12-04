@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Hardware security CAM for the RTL8822CE WoW window, Linux 7.3-rc4
 //! `rtw88/sec.c` (`rtw_sec_write_cam`, `rtw_sec_clear_cam`,
 //! `rtw_sec_enable_sec_engine`) and `mac80211.c::rtw_ops_set_key`.

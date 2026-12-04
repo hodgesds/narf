@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Where each live user address space was created, and who still holds it.
 //!
 //! A soak can end with thousands of user page-table roots that no scheduled

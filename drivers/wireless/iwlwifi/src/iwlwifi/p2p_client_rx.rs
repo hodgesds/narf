@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Receive-only CLIENT registrations retain their own source metadata; each
 //! actual RFH copy adds its original associated physical/native proof.
 use alloc::{sync::Arc, vec::Vec};

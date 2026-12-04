@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared legacy interrupt lines: Linux `request_irq(irq, handler,
 //! IRQF_SHARED, ..)` on a level PCI INTx line (`kernel/irq/manage.c`
 //! `__setup_irq`'s shared path, delivered by `handle_fasteoi_irq` without

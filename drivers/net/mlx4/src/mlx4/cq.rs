@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Completion Queue (CQ) context + CQE decoder + doorbell encoders.
 //!
 //! The CQ carries both send and receive completions for the Ethernet

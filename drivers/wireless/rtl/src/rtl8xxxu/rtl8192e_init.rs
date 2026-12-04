@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8192EU identity, EFUSE, power sequence, gen2 firmware start and H2C
 //! mailbox through the retained EP0 owner.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LSI MPT Fusion SAS 3.0 (mpt3sas) driver — NOT YET IMPLEMENTED.
 //!
 //! Interim state (issue #935): no MPT3SAS HBA support exists in this

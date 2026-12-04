@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 #![cfg(target_arch = "x86_64")]
 //! Wave-3 "ctl2" fixtures: the Atlantic ethtool surface through the codec
 //! with Linux 7.4's core (`net/ethtool/ioctl.c`) and `aq_ethtool.c`.

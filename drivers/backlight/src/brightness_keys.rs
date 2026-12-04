@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Brightness key handling — ACPI Notify 0x86/0x87 dispatch.
 //!
 //! Firmware delivers brightness-key presses as ACPI Notify events on

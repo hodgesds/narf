@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared INTx descriptors (group `interrupts/shared_intx`): `__setup_irq`'s
 //! IRQF_SHARED flags check, the shared handler chain with `note_interrupt`
 //! accounting, and descriptor lifetime. Sources above any IOAPIC GSI / GIC

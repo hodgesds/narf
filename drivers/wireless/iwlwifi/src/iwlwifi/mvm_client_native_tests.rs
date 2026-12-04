@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original API77 CLIENT8 with actual tag10/MAC7/key/port and NoA receipts.
 use super::*;
 use crate::iwlwifi::p2p_client_fixture as p2p;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Receive-only ROC admission. Listening is independent of permission to
 //! emit an active probe/action frame; NO_IR/DFS/indoor rules remain RX-only.
 use crate::mt7921::{

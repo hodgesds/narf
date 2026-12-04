@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* dma-buf implicit sync + sync_file ioctls from ring 3.
  *
  * Linux's DMA_BUF_IOCTL_SYNC(START) waits on the buffer's implicit fences

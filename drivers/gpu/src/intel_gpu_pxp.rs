@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe PXP (Protected Xe Path) on the MTL/Arrow media GT, behind the strict
 //! default-off `narf.intel.pxp=1` beside `narf.intel.media_gt=1` and
 //! `narf.intel.gsc=1`. MIT Linux 7.4-rc4 drivers/gpu/drm/xe:

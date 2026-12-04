@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VMware SVGA II Virtual GPU Driver.
 //!
 //! Provides a basic driver for the VMware SVGA II display adapter

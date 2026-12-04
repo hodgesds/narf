@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Writeback of dirty generic-fallback `MAP_SHARED` pages — the flusher.
 //!
 //! A store through a `MAP_SHARED` file mapping changes a page of the file

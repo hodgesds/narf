@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Standard Linux errno definitions.
 //!
 //! Values match Linux `<asm-generic/errno-base.h>`, `<asm-generic/errno.h>`,

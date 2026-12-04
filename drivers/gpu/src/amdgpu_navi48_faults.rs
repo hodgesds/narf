@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native GC12/MMHUB4.1 fault sources owned by the independent IH service.
 //! The monitor preserves evidence and contains reporting; per-owner delivery
 //! and recovery generations live in amdgpu_navi48_dispatch. There is no VM

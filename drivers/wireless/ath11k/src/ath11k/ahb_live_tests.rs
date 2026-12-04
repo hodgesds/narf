@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Live AHB bring-up smokes: [`LiveAhb`] over RAM fixtures shaped like
 //! `ipq6018.dtsi` (host-reset WCSS) and `sc7280.dtsi` (TrustZone PAS
 //! WPSS). The fixture environment hands out [`FakeRegs`] windows, plays

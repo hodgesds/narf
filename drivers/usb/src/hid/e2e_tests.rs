@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //!
 //! End-to-end smoke tests: USB HID boot-keyboard → evdev ROUTER →
 //! `/dev/input/event<N>`.

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 """Generate rtw88 phy/rtl8822b_tables.rs from Linux rtw8822b_table.c.
 
 Usage: python3 -I gen_rtl8822b_tables.py <linux>/drivers/net/wireless/realtek/rtw88/rtw8822b_table.c rtl8822b_tables.rs
@@ -70,7 +74,10 @@ for name, kind in TABLES:
                 index[sel] = len(uniq); uniq.append(sel)
             profiles[(cut, rfe, kind)] = index[sel]
 with open(out, "w") as f:
-    f.write("// SPDX-License-Identifier: GPL-2.0-or-later\n")
+    # REUSE-IgnoreStart
+    f.write("// SPDX-License-Identifier: GPL-2.0-only\n")
+    f.write("// Copyright(c) 2018-2019 Realtek Corporation\n")
+    # REUSE-IgnoreEnd
     f.write("// Frozen RTL8822B PCIe table selections generated verbatim from Linux\n")
     f.write("// rtw8822b_table.c by phy.c::rtw_parse_tbl_phy_cond/check_positive\n")
     f.write("// (intf PCIe, pkg 15, cut 0 -> 15, rfe_defs 2/3/5). Do not edit by hand.\n")

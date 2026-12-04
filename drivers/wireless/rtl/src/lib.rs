@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy Realtek Wi-Fi family — dual-build (built-in or loadable `.ko`).
 //!
 //! Promoted from the former `drivers/wireless/src/{rtl8xxxu,rtlwifi}/` modules

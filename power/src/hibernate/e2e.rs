@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `narf.hibernate_e2e=`: the guest half of `cargo narf smoke hibernate-e2e`
 //! (S4 lane 9).
 //!

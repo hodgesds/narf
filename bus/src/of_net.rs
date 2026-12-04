@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux `drivers/of/of_net.c` `of_get_mac_address_nvmem` for a
 //! Devicetree node: the node's `mac-address` NVMEM cell
 //! (`of_nvmem_cell_get(np, "mac-address")` + `nvmem_cell_read`), which

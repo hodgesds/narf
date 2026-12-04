@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Periodic dynamic-mechanism watchdog (`dm`, continuation tag `D`).
 //!
 //! Faithful port of Linux rtw88 `main.c::rtw_watch_dog_work` (2s period) and

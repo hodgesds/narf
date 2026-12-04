@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // sysinfo(2) smoke. Call sysinfo() and verify it succeeds and reports
 // a non-zero total RAM. Success token "sysinfo-ok".
 //

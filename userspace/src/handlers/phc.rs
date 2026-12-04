@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux dynamic CLOCKFD dispatch for precision hardware clock descriptors.
 use super::*;
 use crate::errno::wire::{EACCES, EFAULT, EINVAL};

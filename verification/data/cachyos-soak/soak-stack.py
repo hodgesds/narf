@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Kernel stacks of the running soak guest's busy vCPUs, through QMP.
 
   soak-stack.py <run-dir> [words]

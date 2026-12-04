@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Run the Wayland desktop INSIDE the booted Alpine distro on NARF.
  *
  * distro_init proved a real Alpine userland runs on NARF. This goes further:

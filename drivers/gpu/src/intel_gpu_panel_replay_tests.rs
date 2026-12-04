@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Panel Replay fixtures on scripted sinks. Every expected byte and
 //! register value is written out from drm_dp.h, intel_psr_regs.h,
 //! intel_display_regs.h and the cited intel_psr.c / intel_alpm.c

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual raw ATOMIC/PAGE_FLIP/CURSOR2 -> Card/FIFO -> Gen12 source owners.
 // Pinned Linux b90c984d: intel_dpt_common, intel_fb aligned offsets,
 // skl_universal_plane min_alignment/stride/arm, non-Y skl_watermark formula.

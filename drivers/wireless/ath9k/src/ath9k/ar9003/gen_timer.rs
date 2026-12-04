@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Generic TSF timers for the AR9003 generation: the `hw.c` generic-timer
 //! table (`ath_gen_timer_table`, `ath_gen_timer_alloc/start/stop/free`,
 //! `ath_gen_timer_isr`, `ath9k_hw_gen_timer_start_tsf2`) and the

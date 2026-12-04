@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native Navi22 single-stream scanout: the orchestration Linux DC performs
 //! for one 8-bpc RGB stream (HDMI TMDS up to 340 MHz, or DisplayPort SST
 //! 8b/10b) on DCN3.0, in Linux's global order.

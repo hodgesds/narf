@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IA-32 system calls on x86_64 (Linux `CONFIG_IA32_EMULATION`).
 //!
 //! `int 0x80` is the i386 system-call gate for every task, 32-bit or 64-bit

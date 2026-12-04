@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Packet filter — verdict-driven rule lists keyed by chain name,
 //! evaluated at the chain's hook point.
 //!

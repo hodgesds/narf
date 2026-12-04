@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-driver smoke tests for `narf-drivers-storage`. AHCI smokes
 //! migrated from the verification mega-lib so they live next to
 //! the driver code.

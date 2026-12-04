@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2013 - 2021 Intel Corporation.
+// Copyright(c) 2013 - 2018 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/i40e/i40e_type.h (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_txrx.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! i40e checksum and TSO offload.
 //!
 //! Offload on this part is driven entirely from descriptor fields:
@@ -26,7 +34,7 @@
 //! reject a length that is not a whole number of units or does not
 //! fit its field.
 //!
-//! ## References (GPL-2.0-or-later, post 2026-05-20 relicense)
+//! ## Linux references
 //!
 //! - `i40e_type.h` — `i40e_tx_desc_cmd_bits`,
 //!   `i40e_tx_desc_length_fields`, `i40e_tx_context_desc`,

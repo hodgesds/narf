@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Actual wake-vote/RTC words and current cap epochs for the native PM owner.
 //! Synthetic device-side registers are not board power measurements.
 use super::*;

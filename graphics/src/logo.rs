@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NARF boot logo (the sloth).
 //!
 //! The kernel carries no image decoder (deliberate: a PNG decoder in

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Candidate discovery must not bless a legacy bus as a gSPI host.
 use super::host_ports::*;
 use alloc::sync::Arc;

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Monitor frame injection onto the monitor station's TID-8 queue. Linux
 //! mvm/tx.c `iwl_mvm_tx_skb_non_sta` → `iwl_mvm_set_tx_params` (new TX API:
 //! ENCRYPT_DIS without a hardware key, CMD_RATE because no station is

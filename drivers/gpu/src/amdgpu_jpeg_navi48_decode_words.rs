@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Linux kernel credits: see LICENSES.md.
+
 // JPEG5 command sequence adapted from IGT 2.4 amd_jpeg_shared.{c,h}:
 // Copyright 2025 Advanced Micro Devices, Inc. Full notice: ../JPEG-NOTICES.
 //! NARF's guarded arena and fixed JPEG picture IB. Binary fixture notices

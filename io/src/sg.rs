@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Scatter-gather DMA payloads: a list of page frames under one capability
 //! (Linux `struct bio` + `bio_vec` as the device sees them after
 //! `blk_rq_map_sg`).

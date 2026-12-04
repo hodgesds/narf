@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9/Gen11 GT power for the execlists owner: software frequency requests
 //! and RC6, without PM interrupts.
 //!

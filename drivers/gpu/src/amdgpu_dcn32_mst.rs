@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.2 DisplayPort MST over 128b/132b on the HPO: the source half of
 //! an MST link — its VC payload table and per-stream VC rate — as Linux's
 //! `dcn31_hpo_dp_link_enc_update_stream_allocation_table` and

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Protection-keys smoke. Allocate a key, apply it to an anonymous page
 // via pkey_mprotect, confirm an unallocated key is rejected with EINVAL,
 // then free the key and confirm a double-free fails. Keys are tracked but

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Scan features as the Linux op-modes advertise and apply them (B15):
 //! the random probe source (`get_random_mask_addr` in
 //! `iwl_mvm_build_scan_probe` / `iwl_mld_scan_build_probe_req`), the

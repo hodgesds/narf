@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_navi22_power_policy::{
     Feature, SMU_DEEP_SLEEP, SMU_DPM_UCLK, SMU_GFXOFF, SMU_HUB_PG, SMU_MEM_MVDD_SCALING,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Actual RAW/CCMP/HTT/CE station flow with independently authored PFC events.
 use super::*;
 type Radio = radio::Radio<RadioModel>;

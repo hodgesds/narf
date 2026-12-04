@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB 3.1 extended port status and BOS sublink speed attributes.
 //! Mirrors Linux hub_port_wait_reset and get_port_ssp_rate.
 

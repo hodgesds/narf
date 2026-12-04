@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Standard PCI SDHCI ownership and SDIO function-driver dispatch.
 //! Vendor-specific register interfaces and multi-slot quirks are gated.
 

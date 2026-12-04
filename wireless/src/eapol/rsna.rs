@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The RSN supplicant's pairwise side for the AKMs NARF drives (PSK,
 //! PSK-SHA256, SAE): wpa_supplicant `wpa_sm_rx_eapol` →
 //! `wpa_supplicant_process_1_of_4` / `_3_of_4` (hostap

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The production Device/Guard color owner, including console/PM/reset paths.
 use super::*;
 use crate::intel_gpu_color::MODE;

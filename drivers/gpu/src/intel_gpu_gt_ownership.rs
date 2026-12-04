@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Boot-lifetime exclusion between the GuC owner and legacy production glue.
 //!
 //! Neither owner has a detach protocol for its exposed GGTT/engine state.

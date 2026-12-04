@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VCN 4.0 indirect SRAM restore program (`vcn_v4_0.c`), after the static
 //! native fence proof.
 //!

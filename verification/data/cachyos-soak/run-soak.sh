@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # One QEMU soak of the CachyOS root under a desktop-like load.
 #
 #   run-soak.sh <name> [mem-mib] [load-seconds]

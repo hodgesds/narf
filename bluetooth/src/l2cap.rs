@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! L2CAP — Logical Link Control and Adaptation Protocol.
 //!
 //! Spec: Bluetooth Core Specification 5.3 Vol 3 Part A. Public

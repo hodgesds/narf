@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The HDCP sink shims: DP over AUX (`intel_dp_hdcp.c`'s
 //! `intel_dp_hdcp_shim`) and HDMI over DDC (`intel_hdmi.c`'s
 //! `intel_hdmi_hdcp_shim`).

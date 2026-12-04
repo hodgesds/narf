@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12/SDMA7/VCN5/DCN4 signed firmware container layouts, as defined by
 //! Linux amdgpu_ucode.{h,c}, amdgpu_rlc.c and psp_gfx_if.h.
 //! Structural validation only; the PSP authenticates payloads.

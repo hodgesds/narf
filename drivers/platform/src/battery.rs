@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Control Method Battery driver — clean-room.
 //!
 //! Spec: ACPI 6.5 §10.2 Control Method Batteries.

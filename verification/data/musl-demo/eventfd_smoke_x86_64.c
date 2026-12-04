@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // eventfd(2) smoke. Exercises the eventfd2 syscall end-to-end via a
 // real musl binary: create a counter eventfd, write a value, read it
 // back, and verify the counter semantics. It then repeats the Qt/glib

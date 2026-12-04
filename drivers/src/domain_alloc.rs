@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Driver-side helper for claiming MMIO into a domain-private VA.
 //!
 //! Each registered driver belongs to one of NARF's 16 domains

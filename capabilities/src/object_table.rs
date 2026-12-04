@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stable indexed object metadata. Published directories/leaves are never
 //! moved or reclaimed. Readers perform three pointer loads and one epoch
 //! load, without a lock.

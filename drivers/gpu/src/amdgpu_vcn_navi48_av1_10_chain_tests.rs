@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Additive integration coverage for the separately retained encoder chain.
 use super::*;
 

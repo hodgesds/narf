@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD GFX11 CP firmware load (PFP / ME / MEC) + enable handshake.
 //!
 //! After PSP signs + loads the GFX firmware blob into the trusted

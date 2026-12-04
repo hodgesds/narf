@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Several Navi22 displays lit together, as Linux DC commits a context with
 //! more than one stream on DCN3.0:
 //!

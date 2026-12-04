@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module netdev datapath exports (`modules/src/kabi.rs`, "Module
 //! netdev datapath"; kernel side `modules/src/kabi_data*.rs`) and the codes
 //! their callbacks and records use. Layouts in `modules/MODULE_AUTHORING.md`

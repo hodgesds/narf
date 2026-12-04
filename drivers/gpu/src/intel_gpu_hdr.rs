@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Display HDR Metadata and Output Colorimetry (Colorspace & Broadcast RGB).
 //!
 //! Provides CTA-861-G Dynamic Range and Mastering (DRM) InfoFrame generation

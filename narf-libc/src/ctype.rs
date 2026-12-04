@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<ctype.h>` — character classification + case folding.
 //!
 //! C99 §7.4: each function takes an `int` whose value is either an

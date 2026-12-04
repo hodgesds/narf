@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Scatter-gather block requests (Linux `bio` with a `bio_vec` list, and
 //! `bio_split_to_limits` against `queue_limits`).
 //!

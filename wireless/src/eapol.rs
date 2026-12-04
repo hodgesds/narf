@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! EAPOL-Key frame codec + 4-Way Handshake (clean-room).
 //!
 //! Specs:

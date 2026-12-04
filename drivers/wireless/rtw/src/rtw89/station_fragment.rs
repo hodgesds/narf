@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! One retained logical MSDU/MMPDU, original ciphertext and actual terminal parts.
 use super::*;
 use crate::rtw89::{command_native, fragment_wire};

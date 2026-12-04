@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! i8042 PS/2 mouse driver — AUX channel + IRQ 12.
 //!
 //! The i8042 controller multiplexes two PS/2 channels behind the

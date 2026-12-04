@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display version 30 — Xe3_LPD (Panther Lake): identification, the
 //! opted-in per-device route and the display-30 deltas the display-14/20
 //! chain dispatches on.

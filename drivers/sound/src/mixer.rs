@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! ALSA-style mixer control surface — volume, mute, jack-sense.
 //!
 //! Linux ALSA defines a small set of `snd_kcontrol`s per card; the

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Actual CR4/msgbuf controls and posted flagged RX -> original monitor
 //! frontend -> AF_PACKET. Expected radiotap/MPDU bytes are independent literal
 //! observations; no production encoder supplies expected metadata/receipts.

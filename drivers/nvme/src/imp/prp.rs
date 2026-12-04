@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! NVMe data-pointer construction: PRP entries and PRP lists, plus the
 //! controller limits that bound a single data transfer (MDTS, CAP.MPSMIN,
 //! the namespace LBA format).

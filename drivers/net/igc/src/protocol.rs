@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Errors shared by built-in and C-ABI device protocols.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IgcError {

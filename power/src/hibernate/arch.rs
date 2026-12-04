@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The per-arch halves of hibernation (S4 lane 8): Linux's
 //! `swsusp_arch_suspend` and `swsusp_arch_resume`.
 //!

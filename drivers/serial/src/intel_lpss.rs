@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel LPSS UART driver — DesignWare 8250 core + LPSS private regs.
 //!
 //! Targets the Intel PCH LPSS UART controllers as found on:

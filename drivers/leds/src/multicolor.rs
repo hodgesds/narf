@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multicolor (RGB) LED class — the NARF analogue of Linux's
 //! `led-class-multicolor` (`drivers/leds/rgb/`). One logical device whose
 //! red / green / blue channels are driven together as a single 24-bit color.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Metadata reservation for the batched transaction.
 //!
 //! A commit that runs out of metadata space can only abort, and then every

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared LED definitions for the ThinkPad LED driver (both builds).
 //!
 //! The seven LEDs, their Linux names, maxima, and default triggers,

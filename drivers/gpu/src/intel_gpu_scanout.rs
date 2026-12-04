@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned linear/no-DPT X/Tile4 GEM scanout and primary-surface latch tracking.
 //!
 //! References: MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Calibration-only C21 measured emission authorization. No operating grant.
 use super::{efuse::Factory8821c, hardware::Features, mac, phy8821c};
 #[cfg(feature = "module")]

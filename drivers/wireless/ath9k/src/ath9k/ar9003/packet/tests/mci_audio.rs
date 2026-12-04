@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Composed station -> EDMA -> associated-beacon RSSI -> MCI weights.
 //! A test-only helper binds a DMA-observed candidate; this does not claim
 //! an over-air authentication/association exchange.

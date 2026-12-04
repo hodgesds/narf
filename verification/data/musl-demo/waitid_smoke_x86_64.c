@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // waitid(2) smoke. Fork a child that exits with code 7, reap it with
 // waitid(P_PID, WEXITED), and verify the returned siginfo_t describes a
 // normal exit (si_code == CLD_EXITED, si_pid == child, si_status == 7).

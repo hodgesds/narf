@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright © 2020 Intel Corporation
+// Copyright © 2012 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c (MIT)
+// - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.h (MIT)
+// - drivers/gpu/drm/i915/display/intel_ddi.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Gen9 (Skylake / Kaby Lake / Coffee Lake / Whiskey Lake /
 //! Comet Lake) DDI buffer translation — the SKL swing tables
 //! and their `DDI_BUF_TRANS` programming.

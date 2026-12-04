@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained API77 management queue behind an inactive PHY/TX-disabled AP.
 //! Linux mvm/sta.c::iwl_mvm_tvqm_enable_txq maps management TID to15 and
 //! fw/api/datapath.h supplies SCD_QUEUE_CONFIG v3 ADD/REMOVE. Allocating a

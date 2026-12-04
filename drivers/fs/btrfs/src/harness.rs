@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Which btrfs filesystems the in-kernel test workloads may write.
 //!
 //! The boot-time read/write smokes (`narf.btrfs_smoke`), the crash smoke

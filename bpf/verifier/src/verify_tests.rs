@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end verification tests: a positive and a negative case per
 //! instruction class, plus the rules that only exist at whole-program scope.
 //!

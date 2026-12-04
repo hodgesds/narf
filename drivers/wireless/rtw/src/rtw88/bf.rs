@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // Copyright(c) 2018-2019 Realtek Corporation
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
 //! C21/C22 VHT SU and MU beamformee (`bf.c`), bound only on an N2xV VHT80
 //! association whose AP is an SU (or MU) beamformer.
 //!

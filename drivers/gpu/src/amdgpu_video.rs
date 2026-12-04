@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2021 Advanced Micro Devices, Inc.
+// Copyright 2022 Advanced Micro Devices, Inc.
+// Copyright 2019 Advanced Micro Devices, Inc.
+// Copyright 2018 Advanced Micro Devices, Inc.
+// Copyright 2018-2024 Advanced Micro Devices, Inc. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/vcn_v4_0_3.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/vcn_v3_0.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c (MIT)
+// - drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMD VCN (Video Core Next) decode + encode scaffold.
 //!
 //! VCN is the unified video block on Vega+ APUs and modern Navi
@@ -21,8 +36,8 @@
 //! - Linux `drivers/gpu/drm/amd/include/asic_reg/vcn/` — register
 //!   offsets per IP version
 //!
-//! Linux is GPL-2.0-or-later (matches NARF); we adapt structural
-//! patterns and register layouts.
+//! The VCN code adapts structural patterns and register layouts from
+//! these Linux sources.
 //!
 //! ## Codec coverage
 //!

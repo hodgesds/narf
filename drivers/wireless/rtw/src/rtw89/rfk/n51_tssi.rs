@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B channel TSSI: rtw8851b_rfk.c `rtw8851b_tssi(PHY_0)`,
 //! `rtw8851b_tssi_scan` (`rfk_band_changed`) and the scan-end
 //! `rtw8851b_tssi_default_txagc` (`rfk_scan`) on RF path A

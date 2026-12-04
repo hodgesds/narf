@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned GuC bootstrap for Meteor/Arrow Lake, DG2 and BMG.
 //!
 //! Source: ~/git/linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,

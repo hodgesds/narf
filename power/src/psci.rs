@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ARM PSCI (Power State Coordination Interface) — clean-room.
 //!
 //! ## Sources (public only)

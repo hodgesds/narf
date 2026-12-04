@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree driver registration for loadable modules.
 //!
 //! The DT analogue of [`crate::register_module_pci_driver`]. Unlike USB/SDIO,

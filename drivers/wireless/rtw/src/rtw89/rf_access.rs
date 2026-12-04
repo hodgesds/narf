@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Real RTL8852A/B RF transactions, separate from PCIe PHY MDIO.
 //! RTL8852B/C/8851B: Linux phy.c::{read,write}_rf_v1 (SWSI unless the
 //! 0x10000 direct-select bit is set); RTL8852A: phy.c `rtw89_phy_read_rf`/

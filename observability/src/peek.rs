@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Live-peek API — Stage-4 read-only inspection.
 //!
 //! Spec: `observability/specification/spec.md` §3.4. A live-peek

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14/20 live repartitioning: add or remove pipes while other pipes
 //! stay lit. Display 20 carries its MDCLK/CDCLK ratio through DBUF minimum
 //! trackers and the MBUS translation throttle around each clock change.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DAL display clocks. Protocol and offsets: Linux dcn30_clk_mgr_smu_msg.c,
 //! dalsmc.h, dcn30_clk_mgr.h and dcn20_clk_mgr.c. This is neither the Phoenix
 //! VBIOSSMC mailbox nor the GFX PPSMC mailbox. No firmware table DMA is needed.

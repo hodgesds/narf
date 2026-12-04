@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! BE rate-adaptation H2C command, version 1 (`rtw89_h2c_ra_v1`).
 //!
 //! Linux `rtw89/fw.h:420..472` (torvalds/linux @ cbbddb6): the v1

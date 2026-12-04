@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Intel 700-series RSS resource discovery and programming.
 //! Reference: Linux v7.3-rc4 i40e_main.c (pf_config_rss/config_rss_reg),
 //! i40e_common.c (RSS AQ commands), libie/adminq.h and libie/pctype.h.

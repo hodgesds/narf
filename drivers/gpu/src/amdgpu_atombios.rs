@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded ATOM data/command directories, using the common ROM-header
 //! decoder. Offsets follow Linux `atom.h` and AMD `atombios.h`:
 //! PCI ROM 55 AA, u16 header pointer at 0x48, signature at header+4,

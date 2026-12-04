@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE IQ calibration (`rtl92c_phy_iq_calibrate(false)`).
 //!
 //! Exact `rtl8192c/phy_common.c` register effects for both RF types

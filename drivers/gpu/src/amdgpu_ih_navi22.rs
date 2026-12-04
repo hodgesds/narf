@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 OSSSYS 5.0.3 interrupt handler ring, host delivery and SOC15 IV
 //! dispatch. Linux navi10_ih.c, amdgpu_ih.c, amdgpu_irq.c and nbio_v2_3.c
 //! (ih_control/ih_doorbell_range); osssys_5_0_0_{offset,sh_mask}.h. Linux

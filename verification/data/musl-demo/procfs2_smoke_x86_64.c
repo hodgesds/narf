@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // procfs breadth smoke: the nodes ps/top/free read. Confirms /proc/stat
 // (system-wide cpu / btime / processes lines top + uptime parse) and that
 // /proc/self/status carries the memory + thread fields ps/top sort on

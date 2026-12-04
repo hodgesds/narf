@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Master Data Table directory.
 //!
 //! The master data table directory lives at the offset given by

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! SDIO function match → verified firmware → actual loader → FIFO station.
 //! The SDHCI host hands over whole-card ownership, never a second F1 window.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Tearing down an address space must not write its dirty `MAP_SHARED`
 //! pages from the context that drops it.
 //!

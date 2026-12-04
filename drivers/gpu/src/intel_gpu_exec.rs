@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel softpin execbuffer admission and immutable PPGTT residency.
 //!
 //! This layer copies hostile wire data, resolves this open's handles and

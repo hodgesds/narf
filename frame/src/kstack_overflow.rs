@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-stack overflow report — Linux `handle_stack_overflow`
 //! (`arch/x86/kernel/traps.c`) / arm64 `handle_bad_stack`.
 //!

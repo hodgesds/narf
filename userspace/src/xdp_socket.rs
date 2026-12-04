@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AF_BYPASS / AF_XDP-equivalent socket state + dispatcher.
 //!
 //! NARF's userspace surface for kernel-bypass networking. Mirrors

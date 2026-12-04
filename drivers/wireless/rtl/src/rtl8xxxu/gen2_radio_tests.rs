@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 station radio regressions (pure routing/conversion). Expectations
 //! follow Linux `rtl8xxxu/core.c` (`rtl8xxxu_c2hcmd_callback`,
 //! `rtl8xxxu_rx_addr_match`, `rtl8xxxu_parse_rxdesc24`); nothing here is a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Immutable capability-backed discrete RDNA2 graphics firmware set. Preparing the
 //! complete set performs no device I/O; malformed/missing mandatory images
 //! fail before PSP can receive any part of the set.

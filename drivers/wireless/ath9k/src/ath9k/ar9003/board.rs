@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `ar9003_eeprom.c::ath9k_hw_ar9300_set_board_values` per chip: xPA
 //! timing, xPA bias, antenna switch tables, drive strength, xLNA bias,
 //! xatten, quick drop, the RTC/PMU internal regulator, crystal tuning

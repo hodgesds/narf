@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Userspace management frames of the Gen3 station connection (AX210 mvm
 //! API89 MLD-API and Bz/Sc mld; station_frames.rs): the received frames
 //! mac80211 hands to `cfg80211_rx_mgmt` (rx.c `ieee80211_rx_h_userspace_mgmt`

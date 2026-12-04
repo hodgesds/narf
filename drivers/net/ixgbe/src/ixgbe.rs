@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! Intel ixgbe — 82599 / X540 / X550 10 GbE controller driver.
 //!
 //! Spec: `drivers/net/specification/ixgbe.md`. Clean-room: register

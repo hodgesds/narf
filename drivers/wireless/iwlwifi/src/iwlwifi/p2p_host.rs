@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original P2P control-WDEV request/source retention. This grants no
 //! PHY/AUX/session/ROC or RF publication receipt by itself.
 //! Full provider/interface callbacks run only in capture(), outside State;

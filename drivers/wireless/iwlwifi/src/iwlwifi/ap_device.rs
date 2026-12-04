@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Retained Sc/Bz/API89 AP device work. Source callbacks and nl80211 events
 //! run outside State; only concrete capability/provider fences run inside it.
 use super::*;

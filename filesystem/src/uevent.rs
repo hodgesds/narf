@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Uevent broadcast channel — hotplug notifications.
 //!
 //! Linux reference: `lib/kobject_uevent.c`.

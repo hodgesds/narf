@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable `audio-micmute` trigger frontend (module build only).
 //!
 //! Registers the trigger through `narf_led_register_trigger`; the

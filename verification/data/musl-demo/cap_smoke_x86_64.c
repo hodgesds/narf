@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // capget(2) / capset(2) smoke. musl ships no wrappers for these, so we
 // issue them raw via syscall(2). Set a 64-bit (v3) capability triple,
 // read it back, and confirm an unsupported version is rejected with the

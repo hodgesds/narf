@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Version 1 copy-mode NIC control protocol, shared with loadable drivers.
 //! All integers are little endian; buffers are borrowed for one synchronous
 //! call. Errors are positive errno internally and negative at the C boundary.

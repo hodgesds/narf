@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Bus power prepares through the real retained Device before its actual
 //! packet/MLME/RSNA/DHCP path. Only PCI config/MMIO/DMA/peer are inert.
 use super::super::super::super::super::super::interface::supervisor::Operation;

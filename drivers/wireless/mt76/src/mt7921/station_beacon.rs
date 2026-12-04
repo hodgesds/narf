@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Associated station beacon monitoring (Linux mt7921/mt7925 mcu.c).
 use super::{scan::scan_id, station::Command, Backend, Error, ScanBss, Session};
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Batch 21 — Linux keyrings (`add_key` / `request_key` / `keyctl`).
 //!
 //! A real in-kernel key store, not a stub. Keys are

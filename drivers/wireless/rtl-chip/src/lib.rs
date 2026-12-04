@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic Realtek chip register-programming core.
 //!
 //! The builtin rtw88 MAC/PHY/RF/station bring-up is a long sequence of chip

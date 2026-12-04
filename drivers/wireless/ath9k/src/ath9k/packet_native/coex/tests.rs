@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Only the real Native boundary is exercised. Config/BAR addresses are
 //! deliberately invalid: current record/PCI refusal must precede access.
 //! The RAM record markers are format fixtures, not measured qualifications.

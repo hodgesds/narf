@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 on-disk inode — wraps the shared decoder from
 //! `drivers/fs/ext2/` and adds ext4-specific fields the sibling
 //! crate doesn't surface today: `i_flags` (to read `EXT4_EXTENTS_FL`),

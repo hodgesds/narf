@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! What freeing a file's data reserves against the number of extents the
 //! file has, and what recovery does with an orphan item that marks nothing.
 

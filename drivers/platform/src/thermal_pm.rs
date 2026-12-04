@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Suspend/resume lifecycle for the platform thermal/fan surface (#916).
 //!
 //! Before this module, no thermal-zone, fan, or EC component in

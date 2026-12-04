@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Explicit P2P wire fixtures, independent of host role booleans.
 use alloc::{vec, vec::Vec};
 pub(super) const DEVICE: [u8; 6] = [2, 0x47, 1, 2, 3, 4];

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux's legacy framebuffer ABI, exercised without GPU hardware on both arches.
 
 use super::card::Card;

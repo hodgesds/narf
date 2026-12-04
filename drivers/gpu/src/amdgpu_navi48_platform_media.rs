@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MMHUB client bindings and unified VCN ring publication under OWNER.
 use super::*;
 use narf_filesystem::FsError;

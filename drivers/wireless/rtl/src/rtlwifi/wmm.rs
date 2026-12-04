@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8188EE source rtl_get_hal_edca_param/rtl88ee HW_VAR_ACM_CTRL.
 use super::{firmware_transport::Io, prepare::Error};
 use narf_wireless::wmm::Parameters;

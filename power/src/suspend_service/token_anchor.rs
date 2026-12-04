@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The FIDO token custody anchor (power-suspend design §4, lane
 //! P5 #1001): a [`KeyCustodyAnchor`] whose factor is a CTAP2
 //! authenticator speaking the `hmac-secret` extension through

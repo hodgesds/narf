@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Retained firmware periodic-scan owner. A netlink waiter owns neither
 //! the autonomous emitter nor the DMA necessary to stop it.
 use super::*;

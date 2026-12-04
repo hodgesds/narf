@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe-LPG and discrete GuC image acquisition. Registry authority and device authentication
 //! are separate: this module authorizes a bounded immutable copy; GuC boot ROM
 //! must authenticate the vendor RSA signature before transport is enabled.

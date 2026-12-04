@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf(2)` — the attach commands.
 //!
 //! `BPF_PROG_ATTACH` / `BPF_PROG_DETACH` (the legacy pair) and

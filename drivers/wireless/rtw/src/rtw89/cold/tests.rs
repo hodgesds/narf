@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Uses the actual Linux-traced power/off register model, with literal factory
 //! DDV bytes and PCI config replies. No powered/Ready receipt is fabricated.
 use super::{Case, Model};

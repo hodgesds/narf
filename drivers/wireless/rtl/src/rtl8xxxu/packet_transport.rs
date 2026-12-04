@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Persistent RTL8188EU native USB packet ownership.
 //! No receive timeout cancels/reposts a TD; receipts survive quiet intervals.
 //! One owner is bound to one policy-admitted channel. Retune needs endpoint

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual P2P MAC1/link1 ownership: Sc/Bz ROCv6/AUX or API89
 //! PHY1/active-link/BCAST/SESSION2, with count-qualified TID16.
 //! No public role is advertised by this module alone. The parent adapter

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MQTT v5.0 fixed-header + CONNECT codec — clean-room.
 //!
 //! References (public-only):

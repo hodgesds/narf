@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort bandwidth-allocation fixtures.
 //!
 //! The register values below are pinned from the USB4

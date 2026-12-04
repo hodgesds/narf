@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! UMAC scan v14..18 and generation-specific receive MPDU envelopes.
 
 use super::boot_context::{put16, put32};

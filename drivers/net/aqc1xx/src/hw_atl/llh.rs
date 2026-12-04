@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2014-2019 aQuantia Corporation
+// Copyright (C) 2019-2020 Marvell International Ltd.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_llh.c (GPL-2.0-only)
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_llh.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Atlantic (`hw_atl`) register accessors: a complete, mechanical port
 //! of every function in Linux 7.4-rc5 `atlantic/hw_atl/hw_atl_llh.c`
 //! (declared in `hw_atl_llh.h`).

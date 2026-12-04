@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Raw unkeyed management subscription/descriptor admission for the actual device.
 /// cfg80211's default DEVICE RX subscriptions (mac80211/main.c736ff).
 /// Prefixes match the bytes after the24-byte management header (mlme.c).

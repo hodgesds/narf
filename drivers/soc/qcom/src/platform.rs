@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree → remoteproc resource resolution.
 //!
 //! Resolves everything a Q6 remoteproc node references into plain

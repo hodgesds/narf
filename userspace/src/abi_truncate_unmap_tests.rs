@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shrink-truncate revokes already-mapped pages past the new EOF (#678).
 //!
 //! `mm/truncate.c::truncate_pagecache` unmaps every page wholly past the

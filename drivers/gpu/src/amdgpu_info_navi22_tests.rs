@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Each reply against the value Linux `amdgpu_kms.c` derives for a full
 //! Navi 22 (RX 6750 XT, 12 GiB, ReBAR on), worked by hand from the cited
 //! Linux functions.

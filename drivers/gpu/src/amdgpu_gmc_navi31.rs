@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GFX11 (Navi31/32/33 + Phoenix + Strix Point) GMC v11 owner: VMID0
 //! bring-up for an owned VRAM test aperture, client VMID setup, TLB flush,
 //! and PASID mapping.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Original native AP ToDS/FromDS facts and separate SME/data publication.
 //! Firmware owns packet crypto and TX PN; host replay changes follow exact
 //! physical station/band/capture, integrity, payload and port admission.

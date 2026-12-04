@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Guest side of the QEMU soak (run-soak.sh): a desktop-like load on the
 # CachyOS root, and samplers that date a stall on the serial console.
 #

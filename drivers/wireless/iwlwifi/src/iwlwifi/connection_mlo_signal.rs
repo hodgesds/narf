@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Signal-driven EMLSR decisions for the native Sc/Bz station MLD
 //! (mld/stats.c `iwl_mld_process_per_link_stats` ->
 //! `iwl_mld_update_link_sig`, EMLSR part; the CQM RSSI part is

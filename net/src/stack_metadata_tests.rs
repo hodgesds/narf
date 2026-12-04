@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interleave actual retirement after admission and before pure mutation.
 //! The hooks run outside PUBLISH/Registry/IFACES and never fake a grant.
 use super::*;

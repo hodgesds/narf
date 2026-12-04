@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Wake-on-LAN for the Atheros/Attansic `atl1c` family (issue #792).
 //!
 //! Linux reference: `drivers/net/ethernet/atheros/atl1c/atl1c_ethtool.c`

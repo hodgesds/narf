@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Original generic-netlink source/admin/AP authority and deferred callback.
 //! The fixture counter is explicit protocol state, never a hardware PN claim.
 use super::*;

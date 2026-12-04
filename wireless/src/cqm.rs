@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mac80211's software connection-quality monitor for a station whose
 //! driver does not report RSSI crossings itself (no
 //! `IEEE80211_VIF_SUPPORTS_CQM_RSSI`): `ieee80211_rx_bss_info` keeps

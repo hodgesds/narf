@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB-HID RMI4 / Elan touchpad bind — clean-room (issue #1681).
 //!
 //! Bridges the vendor touchpad libraries in `narf_input_driver`

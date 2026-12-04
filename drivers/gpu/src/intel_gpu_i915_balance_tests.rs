@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // i915 client ABI on a production-profile Xe card, through actual registered
 // node dispatch and the real GuC virtual-context/PPGTT retirement owner.
 use super::super::super::{engines_param, exec as legacy_exec, make_buffers, set_ring};

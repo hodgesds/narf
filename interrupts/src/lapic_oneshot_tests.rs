@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LAPIC one-shot clockevent smokes (`interrupts/oneshot`).
 //!
 //! Every CPU programs its own LAPIC one-shot — TSC-deadline, or the LVT

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-client GPUVM contexts for VMIDs 1–15: amdgpu_vm.c / amdgpu_vm_pt.c
 //! table walks, gmc_v10_0_get_vm_pde/pte encodings, and CPU-side updates
 //! (amdgpu_vm_cpu.c: store, HDP flush, then gmc_v10_0_flush_gpu_tlb).

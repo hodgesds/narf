@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
+// Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+// Copyright (c) 2007 Dave Airlie <airlied@linux.ie>
+// Copyright (c) 2007 Jakob Bornecrantz <wallbraker@gmail.com>
+// Copyright (c) 2008 Red Hat Inc.
+// Copyright (c) 2007-2008 Tungsten Graphics, Inc., Cedar Park, TX., USA
+// Copyright (c) 2007-2008 Intel Corporation
+// Linux sources for portions of this file:
+// - include/uapi/drm/drm.h
+// - include/uapi/drm/drm_mode.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! DRM UAPI — ioctl number encoding + struct sizes ported from
 //! `linux/include/uapi/drm/drm.h` + `drm_mode.h`.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 SMC v2.0 container, from Linux `amdgpu_ucode.h` and
 //! `smu_v11_0.c`. Only the common-header microcode payload is sent to PSP;
 //! the trailing soft PowerPlay table is separate, file-relative metadata.

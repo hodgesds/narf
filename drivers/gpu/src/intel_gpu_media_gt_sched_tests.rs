@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // MTL/Arrow standalone media GT (GT1) scheduling conversations through the
 // production MediaGuc/GuCGt/GuCBoot/scheduler owners on the GuC model.
 // Literal identities follow MIT Linux b90c984d: xe_hw_engine.c (media fuse

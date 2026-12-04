@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 pub const B_AX_AXIDMA_CLK_EN: u32 = 0x200;
 pub const B_AX_AXIDMA_EN: u32 = 0x8;
 pub const B_AX_DISPATCHER_CLK_EN: u32 = 0x40000;

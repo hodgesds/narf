@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8821CE type0 thermal TXAGC/swing + associated IQK. N21W is distinct
 //! from N21X RTS and the unchanged N21D dynamic-mechanism contract.
 use super::{

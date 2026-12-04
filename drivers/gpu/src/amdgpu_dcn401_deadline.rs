@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 per-pipe DLG/TTU deadlines (every pipe of an ODM or MPC split)
 //! and DCHUBBUB watermarks from an admitted `amdgpu_dcn401_dml::Plan`.
 //! Linux: hubp401_setup, hubp401_setup_interdependent, hubp401_program_deadline,

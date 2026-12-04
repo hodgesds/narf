@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Independent MIT Linux b90c984d vectors: xe_guc_pc.c pc_action_*,
 // pc_init_fused_rp_values, pc_adjust_freq_bounds; abi/guc_actions_slpc_abi.h
 // task_state_data offset 128, frequency offset 132 and 50/3 MHz units.

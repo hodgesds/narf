@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Retained RTL8852B 2.4GHz/20MHz host station state (channel1 initially;
 //! signed noninitial primaries 2..=13 through the native retune owner). The exact firmware Owner
 //! keeps its native backend; this state never owns or reconstructs hardware.

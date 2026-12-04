@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `narf-bpf-structops` — the `struct_ops!` extension mechanism.
 //!
 //! Runtime-supplied implementations of pluggable traits: the `struct_ops!`

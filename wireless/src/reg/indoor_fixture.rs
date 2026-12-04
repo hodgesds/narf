@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // TEST-ONLY signed NRGD vector: RFC8032 section7.1 public test key.
 // Ed25519 over BLAKE3(payload); no deployment key or policy is bundled.
 const INDOOR_PAYLOAD: [u8; 28] = [

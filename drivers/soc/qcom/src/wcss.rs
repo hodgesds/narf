@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Q6 WCSS remoteproc (IPQ8074 / IPQ6018 / IPQ5018 Hexagon WiFi
 //! subsystem).
 //!

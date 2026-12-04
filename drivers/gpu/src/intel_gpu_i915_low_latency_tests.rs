@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real registered i915 ioctls -> retained UserContext -> GuC policy/ENABLE,
 // private PPGTT execution and terminal retirement. Linux b90c984d:
 // i915_getparam.c161-166, set_proto_ctx_param907, create_ioctl2405,

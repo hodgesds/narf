@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Region-based firmware error dump (B28 part 3): Linux fw/dbg.c
 //! `iwl_fw_error_ini_dump` -> `iwl_dump_ini_file_gen`.
 //!

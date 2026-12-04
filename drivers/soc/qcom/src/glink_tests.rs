@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GLINK-SMEM smokes. The remote is played by [`GlinkRemote`] over a RAM
 //! SMEM region; expected wire bytes come from `qcom_glink_native.c` /
 //! `qcom_glink_smem.c` (command layouts, intent and RX_DONE rules), not

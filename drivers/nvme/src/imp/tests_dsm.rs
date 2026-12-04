@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Dataset Management / Write Zeroes smokes (#927): a fake
 //! controller that captures the SQEs the driver posts and the
 //! range-list page it DMA-reads them from, decoded here directly

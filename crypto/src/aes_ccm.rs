@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-128-CCM for 802.11 CCMP: 13-byte nonce, 8-byte tag, L=2.
 //! Formatting and authentication follow RFC 3610 §2.1–2.6 directly:
 //! <https://www.rfc-editor.org/rfc/rfc3610.html#section-2>.

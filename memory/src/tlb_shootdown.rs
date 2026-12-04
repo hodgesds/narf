@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-CPU TLB shootdown — PCID/ASID-filtered fan-out.
 //!
 //! Spec: `memory/specification/asid-pcid-isolation.md` §4.

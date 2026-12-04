@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-current CLIENT Radio requests. Full socket/interface callbacks
 //! execute only during capture and after native State is released.
 use alloc::sync::Arc;

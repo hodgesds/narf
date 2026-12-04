@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* tmpfs file + MAP_SHARED coherence test for NARF.
  *
  * The end-to-end form of `filesystem/specification/tmpfs-shared-mappings.md`.

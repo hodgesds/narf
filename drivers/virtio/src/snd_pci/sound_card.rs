@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The shared sound-card interface for the implemented VirtIO playback
 //! and capture streams, plus the event-queue jack state and
 //! control-element mixer surface.

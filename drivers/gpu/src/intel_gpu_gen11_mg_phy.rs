@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ice Lake Type-C (MG PHY) port: MG PLL, DDI clock routing,
 //! signal levels, and DP link-training source.
 //!

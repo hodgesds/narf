@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native station RX defragmentation (Linux `ieee80211_rx_h_defragment`).
 use super::*;
 use fragment::{Cache, ENTRIES, MAX_AGE_NS, MAX_MSDU};

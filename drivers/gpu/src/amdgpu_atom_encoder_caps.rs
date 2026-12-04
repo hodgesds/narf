@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ATOM encoder capability table walker — clean-room.
 //!
 //! Reference: `atomfirmware.h` — `enum atom_object_record_type_id`,

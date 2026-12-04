@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Registered RTL8723AE preparation, including actual native calibration.
 //!
 //! The registered PCI capsule owns every operation before its first poll.

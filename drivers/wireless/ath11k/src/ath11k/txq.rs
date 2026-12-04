@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! mac80211-style transmit queues between the netdev and `ath11k_dp_tx`.
 //!
 //! NARF has one stack TX ring per netdev, so this module supplies the layer

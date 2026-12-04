@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE (`rtl8723ae` + `rtl8723com`) retained runtime, in progress.
 //!
 //! RTL8723AE (PCI `0x8723`) is the 1T1R 802.11n + Bluetooth combo of the

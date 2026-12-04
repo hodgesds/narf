@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw atomic ABI -> actual retained FIFO -> Gen12 primary + color + DSB.
 // Source: MIT Linux b90c984d intel_display.c:7263-7406, intel_dsb.c:755-827,
 // skl_universal_plane.c:1648-1694; no new timing, layout or output profile.

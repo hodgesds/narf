@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw DRM admission -> actual FIFO -> Gen12 route/resource/PTE owner and
 // PollIo primary latch. No backend present override or MTL display gate.
 use super::*;

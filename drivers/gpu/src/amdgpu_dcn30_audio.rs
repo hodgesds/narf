@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 HDMI and DP SST audio: the display half only. The HD-Audio
 //! function beside the GPU (1002:ab28 at 03:00.1, `narf_audio::hda`) owns the
 //! controller and the ATI codec; what the display programs is the Azalia

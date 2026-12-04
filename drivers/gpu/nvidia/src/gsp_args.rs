@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP boot arguments — the RM args (`GSP_ARGUMENTS_CACHED`), the
 //! shared message-queue init, and the libos memory-region list.
 //!

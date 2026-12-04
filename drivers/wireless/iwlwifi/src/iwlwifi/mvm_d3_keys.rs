@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! WoWLAN key handoff of the API77 RSNA owner (AX200/AX201).
 //!
 //! Suspend: `mvm/d3.c::iwl_mvm_wowlan_config_key_params` hands firmware the

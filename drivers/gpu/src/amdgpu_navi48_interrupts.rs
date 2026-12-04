@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained interrupt service, independent of the firmware/display owner lock.
 //! Every drained vector is recorded, given to the fault monitor (evidence
 //! before acknowledgement) and then routed by amdgpu_navi48_dispatch to its

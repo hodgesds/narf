@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Opcode-level tests against `atom.c` semantics for the paths ASIC_Init
 //! needs: IIO programs, sub-dword destinations, SHL/SHR, MUL32/DIV32,
 //! absent CALLTABLE targets, the Linux "log and continue" cases, and the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! The module build's loader record (`firmware_source.rs` built in).
 //!
 //! Built in, the BMI/mission owner retains the exact firmware-registry

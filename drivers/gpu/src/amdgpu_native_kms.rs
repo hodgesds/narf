@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native-display entry points for the DRM bridges: the amdgpu card's KMS
 //! state belongs to whichever native display owner published it. Navi22's
 //! (`amdgpu_navi22_kms`) once it has published its card, else Navi48's.

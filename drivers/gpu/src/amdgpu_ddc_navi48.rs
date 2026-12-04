@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN4 HDMI DDC, using Linux dce_i2c_hw.c and DCN4.1 register headers.
 //! Owns the shared I2C buffer/arbitrator; no clock, encoder or timing programming.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as ip, amdgpu_psp_ring::bank};

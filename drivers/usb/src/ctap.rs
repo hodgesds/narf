@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FIDO2 authenticators: CTAP2 over raw HID (issue #999, power-suspend
 //! lane P3).
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The DRM syncobj ioctls (`drm_syncobj.c`) against one open's table.
 //!
 //! | nr   | ioctl | needs |

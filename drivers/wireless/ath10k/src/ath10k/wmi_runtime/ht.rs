@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Typed response-bound HT20/HT40 and 5GHz VHT20/40/80 with initialized
 //! and natively submitted chain/NSS limits. Linux
 //! mac.c's get_ht_cap advertises20/40 with HT, and each GI from its distinct

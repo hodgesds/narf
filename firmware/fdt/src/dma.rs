@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DMA coherence (`dma-coherent` / `dma-noncoherent`) and `shared-dma-pool`
 //! reserved memory.
 //!

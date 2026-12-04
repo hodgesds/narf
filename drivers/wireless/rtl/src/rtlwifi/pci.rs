@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi PCIe transport — device-ID table, BAR mapping, probe.
 //!
 //! Linux per-chip `rtl_hal_cfg.bar_id` selects BAR2 for the supported PCIe

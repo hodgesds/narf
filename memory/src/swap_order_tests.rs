@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Swap-out snapshots a victim only after no CPU can store to it, and never
 //! frees a frame holding a store the snapshot may have missed.
 //!

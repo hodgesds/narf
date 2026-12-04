@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module-backed block devices: the kernel half of the `narf_blk_*` exports.
 //!
 //! A loadable storage driver registers one disk per namespace with

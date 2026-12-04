@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Real retained station worker, original API4 RFH copies and independent
 //! authenticator CCM. Expected Ethernet and command bits are literal inputs.
 use super::*;

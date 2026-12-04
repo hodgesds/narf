@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! amdgpu GEM buffer objects — `amdgpu_gem.c`.
 //!
 //! The four ioctls a Mesa client needs before it can put anything in memory:

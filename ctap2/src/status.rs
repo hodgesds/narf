@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CTAP status codes (FIDO2 CTAP2 specification, status-code
 //! table). The first byte of every CTAPHID_CBOR response is one of
 //! these; 0x00 is success, everything else is an error whose CBOR

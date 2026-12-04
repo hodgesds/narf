@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
+// Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
+// Copyright (c) a lot of people too. Please respect their work.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Realtek RTL8126 / RTL8126A 5 Gigabit Ethernet driver — Stage-1
 //! cut, extended with the Linux compared feature set: probe +
 //! reset + TX/RX rings + one MSI-X vector, plus TX checksum
@@ -18,9 +26,7 @@
 //!
 //! ## Reference
 //!
-//! - Linux **`drivers/net/ethernet/realtek/r8169_main.c`** (GPL-2.0;
-//!   NARF is GPL-2.0-or-later since 2026-05-20 so adaptation is
-//!   permitted): `rtl_chip_infos[]` lines 109–110 (XID 0x649/0x64a →
+//! - Linux **`drivers/net/ethernet/realtek/r8169_main.c`** (GPL-2.0-only), including `rtl_chip_infos[]` lines 109–110 (XID 0x649/0x64a →
 //!   `RTL_GIGA_MAC_VER_70`), `rtl_hw_start_8126a` at line 3970,
 //!   `rtl_init_rxcfg` at line 2608 (`RX_FETCH_DFLT_8125 | RX_DMA_BURST
 //!   | RX_PAUSE_SLOT_ON`).

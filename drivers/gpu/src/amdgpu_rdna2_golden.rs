@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA2 golden sequences (discrete Navi21–24 and the Raphael APU), in Linux
 //! gfx_v10_0_init_golden_registers order.
 //! Register provenance: gc_10_1_0_offset.h and gfx_v10_0.c's local overrides.

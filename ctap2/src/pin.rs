@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `authenticatorClientPIN` and PIN/UV auth protocol **one**
 //! (FIDO2 CTAP2 specification §6.5).
 //!

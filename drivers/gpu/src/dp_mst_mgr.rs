@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A DisplayPort MST topology manager after Linux's
 //! drm_dp_mst_topology.c, driven by polling instead of HPD IRQs:
 //!

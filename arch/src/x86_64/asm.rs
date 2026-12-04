@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Privileged-asm wrappers. Every entry point carries the
 //! `compiler_fence(SeqCst)` pair from `arch/` §4 / `build/` §4 so fat LTO
 //! cannot reorder loads/stores across the instruction boundary.

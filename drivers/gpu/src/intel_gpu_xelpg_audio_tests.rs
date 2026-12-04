@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixtures for the display-14+ audio codec and component
 //! (`narf.intel.hdmi14_ext`). Values are derived from Linux 7.4
 //! `intel_audio.c`, `intel_audio_regs.h`, `drm_edid.c`, `drm_eld.h` and the

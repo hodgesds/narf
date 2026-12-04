@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The state-hook registry and the seal/unseal fan-outs
 //! (power-suspend design §5, issue #998).
 //!

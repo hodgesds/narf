@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Flush / FUA / clean-shutdown smokes: the shutdown register protocol and
 //! quiesce ordering against a model controller, then the real Flush, FUA
 //! write and CC.SHN shutdown on QEMU's controllers.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture DSDT for the ACPI video backlight (#958).
 //!
 //! A minimal, hand-encoded laptop DSDT fragment exposing one video

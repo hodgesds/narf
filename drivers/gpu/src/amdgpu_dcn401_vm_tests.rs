@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_gmc_navi48::DisplayContext;
 #[path = "amdgpu_dcn401_dpp_tests.rs"]

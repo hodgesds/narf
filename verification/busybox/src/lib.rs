@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BusyBox demo binary, baked at build time.
 //!
 //! `build.rs` downloads the upstream busybox source, builds it

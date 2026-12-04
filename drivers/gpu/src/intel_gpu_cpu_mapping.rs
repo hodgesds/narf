@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained Intel CPU-frame census for atomic GEM and PRIME mmap backing.
 //!
 //! Tokens retain the same immutable BO/reservation object. Physical rows keep

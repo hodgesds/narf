@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Tests execute the production register, descriptor and DMA ownership paths.
 //! Literal register/descriptor expectations come from Intel's Linux driver at
 //! ecd997b0189a, rather than calling the production encoding helpers.

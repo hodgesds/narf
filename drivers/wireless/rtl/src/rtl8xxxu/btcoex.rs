@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU Bluetooth/WiFi coexistence exactly as Linux rtl8xxxu runs it.
 //!
 //! The 8723BU shares one 2.4 GHz antenna between WiFi and the on-die BT

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // mremap(2) smoke. Exercise real shrink, collision-driven MAYMOVE growth,
 // FIXED replacement, content preservation, lazy grown-tail backing, and the
 // MREMAP_DONTUNMAP move-with-retained-fresh-source contract. Token "mremap-ok".

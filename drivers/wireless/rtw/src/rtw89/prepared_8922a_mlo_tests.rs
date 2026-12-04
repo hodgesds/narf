@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Prepared 8922A MLO link-lifecycle tests (issue #2081).
 //!
 //! Separate module from `prepared_8922a_tests.rs` so the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Anonymous-memory swap reclaim policy — the userspace half of
 //! [`narf_memory::reclaim::AnonReclaimer`].
 //!

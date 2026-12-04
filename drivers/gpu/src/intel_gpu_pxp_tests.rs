@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PXP against a GSC firmware and KCR model. Every literal follows MIT Linux
 //! 7.4-rc4: abi/gsc_pxp_commands_abi.h and abi/gsc_command_header_abi.h for
 //! the packets, instructions/xe_{mi,mfx,gsc}_commands.h and xe_lrc.h for the

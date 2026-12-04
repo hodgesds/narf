@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Original-device cleanup after AP cancellation/stop/source retirement.
 //! UI emission loss never grants RF work; still-current native authority may
 //! silence the old context. Missing native receipts keep DMA pinned for reset.

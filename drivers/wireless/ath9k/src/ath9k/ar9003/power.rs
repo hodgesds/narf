@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `ar9003_eeprom.c::ath9k_hw_ar9300_set_txpower` for a 20 MHz AR9300
 //! channel in either band, with PAPRD off (Linux default:
 //! `ar9003_is_paprd_enabled` needs `config.enable_paprd`) and TPC off

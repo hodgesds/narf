@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Lazily initialized block groups (`uninit_bg`, with `metadata_csum`).
 //!
 //! mke2fs leaves the bitmaps of groups nothing uses unwritten and says so in

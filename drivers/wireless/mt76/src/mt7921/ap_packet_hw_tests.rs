@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual WFDMA descriptor and token retirement for software-encrypted AP TX.
 use super::*;
 fn mt76_ap_actual_peer_and_bmc_raw_descriptors_require_both_packet_receipts() -> TestResult {

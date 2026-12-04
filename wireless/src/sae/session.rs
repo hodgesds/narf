@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! [`SaeSession`] — the high-level WPA3 SAE H2E driver.
 //!
 //! Wraps the H2E PT/PWE derivation ([`super::pt`]), real P-256

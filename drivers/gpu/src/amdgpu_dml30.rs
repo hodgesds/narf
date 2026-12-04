@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.0 (Navi22) display mode math and HUBP register derivation for up to
 //! six planes, one per stream, planned jointly. A plane may be positioned and
 //! scaled: its DSCL ratios, taps and recout come in as

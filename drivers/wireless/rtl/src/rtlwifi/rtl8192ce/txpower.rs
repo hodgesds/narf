@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE 2.4 GHz TX power from the factory map.
 //!
 //! - [`Efuse::from_hwinfo`] — `rtl8192ce/hw.c::_rtl92ce_read_txpower_info_

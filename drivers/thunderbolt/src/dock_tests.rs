@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Composed dock fixture (issue #1098): ONE end-to-end scenario
 //! that drives the whole Thunderbolt/USB4 programme through its
 //! production paths in a single flow, with assertions at every

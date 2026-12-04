@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One shared filesystem instance per fsid.
 //!
 //! Linux `btrfs_get_tree_super` finds the `btrfs_fs_devices` by fsid and

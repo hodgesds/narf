@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Module build: no AP Program scope can be captured.
 //!
 //! Built in, `ap_scope.rs` fixes the AP role/peer/DATA copy generations an

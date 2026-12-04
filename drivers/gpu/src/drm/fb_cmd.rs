@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! The DRM_IOCTL_MODE_ADDFB2 wire request (`struct drm_mode_fb_cmd2`)
 //! and its decoder. This is a kernel UAPI layout, identical for every
 //! DRM driver, so it lives in the DRM core rather than with any one

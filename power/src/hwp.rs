@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel HWP (Hardware P-states) — Stage-0 summary + activation.
 //!
 //! HWP is Intel's dominant CPU frequency scaling interface from

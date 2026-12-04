@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! `narf_net`, `narf_ipc` and `narf_drivers_net_core` for the module build:
 //! the netdev as a module-owned Ethernet interface
 //! (`narf_netif_register_with_context`).

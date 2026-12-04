@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Tag8 DEVICE qualification is distinct from station1/scan6/AP7. The
 //! source, original radio facts, actual child MAC and channel are bound;
 //! native SAR/device receipts must precede SESSION1 emission.

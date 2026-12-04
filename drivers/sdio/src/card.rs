@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned 3.3-V SDIO card lifecycle over standard SDHCI PIO. References:
 //! Linux mmc/core/{sdio,sdio_ops,sdio_cis}.c and mmc/host/sdhci.c.
 

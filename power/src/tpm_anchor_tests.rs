@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixtures for the suspend service's TPM custody anchor
 //! (`power/suspend-service/tpm-anchor`, issue #1002, design
 //! §8.3).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API89 SESSION2 and API77 SESSION1 keep explicit PHY/link/broadcast
 //! ownership and disjoint selectors. Neither inherits Sc/Bz's AUX ROC6.
 //! Linux mvm/{phy-ctxt,link,mld-sta,mld-mac80211,time-event}.c.

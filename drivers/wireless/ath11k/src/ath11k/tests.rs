@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k smoke tests — co-located per project convention.
 //!
 //! Pure-data only: PCI match presence, hw_rev decode, and power-up sequence.

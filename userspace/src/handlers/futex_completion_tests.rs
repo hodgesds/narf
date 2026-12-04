@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Completion publication, cancellation and delayed-delivery races.
 use super::*;
 use crate::abi_test_support::{kernel_test_in, with_setup, TestResult};

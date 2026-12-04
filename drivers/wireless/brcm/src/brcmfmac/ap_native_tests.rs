@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Actual CR4/common rings -> msgbuf IOCTL/SCB/flows -> common Device AP
 //! frontend. No native host method is replaced, no host key/port bits set by
 //! the fixture, and TX terminal receipts come only from real published IDs.

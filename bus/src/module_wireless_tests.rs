@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exercise the actual bus/context boundary with a permanent in-tree host.
 //! This fixture models service bytes, not MediaTek firmware or RF success.
 use super::*;

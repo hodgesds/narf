@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // membarrier(2) + clock_getres(2) smoke. membarrier QUERY returns a
 // non-zero supported-command mask and a GLOBAL barrier returns 0;
 // clock_getres reports a sane sub-second resolution. Uses the raw

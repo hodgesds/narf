@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The gate-free block request path (Linux `nvme_queue_rq` and what blk-mq
 //! wraps around it): a [`NvmeRequest`] future per block request, posted on
 //! the submitting CPU's [`IoQueue`] without taking the controller's

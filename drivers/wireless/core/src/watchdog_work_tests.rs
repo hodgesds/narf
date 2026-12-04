@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The driver watchdog work: it runs the step once per period, re-queues
 //! itself, holds the device only weakly, and frees itself once the device
 //! stops or is dropped.

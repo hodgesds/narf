@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2012-2021 Advanced Micro Devices, Inc.
+// Copyright 2015-2026 Advanced Micro Devices, Inc.
+// Copyright 2022 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/display/dc/hubp/dcn20/dcn20_hubp.c (MIT)
+// - drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c (MIT)
+// - drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_offset.h (MIT)
+// - drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_sh_mask.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! AMD page-flip + cursor — atomic surface updates.
 //!
 //! Page flipping in DCN happens by updating
@@ -21,7 +33,7 @@
 //!   addresses. Only its colour keying
 //!   (`CNVC_CUR0_CURSOR0_CONTROL`) is in DPP.
 //!
-//! GPL-2.0-or-later; structural patterns adapted directly.
+//! The surface-programming sequence is adapted from these sources.
 //!
 //! ## Scope
 //!

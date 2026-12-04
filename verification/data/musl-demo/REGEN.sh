@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the demo binary from source. Run from this directory.
 #
 # Requires: GNU binutils (as + ld). No libc, no musl-gcc, no cross

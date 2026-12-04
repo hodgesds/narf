@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Core filesystem constructors. Namespace-dependent backends register from
 //! userspace; storage backends register from their driver crates.
 

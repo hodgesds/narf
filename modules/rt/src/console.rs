@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Console output in whole lines.
 //!
 //! `narf_printk` takes finished UTF-8. Writing every `fmt` fragment as its

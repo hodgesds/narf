@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The supervisor's wait is event-driven, as Linux's `hub_wq` is: it
 //! runs only when kicked (a hub status-change completion, a port status
 //! change, an explicit `kick_hub_wq`), and arms a timer only for a

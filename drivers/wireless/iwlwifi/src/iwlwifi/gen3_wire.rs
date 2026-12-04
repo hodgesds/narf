@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-versioned API89 and Sc regulatory and station wire facts.
 //! Linux fw/api/{nvm-reg,power,mac-cfg}.h, iwl-nvm-parse.c and mvm/link.c.
 use super::boot_context::{put16, put32};

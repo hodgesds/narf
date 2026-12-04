@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The RPS / RFS files over `narf_net::rps`:
 //! `/sys/class/net/<dev>/queues/rx-<n>/{rps_cpus, rps_flow_cnt}`
 //! (Linux `net/core/net-sysfs.c` `rps_cpus_attribute`,

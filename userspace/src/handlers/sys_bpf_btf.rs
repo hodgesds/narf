@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf(2)`'s `BPF_BTF_LOAD` (18).
 //!
 //! A loader hands the kernel a BTF blob describing the types its programs use;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pure-FIFO I/O scheduler.
 //!
 //! `NoopScheduler` is the simplest possible `IoScheduler` impl: one

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Module signature trailer and verification policy.
 //!
 //! A signed `.ko` ends with a fixed 104-byte trailer. Ed25519 signs

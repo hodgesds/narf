@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native legacy DP SST disable via DMUB's transmitter-control v1.7 command.
 //! Linux dcn10_link_encoder_disable_output orders PHY disable before training
 //! cleanup; legacy SST frontends must stay enabled until the backend stops.

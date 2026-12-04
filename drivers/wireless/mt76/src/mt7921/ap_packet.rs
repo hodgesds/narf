@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native AP 802.11 cut-through descriptor and Ethernet framing.
 //! This path carries software CCMP bytes unchanged: the Protected MAC bit
 //! does not select a hardware key. Linux connac2 TXWI does that only when

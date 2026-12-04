@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Real musl-static hello-world for the NARF linux-compat demo.
  *
  * Compiled with `musl-gcc -static -Os`, this binary drags musl's

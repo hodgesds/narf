@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! One shared native EE view for async wireless control and synchronous stack
 //! drains. No executor task is needed to complete DHCP/native packet receipts.
 use super::{

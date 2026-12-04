@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Scoped namespace/register-table ownership for serialized kernel smokes.
 
 use core::sync::atomic::{AtomicBool, Ordering};

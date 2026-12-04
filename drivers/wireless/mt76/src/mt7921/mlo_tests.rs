@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MLO lifecycle smokes (MT7925/CONNAC3) over plan-level fixtures:
 //! no session, no hardware. The UNI builders are fixture-validated
 //! here; the native join path that drives the single-link dispatch

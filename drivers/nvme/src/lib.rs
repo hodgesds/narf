@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-nvme — NVMe host driver, dual-build.
 //!
 //! Single-driver crate: the whole crate is dual-build (built-in rlib or a

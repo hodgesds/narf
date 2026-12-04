@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 9P2000 volume — `FsInstance` adapter.
 //!
 //! Mounts a 9P session over any `Transport` impl: issues Tversion +

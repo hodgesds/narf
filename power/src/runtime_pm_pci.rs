@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI bus layer of runtime PM: Linux `drivers/pci/pci-driver.c`
 //! `pci_pm_runtime_{idle,suspend,resume}` with `pci_save_state` /
 //! `pci_restore_state` and `pci_finish_runtime_suspend` /

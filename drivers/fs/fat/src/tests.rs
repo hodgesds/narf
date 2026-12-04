@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-test entries for FAT logic that has no kernel-runtime
 //! dependency (BPB version detection, LFN-checksum, SFN reassembly,
 //! FAT entry codec). Mounted I/O paths exercise via the higher-level

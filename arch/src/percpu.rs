@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): include/linux/percpu.h.
+
 //! Per-CPU storage primitive.
 //!
 //! Today's BSP-only NARF kernel takes shortcuts on per-CPU state:

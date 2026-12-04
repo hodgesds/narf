@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! AP_TX_POWER_CONSTRAINTS_CMD v1, Linux mld/power.c and fw/api/power.h.
 //! IEEE TPE parsing reuses the existing family-independent wire parser
 //! (`narf_wireless::txpower`, promoted out of the ath11k driver crate).

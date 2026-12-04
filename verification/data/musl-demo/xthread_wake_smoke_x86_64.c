@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Cross-thread readiness wake matrix.
 //
 // A thread parked in a readiness wait must wake when ANOTHER thread makes

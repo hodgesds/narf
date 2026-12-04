@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The `enospc` scenario: running out of space under `narf.disks=root-rw`.
 //!
 //! A commit that runs out of metadata space aborts the transaction, and with

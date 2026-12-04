@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ACI (Admin Command Interface) transport for the E610.
 //!
 //! Grounding: Linux ixgbe @ cbbddb6 (`ixgbe_e610.c`

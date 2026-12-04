@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sealed original native host + actual Controller/Card lifetime receipt.
 //! Identity/currentness only: no RF, interface, key or DATA grant follows.
 use alloc::sync::Arc;

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Reserve a PCI function before hardware access and quarantine only that
 //! function until its actual retirement completes. No guard crosses I/O.
 use super::RtlwifiDevice;

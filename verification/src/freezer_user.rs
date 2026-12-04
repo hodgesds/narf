@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The task freezer against a real user task (`verification/freezer`).
 //!
 //! A user program counts in a data page until the kernel sets a flag

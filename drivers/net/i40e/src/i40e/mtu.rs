@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Per-family MTU policy for i40e (X710/XL710/XXV710/X722) — issue #802.
 //!
 //! Grounding (never fabricated; see the PR body for the citations):

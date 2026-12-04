@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 use super::super::radio_tables_a::{BB as BB_A, NCTL as NCTL_A, RF_A as RF_A_A, RF_B as RF_B_A};
 use super::super::radio_tables_b::{BB, GAIN, NCTL, RF_A, RF_B};
 use super::*;

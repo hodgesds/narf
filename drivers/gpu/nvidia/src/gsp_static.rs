@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GET_GSP_STATIC_INFO parse — the GPU facts the GSP reports post-boot.
 //!
 //! Right after `GSP_INIT_DONE` the host sends `GET_GSP_STATIC_INFO`

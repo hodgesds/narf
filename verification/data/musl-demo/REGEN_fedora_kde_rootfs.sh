@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build a Fedora 43 + KDE Plasma 6 rootfs and pack it into a NARF-mountable
 # ext2 image at target/narf-fedora-vblk.img.
 #

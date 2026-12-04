@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT */
+/* Linux kernel credits: see LICENSES.md. */
+
 /*
  * VENDORED, UNMODIFIED upstream source — DO NOT EDIT below this header.
  * Source : weston shared/os-compatibility.c  (tag 9.0.0, commit 04d3ae265d8d8f84352c8dac21ec40b2fe07e7d2)

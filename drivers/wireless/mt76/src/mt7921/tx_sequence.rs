@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! One actual user MPDU's native sequence observation for BA restart.
 //! Linux mt76_connac2_mac.h TXS0/1/2/3, mt7921/mac.c TXS records,
 //! mt76_connac_mac.c:579..587 (HOST TXS disables hardware A-MSDU).

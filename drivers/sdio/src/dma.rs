@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! SDHCI host DMA engine state: ADMA2 descriptor table, align buffer and
 //! the bounce buffer every data command goes through.
 //!

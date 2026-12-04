@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! `firmware-N.bin` — the IE container Linux prefers over the separate
 //! `amss.bin` / `m3.bin` files.
 //!

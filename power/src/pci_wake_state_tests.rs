@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact endpoint D-state admission and non-executing power-method discovery.
 use super::*;
 use alloc::collections::BTreeMap;

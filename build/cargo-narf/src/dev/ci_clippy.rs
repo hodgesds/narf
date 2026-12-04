@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Lint explicitly selected packages with the kernel's feature contexts.
 use std::collections::BTreeSet;
 use std::path::Path;

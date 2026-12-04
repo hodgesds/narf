@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UDF (Universal Disk Format / ECMA-167 / OSTA UDF 2.60) read-only
 //! filesystem driver for NARF.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MAC context command — iwlwifi firmware MAC_CONTEXT_CMD (0x28) and
 //! TIME_EVENT_CMD (0x29).
 //!

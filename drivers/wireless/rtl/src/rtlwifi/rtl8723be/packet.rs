@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723BE packet owner: TX descriptor fill, RX descriptor query, RX
 //! C2H dispatch, station-owner notify calls, and packet-path admission.
 //!

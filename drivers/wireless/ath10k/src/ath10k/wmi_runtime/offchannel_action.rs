@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Exact action descriptor and temporary DA-peer ownership inside one ROC.
 use super::*;
 use crate::ath10k::htt_runtime::tx::{Kind, Parameters};

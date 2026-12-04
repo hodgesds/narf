@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Station hardware key offload for the RAW receive image (Linux ath10k
 //! `rawmode=1 cryptmode=0`). The shared `station_security::Security` owner
 //! stays the RSNA, PN and replay authority; it reports each committed

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! BCM43602 firmware-owned HT40/SGI40 over actual CR4/common rings.
 use super::*;
 use crate::cyw43439::phy_fixture::{Wide, WideFault};

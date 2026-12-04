@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! mac80211's station Action-frame consumers, the station FRAME route of
 //! ieee80211_mgmt_tx / iwl_mvm_mac_tx / iwl_mld_get_tx_queue_id, and the
 //! frame the AP station's queue sends.

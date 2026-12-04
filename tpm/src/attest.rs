@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 attestation structures, the remote-party verifier, and
 //! the measurement-hooks seam (#945).
 //!

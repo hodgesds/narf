@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 KIQ and one kernel compute queue (MEC1 pipe 0 queue 0), mapped
 //! through the KIQ with `SET_RESOURCES` + `MAP_QUEUES` exactly as Linux does
 //! without MES. Sources: gfx_v10_0.c (`kiq_setting`, `compute_mqd_init`,

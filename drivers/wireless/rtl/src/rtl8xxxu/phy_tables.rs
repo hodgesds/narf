@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2014 - 2017 Jes Sorensen <Jes.Sorensen@gmail.com>
+// Copyright(c) 2007 - 2011 Realtek Corporation. All rights reserved.
+// Copyright (c) 2014 - 2016 Jes Sorensen <Jes.Sorensen@gmail.com>
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h (GPL-2.0-only)
+// - drivers/net/wireless/realtek/rtl8xxxu/core.c (GPL-2.0-only)
+// - drivers/net/wireless/realtek/rtl8xxxu/8188e.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Shared PHY/RF/MAC register-init table representation used by every
 //! per-chip integration module.
 //!
@@ -14,7 +24,7 @@
 //! convention via the `is_sentinel` predicate so the apply-loop logic is
 //! identical across chips.
 //!
-//! ## References (GPL-2.0-or-later)
+//! ## Linux references (GPL-2.0-only)
 //!
 //! - `drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h` lines ~1100–1140
 //! - `drivers/net/wireless/realtek/rtl8xxxu/core.c::rtl8xxxu_init_mac`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Every BIP suite (IEEE 802.11-2020 12.5.4): BIP-CMAC-128 (8-octet MIC),
 //! BIP-CMAC-256, BIP-GMAC-128 and BIP-GMAC-256 (16-octet MIC). The AAD and
 //! the authenticated body are the CMAC-128 ones (`build_bip_aad`,

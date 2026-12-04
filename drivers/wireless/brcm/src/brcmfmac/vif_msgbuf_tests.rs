@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Secondary firmware interface over the actual BCM43602 CR4/msgbuf rings:
 //! Linux 7.3-rc4 `msgbuf.c` addresses IOCTLs with `msg.ifidx` and
 //! correlates completions by transaction id only (the completion's ifidx

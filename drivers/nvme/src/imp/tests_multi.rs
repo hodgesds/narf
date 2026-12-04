@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multi-controller NVMe smokes: a model of two controllers registering
 //! their namespaces (naming, identity, partition scan, `narf.disks` guard,
 //! controller-node policy), the namespace-scan decoders, and — under

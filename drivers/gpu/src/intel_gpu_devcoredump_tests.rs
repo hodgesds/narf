@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native fixed-layout/capability/retention conversations. Opaque corrupt
 //! firmware words never influence the bounded copies. Source contract: MIT
 //! Linux b90c984d xe_devcoredump.c and xe_guc_{log,ct}.c snapshots.

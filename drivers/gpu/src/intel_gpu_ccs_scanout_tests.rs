@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Compressed primary fixtures: the modifiers' plane rules and the plane
 //! registers of an AuxCCS (display 14) and a flat-CCS (display 20)
 //! scanout, written out from drm_fourcc.h, intel_fb.c and

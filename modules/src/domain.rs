@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Domain placement for loaded modules.
 //!
 //! Every NARF module declares a `target_domain=<name>` author hint in its

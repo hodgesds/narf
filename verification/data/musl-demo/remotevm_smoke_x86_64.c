@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Remote process-memory access smoke: PTRACE_PEEK*/POKE*,
 // process_vm_readv/process_vm_writev and /proc/<pid>/mem, against a forked
 // (copy-on-write) child stopped under PTRACE_TRACEME — exactly the shape

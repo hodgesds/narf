@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display 14+ HDMI and DP audio (`narf.intel.hdmi14_ext=1`): the codec
 //! half of Linux 7.4 `intel_audio.c` for the external routes, and the audio
 //! component (`intel_audio_component_ops`) the HDA driver reads ELDs and

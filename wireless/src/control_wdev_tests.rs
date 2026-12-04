@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual typed control registration/namespace grants, with no netdev.
 //! These boundary fixtures make no native started-wdev or RF-grant claim.
 use super::*;

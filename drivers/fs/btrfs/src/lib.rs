@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Clean-room read-write btrfs driver for single- and multi-device filesystems.
 //!
 //! The on-disk format is decoded per the authoritative kernel definitions in

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Big-endian, MSB-first bit-field access for mlx4 context structures.
 //!
 //! ConnectX-3 context structures (QP/CQ/EQ) are mostly byte-aligned

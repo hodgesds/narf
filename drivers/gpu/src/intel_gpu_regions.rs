@@ -1,3 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright © 2013 Intel Corporation
+// Copyright © 2022 Intel Corporation
+// Copyright © 2019 Intel Corporation
+// Copyright 2003 Tungsten Graphics, Inc., Cedar Park, Texas.
+// Copyright © 2023 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/intel_uncore.c (MIT)
+// - drivers/gpu/drm/i915/gt/intel_gt_regs.h (MIT)
+// - drivers/gpu/drm/i915/display/intel_de.h (MIT)
+// - drivers/gpu/drm/i915/i915_reg.h (MIT)
+// - drivers/gpu/drm/xe/regs/xe_engine_regs.h (MIT)
+// - drivers/gpu/drm/xe/regs/xe_gt_regs.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Intel iGPU MMIO register-block enumeration.
 //!
 //! Unlike AMD's GPUs (where the on-die IP discovery table at the top
@@ -19,8 +35,7 @@
 //!
 //! ## References
 //!
-//! NARF is GPL-2.0-or-later as of 2026-05-20, so the offsets and
-//! block boundaries here are adapted directly from Linux:
+//! The offsets and block boundaries come from the Linux sources below.
 //!
 //! - `drivers/gpu/drm/i915/intel_uncore.c` — the MMIO-accessor
 //!   layer that picks the right forcewake domain per address; its

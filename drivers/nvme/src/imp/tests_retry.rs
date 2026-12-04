@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timeout → reset → replay smokes: `run_with_replay` and the last look at
 //! the CQ, driven through the registry's block device against QEMU's NVMe
 //! controller with the test-only fault hooks.

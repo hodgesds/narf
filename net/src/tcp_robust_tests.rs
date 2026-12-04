@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for the TCP behaviours long, large, paced and lossy streams
 //! depend on. Each one pins a bug the net-smoke robustness phases found
 //! (`verification/data/musl-demo/netserve_smoke_x86_64.c` §8) to the stack

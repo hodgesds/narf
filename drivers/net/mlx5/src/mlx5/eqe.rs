@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Event Queue Entry (EQE) — Stage 15.
 //!
 //! Reference: public Mellanox PRM §16.4 (Event Queue) + §16.4.5

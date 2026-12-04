@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI power operations for a live module-owned endpoint.
 use super::*;
 use crate::pci::device_power::DevicePower;

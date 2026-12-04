@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! PCI IDs and Linux ath10k PCIe register maps. All active BAR accesses
 //! select `HwRev::registers`; RTC SoC, PCI-local, core and CE windows have
 //! different bases on QCA988X, QCA6174/9377 and QCA99X0-class silicon.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ICMP socket layer — echo (SOCK_DGRAM IPPROTO_ICMP) and raw
 //! (SOCK_RAW IPPROTO_ICMP).
 //!

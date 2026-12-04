@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! RTL8822BU chip-specific init, PHY tables, RF tables, IQ/LC cal, 5 GHz.
 //!
 //! RTL8822BU: 802.11ac 2x2 USB (Wi-Fi 5).

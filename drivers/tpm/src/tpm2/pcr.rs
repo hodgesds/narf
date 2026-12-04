@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 PCR (Platform Configuration Register) bank model.
 //!
 //! PCRs hold cumulative measurements of the platform boot sequence.

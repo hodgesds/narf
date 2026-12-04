@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Type-C and USB4 sink discovery through DMUB. Connector events request a
 //! rescan; a UCSI connector number is never used as a GPU PHY/AUX index.
 use super::amdgpu_dmub::{Channel, Dmub, Error};

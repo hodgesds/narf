@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-test entries for the 9P2000 protocol layer.
 //!
 //! Pure-logic tests cover the wire-format codec (header, qid, stat,

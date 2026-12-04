@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Regression smoke for the SYSRET rcx/r11 clobber on the syscall-path
 // rt_sigreturn. An ASYNCHRONOUS signal (SIGALRM via setitimer) is delivered on
 // NARF's timer-IRQ return-to-user while a tight asm loop holds sentinels in

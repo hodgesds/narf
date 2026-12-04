@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! SGI40 over the retained native service/association/CE/HTT/RSNA owner.
 //! Firmware bit0800, IEEE bit0040, RC bit04 and HT-SIG GI bit7 are
 //! independent source-cited facts; no production encoder generates vectors.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The firmware error dump file (B28 part 3). Linux hands the ini dump
 //! (fw_ini_dump.rs) to `dev_coredumpsg`: devcoredump keeps one dump per
 //! device (a new one is dropped while it exists), readable for

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `cargo narf smoke btrfs-rootrw-interop`: prove that `narf.disks=root-rw`
 //! writes leave a CachyOS-shaped btrfs root `btrfs check`-clean.
 //!

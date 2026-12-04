@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device-frame revocation (`address_space::revoke_device_frames`): every
 //! leaf of the range goes from every named address space while VMAs, slots
 //! and metadata-only aliases stay; census refusals change nothing; no leaf

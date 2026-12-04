@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! ML reconfiguration vectors: the request builder against golden bytes
 //! hand-computed from Linux `ieee80211_build_ml_reconf_req`, and the
 //! response's status duples and Group Key Data as

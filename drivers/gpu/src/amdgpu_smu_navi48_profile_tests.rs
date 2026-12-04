@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::super::profile::{DS_DCFCLK, GFX_ULV, SLEEP};
 fn smu14_resume_replays_factory_workload_before_low_power_readmission() -> TestResult {
     let (_pool, mut old) = powered();

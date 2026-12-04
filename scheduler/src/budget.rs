@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU budget types + accounting.
 //!
 //! Spec: `scheduler/specification/spec.md` §3.4. A `ResourceBudget`

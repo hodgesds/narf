@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mSBC — Modified SBC codec for Bluetooth HFP Wideband Audio.
 //!
 //! mSBC is the fixed-parameter variant of SBC mandated by HFP 1.6+

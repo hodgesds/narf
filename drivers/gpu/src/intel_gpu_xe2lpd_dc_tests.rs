@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-20 (Xe2_LPD) DC service fixtures (§17 10.5). Expected values
 //! are worked by hand from Linux b90c984d: intel_dmc.c (`dmc_firmware_default`
 //! `xe2lpd_dmc.bin`, `XE2LPD_DMC_MAX_FW_SIZE`, `intel_dmc_load_program`'s

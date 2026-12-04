@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The protocol and cipher parameters of an RSN / WPA supplicant
 //! association (`sm->proto`, `sm->pairwise_cipher`, `sm->group_cipher`,
 //! `sm->ap_wpa_ie`) and the rules that depend on them: the

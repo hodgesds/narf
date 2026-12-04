@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The protocol-independent receive core: Linux `__netif_receive_skb_core`
 //! (net/core/dev.c), the part of the receive path between the XDP hook
 //! and the protocol handlers.

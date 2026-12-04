@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMBus RMI4 attention pump (issue #1682).
 //!
 //! Follow-up to the transport in [`crate::smbus_rmi`]: the

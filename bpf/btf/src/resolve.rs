@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Whole-graph validation: id bounds, cycle rejection, size computation, and
 //! the cross-type checks that need a resolved size to state.
 //!

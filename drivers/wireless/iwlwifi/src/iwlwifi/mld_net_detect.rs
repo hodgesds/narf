@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 WoWLAN net-detect of the MLD-API station interface: an unassociated
 //! station's scheduled scan, run by firmware in D3, wakes the host when a
 //! match set is seen. AX210 API89 follows `mvm/d3.c`

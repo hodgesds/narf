@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real capability/PCI/BAR view plus independent source hardware semantics.
 // All storage is owned fixture RAM, never ECAM or a physical GPU. Every model
 // access first executes the actual AuthorizedWindow per-raw guard. W1C/reset

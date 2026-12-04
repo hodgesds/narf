@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Signed, per-device RTL8188EU conducted-power qualification.
 //!
 //! Linux 8188e.c selects rtl8188f_set_tx_power, which programs raw factory

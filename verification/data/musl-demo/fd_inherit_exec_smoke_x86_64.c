@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A dup()'d descriptor survives execve; FD_CLOEXEC ones do not.
 //
 // kwin launches Xwayland with a pre-connected Wayland socket: it creates a

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Native Device/Radio/Packet generations, real DMA and reactive Open/WPA2
 //! peers. Every new model channel runs the production cold reset, EEPROM read,
 //! INI/modal/detector/CTL and analog calibration before MAC/ring preparation.

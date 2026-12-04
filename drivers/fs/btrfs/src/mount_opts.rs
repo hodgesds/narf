@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `mount -t btrfs` option parsing (`fs/btrfs/super.c::btrfs_parse_param`).
 //!
 //! The options a distro fstab carries are accepted and recorded on the

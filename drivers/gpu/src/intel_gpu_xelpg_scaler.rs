@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 (Meteor Lake) pipe scaler for panel fitting: Linux's window,
 //! scaler admission and register image.
 //!

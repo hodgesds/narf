@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen11 (Ice Lake / Elkhart Lake / Jasper Lake) CDCLK computation and
 //! change sequence.
 //!

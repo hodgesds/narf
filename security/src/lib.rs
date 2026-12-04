@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-security — KSPP-style hardening aggregator.
 //!
 //! Spec: `security-model/specification/`. This crate sits above the

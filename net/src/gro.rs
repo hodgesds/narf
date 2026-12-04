@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Software generic receive offload (GRO): coalesce consecutive in-order
 //! segments of one TCP flow into a single larger frame before the stack
 //! processes them, the receive-side mirror of TSO/GSO. Fewer trips through

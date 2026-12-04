@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The per-queue qdisc (`net/txq/qdisc`): Linux's `pfifo_fast` under `mq`
 //! for a device with a transmit-queue contract. Expected values follow
 //! `net/sched/sch_generic.c` (`prio2band`, `pfifo_fast_enqueue` /

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interrupt-delivery smokes: SMP2P virtual interrupts and GIC handler
 //! cookies routed into `Q6v5::signal`, IPCC demux. RAM/MMIO fixtures
 //! (no Qualcomm hardware); the GIC distributor path itself is covered

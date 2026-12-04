@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 // Extracted from actual Linux B common/table source.
 pub(super) const RECIPE: [u8; 32] = [
     210, 237, 107, 48, 144, 84, 50, 148, 254, 70, 219, 34, 87, 148, 60, 247, 146, 189, 40, 216,

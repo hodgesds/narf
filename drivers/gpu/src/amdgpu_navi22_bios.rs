@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The VBIOS command tables Linux DC executes for Navi22 display bring-up.
 //!
 //! DCN3.0 sets `debug.dmub_command_table` (`dcn30_resource.c`), so while

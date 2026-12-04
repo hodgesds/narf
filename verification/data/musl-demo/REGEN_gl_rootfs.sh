@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build an Alpine rootfs with the REAL desktop GL stack — Mesa's virgl
 # gallium driver, GBM, EGL/GLES — plus kmscube and glmark2-drm. This is
 # the Mesa-in-guest counterpart of the

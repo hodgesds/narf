@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! One original32-byte native PHY-status record, Linux rtw8821c/rtw8822c
 //! query_phy_status_page{0,1}. This carries no peer/key/radio authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

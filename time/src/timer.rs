@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timer wheel — Linux `kernel/time/timer.c` (`timer_list`).
 //!
 //! Coarse kernel timeouts that are usually cancelled before they fire run

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI adapter for the real Stop Endpoint / Set TR Dequeue coordinator.
 //! Serves both the bulk TDs (`Xhci::stop_bulk`) and the isochronous
 //! TDs (`Xhci::stop_isoch`, #885 timeout retirement): the coordinator

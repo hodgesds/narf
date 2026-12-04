@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Additive fragment train/protected-reassembly interface. This is not native
 //! fragmentation support and grants no RF, DMA, source or controlled port.
 use super::*;

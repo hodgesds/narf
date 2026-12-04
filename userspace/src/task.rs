@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Refcounted task lifetime — NARF's `task_struct`.
 //!
 //! Linux mapping: `Arc<Task>` ≙ `task_struct` + its refcount

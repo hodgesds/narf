@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! KPTI — Kernel Page Table Isolation gate.
 //!
 //! KPTI is the dual-page-table mitigation for Meltdown (CVE-2017-5754):

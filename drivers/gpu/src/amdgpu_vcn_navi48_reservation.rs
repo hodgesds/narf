@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact transactional admission for requested retained native proof arenas.
 use super::*;
 pub(crate) const fn proof_bytes(ibs: bool, decode: bool, encode: bool) -> u64 {

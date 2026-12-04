@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DP 128b/132b SST video: the HPO stream encoder on a trained
 //! 128b/132b link, as Linux's dcn401_enable_stream, update_sst_payload and
 //! dcn31_hpo_dp_stream_enc_dp_unblank bring it up (RGB black from the

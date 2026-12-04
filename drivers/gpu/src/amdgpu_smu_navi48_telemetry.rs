@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 PMFW telemetry decoding: SMU14.0.2 `SmuMetricsExternal_t` and the
 //! thermal/fan/power limits of the firmware board table. Layout provenance is
 //! Linux smu14_driver_if_v14_0.h and smu_v14_0_2_pptable.h; decoding follows

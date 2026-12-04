@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// Copyright(c) 2019-2022 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! RTL8852C DPK register programs, generated verbatim from Linux
 //! rtw8852c_rfk_table.c (`Entry(kind, path, address, mask, data)`).
 use super::super::Entry;

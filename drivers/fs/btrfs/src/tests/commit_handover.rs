@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The commit hand-over (Linux `TRANS_STATE_UNBLOCKED`): a commit's trees are
 //! frozen and published before its write-out, and the next transaction opens
 //! while the previous one is still being written.

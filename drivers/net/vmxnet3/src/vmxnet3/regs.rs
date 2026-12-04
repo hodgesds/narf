@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! vmxnet3 register offsets, command codes, sizing constants.
 //!
 //! All values come from VMware's GPL-2.0 `vmxnet3_defs.h`

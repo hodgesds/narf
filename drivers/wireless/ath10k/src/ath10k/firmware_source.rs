@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Exact immutable loader records retained by the same BMI/mission owner.
 //! No registry-name reopen can replace executable or calibration authority.
 use crate::firmware_asset::Asset;

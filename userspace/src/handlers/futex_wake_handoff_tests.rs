@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Handler-driven futex wake routing (benchmark variant B4).
 //!
 //! `FutexWaiter::wake` must route an urgent wake of a handler-driven

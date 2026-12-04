@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact AE GPIO radio-switch sample, hw.c::gpio_radio_on_off_checking.
 //! Caller supplies the original measured Version/polarity. No rfkill default
 //! or the unrelated EE0x6c BIT31 test can authorize this combo device.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked RTL8922A MAC0/PCIe/SCC TRX configuration while packet DMA is held.
 //! Linux mac_be.c::trx_init_be (dmac_init_be then cmac_init_be, IMRs and host
 //! release-report setup). Native HAXI remains positively stopped throughout;

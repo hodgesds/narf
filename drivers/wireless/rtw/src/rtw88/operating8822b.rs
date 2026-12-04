@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8822BE ("B22") operating/station record family after the `N2BQ` IQK.
 //!
 //! `N2BP` is the parked 2T2R legacy operating-power record (the B22

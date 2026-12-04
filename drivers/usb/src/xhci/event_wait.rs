@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared bounded command/transfer waiter and queue pressure policy.
 //! Unrelated hardware traffic must never hide a queued completion behind an
 //! unbounded drain, or prevent a deadline check and cooperative yield.

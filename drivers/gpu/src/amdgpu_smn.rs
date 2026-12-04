@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raphael's indirect register pairs: NBIO's `PCIE_INDEX2`/`PCIE_DATA2` for SMN
 //! registers past the MMIO BAR, and its PCIe port pair (`RSMU_INDEX`/`DATA`).
 //!

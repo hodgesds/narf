@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw Xe queue flags -> retained policy -> actual GuC CT, not a codec fixture.
 // MIT Linux b90c984d: xe_exec_queue.c1105–1122, xe_guc_submit.c505–526,
 // guc_klvs_abi.h133 and guc_actions_slpc_abi.h177 give independent literals.

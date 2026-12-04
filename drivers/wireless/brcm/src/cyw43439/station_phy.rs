@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Firmware-owned HT20/40 and native-qualified VHT80 admission. Linux brcmfmac/cfg80211.c
 //! brcmf_setup_wiphybands, brcmf_update_ht_cap and brcmf_get_assoc_ies.
 use super::{channel, get_var, policy::TxGrant, set_var, Error, Fullmac, Station, MAX_REPLY};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Qualcomm WCN6855 USB firmware transport.
 //!
 //! WCN6855 USB parts expose a small DFU protocol before normal HCI use:

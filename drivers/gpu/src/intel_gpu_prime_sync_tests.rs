@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native PRIME fd -> shared reservation -> CPU/GPU admission conversations.
 use super::*;
 use crate::{drm_devfs_bridge::intel_dma_buf_file, intel_gpu_fence::CompletionFence};

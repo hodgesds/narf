@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Device register behavior for real native calibration fixtures. Emulates
 //! actual busy/completion bits and measurement registers, never a driver-side
 //! coefficient/NF/native ticket receipt. All algorithms run production code.

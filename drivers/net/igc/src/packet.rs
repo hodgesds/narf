@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Checked advanced-descriptor packet preparation; no packet bytes are
 //! published before validation and checksum seed construction succeeds.
 

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Probe retains the exact parked PCI binding; executor-time asset resolution
 //! runs after Stage::Late. Only pre-attempt denial is retryable.
 use super::{device::Device, rx_rfh::CompletionFormat, ChipConfig};

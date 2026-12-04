@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bridge module: evaluate a device's _PRT / _CRS / _STA via the AML
 //! method evaluator and decode the returned Value into structured
 //! routing / resource entries.

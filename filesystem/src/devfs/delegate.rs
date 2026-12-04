@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Writable overlay for driver-provided `/dev` subdirectories.
 //!
 //! `/dev/dri` and `/dev/snd` are served by delegates the GPU and sound

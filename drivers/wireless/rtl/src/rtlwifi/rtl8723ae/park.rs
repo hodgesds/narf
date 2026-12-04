@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Restrictive host admission closure only. Never a reset, RF restore,
 //! on-air completion or DMA-idle/reclamation receipt.
 use crate::rtlwifi::firmware_transport::{Error, Io};

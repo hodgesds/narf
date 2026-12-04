@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Native firmware conversation data, independent of station_phy encoders.
 //! HT shape follows Linux brcmf_update_ht_cap; WMM is an IEEE parameter IE.
 use alloc::{vec, vec::Vec};

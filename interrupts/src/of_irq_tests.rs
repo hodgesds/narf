@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `of_irq_parse_raw` for PCI INTx (`interrupts/of_irq`): a single host
 //! bridge map to the GIC, a two-hop map through an intermediate nexus (a
 //! router with its own `#address-cells` and mask), an edge SPI, and the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read repair of a bad mirror copy (Linux `btrfs_repair_io_failure`): a
 //! read that verified a good copy after a bad one rewrites the bad copy,
 //! and nothing else — never on a read-only mount, never when both copies are

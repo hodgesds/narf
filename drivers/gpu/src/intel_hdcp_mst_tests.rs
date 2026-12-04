@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HDCP over DP MST fixtures (`intel_dp_mst_hdcp_shim`'s stream side and
 //! the multi-stream paths of `intel_hdcp.c`), on the register, sink and
 //! firmware models of `intel_hdcp_tests.rs`.

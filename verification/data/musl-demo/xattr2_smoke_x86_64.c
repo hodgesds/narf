@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // xattr l*/f*/remove variants smoke. Exercises the symlink-nofollow
 // (l*) aliases, the fd-based (f*) family, and the remove paths. Success
 // token "xattr2-ok".

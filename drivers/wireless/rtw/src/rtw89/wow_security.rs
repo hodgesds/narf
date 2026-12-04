@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B security CAM for the WoW window only, Linux 7.3-rc4 `cam.c`
 //! (`rtw89_cam_sec_key_install`, `rtw89_cam_get_addr_cam_key_idx`,
 //! `rtw89_cam_fill_addr_cam_info`) and `wow.c`

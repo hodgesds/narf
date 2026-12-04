@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 1999 - 2024 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/ixgbe/ixgbe_82599.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! ixgbe Flow Director (FDIR) — signature + perfect-match filters, ATR primitive.
 //!
 //! Grounding: Intel 82599 Datasheet rev. 2.6 (322429-007, Dec 2010,

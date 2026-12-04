@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux `/proc/schedstat` (version 17) counters.
 //!
 //! Linux keeps these in `struct rq` and `struct sched_domain` under

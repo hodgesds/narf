@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Read-only retained authority for actual carrier/host frame publication.
 //! Unlike a readiness snapshot this encloses the publication in current
 //! signed-source and PCI invocations, without retaining device/ring locks.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! QCA6174/9377 host PCI sleep vote, not station RF power save.
 //!
 //! Linux7.2 pci.c::ath10k_pci_{wake,sleep,ps_timer}: every MMIO operation

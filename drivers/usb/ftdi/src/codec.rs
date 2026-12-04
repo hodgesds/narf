@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! FTDI FT232/FT2232/FT4232 wire codec, shared by both builds.
 //!
 //! Pure constants and arithmetic, no I/O and no allocation: the built-in

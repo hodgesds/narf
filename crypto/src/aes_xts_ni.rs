@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-XTS (IEEE 1619) on AES-NI, for the dm-crypt `aes-xts-plain64` data
 //! path.
 //!

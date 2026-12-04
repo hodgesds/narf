@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+
 //! igb SR-IOV / VMDq — PF-side virtualization: VT mode, VMDq pool
 //! registers, the VF mailbox, and the PF/VF message interface.
 //!

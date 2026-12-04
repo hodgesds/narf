@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-20 (Xe2_LPD) native fixtures. Expected values are worked by hand
 //! from Linux b90c984d (intel_display_device.c, intel_cdclk.c,
 //! skl_watermark.c, intel_ddi.c, intel_display.c, intel_dmc.c,

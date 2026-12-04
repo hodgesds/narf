@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SDHCI command descriptors for CMD0 / CMD3 / CMD5 / CMD7 / CMD52 / CMD53.
 //!
 //! References:

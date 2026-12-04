@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/x86/include/asm/svm.h
+// - arch/x86/include/asm/cpufeatures.h
+
 //! SVM feature detection (AMD).
 //!
 //! Spec: `arch/specification/virt-confidential.md` §2.

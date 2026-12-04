@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Source-style same-primary20/40 transitions. No DMA resource is reclaimed.
 use super::super::super::ht::{self, Geometry};
 use super::*;

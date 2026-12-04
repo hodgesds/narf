@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SdioFunction` abstraction — per-function CMD52 / CMD53 surface.
 //!
 //! Reference: SDIO Simplified Specification v3.00 §5 (I/O commands).

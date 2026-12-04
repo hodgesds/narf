@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852C PCIe SCC post-WCPU MAC preparation: the `RTL8852C` branches of
 //! Linux mac.c `rtw89_mac_init` (after `rtw89_mac_partial_init`), i.e.
 //! rtw8852c.c `rtw8852c_mac_enable_bb_rf`, `sys_init_ax`, `trx_init_ax`

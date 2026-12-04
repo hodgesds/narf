@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `poll(2)` — synchronous readiness-wait on a set of file descriptors.
 //!
 //! Linux ref: `fs/select.c` `do_poll` / `poll_poll`.

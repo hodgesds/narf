@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Inactive C21 table prefix from rtw8821c_phy_set_param. No calibration.
 use crate::rtw88::{
     efuse::Factory8821c,

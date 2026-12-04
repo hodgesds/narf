@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Broxton / Gemini Lake DPIO display PHY (Gen9 LP, display 9 and 10).
 //!
 //! MIT Linux v6.12 `display/intel_dpio_phy.c` (`bxt_dpio_phy_info`,

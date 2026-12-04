@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TDLS on a station interface: NL80211_CMD_TDLS_MGMT / TDLS_OPER
 //! (cfg80211 `nl80211_tdls_mgmt`, `nl80211_tdls_oper`), the TDLS-peer
 //! cases of `nl80211_new_station` / `nl80211_set_station`

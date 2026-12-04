@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Literal codecs accompany actual native owner cases. SESSION fixtures
 //! deliberately grant no API77/API89 native role or PHY/power receipt.
 use super::*;

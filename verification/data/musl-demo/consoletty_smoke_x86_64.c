@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Console-is-a-tty smoke. stdin (fd 0) must look like a real terminal so
 // an interactive shell draws a prompt and line-edits: isatty(0) true,
 // tcgetattr returns a cooked-mode termios (ICANON|ECHO set), and

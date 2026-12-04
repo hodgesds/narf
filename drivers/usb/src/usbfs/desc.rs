@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Configuration-descriptor walks usbfs needs: every alternate setting
 //! with its endpoints (Linux keeps these parsed in `usb_host_config`;
 //! NARF keeps the raw blobs in [`crate::usbdev::UsbDev::configs`]).

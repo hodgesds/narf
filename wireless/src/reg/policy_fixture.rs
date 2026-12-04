@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Test-only Python cryptography Ed25519 vector over BLAKE3(NRGD payload).
 // Public RFC8032 section7.1 key; never a deployment policy or production key.
 const PAYLOAD: [u8; 28] = [

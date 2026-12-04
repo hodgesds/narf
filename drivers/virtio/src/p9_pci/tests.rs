@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): net/9p/trans_virtio.c.
+
 //! virtio-9p smokes — clean room (VirtIO 1.2 §5.9 + 9P2000.L spec).
 
 #![cfg(target_arch = "x86_64")]

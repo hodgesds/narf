@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Per-CPU and per-task CPU time accounting.
 //!
 //! Linux reference: `kernel/sched/cputime.c` with `VIRT_CPU_ACCOUNTING_GEN`

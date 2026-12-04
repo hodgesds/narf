@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! A scripted wpa_supplicant over nl80211 against the composed ath11k
 //! fake: the external-supplicant path wpa_supplicant takes on a mac80211
 //! driver (SME in userspace, no handshake offload). The "supplicant" is the

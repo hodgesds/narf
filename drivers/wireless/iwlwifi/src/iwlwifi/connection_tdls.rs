@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! TDLS peers of the Gen3 station connection (AX210 mvm API89 MLD-API and
 //! Bz/Sc mld): the data-path hooks (tx.c `ieee80211_lookup_ra_sta` /
 //! `ieee80211_build_hdr` for a TDLS peer, rx.c no-DS data) and the

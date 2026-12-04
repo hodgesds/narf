@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux x86_64 `rt_sigframe` layout and the FPU/xstate part of a signal
 //! frame, shared by every NARF signal-delivery path (the live-trap-frame path
 //! in `frame/` and the own-stack `UserState` path in `userspace/`).

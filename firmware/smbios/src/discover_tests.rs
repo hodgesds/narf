@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for boot-time SMBIOS discovery (`discover.rs`): Linux
 //! `dmi_scan.c` entry-point checks, EFI configuration-table lookup,
 //! the 0xF0000 scan, `dmi_decode_table` walk bounds, raw-structure

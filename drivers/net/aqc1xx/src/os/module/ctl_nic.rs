@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! `narf_net::nic` for the module build: the kernel's ethtool types and
 //! constants (`net/src/nic.rs`, generated text, kept identical), and the
 //! `NicControl` methods a module carries across the KABI.

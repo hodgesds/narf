@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Concrete provider lifetimes for native emission fences. These observations
 //! contain no capability and can only deny an otherwise authorized operation.
 use alloc::{

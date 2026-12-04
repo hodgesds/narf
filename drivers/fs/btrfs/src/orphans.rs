@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux's orphan-inode lifetime: unlink changes names, final eviction frees
 //! data. The on-disk record makes the same distinction survive a crash.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD AOAC (Always-On Always-Connected) — Modern Standby / S0ix.
 //!
 //! Modern Standby replaces S3 sleep on current AMD laptops.  Instead

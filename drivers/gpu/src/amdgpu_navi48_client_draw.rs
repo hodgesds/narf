@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual GFX12 NGG/PS rectangle through native client jobs and distinct roots.
 //! Uncertain jobs keep every code, data, geometry-ring and page-table owner.
 use super::{Arc, OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};

@@ -1,5 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright(c) 2009-2010 Realtek Corporation.
+// Linux source references (see LICENSES.md):
+// - drivers/net/wireless/realtek/rtlwifi/rtl8821ae/table.c
 // Reviewed Rust hardware table data generated mechanically from Linux
 // drivers/net/wireless/realtek/rtlwifi/rtl8821ae/table.c (RTL8821AE arrays only).
 // source sha256: a0346ae86fc897f5cab3a567a21c0e32a48f34605139ac05fd658c54dbba595b

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Filesystem-navigation smoke. Exercises the directory-fd path that a
 // real Linux shell relies on: chdir into /bin, confirm getcwd reflects
 // it, then opendir(".") + readdir() (which musl implements as

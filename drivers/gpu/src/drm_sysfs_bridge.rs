@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM sysfs bridge — real PCI descendants at
 //! `/sys/devices/pci<domain>:<bus>/<BDF>/drm/{card<N>,renderD<N+128>}`.
 //! `/sys/class/drm/*` and `/sys/dev/char/*` resolve to those minors. The old

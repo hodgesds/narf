@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Owned HTC control runtime. Linux ath10k/htc.{c,h}; PCI does not negotiate
 //! receive bundling. WMI credit ownership and each wire transaction fail-stop
 //! on cancellation or malformed replies.

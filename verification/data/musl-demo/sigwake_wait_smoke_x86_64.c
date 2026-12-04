@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A caught signal must wake the thread parked in a blocking wait, and
 // SA_RESTART must re-run the wait so it sees what the handler changed.
 //

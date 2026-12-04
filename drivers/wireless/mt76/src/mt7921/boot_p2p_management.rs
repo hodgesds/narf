@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Metadata/filter work shares retained native transport ownership. No
 //! subscription creates a native START or RF owner by itself.
 use super::*;

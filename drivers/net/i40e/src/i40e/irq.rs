@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2013 - 2021 Intel Corporation.
+// Copyright(c) 2013 - 2018 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/i40e/i40e_register.h (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_main.c (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_txrx.h (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_type.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! i40e MSI-X interrupt wiring.
 //!
 //! The X710 does not associate a queue with an interrupt vector by
@@ -26,7 +36,7 @@
 //!   easy to write a consistent-looking off-by-one that lands every
 //!   interrupt on the wrong vector.
 //!
-//! ## References (GPL-2.0-or-later, post 2026-05-20 relicense)
+//! ## Linux references
 //!
 //! - `i40e_register.h` — `I40E_PFINT_*`, `I40E_QINT_*` offsets and
 //!   field shifts.

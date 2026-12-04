@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sony IMX219 CMOS Image Sensor driver.
 //!
 //! An 8-Megapixel, 1/4.0-inch CMOS active pixel type image sensor with a square pixel array.

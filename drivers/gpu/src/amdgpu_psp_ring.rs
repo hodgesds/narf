@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Phoenix PSP13, discrete RDNA2 PSP11, Navi31 PSP13.0.0 and Navi48 PSP14
 //! GPCOM rings. Wire layouts and sequencing follow Linux psp_gfx_if.h,
 //! psp_v{11_0,13_0,13_0_4,14_0}.c, amdgpu_psp.c, nbio_v2_3.c, gfxhub_v2_1.c

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B operating-channel geometry/source coefficients (2.4/5GHz,
 //! 20/40/80MHz = rtw8852b.c `support_bandwidths`). No native/RF grant.
 //! Linux7.3-rc4 chan.c `rtw89_chan_create`, rtw8852b_common.c SCO/FIR;

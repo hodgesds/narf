@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Optional CONNAC2 WM release-feature receipt (next CNM batch).
 //! Linux mt792x_core.c::mt792x_get_offload_capability. Offsets come from
 //! validated region extents; arbitrary firmware bytes never grant authority.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8192EU MAC/BB/RF table application, 2T2R RF configuration, the
 //! cold FIFO/LLT tail of `rtl8xxxu_init_device` and EFUSE TX power.
 //!

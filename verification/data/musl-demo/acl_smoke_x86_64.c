@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // POSIX ACLs the way systemd-tmpfiles applies them (tmpfiles.d/systemd.conf:
 // `a+ /var/log/journal - - - - d:group:adm:r-x,...,group:wheel:r-x`).
 //

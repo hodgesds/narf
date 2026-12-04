@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Host scheduled scan through the retained native owner (Linux
 //! mt7921_start_sched_scan / mt7921_stop_sched_scan and the
 //! MCU_EVENT_SCHED_SCAN_DONE cycle report).

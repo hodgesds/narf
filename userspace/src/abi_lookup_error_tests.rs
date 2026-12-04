@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A btrfs lookup that fails reaches its caller as that failure and is
 //! never cached (Linux `lookup_slow` propagating `->lookup`'s `ERR_PTR`):
 //! a device error is EIO, a lookup abandoned because its task was sent

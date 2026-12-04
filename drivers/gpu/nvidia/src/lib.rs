@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-nvidia — full NVIDIA GPU driver scaffold.
 //!
 //! Targets GeForce GTX (Maxwell+) through GeForce RTX (Ada) for

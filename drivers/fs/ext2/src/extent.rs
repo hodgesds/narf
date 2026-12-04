@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 extent tree (replaces ext2/3 indirect-block addressing).
 //!
 //! ext4 stores a file's logical→physical block map as a tree of

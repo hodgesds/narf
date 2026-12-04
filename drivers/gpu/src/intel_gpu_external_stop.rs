@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Checked retirement of one already-owned Gen12, Gen11 or Gen9 SST link.
 //! No allocator, timing change, shared DDB repartition or inferred stop on
 //! GT reset. MIT Linux b90c984d intel_display.c352/503,

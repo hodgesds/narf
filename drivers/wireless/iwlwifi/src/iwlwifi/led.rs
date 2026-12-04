@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The radio LED (B21): Linux mvm/led.c and mld/led.c. Built in, each radio
 //! registers one on/off LED class device `phyN-led` (`led_mode` default:
 //! `IWL_LED_RF_STATE`) whose default trigger is mac80211's `phyNradio`: on

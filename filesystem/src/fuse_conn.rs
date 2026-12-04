@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FUSE connection + `/dev/fuse` transport + `FuseFs` VFS bridge.
 //!
 //! This is the client half of a FUSE filesystem: the kernel VFS turns

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained unchanged-bandwidth Gen12 internal primary. MIT Linux b90c984d:
 //! gen8_ggtt_pte_encode/xelp_ggtt_pte_flags, intel_display_regs.h,
 //! intel_display_device.c XE_D_DISPLAY/XE_LPD_FEATURES and adlp_allowed_dbufs.

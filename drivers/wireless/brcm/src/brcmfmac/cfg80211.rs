@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! `brcmfmac` cfg80211-equivalent attachment surface — stub.
 //!
 //! Linux's `brcmfmac` reaches the user-visible Wi-Fi knobs through the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! SPDM 1.2 Message Definitions.
 //!
 //! Based on DSP0274: Security Protocol and Data Model (SPDM) Specification.

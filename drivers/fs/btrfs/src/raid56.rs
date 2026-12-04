@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RAID5/6 parity arithmetic.
 //!
 //! Btrfs uses ordinary XOR for P and the Linux RAID6 convention for Q: data

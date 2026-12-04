@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-domain IOMMU translation smokes (`io/iommu/perdomain`).
 //!
 //! Driven through [`crate::iommu_model::ModelIommu`], a software backend

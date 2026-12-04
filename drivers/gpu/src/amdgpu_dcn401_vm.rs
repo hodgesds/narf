@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 memory setup. Linux hubbub3_init_dchub_sys_ctx,
 //! dcn20_vmid_setup and hubp3_set_vm_system_aperture_settings.
 use super::*;

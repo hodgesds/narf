@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Data-path descriptor layouts (TCL / REO / WBM / RXDMA) and the
 //! WCN6855 RX descriptor.
 //!

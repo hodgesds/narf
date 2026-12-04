@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! sysfs bridge — `/sys/class/hwmon/hwmon<N>/` population.
 //!
 //! For each device registered in [`crate::registry::devices()`] this

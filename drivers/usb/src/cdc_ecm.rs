@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB CDC Ethernet Control Model (ECM) 1.2 — clean-room.
 //!
 //! References (public-only):

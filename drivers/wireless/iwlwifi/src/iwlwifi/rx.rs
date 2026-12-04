@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi receive path — Stage 3.
 //!
 //! Implements the RX descriptor ring (RXB), IRQ-driven drain, and

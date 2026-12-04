@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Size and allocation changes of a regular file: `truncate`, `fallocate`
 //! (preallocate, keep-size, punch-hole, zero-range) and the extent carving
 //! that the write path's PREALLOC write-to-convert shares with them.

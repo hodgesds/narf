@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2020 MediaTek Inc.
+// Copyright (C) 2021 MediaTek Inc.
+// Copyright (C) 2023 MediaTek Inc.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+// - drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+// - drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+// - drivers/net/wireless/mediatek/mt76/mt7921/pci_mcu.c
+// - drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+// - drivers/net/wireless/mediatek/mt76/mt792x_dma.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Retained CONNAC2 firmware transport, adapted from local Linux ecd997b0189a:
 //! mt76_connac_mcu.{c,h}, mt7921/{pci,pci_mcu,mcu}.c and mt792x_dma.c.
 //! Retains ROM/WM startup, station control, and bounded native packet ownership.

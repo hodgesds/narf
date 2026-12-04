@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! WoWLAN net-detect of the module's Gen2 (AX200/AX201) radio:
 //! `mvm_device`'s `Operation::NetDetectSuspend` (mvm_d3_device.rs) over the
 //! retained owner's `net_detect_suspend` (mvm_net_detect.rs).

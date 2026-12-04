@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // /proc/<tid> for a non-leader thread, checked against Linux.
 //
 // Linux resolves /proc/<n> for ANY thread id, not only thread-group ids:

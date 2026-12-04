@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Couple the shared sink-training algorithm to an Intel source PHY.
 //! This observes typed native DPCD writes, with no second AUX codec or
 //! training/fallback implementation. Source changes precede the matching

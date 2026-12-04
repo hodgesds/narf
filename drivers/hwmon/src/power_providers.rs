@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Power-service snapshot temperature provider (#914).
 //!
 //! `narf_power::service` fuses a `LaptopStateSnapshot` from

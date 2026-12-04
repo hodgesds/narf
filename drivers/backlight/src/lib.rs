@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display backlight, keyboard backlight, and brightness-key subsystem.
 //!
 //! This crate is the single registry point for all backlight and LED

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Original-owner BE closed radio access. Every real register, RF/XTAL
 //! transaction and control/DMA publication is inside both current signed
 //! N22P/N22W and original Bus capability invocation. No source-lock recursion.

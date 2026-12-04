@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // A blocking read() on an empty stream waits for data; only O_NONBLOCK gets EAGAIN.
 //
 // Linux n_tty_read, eventfd_read, timerfd_read and signalfd_read all test

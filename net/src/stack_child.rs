@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fresh control-child delegation from actual typed parent/child receipts.
 //! Neither a child name nor a WDEV observation creates authority.
 use super::*;

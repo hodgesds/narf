@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! iwlmei — CSME (Intel AMT) Wi-Fi link sharing for iwlwifi.
 //!
 //! Linux `drivers/net/wireless/intel/iwlwifi/mei/` (v7.3-rc4): `iwl-mei.h`

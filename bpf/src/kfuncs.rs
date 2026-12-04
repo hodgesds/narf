@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The starter kfunc set.
 //!
 //! Deliberately tiny. Every kfunc is reachable from a probe site, which per

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Bootloader messaging over the owned PCI Copy Engines.
 //!
 //! Linux `ath10k/bmi.{c,h}`: serialized CE0 request / CE1 response,

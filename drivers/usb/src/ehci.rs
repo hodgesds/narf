@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! EHCI (USB 2.0 high-speed host controller) — clean-room.
 //!
 //! ## Sources (public only)

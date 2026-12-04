@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Opt-in, capability-gated passive GuC log snapshots. The raw file uses
 //! NARFGLOG framing; a separate descriptor exports source-qualified LFD1.0.
 //! Neither is a Xe DRM ioctl. Payloads are opaque firmware diagnostics and

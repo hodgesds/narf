@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 forwarding — the router path, gated on `net.ipv4.ip_forward`.
 //!
 //! Linux ref: `ip_forward()` and `ip_forward_finish()` in

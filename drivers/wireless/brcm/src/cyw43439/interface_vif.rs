@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Secondary Fullmac netdev owner (Linux `core.c` `brcmf_add_if` /
 //! `brcmf_net_attach` / `brcmf_remove_interface`, `cfg80211.c`
 //! `brcmf_apsta_add_vif` / `brcmf_cfg80211_del_apsta_iface`).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/ttyUSB<N>` devfs bridge for USB-to-serial adapters.
 //!
 //! ## What this file does

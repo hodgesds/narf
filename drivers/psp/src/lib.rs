@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD Platform Security Processor (PSP) driver.
 //!
 //! The PSP is a separate Arm Cortex-A5 security microcontroller embedded

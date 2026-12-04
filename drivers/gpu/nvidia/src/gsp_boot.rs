@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP boot step 2 — stage the signed HS "booter" ucode and detect
 //! WPR2 / RISC-V bring-up (Turing).
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-20 (Xe2_LPD) KMS fixtures through the production Device/Guard/
 //! Presenter/PollIo path (§17 10.5). Expected values are worked by hand from
 //! Linux b90c984d: xe_pat.c (Xe2 `idx[XE_CACHE_NONE]` = 3, `PAT_INDEX(3)` at

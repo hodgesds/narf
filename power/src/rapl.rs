@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RAPL (Running Average Power Limit) energy telemetry.
 //!
 //! Spec: `power/specification/cpu-power.md` §3. Reads the

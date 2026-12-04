@@ -1,9 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2020-2026 Intel Corporation
+// Copyright (C) 2020-2024 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/accel/ivpu/ivpu_drv.c (GPL-2.0-only)
+// - drivers/accel/ivpu/ivpu_drv.h (GPL-2.0-only)
+// - drivers/accel/ivpu/ivpu_hw_btrs.c (GPL-2.0-only)
+// - drivers/accel/ivpu/ivpu_hw_btrs_lnl_reg.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Intel NPU (VPU) — identification and buttress telemetry.
 //!
 //! ## Reference
 //!
-//! Linux v7.3-rc4 `drivers/accel/ivpu/` (GPL-2.0; NARF is
-//! GPL-2.0-or-later so adaptation is permitted):
+//! The implementation uses Linux v7.3-rc4 sources in `drivers/accel/ivpu/`.
 //!
 //! - `ivpu_drv.h`               — PCI device IDs, `ivpu_hw_ip_gen`,
 //!   `ivpu_hw_btrs_gen`, the `IVPU_PLATFORM_*` values.

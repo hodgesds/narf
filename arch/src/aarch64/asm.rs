@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Privileged-asm wrappers for aarch64. See `arch/` §4 on the
 //! `compiler_fence` discipline.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU post-table MAC stage of `rtl8xxxu_init_device`, the stage
 //! after LC/IQ calibration and the 1T gen2 20/40 MHz channel configuration.
 //!

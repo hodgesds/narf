@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Exact LNL source vectors through actual GuCGt owners and raw Xe ioctls.
 // A mailbox transports Send futures to the !Send deterministic GT model;
 // it never fabricates a sampler control result or a DMA retirement proof.

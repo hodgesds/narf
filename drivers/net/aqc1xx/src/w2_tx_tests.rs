@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixtures for wave-2 lane tx: the per-queue transmit contract
 //! (`narf_net::txq::TxBackpressure`, Linux `aq_ring_update_queue_state` /
 //! `aq_ring_queue_stop` / `aq_ring_queue_wake` from `aq_nic_xmit` and

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! N85T v4 is a distinct complete variable-member program, never an
 //! interpretation of accepted two-member v1/v2/v3 records.
 use super::*;

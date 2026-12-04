@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Copy Engine tests.
 //!
 //! [`FakeChip`] is a WCN6855 CE block model behind [`ChipIo`]: it keeps

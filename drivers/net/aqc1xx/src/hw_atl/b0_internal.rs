@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2014-2019 aQuantia Corporation. All rights reserved
+// Copyright (C) 2014-2019 aQuantia Corporation
+// Copyright (C) 2019-2020 Marvell International Ltd.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0_internal.h
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Atlantic B0/B1 chip constants: a complete, mechanical port of Linux
 //! 7.4-rc5 `atlantic/hw_atl/hw_atl_b0_internal.h`, plus the file-scope
 //! SMBus transfer commands of `hw_atl_b0.c`. Names are the Linux names.

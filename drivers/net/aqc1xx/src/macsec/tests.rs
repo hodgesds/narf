@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 #![cfg(target_arch = "x86_64")]
 //! Fixture tests for the Atlantic MACsec offload (`aq_macsec.c` +
 //! `macsec/macsec_api.c`) on an AQC107 (B1, FW 2.x) fake.

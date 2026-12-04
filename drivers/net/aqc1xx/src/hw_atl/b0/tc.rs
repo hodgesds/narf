@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 traffic classes / QoS — Linux `hw_atl/hw_atl_b0.c`:
 //! `hw_atl_b0_set_fc`, `hw_atl_b0_tc_ptp_set`, `hw_atl_b0_hw_qos_set`,
 //! `hw_atl_b0_hw_init_tx_tc_rate_limit` (the `hw_tc_rate_limit_set`

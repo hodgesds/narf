@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Driver message levels and device-prefixed logging — Linux
 //! `include/linux/netdevice.h` (`enum netif_msg_bits`, `netif_msg_*`,
 //! `netif_msg_init`, `netif_level` / `netif_err` / `netif_info` …) and

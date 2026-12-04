@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! External-route Panel Replay fixtures. Every expected register, DPCD
 //! byte and frontbuffer bit is written out from `intel_psr_regs.h`,
 //! `intel_display_regs.h`, `intel_cursor_regs.h`, `intel_frontbuffer.h`,

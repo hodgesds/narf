@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! GDB remote-serial stub.
 //!
 //! Spec: `observability/specification/spec.md` (Stage-4: GDB remote

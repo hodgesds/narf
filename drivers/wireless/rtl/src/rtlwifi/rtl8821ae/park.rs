@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Restrictive source RTL8821AE stop gates only. No reset, RF restore,
 //! on-air receipt, DMA-idle proof or permission to reclaim retained mappings.
 use crate::rtlwifi::firmware_transport::{Error, Io};

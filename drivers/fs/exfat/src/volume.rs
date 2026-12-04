@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT Volume management.
 //!
 //! Clean-room. Mount reads sector 0, validates the §3.1.2

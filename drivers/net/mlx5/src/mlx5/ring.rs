@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stage 11: SQ / RQ / CQ ring helpers — pure-data operations
 //! over the QP buffer + CQ buffer.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Encoding — the inverse of [`decode`](crate::decode).
 //!
 //! Used by the in-tree program builders (tests, the struct_ops trampoline

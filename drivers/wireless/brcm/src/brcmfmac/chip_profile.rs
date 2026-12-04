@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND ISC
+// Copyright (c) 2014 Broadcom Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c (ISC)
+// - drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c (ISC)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Linux brcmfmac PCIe chip profiles, transcribed from Linux 7.3-rc4 tables:
 //! `chip.c::brcmf_chip_tcm_rambase` (RAM base per chip id/revision),
 //! `chip.c::brcmf_chip_get_raminfo` (CR4 TCM banks vs CA7 SYS_MEM banks),

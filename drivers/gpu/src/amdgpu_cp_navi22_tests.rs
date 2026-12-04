@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register/memory model of GC 10.3 CP, MEC/KIQ and SDMA 5.2 shared by the
 //! Navi22 queue owner tests, plus the GFX ring owner tests. The model decodes
 //! the public PM4/SDMA packet ABIs independently of the encoders and only

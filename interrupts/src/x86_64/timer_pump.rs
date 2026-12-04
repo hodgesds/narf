@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86 hrtimer clockevent pump.
 //!
 //! Bridges the per-CPU `narf_time::hrtimer` bases to the selected

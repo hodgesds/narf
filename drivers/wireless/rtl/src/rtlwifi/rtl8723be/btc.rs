@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The `btc_coexist` accessors over the RTL8723BE owner
 //! (`halbtcoutsrc.c::halbtc_read_*` / `halbtc_write_*` / `halbtc_set_rfreg`
 //! / `halbtc_fill_h2c_cmd`, `rtl_lps_{enter,leave}` through

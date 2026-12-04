@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multi-stream register-model tests: the DCN3.0 pool for several
 //! streams, and whole contexts lit end to end on the combined model
 //! (`amdgpu_navi22_modeset_model`): HDMI + DP, a shared PHY PLL, ODM 2:1,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 reset on init and shared Navi48 mode1 recovery. A GOP-posted discrete card already runs the
 //! VBIOS-started SOS and PMFW; Linux never loads driver firmware over them.
 //! `nv_need_reset_on_init` detects the SOS sign of life (MP0 C2PMSG_81) and

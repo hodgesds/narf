@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Device-wide firmware `event_msgs` mask composed from per-owner needs.
 //!
 //! The firmware keeps one event mask for the whole device. Linux registers

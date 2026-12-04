@@ -1,4 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// Copyright(c) 2019-2020 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw89/rtw8852a.c (GPL-2.0-only OR BSD-3-Clause)
+// - drivers/net/wireless/realtek/rtw89/rtw8852a_rfk.c (GPL-2.0-only OR BSD-3-Clause)
+// - drivers/net/wireless/realtek/rtw89/rtw8852a_rfk_table.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! RTL8852A `rtw8852a_rfk_init` (rtw8852a.c): `rtw8852a_rck`,
 //! `rtw8852a_dack` (`_dac_cal`: AFE init, table-driven ADDCK, DACK) and
 //! `rtw8852a_rx_dck(PHY_0, is_afe = true)` from rtw8852a_rfk.c, for the

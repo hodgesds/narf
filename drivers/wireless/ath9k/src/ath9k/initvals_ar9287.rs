@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: ISC
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath9k/ar9002_initvals.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 /*
  * Copyright (c) 2010-2011 Atheros Communications Inc.
  *

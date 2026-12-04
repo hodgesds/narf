@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PWM-backed dimmable LED driver.
 //!
 //! Wraps a `PwmDevice` channel. `set_brightness(level)` programs

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! APU SMU telemetry owner (Renoir/Phoenix, SMU 12/13) — #1698, the #1186
 //! remainder.
 //!

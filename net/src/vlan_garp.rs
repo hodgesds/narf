@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IEEE 802.1D Generic Attribute Registration Protocol applicant (Linux
 //! `net/802/garp.c`, with the STP/LLC receive glue of `net/802/stp.c` and
 //! `net/llc/llc_input.c`) and its GVRP application

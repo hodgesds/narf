@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! HE (802.11ax) for the station: what ath11k (`ath11k_mac_setup_he_cap`,
 //! `ath11k_peer_assoc_h_he`, `ath11k_mac_get_phymode_he`,
 //! `ath11k_mac_vif_recalc_sta_he_txbf`, the STA arm of

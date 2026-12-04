@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! rtl8125 driver smokes — co-located per project convention.
 //!
 //! Stage 1: PCI match-table entries for RTL8125 + RTL8125B.

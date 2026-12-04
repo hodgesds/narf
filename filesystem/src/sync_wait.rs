@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The bridge a synchronous filesystem entry point (a `DirOps::lookup`, a
 //! mount constructor) uses to wait for an async filesystem future.
 //!

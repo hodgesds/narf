@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module build's transmit datapath: `narf_net::txq`, `narf_net::Frame`
 //! and `narf_net::raw_sock` over the module netdev datapath exports
 //! (`data_ffi.rs`; kernel side `modules/src/kabi_data.rs`).

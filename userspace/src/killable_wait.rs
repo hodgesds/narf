@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Filesystem waits a fatal signal can end — Linux `TASK_KILLABLE`.
 //!
 //! A syscall handler runs in trap context and drives a filesystem future

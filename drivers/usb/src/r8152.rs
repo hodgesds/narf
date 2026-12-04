@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek RTL8152/RTL8153 USB Ethernet driver — register-level.
 //!
 //! Full driver for the RTL8152 (USB 2.0, 10/100) and RTL8153 /

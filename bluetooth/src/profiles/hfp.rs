@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HFP — Hands-Free Profile (audio gateway + hands-free roles).
 //!
 //! The AT command codec lives in [`crate::hfp`].  This module adds:

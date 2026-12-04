@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext2 on-disk inode.
 //!
 //! Sources (post-relicense — NARF is GPL-2.0+ as of 2026-05-20):

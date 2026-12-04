@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* vDSO layout + version script (x86_64). Models the Linux kernel's
  * arch/x86/entry/vdso/vdso.lds.S: one RX PT_LOAD that includes the ELF
  * header + program headers (so __ehdr_start == the mapped base), plus a

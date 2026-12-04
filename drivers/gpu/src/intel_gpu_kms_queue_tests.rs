@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! These fixtures drive Queue::run, the production worker loop, on both
 //! architectures. Only its hardware session is substituted with Device.
 use super::*;

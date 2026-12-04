@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Retained RTL8821A notify state, independent of a native admission grant.
 //! The generic algorithm is the chip's actual one/two-antenna source port.
 //! The original owner keeps this state even after a partial/cancelled wait;

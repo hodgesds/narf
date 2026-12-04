@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read-only device registry.
 //!
 //! Stage-2-side-track: a single `Vec<BusDevice>` behind an

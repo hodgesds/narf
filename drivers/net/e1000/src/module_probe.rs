@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration + datapath path for e1000.
 //!
 //! This is the proof that a `.ko` can *drive* real hardware through the device

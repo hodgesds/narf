@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT File Allocation Table codec.
 //!
 //! Clean-room. exFAT entries are flat 32-bit values (unlike FAT12's

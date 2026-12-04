@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! System suspend/resume of the packet runtime's bus (Linux 7.3-rc4
 //! brcmfmac `bcmsdh.c::brcmf_ops_sdio_suspend`/`brcmf_ops_sdio_resume`,
 //! `brcmf_sdio_wowl_config`). The station has already brought the link

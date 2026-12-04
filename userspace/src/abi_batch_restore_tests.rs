@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Recorded-batch restore: `MADV_WILLNEED` names a batch; the first
 //! fault inside it pages the whole recorded range back in (#737
 //! step 2).

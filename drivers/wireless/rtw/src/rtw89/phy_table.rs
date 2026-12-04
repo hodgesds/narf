@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 PHY/BB/RF parameter-table walker — Stage-8.
 //!
 //! The Linux driver compiles in per-chip BB / AGC / RF init tables as

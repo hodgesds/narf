@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Real public Device, IPC, kernel DHCP, CCMP and native eight-link chain.
 use super::*;
 fn smoke_ar9285_large_tx_public_ipc_eight_originals_kernel_dhcp_and_recipient_coexistence(

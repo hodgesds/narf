@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - fs/udf/ecma_167.h
+// - fs/udf/directory.c
+
 //! UDF File Identifier Descriptor (FID) — directory-entry decode.
 //!
 //! Clean-room layout per ECMA-167 (3rd edition, June 1997). No

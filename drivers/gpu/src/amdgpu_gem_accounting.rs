@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Where a card's GPU buffer memory is, and who holds it.
 //!
 //! Linux answers this in three places, all read-only walks of TTM's state:

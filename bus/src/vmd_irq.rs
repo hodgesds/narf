@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VMD MSI remapping — child interrupts steered through the VMD
 //! bridge (issue #933 item 4).
 //!

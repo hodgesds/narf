@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-capabilities — typed capability tokens.
 //!
 //! Spec: `capabilities/specification/spec.md`. Stage-3 Wave 2:

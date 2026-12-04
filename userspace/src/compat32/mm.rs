@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-address-space IA-32 state: what `load_elf_binary` decides for an
 //! ELFCLASS32 image and later syscalls consult.
 //!

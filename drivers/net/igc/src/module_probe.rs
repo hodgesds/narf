@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Loadable-module registration + datapath path for igc.
 //!
 //! Implements a copy datapath through the device C ABI. Physical acceptance

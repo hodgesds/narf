@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! QCA9887 SI EEPROM register model. Register offsets/bits are the Linux
 //! `hw.h` values cited in the parent module; the model answers each SI read
 //! immediately so no timer is needed.

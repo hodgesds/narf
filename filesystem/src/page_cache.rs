@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Unified folio cache — the NARF analogue of Linux `mm/filemap.c`.
 //!
 //! Spec: `filesystem/specification/spec.md` §3 "Page cache". One tree of

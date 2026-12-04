@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MLD station start-up shared by the built-in `device::Device` and the
 //! module build (`module/pci.rs`): the firmware command-version profile and
 //! the post-ALIVE configuration sequence (NVM, chains, coexistence, SoC,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The generic amdgpu render ABI additions Mesa 26.2.4 needs on GFX10.3
 //! (docs/MESA_AMD.md): the user fence chunk end to end through
 //! `amdgpu_cs::dispatch_async` with a card submitter, GEM_METADATA, the

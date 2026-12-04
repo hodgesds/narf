@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Fixture tests for wave 5 lane xdp2: the owned `xdp_frame` (redirect and
 //! `ndo_xdp_xmit` without a copy), the RX page counters of stack-bound
 //! frames, `bpf_xdp_adjust_meta`, XSK redirect, cpumap and NAPI placement.

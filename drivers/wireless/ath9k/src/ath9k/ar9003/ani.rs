@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: ISC
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9003 ANI: Linux ani.c, ar9003_phy.c1062..1450 and ath/hw.c.
 //! The fresh P record covers the complete native program. A/S/D records
 //! retain their existing meanings; this owner never composes S or D.

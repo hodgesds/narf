@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Derive linux-times.sqfs from linux-gzip.sqfs with distinct inode mtimes.
 
 mksquashfs's `-all-time` stamps one mtime on every inode, which cannot tell a

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked native BE factory read, retaining the source wire widths/order.
 //! No infallible Io adapter or failed-read sentinel is used. Erased EFUSE
 //! data words may be all ones; control/readiness words may not.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE software leisure power save (`rtl_lps_enter_core`,
 //! `rtl_swlps_beacon`, `rtl_swlps_rf_sleep`, `ps.c`).
 //!

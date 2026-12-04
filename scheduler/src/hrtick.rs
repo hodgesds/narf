@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! High-resolution tick (Linux `CONFIG_SCHED_HRTICK`): a per-task one-shot
 //! slice timer, so a running task is preempted PRECISELY when its slice is
 //! exhausted instead of at the next coarse periodic tick.

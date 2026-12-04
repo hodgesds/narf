@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! # Cleanroom Poly1305 Implementation
 //!
 //! Implementation of the Poly1305 message authentication code according to RFC 8439.

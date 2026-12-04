@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System-wake arming for interrupt lines: Linux `enable_irq_wake` /
 //! `disable_irq_wake` (`kernel/irq/manage.c::irq_set_irq_wake`) and the
 //! suspend-time wakeup check (`kernel/irq/pm.c::irq_pm_check_wakeup` ->

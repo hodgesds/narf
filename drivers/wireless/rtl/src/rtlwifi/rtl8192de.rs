@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE (`rtl8192de` + `rtl8192d` common) retained runtime, in progress.
 //!
 //! RTL8192DE (PCI `0x8193`) is the dual-band dual-MAC 802.11n part: one chip

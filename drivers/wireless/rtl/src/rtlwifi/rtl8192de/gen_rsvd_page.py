@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 """Generate the RTL8192DE reserved-page packet template verbatim.
 
 Reads Linux ``drivers/net/wireless/realtek/rtlwifi/rtl8192de/fw.c``

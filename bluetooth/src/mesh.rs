@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Bluetooth Mesh — Network and Lower Transport layer codecs (clean-room).
 //!
 //! References (public-only):

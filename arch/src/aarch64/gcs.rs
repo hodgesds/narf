@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 GCS — Guarded Control Stack.
 //!
 //! Spec: `arch/specification/cpu-arch-extensions.md` §3.

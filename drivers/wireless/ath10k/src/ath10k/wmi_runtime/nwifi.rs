@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native-WiFi decap (`ATH10K_HW_TXRX_NATIVE_WIFI`, Linux's default
 //! `rawmode=0`) for TLV station firmware without `RAW_MODE_SUPPORT`.
 //!

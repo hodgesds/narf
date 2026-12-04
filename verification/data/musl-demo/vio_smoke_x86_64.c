@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Vectored & extended I/O smoke: readv, preadv2/pwritev2 (raw — exact
 // offset packing), and tee + vmsplice across a pair of pipes. Success
 // token "vio-ok".

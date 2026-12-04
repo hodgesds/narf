@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The out-of-band filters CSME installs and the netdev hooks that apply
 //! them: Linux `drivers/net/wireless/intel/iwlwifi/mei/net.c`.
 //!

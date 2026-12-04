@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stub DNS resolver (RFC 1035, RFC 3596).
 //!
 //! Sends UDP queries to nameservers from `/etc/resolv.conf` (via

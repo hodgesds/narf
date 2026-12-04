@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Hardware timestamps of Timing Measurement and FTM frames (Linux
 //! mvm/time-sync.c, mld/time_sync.c; `set_hw_timestamp`):
 //! WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD (DATA_PATH_GROUP 0x4,

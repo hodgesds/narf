@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MediaTek CONNAC2/CONNAC3 Wi-Fi (MT7921 / MT7922 / MT7961 / MT7920 +
 //! MT7925) — dual-build (built-in or loadable `.ko`).
 //!

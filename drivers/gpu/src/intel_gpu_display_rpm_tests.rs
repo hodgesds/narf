@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display runtime-PM fixtures: the real runtime-PM core and PCI layer
 //! over a model config space and a fake clock, with a driver whose park
 //! runs this module's admission over its own registry. Nothing sleeps.

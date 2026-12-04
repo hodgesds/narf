@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Separately signed expanded full-radio TX A-MSDU program. The ordinary
 //! radio-v2 identity and flag byte stay exact; no existing v2 grant admits it.
 use super::*;

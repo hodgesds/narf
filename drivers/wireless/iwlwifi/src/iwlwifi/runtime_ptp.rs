@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! GP2 timer read for the PTP clock (ptp.rs): `iwl_read_prph` of
 //! `gp2_reg_addr` under `__iwl_trans_pcie_grab_nic_access`, with the
 //! family's PRPH address mask (`iwl_trans_prph_msk`).

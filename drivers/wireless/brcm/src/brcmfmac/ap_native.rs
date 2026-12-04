@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Actual primary-bsscfg firmware transactions. Each per-poll/final check
 //! uses only original fixed authority; an IOCTL ACK is a firmware operation
 //! receipt, never a beacon TX, peer, key PN or packet ACK inferred by host.

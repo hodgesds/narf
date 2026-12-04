@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Physical ToDS/FromDS AP packet admission before software CCMP/port copy.
 use super::{
     ap::{Event, Session, Vdev},

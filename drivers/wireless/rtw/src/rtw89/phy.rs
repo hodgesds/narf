@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTW89 PHY parameter table loader — Stage-1 stub.
 //!
 //! Realtek's Wi-Fi 6 silicon doesn't ship BB/RF init values in the

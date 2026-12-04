@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-task timer slack: `select_estimate_accuracy` (fs/select.c), the
 //! real-time rule of `__setscheduler_params` (kernel/sched/syscalls.c) and
 //! `/proc/<pid>/timerslack_ns` (fs/proc/base.c).

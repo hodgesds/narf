@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-net — hardware NIC driver facade.
 //!
 //! Each NIC driver is its own crate (see `narf-drivers-net-e1000` for the

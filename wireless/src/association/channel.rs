@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared legacy 20MHz channel geometry from Linux mt76/mac80211.c.
 //! Full-rate2.4GHz channels1–13 have regular5MHz spacing; bare channel14 is absent.
 //! Explicit typed2.4GHz geometry also represents CCK-only14 at2484MHz.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interrupt delivery for Qualcomm DT devices.
 //!
 //! Linux wires three kinds of interrupt into the remoteproc / WiFi

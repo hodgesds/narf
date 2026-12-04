@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 timing preparation and retirement. Register layout comes
 //! from dcn_4_1_0; sequencing from Linux dcn401_optc.c/dcn10_optc.c.
 //! Progressive RGB and one OPP per OTG only; timing is prepared at fixed

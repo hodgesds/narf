@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! AX210/Bz/Sc MSI-X routing and interrupt lifetime.
 //! Linux iwl-csr.h and pcie/gen1_2/trans.c: RX IVAR is separate from
 //! non-RX IVAR; bit 7 means NON_AUTO_CLEAR, not "valid". RX queue 0

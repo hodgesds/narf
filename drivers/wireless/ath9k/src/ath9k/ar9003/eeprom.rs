@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `ar9003_eeprom.c::ar9300_eeprom_restore_internal`: the compressed
 //! calibration image of an AR9003 part, restored from the serial EEPROM
 //! (through the `AR5416_EEPROM_OFFSET` window, `pci.c::ath_pci_eeprom_read`)

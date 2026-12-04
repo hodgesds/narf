@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // FUTEX_WAKE_OP atomicity stressor.
 //
 // `futex(FUTEX_WAKE_OP)` performs a read-modify-write on the word at

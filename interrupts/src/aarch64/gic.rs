@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Arm GIC bring-up: GICv3 (QEMU virt, SC7280) and GICv2 (QEMU
 //! `virt,gic-version=2`, Qualcomm IPQ8074 / IPQ6018 / IPQ5018
 //! `qcom,msm-qgic2`, `arm,gic-400`).

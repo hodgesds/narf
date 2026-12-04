@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Rembrandt's SMU 13.0.1/13.0.3 graphics mailbox: the `smu_v13_0_1_ppsmc.h`
 //! messages a GFX bring-up needs, sent with `smu_cmn.c`'s `smu_msg_v1_ops` protocol.
 //!

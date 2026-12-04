@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Serialized fault recovery receipts, retained by the platform across awaits.
 use super::*;
 use alloc::vec::Vec;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The module build's PCI binding (`mt76.ko`), mounted as `mt7921::pci`: the
 //! names the firmware transport uses (`claim_firmware_transport`,
 //! `generation`, `release_transport_claim`) and the probe, over the KABI

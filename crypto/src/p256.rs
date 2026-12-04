@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NIST P-256 (secp256r1, prime256v1) clean-room implementation.
 //!
 //! Spec references (all consulted as public documents):

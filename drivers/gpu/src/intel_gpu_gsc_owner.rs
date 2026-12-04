@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The MTL/Arrow media GT's GSC in production, behind `narf.intel.media_gt=1`
 //! and `narf.intel.gsc=1`. MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad:
 //! - xe_gsc.c::xe_gsc_init (the `i915/mtl_gsc_1.bin` fetch; MISSING or an

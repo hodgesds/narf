@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Job-control stop/continue smoke. Fork a child, preserve an asynchronously
 // interrupted RAX through SIGSTOP/SIGCONT, and verify that SA_NOCLDSTOP
 // suppresses only SIGCHLD generation while waitpid still reports every

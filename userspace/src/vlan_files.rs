@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/net/vlan/config` and `/proc/net/vlan/<dev>` over `narf_net::vlan`
 //! (Linux `net/8021q/vlanproc.c`: `vlan_proc_init` creates `config`,
 //! `vlan_proc_add_dev` / `vlan_proc_rem_dev` one file per VLAN device, all

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native untrained legacy DP SST PHY bring-up. Linux dcn401_link_encoder_setup,
 //! enc1_configure_encoder and dcn10_link_encoder_enable_dp_output, via DMUB.
 use super::*;

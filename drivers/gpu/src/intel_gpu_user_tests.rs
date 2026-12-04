@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native userspace ioctl -> actual GT/CT/PPGTT ownership tests. The mailbox
 // only transports calls to the !Send device model; all fences come from GuCGt.
 use super::*;

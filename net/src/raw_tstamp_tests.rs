@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Packet-socket transmit timestamps (`net/raw`): the request lives as long
 //! as the frame or a driver's reference to it (Linux: the skb with
 //! `SKBTX_HW_TSTAMP` / `SKBTX_SW_TSTAMP`), and `skb_tx_timestamp` reports a

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMP discovery + online-CPU accounting (cross-arch).
 //!
 //! The bookkeeping half of SMP — what CPUs exist, which ones the

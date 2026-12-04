@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 use crate::ath10k::{dma::Memory, htt_runtime as htt};
 include!("htt_pfc_golden.rs");
 #[derive(Debug)]

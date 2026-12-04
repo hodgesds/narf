@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Byte-built ext2 images for kernel tests in this crate and in the syscall
 //! layer. Not used by the driver itself.
 

@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Guest-side load pieces for the QEMU soak that need sockets, ptys or timers.
 
 Each subcommand is one loop the shell orchestrator (soak-guest.sh) runs as a

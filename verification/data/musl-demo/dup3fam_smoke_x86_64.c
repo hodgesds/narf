@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // dup3(2) + fadvise64(2) + mlock2(2) smoke. dup3 with O_CLOEXEC must
 // set FD_CLOEXEC on the new fd; fadvise64 and mlock2 are accepted.
 // Success token "dup3-ok".

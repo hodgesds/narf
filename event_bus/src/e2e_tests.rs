@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end smokes for the event-bus Phase 1 surface (Wave 15).
 //!
 //! Each smoke is hermetic: it calls `reset_bus()` + `init()` at the top

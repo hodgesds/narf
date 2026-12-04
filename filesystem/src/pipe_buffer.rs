@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Page-buffer ring. Payload ranges become immutable when published; only
 //! the owning, mergeable tail may append beyond its published end.
 const PIPE_BUF: usize = 4096;

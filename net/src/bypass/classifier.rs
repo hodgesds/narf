@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bypass classifier — picks the destination for each RX frame.
 //!
 //! Decision ordering for an inbound L2 frame:

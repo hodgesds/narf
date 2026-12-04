@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Authored API77 D3 command/notification layouts (`fw/api/d3.h`). No vendor
 //! image or device; native suspend/resume conversations live with the Gen2
 //! recovery smokes.

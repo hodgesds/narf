@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Decoded mixed UAPI -> retained FIFO -> Presenter + real GGTT DSB transport.
 //! The native device executes actual command pages; time/register IO are modeled.
 use super::*;

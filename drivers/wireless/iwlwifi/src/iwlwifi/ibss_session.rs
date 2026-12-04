@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! IBSS (NL80211_IFTYPE_ADHOC) firmware owner on the MLD-API command set
 //! the retained AP owner speaks (Sc/Bz MLD, API89 mvm MLD-API). Linux
 //! mld/iface.c (`FW_MAC_TYPE_IBSS`, `iwl_mld_fill_mac_cmd_ibss`),

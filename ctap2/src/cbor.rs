@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimal CBOR (RFC 8949) codec in the CTAP2 canonical form.
 //!
 //! ## Spec sources

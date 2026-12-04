@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi H2C (Host-to-Card) mailbox over MMIO.
 //!
 //! The rtlwifi family communicates with on-chip firmware through four

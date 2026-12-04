@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared netdev publication for the PCIe NIC families (issues #784 /
 //! #791 — peripherals audit gaps G-1 / G-8).
 //!

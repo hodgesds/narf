@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Distinct measured station NETWORK_SLEEP programs: AR9285 N85S and
 //! AR9462 N46S have disjoint exact native bases. No signed measurements
 //! are supplied. Other programs remain awake without their exact source.

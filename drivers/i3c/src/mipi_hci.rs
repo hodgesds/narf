@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MIPI I3C Host Controller Interface (HCI) 1.x driver.
 //!
 //! Implements a generic I3C master over the MIPI HCI MMIO register map,

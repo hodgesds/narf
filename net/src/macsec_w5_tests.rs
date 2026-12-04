@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MACsec kernel tests for the netdev-feature, VLAN-filter and receive
 //! paths ported in wave 5 (group `net/macsec`). Expected values follow
 //! `drivers/net/macsec.c`: `macsec_check_offload` (`NETIF_F_HW_MACSEC`),

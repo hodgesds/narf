@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! WPA3-SAE authentication for the station: wpa_supplicant's SME
 //! (`sme_send_authentication` → `sme_auth_build_sae_commit` /
 //! `sme_auth_build_sae_confirm`, `sme_sae_auth`) over mac80211's

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded reassembly of fragmented unprotected unicast management MMPDUs
 //! (IEEE802.11-2020 10.6 Fragmentation, 10.7 Defragmentation). It follows
 //! Linux mac80211 rx.c ieee80211_rx_h_defragment and

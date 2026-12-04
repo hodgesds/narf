@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FreeSync SPD publication belongs to the same retained per-display owner
 //! as its DRR timing. Packet indices follow DC's DIO/HPO encoders: HDMI 3,
 //! DP 2. A pending VPG update is never reported as completed on cancellation.

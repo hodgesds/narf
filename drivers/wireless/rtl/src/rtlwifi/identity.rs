@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The probe's identification stage, shared by both builds.
 //!
 //! Linux `rtl_pci_probe` maps the chip's control BAR, then the per-chip

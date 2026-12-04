@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree thermal zones for hwmon temperature sensors: Linux
 //! `drivers/hwmon/hwmon.c` (`hwmon_thermal_register_sensors`,
 //! `hwmon_thermal_add_sensor`, `hwmon_thermal_get_temp`,

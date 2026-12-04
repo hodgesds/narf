@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact B initial WLAN-only PTA owner. BT is arbitrated low, not assumed
 //! absent. Adaptive simultaneous BT, TDMA scheduling and power saving are out
 //! of this one-shot profile. Every transition requires current qualification.

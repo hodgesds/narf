@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! `FnTime` — function-level latency aggregates.
 //!
 //! Spec: `tracing/specification/spec.md` §3.2. A `FnTime` accumulates

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Chunk tree: logical → physical address mapping.
 //!
 //! Every btrfs address above the superblock is *logical*; the chunk tree

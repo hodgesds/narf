@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2009-2012 Realtek Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtlwifi/rtl8192de/table.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8192DE register tables, generated verbatim from Linux
 //! `rtlwifi/rtl8192de/table.c` (scratchpad `gen_tables.py`,
 //! independent checker `check_tables.py`). Pairs are (address, value)

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel integrated graphics (Gen12 Xe-LP / Xe-LPG) — clean-room driver.
 //!
 //! Spec: `drivers/gpu/specification/intel_gpu.md`.

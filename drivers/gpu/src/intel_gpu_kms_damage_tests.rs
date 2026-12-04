@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DIRTYFB and FB_DAMAGE_CLIPS through the Intel KMS transaction path, on
 //! both architectures: `drm_ioctl` / `drm_mode_dirtyfb_ioctl`'s errno order,
 //! `drm_atomic_helper_dirtyfb`'s damage, `drm_atomic_set_property` and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device descriptor.
 //!
 //! Spec: `bus/` §3.1 `DeviceInfo`. Simplified for Stage 2/3-side-track:

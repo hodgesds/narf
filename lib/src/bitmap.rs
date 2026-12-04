@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): lib/bitmap.c.
+
 //! Fixed-capacity bitmap with arch-optimised scans.
 //!
 //! Spec: `lib/specification/spec.md` §3.3. Portable fallback here; arch-

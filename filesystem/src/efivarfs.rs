@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux-compatible EFI variable filesystem.
 //!
 //! The file ABI follows Linux `fs/efivarfs`: each filename is

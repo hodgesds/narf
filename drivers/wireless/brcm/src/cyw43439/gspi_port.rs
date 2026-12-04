@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 // Protocol port from cyw43-driver fa9627e6076c61b58632289a36fcab4811f32c3a.
 // Copyright (C) 2019-2026 George Robotics Pty Ltd
 //

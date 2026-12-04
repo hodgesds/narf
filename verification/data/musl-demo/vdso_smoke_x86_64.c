@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // vDSO smoke: prove the kernel maps a real linux-vdso.so.1 and its
 // fast-path clock works. Read AT_SYSINFO_EHDR, parse the vDSO ELF to
 // resolve __vdso_clock_gettime, call it, and confirm it (a) returns a

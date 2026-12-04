@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pointer redaction — strip kernel addresses from any diagnostic
 //! that doesn't carry a `Cap<KernelDebug>`.
 //!

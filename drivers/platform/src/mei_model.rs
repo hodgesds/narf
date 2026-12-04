@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Register-level model of a CSME HECI function, for the MEI smokes.
 //!
 //! It implements [`HeciRegs`] the way the hardware behaves from the

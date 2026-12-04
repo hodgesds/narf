@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 display suspend owner fixtures. The machine is the modeset's
 //! scripted sink (its PLLs, DBUF, pcode, AUX engine and DP sink) with the
 //! panel hardware the sink does not model added: `PP_STATUS` follows

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE PCI TX/RX descriptors (`rtl8821ae/trx.{c,h}`).
 //!
 //! The TX descriptor proper is `TX_DESC_SIZE` (40) bytes, followed in the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/hidrawN` and the HID sysfs surface.
 //!
 //! Linux `drivers/hid/hidraw.c` for every device in the transport-neutral

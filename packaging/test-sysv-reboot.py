@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Boot installed SysVinit on a disposable ext4 root and reboot it through its FIFO.
 
 Requires x86_64 SysVinit tools, BusyBox, mkfs.ext4, QEMU and a boot-init kernel.

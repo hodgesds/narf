@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285 reset/EEPROM, inactive INI/PLL/RF and signed-policy calibration.
 //! Linux ath9k is the reference. The one-shot selected-channel analog/AGC/IQ owner
 //! retains partial attempts through native DMA, host RSNA and station service.

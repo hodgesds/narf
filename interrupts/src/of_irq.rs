@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Devicetree interrupt translation: Linux `drivers/of/irq.c`
 //! `of_irq_parse_one` (`interrupts-extended`, else `interrupts` with the
 //! node's interrupt parent) and `of_irq_parse_raw`, followed through every

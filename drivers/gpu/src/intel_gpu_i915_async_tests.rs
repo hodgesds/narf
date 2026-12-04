@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual registered i915 dispatch -> retained GuC/CT/private-VM owners.
 // Model fences are signalled only for explicitly foreign dependencies. Native
 // completions require the real store/breadcrumb/disable/deregister/TLB owner.

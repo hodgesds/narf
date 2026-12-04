@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real Xe matrix -> GuC multi-LRC mask -> per-restore physical receipts ->
 // private PPGTT execution/joins. MIT Linux b90c984d calc_validate_logical_mask,
 // __register_mlrc_exec_queue and xe_lrc setup_utilization_wa supply the ABI.

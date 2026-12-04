@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! PCI identification and retained asynchronous DMA-backed BMI bootstrap.
 //! Probe disables inherited bus mastering, validates the per-chip BAR
 //! windows and wakes the target. The boot task owns reset/CE7 target

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! A passive scan consumes the configured MVM boot owner's live transport.
 //! Cancellation leaves its phase closed; it cannot launch a second scan or
 //! admit a station while firmware owns the first operation.

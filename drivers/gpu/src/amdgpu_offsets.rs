@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-family register-offset registration — clean-room.
 //!
 //! The bring-up paths in `amdgpu` need a handful of per-family

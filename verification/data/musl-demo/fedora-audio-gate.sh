@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Desktop audio integration gate: prove that STOCK PipeWire + WirePlumber run
 # on NARF the way they run on Linux — automatic card discovery through udev,
 # ACP card profiles, routing to a default sink/source, simultaneous playback

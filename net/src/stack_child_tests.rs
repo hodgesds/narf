@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual typed parent-child registration receipts and live source lineage.
 use super::*;
 #[path = "stack_retirement_tests.rs"]

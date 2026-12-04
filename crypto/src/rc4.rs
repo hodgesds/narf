@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RC4 (ARC4) with a discarded keystream prefix.
 //!
 //! The only user is EAPOL-Key Key Data encryption under Key Descriptor

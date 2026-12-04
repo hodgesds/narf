@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded retained job-VM snapshots. MIT Linux b90c984d xe_vm.c
 //! xe_vm_snapshot_capture/capture_delayed: only DUMPABLE ranges disclose BO
 //! contents. NARF copies retained pages synchronously into a preallocated,

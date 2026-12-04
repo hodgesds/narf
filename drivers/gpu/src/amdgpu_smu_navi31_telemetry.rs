@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 PMFW telemetry decoding: SMU 13.0.0 `SmuMetricsExternal_t` and the
 //! thermal/fan/power limits of the firmware board table. Layout provenance is
 //! Linux smu13_driver_if_v13_0_0.h and smu_v13_0_0_pptable.h; decoding follows

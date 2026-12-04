@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi31 platform skeleton: framebuffer geometry, the stage list, and the
 //! prepare/run contract. The retain path (a bound Navi31 card) is exercised
 //! by the boot handoff, not here: it needs a real clock preflight.

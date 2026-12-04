@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-pinned AP plan and native MLD MAC/LINK/STA/beacon/key bytes.
 //! These codecs confer no source, radio, key-install or peer authority.
 use super::{

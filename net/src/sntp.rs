@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SNTP client — the other half of issue #1764.
 //!
 //! `net/src/pkt_ntp.rs` is a packet codec only; this module is the client

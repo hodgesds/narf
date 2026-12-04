@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2 PMFW telemetry decoding: SMU11 (sienna_cichlid family) `SmuMetricsExternal_t` and the thermal/fan/power limits of
 //! the uploaded `PPTable_t`. Pure parsing; the retained SMU owner performs every transfer.
 

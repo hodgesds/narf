@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PM upcalls use the same module lifetime/domain gate as packet callbacks.
 use alloc::{format, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;

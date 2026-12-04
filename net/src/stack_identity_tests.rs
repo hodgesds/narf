@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual delegated source identity through typed/legacy rebinds. These
 //! controls use real registry capabilities, never a source-liveness boolean.
 use super::*;

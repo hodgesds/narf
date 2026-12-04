@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Secondary-bsscfg firmware-SME AP of an AP [`VifDevice`] shell (Linux
 //! 7.3-rc4 `cfg80211.c` `brcmf_cfg80211_start_ap`, `_stop_ap`,
 //! `_change_beacon`, `_del_station`, `_change_station`, key ops on a

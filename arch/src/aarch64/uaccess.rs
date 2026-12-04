@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 fault-guarded kernel↔user byte copy.
 //!
 //! This is the aarch64 analogue of `crate::x86_64::smap::copy_user_guarded`

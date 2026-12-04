@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exercise RDNA2 framebuffer creation through the primary device's ioctl
 //! dispatcher, rather than bypassing its generation gate with Card methods.
 #![cfg(target_arch = "x86_64")]

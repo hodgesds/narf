@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Revocable CPU mappings. Physical alias counts also retain backing during
 //! fork's interval between copying VMA metadata and publishing file owners.
 //!

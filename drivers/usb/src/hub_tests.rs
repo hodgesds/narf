@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hub firmware model: configuration starts on alternate setting zero.
 //! A multiple-TT capability does not switch the device's active TT mode.
 

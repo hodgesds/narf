@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GuC isolated-engine-reset saves, from MIT Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad.
 //!
 //! xe_guc_ads.c::guc_mmio_regset_write saves hwe.reg_sr (xe_wa.c engine_was,

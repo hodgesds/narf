@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Partition-table parsers — MBR and GPT.
 //!
 //! Modern disks (UEFI / >2 TiB) carry a GUID Partition Table

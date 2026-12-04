@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU VA updates must preserve translations until every prior VM job retires,
 //! as Linux's amdgpu_vm_clear_freed + amdgpu_vm_cpu_prepare do.
 use super::*;

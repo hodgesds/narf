@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND ISC
+// Copyright (c) 2012 Broadcom Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h (ISC)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! `brcmfmac` Firmware Interface Layer (FWIL) — IOCTL / IOVAR encoder.
 //!
 //! FWIL is Linux's name for the layer that translates a high-level

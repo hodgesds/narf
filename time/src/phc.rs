@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Precision hardware clock registry. Device lifetime is retained by open
 //! descriptors; unregistration never redirects an old fd to a new device.
 //!

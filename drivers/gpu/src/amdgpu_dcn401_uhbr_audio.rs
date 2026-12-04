@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401 UHBR SST LPCM: dcn31 HPO stream encoder + APG, and Azalia.
 //! APG instance follows the HPO stream; its input mux chooses the endpoint
 //! the stream acquired (keyed by its DIO stream encoder, as for every signal).

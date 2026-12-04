@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Transport reset of one SDPCM/BCDC generation (Linux 7.3-rc4
 //! `brcmfmac/sdio.c::brcmf_sdio_bus_reset`, reached from
 //! `core.c::brcmf_core_bus_reset` after `brcmf_fw_crashed`): the card

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Infineon (Cypress) CYW43439 Wi-Fi 4 + Bluetooth 5 combo driver.
 //!
 //! Spec: `drivers/wireless/specification/cyw43439.md`.

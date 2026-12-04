@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Generate NARF boot-logo pixel blobs from the sloth grid artwork.
 
 Source of truth: graphics/assets/narf-sloth-grid.png — the 2x2 grid of

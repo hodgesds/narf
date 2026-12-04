@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Last-file-reference ownership for filesystem contexts and detached mounts.
 use super::*;
 use core::sync::atomic::AtomicUsize;

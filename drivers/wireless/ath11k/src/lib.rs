@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Qualcomm ath11k Wi-Fi 6 — dual-build (built-in or loadable `.ko`).
 //!
 //! Promoted from the former `drivers/wireless/src/ath11k/` module. The shared

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192DE IQK calibration reload (`rtl92d_phy_reload_iqk_setting`,
 //! `rtl8192de/phy.c:2362`).
 //!

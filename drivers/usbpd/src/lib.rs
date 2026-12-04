@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TCPC drivers — implementations of `narf_usbpd::tcpc::Tcpc`.
 //!
 //! Each chip is its own module. Driver code is clean-room from the

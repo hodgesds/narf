@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8821AE retained Bluetooth-coexistence owner.
 //!
 //! The original coarse matrix/LPS policy remains available without N21C.

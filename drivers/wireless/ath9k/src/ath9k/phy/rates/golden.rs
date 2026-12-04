@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 // Fixed Rust reference vectors; historical source/function SHA256 in
 // linux_oracle_provenance.json. See REFERENCE.md; literal outputs are unchanged.
 //cck=183 ofdm=198 ht20=213 ht40=240 ctlIndex=267 ctlData=279 antenna=60

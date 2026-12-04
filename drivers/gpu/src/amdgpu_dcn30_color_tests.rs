@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! amdgpu_dm's mapping of the CRTC blobs on DCN 3.0.
 use super::*;
 use alloc::vec::Vec;

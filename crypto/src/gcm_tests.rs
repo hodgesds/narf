@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NIST SP 800-38D (the GCM submission's Test Cases 2-4 and 14-16) and
 //! IEEE 802.11 GCMP-128/256 and BIP-GMAC-128/256 vectors (802.11ad-2012
 //! M.11.1, 802.11ac D7.0 M.11.1 and M.9.1, as carried by hostap

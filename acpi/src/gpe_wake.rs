@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed-FADT-GPE wake leases for the platform power owner.
 //!
 //! A lease preserves an existing runtime enable and never replaces the AML

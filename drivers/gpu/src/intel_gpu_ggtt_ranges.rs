@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-function GGTT reservation ledger. Fixed console/primary/GT ranges are
 //! idempotent policy reservations; DMA command allocations hold exclusive
 //! leases. Installed DSB mappings stay on the same BO/VA for the whole display

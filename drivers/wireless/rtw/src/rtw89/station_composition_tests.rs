@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Actual source controller and native packet model through public Device/DHCP.
 //! This fixture grants no production full-RF receipt or physical readiness.
 #[path = "station_amsdu_tests.rs"]

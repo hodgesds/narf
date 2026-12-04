@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! mlx5 driver smokes — co-located with the driver per project
 //! convention. Wires into `narf-kernel-test` so the runner groups
 //! results under `drivers/net/mlx5`.

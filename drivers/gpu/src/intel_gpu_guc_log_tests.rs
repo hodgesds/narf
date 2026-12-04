@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native conversations with the production capture, permit pool and file.
 //! Literal 36-byte header/extent vectors come from MIT Linux b90c984d
 //! xe_guc_log.{c,h}, abi/guc_log_abi.h. No extraction or decoder assumptions.

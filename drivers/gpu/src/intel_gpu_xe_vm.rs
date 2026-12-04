@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Persistent Xe VM metadata. Each execution receives private immutable tables;
 //! binds serialize with prior submissions before publishing a new mapping set.
 //!

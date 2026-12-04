@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT Up-case Table.
 //!
 //! Clean-room. The up-case table is an array of u16 entries indexed

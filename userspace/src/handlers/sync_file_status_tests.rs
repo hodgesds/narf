@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Source vectors: Linux sync_file.c::sync_file_ioctl_fence_info and
 //! dma-fence.h::dma_fence_get_status_locked (b90c984d615e).
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB4 retimer management over the sideband channel.
 //!
 //! Retimers sit on the link between a router's USB4 port and the

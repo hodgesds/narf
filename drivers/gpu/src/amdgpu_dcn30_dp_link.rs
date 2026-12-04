@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 DisplayPort 8b/10b link policy, as Linux DC's link layer
 //! runs it on a DIO link encoder:
 //!

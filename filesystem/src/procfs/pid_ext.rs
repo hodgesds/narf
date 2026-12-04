@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Extended per-pid `/proc/<pid>/*` files.
 //!
 //! Each file is a zero-allocation generator that pulls a snapshot

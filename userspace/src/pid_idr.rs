@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A PID number space, allocated the way Linux allocates one.
 //!
 //! Linux keeps one `struct idr` per pid namespace and allocates from it in

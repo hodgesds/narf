@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The forward worklist fixpoint, and the per-instruction transfer functions.
 //!
 //! ## Termination is by construction

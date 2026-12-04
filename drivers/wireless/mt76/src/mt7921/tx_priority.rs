@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Station transmit priority and WMM access-category selection.
 //!
 //! Linux references (7.3-rc7): `net/wireless/util.c::cfg80211_classify8021d`

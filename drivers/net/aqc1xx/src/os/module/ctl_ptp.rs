@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The module build's PTP framework names: `narf_time::phc` (the kernel's
 //! `HardwareClock` and its types, `time/src/phc.rs` text kept identical,
 //! with `register` / `unregister` / `clock_event` over `narf_phc_*`),

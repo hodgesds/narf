@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: ISC
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 // Copyright (c) 2015-2016 Qualcomm Atheros, Inc.
 //! Owned firmware code-swap segment; Linux ath10k/swap.{c,h}.
 

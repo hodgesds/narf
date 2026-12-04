@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! WMI network-list-offload (WoWLAN NET_DETECT) types shared by the ath
 //! drivers.
 //!

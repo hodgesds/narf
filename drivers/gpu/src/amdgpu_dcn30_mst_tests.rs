@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0 MST arithmetic: PBN, time slots and the VC rate as Linux derives
 //! them for an 8-bpc RGB stream on an 8b/10b link.
 use super::*;

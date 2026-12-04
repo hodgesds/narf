@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for workqueues (`scheduler/workqueue`).
 //!
 //! The kernel-test runner owns its CPU's executor: these drive it with

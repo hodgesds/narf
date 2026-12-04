@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-neutral HID devices — the part of Linux's HID core
 //! (`struct hid_device`, `struct hid_ll_driver`) that raw HID users
 //! need.

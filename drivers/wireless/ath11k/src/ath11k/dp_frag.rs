@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! RX fragment reassembly — the defragmentation ath11k does in the host
 //! for 802.11 fragments the REO hands to the exception ring.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! I225/I226 control protocol. Reference: ~/git/linux ecd997b0189a,
 //! drivers/net/ethernet/intel/igc/{igc_base,igc_phy,igc_i225,igc_main}.c.
 //! Register access and deadlines are injected so tests run the real protocol.

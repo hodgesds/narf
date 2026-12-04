@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // readahead(2) / sync_file_range(2) smoke. Both are page-cache / writeback
 // hints that NARF's in-memory FSes accept as no-ops for a valid fd. Open a
 // file, issue both against it, and confirm they succeed; then confirm a

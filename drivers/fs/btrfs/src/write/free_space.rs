@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Incremental free-space-tree maintenance for [`super::commit_txn`].
 //!
 //! A commit used to read the whole free-space tree into one logical leaf,

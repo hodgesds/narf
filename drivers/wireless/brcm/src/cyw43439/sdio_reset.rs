@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 SDIO reset authority (Linux 7.3-rc4
 //! `brcmfmac/sdio.c::brcmf_sdio_bus_reset`): after the stop, `mmc_hw_reset`
 //! (`mmc/core/sdio.c::mmc_sdio_hw_reset`: `mmc_power_cycle` then

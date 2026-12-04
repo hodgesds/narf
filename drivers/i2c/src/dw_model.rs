@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Behavioural DesignWare APB I2C model for the fixture lane
 //! (#1029) — the register-level fake both DW drivers' transfer
 //! state machines run against in smokes.

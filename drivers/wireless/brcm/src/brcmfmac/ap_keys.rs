@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Native CCMP transactions. PRIMARY ADD supplies the native GTK transmit
 //! selection; Linux's SET_DEFAULT_KEY is a WEP-only command, not a CCMP
 //! selector. Software default metadata cannot select an older native GTK.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `/sys/class/bluetooth/hci<N>/` — sysfs bridge for HCI controllers.
 //!
 //! Mirrors the Linux `bt_class` / `bt_host` / `bt_link` hierarchy from

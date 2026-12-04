@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_app` — a libwayland compositor that
 # fork+execve's the UNMODIFIED weston-simple-shm (/bin/simple_shm, built by
 # REGEN_simple_shm.sh) and composites its first real frame. Rung 12 of

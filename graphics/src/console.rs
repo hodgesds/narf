@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Framebuffer-backed text console.
 //!
 //! `FbConsole` wraps a `Framebuffer` with a glyph-grid cursor. It

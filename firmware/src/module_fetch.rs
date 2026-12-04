@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module firmware blob fetch broker.
 //!
 //! A loadable module cannot hold a `Cap<FirmwareBlob, Read>` or borrow kernel

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Covered non-BCM43602 chip profiles over the shared msgbuf station
 //! path. The model's identity word names a BCM4356 (Linux 0x180000 CR4 RAM
 //! base, so the retained model layout is unchanged) or, in the model's CA7

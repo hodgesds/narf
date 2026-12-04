@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The `wlan%d` network interface: `narf_net::Interface` (frame rings,
 //! MAC, MTU, carrier) + `narf_wireless::WirelessNetIface` (scan /
 //! connect / disconnect forwarded to the mac layer) over the runtime

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! P2P native publication/copy retirement. These gates only deny; actual
 //! admitted MAC/link/PHY/AUX, native START and current NVM/MCC/power remain
 //! independent requirements owned by runtime::p2p and the physical worker.

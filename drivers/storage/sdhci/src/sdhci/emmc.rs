@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! eMMC driver on the SDHCI host — clean-room.
 //!
 //! Reference: **JEDEC Standard JESD84-B51 — "Embedded Multi-Media

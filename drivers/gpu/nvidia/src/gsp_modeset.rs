@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Turing GSP modeset plan — the ordered sequence of GSP-RM RPCs and
 //! NvDisplay pushbuffer kicks that light one head on one output.
 //!

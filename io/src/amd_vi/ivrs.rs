@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IVRS (ACPI I/O Virtualization Reporting Structure) decoder for the
 //! AMD-Vi backend.
 //!

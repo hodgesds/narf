@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Differential fuzzing of the abstract domain against concrete semantics.
 //!
 //! Every test here checks the one property that matters for a verifier:

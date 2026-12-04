@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! What rtw88 needs from the kernel, in the module build.
 //!
 //! Built in, the driver names the kernel's crates directly (`narf_time`,

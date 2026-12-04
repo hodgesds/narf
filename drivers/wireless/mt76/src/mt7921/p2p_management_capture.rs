@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Copy-time management capture, separate from home station/AP port epochs.
 //! The native owner separately proves actual started WDEV and CNM/source
 //! authority before opening this observation and again before delivery.

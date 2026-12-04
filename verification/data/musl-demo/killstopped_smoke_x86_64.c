@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // SIGKILL ends a job-control stop, checked against Linux.
 //
 // A child stopped by SIGSTOP — blocked in pause(2), or stopped while running

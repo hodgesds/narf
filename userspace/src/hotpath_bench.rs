@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Syscall-path and procfs-read microbenchmarks.
 //!
 //! A diagnostic harness, not a test: it asserts nothing about speed and

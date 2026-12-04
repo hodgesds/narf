@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! A FRAME without a public ROC owns a real finite native acquisition.
 //! The host cookie and admission plan never substitute for a CNM grant.
 use super::p2p_management_power::Plan;

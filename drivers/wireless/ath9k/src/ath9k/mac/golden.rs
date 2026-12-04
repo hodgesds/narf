@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 // Extracted complete frozen reference data; no Rust encoder is used.
 pub const MAC_CASES: &[(u8,u32,u32,u64)] = &[
 (0,0x00000000,8,0xe1eaad46ce470766),

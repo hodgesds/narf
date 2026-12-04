@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `QUERY_HCA_CAP` response decoders — Stage 5.
 //!
 //! Stage 4 returns the raw 4-KiB capability payload for any group.

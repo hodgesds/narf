@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `text_poke` — the W^X half that the boot-time NX work does not reach.
 //!
 //! Spec: `bpf/specification/spec.md` §8.6.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wire-format draw command + SPSC ring connecting producers
 //! (userspace, kernel-resident drawing tasks, future compositors)
 //! to a kernel-side consumer that executes against the active

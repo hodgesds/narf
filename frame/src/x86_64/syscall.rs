@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fast SYSCALL/SYSRET entry path.
 //!
 //! The 64-bit system-call gate (Linux `entry_SYSCALL_64`), dispatching

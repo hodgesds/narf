@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! TX/RX L3/L4 checksum offload between the NARF frame-ring contract
 //! (`narf_net::TxMeta::csum_l4`, `narf_net::RxMeta`) and the Intel
 //! TX_CMD `offload_assist` word / RX MPDU descriptor.

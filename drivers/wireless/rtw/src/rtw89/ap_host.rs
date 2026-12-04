@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8852B AP host session: the mac80211 work rtw89 leaves to the host for
 //! one AP vif. Peers are bound to the `ApController` MACIDs; frames are
 //! converted between 802.3 and FromDS/ToDS 802.11 exactly as mac80211 does

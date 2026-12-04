@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Boot handoff for the DCN314 display owner. Firmware reservations come from
 //! ATOM; live scanouts and cursors are inventoried before allocating VRAM.
 use crate::{

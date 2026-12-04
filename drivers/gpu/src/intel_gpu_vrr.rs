@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Variable Refresh Rate (VRR / Adaptive Sync) engine for Intel graphics.
 //!
 //! Controls transcoder VRR timing registers (`TRANS_VRR_CTL`, `TRANS_VRR_VMIN`,

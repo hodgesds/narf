@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux ethtool ioctl wire codec. All user access and CAP_NET_ADMIN checks
 //! remain in userspace/; this bounded codec calls native device controls.
 use crate::nic::{self, Pause};

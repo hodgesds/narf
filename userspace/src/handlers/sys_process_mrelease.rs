@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `process_mrelease(2)` — `mm/oom_kill.c`.
 
 #[allow(unused_imports)]

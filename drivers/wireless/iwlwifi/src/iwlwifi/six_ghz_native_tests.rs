@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-authored6GHz NVM/UMAC/AP/TFH/RFH compositions. No production
 //! channel, security, power receipt or candidate cache is injected directly.
 use super::super::super::{

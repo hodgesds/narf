@@ -1,4 +1,8 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Does PTRACE_ATTACH report its stop to the tracer?
 
 The in-tree strace smoke covers TRACEME + exec, where the tracee is the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owner- and generation-checked delivery of native Navi48 completions,
 //! faults, display events and terminal device errors. This follows Linux
 //! amdgpu_fence.c: an interrupt vector only *wakes* its owner

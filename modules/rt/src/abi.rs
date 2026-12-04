@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The four KABI exports this crate is built on.
 //!
 //! In a module these are undefined symbols the loader resolves against

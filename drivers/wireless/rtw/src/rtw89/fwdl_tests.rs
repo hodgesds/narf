@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Independent Linux packed-layout fixtures plus adversarial owned preparation.
 //! Frozen Linux fw.h layout reference: AX v0 header32/section16, v1 header48/section16;
 //! MFW header16/entry16. Fixtures use literal offsets, not parser constants.

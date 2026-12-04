@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PSP 13.0.0 firmware set (Navi31, MP0 13.0.0).
 //!
 //! Linux selects this set in `psp_v13_0.c::psp_v13_0_init_microcode` for

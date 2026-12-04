@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained reserved-DMA firmware/MAC/PHY/IQK/parked power composition.
 use super::*;
 use crate::rtw88::operating8821c::{Request as PowerRequest, Source as PowerSource};

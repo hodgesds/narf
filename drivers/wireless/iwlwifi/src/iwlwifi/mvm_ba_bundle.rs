@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Complete original API4 MPDUs enter sequence reorder as one item. Linux
 //! rxmq.c forbids using a non-LAST A-MSDU's NSSN: it can already name a later
 //! SN while native deaggregation still owns suffixes of this SN.

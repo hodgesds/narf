@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: ISC
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 /*
  * Copyright (c) 2008-2011 Atheros Communications Inc.
  *

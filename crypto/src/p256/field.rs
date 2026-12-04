@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! P-256 prime field GF(p), with p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
 //!
 //! Spec references:

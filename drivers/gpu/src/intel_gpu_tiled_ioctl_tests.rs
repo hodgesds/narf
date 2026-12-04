@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real ADDFB2/atomic/FIFO/DSB/PollIo conversations. Pinned Linux b90c984d:
 // intel_fb tile geometry, intel_dpt_common no-DPT, skl_plane_update_* and WMs.
 use super::*;

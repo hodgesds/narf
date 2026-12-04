@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded retained terminal events for hardware-owned operations.
 //! Shared event queues may overflow; an exact active receipt must not.
 use super::event_wait::Event;

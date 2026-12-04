@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `NL80211_CMD_JOIN_IBSS` / `NL80211_CMD_LEAVE_IBSS` (cfg80211
 //! `nl80211_join_ibss`, `__cfg80211_join_ibss`, `nl80211_leave_ibss`) and
 //! the IBSS events a driver emits (`cfg80211_ibss_joined`,

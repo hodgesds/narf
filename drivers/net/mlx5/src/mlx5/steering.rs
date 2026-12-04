@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Flow-steering primitives — TIR / TIS / RQT — Stage 14.
 //!
 //! Reference: public Mellanox PRM §16.7 ("Transport Interface

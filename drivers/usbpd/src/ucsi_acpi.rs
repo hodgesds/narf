@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI PNP0CA0 UCSI transport, matching Linux ucsi_acpi.c's _DSM
 //! revision 1 functions 1 (write) and 2 (refresh shared memory).
 use super::ucsi::{Error, Ppm, Transport};

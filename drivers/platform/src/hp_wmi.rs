@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HP WMI platform driver.
 //!
 //! Covers the HP-specific WMI surface for EliteBook, Spectre, Pavilion,

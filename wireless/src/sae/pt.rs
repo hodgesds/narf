@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SAE Hash-to-Element (H2E) — Password Token (PT) and PWE derivation.
 //!
 //! ## Why H2E exists

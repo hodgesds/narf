@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! API77 (AX200/AX201 mvm) time sync in the station data owner
 //! (mvm/time-sync.c; time_sync.rs): the configuration command, the
 //! WNM_80211V_TIMING_MEASUREMENT_NOTIFICATION that releases a held TM/FTM

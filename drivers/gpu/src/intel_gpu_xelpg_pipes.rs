@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14/20/30 Pipe B–D owner for the external outputs.
 //!
 //! The owned Pipe-A panel is adopted, never stopped or replaned; this

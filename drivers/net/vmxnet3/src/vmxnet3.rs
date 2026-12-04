@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VMware vmxnet3 paravirtual NIC driver — runs inside a VMware-ESX /
 //! Workstation guest. The host advertises `1ad:07b0` and presents two
 //! BARs the driver consumes:

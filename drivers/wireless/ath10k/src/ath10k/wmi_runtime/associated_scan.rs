@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Associated scan inventory over the retained vdev. Firmware's normal scan
 //! scheduler owns home/off-channel dwell; host station/key/BA ownership stays
 //! on this exact peer. Linux mac.c::ath10k_hw_scan/update_channel_list.

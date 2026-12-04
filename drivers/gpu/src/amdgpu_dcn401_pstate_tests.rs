@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::super::tests::{parse, pipes_match, plane_view, values, TOLERATED};
 use super::*;
 use core::fmt::Write as _;

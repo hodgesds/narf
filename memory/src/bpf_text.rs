@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf_text` — the executable-text allocator for JIT-compiled BPF programs.
 //!
 //! Spec: `bpf/specification/spec.md` §3.3, §4.1–§4.3, §5.

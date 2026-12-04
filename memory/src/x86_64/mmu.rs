@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MMU bring-up and the `console/` §3.1 handoff protocol.
 //!
 //! Builds the kernel's final PML4 — low identity map, high MMIO window,

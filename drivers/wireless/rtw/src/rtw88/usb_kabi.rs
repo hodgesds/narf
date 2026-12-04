@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! The module build's USB binding: the rtw88 USB driver over the USB KABI.
 //!
 //! Built in, `usb_driver.rs` registers the RTL8821CU / RTL8822BU id tables

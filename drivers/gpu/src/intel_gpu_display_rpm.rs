@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display runtime-PM wakerefs and the display half of integrated runtime
 //! suspend/resume (MTL/Arrow display 14 and Gen12 TGL/ADL).
 //!

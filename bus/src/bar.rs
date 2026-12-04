@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BAR decode + size detection + MMIO mapping.
 //!
 //! Spec: `bus/specification/spec.md` §5 — Stage-3 lands the read-side of

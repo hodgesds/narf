@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the vendored static-musl `wl_evdev` — a libwayland compositor that
 # bridges **real evdev input** into wl_seat. Rung 11 of
 # docs/DESKTOP_LINUX_PLAN.md: it creates a virtual keyboard via /dev/uinput,

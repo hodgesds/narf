@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Architecture-neutral task-context domain-rights state.
 //!
 //! The hardware state is per CPU, but scheduling treats it as task state.

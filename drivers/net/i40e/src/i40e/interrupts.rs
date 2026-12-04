@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+
 //! Owned MSI-X routing: entry 0 for admin/fatal causes, entries 1..N for queue pairs.
 //! Hard IRQs mask and record; executor tasks drain and rearm. Cookie storage
 //! outlives disable/remove/synchronize on every setup failure and teardown.

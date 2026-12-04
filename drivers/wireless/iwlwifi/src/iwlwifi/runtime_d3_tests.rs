@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Gen3 D3 transport (`iwl_trans_pcie_d3_suspend/resume` with
 //! `iwl_pcie_d3_handshake`) against the RAM transport: the register writes
 //! land in private RAM, and the firmware side of the Sx handshake is the

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! AX interrupt mask/recognize programs and line/vector ownership.
 use super::*;
 use alloc::{collections::BTreeMap, vec::Vec};

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! A cold NIC restart after the retained radio proved USB/MAC retirement.
 //! Linux rtl8xxxu/8188e.c::rtl8188eu_power_off and core.c::flush_fifo.
 //! This never clears a failed EP0 owner or releases its physical USB claim.

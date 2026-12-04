@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/arm64/tools/sysreg
+// - arch/arm64/include/asm/lse.h
+
 //! aarch64 LSE / LSE128 + RCPC / RCPC2 / RCPC3 caps.
 //!
 //! Spec: `arch/specification/cpu-atomics-mitigations.md` §3 + §4.

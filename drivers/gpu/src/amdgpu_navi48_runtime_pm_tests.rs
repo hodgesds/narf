@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 runtime-PM policy over the generic core with a fake clock: mode
 //! selection (amdgpu_device_detect_runtime_pm_mode), autosuspend timing,
 //! resume on ioctl, the display/console/audio refusals and failures during

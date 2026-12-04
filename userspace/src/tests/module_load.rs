@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loading a REAL, rustc-built `.ko`.
 //!
 //! Every other module test synthesizes its ELF in memory. That exercises the

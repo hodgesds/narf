@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Retained native radio owner. TX starts only through the private signed
 //! power path; the controlled port remains closed. An idle channel change
 //! requires complete MAC/FIFO/USB retirement before a new receive stream.

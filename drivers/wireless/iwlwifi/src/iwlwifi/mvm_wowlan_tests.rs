@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Gen2/API77 WoWLAN: an associated native station enters D3 through the
 //! exact `mvm_d3` command sequence, the fixture firmware answers resume with
 //! WOWLAN_INFO/WAKE_PKT/D3_END notifications, and the same publication

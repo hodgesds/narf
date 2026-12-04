@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! First-channel RTL8188EU native management admission. The reused JoinPlan
 //! prepares IEEE frames only; no CONNAC firmware record or radio state is used.
 //! Association remains below regulatory TX authority and the controlled port.

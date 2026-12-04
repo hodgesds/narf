@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read-mostly shared-futex identity lookup. Snapshots contain only scalar
 //! identities and weak owner-table references: retiring one cannot keep a
 //! mapped file or device allocation alive. No RCU borrow crosses a fault,

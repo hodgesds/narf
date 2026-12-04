@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained exact B radio composition: initial bring-up plus 2.4/5GHz
 //! 20MHz retune of a Ready radio (band change runs the TSSI scan). The typed channel is always the one
 //! bound into the selected power plan. The native caller binds every input to

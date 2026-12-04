@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! IOCTL command codec for the CYW43439.
 //!
 //! IOCTLs are the SET/GET request-response pairs the host issues on

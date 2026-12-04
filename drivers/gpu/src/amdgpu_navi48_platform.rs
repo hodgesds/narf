@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One retained Navi48 firmware owner, entered by the framebuffer boot handoff.
 //! Preparation is read-only; the caller stops CPU writers before entering it.
 use crate::amdgpu_dcn401_dml as dml;

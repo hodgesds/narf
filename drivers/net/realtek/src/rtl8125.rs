@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
+// Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
+// Copyright (c) a lot of people too. Please respect their work.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Realtek RTL8125 family: revision-specific firmware/PHY initialization,
 //! bounded TX/RX rings, MSI-X polling, checksum/TSO/VLAN offloads, jumbo MTU,
 //! negotiated link/pause/EEE and native/module device controls. Runtime and
@@ -17,9 +25,7 @@
 //!   TNPDS at the same offsets) plus the 2.5 Gbps additions:
 //!   IntrMask_8125 (32-bit) @ 0x38, IntrStatus_8125 (32-bit) @ 0x3c,
 //!   TxPoll_8125 @ 0x90, INT_CFG0_8125 @ 0x34.
-//! - Linux **`drivers/net/ethernet/realtek/r8169_main.c`** (GPL-2.0;
-//!   NARF is GPL-2.0-or-later since 2026-05-20 so adaptation is
-//!   permitted): `enum rtl8125_registers`, `rtl_hw_start_8125_common`,
+//! - Linux **`drivers/net/ethernet/realtek/r8169_main.c`** (GPL-2.0-only), including `enum rtl8125_registers`, `rtl_hw_start_8125_common`,
 //!   `rtl_init_rxcfg` for `RX_FETCH_DFLT_8125`, descriptor `opts1`
 //!   layout (identical to RTL8169 — `struct TxDesc`/`struct RxDesc`
 //!   remain 16 bytes with `opts1`/`opts2`/`__le64 addr`).

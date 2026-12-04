@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `pidfd_open(2)` — file-descriptor handles on a process exit signal.
 //!
 //! Wave-61. Linux `pidfd_open(pid, flags)` returns an fd whose

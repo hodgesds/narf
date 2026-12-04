@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP-RM display channel allocation — the bridge to the NvDisplay
 //! pushbuffer modeset.
 //!

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Current firmware capabilities terminate at an owned copy, never a borrowed
 //! registry view. Executable developer policy stays with narf-firmware; board
 //! identity/calibration/regulatory assets can require a verified signer.

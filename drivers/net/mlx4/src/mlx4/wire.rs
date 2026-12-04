@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Big-endian scalar get/put helpers for mlx4 mailbox and context byte
 //! buffers.
 //!

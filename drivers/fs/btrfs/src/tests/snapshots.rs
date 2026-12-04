@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Writing subvolumes that share tree blocks and data with Linux-made
 //! snapshots (`testdata/regen_snapshot_fixture.sh`: snapper-style nested
 //! `.snapshots`, divergent rounds, a top-level snapshot, a reflink, and a

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Wi-Fi/Bluetooth coexistence state machine (`coex`, continuation tag `K`).
 //!
 //! Port of Linux rtw88 `coex.c` for the admitted RTL8821CE (C21) and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI platform of a PCI function (`power/acpi`): companion matching,
 //! `acpi_pci_wakeup` / `acpi_pci_propagate_wakeup` and the PCI PM layer's
 //! `platform_pci_set_wakeup` / `pci_acpi_setup`, against a firmware model.

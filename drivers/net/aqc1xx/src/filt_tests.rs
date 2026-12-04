@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! RX-filter smokes (lane filt): `aq_filters.c`, the `hw_atl_b0.c` /
 //! `hw_atl_a0.c` / `hw_atl2.c` filter ops (+ the hw_atl2 Action Resolver
 //! Table), and the rx-mode paths of `aq_nic.c` / `aq_main.c`.

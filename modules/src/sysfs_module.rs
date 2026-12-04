@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! /sys/module/<name>/ adapter.
 //!
 //! Linux ref: `linux/kernel/module/sysfs.c::mod_sysfs_setup`

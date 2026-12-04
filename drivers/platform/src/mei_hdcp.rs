@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MEI HDCP client — the CSME end of HDCP 2.2 below display 14.
 //!
 //! ## Reference

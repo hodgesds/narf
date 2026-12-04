@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HCR — the ConnectX-3 *Hardware Command Register* firmware interface.
 //!
 //! Unlike ConnectX-4+ (which posts commands as 64-byte entries into a

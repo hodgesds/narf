@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2020 Marvell International Ltd.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl2/hw_atl2_internal.h
+// - drivers/net/ethernet/aquantia/atlantic/hw_atl2/hw_atl2.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Atlantic 2 (`hw_atl2`) chip constants: a complete, mechanical port of
 //! Linux 7.4-rc5 `atlantic/hw_atl2/hw_atl2_internal.h` (constants, enums,
 //! the `HW_ATL2_ACTION*` builders and the filter / private-state structs)

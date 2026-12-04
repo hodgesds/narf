@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB-HID Precision Touchpad (PTP) driver — clean-room.
 //!
 //! Bridges the kernel's HID Report-protocol parser

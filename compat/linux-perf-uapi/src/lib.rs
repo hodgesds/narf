@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note
+// Copyright (C) 2008-2009, Linutronix GmbH, Thomas Gleixner <tglx@kernel.org>
+// Copyright (C) 2008-2011, Red Hat, Inc., Ingo Molnar
+// Copyright (C) 2008-2011, Red Hat, Inc., Peter Zijlstra
+// Linux UAPI source:
+// - include/uapi/linux/perf_event.h (GPL-2.0-only WITH Linux-syscall-note)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Linux perf-event userspace ABI.
 //!
 //! Transcribed from Linux `include/uapi/linux/perf_event.h`
-//! (GPL-2.0 WITH Linux-syscall-note). This crate defines wire format, not
-//! NARF backend support policy.
+//! (GPL-2.0-only WITH Linux-syscall-note). This crate defines the wire format.
 
 #![no_std]
 

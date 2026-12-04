@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ASPEED AST2400/AST2500/AST2600 BMC Display Driver.
 //!
 //! Exposes a basic framebuffer for the VGA display controller

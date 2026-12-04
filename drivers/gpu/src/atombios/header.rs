@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ATOM ROM header, following Linux `atombios.h` and `atom.h`.
 //!
 //! The PCI signature is 55 AA. A u16 at image offset 0x48 points to

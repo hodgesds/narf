@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Exact CM3 passive sequence, independent of host/card IRQ retirement.
 //! Linux7.3-rc4 chip.c::brcmf_chip_cm3_set_passive. This is not a
 //! board-power-off, reset/reboot, host DMA or FIFO-quiescence substitute.

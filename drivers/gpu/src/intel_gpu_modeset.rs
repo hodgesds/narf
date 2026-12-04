@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel iGPU modeset orchestrator — Stage 1 (Gen12 TGL/ADL/RPL).
 //!
 //! Ties the existing codec layers ([`intel_gpu_pll`],

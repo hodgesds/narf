@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! WMI host-memory allocations are retained with all CE/runtime DMA before
 //! INIT publishes their addresses; reset/drain is required before recycling.
 use super::{allocate, PciBoot};

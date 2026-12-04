@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FWSEC-FRTS — patch the VBIOS FWSEC microcode to carve WPR2.
 //!
 //! Before the booter ([`crate::gsp_boot`]) can run, the WPR2 region

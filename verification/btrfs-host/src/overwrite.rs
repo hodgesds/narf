@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The `overwrite` scenario: what one small write costs against the number
 //! of extent items the file already has, and how fast plain sequential
 //! writes go.

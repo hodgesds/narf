@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi transmit path — Stage 3.
 //!
 //! Implements the TX scheduler ring (`iwl_txq`), the `iwl_tx_cmd`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Core bring-up after FW_READY: QMI firmware start, Copy Engines, HTC
 //! and WMI to WMI READY — Linux `core.c::ath11k_core_qmi_firmware_ready`
 //! and `ath11k_core_start`.

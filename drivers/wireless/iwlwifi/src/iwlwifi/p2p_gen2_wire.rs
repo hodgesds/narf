@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API77's separate legacy P2P hardware adapter. These factual codecs do
 //! not grant a control child, native SESSION, RF power or packet authority.
 //! Linux mvm/{sta,phy-ctxt}.c, fw/api/{sta,phy-ctxt}.h and actual image TLVs.

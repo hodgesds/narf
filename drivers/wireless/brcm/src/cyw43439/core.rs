@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 AI core identifiers. Live wrapper addresses come from EROM;
 //! reset sequencing/readbacks/deadlines use brcmfmac::chip::Chip helpers.
 //! Reference: Linux bcma.h and brcmfmac/chip.c (CM3 passive/active).

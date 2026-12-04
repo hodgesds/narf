@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DP tunnel bandwidth allocation (BWA) over a USB4 / Thunderbolt DP IN
 //! adapter, for the 128b/132b route over Thunderbolt alt mode under
 //! `narf.intel.uhbr=1` ([`super::uhbr::BOOT_OPTION`]).

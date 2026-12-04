@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Heap-retain infrequent driver control futures outside their callers.
 use alloc::boxed::Box;
 use core::{

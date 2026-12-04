@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Initial RTL8852B PHY0/channel1/20MHz/RF_AB DPK, with no reload/tracking.
 //! Both paths run actual NCTL/AGC/IDL. Missing FEM facts never grant a bypass.
 use super::{

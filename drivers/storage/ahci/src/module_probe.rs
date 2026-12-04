@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for ahci (registration-only, -ENOSYS).
 //! See narf-drivers-net-e1000. Built-in registers the full match; this
 //! registers the primary id as the module-build proof.

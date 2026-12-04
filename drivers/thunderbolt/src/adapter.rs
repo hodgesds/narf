@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Adapter type decode — every port on every Thunderbolt switch.
 //!
 //! A "switch" in Thunderbolt parlance is a router; an "adapter" is a

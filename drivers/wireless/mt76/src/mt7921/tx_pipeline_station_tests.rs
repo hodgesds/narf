@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Genuine HT/WMM station admission and queue/control/key lifetime composition.
 use super::*;
 use crate::mt7921::association::Security;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB Power Delivery bridge — adapts `narf_usbpd` types for the
 //! Type-C connector class.
 //!

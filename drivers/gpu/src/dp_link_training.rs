@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort link-training state machine — clean-room.
 //!
 //! Reference: VESA DisplayPort 1.4a Standard, §3.5 "Link

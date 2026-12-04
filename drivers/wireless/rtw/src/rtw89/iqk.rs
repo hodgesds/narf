@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! One-shot RTL8852B initial PHY0/channel1/20MHz, RF-AB wideband IQK.
 //! Linux rtw8852b_rfk.c, including path-local backup and restore. The enclosing
 //! native owner supplies measured emission/coexistence/current-policy authority.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VCN5's indirect SRAM restore program (vcn_v5_0_0.c), after native proofs.
 use super::*;
 use crate::amdgpu_navi48_media_power::Sram;

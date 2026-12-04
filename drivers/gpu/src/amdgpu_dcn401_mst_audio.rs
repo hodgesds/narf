@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Legacy MST LPCM uses the stream's DIO AFMT, not the shared link's index.
 //! Only a completed manager payload plus fresh source SAT/VC witnesses may
 //! expose an endpoint. Audio never changes that allocation or another stream.

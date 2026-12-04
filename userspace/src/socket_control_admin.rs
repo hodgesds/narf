@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Explicit fresh control-child grants stay with the exact creating file.
 //! No port-id/name lookup or serialized wire capability installs authority.
 use super::*;

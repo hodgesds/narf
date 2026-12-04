@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Width3/4 production Xe -> GuC multi-LRC -> per-lane private PPGTT fixtures.
 // Literal ABI vectors: Linux b90c984d xe_guc_submit.c, xe_exec{,_queue}.c.
 use super::*;

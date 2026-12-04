@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* timerfd-in-epoll wake smoke — reproduces weston's repaint-loop driver.
  *
  * libwayland's event loop arms a timerfd and blocks in epoll_wait() with an

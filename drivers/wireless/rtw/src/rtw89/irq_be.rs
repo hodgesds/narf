@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! BE PCIe interrupt delivery for RTL8922A (`_v2` layout).
 //!
 //! Mirrors Linux `rtw89/pci.c`:

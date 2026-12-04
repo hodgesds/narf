@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One-shot cancellation of a retained non-stream bulk TD, and of a
 //! retained isochronous TD (#885 timeout retirement).
 //! Intel xHCI1.2b§4.6.9–10: Stop transfers TD ownership, then Set TR Dequeue

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMBus protocol transactions over an [`I2cBus`].
 //!
 //! An SMBus host controller (PIIX4/FCH, i801) executes a fixed set of

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! `hw_ops` smokes: the per-chip table (`hw.c` `*_ops`) and the three
 //! `reo_setup` flavours over a register fixture.
 

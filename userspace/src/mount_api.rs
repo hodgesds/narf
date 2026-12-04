@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Batch B — the Linux 5.2 "new mount API":
 //! `fsopen` / `fsconfig` / `fsmount` / `move_mount` / `open_tree` /
 //! `open_tree_attr` / `fspick` / `mount_setattr`.

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 """Boot real cryptsetup LUKS1/LUKS2 fixtures through NARF's native EFI image.
 
 Only regular files in a temporary directory are used. No device mapper,

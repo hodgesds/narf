@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Block I/O on one member device, straight from the caller's pages (Linux
 //! `btrfs_submit_bio` → `btrfs_map_bio`: one bio per stripe, its payload the
 //! caller's own pages).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pre-GMD Xe-LP graphics owner. MIT Linux b90c984d xe_{pci,pat,mocs,wa,
 //! lrc,reg_whitelist}.c and regs/xe_{gt,engine,lrc_layout}_regs.h.
 //! These operations run only under the enclosing GT's reset/wake owner.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 use super::*;
 use crate::amdgpu_cp_navi22::{
     tests::{cancel_at, enabled, hw, pool, r, run, sdma, Model, NBIO},

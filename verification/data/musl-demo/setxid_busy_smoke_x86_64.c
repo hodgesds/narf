@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // set*id() broadcast while the other threads are BUSY, one activity each.
 //
 // setxid_threads_smoke covers threads parked in a blocking wait. This one

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 legacy SST frontend setup with video/timing still stopped.
 //! Follows setup_dio_stream_encoder, enc401_dp_set_stream_attribute and
 //! dccg401_enable_symclk_se. The frontend, OTG and PHY are independent indices.

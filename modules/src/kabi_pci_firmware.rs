@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded firmware queries for an exact module-owned PCI function.
 //! AML runs through the delegated Power facade, outside the bus context lock.
 use alloc::vec::Vec;

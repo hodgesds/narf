@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Fixture tests for the BE EFUSE protocol. The fake BAR is scripted
 //! from the Linux `efuse_be.c` / `rtw8922a.c` text: expected register
 //! sequences and logical-map contents are derived from that text, never

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `Vmxnet3_DriverShared` + queue-descriptor + descriptor types.
 //!
 //! All structures here mirror the on-wire layout the device DMAs.

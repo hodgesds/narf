@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM Interface Spec (TIS) MMIO transport for discrete TPM chips.
 //!
 //! TIS is the classic LPC/MMIO interface used by discrete TPM chips

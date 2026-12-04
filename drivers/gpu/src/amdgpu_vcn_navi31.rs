@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA3 VCN 4.0 unified-queue owner for Navi31 (VCN instance 0).
 //!
 //! Grounded in Linux 7.4-rc2 `vcn_v4_0.c` / `amdgpu_vcn.h` /

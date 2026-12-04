@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Console output from several CPUs reaches the UART one whole line at a
 //! time. Linux commits each printk as one record and its consoles emit
 //! records whole (`console_lock` / nbcon ownership); NARF's trap sink —

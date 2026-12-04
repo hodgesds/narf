@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raw monitor capture, bound-hook invalidation and namespace ownership.
 use crate::iface::{self, LinkLayer, MonitorRxToken};
 use crate::raw_sock::{self, PacketSock};

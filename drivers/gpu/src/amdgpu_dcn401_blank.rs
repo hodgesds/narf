@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Start internal black timing only, using native optc401_enable_crtc order.
 //! No fetcher, MPC tree or link is enabled by this operation.
 use super::*;

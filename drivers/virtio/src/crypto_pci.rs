@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VirtIO Crypto adapter driver.
 //!
 //! Exposes a cryptographic hardware accelerator over the VirtIO

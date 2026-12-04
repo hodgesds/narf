@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The decoded type graph.
 //!
 //! One Rust enum variant per BTF kind, with the trailing payload each kind

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact registered AE cold/factory/calibration capsule and lifetime retention.
 use super::{cold_storage, factory};
 use crate::platform::bus::BusAddr;

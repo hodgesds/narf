@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Interrupt vectors (ring pairs per IRQ) — Linux `atlantic/aq_vec.c`.
 //!
 //! A vector owns one TX + one RX ring per traffic class

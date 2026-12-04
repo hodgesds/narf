@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AES-128 CTR mode (NIST SP 800-38A §6.5).
 //!
 //! Counter mode turns AES-128 (a block cipher) into a stream cipher

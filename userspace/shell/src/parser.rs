@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NARF shell command parser.
 //!
 //! Tokenises a raw input line and builds a `Cmd` AST in fixed-size

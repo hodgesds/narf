@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `ar9003_hw.c::ar9003_hw_init_mode_regs` + `ar9003_hw_init_mode_gain_regs`
 //! for the AR9300: the 2p2 MAC/BB/radio/SoC core and postamble arrays, the
 //! PCIe SerDes, fast clock, Japan 2484 CCK FIR and DFS tables, then the TX

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! OHCI (USB 1.1 Open Host Controller Interface) — clean-room.
 //!
 //! ## Sources (public only)

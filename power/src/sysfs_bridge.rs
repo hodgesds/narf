@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `/sys/class/power_supply/` and `/sys/class/thermal/` sysfs bridge.
 //!
 //! Wires NARF's typed ACPI battery, AC adapter, and thermal-zone

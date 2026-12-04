@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-CPU storage wrapper.
 //!
 //! `PerCpu<T>` is a fixed-size `[T; MAX_CPUS]` cache-aligned to avoid

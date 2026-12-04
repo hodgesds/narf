@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Mounted below prepare::station: AE-only NASR/current-policy MLME seams.
 //! No CE/BE firmware, GPIO or power-save interpretation is inherited.
 use super::{power_wait, Environment, Error, Hardware, Memory, Port, Prepared};

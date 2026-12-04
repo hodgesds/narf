@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Top-level IPv6 RX/TX dispatch — sibling to the IPv4 path in
 //! `tcp_stack`.
 //!

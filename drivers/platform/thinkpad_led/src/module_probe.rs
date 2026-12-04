@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable ThinkPad LED frontend (module build only).
 //!
 //! Registers the ACPI driver through the KABI (`narf_register_acpi_driver`),

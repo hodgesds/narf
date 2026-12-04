@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux pp_power_profile_mode, serialized and bound to the admitted owner.
 use super::*;
 use alloc::collections::VecDeque;

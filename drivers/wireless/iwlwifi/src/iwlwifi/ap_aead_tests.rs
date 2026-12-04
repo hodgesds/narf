@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! AP/GO AEAD suites: the RSNE ciphers the AP key path installs (mvm/mld
 //! set_key on an AP vif), the GO host GCMP group encapsulation (mac80211
 //! wpa.c `gcmp_special_blocks`: nonce A2 || PN5..PN0, CCMP AAD and header,

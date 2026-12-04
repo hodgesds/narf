@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel IPU6 Image Signal Processor — explicit refusal marker (#811).
 //!
 //! The IPU6 firmware/CSI bring-up is NOT implemented: there is no CPD

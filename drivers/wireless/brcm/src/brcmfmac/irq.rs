@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! PCIe MSI delivery for the retained BCM43602 msgbuf owner.
 //!
 //! Linux v7.2 `pcie.c::brcmf_pcie_request_irq` masks the mailbox

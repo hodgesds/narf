@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! An API77 AP-table entry retained behind an inactive PHY and disabled TX.
 //! Linux mvm/sta.c and fw/api/sta.h: ADD_STA v12 keeps the 48-byte v10
 //! structure, using mac_id_n_color as the LMAC ID, and REMOVE_STA v2 is four

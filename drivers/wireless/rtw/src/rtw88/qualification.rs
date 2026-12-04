@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Reusable separately signed continuation contract for new RTW88 programs.
 //!
 //! Each new emitting/tracking program (dynamic-mechanism watchdog, future

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux arm64 rt_sigframe for restorer-based userspace handlers.
 //! Offsets follow arch/arm64/include/uapi/asm/{ucontext,sigcontext}.h.
 use narf_arch::aarch64::user_mode::{UserFpState, UserState};

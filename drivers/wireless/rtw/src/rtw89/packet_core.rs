@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Fresh RTL8852B BE0/MGMT8 TX rings attached to one retained RX/RPQ owner.
 //! Consumption and firmware release are separate ownership facts. No reset,
 //! diagnostic-ring reuse, guessed RF receipt, IRQ worker or sustained service.

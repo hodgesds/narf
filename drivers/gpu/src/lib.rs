@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-gpu — GPU driver skeleton.
 //!
 //! Spec: `drivers/gpu/specification/spec.md` (Stage-4 partial per

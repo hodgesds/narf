@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! AP/GO/monitor transmit power: a planned ceiling is not an installed
 //! receipt. Only the native REDUCE_TX_POWER transaction marks this power
 //! owner ready. A Linux source sends SET_LINK alone (iwl_mvm_set_tx_power at

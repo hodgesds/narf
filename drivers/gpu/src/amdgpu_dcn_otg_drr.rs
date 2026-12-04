@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0 non-FAMS dynamic refresh: optc1_set_drr,
 //! optc2_setup_manual_trigger and optc1_set_static_screen_control.
 //! LFC (BTR) follows the DCN401 apply (`amdgpu_dcn401_drr::set_lfc` /

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BMG card/package PL1/PL2 and interval actors. MIT Linux
 //! b90c984d615e8ce2af96f5b1411a962d83fed2ad
 //! xe_hwmon.c::{xe_hwmon_pcode_read_power_limit,xe_hwmon_pcode_rmw_power_limit,

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The transport's thermal owner (thermal.rs): the init commands of
 //! `iwl_mvm_up` / `iwl_mld_config_fw`, thermal notification intake on the
 //! receive path, CT-kill timing, runtime cTDP/backoff commands, and (built

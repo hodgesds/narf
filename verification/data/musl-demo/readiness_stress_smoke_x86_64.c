@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Lost/late-wakeup and lost-byte stress for the readiness paths a desktop
 // session leans on, all running at once on pinned CPUs:
 //

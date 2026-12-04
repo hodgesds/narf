@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! UVC class-specific descriptor parsing.
 //!
 //! Parses Video Control (VC) and Video Streaming (VS) interface

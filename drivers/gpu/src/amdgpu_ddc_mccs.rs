@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VESA DDC/CI1.1 §§4.1,4.3–4.6,6.3: framed capabilities/get/set.
 //! AMD's vendor FreeSync VCP contract is dm_helpers_read_mccs_caps and
 //! dm_helpers_mccs_vcp_set: current bit0 support; set0x0101 enables it.

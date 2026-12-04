@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smoke tests for `/dev/ptmx`, `/dev/pts/<N>`, and `/dev/full`.
 //!
 //! These run under the NARF kernel-test harness via `kernel_test_in!`.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 PCIe enumeration uses the bus range decoded by ACPI MCFG.
 //! Explicit q35 fixtures can also supply their known 256 MiB ECAM window.
 

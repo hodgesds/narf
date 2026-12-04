@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GLINK over SMEM: the RPMSG-style channel transport between the
 //! application processor and a Q6 (WCSS on IPQ8074/IPQ6018/IPQ5018,
 //! WPSS on SC7280/WCN6750). ath11k AHB's WLFW QMI rides QRTR over the

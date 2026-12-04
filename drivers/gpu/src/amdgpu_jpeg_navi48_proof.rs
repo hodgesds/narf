@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fresh direct-pitch and kernel-IB witnesses through JPEG0's native trap.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

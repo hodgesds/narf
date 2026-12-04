@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Ordinary firmware station PS; no host-bus/system sleep or U-APSD claim.
 use super::*;
 use narf_wireless::reg::RegulatoryDomain;

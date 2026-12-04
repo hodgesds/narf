@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // set*id() in a multithreaded process whose threads are parked.
 //
 // glibc applies setuid/seteuid/setgid/... to every thread: __nptl_setxid

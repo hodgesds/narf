@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Firmware TLVs needed by the runtime transport. Values and layouts
 //! follow `fw/file.h` in the local Linux iwlwifi source.
 

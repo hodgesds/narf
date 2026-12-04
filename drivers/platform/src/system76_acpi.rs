@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System76 ACPI Driver.
 //!
 //! Exposes System76-specific ACPI controls, like battery charge thresholds.

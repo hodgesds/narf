@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reserved coherent pool and device-coherence smokes (`io/ncdma`).
 //!
 //! QEMU `virt` and every x86_64 machine are coherent, so the non-coherent

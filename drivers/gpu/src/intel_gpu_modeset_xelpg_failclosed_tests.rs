@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Included in the real Xe-LPG modeset tests. Source literals are independent
 // of the production constants/codecs. Hardware ACKs are modelled, not the
 // modeset owner: every case calls the shared probe/resume dispatcher.

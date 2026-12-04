@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The Gen2 (AX200/AX201) scheduled scan in the module build: the retained
 //! API77 owner's idle periodic scan (`mvm_scheduled.rs`) over the `WIFI`
 //! host's `ext::SCHED_SCAN` records (`module/scheduled.rs`).

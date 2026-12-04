@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+
 //! Per-family MTU policy for igb (82575/82576/82580/I350/I210/I211) —
 //! issue #802.
 //!

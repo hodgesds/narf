@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 9P session glue: `Transport` trait, frame helper, per-session
 //! tag/fid allocator.
 //!

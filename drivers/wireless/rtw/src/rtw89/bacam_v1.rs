@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! BlockAck CAM, version 1 (BE generation) — H2C encoding + slot map.
 //!
 //! Mirrors Linux `rtw89/fw.c` `rtw89_fw_h2c_ba_cam_v1` and

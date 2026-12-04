@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 WoWLAN/D3 wire contract for the MLD-API station owner.
 //!
 //! AX210/AX211/AX411 API89 images are driven by Linux `mvm` (`mvm/d3.c`,

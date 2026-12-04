@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Actual Native + scoped RAM ECAM/BAR, with real current record CapOps.
 //! Synthetic EEPROM/calibration/sleep metadata is seeded explicitly; this
 //! proves the refusal boundary, not physical preparation or RF acceptance.

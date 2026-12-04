@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PD policy — what a sink wants, what a source can offer.
 //!
 //! USB-PD 3.1 separates the *Policy Engine* (the state machine in

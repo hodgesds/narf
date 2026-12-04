@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Filesystem-type autodetection from on-disk superblock.
 //!
 //! Read the first few logical blocks of a block device and pattern-

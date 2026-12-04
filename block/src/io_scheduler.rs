@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pluggable I/O scheduler policy.
 //!
 //! Wave G of the pluggable-policy pass: extract the policy decisions

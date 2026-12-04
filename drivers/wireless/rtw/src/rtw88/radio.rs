@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Fixed awake channel1/20MHz CCK1, TX-A/RX-AB radio continuation.
 //! Linux rtw8822c.c: TRX selection, channel, factory trim and RF calibration.
 use super::chip_bridge::bridge;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `<sys/mman.h>` + `<sys/utsname.h>` + `<sys/sysinfo.h>` +
 //! `<sys/resource.h>` + `<dlfcn.h>` final-tier system surfaces.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: the Flattened Device Tree (FDT / DTB v17) parser.
 //!
 //! Surface: `narf_firmware_fdt::parse_header` plus the walkers

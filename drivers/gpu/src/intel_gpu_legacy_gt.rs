@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Gen9 / Gen11 GT setup for the execlists owner: the cache policy Linux's
 //! `intel_gt_init_hw` programs before any engine runs.
 //!

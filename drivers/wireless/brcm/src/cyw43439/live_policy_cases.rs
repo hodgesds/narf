@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 // Included by each native transport harness. No global policy mutation.
 use narf_wireless::reg::{db::Database, RegFlags, RegRule};
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Steam identifies its webhelper by joining /proc/net/tcp with sockfs inodes.
 //! Exercise the production procfs hooks, including connections that use rings.
 

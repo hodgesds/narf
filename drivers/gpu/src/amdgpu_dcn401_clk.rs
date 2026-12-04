@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA4 DAL display clocks, following Linux dcn401_clk_mgr{,_smu_msg}.c,
 //! dcn401_smu14_driver_if.h and dalsmc.h. This mailbox is separate from PPSMC.
 //! Startup/release require retired consumers; live updates retain the display

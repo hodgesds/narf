@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel log store — the record-based printk buffer behind `/dev/kmsg`,
 //! `syslog(2)` and `dmesg`.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 (Meteor Lake) VESA Display Stream Compression: the sink's
 //! DSC capabilities, Linux's compression decision, the per-pipe VDSC
 //! engine image, the PPS secondary data packet and DP FEC.

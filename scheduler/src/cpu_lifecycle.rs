@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CPU hot-plug / take-offline surface.
 //!
 //! Spec: `scheduler/specification/spec.md` §3.5. Stage-4 scope: a

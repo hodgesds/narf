@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 Interrupt Descriptor Table.
 //!
 //! Long-mode IDT entries are 16 bytes each. 32 CPU-exception vectors are

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Receive-only monitor control on the real registered radio. Native state
 //! and the AF_PACKET generation are separate owners, both closed on stop.
 use super::*;

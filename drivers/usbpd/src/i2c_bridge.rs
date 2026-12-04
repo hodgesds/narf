@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sync→async I2C bridge for the TCPC chip drivers.
 //!
 //! The chip-side `I2cBus` trait (see `fusb302::I2cBus`) is sync,

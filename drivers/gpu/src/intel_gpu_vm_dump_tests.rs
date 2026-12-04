@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Literal wire/ownership tests over actual GEM, VM_BIND and private PPGTT.
 use super::*;
 use crate::{

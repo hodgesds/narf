@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 use super::*;
 use crate::ath10k::{bmi::BmiError, wmi_runtime as radio};
 include!("radio_golden.rs");

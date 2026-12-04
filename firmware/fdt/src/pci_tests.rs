@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `pci_set_of_node` association and reserved-memory smokes.
 extern crate alloc;
 use crate as fdt;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic amdgpu hwmon class device, shared by the discrete SMU owners
 //! (Navi48 SMU14, Navi22 SMU11). Attribute names, labels and units follow
 //! Linux amdgpu_pm.c (`hwmon_attributes`, `hwmon_attributes_visible` for a

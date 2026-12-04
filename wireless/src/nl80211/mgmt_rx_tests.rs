@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cfg80211_mlme_register_mgmt's rules, the socket release and type-change
 //! purge, nl80211_send_mgmt's layout and the station FRAME checks.
 use super::*;

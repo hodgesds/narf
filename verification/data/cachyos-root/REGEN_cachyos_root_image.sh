@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build a CachyOS-like GPT disk image for `cargo narf smoke cachyos-root-smoke`.
 #
 # The image mirrors the installed CachyOS layout NARF has to boot on bare

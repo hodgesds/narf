@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! VLAN receive and VLAN devices (`net/8021q`, `__netif_receive_skb_core`).
 //!
 //! Expected values are Linux's:

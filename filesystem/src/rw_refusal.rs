@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The most recent refused read-write mount, whatever the filesystem.
 //!
 //! A filesystem's write gate (btrfs `rw_gate`, ext4 `sb_state`) mounts a

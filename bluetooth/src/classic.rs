@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Classic BR/EDR command builders and helpers.
 //!
 //! Covers Inquiry, Create_Connection, Accept/Reject_Connection,

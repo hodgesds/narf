@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-interrupts — IRQ routing.
 //!
 //! Spec: `interrupts/specification/spec.md`. Stage-2 subset: x2APIC

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HPET-driven one-shot wakeup integration.
 //!
 //! Wires together three pieces of platform plumbing so callers can

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device control shared by native drivers and the Linux ethtool bridge.
 //! Mutation authority is checked by the caller (AdminHandle/CAP_NET_ADMIN).
 //! Drivers serialize hardware changes and keep DMA alive until quiescence.

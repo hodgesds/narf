@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Bring-up aid: scan / connect from the kernel command line (built in) or
 //! the same-named module parameters (`ath11k.ko`: the loader applies
 //! `ath11k.<name>=` from the command line to them).

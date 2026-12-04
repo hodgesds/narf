@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Oneshot level-triggered legacy INTx for a device whose interrupt source
 //! can only be cleared by its owning task (Linux `request_threaded_irq` with
 //! a NULL primary handler and `IRQF_ONESHOT`, delivered by

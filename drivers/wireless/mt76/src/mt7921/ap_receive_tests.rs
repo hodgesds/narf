@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native raw management/EAPOL copies composed with actual source authority.
 use super::*;
 pub(super) fn packet(frame: &[u8], wcid: u16, signal: bool) -> Vec<u8> {

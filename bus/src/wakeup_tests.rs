@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device wakeup flags (`drivers/base/power/wakeup.c`) and the PCI core's
 //! PME helpers (`__pci_pme_active`, the wake half of `pci_pm_init`).
 

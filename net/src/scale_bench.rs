@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Network scaling harness (`net/scale`).
 //!
 //! The hardware this tree boots on tops out at a 1 Gb/s link, so progress

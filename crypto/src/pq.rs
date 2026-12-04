@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Post-quantum algorithm plan — Stage-4 structural shape.
 //!
 //! Spec: `crypto/specification/spec.md` (Stage-4 post-quantum

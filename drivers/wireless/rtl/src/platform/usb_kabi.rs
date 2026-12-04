@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `narf-drivers-wireless-rtl-usb` / `narf-drivers-usb` names for the
 //! module build, over the `narf_usb_*` KABI.
 //!

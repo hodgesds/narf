@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-crypto — primitives, cap-gated keys, and the SecureRing skeleton.
 //!
 //! Spec: `crypto/specification/spec.md`. Stage-3 surface lands the

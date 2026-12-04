@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! The original API77 boot/NVM owner supplies factual MAC/PHY/power
 //! preparation to its actual retained control child. No proxy radio or
 //! station/AP qualification is substituted for a P2P operation.

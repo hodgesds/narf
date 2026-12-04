@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux superblock magics, the `f_type` `statfs(2)` reports.
 //!
 //! Every Linux filesystem's `->statfs` copies `sb->s_magic` into

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! KWin's buffer traffic on a Navi22-shaped card, replayed through the
 //! device files a compositor and its clients hold, to prove that nothing
 //! it does keeps a buffer, a pin or a framebuffer behind.

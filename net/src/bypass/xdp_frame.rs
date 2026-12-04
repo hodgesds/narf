@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! An owned `struct xdp_frame` — Linux `include/net/xdp.h`
 //! (`xdp_convert_buff_to_frame`, `xdp_update_frame_from_buff`,
 //! `xdp_get_frame_len`) and `net/core/xdp.c` (`xdp_return_frame`,

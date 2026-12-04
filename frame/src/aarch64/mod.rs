@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64-specific bring-up. `boot.S` holds the EL1 entry and stack
 //! setup; it then calls `_start_rust(magic, payload)` with magic set to
 //! the DTB magic (0xd00dfeed) and payload set to X0 (the DTB phys addr).

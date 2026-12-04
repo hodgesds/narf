@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! B LPS/RPWM source codecs only. No original physical/request/RF authority.
 //! Linux7.3-rc4 fw.c::fw_feat_tbl,fw_h2c_lps_parm; mac.c RPWM/CPWM.
 use alloc::{vec, vec::Vec};

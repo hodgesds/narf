@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Benchmark cases for the BPF runtime.
 //!
 //! Declared against `narf-bpf-bench`, which owns the sampling discipline; this

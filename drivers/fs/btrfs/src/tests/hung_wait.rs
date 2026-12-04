@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The transaction gate's waits are uninterruptible kernel waits (Linux
 //! `wait_current_trans` and `btrfs_commit_transaction` sleep in
 //! TASK_UNINTERRUPTIBLE): each records itself for the hung-task detector

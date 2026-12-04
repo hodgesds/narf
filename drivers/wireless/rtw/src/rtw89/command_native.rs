@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Private coherent AX CH12 backend. Initialization requires stopped PCI DMA;
 //! activation requires the complete PCIe/BDRAM/DLE firmware-download owner.
 use super::{

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RDNA3 (GC 11.0.x) chip identity: which die is bound, and the per-die IP
 //! versions Linux amdgpu discovers for it.
 //!

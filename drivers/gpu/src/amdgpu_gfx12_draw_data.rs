@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Reviewed shader/PM4 data originating from pinned Mesa26.2.4.
 // Upstream copyright notices and license: tests/gfx12_render/MESA_LICENSE.txt.
 pub(super) static NGG: &[u32] = &[

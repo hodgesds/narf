@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 // A reactive AP consumes only bytes read from the actual published AR9285 DMA.
 use super::*;
 use crate::ath9k::packet::tests::Model;

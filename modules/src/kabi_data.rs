@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the module netdev datapath exports (`kabi.rs`, "Module
 //! netdev datapath"): the transmit-queue contract, owned-frame handoff,
 //! zero-copy TX pools and TX timestamps. The registry adapter with its frame

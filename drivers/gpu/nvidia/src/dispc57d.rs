@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NvDisplay C57D core-channel method layer (Turing modeset).
 //!
 //! The existing [`crate::disp::nv50`] encoders target the old EVO

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! AE hw.c::_rtl8723e_enable_aspm_back_door, default aspm_support1.
 //! The caller retains the original current NASR3 source and PCI function.
 use super::{idle, read, Port};

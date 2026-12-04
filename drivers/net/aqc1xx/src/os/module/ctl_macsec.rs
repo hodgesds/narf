@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! `narf_net::macsec` for the module build: the MACsec offload of
 //! `aq_macsec.c` (`macsec/`, the same files as built in) behind the
 //! kernel's MACsec core (`modules/src/kabi_macsec.rs`).

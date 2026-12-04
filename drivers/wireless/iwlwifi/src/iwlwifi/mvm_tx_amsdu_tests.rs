@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact native TX v9 command/TFH bytes, independent AP subframe decode,
 //! hardware-key simulation and terminal owned-data completion.
 use super::super::super::mvm_boot::feature_bits;

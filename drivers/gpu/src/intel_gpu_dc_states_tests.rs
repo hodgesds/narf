@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 DC-state service fixtures. The fake is a plain register
 //! file that can model the hardware behaviours the service must
 //! tolerate: a `DC_STATE_EN` write the DMC ignores (once or forever),

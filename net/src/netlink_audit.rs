@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimal Linux `NETLINK_AUDIT` control-plane responder.
 //!
 //! Audit configuration is authority-bearing state, so the compatibility

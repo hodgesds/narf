@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): net/mac80211/mlme.c.
+
 //! IEEE 802.11 MAC Layer Management Entity (MLME) framing.
 //!
 //! Spec: IEEE Std 802.11-2020, §9 (Frame Formats). Public IEEE

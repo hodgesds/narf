@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Production ring allocation behind a per-domain IOMMU.
 //!
 //! Linux mt76 has no IOMMU code: `dma_alloc_coherent` returns an iommu-dma

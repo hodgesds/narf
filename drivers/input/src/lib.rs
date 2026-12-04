@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Input drivers (Stage-3 onwards).
 //!
 //! M0 surface: i8042 PS/2 keyboard on x86_64. Future modules:

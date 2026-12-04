@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `usb-storage.ko`: a Bulk-Only Transport mass-storage driver written only
 //! against KSYMTAB exports (`modules/src/kabi.rs`); cargo narf's `nm -u` gate
 //! enforces that the `.ko` links nothing else.

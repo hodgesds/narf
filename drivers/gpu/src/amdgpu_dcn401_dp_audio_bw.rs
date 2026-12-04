@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux dce_audio's LPCM blanking budget for legacy MST and UHBR SST/MST.
 //! Fixed-point order/rounding and 1.1 margin follow check_audio_bandwidth_dp.
 //! A compressed stream budgets its DSC bits per pixel and loses four

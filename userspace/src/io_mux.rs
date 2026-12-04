@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! I/O multiplexing primitives — eventfd, timerfd, signalfd, plus
 //! the per-task epoll interest-list table.
 //!

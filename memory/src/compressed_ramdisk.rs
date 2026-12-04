@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `CompressedRamDisk` — fixed-LBA-count, page-indexed compressed
 //! RAM-backed storage. Each 4 KiB LBA-block lives compressed in a
 //! [`Zpool`] handle; an all-zero page is represented as the absence

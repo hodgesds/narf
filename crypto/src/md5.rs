@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MD5 (RFC 1321) and HMAC-MD5 (RFC 2104).
 //!
 //! The only user is the EAPOL-Key MIC of Key Descriptor Version 1

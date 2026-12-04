@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Tag5 `TX_LDPC` / `TX_STBC` programs: TLC coding flags only toward a peer
 //! that advertises the matching receive capability, Linux
 //! `rs_fw_get_config_flags` (`mvm/rs-fw.c`).

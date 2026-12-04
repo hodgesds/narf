@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Partition-scoped ESP writes on read-write native root boots.
 //!
 //! This grants no access to the parent disk or to stacked views. As with

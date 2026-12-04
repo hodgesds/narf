@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright 2012-15 Advanced Micro Devices, Inc.
+// Copyright 2016 Advanced Micro Devices, Inc.
+// Copyright 2023 Advanced Micro Devices, Inc.
+// Copyright 2018 Advanced Micro Devices, Inc.
+// Copyright 2020 Advanced Micro Devices, Inc.
+// Copyright 2023-2026 Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/display/dc/basics/fixpt31_32.c (MIT)
+// - drivers/gpu/drm/amd/display/modules/color/color_gamma.c (MIT)
+// - drivers/gpu/drm/amd/display/dc/basics/custom_float.c (MIT)
+// - drivers/gpu/drm/amd/display/dc/basics/conversion.c (MIT)
+// - drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c (MIT)
+// - drivers/gpu/drm/amd/display/dc/dcn30/dcn30_cm_common.c (MIT)
+// - drivers/gpu/drm/amd/display/dc/mpc/dcn401/dcn401_mpc.c (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! DCN 3.x/4 CRTC color math, ported bit-exactly from Linux's integer code:
 //! dc/basics/fixpt31_32.c (`Fixed31_32`), modules/color/color_gamma.c (the
 //! distributed transfer-function points), dc/dcn30/dcn30_cm_common.c (their

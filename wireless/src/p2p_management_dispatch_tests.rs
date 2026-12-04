@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real delegated control-WDEV REGISTER_FRAME dispatch. A held driver
 //! callback is only a shared boundary model, never a native capture grant.
 use super::*;

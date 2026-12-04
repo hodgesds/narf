@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 FRL stream retirement: hpo_enc401_stop_hdmi_info_packets
 //! followed by hpo_enc401_blank. Link/PHY, timing and memory remain owned.
 use super::*;

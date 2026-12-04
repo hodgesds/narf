@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Borrowed AP adapter: Startup retains the `ApController` beside the same
 //! Firmware<Native> the station uses. The AP and station control owners are
 //! mutually exclusive (both hold MACID0/port0/address CAM 0). The controller

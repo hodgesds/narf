@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cancellation-safe FIFO admission for native GPU ring submissions.
 use alloc::collections::VecDeque;
 use core::{

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Sample formats, rates, channel counts, hw_params.
 //!
 //! The HDA stream-format register (`SDxFMT`, §3.3.41) packs the

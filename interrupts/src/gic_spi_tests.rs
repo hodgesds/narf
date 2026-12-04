@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 GIC (v2 + v3) SPI and SGI smokes (QEMU virt).
 
 use narf_kernel_test::{kernel_test_in, TestResult};

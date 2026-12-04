@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owner-level scanout over the whole staged chain: a DML plan drives the
 //! surface, VMID context, timing, black DPG, DPP, MPC, requestor and
 //! deadlines through their real `prepare_*` steps, a TMDS HDMI link and its

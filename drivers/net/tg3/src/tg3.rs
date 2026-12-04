@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2001, 2002, 2003, 2004 David S. Miller (davem@redhat.com)
+// Copyright (C) 2001, 2002, 2003 Jeff Garzik (jgarzik@pobox.com)
+// Copyright (C) 2004 Sun Microsystems Inc.
+// Copyright (C) 2005-2016 Broadcom Corporation.
+// Copyright (C) 2016-2017 Broadcom Limited.
+// Copyright (C) 2018 Broadcom. All Rights Reserved. The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// Copyright (C) 2001 Jeff Garzik (jgarzik@pobox.com)
+// Copyright (C) 2007-2016 Broadcom Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/broadcom/tg3.c
+// - drivers/net/ethernet/broadcom/tg3.h (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Broadcom Tigon3 (`tg3`) Gigabit Ethernet driver — BCM57xx family.
 //!
 //! NARF Stage-4 cut. Targets the wired NetXtreme controllers shipped
@@ -9,8 +23,7 @@
 //! ## Reference
 //!
 //! Adapted from Linux `drivers/net/ethernet/broadcom/tg3.c` and
-//! `tg3.h` (GPL-2.0-or-later). NARF is GPL-2.0-or-later as of
-//! 2026-05-20 so direct register-layout citations are kept inline.
+//! `tg3.h`. Register-layout citations are kept inline.
 //!
 //! The BCM57xx PCIe surface is laid out across one 64-bit MMIO BAR
 //! (BAR0); registers are byte-addressable. The driver only touches

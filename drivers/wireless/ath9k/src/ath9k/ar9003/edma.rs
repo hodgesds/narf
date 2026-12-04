@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! The AR9003 EDMA descriptor formats and queue registers from
 //! `ar9003_mac.c`/`ar9003_mac.h`, parallel to (and independent of) the
 //! AR9002 `descriptor` path: the 128-byte `ar9003_txc` transmit control

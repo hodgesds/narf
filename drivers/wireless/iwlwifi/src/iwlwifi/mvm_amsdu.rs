@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API4 firmware deaggregation: no prefix delivery or replay update before
 //! the last checked subframe. Linux mvm/rxmq.c::iwl_mvm_is_dup describes the
 //! per-sequence/index same-PN exception; this owner bounds it to one aggregate.

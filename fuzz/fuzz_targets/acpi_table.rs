@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fuzz target: ACPI table body parsers.
 //!
 //! Surface: the `__test_parse_*_body` shims in `narf_acpi` — the

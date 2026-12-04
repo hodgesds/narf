@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native TMDS HDMI stream retirement. Linux enc3_stream_encoder_stop_hdmi_info_packets,
 //! enc1_reset_hdmi_stream_attribute and reset_dio_stream_encoder ordering.
 //! Keep the backend/PHY clocks: an active TMDS OTG can still consume symclk.

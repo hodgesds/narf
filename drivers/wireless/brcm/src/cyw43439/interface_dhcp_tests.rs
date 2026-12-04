@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW FullMAC composition against the shared AP-side DHCP fixture (#706 A2).
 //!
 //! The adapter replaces only the booted F2 transport. Production Station

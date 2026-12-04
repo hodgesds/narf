@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel smokes for the resume environment (`power/resume-env`,
 //! issue #1000): the polled early block reader and the
 //! verify-then-handoff driver of design §6.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtime bandwidth admission owned by the scheduler core.
 //!
 //! A policy may rank `SchedClass::Realtime`, but only this module can attach a

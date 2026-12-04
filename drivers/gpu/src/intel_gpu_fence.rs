@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Terminal job completion. Cancelling a wait never cancels GPU ownership.
 
 use alloc::collections::BTreeMap;

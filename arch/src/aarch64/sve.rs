@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 SVE / SVE2 — Scalable Vector Extension.
 //!
 //! Spec: `arch/specification/cpu-perf-niche.md` §6.

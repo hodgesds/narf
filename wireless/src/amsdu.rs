@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bounded station-side A-MSDU decoding after native receive admission.
 //! Linux net/wireless/util.c::ieee80211_amsdu_to_8023s supplies the
 //! subframe/RFC1042 rules and first-subframe aggregation-injection check.

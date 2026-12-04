@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 VMID0 bring-up for an owned VRAM-only test aperture.
 //! Linux gfxhub_v12_0.c / mmhub_v4_1_0.c / gmc_v12_0.c. No system-memory PTEs,
 //! host DMA, user VMIDs, fault IRQs, clock gating or implicit recovery.

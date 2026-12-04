@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-domain private VA mappings under the PCID enforcer.
 //!
 //! Each of the 16 NARF driver domains reserves one upper-half PML4

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared-memory SPSC ring designed to live in a single 4 KiB page.
 //!
 //! Spec: extension to `ipc/specification/spec.md` for the Stage-4

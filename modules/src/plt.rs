@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 PLT veneers.
 //!
 //! `R_AARCH64_CALL26` and `R_AARCH64_JUMP26` carry a 26-bit signed

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 HUBBUB arbiter: the DCHUB reference clock and the four
 //! watermark sets. Sequences follow Linux `dcn30_hubbub.c::hubbub3_program_watermarks`
 //! (via `dcn21_hubbub.c::hubbub21_program_{urgent,stutter,pstate}_watermarks`),

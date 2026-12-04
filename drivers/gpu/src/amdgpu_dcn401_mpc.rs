@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native RGB composition preparation. Linux DCN401 uses
 //! mpc2_update_blending (dcn401_update_mpcc_sequence's blend config), mpc3
 //! output denormalization/CSC/OGAM, mpc32 MCM bypass and mpc401 gamut

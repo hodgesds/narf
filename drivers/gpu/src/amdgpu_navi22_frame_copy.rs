@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN30's linear primary: a pinned GEM framebuffer the HUBP scans out in
 //! place (amdgpu_dm's flip to the client BO address) at its own pitch,
 //! viewport and placement, or a retained GEM placement or dumb buffer whose

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 fragment reassembly smokes.
 //!
 //! Every case injects real IPv4 fragments as Ethernet frames through

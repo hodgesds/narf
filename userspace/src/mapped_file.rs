@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Lifetime and fault-source tracking for file/device mappings.
 //!
 //! Address-space regions store physical frames but intentionally do not depend

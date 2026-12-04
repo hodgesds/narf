@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel MEI / HECI — the host interface to the Converged Security
 //! and Manageability Engine (CSME).
 //!

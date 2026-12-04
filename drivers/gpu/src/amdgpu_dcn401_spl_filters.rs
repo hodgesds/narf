@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reviewed static scaler data from Linux dc/sspl/dc_spl_scl_filters.c and
 //! dc_spl_scl_easf_filters.c. Each table has 33 phases of `taps` S1.12
 //! coefficients. Preserve the data and provenance when reviewing changes.

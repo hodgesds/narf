@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Pipe blocking-read + EOF-on-writer-exit smoke. This is the kernel
 // mechanism a shell's `$(...)` command substitution relies on.
 //

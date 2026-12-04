@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-context fence references survive replacement of a native submitter.
 //! Linux keeps scheduler fences in each context entity; a new GPU owner must
 //! not reinterpret an old ticket using its new ring sequences.

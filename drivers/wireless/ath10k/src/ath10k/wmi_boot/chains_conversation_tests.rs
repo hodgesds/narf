@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native two-stream HT/TX-STBC, actual RSNA/DHCP/IP and pre-PN PHY bounds.
 use super::*;
 pub(super) fn enable(h: &Harness) {

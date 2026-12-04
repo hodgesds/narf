@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared surface for NARF NIC drivers.
 //!
 //! The driver-agnostic half of `narf-drivers-net`: the [`HwNic`] trait and the

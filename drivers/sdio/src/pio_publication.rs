@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Only actual COMMAND publication runs under this kernel fixed scope.
 //! Inhibit/response/FIFO waits and terminal failure handling stay outside.
 use super::{Error, Registers};

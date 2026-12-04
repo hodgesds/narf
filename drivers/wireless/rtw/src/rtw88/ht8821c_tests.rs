@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! C21 actual retained reserved firmware DMA → Q/P/S/L/H → HT station adapter.
 use super::*;
 use crate::rtw88::firmware_transport::Error;

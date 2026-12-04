@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 bounded physical-RGB requestor and CRB allocation.
 //! Linux: hubp401_program_requestor/set_unbounded_requesting,
 //! dcn401_init_crb/program_det_segments/program_compbuf_segments and

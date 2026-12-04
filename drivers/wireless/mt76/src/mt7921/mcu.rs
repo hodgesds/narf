@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MT7921 MCU (firmware-loader + command mailbox) scaffold.
 //!
 //! Stage-1 wires up the patch + RAM-code blob resolution against

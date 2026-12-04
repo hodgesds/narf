@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Broadcom USB Bluetooth firmware setup (BCM4377/4378).
 //!
 //! Broadcom controllers boot a ROM patcher: the host downloads a

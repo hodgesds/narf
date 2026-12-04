@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! BT coexistence for the native MLD station's EMLSR (sc_emlsr::bt_check,
 //! mld/mlo.c `iwl_mld_emlsr_check_bt`).
 use super::super::sc_emlsr;

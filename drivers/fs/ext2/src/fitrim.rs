@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! FITRIM (`fstrim`) wire format — the first discard caller (#1166).
 //!
 //! Clean-room implementation. The ioctl number and the `fstrim_range`

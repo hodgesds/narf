@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-free wire format for `narf_pci_firmware_query`.
 //! Selectors are fixed firmware operations, never arbitrary AML paths or EFI names.
 use alloc::{string::String, vec::Vec};

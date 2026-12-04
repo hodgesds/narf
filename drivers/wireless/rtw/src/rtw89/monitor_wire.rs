@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Pure AX-v0 monitor program metadata, not mode/RF/capture authority.
 //! Linux7.3-rc4 mac80211 configure_filter, phy PHYSTS, fw role/join.
 //! Unreferenced draft until the same-native role/capture owner is complete.

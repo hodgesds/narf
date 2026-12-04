@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0 and Phoenix DCN3.1.4 output timing generator (OPTC). Register offsets and field layouts
 //! are `dcn_3_1_4_offset.h`/`dcn_3_1_4_sh_mask.h` at DCN base index 2;
 //! sequencing follows Linux `dcn10_optc.c::optc1_program_timing`,

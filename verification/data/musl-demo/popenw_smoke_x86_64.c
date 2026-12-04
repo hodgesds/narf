@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Parent-writer / child-reader pipe regressions — the X server's Popen("w")
 // shape, which is how Xwayland hands a generated XKB keymap to xkbcomp.
 //

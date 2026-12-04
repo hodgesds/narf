@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+// Copyright © 2020 Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c (MIT)
+// - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.h (MIT)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 //! Gen11 (Ice Lake / Elkhart Lake / Jasper Lake) combo-PHY DDI
 //! signal levels — the `.icl` translation tables and their
 //! selection, transcribed from Linux `display/intel_ddi_buf_trans.c`

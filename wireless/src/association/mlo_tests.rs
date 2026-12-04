@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real JoinPlan/EHT/RSN transitions with distinct MLD and physical link MACs.
 use super::*;
 use crate::association::{mlo, JoinOptions, MldLinkPhy, MldLinkRequest, Phase, Pmf, SaePwe};

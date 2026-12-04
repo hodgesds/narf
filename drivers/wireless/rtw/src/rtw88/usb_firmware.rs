@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTL8821CU firmware/register backend: `firmware_transport::Io` over the
 //! USB host interface (Linux 7.3-rc4 `rtw88/usb.c` `rtw_usb_ops`).
 //!

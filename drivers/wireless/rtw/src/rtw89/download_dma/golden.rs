@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 // Frozen reference data; source provenance is recorded in this file and rtw89/REFERENCE_FIXTURES.md.
 // Original Linux AX DMA/profile expression SHA256 3f09236a98471430ec0bd72fccaa252fc3e4f944eba36ebed00d2556642dc3cd
 const CASES:&[Case]=&[

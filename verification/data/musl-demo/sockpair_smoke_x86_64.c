@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // socketpair(2) smoke. Exercises the socketpair syscall end-to-end
 // via a real musl binary: create a connected AF_UNIX SOCK_STREAM pair,
 // round-trip bytes in both directions across the pair. The pair is

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The live PCI tree behind [`narf_io::p2pdma`], the P2P DMA distance
 //! oracle: Linux `pci_upstream_bridge`, `pci_bridge_has_acs_redir`,
 //! `pci_find_host_bridge`, `pci_host_bridge_dev` and `cpu_supports_p2pdma`

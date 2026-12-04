@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact initial Bz-b0 core103 profile; independent of Sc and API89.
 //! Linux iwl-drv.c, cfg/bz.c, pcie/drv.c and fw/api contracts.
 use super::transport::IwlMmio;

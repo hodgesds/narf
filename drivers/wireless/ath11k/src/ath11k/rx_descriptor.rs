@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! Profile-dispatched live receive view. Hardware bytes retain their own
 //! layout; no WCN6855 offsets are applied to an IPQ8074 descriptor.
 use super::{

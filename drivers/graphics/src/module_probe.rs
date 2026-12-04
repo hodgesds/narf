@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for bochs-display (registration-only).
 //!
 //! The probe thunk returns `-ENOSYS` because the device datapath ABI is not

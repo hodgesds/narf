@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PCI system-sleep bus layer (`power/pci_pm`): the register traffic of
 //! `pci_pm_suspend(_noirq)` / `pci_pm_resume(_noirq)`, freeze / thaw,
 //! `pci_prepare_to_sleep`, `pci_enable_wake` and `pci_target_state`,

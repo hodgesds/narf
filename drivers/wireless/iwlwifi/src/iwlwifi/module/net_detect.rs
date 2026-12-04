@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! WoWLAN net-detect of the module's Gen3 radio (`mld_net_detect.rs` built
 //! in): an unassociated station's scheduled scan, run by firmware in D3,
 //! wakes the host when a match set is seen.

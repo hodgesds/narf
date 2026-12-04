@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 shared-memory geometry from the retained firmware, as parsed by
 //! Linux fw/smem.c::iwl_parse_shared_mem_22000. Addresses remain opaque
 //! values; firmware reports never become host pointers or RF authority.

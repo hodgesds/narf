@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Userspace graphics SDK — thin handle-oriented wrapper around the
 //! NARF FB syscalls.
 //!

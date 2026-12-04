@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! PCIe2 mailbox interrupt service and host<->dongle mailbox data.
 //!
 //! Linux v7.2 `brcmfmac/pcie.c`: `brcmf_reginfo_default`/`brcmf_reginfo_64`

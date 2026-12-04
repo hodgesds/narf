@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 MST ownership over the shared sideband manager. The first
 //! stream owns the link/transport; secondary streams own only their pipe.
 //! A topology change rebuilds the stream set in reverse stop order, keeping

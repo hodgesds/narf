@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux userspace (btrfs-progs) as the independent oracle: `btrfs check`,
 //! `btrfs restore` and `dump-tree`, all on image files, none needing root.
 

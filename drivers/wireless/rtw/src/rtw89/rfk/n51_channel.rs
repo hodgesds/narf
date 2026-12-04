@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B MAC_0/PHY_0 channel switch and channel RFK, mirroring the
 //! RTL8852C `c_channel` owner on RF path A only:
 //! rtw8851b.c `rtw8851b_set_channel_help` (enter/exit), the composed

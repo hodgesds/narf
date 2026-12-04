@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! 2.4 GHz station SME OBSS control. Hostap sme.c owns the passive affected
 //! channel scan and Public Action report; ath10k/mac.c owns native peer width.
 //! A retained peer may narrow once, never reopen or widen an ambiguous restart.

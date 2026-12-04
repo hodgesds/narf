@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k station security: what wpa_supplicant (SME, RSN supplicant)
 //! and mac80211 (802.11w frame handling, software BIP) do around
 //! `ath11k_mac_op_set_key` for a WCN6855 station.

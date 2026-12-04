@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // Copyright(c) 2018-2019 Realtek Corporation
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
 //! RTL8822CE PCI legacy packet formats, from Linux rtw88/{pci,tx,rx,fw}.
 //! Parsing supplies no DMA, channel, peer, key or controlled-port authority.
 #[cfg(feature = "module")]

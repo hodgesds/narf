@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2018-2019 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw88/efuse.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTW88 factory identity from the sparse physical EFUSE stream.
 //!
 //! Ported from Linux `rtw88/efuse.c::{rtw_dump_physical_efuse_map,

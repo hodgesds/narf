@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native Session data ownership with actual AES-CCM, not a cipher model.
 use super::*;
 use narf_wireless::ccmp::{self, ReplayWindow};

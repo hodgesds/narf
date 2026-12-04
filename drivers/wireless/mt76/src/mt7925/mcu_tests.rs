@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MT7925 UNI MCU smoke tests — co-located per project convention.
 //!
 //! Pure-data: UNI command words, RXD parsing, per-link BA / station

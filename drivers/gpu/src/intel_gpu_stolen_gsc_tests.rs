@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The media GT's GSC private object in DSM and its GGTT DM mapping.
 //! Literal values follow MIT Linux b90c984d: xe_gsc.c
 //! xe_gsc_init_post_hwconfig (SZ_4M, XE_BO_FLAG_STOLEN | XE_BO_FLAG_GGTT),

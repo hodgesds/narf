@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The transmit-queue files over `narf_net::txq` / `narf_net::dql`:
 //! `/sys/class/net/<dev>/queues/tx-<n>/byte_queue_limits/*` (Linux
 //! `net/core/net-sysfs.c` `bql_show_*` / `bql_set_*`) and

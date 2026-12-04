@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stage-0 smokes for the Thunderbolt / USB4 NHI driver. Mirrors the
 //! VMD Stage-0 smoke shape: match-table coverage, synthetic-device
 //! specificity check, rejects unrelated Intel devices, register-block

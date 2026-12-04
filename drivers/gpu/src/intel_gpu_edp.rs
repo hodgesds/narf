@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel eDP panel power sequencing (PPS) + Panel Self Refresh
 //! (PSR) — issue #1020, Intel GPU queue Q7.
 //!

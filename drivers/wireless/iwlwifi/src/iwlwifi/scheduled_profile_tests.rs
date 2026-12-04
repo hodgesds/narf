@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Exact API89 and Bz idle periodic producers over the real retained owner.
 //! Parent helpers use actual delegated Admin/radio leases and GET_SCAN cache.
 use super::super::super::super::{bz_fixture, gen3_fixture};

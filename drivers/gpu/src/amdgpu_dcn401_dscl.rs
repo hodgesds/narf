@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The DCN401 DSCL and HUBP viewport writes for one pipe's scaler
 //! parameters, in Linux's order: dpp401_dscl_set_scaler_manual_scale (SPL
 //! programming: `use_spl`, `prefer_easf`, no DSCL low-power gating) with

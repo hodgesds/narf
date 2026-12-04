@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NUMA memory tiers and demotion-target selection.
 //!
 //! Nodes with identical HMAT local bandwidth/latency coordinates share a

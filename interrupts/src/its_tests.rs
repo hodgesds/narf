@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GICv3 ITS model tests: `GITS_BASER<n>` negotiation, LPI tables, ITT
 //! sizing, command encodings and the command queue against a register
 //! model; firmware parsing against synthetic DTB / MADT / IORT blobs; and

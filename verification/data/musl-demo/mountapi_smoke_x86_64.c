@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // New mount API smoke: build and attach a tmpfs the modern way, then prove
 // it's live. fsopen -> fsconfig(CMD_CREATE) -> fsmount -> move_mount onto
 // /mnt/newfs, then create + read a file inside it. Also exercise open_tree

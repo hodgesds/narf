@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! RTL8922A BE C2H completion path (chip-row step 7).
 //!
 //! The consumer of the classified interrupt events step 6 armed:

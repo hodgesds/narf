@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Checked AX RXBD-info/RXD assembly for the initial RTL8852B profile.
 //! Geometry follows pci.c::rtw89_pci_rxbd_deliver_skbs and
 //! core.c::rtw89_core_query_rxdesc. Device bytes never become pointers.

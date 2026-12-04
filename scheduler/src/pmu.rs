@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PMU work-cycle clock for `QuantumUnit::Cycles`.
 //!
 //! Linux uses APERF/MPERF for frequency-invariant accounting; NARF measures a

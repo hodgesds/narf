@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel-test smokes for the event bus. Loaded via
 //! `kernel_test_in!("event_bus", …)` so the runner groups them
 //! under one subsystem header.

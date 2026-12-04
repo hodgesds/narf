@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Production panel-backlight owner for AMD APUs.
 //!
 //! Registers the tree's AMD panel backlight device (`amdgpu_bl0`)

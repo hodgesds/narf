@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `DRM_IOCTL_AMDGPU_INFO` — `amdgpu_info_ioctl` (`amdgpu_kms.c`).
 //!
 //! This is the first substantive call any amdgpu userspace makes:

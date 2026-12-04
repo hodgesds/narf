@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Regenerate fixture-snapshots.img.sparse: a btrfs whose subvolume trees are
 # shared with Linux-made snapshots — the shape of an installed CachyOS root
 # under snapper (`@`, a nested `@/.snapshots` subvolume holding numbered

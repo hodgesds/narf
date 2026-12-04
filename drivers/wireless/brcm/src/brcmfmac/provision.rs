@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Signed deployment board selection. A chip filename is never board authority.
 //! NBSP v1 binds immutable host/card facts to exact registry payloads. It grants
 //! no clocks, GPIOs, regulators, PCI rights or firmware protocol extensions.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Concrete Sc/Bz physical-State adapter. No provider/interface callback may
 //! run while State is held. The child retains public work independently.
 use super::super::p2p_host::{PowerSource, Registration};

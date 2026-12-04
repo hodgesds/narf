@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2013 - 2021 Intel Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/i40e/i40e_type.h (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_main.c (GPL-2.0-only)
+// - drivers/net/ethernet/intel/i40e/i40e_common.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! i40e TX/RX rings — descriptor formats, queue contexts, and the
 //! data path.
 //!
 //! ## Reference
 //!
-//! Linux v7.3-rc4 (GPL-2.0; NARF is GPL-2.0-or-later so adaptation
-//! is permitted):
+//! The implementation uses these Linux v7.3-rc4 sources.
 //!
 //! - `i40e_type.h` — `struct i40e_tx_desc`,
 //!   `union i40e_16byte_rx_desc`, the `I40E_TX_DESC_CMD_*` /

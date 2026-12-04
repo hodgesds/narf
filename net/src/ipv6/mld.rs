@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Multicast Listener Discovery — RFC 3810 (MLDv2).
 //!
 //! Skeleton scope: builder for the MLDv2 Report message + the

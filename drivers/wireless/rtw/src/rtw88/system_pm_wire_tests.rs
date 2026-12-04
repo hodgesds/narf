@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Independent DBI engine; source readiness and copy are literal byte receipts.
 use super::*;
 use alloc::{vec, vec::Vec};

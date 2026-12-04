@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Linux kernel credits: see LICENSES.md.
+
 // ABI reference: IGT 2.4 lib/amdgpu/amd_vcn_shared.{c,h},
 // Copyright 2025 Advanced Micro Devices, Inc. See ../VCN-NOTICES.
 //! NARF's guarded layout and Rust builder for the unified decode-buffer ABI.

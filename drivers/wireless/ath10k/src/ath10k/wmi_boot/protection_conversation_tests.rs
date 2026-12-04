@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native RTS intent over retained CE/HTT with independent WMI literals in
 //! data_tests::protection_send. No synthesized firmware parameter ACKs.
 use super::*;

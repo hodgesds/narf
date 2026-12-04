@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Antigua RX filters — Linux `hw_atl2/hw_atl2.c`: the Action Resolver
 //! Table (`hw_atl2_act_rslvr_table_set`, `hw_atl2_hw_init_new_rx_filters`),
 //! tag policies (`hw_atl2_filter_tag_{get,put}`), promiscuous records

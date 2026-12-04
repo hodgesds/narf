@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM/KMS connector model for Intel HDMI outputs.
 //!
 //! The HDMI modeset stack (`intel_gpu_hdmi`, `Modeset::modeset_hdmi`) ran

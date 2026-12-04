@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Firmware-owned Type-C connectors. Wire definitions checked against Linux
 //! `drivers/usb/typec/ucsi/{ucsi.h,ucsi.c,displayport.c}`.
 //!

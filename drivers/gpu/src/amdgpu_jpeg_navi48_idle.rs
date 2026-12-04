@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! JPEG5 retains its copy slots, fences and proof across static idle.
 use super::*;
 impl<I: Io> Engine<I> {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Global runtime-statistics enablement and its lifetime fd.
 //!
 //! Linux makes `BPF_ENABLE_STATS(BPF_STATS_RUN_TIME)` return an anonymous fd.

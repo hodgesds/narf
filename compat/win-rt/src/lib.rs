@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-compat-win-rt — Win32 user-mode runtime.
 //!
 //! Spec: `compat/win/specification/spec.md` v1.0 §8. This crate

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact RTL8723AE interrupt and TX-poll literals, Linux hw.c:1230..1252,
 //! 1312..1322; sw.c:103..122; trx.c:678..688. reg.h's HIMR macros are not
 //! used by those actual hw.c functions; do not substitute the CE register map.

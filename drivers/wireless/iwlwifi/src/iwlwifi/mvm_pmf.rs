@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 WPA3-SAE authentication and management-frame protection (PMF).
 //! Host SAE follows mac80211 `ieee80211_auth` with wpa_supplicant's SME
 //! (`sme_send_authentication`/`sme_sae_auth`) through the shared JoinPlan

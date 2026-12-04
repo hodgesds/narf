@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x2APIC initialisation + the per-CPU LAPIC-timer clockevent.
 //!
 //! Every CPU's LAPIC timer is its own one-shot clockevent (Linux

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact control-child withdrawal and an observation-only final-ACK receipt.
 //! This module is staged with the concrete asynchronous control lifecycle.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Read-only CPU frequency telemetry for `/proc/cpuinfo`.
 //!
 //! Like Linux `arch/x86/kernel/cpu/aperfmperf.c`, report the CPU reference

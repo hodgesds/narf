@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Associated dwell through the actual retained netdev, CE, HTT and RSNA.
 //! The scan future is deliberately parked while DHCP/IP use the normal drain.
 use super::super::super::associated_scan_tests as firmware_scan;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! iwlmei's state machine: Linux `drivers/net/wireless/intel/iwlwifi/mei/main.c`.
 //!
 //! [`Sap`] holds `struct iwl_mei` (the bound client, `None` without a

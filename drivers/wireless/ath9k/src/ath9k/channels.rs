@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Driver-owned cold channel generations. A public waiter cannot cancel RF
 //! reset/calibration after the old generation has been physically retired.
 use super::*;

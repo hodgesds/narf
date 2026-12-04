@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The LPS0 device (`PNP0D80`, the ACPI "System Power Management
 //! Controller") and its `_DSM` notifications around suspend-to-idle,
 //! after Linux's `drivers/acpi/x86/s2idle.c`. Also the handler list that

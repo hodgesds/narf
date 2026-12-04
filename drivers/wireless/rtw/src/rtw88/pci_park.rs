@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Shared parked-DMA command policy for diagnostic Realtek PCI probes.
 //!
 //! Revoke inherited bus mastering before BAR/power access; never turn it back

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Small authored IE containers; no captured firmware or calibration data.
 use super::{select_board, Error, Image};
 use alloc::{string::String, vec::Vec};

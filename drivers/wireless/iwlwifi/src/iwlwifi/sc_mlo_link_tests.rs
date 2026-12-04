@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Further-link ownership vectors authored from Linux mld/{sta,key,tx,
 //! agg,phy}.c semantics. They exercise identity, STA masks and command
 //! bodies only and claim no firmware, RF or native receipt behaviour.

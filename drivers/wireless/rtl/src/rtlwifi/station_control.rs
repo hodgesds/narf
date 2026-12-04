@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Exact EE awake/mailbox and legacy station registers. The caller retains
 //! the sole Prepared/PacketIo owner through every wait and publication.
 use super::{

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smoke tests for narf-drivers-usbpd.
 //!
 //! All driver behaviour is exercised against a `MockBus` in-memory

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Tag5 `HT40` program: a 40MHz PHY context (`iwl_mvm_phy_ctxt_cmd_data`,
 //! `iwl_mvm_get_ctrl_pos`), ADD_STA `STA_FLG_FAT_EN_40MHZ`
 //! (`iwl_mvm_sta_send_to_fw`) and TLC `max_ch_width`/SGI40

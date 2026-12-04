@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! HCI transport abstraction.
 //!
 //! Vol 4 Part B (USB Transport Layer) and Vol 4 Part A (UART

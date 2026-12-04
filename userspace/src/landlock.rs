@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Batch 24 — Landlock path-based access control with real enforcement.
 //!
 //! Landlock lets an unprivileged task irreversibly drop its own filesystem

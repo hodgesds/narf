@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Rocket Lake panel (`narf.intel.rkl_edp=1`) and DG1 (`narf.intel.dg1_kms=1`)
 //! presenter fixtures through the production Device/Guard/Presenter/PollIo
 //! path. Values are worked from Linux 7.4: `intel_display_device.c`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Retained native GTK retirement/reconnect. The same production Owner keeps
 //! its ledger while the independent AP starts a new real auth/RSNA exchange.
 use super::*;

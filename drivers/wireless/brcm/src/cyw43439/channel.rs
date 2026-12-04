@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: ISC
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! D11AC channel geometry from Linux brcmfmac/cfg80211.c and brcmutil/d11.c.
 //! Firmware valid-channel discovery and host policy remain separate gates.
 

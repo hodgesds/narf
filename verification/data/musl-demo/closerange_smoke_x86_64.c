@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // close_range(2) smoke. dup() stdout to a few fds, close_range them,
 // and verify they are no longer open (fcntl F_GETFD -> EBADF). Uses
 // the raw syscall() form so the test doesn't depend on a musl wrapper.

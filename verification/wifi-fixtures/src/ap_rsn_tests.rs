@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `FakeAp` SAE / PMF profiles against the shared station stack
 //! (`JoinPlan` + `SaeSession` + `station_security::Security`).
 use crate::{ApPmf, ApSaePwe, FakeAp, NetworkPlan};

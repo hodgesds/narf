@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Post-ROM CONNAC2 command formats and radio identity.
 //! Reference: local Linux ecd997b0189a, mt76_connac_mcu.{c,h}, mt7921/mcu.c.
 use super::*;

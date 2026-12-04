@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reclaim display-only reservations after CPU withdrawal and fresh hardware
 //! retirement checks. This never releases inherited or other-engine memory.
 use super::*;

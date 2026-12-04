@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! i915 explicit submission synchronization, Linux MIT b90c984d615e8ce2af96f5b1411a962d83fed2ad:
 //! i915_gem_execbuffer.c (fence arrays and timeline extensions), drm_syncobj.c.
 use crate::{

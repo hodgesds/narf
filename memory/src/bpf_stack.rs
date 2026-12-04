@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bpf_stack` — the dedicated per-CPU BPF stack region.
 //!
 //! Spec: `bpf/specification/spec.md` §4.8; design rationale in the plan §1.5.

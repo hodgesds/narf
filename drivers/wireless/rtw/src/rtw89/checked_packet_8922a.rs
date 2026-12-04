@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Bounded ordinary transport inside the original checked BE ring owner.
 //! Inactive preflight never resets or adopts rings. Packet admission is a
 //! distinct unsafe concrete N22O/MLME contract, never N22P/N22W metadata.

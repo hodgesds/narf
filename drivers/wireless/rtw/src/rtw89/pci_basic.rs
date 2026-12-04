@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained AX PCI basic_cfg, including C PHY calibration and host PM policy.
 //! No ring, DMA, interrupt, firmware or radio publication occurs here.
 use super::pci_basic_regs::*;

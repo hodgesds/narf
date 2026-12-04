@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! `ar9003_phy.c` full-reset channel preparation for a 20 MHz AR9300
 //! channel, in `hw.c::ath9k_hw_reset` order after the chip reset:
 //! `ath9k_hw_init_pll` (`ar9003_hw_compute_pll_control`),

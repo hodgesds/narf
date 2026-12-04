@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DisplayPort 2.0 UHBR (128b/132b channel coding) for the display-14+
 //! external DP route ([`crate::intel_gpu_xelpg_external`]), behind the
 //! strict boot option `narf.intel.uhbr=1` ([`BOOT_OPTION`], default off).

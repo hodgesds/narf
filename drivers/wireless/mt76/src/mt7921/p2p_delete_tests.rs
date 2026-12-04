@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual native BSS stop/WTBL receipt before exact control withdrawal.
 use super::*;
 fn held() -> Result<(), &'static str> {

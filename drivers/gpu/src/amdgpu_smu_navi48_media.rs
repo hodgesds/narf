@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Board-admitted media clock DPM and DS_VCN, after the DPG owner is ready.
 use super::*;
 use crate::amdgpu_navi48_media_power::FEATURES;

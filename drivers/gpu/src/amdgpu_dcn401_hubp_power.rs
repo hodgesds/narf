@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Native DOMAIN0–3 power lifecycle for disconnected HUBPs (the domain of
 //! the pipe's HUBP instance). Linux references:
 //! dcn401_enable_plane_sequence, dcn401_plane_atomic_power_down,

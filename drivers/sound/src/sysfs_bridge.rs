@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Sound devices have canonical nodes below `/sys/devices`; class and
 //! device-number entries are discovery links to those same nodes.
 

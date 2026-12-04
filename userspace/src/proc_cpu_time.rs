@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Process-level CPU time: Linux `signal_struct::{utime, stime, cutime,
 //! cstime}` and the thread-group sums built from them.
 //!

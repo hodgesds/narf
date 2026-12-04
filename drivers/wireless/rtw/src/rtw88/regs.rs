@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! RTW88 register definitions for the RTL8821CE / RTL8822BE / RTL8822CE
 //! PCIe Wi-Fi 5 silicon family.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD FCH I2C controller — Synopsys DesignWare core, AMDI001x HID.
 //!
 //! Clean-room implementation. Public, non-GPL sources only:

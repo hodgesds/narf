@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ISO 9660 Volume Descriptor structures.
 //!
 //! Clean-room layout per ECMA-119 (3rd edition, December 2017),

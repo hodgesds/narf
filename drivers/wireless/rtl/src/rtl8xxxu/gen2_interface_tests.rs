@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Gen2 netdev scan-request and candidate-cache regressions (pure inputs).
 //! Request admission follows the RTL8188EU `interface::validate_scan`
 //! contract (`rtl8xxxu_probe` sets `max_scan_ssids = 1`); the cache bound and

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Classic BPF (`struct sock_filter`) socket filters: the attach-time
 //! checker and the run-time interpreter.
 //!

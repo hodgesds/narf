@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Bridge the native firmware-owner `Io` to the shared chip core's `RegIo`.
 //!
 //! The `mac`/`phy`/`radio` register programming lives in

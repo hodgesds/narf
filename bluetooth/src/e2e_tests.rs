@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-31 end-to-end smokes for the Bluetooth stack.
 //!
 //! Wave 17 shipped HCI / L2CAP / SMP / GATT (client + server) /

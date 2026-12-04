@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! CONNAC2 native CNM ROC wire protocol (next role-owner batch).
 //! Linux mt7921/mcu.c::{mt7921_mcu_set_roc,mt7921_mcu_abort_roc} and
 //! mt7921.h::mt7921_roc_grant_tlv. These observations grant no host RF rights.

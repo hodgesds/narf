@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Topic registry. Stores `(name_hash, TopicEntry)` and mints the
 //! per-topic `(Cap<EventPublisher>, Cap<EventSubscriber>)` pair on
 //! `create_topic`. Indexed by name hash so lookup is O(N) over a

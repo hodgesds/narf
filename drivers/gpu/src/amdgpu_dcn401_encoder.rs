@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stream encoder retirement after acknowledged video blanking. Native Linux
 //! reset_dio_stream_encoder/enc35_disable_fifo and HPO DP disable sequencing.
 //! Backend shutdown, sink/MST teardown and audio/metadata retirement are separate.

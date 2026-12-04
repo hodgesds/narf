@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Rebuild the readiness stress reproducer: lost/late wakeups and lost bytes in
 # the poll / epoll / pty / AF_UNIX socket / futex / wait4 paths, driven by
 # tmux-like pty relay chains into a fish-like shell, a resolved-like epoll

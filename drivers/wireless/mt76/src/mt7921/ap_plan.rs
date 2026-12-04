@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native AP template validation before any firmware publication.
 //! Linux mac80211 AP templates insert TIM between head/tail; CONNAC2 owns
 //! beacon timing and station PS (IEEE80211_HW_AP_LINK_PS).

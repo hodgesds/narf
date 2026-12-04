@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Linker script for narf-libc-validate.
  *
  * Place the program at user vaddr 0x0000_0080_0001_0000 — distinct

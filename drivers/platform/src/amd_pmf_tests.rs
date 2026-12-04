@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! amd_pmf smokes: APMF buffer checks, the static-slider tables (v1 and
 //! v2/APTS), the SMU message sequences per profile and power source,
 //! the boot parameter, and one real AML round trip.

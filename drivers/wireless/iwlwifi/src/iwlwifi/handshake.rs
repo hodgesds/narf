@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi WPA2-PSK 4-way handshake driver.
 //!
 //! Glues together the PMK derivation (PBKDF2-HMAC-SHA1 from

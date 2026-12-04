@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Power / Sleep button drivers — clean-room.
 //!
 //! Two delivery paths per ACPI 6.5 §4.8.3.1 (Fixed Hardware) and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Dell SMM (System Management Mode) thermal / fan driver — clean-room.
 //!
 //! Reference: `linux/drivers/hwmon/dell-smm-hwmon.c` (Massimo Dal Zotto,

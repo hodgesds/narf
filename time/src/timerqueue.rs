@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intrusive time-ordered queue — Linux `lib/timerqueue.c`.
 //!
 //! A red-black tree keyed by `expires`, with the leftmost (earliest) node

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI device power management: the parts of Linux `drivers/acpi/power.c`
 //! (power resources), `drivers/acpi/device_pm.c` (D-states, wakeup
 //! enable), `drivers/acpi/wakeup.c` (wake GPE masks), `drivers/acpi/scan.c`

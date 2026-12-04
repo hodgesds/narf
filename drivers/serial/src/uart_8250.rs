@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 8250/16550 UART driver — clean-room implementation.
 //!
 //! Reference: `linux/drivers/tty/serial/8250/8250_port.c`

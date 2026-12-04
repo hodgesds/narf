@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 command builders and response parsers.
 //!
 //! Each command builder function returns a fully-formed, size-patched

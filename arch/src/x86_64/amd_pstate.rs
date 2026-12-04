@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD `amd-pstate` driver — Zen2 (Family 0x17, Model 0x30..=0xAF)
 //! bring-up + CPPC programming.
 //!

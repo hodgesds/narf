@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Private AP software CCMP ownership and retained temporal-key history.
 //! Native packet publication additionally requires the AP/peer/port owner.
 //! No WTBL encryption key is installed while this owner handles packets.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! BIOS pin defaults and connection-list routing. Linux references:
 //! sound/hda/codecs/generic.c (paths, amp inheritance, EAPD, automute).
 use super::*;

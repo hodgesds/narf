@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! C21/C22 negotiated non-HT WMM with one BE/TID0 producer. Linux rtw88
 //! mac80211.c::__rtw_conf_tx and fw.c::rtw_fw_send_ra_info; no RF permission.
 use super::{

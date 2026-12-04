@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Terminal-only identity after actual native control-child retirement.
 use super::*;
 use core::sync::atomic::{AtomicU8, Ordering};

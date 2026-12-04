@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `misc` controller — scalar resources keyed by name.
 //!
 //! A generic controller for resources that are neither memory-like nor

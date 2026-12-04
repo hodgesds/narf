@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Preserve crash identity even when a large dump cannot be completed.
 use super::*;
 use alloc::boxed::Box;

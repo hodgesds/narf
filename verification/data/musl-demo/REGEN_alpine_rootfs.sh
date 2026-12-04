@@ -1,4 +1,8 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Build the Alpine Linux rootfs disk image that /bin/distro_init boots.
 #
 # NARF mounts this ext2 image (on the QEMU virtio-blk device) at /mnt; the

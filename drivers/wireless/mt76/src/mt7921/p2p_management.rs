@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native management RX belongs to a started independent WDEV and the
 //! actual CNM lease. Subscription metadata alone opens no receive owner.
 use super::*;

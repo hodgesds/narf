@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN30 CRTC color management on a scanout's DPP and MPCC, as
 //! amdgpu_dm maps DRM's CRTC properties on DCN 3.0 and dcn30_program_pipe
 //! programs them:

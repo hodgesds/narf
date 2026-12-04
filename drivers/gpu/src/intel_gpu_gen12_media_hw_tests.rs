@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Actual Gen12 fuse -> retained wake/reset -> GuC/ADS/LRC/private-VM owners.
 // Literal wire/register oracles: Linux b90c984d xe_hw_engine.c, xe_force_wake.c,
 // xe_lrc.c, xe_ring_ops.c, xe_wa.c. Opaque capture slots belong only to the model.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! perf_event scheduling and timekeeping, as Linux kernel/events/core.c and
 //! arch/x86/events define them, exercised on the pure state the perf core
 //! keeps per event. QEMU TCG exposes no PMU, so hardware counters are never

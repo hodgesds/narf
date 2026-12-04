@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Raw monitor capture helpers. This module formats observed metadata; it
 //! grants neither monitor mode nor device/receive authority.
 use alloc::vec::Vec;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The explicit `amdgpu.rdna2_pg=` opt-in path (`navi22_pg` alias): Linux's late-init power
 //! saving for sienna_cichlid, applied to a completed discrete RDNA2 boot only for
 //! the features the operator named and the policy admitted.

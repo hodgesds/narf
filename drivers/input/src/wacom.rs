@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wacom Graphics Tablet Driver.
 //!
 //! Provides support for USB Wacom Intuos, Cintiq, and Bamboo graphics

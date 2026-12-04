@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2012 Red Hat, Inc. All Rights Reserved.
+// Copyright (C) 2014 Red Hat, Inc. All Rights Reserved.
+// Linux sources for portions of this file:
+// - crypto/asymmetric_keys/pkcs7_parser.c (GPL-2.0-or-later)
+// - crypto/asymmetric_keys/verify_pefile.c (GPL-2.0-or-later)
+// - arch/x86/boot/compressed/efi.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! UEFI Secure Boot + Authenticode verification.
 //!
 //! Spec: `frame/specification/spec.md` §3.7 (Secure Boot chain).
@@ -40,7 +49,7 @@
 //!   (decoded by `narf_efi::variable::parse_signature_list`).
 //! - Adapted from Linux `crypto/asymmetric_keys/pkcs7_parser.c`,
 //!   `crypto/asymmetric_keys/verify_pefile.c`, and
-//!   `arch/x86/boot/compressed/efi.c` (GPL-2.0-or-later).
+//!   `arch/x86/boot/compressed/efi.c`.
 
 extern crate alloc;
 

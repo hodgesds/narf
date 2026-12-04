@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic RTL8822B ("B22") PHY table programming
 //! (`rtw8822b_phy_set_param` through `rtw_phy_load_tables`), generic over
 //! [`RegIo`]. The builtin driver and the loadable `.ko` apply the identical

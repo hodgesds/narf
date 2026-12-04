@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 #![cfg(target_arch = "x86_64")]
 //! Fixture tests for the firmware / ethtool lane: FW 1.x RPC + stats,
 //! FW 2.x control words, A2 shared-buffer ops, the B0 loopback / MAC

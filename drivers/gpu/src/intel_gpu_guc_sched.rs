@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Owned GuC scheduling for kernel GGTT/PPGTT and nonsecure userspace work.
 //!
 //! Linux reference: ~/git/linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,

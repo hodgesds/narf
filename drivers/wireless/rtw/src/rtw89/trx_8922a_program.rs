@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A MAC0 PCIe SCC source programs. No binary/table assets embedded.
 //! Linux mac_be.c::dmac_init_be/cmac_init_be/trx_init_be; mac.c DLE/HFC
 //! tables and rtw8922a.c PCIe SCC quotas/HFC/rrsr/IMR rows. 8922D, USB,

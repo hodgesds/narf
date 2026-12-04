@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Allocator-context predicates — combine `narf_lib::context`'s
 //! per-CPU IRQ depth with the arch-side IRQ-mask bit (RFLAGS.IF /
 //! DAIF.I) to give callers a single predicate they can assert on.

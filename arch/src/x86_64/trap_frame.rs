@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86_64 trap-entry ABI shared by `frame` and the executor core.
 //!
 //! The assembly in `frame/src/x86_64/trap_entry.S` materialises this exact

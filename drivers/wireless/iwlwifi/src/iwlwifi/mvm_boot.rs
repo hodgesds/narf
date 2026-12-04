@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained API77 MVM boot owner. This stage does not publish a station.
 //! The native transport owns context-v1/RFH/TFH; this owner keeps it through
 //! ALIVE, unified NVM initialization and mandatory awake-runtime defaults.

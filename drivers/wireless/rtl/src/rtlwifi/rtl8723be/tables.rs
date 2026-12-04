@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2009-2014 Realtek Corporation.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtlwifi/rtl8723be/table.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8723BE register tables, generated verbatim from Linux
 //! `rtl8723be/table.c` (sha256 59350b463aac0fb664dc76943b4502f5d1b0482ac98ca35b9f0ab909fd45c012) by the lane `gen_tables.py`.
 //! PHY_REG / RADIOA / MAC / AGCTAB are (v1, v2) pairs walked by

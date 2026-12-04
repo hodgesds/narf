@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GC12.0.0 and MMHUB4.1.0 Linux register offsets, bank zero.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HubRegs {

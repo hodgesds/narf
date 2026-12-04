@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! TX fragmentation under the wiphy threshold: mac80211
 //! `ieee80211_fragment` MPDUs and the mt76 `MT_TXD2_FRAG` descriptors.
 use super::*;

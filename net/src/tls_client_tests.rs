@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TLS 1.3 client fixtures (RFC 8448 §3) and chain tests.
 //!
 //! The handshake fixture reproduces the RFC 8448 §3 simple 1-RTT

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native kernel test fixtures for Intel GPU Variable Refresh Rate (VRR / Adaptive Sync).
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};

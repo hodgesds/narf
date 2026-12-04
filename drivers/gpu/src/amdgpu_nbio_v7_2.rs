@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NBIO 7.2 (`nbio_v7_2.c`) as Raphael's graphics needs it, against the
 //! NBIO 2.3 (`nbio_v2_3.c`) the discrete RDNA2 backends were written for.
 //!

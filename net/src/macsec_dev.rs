@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The MACsec net device (Linux `drivers/net/macsec.c`): device life
 //! cycle (`macsec_newlink`, `macsec_changelink`, `macsec_dellink`,
 //! `macsec_dev_open` / `_stop`, `macsec_change_mtu`,

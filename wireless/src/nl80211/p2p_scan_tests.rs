@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `NL80211_ATTR_WDEV`-addressed TRIGGER_SCAN / GET_SCAN routing
 //! (`p2p_scan_async.rs`): IFINDEX scans keep their path, a netdev WDEV is
 //! the same request as its IFINDEX, and the control-WDEV hook is opt-in.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Journaled metadata writes: ext4 on jbd2 in `data=ordered` mode
 //! (`fs/jbd2/transaction.c`, `commit.c`, `checkpoint.c`;
 //! `fs/ext4/ext4_jbd2.c`).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Resolve PCI devices through the ACPI namespace without guessing a laptop model.
 use alloc::{format, string::String, vec::Vec};
 use narf_aml::{NameValue, Value};

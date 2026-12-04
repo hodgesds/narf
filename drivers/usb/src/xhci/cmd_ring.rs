@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! xHCI 1.2 Command Ring (§4.9.3 + §6.4.3).
 //!
 //! The Command Ring is a single segment of 16-byte Transfer Request

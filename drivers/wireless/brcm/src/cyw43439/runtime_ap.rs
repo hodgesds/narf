@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! SDPCM firmware-SME AP transport ownership. Native PIO copy and firmware
 //! MAC/SCB/crypto authority remain distinct; this supplies no air ACK.
 use super::*;

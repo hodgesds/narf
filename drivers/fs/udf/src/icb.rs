@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! UDF Information Control Block (ICB) — File Entry / Extended File
 //! Entry decode and the icb_tag flags / file-type byte recognition
 //! the directory walk depends on.

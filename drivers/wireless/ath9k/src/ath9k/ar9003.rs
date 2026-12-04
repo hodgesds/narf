@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! The AR9003 (EDMA) ath9k generation, kept separate from the AR5008/AR9002
 //! profiles in `chips.rs` so their register traces stay byte-identical.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The early polled block reader (power-suspend design §6.3): a
 //! minimal, read-only virtio-blk driver for the resume
 //! environment, small enough to run before the scheduler, the

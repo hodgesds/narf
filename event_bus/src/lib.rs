@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-event-bus — cap-gated SPMC publish/subscribe bus.
 //!
 //! Phase 1: in-kernel SPMC ring with per-consumer cursor, gap signal

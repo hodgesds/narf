@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2/PSP11, Navi31/PSP13 and Navi48/PSP14 secure-OS bootstrap.
 //! Protocol follows Linux `psp_v11_0.c`, `psp_v13_0.c` and `psp_v14_0.c`:
 //! C2PMSG35 command/status, C2PMSG36 GPU address in MiB, C2PMSG81 SOS

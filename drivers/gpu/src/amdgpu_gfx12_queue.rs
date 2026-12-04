@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Two retained VMID0 GC12 kernel queues, with a bounded translated-memory
 //! WRITE_DATA and native EOP-interrupt proofs, then client jobs on either
 //! queue: each a VM flush for the client's VMID, its IBs and a fence

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! x86_64 software-breakpoint primitives (INT3 patching).
 //!
 //! Implements the arch hook consumed by the GDB stub's Z0/z0 packet

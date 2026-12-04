@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! MT7925 foreground scan wire formats (Linux mt7925/{mcu.c,mcu.h,mac.c}).
 use super::rx_drop::Reason;
 use super::*;

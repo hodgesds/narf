@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Boot-only CPU framebuffer handoff for discrete AMD GDDR6 training. This is not a
 //! runtime pause API: mmap writers cannot be stopped by a software flag.
 use core::sync::atomic::{AtomicBool, Ordering};

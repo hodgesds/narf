@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Async 8b/10b DisplayPort link training. Source and sink are programmed as
 //! one transaction; AUX success alone never proves a trained link. References:
 //! Linux link_dp_training_8b_10b.c and link_dp_training_dpia.c.

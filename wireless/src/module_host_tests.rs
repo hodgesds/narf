@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Tests for the native wireless family host (version 2): wire decoding,
 //! operation lifecycle, session flow through the real `submit` / `poll` /
 //! `cancel` / `close` entry points, wiphy publication bound to the module's

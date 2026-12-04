@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transmit Power Envelope element parsing (`ieee80211_parse_tpe` /
 //! `ieee80211_valid_tpe_element`).
 //!

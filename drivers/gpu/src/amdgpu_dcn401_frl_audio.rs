@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN401 FRL LPCM: AFMT4, tribyte ACR and the stream's Azalia endpoint (the
 //! one its DIO stream encoder acquired, as for every signal).
 //! Linux: hpo_enc401_setup_hdmi_audio + afmt3_setup_hdmi_audio. AFMT4 has

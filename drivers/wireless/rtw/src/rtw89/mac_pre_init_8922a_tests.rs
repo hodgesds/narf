@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Fixture tests for the RTL8922A MAC pre-init owner. Expected
 //! words are computed in the test from the Linux `reg.h` / `mac.h`
 //! bit positions and the `rtw8922a.c` / `mac_be.c` step order, never

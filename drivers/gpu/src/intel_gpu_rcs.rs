@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! RCS0 command submission — execlists path for Gen12 (TGL / ADL / RPL).
 //!
 //! Spec: `drivers/gpu/specification/intel_gpu.md` §7.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8723BU antenna selection, MAC/BB/AGC/RF table application with the
 //! post-RF PHY LCK, RF switch control, cold TX buffer boundary, PBP, auto
 //! LLT, gen2 USB quirks, TX report timer, HISR/HIMR and gen2 TX power.

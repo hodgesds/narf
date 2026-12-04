@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Dynamic probe dispatch.
 //!
 //! Spec: `tracing/specification/spec.md` §3.2. Armed probe sites

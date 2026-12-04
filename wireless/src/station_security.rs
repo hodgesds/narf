@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Retained WPA2-PSK or WPA3-SAE/CCMP owner. Shared Supplicant owns EAPOL
 //! authentication; this unit binds native peers, packet keys and exact
 //! reply-delivery commits. A SAE association (AKM 8/24) negotiates PMF:

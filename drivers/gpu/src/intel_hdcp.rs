@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel HDCP 1.4 and HDCP 2.2 content protection for external DP and
 //! HDMI, behind `narf.intel.hdcp=1`.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Retained single-channel legacy station transaction over the native radio.
 //! USB publication, MLME response, firmware media state and RSNA reply delivery
 //! are distinct proofs. No caller cancellation reconstructs the radio/keys.

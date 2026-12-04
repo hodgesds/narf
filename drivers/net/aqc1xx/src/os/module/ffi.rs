@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! The KABI exports the module backend calls (`modules/src/kabi.rs`;
 //! signatures and errno conventions in `modules/MODULE_AUTHORING.md`
 //! "What you can call"). `dev` is the token the probe received.

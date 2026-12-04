@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared helpers for the native audio controller drivers.
 //!
 //! PCI power-on, IRQ routing, the PCM DMA ring and the ACPI/AML firmware

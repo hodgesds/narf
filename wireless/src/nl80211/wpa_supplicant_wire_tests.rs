@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The NL80211_CMD_CONNECT wpa_supplicant 2.12 puts on the wire for a
 //! NetworkManager `wpa-psk` profile on a handshake-offloading wiphy, taken
 //! from hostap's `nl80211_connect_common` and

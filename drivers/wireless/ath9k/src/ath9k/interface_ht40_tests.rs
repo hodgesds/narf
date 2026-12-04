@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Native full20/40 fixtures. Synthetic offline qualification assets target
 //! only these isolated models; actual current hardware generations separately
 //! run reset/EEPROM/PHY/PA/NF/ADC/IQ before MAC/Packet/Radio/Device creation.

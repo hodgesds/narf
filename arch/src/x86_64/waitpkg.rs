@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/x86/kernel/cpu/umwait.c
+// - arch/x86/include/asm/mwait.h
+
 //! WAITPKG — `UMONITOR` / `UMWAIT` / `TPAUSE`.
 //!
 //! Spec: `arch/specification/modern-cpu.md` §3.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! VHT MU-MIMO air sniffer (NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER) for
 //! the monitor listener. mac80211 cfg.c `ieee80211_set_mu_mimo_follow`,
 //! rx.c `ieee80211_handle_mu_mimo_mon`, vht.c `ieee80211_process_mu_groups`

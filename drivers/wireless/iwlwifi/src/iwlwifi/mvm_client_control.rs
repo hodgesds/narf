@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Real API77 on-channel P2P public management using the retained key/queue owner.
 use super::{Owner, Phase};
 use narf_wireless::reg::RegulatoryDomain;

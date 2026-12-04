@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Process OOM-kill policy — the userspace half of `narf_memory::oom`.
 //!
 //! `memory` defines the [`OomKiller`](narf_memory::oom::OomKiller) trait but

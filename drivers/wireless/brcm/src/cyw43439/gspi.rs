@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! CYW43439 command codec, Infineon 002-30348 Rev. *D §4.2.
 //! Normal raw commands and integer payloads are little endian. Bootstrap
 //! swaps bytes within each 16-bit word; RAM/SDPCM bytes stay unchanged.

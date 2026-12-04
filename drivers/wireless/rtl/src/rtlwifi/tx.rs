@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! rtlwifi TX path — descriptor encoder + ring submit + doorbell.
 //!
 //! The chip-specific `TxDesc` already encodes the field positions

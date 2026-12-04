@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // MTL/Arrow media-GT stop around loaded GSC firmware through the production
 // MediaGuc/GuCGt owners on the GuC model. Literal identities follow MIT Linux
 // b90c984d: xe_gt.c::do_gt_reset brackets GRDOM_FULL with

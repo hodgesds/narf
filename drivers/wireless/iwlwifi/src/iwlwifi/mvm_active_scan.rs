@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Qualified API77 UMAC probe emission from the unassociated owner. The
 //! firmware's scan engine is fenced by global device power and per-chain
 //! SAR before SCAN_REQ_UMAC; a link/peer power command is insufficient here.

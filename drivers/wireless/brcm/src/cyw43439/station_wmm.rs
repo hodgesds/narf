@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Negotiated firmware WMM state and 802.1D priority mapping.
 //!
 //! Linux `brcmf_get_assoc_ies` reads the station's current EDCA parameters

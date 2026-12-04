@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TPM 2.0 Command/Response Buffer (CRB) MMIO transport.
 //!
 //! The CRB interface is the modern TPM 2.0 host interface defined in

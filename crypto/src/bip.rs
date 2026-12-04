@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The BIP management-frame integrity variants implemented by mac80211.
 //!
 //! IEEE 802.11 makes AES-CMAC-128 mandatory, but ath11k advertises the

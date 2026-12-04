@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fault reporting for the Navi22 hubs: the L2 protection-fault status as
 //! `gfxhub_v2_1_print_l2_protection_fault_status` and
 //! `mmhub_v2_0_print_l2_protection_fault_status` print it.

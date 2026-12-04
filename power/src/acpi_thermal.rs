@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2001, 2002 Andy Grover <andrew.grover@intel.com>
+// Copyright (C) 2001, 2002 Paul Diefenbaugh <paul.s.diefenbaugh@intel.com>
+// Linux sources for portions of this file:
+// - drivers/acpi/thermal.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! ACPI Thermal Zones (`PNP0C0F` / `ThermalZone` namespace nodes).
 //!
 //! Spec: ACPI 6.5 §11 (Thermal Management).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transactional unpublished media-arena admission. DMA retirement remains
 //! owned by each engine; this helper never publishes, releases or recycles it.
 use crate::amdgpu_vram::{Error, Pool, Reservation};

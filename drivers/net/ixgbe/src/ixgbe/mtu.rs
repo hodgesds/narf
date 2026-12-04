@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! Per-family MTU policy for ixgbe (82599/X540/X550/E610) — issue #802.
 //!
 //! Grounding (never fabricated; see the PR body for the citations):

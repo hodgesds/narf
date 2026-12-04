@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* systemd Type=notify SMP regression smoke.
  *
  * systemd PID 1 receives service readiness on a path-bound AF_UNIX datagram

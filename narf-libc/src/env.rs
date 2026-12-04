@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Environment-variable surface: the POSIX-shaped global `environ`
 //! pointer plus the `getenv` / `setenv` / `unsetenv` triad.
 //!

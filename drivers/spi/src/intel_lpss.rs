@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2016 - 2022, Intel Corporation
+// Linux sources for portions of this file:
+// - drivers/spi/spi-intel-pci.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Intel LPSS SPI controller — SSP / DW APB SSI core.
 //!
 //! # Hardware coverage

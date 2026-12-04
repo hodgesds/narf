@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/timer_list` tests: the Linux `print_timer` lines for synthetic
 //! timers, and a live sleep the file must name by function, arm site and
 //! task.

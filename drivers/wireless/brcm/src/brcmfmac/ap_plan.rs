@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Atomic host request validation before the first primary-bsscfg mutation.
 //! Firmware-generated standard beacon fields must later match actual native
 //! rate/BSS observations; arbitrary caller templates are never treated as RF.

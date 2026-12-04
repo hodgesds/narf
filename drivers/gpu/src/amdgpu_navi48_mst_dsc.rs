@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DSC on DP MST, as DRM and amdgpu_dm decide and enable it:
 //!
 //! - `dsc_aux_for_port` is drm_dp_mst_dsc_aux_for_port: where an end

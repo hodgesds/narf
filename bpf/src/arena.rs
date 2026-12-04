@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime arenas: the program-visible half of `memory::bpf_arena`.
 //!
 //! `memory/src/bpf_arena.rs` owns the kernel VA window, the slot layout, the

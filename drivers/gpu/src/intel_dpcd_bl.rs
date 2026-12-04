@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel eDP DPCD backlight device (issue #957).
 //!
 //! Drives panel brightness through the eDP DPCD backlight block over

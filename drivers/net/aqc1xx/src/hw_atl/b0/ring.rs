@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! B0 descriptor rings — Linux `hw_atl_b0.c` ring ops and the
 //! `hw_atl_txd_s` / `hw_atl_rxd_s` / `hw_atl_rxd_wb_s` descriptor
 //! layouts (`hw_atl_utils.h`). `hw_atl2` and (for init/start/stop) A0

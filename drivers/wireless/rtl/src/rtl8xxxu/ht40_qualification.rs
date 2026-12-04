@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Signed v2 full-program qualification. Neither this parser nor selected gains
 //! prove that a native receiver has programmed a40MHz RF/BB state or cut RX.
 use super::ht40_geometry::Geometry;

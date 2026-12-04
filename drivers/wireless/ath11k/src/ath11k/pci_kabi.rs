@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! The module build's PCI binding (`ath11k.ko`): the names the shared PCI
 //! code in `pci.rs` uses — `MmioRegion`, `NativeIo`, `MsiState`,
 //! `Ath11kDevice`, probe and registration, MSI and ASPM control — over the

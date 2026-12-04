@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Raw MMIO alone cannot establish firmware DMA ownership. The RTL8822CE
 //! probe retains a private parsed-section/beacon-DMA owner; this legacy helper
 //! stays unsupported because BAR2 is only the control-register aperture.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Actual control-only WDEV and retained native worker. No Ethernet entry,
 //! IFINDEX, administrative UP, station client or GO role is fabricated here.
 use super::*;

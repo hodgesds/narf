@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM ↔ fbdev hook — registered by the `narf_fb` crate at Stage::Late
 //! so the DRM ioctl bridge can blit dumb buffers into the active scanout
 //! without creating a circular `narf-drivers-gpu` → `narf-fb` dep.

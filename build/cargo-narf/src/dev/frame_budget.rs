@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel stack-frame budget: Linux's `-Wframe-larger-than`, for a linked
 //! Rust kernel.
 //!

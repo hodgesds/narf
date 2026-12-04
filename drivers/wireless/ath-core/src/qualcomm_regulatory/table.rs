@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: ISC
+// Linux kernel credits: see LICENSES.md.
+
 /*
  * Copyright (c) 2008-2009 Atheros Communications Inc.
  *

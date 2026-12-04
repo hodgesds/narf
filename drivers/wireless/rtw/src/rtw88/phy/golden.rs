@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 // Frozen reference data; source provenance is recorded in this file and rtw88/REFERENCE_FIXTURES.md.
 // Original Linux conditional parser, BB/AGC/RF callbacks and direct/SIPI RF accessors.
 const LINUX_PHY_HASHES: [[[u64; 5]; 7]; 7] = [

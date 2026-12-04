@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! The first matching signed-container tracking element or Linux's explicit
 //! static B fallback. Partial/malformed present data never selects defaults.
 use super::{tables, Error};

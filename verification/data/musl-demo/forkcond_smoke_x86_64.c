@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // fork() racing condvar handoffs to worker threads doing file I/O.
 //
 // Shape of the Xwayland/Plasma wedge on CachyOS: Xwayland's main thread

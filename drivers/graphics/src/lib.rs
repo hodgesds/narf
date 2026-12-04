@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display drivers — dual-build (built-in or loadable `.ko`).
 //!
 //! M0 surface: bochs-display (`-device bochs-display`) on x86_64 q35.

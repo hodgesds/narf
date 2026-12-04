@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MACsec kernel tests (group `net/macsec`).
 //!
 //! Known answers: the IEEE 802.1AE "MACsec GCM-AES Test Vectors" 2.1.1

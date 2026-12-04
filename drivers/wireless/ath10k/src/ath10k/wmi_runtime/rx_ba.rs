@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native firmware-negotiated RX BA and PPDU ownership before software CCMP.
 //! Linux htt.h/htt_rx.c and mac80211 offloaded auto_seq are the wire sources.
 use super::{ht, Error, Incoming};

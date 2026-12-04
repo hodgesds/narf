@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The cpumap's receive side — Linux `kernel/bpf/cpumap.c`
 //! (`cpu_map_enqueue`, `bq_enqueue`, `bq_flush_to_queue`,
 //! `cpu_map_kthread_run`) and `net/core/xdp.c`

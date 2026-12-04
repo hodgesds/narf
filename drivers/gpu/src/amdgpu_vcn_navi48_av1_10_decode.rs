@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned fixed 10-bit P010 AV1 precision-proof transport.
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};

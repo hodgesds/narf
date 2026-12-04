@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Firmware's actual boot-time hardware-feature report, Linux main.c/efuse.h.
 use super::firmware_transport::{Error, Io};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

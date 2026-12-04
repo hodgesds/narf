@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Firmware debug ini TLVs (B28 part 2): Linux iwl-dbg-tlv.c.
 //!
 //! `iwl_dbg_tlv_alloc` keeps the image's `DEBUG_INFO`, `BUFFER_ALLOCATION`,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! ath11k AHB glue smokes. Expected values are hand-derived from Linux
 //! `ath11k/{ahb.c,core.c,hw.c,ce.c,ce.h,hal.h,pcic.c}` and the
 //! `ipq6018.dtsi` / `sc7280.dtsi` / `qcom,ath11k.yaml` nodes.

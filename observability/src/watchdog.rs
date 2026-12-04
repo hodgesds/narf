@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Soft- and hard-lockup decisions (Linux `kernel/watchdog.c`,
 //! `kernel/watchdog_buddy.c`), kept apart from the state they judge so the
 //! timer-tick watchdog that samples that state only has to sample and print.

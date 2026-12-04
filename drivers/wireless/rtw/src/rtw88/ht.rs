@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Exact-chip static HT20 qualification and native gain/path programming.
 //! Sources: rtw88/{rtw8821c,rtw8822c,phy,tx,fw,mac80211}.c. No asset is supplied.
 use super::{

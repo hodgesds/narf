@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! WLFW handshake tests: a scripted fake WCN6855 firmware behind a
 //! fake QRTR/MHI pipe runs the whole of `ath11k_qmi_driver_event_work`
 //! from the device's HELLO to FW_READY and `firmware_start`, and every

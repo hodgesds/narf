@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the pure pieces of the recovery machinery:
 //! the endpoint-command TRB encodings and the dequeue-cursor
 //! canonicalization `reset_endpoint` relies on. The MMIO sequences

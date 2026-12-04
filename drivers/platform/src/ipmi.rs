@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPMI Baseboard Management Controller Driver.
 //!
 //! Exposes KCS, BT, and SSIF transport interfaces for communicating

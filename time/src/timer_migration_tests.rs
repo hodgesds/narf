@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the timer migration hierarchy (`time/tmigr`).
 //!
 //! Each builds a private [`Tmigr`] over CPU indices that never came online,

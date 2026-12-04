@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! USB class-driver registry — VID/PID or interface-class match →
 //! probe dispatch.
 //!

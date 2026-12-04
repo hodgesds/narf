@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Software-linked stream actions. Group membership is weak; an open file or
 //! in-flight action owns its streams. All members are validated before triggers.
 use super::*;

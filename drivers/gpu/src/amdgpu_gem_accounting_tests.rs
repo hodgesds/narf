@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The accounting walks against a small owned heap: what the card, each
 //! open and a failure report say, and what a full heap does to the next
 //! allocation.

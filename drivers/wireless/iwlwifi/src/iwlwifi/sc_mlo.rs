@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! One actual physical/FW link for a negotiated non-AP MLD. Linux
 //! mld/{iface,link,sta,rx}.c and mac-cfg.h keep spec and FW ids distinct.
 //! Each physical link has its own `LinkOwner`; this binding installs only

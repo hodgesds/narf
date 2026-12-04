@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-object i915 implicit dependency admission. Linux b90c984d
 //! i915_gem_execbuffer.c::eb_move_to_gpu and i915_vma.c::_i915_vma_move_to_active:
 //! ASYNC skips the earlier await, never active ownership or READ/WRITE fences.

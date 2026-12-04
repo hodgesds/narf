@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 feature detection via `ID_AA64*_EL1` system registers.
 //!
 //! Structurally mirrors `x86_64::cpuid::Features`. x86_64 calls its

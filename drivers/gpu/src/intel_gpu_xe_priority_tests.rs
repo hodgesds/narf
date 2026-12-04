@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Real Xe HIGH admission/policy. Linux b90c984d xe_exec_queue.c556–574,
 // xe_query.c312–350 and xe_guc_submit.c498–523 supply the literal ABI.
 use super::*;

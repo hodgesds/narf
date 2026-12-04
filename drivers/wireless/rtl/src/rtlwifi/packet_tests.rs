@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Device model observes retained DMA after actual descriptor publication.
 use super::super::super::{
     channel_power::tests as power, firmware_transport::Error as AccessError, radio,

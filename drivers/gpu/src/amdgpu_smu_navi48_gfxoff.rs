@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SMU14 GFXOFF policy and mailbox, shared by GC12.0.0 and GC12.0.1.
 use super::*;
 const FEATURE: u64 = 1 << 18; // FEATURE_GFXOFF_BIT

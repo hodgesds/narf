@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Queue Pair (QP) context (Ethernet MLX transport) + MODIFY_QP state
 //! machine helpers.
 //!

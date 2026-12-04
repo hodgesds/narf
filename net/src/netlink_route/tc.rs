@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The software qdiscs of a device with a transmit-queue contract
 //! (`narf_net::txq`) over rtnetlink: `tc_fill_qdisc` / `tc_dump_qdisc` for
 //! `RTM_GETQDISC` dumps, `__tc_modify_qdisc` / `__tc_get_qdisc` for

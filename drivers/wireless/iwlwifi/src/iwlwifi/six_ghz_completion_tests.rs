@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Whole6GHz source continuations over literal native wire contracts.
 use super::super::super::super::{runtime::model as native_model, six_ghz_scan};
 use super::*;

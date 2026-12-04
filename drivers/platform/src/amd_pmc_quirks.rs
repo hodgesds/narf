@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `pmc-quirks.c`: the platform-firmware bugs `amd_pmc` works around,
 //! found by `dmi_first_match` over `fwbug_list`.
 //!

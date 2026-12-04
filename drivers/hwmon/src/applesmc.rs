@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Apple SMC (System Management Controller) driver.
 //!
 //! Provides read access to Apple SMC temperature sensors and fan

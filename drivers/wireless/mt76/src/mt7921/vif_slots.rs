@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Native CONNAC2 per-interface geometry, not device/admin/RF authority.
 //! Linux mt7921_add_interface: first free idx<4, OMAC=idx, WMM=idx%4,
 //! assigned BMC WCID=19-idx. Actual start/retirement remains the caller's job.

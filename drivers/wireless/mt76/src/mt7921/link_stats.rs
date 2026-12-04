@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! What the station keeps about its AP for NL80211_CMD_GET_STATION: the
 //! last and averaged receive signal and the last receive rate (mac80211
 //! `sta_set_sinfo` from `ieee80211_rx_status`, mt7921 `mt7921_mac_fill_rx` +

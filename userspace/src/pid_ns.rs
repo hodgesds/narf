@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-67 — minimum-viable PID namespaces.
 //!
 //! Linux semantics replicated here (only the load-bearing slice):

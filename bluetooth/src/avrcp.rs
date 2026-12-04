@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! AVRCP — Audio/Video Remote Control Profile (clean-room).
 //!
 //! Spec sources (public-only):

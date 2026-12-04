@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed Gen12/13 and MTL/Arrow Pipe-A DSB transport. MIT Linux b90c984d:
 //! intel_dsb.c (evasion, chain, DEwake, interrupt, idle/disable),
 //! intel_color.c::icl_load_luts, skl_watermark.c::mtl_read_wm_latency,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PACKET_FANOUT (`net/packet/af_packet.c`: `fanout_add`,
 //! `packet_rcv_fanout`, `fanout_demux_*`, `ip_check_defrag`).
 //!

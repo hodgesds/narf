@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Per-logical-device stack dispatch. Cookies never wrap or identify a new
 //! device after removal; callers clone the exact endpoint before unlocking.
 use super::*;

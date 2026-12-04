@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual legacy UAPI foreground copies -> owned color FIFO -> real palette
 //! CPU/DSB IO. Linux b90c984d drm_color_mgmt.c and intel_color.c legacy mode.
 use super::*;

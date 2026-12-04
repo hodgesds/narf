@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The GFX11 clear-state block and the CP preamble that installs it.
 //!
 //! Before the graphics ring can run anything, the CP has to be given a known

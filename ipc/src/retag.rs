@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Pointer-retag hook for slot publish.
 //!
 //! On aarch64 with MTE, a pointer transferred across an IPC ring is

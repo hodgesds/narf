@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Ring-3 CPU-time accounting (`verification/cputime`).
 //!
 //! Real user code through the real boundaries the accounting hooks sit on:

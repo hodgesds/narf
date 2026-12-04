@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Common station publication for booted SDIO-BCDC and PCIe-msgbuf owners.
 //! SDIO/gSPI discovery supplies a PacketTransport; PCIe supplies its retained runtime.
 

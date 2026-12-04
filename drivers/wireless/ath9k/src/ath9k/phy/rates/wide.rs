@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Linux eeprom_4k.c full HT40 power tables. Primary target/CTL, extension
 //! legacy target/CTL and center HT40 target/CTL have distinct lookup centers.
 use super::*;

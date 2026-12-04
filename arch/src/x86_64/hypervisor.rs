@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - arch/x86/kernel/cpu/hypervisor.c
+// - arch/x86/include/uapi/asm/kvm_para.h
+
 //! Hypervisor detection.
 //!
 //! Spec: `arch/specification/modern-cpu.md` §1.

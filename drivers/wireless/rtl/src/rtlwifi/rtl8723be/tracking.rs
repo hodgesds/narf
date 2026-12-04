@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2012 Realtek Corporation.
 //! Separately signed RTL8723BE BBSWING/LCK/IQK continuation (NBTH1).
 //! Exact signed measurements authorize every physical program state; table

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Checked RTL8188EU 1T1R RF/LC/IQ calibration. GPL-2.0-or-later.
 //! Reference: Linux rtl8xxxu/{core,8188e}.c read_rfreg, phy_lc_calibrate,
 //! rtl8188eu_{iqk_path_a,rx_iqk_path_a,phy_iqcalibrate,phy_iq_calibrate}.

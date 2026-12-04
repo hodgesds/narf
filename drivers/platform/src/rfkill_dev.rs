@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/dev/rfkill` (misc 10:242): the rfkill event and control channel.
 //!
 //! NetworkManager, wpa_supplicant, `systemd-rfkill` (which saves and

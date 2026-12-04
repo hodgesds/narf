@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Exact control-WDEV/native-source fences; no hardware/RF receipt is claimed.
 use super::*;
 use core::{

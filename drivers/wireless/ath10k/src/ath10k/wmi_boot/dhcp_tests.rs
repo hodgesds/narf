@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Actual retained Device → native CE/HTT/Supplicant → kernel DHCP/IP.
 //! Only the firmware/AP and physical DMA register interface are models.
 use super::*;

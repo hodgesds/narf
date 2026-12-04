@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The `macsec` generic-netlink family (Linux `macsec_genl_ops`,
 //! `macsec_fam`: `ip macsec add/set/del/offload/show`) and the
 //! `IFLA_MACSEC_*` codec of the `macsec` rtnl link kind

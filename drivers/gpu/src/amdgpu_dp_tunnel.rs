@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB4 DisplayPort tunnel bandwidth allocation. A tunnelled link shares its
 //! host router's bandwidth with USB data and with the other tunnelling
 //! endpoints, so the bandwidth a mode needs has to be asked for rather than

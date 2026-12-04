@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Byte-oriented boot image validation and handoff construction.
 //!
 //! This crate has no kernel or firmware dependencies. Addresses remain integers;

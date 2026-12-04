@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Retained native power transitions and fresh post-wake RSNA/DHCP.
 use super::super::super::super::super::super::interface::supervisor::Operation;
 use super::*;

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Owned station preparation and legacy association; no key or controlled port.
 use super::*;
 use crate::ath10k::regulatory::Permission;

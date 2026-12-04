@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB HID Keyboard driver — full 6KRO + report-protocol + LED.
 //!
 //! ## Boot vs Report Protocol

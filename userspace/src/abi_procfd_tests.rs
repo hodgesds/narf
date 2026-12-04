@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux syscall ABI conformance — what `/proc/<pid>/fd/<n>` names.
 //!
 //! On Linux the link is `d_path(&file->f_path)`: the open file itself knows

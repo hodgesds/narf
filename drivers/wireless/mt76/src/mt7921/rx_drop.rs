@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Always-on station receive drop accounting. Linux mt76/mac80211 count
 //! these frames (`rx_dropped`, `RX_DROP_U_*` reasons, per-key replay
 //! counters); here each silent discard on the native station path bumps one

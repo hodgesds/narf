@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! An associated scan has a retained receipt owner, not a long-lived borrow of
 //! Radio. Normal native RX/TX can run between scan steps. Firmware performs
 //! home/off-channel PS and dwell (Linux ath10k_hw_scan on the station vdev).

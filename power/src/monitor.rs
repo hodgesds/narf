@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Power monitor — the periodic watcher (Refs #750).
 //!
 //! This is the re-enabled `power-monitor` initcall. It was

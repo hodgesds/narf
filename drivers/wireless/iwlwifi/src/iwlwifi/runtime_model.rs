@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Private software firmware fixture. Every DMA/MMIO address below belongs
 //! to this fixture; no PCI configuration or physical device is accessed.
 use super::*;

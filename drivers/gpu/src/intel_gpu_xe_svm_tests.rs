@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native Xe CPU-address-mirror VMs (`narf.intel.svm=1`; MIT Linux 7.4-rc4
 // xe_vm.c vm_bind_ioctl_check_args and prefetch_ranges, xe_query.c, xe_svm.c,
 // xe_pagefault.c, xe_guc_pagefault.c, drm_gpusvm.c). Expected values come

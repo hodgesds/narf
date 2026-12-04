@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hibernation (S4): Linux's `kernel/power/hibernate.c`. The plan of work
 //! is `power/research/s4-hibernation-plan.md`. The key custody, the sealed
 //! image format and the resume pipeline live in [`crate::suspend_service`].

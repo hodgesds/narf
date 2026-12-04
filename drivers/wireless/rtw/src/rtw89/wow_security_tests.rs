@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Linux 7.3-rc4 `cam.c`/`wow.c` layouts for the RTL8852B WoW security
 //! CAM. Unexecuted until the native validation run.
 use super::*;

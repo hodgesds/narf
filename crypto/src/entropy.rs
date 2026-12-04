@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fresh hardware-seeded ChaCha20 streams for protocol secrets, plus the
 //! health-checked key-material entropy surface (issue #996).
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The filesystem's own background tasks (transaction timer, orphan reaper,
 //! last-unmount commit) run like any other filesystem caller: on whichever
 //! CPU is free. Linux runs `transaction_kthread` and `cleaner_kthread` as

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MLD firmware commands used for a single station link.
 //! Layouts: Linux iwlwifi fw/api/{mac-cfg,phy-ctxt,nvm-reg}.h.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Bounded AI/AMBA chip discovery over the PCIe BAR0 backplane window.
 //!
 //! Linux reference: `brcmfmac/chip.c::brcmf_chip_dmp_erom_scan` and

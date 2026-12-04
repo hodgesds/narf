@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// Copyright(c) 2019-2020 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw89/rtw8852a_table.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+// License texts are in the repository LICENSES directory.
+
 // RTL8852A static TX-power tables, verbatim from Linux
 // `drivers/net/wireless/realtek/rtw89/rtw8852a_table.c` at torvalds/linux
 // 067c5c24cef23d913b67eaaf71ae67e7169a6620 (SHA256 b5ff4992da105a766537f9553f08bda151c952ac45c3a4d2ceab7477e0b729db).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel display-audio codec programming — Gen12 (TGL/ADL/RPL).
 //!
 //! The display engine's half of DP/HDMI audio: per-transcoder

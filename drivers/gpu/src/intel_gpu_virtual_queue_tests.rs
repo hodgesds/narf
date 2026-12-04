@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Xe placement matrix -> GuC virtual registration -> hardware-owned engine
 // receipt -> private PPGTT execution and terminal context retirement.
 // Linux b90c984d xe_exec_queue.c::calc_validate_logical_mask,

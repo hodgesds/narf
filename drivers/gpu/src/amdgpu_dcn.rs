@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AMD DCN (Display Core Next) HUBP / OPP / OTG register codec —
 //! clean-room.
 //!

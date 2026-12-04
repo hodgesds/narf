@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for the APU platform singleton attach (#1698, #2467).
 //!
 //! Spec-fixture discipline: the SMU is `MockSmu`, scripted with the

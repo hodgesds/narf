@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel side of the module native-XDP exports (`narf_netif_set_xdp`,
 //! `narf_xdp_*`, `kabi.rs`): a module driver's `ndo_bpf` / `ndo_xdp_xmit` /
 //! `xdp_features` as a `narf_net::bypass::classifier::XdpDevice`, and its RX

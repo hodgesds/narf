@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generation-bound raw monitor ingress. Neither the token nor this registry
 //! changes userspace authority: mode controls require delegated interface
 //! administration; packet socket creation requires the existing raw grant.

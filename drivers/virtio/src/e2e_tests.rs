@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end virtio bring-up smokes (Wave 32).
 //!
 //! Coverage: virtio-block + virtio-net + virtio-gpu + virtio-input.

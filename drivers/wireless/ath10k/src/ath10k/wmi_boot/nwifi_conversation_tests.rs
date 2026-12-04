@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Composed native-WiFi decap conversation (Linux's default `rawmode=0
 //! cryptmode=0` on QCA6174 TLV firmware without `RAW_MODE_SUPPORT`) over
 //! the actual CE/HTT/WMI/netdev path. The model firmware takes native-WiFi

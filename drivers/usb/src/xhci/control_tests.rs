@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixture tests for the control-transfer completion rules that can be
 //! proven without a controller: which Transfer Events end a control TD
 //! (Setup-stage errors included), how a stage event maps to a result,

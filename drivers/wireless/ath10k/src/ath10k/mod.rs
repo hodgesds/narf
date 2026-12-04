@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Qualcomm Atheros 802.11ac (ath10k) PCIe driver.
 //!
 //! Targets the QCA988X / QCA6174 / QCA6164 / QCA99X0 / QCA9377 /

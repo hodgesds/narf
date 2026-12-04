@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen3 `set_hw_timestamp` (mvm/mac80211.c `iwl_mvm_set_hw_timestamp` on
 //! AX210, mld/mac80211.c `iwl_mld_set_hw_timestamp` on Bz/Sc; time_sync.rs):
 //! WNM_80211V_TIMING_MEASUREMENT_CONFIG_CMD as ordered control work, its

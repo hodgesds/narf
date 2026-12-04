@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MU-MIMO air sniffer: mac80211 follow/group rules and the firmware table.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};

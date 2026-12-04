@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // flock(2) locks belong to the open file description and conflict per inode.
 //
 // fish's history save: one thread opens ~/.local/share/fish (a directory),

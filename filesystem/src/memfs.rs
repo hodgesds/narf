@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `MemFs` — an in-memory read/write filesystem with hierarchy.
 //!
 //! Stage-4 surface for exercising the mutable [`DirOps`] paths

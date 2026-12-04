@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 SMU11 thermal and SMU-to-driver interrupts, as Linux
 //! `smu_v11_0_register_irq_handler` / `smu_v11_0_irq_process`:
 //!

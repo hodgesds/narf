@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Discrete RDNA2 SMC preparation and a cold-start SMU11 version handshake. Linux
 //! `smu_v11_0.c`, `sienna_cichlid_ppt.c`, `smu_v11_0_7_ppsmc.h` and
 //! `mp_11_0_offset.h`: MP1 index 0, message=66, argument=82, response=90.

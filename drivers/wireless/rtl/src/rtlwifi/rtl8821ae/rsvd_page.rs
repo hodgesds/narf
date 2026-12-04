@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The 256-byte pages of `rtl8821ae/fw.c::reserved_page_packet_8821`
 //! (beacon, PS-Poll, Null, QoS-Null, BT-QoS-Null; WoWLAN ARP response,
 //! remote-wake-control info, GTK extension memory), generated verbatim from

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) 2020, Advanced Micro Devices, Inc.
+// Linux sources for portions of this file:
+// - drivers/spi/spi-amd.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! AMD FCH SPI controller — V1 (AMDI0061), V2 (AMDI0062), HID2 (AMDI0063).
 //!
 //! # Register map source

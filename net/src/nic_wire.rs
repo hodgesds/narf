@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared native/module adapter for single-queue RTL8125 controls.
 use crate::{iface, nic, nic_protocol as p};
 use alloc::{string::ToString, vec, vec::Vec};

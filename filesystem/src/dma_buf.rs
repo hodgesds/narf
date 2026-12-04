@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Generic dma-buf core: the reservation object and Linux `dma_buf_ioctl`.
 //!
 //! Linux keeps this in `drivers/dma-buf/` rather than in any exporter: every

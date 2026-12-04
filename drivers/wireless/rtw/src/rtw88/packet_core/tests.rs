@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 use super::*;
 use alloc::{collections::VecDeque, sync::Arc, vec};
 use core::sync::atomic::{AtomicBool, Ordering};

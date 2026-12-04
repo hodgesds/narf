@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The `netdev` generic-netlink family — Linux `net/core/netdev-genl.c`
 //! (`Documentation/netlink/specs/netdev.yaml`).
 //!

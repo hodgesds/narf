@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cleanroom SHA-256 (FIPS 180-4). Lifted verbatim from `crypto/src/sha256.rs`
 //! so this crate stays dependency-free and host-testable on its own.
 //! Reference: <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf>

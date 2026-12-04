@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `bus/dma` smokes: Devicetree → `DmaDevice` for synthetic PCI topologies.
 //! QEMU `virt` is coherent, so every non-coherent case is a synthetic blob.
 extern crate alloc;

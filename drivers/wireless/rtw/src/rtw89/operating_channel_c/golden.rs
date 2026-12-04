@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright(c) 2019-2022 Realtek Corporation
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c (GPL-2.0-only OR BSD-3-Clause)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 // Generated from Linux 7.3-rc4 rtw8852c_rfk.c TSSI group switch tables.
 // Source SHA256 eccbb6b07738927c3d6b95d9d9bdf4d2e74b8733e8003023eb4ae9b4dcb2ec0d
 #[rustfmt::skip]

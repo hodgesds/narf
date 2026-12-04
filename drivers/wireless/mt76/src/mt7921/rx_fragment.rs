@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright 2002-2005, Instant802 Networks, Inc.
+// Copyright 2005-2006, Devicescape Software, Inc.
+// Copyright 2006-2007 Jiri Benc <jbenc@suse.cz>
+// Copyright 2007-2010 Johannes Berg <johannes@sipsolutions.net>
+// Copyright 2013-2014 Intel Mobile Communications GmbH
+// Copyright(c) 2015 - 2017 Intel Deutschland GmbH
+// Copyright (C) 2018-2026 Intel Corporation
+// Linux sources for portions of this file:
+// - net/mac80211/rx.c (GPL-2.0-only)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Bounded native station RX defragmentation.
 //!
 //! Adapted from Linux mac80211 `ieee80211_rx_h_defragment`,

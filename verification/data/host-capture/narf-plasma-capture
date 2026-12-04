@@ -1,4 +1,8 @@
 #!/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+# Linux kernel credits: see LICENSES.md.
+
 # Capture independent streams so a stuck bus query cannot hide process state.
 umask 077
 case " $(cat /proc/cmdline) " in

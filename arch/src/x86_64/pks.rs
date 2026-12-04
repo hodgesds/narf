@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Protection Keys for Supervisor — x86_64 backend for `arch/` spec's
 //! `DomainPrimitive` trait.
 //!

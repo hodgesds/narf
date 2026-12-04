@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Model tests for the DRM/amdgpu synchronisation ABI against Linux:
 //! timeline syncobjs (`drm_syncobj.c`, `dma-fence-chain.c`), syncobj and
 //! sync_file fds, `SYNCOBJ_EVENTFD`, the CS timeline chunks, dependencies,

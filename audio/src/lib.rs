@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-audio — PCM audio subsystem.
 //!
 //! VirtIO and native HDA playback, HDA/ACP 6.3 capture, and the

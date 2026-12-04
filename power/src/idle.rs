@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! C-state idle entry — MWAIT / HLT.
 //!
 //! Spec: `power/specification/cpu-power.md` §2. Wraps

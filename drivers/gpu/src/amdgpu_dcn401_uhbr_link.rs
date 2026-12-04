@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DP 128b/132b (UHBR) SST link start, training and stop.
 //!
 //! The PHY and an HPO link encoder come up by firmware, as Linux's

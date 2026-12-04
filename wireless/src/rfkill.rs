@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! cfg80211's per-wiphy rfkill (`net/wireless/core.c`): every physical
 //! radio is one `wlan` rfkill switch named `phyN`. A soft or hard block
 //! shuts the radio's interfaces down (`cfg80211_rfkill_block_work` ->

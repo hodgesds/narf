@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Reclaim never moves or drops a page pinned for device access
 //! (`UserPagePin`): swap-out skips it, including a pin that lands between the
 //! swap commit and its publication, and lazy-free discard keeps it, whether

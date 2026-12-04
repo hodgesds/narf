@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Wave-19 sysfs/devfs bridge end-to-end smokes.
 //!
 //! Each smoke walks the full path:

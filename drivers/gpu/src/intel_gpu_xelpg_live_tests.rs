@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Live repartitioning tests. The register model supplies only hardware
 //! ACKs (PM demand, DBUF power, CDCLK lock/crawl) and a frame counter that
 //! advances on every read; ordering is asserted from the write trace.

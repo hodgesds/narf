@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SDHCI DMA model: a register file whose COMMAND write runs the selected
 //! DMA engine against real `narf_io` buffers (identity bus addresses),
 //! walking the ADMA2 table the controller built.

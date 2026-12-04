@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The concurrent P2P GO vif's AP owner beside a live home station. Linux
 //! mt7921 runs a P2P_GO as one more AP `mt792x_vif` (`mt7921_add_interface`
 //! BSS/OMAC/BMC, `mt7921_start_ap`/`mt7921_stop_ap`) on the shared chanctx;

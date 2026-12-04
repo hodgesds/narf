@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GPIO controller trait + AMD FCH / Intel PCH GPIO drivers.
 //!
 //! Layered design:

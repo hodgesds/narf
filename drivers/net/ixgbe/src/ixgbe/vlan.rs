@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+
 //! ixgbe VLAN filtering — VFTA / VLNCTRL / RXDCTL.VME.
 //!
 //! Grounding: Intel 82599 Datasheet rev. 2.0 §8.2.3.7.11 (VFTA at

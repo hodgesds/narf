@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! What wakes a parked supervisor, on the live controller: the events a
 //! controller posts are routed exactly as the demux routes them after
 //! popping them off the event ring, and the supervisor's wait must end

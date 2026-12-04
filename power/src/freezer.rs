@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The task freezer: Linux's `freeze_processes` and `thaw_processes`
 //! (`kernel/power/process.c`), with the per-task half of
 //! `kernel/freezer.c`.

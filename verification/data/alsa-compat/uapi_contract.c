@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Compile against /usr/src/linux/include/uapi, not alsa-lib's header copies.
  * These external assertions pin the 64-bit wire contract used by the ALSA bridge. */
 /* Raw source headers retain annotations removed by headers_install. */

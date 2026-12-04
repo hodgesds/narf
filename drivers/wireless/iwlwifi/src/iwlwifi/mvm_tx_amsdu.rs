@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained TLC_MNG_UPDATE_NTFY_API_S_VER_3 per-TID aggregate limits.
 //! Linux mvm/rs-fw.c::iwl_mvm_tlc_update_notif. These firmware facts do not
 //! select a signed TX A-MSDU emitter or grant queue/key/controlled-port access.

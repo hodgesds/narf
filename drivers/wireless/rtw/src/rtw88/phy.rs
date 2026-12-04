@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Factory-selected inactive RTL8822CE PHY tables. The table byte stream lives
 //! in `narf-drivers-wireless-rtl-chip` (`phy`, generic over `RegIo`), shared by
 //! the builtin driver and the loadable `.ko`; this shim derives the factory

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel DP MST session layer — multi-stream transport over
 //! one DisplayPort link (#1017, tracker #1093 lane Q11).
 //!

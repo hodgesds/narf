@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Metadata captured from the MSI 1462:3985 RX 6750 XT, revision c0.
 //! These tests validate later startup layouts without touching the device.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as ip, amdgpu_navi22_modeset as modeset};

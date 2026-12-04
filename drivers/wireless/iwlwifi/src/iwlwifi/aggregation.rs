@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! MLD TX A-MPDU completion and host RX Block Ack reordering.
 //! TX session setup/retries are firmware-owned (Linux TX_AMPDU_SETUP_IN_HW).
 //! RX accepts immediate BA with up to 64 MPDUs and no A-MSDU inside A-MPDU.

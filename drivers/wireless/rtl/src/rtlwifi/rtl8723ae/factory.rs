@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Checked native AE logical-map and physical PA-byte observations.
 //!
 //! Linux rtlwifi/efuse.c:70..109,1099..1170 and rtl8723ae/hw.c:1004.

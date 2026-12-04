@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-crate smoke tests for `narf-aml`.
 //!
 //! Migrated from `narf-verification`'s mega-lib. Tests register

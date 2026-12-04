@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw atomic/legacy UAPI -> actual FIFO -> Gen12 native color owners.
 // Display12's fine/coarse readout is deliberately unusable in the model.
 use super::*;

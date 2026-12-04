@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Actual log descriptors, immutable firmware copies and literal LFD1.0 wire
 //! vectors from Linux b90c984d xe_guc_log.c + guc_{lic,lfd,log}_abi.h.
 

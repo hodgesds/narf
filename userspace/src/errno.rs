@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Standard Linux errno definitions.
 //!
 //! Re-exports canonical Linux errno constants from [`narf_lib::errno`],

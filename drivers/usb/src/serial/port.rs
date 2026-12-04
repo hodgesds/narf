@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Bind + transfer layer for vendor USB-to-serial adapters (#754).
 //!
 //! The four chip-family modules (`ftdi`, `cp210x`, `pl2303`,

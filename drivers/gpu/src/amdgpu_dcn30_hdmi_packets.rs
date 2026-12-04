@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0's seven managed HDMI packets, in Linux DC's programming order.
 //! HDMI InfoFrames use four header bytes followed by the checksum and body;
 //! gamut and VTEM are data packets and do not use the InfoFrame checksum.

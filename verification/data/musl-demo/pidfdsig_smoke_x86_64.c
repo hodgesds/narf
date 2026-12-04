@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // pidfd_send_signal(2) smoke. Open a pidfd for our own process,
 // install a SIGUSR1 handler, then deliver SIGUSR1 via the pidfd and
 // confirm the handler ran. Exercises the pidfd->pid resolution + the

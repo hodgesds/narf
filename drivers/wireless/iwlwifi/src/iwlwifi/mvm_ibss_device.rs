@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Gen2 (API77, AX200/AX201) NL80211_IFTYPE_ADHOC netdev mode. As on the
 //! Gen3 netdev (ibss_device.rs), IBSS is an alternative role of this single
 //! netdev, switched while down (mvm advertises ADHOC in

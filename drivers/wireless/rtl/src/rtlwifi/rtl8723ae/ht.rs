@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! AE HT20 source helpers, admitted only by a distinct NASR2 program.
 //! Linux rtlwifi/base.c::_rtl_init_hw_ht_capab and rtl8723ae/hw.c
 //! HW_VAR_SHORTGI_DENSITY/AMPDU_FACTOR/AMPDU_MIN_SPACE. DMA bounds narrow

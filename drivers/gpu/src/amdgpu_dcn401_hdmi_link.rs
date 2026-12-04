@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 TMDS HDMI link bring-up and teardown for one 8-bpc RGB
 //! stream at 8, 10 or 12 bpc, up to a 600 MHz TMDS character clock, scrambled
 //! with a 1/4-rate clock channel above 340 MHz (the sink's SCDC is the

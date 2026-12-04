@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! Dynamic interrupt moderation: Linux `igc_update_ring_itr`, the policy igc
 //! applies to every queue vector when the adapter has more than one
 //! (`igc_ring_irq_enable`), under the default `rx_itr_setting` of 3.

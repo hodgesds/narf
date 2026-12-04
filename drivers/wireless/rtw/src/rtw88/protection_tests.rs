@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Actual retained C21/C22 RTS threshold control, native TXD/CCX and kernel IP.
 //! All measurement records are private inert fixture inputs, not real assets.
 use super::ht_tests::{self as ht, Fixture, AP, OWN};

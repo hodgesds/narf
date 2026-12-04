@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Plain byte-access Fields with propagated hardware errors. The legacy
 //! OpRegion accessors retain their existing compatibility behavior.
 

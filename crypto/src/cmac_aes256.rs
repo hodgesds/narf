@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! CMAC-AES256 (NIST SP 800-38B).
 //!
 //! This is the AES-256 instantiation of the CMAC construction used by

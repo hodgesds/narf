@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! TSC frequency calibration.
 //!
 //! Reference: **Intel SDM Vol 3 §17.17 "Time-Stamp Counter"**

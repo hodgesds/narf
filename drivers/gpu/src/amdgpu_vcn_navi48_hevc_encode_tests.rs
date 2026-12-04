@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Linux kernel credits: see LICENSES.md.
+
 // SPS/PPS test bytes from IGT 2.4 tests/amdgpu/amd_vcn.c:
 // Copyright 2023 Advanced Micro Devices, Inc.
 // Copyright 2014 Advanced Micro Devices, Inc.

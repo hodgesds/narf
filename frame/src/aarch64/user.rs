@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 EL0 (user-mode) entry — the `eret` transfer into EL0.
 //!
 //! After the scheduler has swapped TTBR0_EL1 to the target task's

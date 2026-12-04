@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Source RTL8922A32-bit stop_sch_tx_v2/resume_sch_tx_v2 (mac_be.c).
 //! Unlike AX this is a direct checked register path even after FW startup.
 //! Original saved state is owned here; callers cannot supply replacement bits.

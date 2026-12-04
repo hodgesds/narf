@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Platform-profile userspace surface.
 //!
 //! Before this module, HP's `set_thermal_profile` and the IdeaPad

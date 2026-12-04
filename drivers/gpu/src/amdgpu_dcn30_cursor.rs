@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN3.0 hardware cursor of one live pipe. Linux: `dcn10_set_cursor_attribute`
 //! (`hubp2_cursor_set_attributes`, `dpp3_set_cursor_attributes`) and
 //! `dcn10_set_cursor_position` (`hubp2_cursor_set_position`,

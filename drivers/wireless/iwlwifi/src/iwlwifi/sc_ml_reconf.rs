@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Multi-Link reconfiguration for the native Sc/Bz station MLD
 //! (Linux `net/mac80211/mlme.c`): the station's ML Reconfiguration
 //! Request (`ieee80211_build_ml_reconf_req`) and the AP MLD's response

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! User-job GPU time, following MIT Linux b90c984d xe_lrc.c
 //! setup_utilization_wa/xe_lrc_timestamp and xe_guc_submit.c::check_timeout.
 //! CTX_TIMESTAMP counts only while this context executes. A restore batch

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-console — early boot serial, panic sink, MMU-enable handoff.
 //!
 //! Spec: `console/specification/spec.md` §3 + §3.1. Stage-1 scope: 16550A

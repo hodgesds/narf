@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Write-safety regressions found reviewing the writer before it is let loose
 //! on a real CachyOS root: shared tree blocks, torn superblocks, reused blocks
 //! under lock-free readers, ungated admin writers, chunk growth on a

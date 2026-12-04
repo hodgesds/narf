@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for mapped-file writeback.
 //!
 //! The cache is driven directly: a test publishes pages for an in-memory

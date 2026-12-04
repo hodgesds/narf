@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The native Navi22 display as DRM KMS state on the amdgpu card, after
 //! `amdgpu_navi48_kms` (whose CRTC/encoder/connector id scheme and DRM wire
 //! forms this reuses): one CRTC per lit pipe (the single-pipe owner lights

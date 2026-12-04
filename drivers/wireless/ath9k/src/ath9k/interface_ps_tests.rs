@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Actual SET/GET trait boundary, DMA PM notices, TSF/TIM timers, NETWORK
 //! SLEEP and native buffered DATA receipts. No hardware measurements supplied.
 use super::*;

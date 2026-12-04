@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DP MST on the native Navi48 display path: the topology manager over the
 //! port's DMUB AUX channel, and each stream's payload added and removed as
 //! amdgpu's allocate_mst_payload / deallocate_mst_payload drive DRM's

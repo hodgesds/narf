@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 use super::super::{dma_stop, packet_format::DataProfile, station_control::Admission};
 use super::*;
 const OFDM_N: [u8; 30] = [

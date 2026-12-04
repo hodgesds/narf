@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! User-mode entry — the `iretq` transfer into CPL=3.
 //!
 //! After the scheduler has `activate()`-d the target task's

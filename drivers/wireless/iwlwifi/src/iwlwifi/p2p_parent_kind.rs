@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Only the two concrete admitted physical owners can parent this control
 //! child. This is private native dispatch, never an arbitrary provider trait
 //! or a way to replace the original registered parent capability.

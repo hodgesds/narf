@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Transport-agnostic RTL8822C RF register primitives, generic over [`RegIo`],
 //! plus the self-contained calibration sequences built on them (currently the
 //! one-shot ADC/DAC DC calibration, [`dack`]).

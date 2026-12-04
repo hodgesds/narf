@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Adapters borrowing the one retained Native. No diagnostic rings or IO clone.
 use super::*;
 use crate::rtw89::{packet_core as packet, power, rx_dma, rx_packet, station_control as control};

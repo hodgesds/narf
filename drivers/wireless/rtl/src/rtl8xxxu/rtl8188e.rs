@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (c) 2014 - 2016 Jes Sorensen <Jes.Sorensen@gmail.com>
+// Copyright(c) 2007 - 2011 Realtek Corporation. All rights reserved.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtl8xxxu/8188e.c
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! RTL8188EU chip-specific init, PHY tables, RF tables, IQ/LC cal.
 //!
 //! RTL8188EU: 802.11n 1x1 USB, single spatial stream.

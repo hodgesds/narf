@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host tests for the verification contract — the kfunc calling convention
 //! and the `verify()` entry point. The abstract interpreter's own tests are in
 //! `verify_tests.rs`.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The native Navi48 card's planes as amdgpu_dm exposes them on DCN 4.0.1
 //! (amdgpu_dm_initialize_drm_device, amdgpu_dm_plane_init): one primary
 //! per CRTC and DCN401's three overlay planes (max_slave_planes), each

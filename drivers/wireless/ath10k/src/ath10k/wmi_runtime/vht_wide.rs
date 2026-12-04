@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Source-qualified 160 MHz (contiguous and 80+80) limits. Linux
 //! ath10k/core.c assigns QCA9984 two
 //! wide streams and QCA9888 one; only10.4 encodes the native NSS override.

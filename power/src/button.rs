@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI power button → `KEY_POWER` — Linux `drivers/acpi/button.c`.
 //!
 //! ```text

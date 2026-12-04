@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
+// Linux sources for portions of this file:
+// - drivers/mmc/host/sdhci.c (GPL-2.0-or-later)
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! SDHCI 1.8 V signalling switch.
 //!
 //! The voltage-switch sequence (CMD11 + host control 2 + clock stop/

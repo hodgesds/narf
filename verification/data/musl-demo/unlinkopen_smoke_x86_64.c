@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Unlinked-but-still-open file smoke. POSIX: unlink(2) removes the NAME;
 // the inode and its data survive until the last open fd is closed, and
 // reads/writes through that fd keep working.

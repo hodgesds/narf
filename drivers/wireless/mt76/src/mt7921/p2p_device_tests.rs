@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Actual registered DOWN wdev authority and native MCU/reset ownership.
 //! The model implements hardware receipts; it cannot grant a radio role.
 use super::*;

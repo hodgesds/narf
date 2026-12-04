@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Persistent boot log on the FAT boot medium.
 //!
 //! NARF has no log that survives a reboot, so a bare-metal boot without a

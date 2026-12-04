@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! The adapter's queues as its poll and transmit paths reach them.
 //!
 //! Linux gives each `igc_q_vector` its own `rx.ring` and `tx.ring`: NAPI

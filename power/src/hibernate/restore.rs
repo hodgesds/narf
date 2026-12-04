@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The boot kernel's half of a resume (S4 lane 8): Linux's
 //! `load_image_and_restore`. The image's pages come into frames the image
 //! does not use, as `get_buffer` places them, and are listed for the copy

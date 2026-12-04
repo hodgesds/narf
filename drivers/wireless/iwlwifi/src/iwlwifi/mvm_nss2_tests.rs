@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Tag5 `NSS2` program: HT MCS 8..15, ADD_STA `STA_FLG_MIMO_EN_MIMO2`
 //! (`iwl_mvm_sta_send_to_fw`) and the TLC NSS2 rate map on every valid TX
 //! chain (`rs_fw_set_supp_rates`, `rs_fw_set_active_chains`), Linux v7.2

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! i386 thread-local storage: `set_thread_area` / `get_thread_area` and the
 //! `clone(CLONE_SETTLS)` descriptor (Linux `arch/x86/kernel/tls.c`).
 //!

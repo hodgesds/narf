@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Retained source continuation under the same native packet owner.
 //! Hardware measurement runs under the old live receipt; only finite host
 //! mutation/load windows keep actual RX parked. No key/PN/SC/BA owner moves.

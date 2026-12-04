@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! TX/RX descriptor rings — Linux `atlantic/aq_ring.c` / `aq_ring.h`.
 //!
 //! The ring bookkeeping is Linux's: `sw_tail` is the next slot the

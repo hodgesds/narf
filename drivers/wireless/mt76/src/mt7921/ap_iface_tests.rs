@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Production Mt76Iface and native Session composed under actual registry
 //! grants. No test edits mode/generation, opens a port, or fakes a receipt.
 use super::super::super::boot_ap::{self, Reply, Request};

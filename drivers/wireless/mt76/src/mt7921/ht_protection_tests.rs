@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! HT Operation protection modes 1-3 (firmware-owned on CONNAC2).
 use super::vht_tests::{elements, join, prepared};
 use super::*;

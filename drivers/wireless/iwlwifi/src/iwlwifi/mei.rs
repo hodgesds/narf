@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi's side of CSME link sharing: Linux mvm's `iwl_mvm_mei_*` helpers
 //! (`mvm/mvm.h`), `mei_ops` (`mvm/ops.c`) and the `iwl_mei_*` call sites
 //! of `mvm/mac80211.c`, `mvm/fw.c`, `mvm/tx.c`, `mvm/rxmq.c` and

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DP-to-HDMI 2.1 protocol converters (PCON): HDMI FRL link training
 //! over DPCD, as i915 drives it (`intel_dp_check_frl_training`,
 //! `intel_dp_pcon_start_frl_training`, `intel_dp_pcon_set_tmds_mode`)

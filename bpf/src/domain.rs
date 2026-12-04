@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! BPF hardware-domain confinement.
 //!
 //! Runs a program's execution inside the BPF PKS domain

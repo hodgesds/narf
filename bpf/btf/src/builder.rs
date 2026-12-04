@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! A BTF blob builder, for tests only.
 //!
 //! Exists so that a negative test can say "a valid blob, but with the array's

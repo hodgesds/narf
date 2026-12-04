@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Versioned copy-mode wireless services for loadable modules.
 //!
 //! Bus knows neither firmware objects nor wireless Rust traits. A permanent

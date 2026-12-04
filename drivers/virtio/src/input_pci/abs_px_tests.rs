@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `abs_to_px` per-axis scaling smokes.
 //!
 //! A virtio-tablet reports an absolute position over a *square* device range

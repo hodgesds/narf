@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Original AE cold Box retention, not calibration authority.
 //! Requires init::Owner::history from the accompanying cold-history patch.
 use super::{init, phy::PgStore, version::Version};

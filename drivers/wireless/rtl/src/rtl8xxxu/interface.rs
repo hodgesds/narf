@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtl8xxxu/. See LICENSES.md.
+
 //! Channel1 legacy station publication over one retained native USB owner.
 //! Signed board qualification and deployment policy precede any publication.
 use super::{

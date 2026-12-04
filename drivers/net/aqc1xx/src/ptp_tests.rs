@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! PTP smokes (lane ptp): `aq_ptp.c`, the PTP ops of `hw_atl_b0.c` /
 //! `hw_atl2.c`, the PTP steps of `aq_ring.c`, `aq_ndev_hwtstamp_*` and
 //! `aq_ethtool_get_ts_info`.

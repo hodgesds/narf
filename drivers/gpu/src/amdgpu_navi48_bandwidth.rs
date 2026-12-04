@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! dcn401_prepare_bandwidth's UCLK step as the Navi48 display owner runs it
 //! before a configuration change, kept apart from `ColdBoot` so that the
 //! sequencing a fresh owner (cold boot, S3 or runtime resume) runs can be

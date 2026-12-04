@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 single-pipe scanout start and stop on a running legacy DP
 //! SST black-video stream. Linux: commit_planes_for_stream with
 //! dcn401_interdependent_update_lock/optc3_lock, dcn401_program_pipe

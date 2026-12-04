@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Replay admitted clock constraints before allowing runtime clock relaxation.
 use super::*;
 impl<I: Io> Engine<I> {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `SO_TIMESTAMPING`: the protocol-independent half every socket family
 //! shares — the socket's flags, the send-time request a frame carries, the
 //! reports that reach the socket's error queue, the receive-time control

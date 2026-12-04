@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Explicit-band native HE/EHT20..320 station admission. Active/RNR6GHz
 //! scanning remains separate; no numeric legacy-channel fallback exists.
 use super::{

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192EE firmware-to-host (C2H) packets and the RA-report handler.
 //!
 //! An RX status with `rpt_sel == 0` is a normal frame; any other value is

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! FullMAC Wake-on-WLAN and GTK rekey offload (Linux 7.3-rc4
 //! brcmfmac/{feature,cfg80211}.c, `fwil_types.h`).
 //!

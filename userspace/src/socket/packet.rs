@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AF_PACKET socket operations: the `packet_ops` / `packet_ops_spkt`
 //! proto_ops of Linux `net/packet/af_packet.c`, on top of the kernel state
 //! and delivery in `narf_net::raw_sock`.

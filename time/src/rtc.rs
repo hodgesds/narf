@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Real-Time Clock backstops — clean-room.
 //!
 //! Three register-layout codecs covering the RTC variants every

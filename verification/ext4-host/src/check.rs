@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The Linux side's verdict on an image: e2fsck, debugfs, dumpe2fs.
 
 use std::path::Path;

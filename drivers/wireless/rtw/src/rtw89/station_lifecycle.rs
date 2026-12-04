@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! One retained native startup owner, shared by Device control and packet work.
 //! Firmware/radio setup mutably borrows `Owner::io`; it never exports Native.
 use super::{

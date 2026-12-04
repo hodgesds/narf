@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Hexagon (Q6v5) start/stop signalling shared by the WCSS and PAS
 //! remoteprocs.
 //!

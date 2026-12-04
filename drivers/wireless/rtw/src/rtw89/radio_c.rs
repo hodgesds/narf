@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained RTL8852C (MAC_0/PHY_0, non-DBCC) radio composition after the C
 //! BB/RF tables: the C part of phy.c `rtw89_phy_dm_init` and the first
 //! channel, mirroring the B `radio_full` owner.

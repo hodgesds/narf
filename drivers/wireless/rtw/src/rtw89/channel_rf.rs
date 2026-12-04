@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact B 2.4/5GHz 20MHz RF synth core (Linux rtw8852b_rfk.c
 //! rtw8852b_set_channel_rf: _ctrl_ch, _ctrl_bw, _rxbb_bw). Initial channel1 and
 //! typed noninitial primaries share this one source order. This is not the

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SquashFS 4.0 on-disk constants and bounded little-endian decoders.
 //!
 //! Primary reference: Linux `fs/squashfs/squashfs_fs.h`.  The codec is

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! 802.11w Management Frame Protection (MFP) — frame-layer wrapper.
 //!
 //! Wires the BIP-CMAC-128 primitives from `narf_crypto::bip_cmac` into

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Signed per-device qualification for the initial awake ch1/basic1Mbps
 //! RTL8822CE profile. Indices never stand in for a measured dBm envelope.
 use super::{efuse::Factory, hardware::Features, phy};

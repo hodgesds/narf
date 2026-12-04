@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API77 DEVICE conversations use the actual original publication, child
 //! controls and posted TFH/RFH bytes. The inert peer grants no host state.
 use super::*;

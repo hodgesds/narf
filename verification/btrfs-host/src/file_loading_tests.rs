@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! File-loading contracts shared with ext4: replacement keeps the old open
 //! inode alive, and independent opens observe one inode's current metadata.
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Block group items: where they live and how mount validates them.
 //!
 //! Without `COMPAT_RO_BLOCK_GROUP_TREE` every `BLOCK_GROUP_ITEM` is interleaved

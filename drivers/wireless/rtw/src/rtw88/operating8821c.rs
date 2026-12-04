@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Parked C21 operating-power preparation. TXAGC layout: rtw8821c.c;
 //! RFE power-path substitution: read_efuse; RRSR_INIT_2G: main.h/phy.c.
 //! Explicit measured indices replace no measurement with a factory dBm guess.

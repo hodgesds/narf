@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! BCM43602 Wake-on-WLAN and GTK rekey offload over the msgbuf model:
 //! Linux 7.3-rc4 `feature.c` probe, `brcmf_configure_wowl` +
 //! `brcmf_keepalive_start` before D3_INFORM, `brcmf_cfg80211_resume`

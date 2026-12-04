@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! vDSO mapping + vvar publication.
 //!
 //! The kernel builds one shared copy of the `linux-vdso.so.1` image (from

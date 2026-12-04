@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Real START metadata, current peer software CCMP and native TXS control ACK.
 use super::*;
 use narf_wireless::{ApStartSettings, ControlPort, ControlPortTxRequest};

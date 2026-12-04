@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux-parity `setsockopt` / `getsockopt` for the SOL_SOCKET, SOL_IP and
 //! SOL_IPV6 options the generic dispatcher in `socket.rs` does not own, plus
 //! the multicast group state those options drive.

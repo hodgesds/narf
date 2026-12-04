@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! MES12's 256-byte, eight-byte-aligned command ABI. MES11 uses pack(4) and
 //! cannot supply ADD/REMOVE_QUEUE layouts. Source: Linux mes_v12_api_def.h and
 //! mes_v12_0.c. This module serializes commands; it does not publish queues.

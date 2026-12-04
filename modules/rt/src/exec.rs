@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! An executor for a module's own futures.
 //!
 //! The kernel's scheduler cannot run a module's futures — a `Future` is a

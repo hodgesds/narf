@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `/dev/snd/*` bridge — one character-device node per ALSA-surface object.
 //!
 //! Exposes three node shapes for each registered sound card (card index N,

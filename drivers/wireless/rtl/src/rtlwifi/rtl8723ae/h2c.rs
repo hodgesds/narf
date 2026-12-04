@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE host-to-firmware commands and interrupt profile.
 //!
 //! - [`Mailbox::fill`] — `rtl8723ae/fw.c::rtl8723e_fill_h2c_cmd` /

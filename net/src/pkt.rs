@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Packet builders + parsers for the minimal ARP / IPv4 / ICMP
 //! stack the kernel uses to be ping-able under QEMU's user-mode
 //! network backend.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 //! QRTR over GLINK-SMEM: the remote Q6 is played over a RAM SMEM
 //! fixture (`narf_drivers_qcom_soc::fixtures::GlinkRemote`); no IPQ
 //! hardware. Expected frames follow `net/qrtr/smd.c` (one QRTR packet

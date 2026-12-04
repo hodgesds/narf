@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Native AP protocol observer. Expected fields and event layouts are authored
 //! from Linux7.3-rc4 headers; no production encoder constructs expected bytes.
 use super::*;

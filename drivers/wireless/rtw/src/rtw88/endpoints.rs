@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Per-generation netdev dispatch. Cookies are never reused during a boot;
 //! a copied send hook from a retired shell cannot target its replacement.
 #[cfg(feature = "module")]

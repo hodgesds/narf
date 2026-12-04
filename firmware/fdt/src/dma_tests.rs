@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `of_dma_is_coherent` inheritance and `shared-dma-pool` smokes.
 extern crate alloc;
 use crate as fdt;

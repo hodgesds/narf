@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Signal-queueing smoke: signalfd4 + rt_sigqueueinfo + rt_tgsigqueueinfo,
 // including siginfo-payload preservation (si_code + si_value/sigval).
 // Block SIGUSR1, queue it with a sigval, and read it back through a

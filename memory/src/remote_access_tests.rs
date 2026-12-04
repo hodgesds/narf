@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for [`AddressSpace::access_remote`] — Linux
 //! `access_remote_vm` / `get_user_pages_remote` semantics over NARF's region
 //! tables. Every fixture is an inactive address space, exactly the situation

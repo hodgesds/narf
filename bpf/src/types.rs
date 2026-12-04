@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `BpfType` — argument semantics carried by the Rust type system.
 //!
 //! This module is the reason NARF's kfunc surface is ~400 lines where Linux's

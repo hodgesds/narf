@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // Real userspace coverage of kernel-global credentials and procfs user maps.
 // Reference: /usr/src/linux/{kernel/user_namespace.c,kernel/sys.c,fs/proc/base.c}.
 // Run with: cargo narf smoke musl-demo --features=container --group=userns

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The SMU firmware mailbox that amd_pmc and amd_pmf share.
 //!
 //! AMD client SoCs expose PMFW mailboxes in one 4 KiB MMIO window whose

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! GSP-RM display control calls — the `NV0073_CTRL_CMD_*` layer.
 //!
 //! On a GSP card the display output path (which connectors exist, are

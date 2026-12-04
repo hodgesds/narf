@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! AR9285/AR9287/AR9280 and AR5418 PCIe power-save workarounds. Linux ath9k pci.c::ath_pci_aspm_init,
 //! ar9002_hw.c::ar9002_hw_configpcipowersave and ar9002_initvals.h.
 use super::identity::{BringUpError, RegisterIo};

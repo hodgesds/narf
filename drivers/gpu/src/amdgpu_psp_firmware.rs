@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! PSP 11/13/14 signed SOS containers (Linux `amdgpu_ucode.h` and
 //! `amdgpu_psp.c::psp_init_sos_microcode`). Offsets are payload-relative.
 //! Parsing checks structure only; the firmware registry and PSP authenticate

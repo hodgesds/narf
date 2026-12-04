@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-firmware — kernel firmware blob registry.
 //!
 //! Spec: `firmware/specification/spec.md` (Stage-6 v0.1).

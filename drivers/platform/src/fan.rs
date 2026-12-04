@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cooling-device drivers — ACPI Fan + PWM Fan.
 //!
 //! Spec: ACPI 6.5 §11.3 (Fan Device, _HID `PNP0C0B`).

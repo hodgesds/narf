@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Goodix Touchscreen driver.
 //!
 //! Provides support for the Goodix I2C touchscreens often found in

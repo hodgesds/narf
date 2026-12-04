@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Page Attribute Table (PAT) — per-page memory-type selection.
 //!
 //! Reference: **Intel SDM Vol 3 §12.12** ("Page Attribute Table").

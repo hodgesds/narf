@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Scheduled scan in the module build: the `WIFI` host's `ext::SCHED_SCAN`
 //! records (`narf_wireless::module_wire`) for the built-in owners'
 //! firmware sequence.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Interval notifiers over user address ranges: the subset of Linux
 //! `mm/mmu_notifier.c` (`mmu_interval_notifier_insert`/`_remove`,
 //! `mmu_interval_read_begin`/`_read_retry`/`_check_retry`/`_set_seq`) that a

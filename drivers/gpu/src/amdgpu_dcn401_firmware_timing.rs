@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Borrow the serialized firmware transport for a timing operation. The
 //! register owner and its parked displays return even when a future is dropped.
 use super::*;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Composed station WoWLAN conversation (Linux `wow.c`
 //! `ath10k_wow_op_suspend` -> `ath10k_wow_op_resume`) over the retained
 //! Device, holder task, native HTC/WMI/CE and a WPA2 association. The model

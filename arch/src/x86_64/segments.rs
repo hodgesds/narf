@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! x86 user segment state for IA-32 emulation: Linux's 64-bit GDT layout
 //! and the per-CPU GDT registry the TLS slots are written through.
 //!

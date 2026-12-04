@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! Park an old generation before fresh-ROM recovery. After every CE halted
 //! and bus mastering reads back clear, an ordered flush read (no Relaxed
 //! Ordering) lets the retired owner free its allocations on Drop; any failed

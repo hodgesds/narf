@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! POSIX IPC: shm_open / sem_open / mq_open + helpers.
 //!
 //! POSIX shared memory is a thin libc wrapper: shm_open(name) opens

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 board PowerPlay preparation. Linux smu_v11_0_setup_pptable and
 //! sienna_cichlid_setup_pptable select the SKU table, then overlay VBIOS board
 //! wiring. Layouts: smu_v11_0_7_pptable.h, smu11_driver_if_sienna_cichlid.h,

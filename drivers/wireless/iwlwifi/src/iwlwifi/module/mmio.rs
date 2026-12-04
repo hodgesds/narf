@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Register ownership for the module build: `mmio.rs`'s names over the KABI.
 //!
 //! Built in, every register access runs inside an invocation of the bound

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! exFAT 32-byte directory entries.
 //!
 //! Clean-room. exFAT directories are streams of 32-byte entries, but

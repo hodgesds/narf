@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Dedicated, per-CPU retired-instruction clocks. No programmable PMC is used.
 //!
 //! AMD uses IRPERF; Intel reserves fixed counter 0 for this boot. Both count

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ACPI Smart Battery — state model + _BIF / _BST decoders.
 //!
 //! Per ACPI 6.5 §10.2.2 every Control Method battery exposes

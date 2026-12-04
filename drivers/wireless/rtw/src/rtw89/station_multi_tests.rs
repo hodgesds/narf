@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Two independently keyed native controller/HTT-free PCI packet models,
 //! registered through the production family publisher and context callback.
 use super::*;

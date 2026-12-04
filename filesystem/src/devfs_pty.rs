@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Unix98 pseudoterminal support for `/dev/ptmx` and `/dev/pts/<N>`.
 //!
 //! Linux refs:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! nl80211 for a station whose supplicant runs in userspace (mac80211's
 //! side of wpa_supplicant without handshake offload), plus the
 //! per-`wireless_dev` connection-owner state.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! AX physical fuse interpretation and checked hardware-signature selection.
 //! References: Linux rtw89/efuse.c recognizers and fw.c MSS pool selectors.
 //! The BE (RTL8922A) fuse state enters through [`Fuses::from_be`]

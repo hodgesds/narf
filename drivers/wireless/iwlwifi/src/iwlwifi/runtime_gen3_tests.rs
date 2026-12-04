@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! API89 ALIVE/unified initialization over actual Ax210 RFH/TFH queues.
 //! The test supplies firmware execution; no physical PCI or RF is claimed.
 use super::super::gen3_fixture::Case;

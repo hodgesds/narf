@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native production GuC/ADS/CT reset conversations. Expected register names
 // and flags are independent literals from MIT Linux b90c984d xe_guc_ads.c,
 // xe_wa.c engine_was, xe_tuning.c engine_tunings and xe_hw_engine.c.

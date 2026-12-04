@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Serialized boot Copy Engine rings, shared by PCI BMI and CE7 diagnostics.
 //!
 //! Linux references: `ath10k/ce.c` ring init, send, RX post and completion

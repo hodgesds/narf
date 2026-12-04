@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Linux kernel credits: see LICENSES.md.
+
 // VCN5 AV1 packets adapted from Mesa 26.2.4 radeonsi/mm/radeon_vcn_enc_*.c:
 // Copyright 2017, 2024, 2025 Advanced Micro Devices, Inc.
 // Upstream permission notice: ../VCN-NOTICES.

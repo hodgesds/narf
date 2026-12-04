@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Monotonic time for module code.
 //!
 //! [`now_ns`] reads the kernel's monotonic clock. The sleep futures here do

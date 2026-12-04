@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Additional CYW43439 host candidates. Discovery grants no radio authority.
 //! gSPI uses the source-grounded whole-CS protocol in `gspi_port`; legacy
 //! SpiBus transfer/set_cs cannot satisfy its exclusive/shared-pad contract.

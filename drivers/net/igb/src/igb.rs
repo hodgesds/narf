@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+
 //! Intel I210 / I211 / 82576 / I350 — 1 GbE — clean-room.
 //!
 //! Spec: Intel **"Ethernet Controller I210 Datasheet"** rev 3.7

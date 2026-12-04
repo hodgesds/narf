@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - net/bluetooth/rfcomm/core.c
+// - include/net/bluetooth/rfcomm.h
+
 //! RFCOMM — Bluetooth serial-port emulation (clean-room).
 //!
 //! Spec sources (public-only):

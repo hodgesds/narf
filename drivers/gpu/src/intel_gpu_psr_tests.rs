@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Display-14 PSR1 fixtures. Every expected byte and register value is
 //! written out from the pinned definitions (drm_dp.h, intel_psr_regs.h,
 //! i915_reg.h) and the cited intel_psr.c functions, not from this module's

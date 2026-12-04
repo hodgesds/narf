@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! QSBR — quiescent-state-based reclamation.
 //!
 //! Spec: `rcu/specification/spec.md` §3.3 + §3.7. The idea is minimal:

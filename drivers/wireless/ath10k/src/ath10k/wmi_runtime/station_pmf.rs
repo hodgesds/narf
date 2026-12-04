@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! WPA2-PMF and WPA3-SAE association material. SAE runs on the host over
 //! the initial management transport through the shared `JoinPlan` state
 //! machine (wpa_supplicant `sme_sae_auth` over mac80211 `ieee80211_auth`);

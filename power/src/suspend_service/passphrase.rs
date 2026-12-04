@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The Argon2id passphrase anchor — the suspend floor
 //! (power-suspend design §9, lane P7, issue #1004).
 //!

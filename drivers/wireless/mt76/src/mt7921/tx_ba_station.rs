@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Completed originator protocol/control before native aggregate eligibility.
 use super::{station::Command, Backend, Error, Session, Stage, State};
 use alloc::{collections::VecDeque, vec::Vec};

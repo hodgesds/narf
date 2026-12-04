@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2014-2019 aQuantia Corporation
+// Copyright (C) 2019-2020 Marvell International Ltd.
+// Copyright (C) 2014-2017 aQuantia Corporation.
+// Copyright (C) 2014-2017 aQuantia Corporation. All rights reserved
+// Copyright (C) 2020 Marvell International Ltd.
+// Linux sources are the Atlantic headers named below in drivers/net/ethernet/aquantia/atlantic/
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Atlantic driver-wide constants: a complete, mechanical port of every
 //! `#define` and constant `enum` in Linux 7.4-rc5 `atlantic/` `aq_common.h`,
 //! `aq_cfg.h`, `aq_hw.h`, `aq_nic.h`, `aq_ring.h`, `aq_filters.h`,

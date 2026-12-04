@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Loadable-module registration path for the Realtek rtw88/rtw89 family.
 //!
 //! Registration-only: the probe thunk returns `-ENOSYS` because the Wi-Fi

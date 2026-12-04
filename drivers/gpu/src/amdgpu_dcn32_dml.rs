@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DCN 3.2 display mode library (DML32) — Navi31/32/33 single-plane validate.
 //!
 //! The classic DML (`using_dml2=false` in Linux's `dcn32_resource.c`): the

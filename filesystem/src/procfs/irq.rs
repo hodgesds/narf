@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/irq` — Linux `kernel/irq/proc.c`.
 //!
 //! `init_irq_proc` creates `/proc/irq/default_smp_affinity` and one

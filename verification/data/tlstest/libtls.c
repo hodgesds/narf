@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 /* Shared library exporting thread-local state via functions. Forces
  * general-dynamic TLS: the DSO's __thread vars are reached through
  * __tls_get_addr against a per-module TLS block ld-musl sets up at load —

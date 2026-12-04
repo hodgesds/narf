@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `NL80211_CMD_TRIGGER_SCAN` / `NL80211_CMD_GET_SCAN` addressed by
 //! `NL80211_ATTR_WDEV` to an actual control-only P2P_DEVICE WDEV (Linux
 //! `net/wireless/nl80211.c` `nl80211_trigger_scan` → `rdev_scan` with the

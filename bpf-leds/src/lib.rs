@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `narf-bpf-leds` — the `narf_led_submit` BPF kfunc.
 //!
 //! Lets a BPF program drive an LED: set brightness, blink, turn off, or set an

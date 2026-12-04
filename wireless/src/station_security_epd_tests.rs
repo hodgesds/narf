@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! EtherType Protocol Discrimination (IEEE802.11-2020 5.1.4) framing of the
 //! retained station owner.
 use super::*;

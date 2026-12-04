@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! What ath9k needs from the kernel, in both builds.
 //!
 //! ath9k is a softMAC driver: it programs the MAC/PHY directly, does its own

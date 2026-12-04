@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! The two API77 recipient BAID control ABIs. Linux mvm/sta.c selects
 //! RX_BAID_ALLOCATION_CONFIG_CMD when BAID_ML_SUPPORT is present, even for
 //! a single-link station; that capability is not an MLO association grant.

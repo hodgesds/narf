@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel PCH GPIO / pinctrl — Stage-1 implementation.
 //!
 //! Clean-room implementation. Public, non-GPL sources only:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! rtlwifi — shared register definitions.
 //!
 //! Covers the common register block used by RTL8188EE, RTL8192CE/DE/EE/SE,

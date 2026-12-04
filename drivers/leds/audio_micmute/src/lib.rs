@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `audio-micmute` LED trigger — loadable module only.
 //!
 //! The first trigger module (tracker #2448, KABI design §1.5/§4.8).

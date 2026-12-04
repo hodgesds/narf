@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+
 // Qualcomm Copyright (c) 2018-2021. Layouts from Linux ath11k/rx_desc.h.
 use super::dp::*;
 use super::hal::field_get;

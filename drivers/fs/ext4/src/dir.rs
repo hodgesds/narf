@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ext4 directory entries — re-exports the shared decoder from
 //! `drivers/fs/ext2/dir.rs`.
 //!

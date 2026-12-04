@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Mounting and reading a btrfs image through NARF the way a
 //! `narf.disks=root-rw` boot does.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Xe-LPG modeset orchestrator — Meteor Lake (#1016).
 //!
 //! The Meteor Lake counterpart of [`crate::intel_gpu_modeset`]:

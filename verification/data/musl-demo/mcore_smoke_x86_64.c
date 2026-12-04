@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // msync(2) + mincore(2) smoke. mmap two anonymous pages, touch the
 // first, msync the mapping, then mincore it and verify the touched
 // page reads back as resident. Success token "mcore-ok".

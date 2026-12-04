@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek PCIe card reader — dual-build (built-in or loadable `.ko`).
 //! See narf-drivers-net-e1000.
 #![no_std]

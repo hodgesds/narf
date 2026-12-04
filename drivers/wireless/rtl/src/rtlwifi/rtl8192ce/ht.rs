@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE HT station profile.
 //!
 //! - `base.c::_rtl_init_hw_ht_capab`: `SUP_WIDTH_20_40 | SGI_40 | SGI_20 |

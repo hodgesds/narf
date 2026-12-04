@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel tests for the JBD2 recovery in `journal.rs` and for the journal
 //! load at mount (`Ext2Volume::load_journal_at_mount`), each against the
 //! Linux behaviour it reproduces (`fs/jbd2/recovery.c`, `fs/jbd2/journal.c`,

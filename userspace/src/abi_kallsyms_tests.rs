@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/kallsyms` and `kernel.kptr_restrict` through the real syscall path,
 //! with real credentials.
 //!

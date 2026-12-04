@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ARM PrimeCell PL022 SPI controller driver.
 //!
 //! Provides support for the ARM PL022 Synchronous Serial Port (SSP)

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `WinProcess` — Win32 personality wrapping a NARF address space.
 //!
 //! M0 loader pipeline:

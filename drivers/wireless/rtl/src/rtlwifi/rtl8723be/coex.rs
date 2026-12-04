@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! The RTL8723BE Bluetooth-coexistence owner: `rtlpriv->btcoexist` with the
 //! `rtl_btc_ops` call sites of the Linux driver.
 //!

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! One-link MLD AP wire profile. The physical NetworkPlan is never replaced
 //! by an MLD alias: management/SAE/PTK use logical identities while original
 //! data MPDU admission/PN remains physical-link owned. Unicast DATA crypto

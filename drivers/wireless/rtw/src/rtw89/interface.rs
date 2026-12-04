@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Per-function RTL8852B shells and retained owners for control and packet
 //! progress. Synchronous stack drains never wait for another executor task.
 use super::{

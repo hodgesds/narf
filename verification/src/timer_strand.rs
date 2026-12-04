@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Timer expiry with one CPU stuck, on real CPUs under tickless idle.
 //!
 //! These run with the production clock setup the kernel-test boot leaves

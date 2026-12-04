@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Pluggable work-steal strategy seam — Wave F of the modular-cores
 //! plan (`docs/PLUGGABILITY.md`). Mirrors the `policy::Scheduler` /
 //! `donation::DonationPolicy` shape from waves earlier:

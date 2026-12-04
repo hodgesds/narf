@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Realtek RTL8139 — clean-room.
 //!
 //! Spec: Realtek **"RTL8139D Series Programming Guide"** rev 1.4

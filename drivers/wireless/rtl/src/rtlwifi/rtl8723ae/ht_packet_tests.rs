@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Original cold/firmware/PG/calibration RAM actor plus the actual generic
 //! native packet owner. Signed measurements and peer metadata are synthetic;
 //! no physical PCI activation or over-air association/ACK is claimed.

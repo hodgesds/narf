@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! DRM HDR_OUTPUT_METADATA connector property blob (drm_mode.h).
 
 /// sizeof(struct hdr_output_metadata): a u32 descriptor ID and the 26-byte

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! syncobj — DRM sync objects wrapping a dma-fence.
 //!
 //! A **syncobj** is a kernel object owned by a per-fd handle table that

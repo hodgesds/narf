@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! iwlwifi MLME — Stage 4 (auth + assoc + RSN IE + 4-way wiring).
 //!
 //! Extends the Stage 3 scan / beacon / assoc-request scaffold with:

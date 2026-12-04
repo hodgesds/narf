@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Owned VBIOS snapshots from ACPI VFCT, APU VRAM shadow or Navi22 ROM registers.
 //! Formats and source ordering follow Linux `amdgpu_bios.c` / `atombios.h`.
 //! These reads neither enable a ROM BAR nor execute ATOM command tables.

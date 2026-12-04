@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel UINTR — User Interrupts.
 //!
 //! Spec: `arch/specification/cpu-security.md` §5.

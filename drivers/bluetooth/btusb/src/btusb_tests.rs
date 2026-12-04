@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Kernel smokes for the USB Bluetooth (btusb) driver.
 //!
 //! Moved verbatim from `narf-drivers-usb`'s `tests.rs` when btusb became its

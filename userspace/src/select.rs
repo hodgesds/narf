@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux-compatible `select(2)` and `pselect6(2)`.
 //!
 //! The kernel ABI is scalable: libc's 1024-bit `fd_set` is not a kernel

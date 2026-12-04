@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Xe CPU-address-mirror VMs (shared virtual memory), behind the strict boot
 //! option `narf.intel.svm=1` (default off). MIT Linux 7.4-rc4: `xe_svm.c`,
 //! `xe_vm.c` (the `DRM_XE_VM_BIND_FLAG_CPU_ADDR_MIRROR` bind paths and

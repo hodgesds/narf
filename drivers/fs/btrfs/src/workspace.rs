@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Decompression workspaces (Linux `fs/btrfs/compression.c`
 //! `btrfs_get_workspace` / `btrfs_put_workspace`).
 //!

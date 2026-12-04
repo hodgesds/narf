@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Antigua (`hw_atl2`) utilities — Linux `hw_atl2/hw_atl2_utils.c`
 //! (all of it): the MIF boot handshake (`hw_atl2_utils_soft_reset`,
 //! `hw_atl2_mcp_boot_complete`), firmware-ops selection

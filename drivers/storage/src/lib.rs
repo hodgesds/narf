@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Non-NVMe storage driver facade.
 //!
 //! Each controller driver is its own dual-build crate (built-in rlib or

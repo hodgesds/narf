@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-drivers-video — Camera ISP refusal markers + UVC driver.
 //!
 //! The integrated ISPs below are NOT drivers yet (#811): each ISP

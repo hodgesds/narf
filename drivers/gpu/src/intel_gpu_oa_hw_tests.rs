@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // A real BMG GuCGt owner: OA reservation before scheduling, published facts,
 // a privileged LRI configuration job retired through the GuC scheduler,
 // stream programming, the 200 Hz tail service, a read, and full-reset

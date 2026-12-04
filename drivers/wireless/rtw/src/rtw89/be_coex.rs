@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Explicit RTL8922A SCC WLAN-only arbitration for closed calibration.
 //! Source rtw8922a_btc_{set_rfe,init_cfg}, BTC_MODE_WL/_action_wl_only,
 //! cfg_gnt_v2/cfg_plt_be and NORMAL-selected init/CTRL/slot/TDMA layouts.

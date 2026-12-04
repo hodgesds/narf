@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Full native coexistence continuation over the existing inert DMA model.
 //! No physical PCI, firmware download, measured RF output or over-air join
 //! is claimed. Real revocable capabilities enclose the RAM effects. C2H is

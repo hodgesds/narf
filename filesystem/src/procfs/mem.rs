@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `/proc/<pid>/mem` and `/proc/<pid>/task/<tid>/mem`.
 //!
 //! Linux ref: `fs/proc/base.c` — `proc_mem_open`, `mem_open`, `mem_rw`,

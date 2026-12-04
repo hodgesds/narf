@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! USB HID — Boot Mouse (HID 1.11 §B.2) — clean-room.
 //!
 //! Spec: "Device Class Definition for Human Interface Devices (HID)"

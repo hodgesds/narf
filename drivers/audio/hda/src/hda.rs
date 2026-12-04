@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native HDA controllers and PCM. Register definitions follow the HDA spec;
 //! sequencing and AMD quirks follow /usr/src/linux/sound/hda/{core,controllers}.
 

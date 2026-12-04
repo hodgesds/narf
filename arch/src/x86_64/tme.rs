@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux source (v7.4-rc5): arch/x86/kernel/cpu/intel.c.
+
 //! Intel TME / MKTME — Total Memory Encryption.
 //!
 //! Spec: `arch/specification/cpu-mem-encrypt-virt.md` §1.

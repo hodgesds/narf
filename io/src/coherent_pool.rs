@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Device DMA coherence and reserved coherent pools (Linux
 //! `kernel/dma/coherent.c`).
 //!

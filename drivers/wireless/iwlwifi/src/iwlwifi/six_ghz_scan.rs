@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Source-qualified UMAC14..18 PSC/RNR scan parameters. Linux
 //! mld/scan.c and mvm/scan.c keep the6GHz channel/probe namespace separate.
 use super::{

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Reversible host-DMA stop/restart of the retained native packet owner,
 //! Linux 7.3-rc4 `rtw88/pci.c` `rtw_pci_stop` / `rtw_pci_setup` +
 //! `rtw_pci_start` (via `rtw_hci_stop` / `rtw_hci_setup` / `rtw_hci_start`

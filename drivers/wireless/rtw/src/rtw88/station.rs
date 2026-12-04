@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Retained RTL8821CE/RTL8822CE channel1 host station state. The exact firmware Owner
 //! keeps its native backend; this state never owns or reconstructs hardware.
 use super::{

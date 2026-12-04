@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 use super::super::{prepare::Phase, radio::tests::channel_owner};
 use super::*;
 use narf_wireless::reg::RegFlags;

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Native HE station context, LINK_CONFIG and TLC facts. Layouts follow
 //! Linux iwlwifi fw/api/{mac,mac-cfg,rs}.h and mvm/{mac80211,link,rs-fw}.c.
 //! A negotiated profile supplies no measured-program or radio authority.

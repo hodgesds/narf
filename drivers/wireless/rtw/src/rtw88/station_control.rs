@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+
 //! Retained RTL8821CE/RTL8822CE port0 and four-box mailbox, Linux rtw88.
 //! A consumed mailbox is transport evidence, never an applied-command ACK.
 //!

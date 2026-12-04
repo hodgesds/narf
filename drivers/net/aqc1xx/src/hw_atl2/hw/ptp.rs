@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+
 //! Antigua (AQC113 family) PTP ops — Linux `hw_atl2/hw_atl2.c`:
 //! `hw_atl2_enable_ptp`, `aq_get_ptp_ts`, `hw_atl2_hw_ring_tx_ptp_get_ts`,
 //! `hw_atl2_hw_rx_extract_ts`, `hw_atl2_adj_sys_clock`,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! RTL8192EU post-table MAC stage of `rtl8xxxu_init_device`, the stage after
 //! LC/IQ calibration, two-path RF reads and the gen2 20/40 MHz channel
 //! configuration.

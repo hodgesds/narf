@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SAGV/QGV tests. Bandwidth values are worked by hand from Linux b90c984d
 //! intel_bw.c (tgl_get_bw_info with mtl_sa_info, mtl_find_qgv_points).
 use super::*;

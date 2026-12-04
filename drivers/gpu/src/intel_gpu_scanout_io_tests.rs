@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Independent native conversations using the production PollIo adapter.
 // MIT Linux b90c984d: intel_display_regs.h source offsets/bits and
 // gen8_de_irq_postinstall IER latching vs IMR delivery separation.

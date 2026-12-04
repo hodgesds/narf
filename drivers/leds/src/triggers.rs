@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! LED trigger types and the 100 ms trigger engine.
 //!
 //! A trigger is an automatic blink/ramp pattern that drives an LED

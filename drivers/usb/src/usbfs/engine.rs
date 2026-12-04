@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! The usbfs URB engine: one queue of submitted URBs per open file, the
 //! part of Linux `devio.c` (`async_newpending` / `async_completed` /
 //! `async_getcompleted`) and the HCD's per-endpoint ordering it relies on.

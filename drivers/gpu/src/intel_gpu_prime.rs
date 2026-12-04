@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Cross-device Intel PRIME: the dma-buf ops of an exported Intel GEM object
 //! (attach, pin, map) and the foreign import that consumes them.
 //!

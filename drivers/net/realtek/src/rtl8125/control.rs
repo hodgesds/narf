@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+
 //! Common hardware controls for the built-in and loadable RTL8125 driver.
 use super::*;
 use crate::phy_access::PhyAccess;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+
 //! Exact B common PMAC helpers used only by source TSSI alignment.
 use super::{regs::*, tables, Access, Calibration, Error, Interface, Profile};
 #[derive(Clone, Copy)]

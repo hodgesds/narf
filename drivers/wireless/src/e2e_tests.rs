@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! End-to-end smokes for the NARF WiFi stack — Wave 31.
 //!
 //! Walks every WiFi driver's orchestration sequence from PCI probe

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! The packet engine a station drives. `packet::Packet<P>` (AR5008/AR9002
 //! descriptor DMA) implements it by delegating to its inherent methods, so
 //! every AR9002 behaviour and register stream is unchanged; the AR9003 EDMA

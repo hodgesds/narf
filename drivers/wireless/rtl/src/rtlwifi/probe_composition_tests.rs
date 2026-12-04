@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Public scan -> native management descriptor -> independently observed
 //! Probe Request -> real raw RX -> ordinary station scan cache.
 use super::*;

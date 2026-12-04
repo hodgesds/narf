@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8851B chip dispatch of the post-table radio owner (`radio_51`), the
 //! RTL8852C composition (`radio.rs` `prepare_radio_c`) over the RTL8851B
 //! signed record family (`N51B` v1 calibration, `N51B` v2 base, `N51C`

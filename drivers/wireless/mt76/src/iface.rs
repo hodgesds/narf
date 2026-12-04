@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Retained MT76 station interface and bounded network service.
 //! Registration requires real NIC/EFUSE/MAC initialization. Packet progress
 //! uses the same bounded step from both the executor and synchronous waiters.

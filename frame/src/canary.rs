@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Stack canaries — per-task entropy at `gs:0x28` (x86_64) or
 //! `tpidr_el0` offset on aarch64.
 //!

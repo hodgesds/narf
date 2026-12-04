@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 // Copyright(c) 2012 Realtek Corporation.
 //! Literal BE thermal tables from Linux7.3-rc4 rtl8723be/dm.c.
 //! C SHA256 01dfabc7f1e37f898c366487bf73d35af1023dcb45904e8abbed0ef5e56b1c9b.

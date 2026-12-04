@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Logical publication leases for replacement of a retained native owner.
 //! Leases hold no lock through a stack callback. A closed generation must
 //! drain them before its frontend can admit a replacement hardware owner.

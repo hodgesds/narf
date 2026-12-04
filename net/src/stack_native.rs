@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Fixed capability operations for native AP emission. Capture may call the
 //! ordinary control plane; current() never calls a virtual interface/provider.
 use super::*;

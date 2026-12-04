@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! RTL8922A packed RF logical-map calibration fields, no hardware authority.
 //! rtw8922a.h::rtw8922a_efuse/rtw8922a_tssi_offset and rtw8922a.c
 //! ::rtw8922a_efuse_parsing_tssi/::rtw8922a_efuse_parsing_gain_offset.

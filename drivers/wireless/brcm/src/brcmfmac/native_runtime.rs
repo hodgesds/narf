@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+
 //! Native retained PCIe/TCM/DMA backend and signed board-policy dispatch.
 //! Exact host/chip-qualified manifests or trusted platform registrations select
 //! verified calibration assets; no board profile is guessed from a PCI DID.

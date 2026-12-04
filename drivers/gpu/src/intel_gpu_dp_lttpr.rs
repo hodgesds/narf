@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Per-hop 8b/10b link training through LTTPRs in non-transparent mode
 //! (Linux 7.4 `intel_dp_link_training.c`: `intel_dp_link_train_all_phys`,
 //! `intel_dp_link_train_phy`), for the display-14+ external DP route under

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! XDP attach and native-XDP devices — Linux `net/core/dev.c`
 //! (`dev_xdp_attach`, `dev_xdp_install`, `dev_xdp_uninstall`,
 //! `dev_change_xdp_fd`, the `bpf_xdp_link` ops, `generic_xdp_install`),

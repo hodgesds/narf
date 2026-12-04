@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native Xe PXP UAPI on MTL without an enabled PXP. MIT Linux b90c984d:
 // xe_query.c::query_pxp_status, xe_exec_queue.c::{exec_queue_user_ext_set_
 // property,exec_queue_set_pxp_type}, xe_bo.c::{gem_create_user_extensions,

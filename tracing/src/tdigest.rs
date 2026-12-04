@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! t-Digest — bounded-memory streaming quantile sketch.
 //!
 //! Implements the t-Digest algorithm of Dunning & Ertl, "Computing

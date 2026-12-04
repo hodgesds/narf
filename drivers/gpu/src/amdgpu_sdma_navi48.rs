@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi48 SDMA0 cold-start and translated VRAM write/copy/fence proof.
 //! Register/packet sources: Linux sdma_v7_0.c, gc_12_0_0_{offset,sh_mask}.h,
 //! sdma_v6_0_0_pkt_open.h. Retained kernel fence/TRAP interrupt proof, then

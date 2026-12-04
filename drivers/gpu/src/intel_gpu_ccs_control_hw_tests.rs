@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Native production Control -> GuCGt full-stop -> rebuilt owner conversations.
 use super::*;
 use crate::intel_gpu_ccs_control::Control;

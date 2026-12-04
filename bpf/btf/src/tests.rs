@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Host tests for the BTF parser.
 //!
 //! The parser is the attacker-facing surface of `BPF_BTF_LOAD`, so the tests

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! PCIe SerDes power-save for the AR9003 family: `hw.c`'s
 //! `ah->config.pll_pwrsave` resolution, `ar9003_hw.c`'s
 //! `ar9003_hw_init_mode_regs` SerDes selection on it, and

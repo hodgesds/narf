@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! ELF64 symbol-table decoding.
 //!
 //! Linux ref: `linux/include/uapi/linux/elf.h` (`Elf64_Sym`) and

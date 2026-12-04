@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AOSS QMP smokes. The fake AOSS acks every handshake step and
 //! consumes every message on kick, mirroring the AOSS side of
 //! `qcom_aoss.c` (link/channel ack words, length-word clear on

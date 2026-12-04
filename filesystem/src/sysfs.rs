@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! `SysFs` — Linux-shaped `/sys` kobject hierarchy.
 //!
 //! Implements the kobject tree that gives userspace a structured view of

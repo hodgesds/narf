@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+
 //! Samsung laptop platform driver.
 //!
 //! Covers Samsung Notebook 9 and Galaxy Book families via the SABI

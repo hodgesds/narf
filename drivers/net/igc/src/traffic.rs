@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/ethernet/intel/igc/. See LICENSES.md.
+
 //! I225/I226 Qbv/Qav/launch-time programming, Linux igc_tsn.c.
 use super::{hardware::Registers, igc::IgcError};
 use narf_net::nic::{FlowRule, TrafficSchedule};

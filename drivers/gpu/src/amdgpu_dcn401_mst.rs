@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Native DCN401 MST link sharing (8b/10b and 128b/132b), and 8b/10b MST
 //! stream allocation, as Linux's allocate_mst_payload programs the source:
 //! dcn10_link_encoder_update_mst_stream_allocation_table (the link's VC

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! The operating channel width of an associated station as it follows its
 //! AP: the width an announced channel switch names (mac80211 spectmgmt.c
 //! `ieee80211_parse_ch_switch_ie`), the width the AP's operation elements

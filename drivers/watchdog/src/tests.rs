@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Smokes for the watchdog class + iTCO driver.
 //!
 //! The fixture is a panel-side TCO model: [`FakeTco`] implements

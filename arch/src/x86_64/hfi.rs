@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Intel Hardware Feedback Interface (HFI) / Thread Director.
 //!
 //! Spec: `arch/specification/smp-topology.md` §3. Per SDM Vol 4

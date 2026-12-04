@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! V4L2 `VIDIOC_*` ioctl surface and MMAP streaming buffers for
 //! `/dev/video<N>`.
 //!

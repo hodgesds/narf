@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Shared PHY/MDIO abstraction for NARF NIC drivers (issue #790).
 //!
 //! Every wired driver used to hand-roll PHY access: Realtek went

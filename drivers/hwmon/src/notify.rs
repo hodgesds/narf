@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux `hwmon_notify_event` (`drivers/hwmon/hwmon.c`): a driver reports
 //! that an attribute of one of its channels changed (an alarm fired, a limit
 //! was crossed). The core names the attribute from Linux's per-type

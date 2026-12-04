@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! aarch64 VMSAv8-64 page-table types and helpers.
 //!
 //! Spec: `memory/specification/spec.md`. aarch64 uses 64-bit descriptors

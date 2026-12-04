@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `struct rtnl_link_ops` (Linux `rtnl_link_register`): the link kinds
 //! `RTM_NEWLINK` can create (`IFLA_LINKINFO` → `IFLA_INFO_KIND`), change
 //! (`IFLA_INFO_DATA` → `changelink`) and `RTM_DELLINK` can delete, and the

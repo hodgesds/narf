@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! AML OpRegion + Field accessors.
 //!
 //! Provides storage and read-only access for `OpRegion` and `Field`

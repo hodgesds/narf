@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2020 Marvell International Ltd.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/aquantia/atlantic/macsec/macsec_struct.h
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! The MSS table records and counters — a mechanical port of Linux
 //! 7.4-rc5 `atlantic/macsec/macsec_struct.h` (every structure, member
 //! for member, with its Linux comment). Each member is a `u32` as in

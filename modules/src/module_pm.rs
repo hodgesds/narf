@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System sleep and shutdown for module-owned devices.
 //!
 //! A built-in driver takes part in system PM by registering an

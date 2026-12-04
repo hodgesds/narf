@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Source-cited native production lifecycle, not extracted Linux execution.
 // MIT Linux b90c984d xe_gt.c host-L2, xe_device.c GLOBAL_INVAL,
 // xe_guc_pc.c bootstrap/sanitize/unload and xe_wa_oob.rules20.01 PF.

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8192CE / RTL8188CE station-side hardware pieces of the packet owner:
 //! media status, AID, beacon control, leisure-PS RF saving, false-alarm
 //! statistics and the card-disable power-off.

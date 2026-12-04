@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+
 //! Retained AR9485/AR1111 and AR9565 legacy20 RX antenna program. The raw EEPROM
 //! capability and exact PCI board flags are immutable factory facts. Manual
 //! sharing needs the separate explicit N48D owner; baseline profiles keep it off.

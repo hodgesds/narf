@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! RTL8723AE `_rtl8712e_init_mac` power segment.
 //!
 //! Linux `rtl8723ae/hw.c::_rtl8712e_init_mac` begins `REG_RSV_CTRL = 0`,

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+
 //! Bounded CONNAC2/CONNAC3 hardware-deaggregated A-MSDU receive ownership.
 //! Source: mt7921/mac.c::mt7921_mac_fill_rx, mt7925/mac.c::mt7925_mac_fill_rx,
 //! mt76/mac80211.c::{

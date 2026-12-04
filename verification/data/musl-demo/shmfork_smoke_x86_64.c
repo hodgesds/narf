@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-FileCopyrightText: NARF contributors */
+/* Linux kernel credits: see LICENSES.md. */
+
 // shmfork_smoke — MAP_SHARED|MAP_ANONYMOUS + signal-driven fork stop-propagation.
 //
 // Regression test for the SMP `chroot_run` (stress-ng) hang. A parent stops its

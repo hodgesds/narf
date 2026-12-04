@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! `WIFI` family host extension records (version 2), kernel-free.
 //!
 //! The native host ([`crate::module_host`], built with `kernel`) and the

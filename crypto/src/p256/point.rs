@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! P-256 group operations.
 //!
 //! Curve equation: y^2 = x^3 + a*x + b  with  a = -3, b as defined in

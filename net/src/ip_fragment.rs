@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! IPv4 fragment reassembly for locally delivered datagrams.
 //!
 //! Linux ref: `net/ipv4/ip_fragment.c` (`ip_defrag`, `ip_frag_queue`,

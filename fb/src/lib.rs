@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! narf-fb — framebuffer scanout abstraction.
 //!
 //! Sits between the kernel-level display drivers (bochs-display,

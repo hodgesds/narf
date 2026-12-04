@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+
 //! Current-per-access AE factory IO and qualified native poll/access adapter.
 use super::{
     radio_policy::{PowerGrant, QualifiedProgram},

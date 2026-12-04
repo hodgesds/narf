@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+
 //! Linux fw/{regulatory,acpi,uefi}.c acquisition order and the mvm/fw.c and
 //! mld/regulatory.c command layouts, against a scripted BIOS.
 use super::super::bios_cmd::{self, capa, Context, Facts};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Minimal virtual-terminal (VT) state — enough for systemd-logind's seat0
 //! single-session activation.
 //!

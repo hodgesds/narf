@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
+// SPDX-FileCopyrightText: NARF contributors
+
+// Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Actual retained A DIG/NHM state. Early-cut gains come from BB reads.
 use super::*;
 use crate::rtw89::{dig_a::Gains, factory::Identity, mac::ChipId, nhm, phy_operating, rfk};

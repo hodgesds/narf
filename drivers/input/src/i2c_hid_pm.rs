@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! System power management for HID-over-I2C devices (issue #770).
 //!
 //! Why this is an [`AsyncSystemPm`] hook and not a `device_pm`

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 #[path = "amdgpu_vcn_navi48_av1_encode_tests.rs"]
 mod av1_encode_tests;
 #[path = "amdgpu_vcn_navi48_av1_encoded_tests.rs"]

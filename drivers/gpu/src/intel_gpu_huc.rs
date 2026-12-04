@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! HuC DMA upload and GuC authentication. Linux b90c984d: xe_huc.c,
 //! xe_uc_fw.c, xe_wopcm.c and xe_guc.c. xe_huc.c::xe_huc_init places the HuC
 //! on the primary GT through graphics 12.55 and on the media GT above it, so

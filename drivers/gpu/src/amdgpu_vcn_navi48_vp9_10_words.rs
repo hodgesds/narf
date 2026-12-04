@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // VP9 probability data: Copyright 2018 Advanced Micro Devices, Inc.
 // Original permissive notice retained in ../VCN-NOTICES.
 //! Original fixed Profile2 keyframe; Mesa VCN5 tier3/unified-DT descriptor.
 use super::{hevc10_words, vp9_words, Error};
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: NARF contributors
+// SPDX-License-Identifier: CC0-1.0
 pub(super) const STREAM: &[u8] = &[
     0x93, 0x49, 0x83, 0x42, 0x00, 0x03, 0xf8, 0x03, 0xf8, 0x00, 0x70, 0x48, 0x38, 0x30, 0x00, 0x00,
     0x01, 0x40, 0x7d, 0x8f, 0xf8, 0xec, 0xa9, 0x1d, 0x07, 0x5e, 0xd0, 0x00, 0x78, 0xb7, 0xf9, 0xb6,
@@ -10,6 +16,7 @@ pub(super) const STREAM: &[u8] = &[
     0x70, 0x2f, 0x2d, 0xd7, 0xe3, 0xff, 0x13, 0x50, 0x80, 0x16, 0xaf, 0xc9, 0x02, 0x66, 0x00, 0x0c,
     0x80, 0xef, 0x78, 0x30, 0x00,
 ];
+// SPDX-SnippetEnd
 pub(super) const DEFAULT_PROBS: &[u8] = vp9_words::DEFAULT_PROBS;
 pub(super) const TARGET_BYTES: u64 = 128 * 128 * 3;
 pub(super) const CONTEXT_BYTES: u64 =

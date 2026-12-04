@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Daniel Hodges
+// Related Linux sources (v7.4-rc5):
+// - fs/9p/vfs_super.c
+// - net/9p/protocol.c
+
 //! 9P2000 Protocol implementation for NARF.
 //!
 //! Clean-room implementation. The 9P protocol is fundamentally a

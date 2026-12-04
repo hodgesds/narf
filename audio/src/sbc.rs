@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! SBC — Sub-Band Codec for Bluetooth A2DP (clean-room implementation).
 //!
 //! The Sub-Band Codec ("SBC") is the *mandatory* low-complexity audio

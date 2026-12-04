@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NVIDIA interrupt handling — MSI routing + the PMC top-half (G4).
 //!
 //! ## Delivery decision (MSI, single vector — Nouveau's choice)

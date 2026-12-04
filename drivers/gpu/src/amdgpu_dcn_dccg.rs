@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Navi22 DCN3.0, Phoenix DCN3.1.4 and Raphael DCN3.1.5 DCCG: the per-DPP
 //! clock dividers, the OTG pixel rate dividers and the DP stream clock routing
 //! a USB4 DPIA needs. Register offsets and fields are

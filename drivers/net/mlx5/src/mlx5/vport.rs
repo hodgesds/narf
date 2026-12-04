@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! NIC vport-context decoder (Stage 12).
 //!
 //! Reference: public Mellanox PRM §15.4 ("Virtual NIC vport

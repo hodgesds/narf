@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // i915 context priority -> GuC SCHEDULING_PRIORITY through registered node
 // ioctls, the retained UserContexts and the real GuC scheduler. MIT Linux
 // b90c984d: i915_gem_context.c validate_priority/set_priority/

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Linux-compatible POSIX message-queue filesystem.
 //!
 //! Linux uses one set of mqueue inode objects for both the `mq_*` syscalls and

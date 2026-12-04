@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 // Raw registered compatibility dispatcher -> retained main-GuC media owners.
 // Linux b90c984d i915_getparam.c, i915_gem_execbuffer.c:2439-2464,2625-2690.
 use super::*;

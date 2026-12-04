@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+
 //! N-deep native HTT TX ownership, keyed by MSDU ID.
 //!
 //! Linux v7.2 keeps every outstanding frame in `htt->pending_tx` (an IDR of

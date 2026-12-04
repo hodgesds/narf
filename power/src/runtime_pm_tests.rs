@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
 //! Runtime-PM core and PCI-layer kernel tests (`power/runtime`). Time is a
 //! fake clock ([`ManualEnv`]); nothing waits on wall-clock deadlines.
 
