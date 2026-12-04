@@ -62,6 +62,7 @@ narf_driver! {
         required_caps: "DmaBuffer:Write,BusDevice:Write,NetIface:Write",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 
 /// Built-in registration: the real driver's full PCI id table + probe.
