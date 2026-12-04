@@ -57,6 +57,7 @@ narf_driver! {
         target_domain: "net",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]

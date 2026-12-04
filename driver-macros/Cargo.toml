@@ -3,7 +3,7 @@
 # A dependency-free declarative-macro crate. `narf_driver!` lets a driver
 # declare its identity + registration ONCE and compile either as a built-in
 # (linked into the kernel, registered from an initcall) or as a loadable `.ko`
-# (with `narf_module_init`, `.modinfo` and a `#[panic_handler]`).
+# (with `narf_module_init`, `narf_module_exit`, `.modinfo` and a `#[panic_handler]`).
 #
 # `[dependencies]` is intentionally EMPTY: this crate must be linkable into a
 # `.ko` whose only undefined symbols are the kernel's C-ABI exports. A decl
@@ -25,6 +25,14 @@ repository.workspace   = true
 [lib]
 name = "narf_driver_macros"
 path = "src/lib.rs"
+
+# Test-only selection for the crate's own test suite: `cargo test
+# --features module` exercises the full `narf_driver!` expansion (module
+# glue) in `src/lib.rs`. Drivers do NOT enable these on this crate; the
+# `builtin`/`module` selection lives on each driver crate.
+[features]
+builtin = []
+module = []
 
 [dependencies]
 

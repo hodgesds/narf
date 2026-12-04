@@ -21,7 +21,8 @@
 //!   and drops to D3hot, as built in), and its `aq_pci_ops.remove` with
 //!   `narf_pci_register_remove` (`aq_pci_remove` when the kernel unbinds
 //!   the function, as `pci_device_remove` does);
-//! - `narf_module_exit` is `pci_unregister_driver`: `aq_pci_remove` for
+//! - the macro-generated `narf_module_exit` (via the `exit:` hook) is
+//!   `pci_unregister_driver`: `aq_pci_remove` for
 //!   every bound function, then the executor stops, and a function whose
 //!   descriptor engines read back disabled releases its DMA.
 
@@ -163,8 +164,8 @@ fn dma_engines_idle(regs: &dyn RegIo) -> bool {
 /// `pci_unregister_driver` → `aq_pci_remove` for every bound function, then
 /// the module's tasks are dropped. A function whose engines are proven
 /// stopped releases its DMA; otherwise the kernel quarantines it.
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
+/// Called by the macro-generated `narf_module_exit` (`exit:` hook).
+pub fn exit() {
     for family in [AqFamily::Atl, AqFamily::Atl2] {
         let mut i = 0;
         while let Some(nic) = crate::pci::family_entry(family, i) {

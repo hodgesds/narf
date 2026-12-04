@@ -33,18 +33,13 @@ narf_driver! {
         required_caps: "PlatformDriver:Write",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
 fn do_register() {
     // No builtin duplicate by design (KABI design §6.8): the
     // trigger exists only as a loadable module.
-}
-
-#[cfg(feature = "module")]
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
-    module_probe::exit();
 }
 
 #[cfg(feature = "module")]

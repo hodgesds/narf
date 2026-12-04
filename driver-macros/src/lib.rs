@@ -11,8 +11,10 @@
 //!   * **module** (`feature = "module"`): the crate builds to a relocatable
 //!     `.ko` (via `cargo narf build build-module`). The macro emits the
 //!     `narf_module_init` entry point the loader calls, the `.modinfo`
-//!     key=value lines it parses, and the module's own `#[panic_handler]` —
-//!     exactly the shape of `modules/test-module/`.
+//!     key=value lines it parses, a `narf_module_exit` the loader calls on
+//!     `delete_module` (a no-op unless the driver passes `exit:`, so every
+//!     macro-generated module has an exit), and the module's own
+//!     `#[panic_handler]` — exactly the shape of `modules/test-module/`.
 //!     `target_domain` is emitted as the author's default; the load-authority
 //!     holder may replace it with a `domain=` parameter at runtime.
 //!
@@ -87,8 +89,17 @@ macro_rules! __modinfo_line {
 ///     registration code path.
 ///   * `compile_error!` guards requiring exactly one of `builtin`/`module`.
 ///   * Under `feature = "module"` only: the `.modinfo` lines, a
-///     `#[no_mangle] extern "C" fn narf_module_init() -> i32`, and a
+///     `#[no_mangle] extern "C" fn narf_module_init() -> i32`, a
+///     `#[no_mangle] extern "C" fn narf_module_exit()`, and a
 ///     `#[panic_handler]`.
+///
+/// The generated `narf_module_exit` is a no-op unless the invocation passes
+/// `exit: <path>` (a crate-root-relative path to a `fn()`), in which case it
+/// calls that function. A driver must never hand-write its own
+/// `narf_module_exit` alongside this macro: the two `#[no_mangle]`
+/// definitions would fail the link. The exit runs before the kernel's
+/// mandatory bus-teardown sweep in `sys_delete_module`; it is additive to
+/// that sweep, not a replacement for it.
 ///
 /// The `kernel_abi` modinfo line is emitted as a `0x00000000` placeholder;
 /// `cargo narf build build-module` stamps it with the running kernel's ABI hash.
@@ -106,7 +117,14 @@ macro_rules! narf_driver {
             target_domain: $domain:literal,
             $(required_caps: $required_caps:literal,)?
         },
-        register: $register:path $(=> $status:ty)? $(,)?
+        // The comma after the register clause is required: `macro_rules!`
+        // forbids an identifier (`exit`) directly after a `path`/`ty`
+        // fragment, so the `exit:` clause can only follow a `,` literal.
+        // The exit path is captured as `ident::*` (not `path`): a `path`
+        // fragment cannot be interpolated after `super::` in the exit
+        // body, but an ident repetition can.
+        register: $register:path $(=> $status:ty)?,
+        $(exit: $($exit:ident)::*,)?
     ) => {
         #[cfg(all(feature = "builtin", feature = "module"))]
         compile_error!("a NARF driver builds either `builtin` or `module`, not both");
@@ -141,6 +159,22 @@ macro_rules! narf_driver {
             #[unsafe(no_mangle)]
             pub extern "C" fn narf_module_init() -> i32 {
                 $crate::narf_driver!(@init super::register $(=> $status)?)
+            }
+
+            /// Module exit point. The loader calls this once on
+            /// `delete_module`, before the kernel's mandatory bus-teardown
+            /// sweep. By default it is a no-op; a driver with teardown
+            /// passes `exit: <path>` to the macro and the generated exit
+            /// calls it. Hand-writing a second `narf_module_exit` in the
+            /// driver crate would fail the link (duplicate `#[no_mangle]`
+            /// symbol), so the macro is the only place it is defined.
+            #[unsafe(no_mangle)]
+            pub extern "C" fn narf_module_exit() {
+                // The `exit:` hook path is crate-root-relative; `super::`
+                // here is the crate root as seen from `__narf_module_glue`.
+                // A `path` fragment cannot be interpolated after `super::`,
+                // hence the ident repetition.
+                $(super::$($exit)::*();)?
             }
 
             // A `no_std` staticlib for `*-unknown-none` carries its own panic
@@ -185,5 +219,58 @@ mod tests {
         // A fresh `const _` scope per line — two lines must not collide.
         __modinfo_line!("version" = "0.1.0");
         __modinfo_line!("license" = "GPL-2.0-or-later");
+    }
+
+    /// The full `narf_driver!` expansion under `feature = "module"`.
+    ///
+    /// Run with `cargo test -p narf-driver-macros --features module`
+    /// (also wired into `cargo narf test host-test`). Proves the macro
+    /// emits a `narf_module_exit` that runs the driver's teardown hook,
+    /// and that the generated `narf_module_init` still registers and
+    /// returns 0. Only one macro invocation lives here: each expansion
+    /// emits `#[no_mangle]` lifecycle symbols, so a second invocation
+    /// would fail the test-binary link with duplicate symbols. The
+    /// default (no `exit:` clause) no-op exit is covered instead by the
+    /// `build-module` gate in `cargo-narf`, which asserts every built
+    /// `.ko` defines `narf_module_exit` — including the macro's default
+    /// for e1000 and the wifi crates.
+    #[cfg(feature = "module")]
+    mod module_expansion {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        static EXIT_RAN: AtomicBool = AtomicBool::new(false);
+
+        fn hook_exit() {
+            EXIT_RAN.store(true, Ordering::SeqCst);
+        }
+
+        fn hook_register() {}
+
+        crate::narf_driver! {
+            name: "driver-macros-test",
+            module: {
+                version: "0.1.0",
+                license: "GPL-2.0-or-later",
+                author: "narf",
+                description: "driver-macros test driver",
+                target_domain: "net",
+            },
+            register: hook_register,
+            exit: hook_exit,
+        }
+
+        #[test]
+        fn macro_generated_init_registers_and_returns_zero() {
+            // The generated entry points are safe Rust fns with a C ABI;
+            // no `unsafe` is needed to call them.
+            let rc = __narf_module_glue::narf_module_init();
+            assert_eq!(rc, 0);
+        }
+
+        #[test]
+        fn macro_generated_exit_runs_hook() {
+            __narf_module_glue::narf_module_exit();
+            assert!(EXIT_RAN.load(Ordering::SeqCst));
+        }
     }
 }

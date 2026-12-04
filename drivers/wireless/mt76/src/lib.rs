@@ -82,6 +82,7 @@ narf_driver! {
         required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
     },
     register: do_register,
+    exit: mt7921::pci::exit,
 }
 
 #[cfg(feature = "builtin")]
@@ -96,12 +97,6 @@ fn do_register() {
 #[used]
 #[link_section = ".narf_kparams"]
 static KPARAMS: [u8; 7] = *b"debug=\n";
-
-#[cfg(feature = "module")]
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
-    mt7921::pci::exit();
-}
 
 #[cfg(feature = "module")]
 fn do_register() {

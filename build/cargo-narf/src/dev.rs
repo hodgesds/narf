@@ -5064,6 +5064,13 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     // with an opaque MissingSymbol.
     check_module_undefined_symbols(&out, root)?;
 
+    // Every `.ko` must define `narf_module_exit`: `narf_driver!` emits it
+    // by default (a no-op unless the driver passes `exit:`), so a missing
+    // symbol means the crate bypassed the macro without hand-writing an
+    // exit — and the loader would then unload the module with no driver
+    // teardown at all, only the bus-teardown sweep.
+    check_module_has_exit(&out)?;
+
     if let Some(raw) = &args.kernel_abi {
         let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
         let value = u32::from_str_radix(hex, 16)
@@ -5335,6 +5342,39 @@ fn check_module_undefined_symbols(ko: &Path, root: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Fail the build if the `.ko` does not define `narf_module_exit`. The
+/// loader only runs an exit it can resolve by name, so a module without
+/// one unloads with no driver teardown. `narf_driver!` emits the exit by
+/// default; a crate that bypasses the macro must define it by hand (as
+/// `modules/test-module` does).
+fn check_module_has_exit(ko: &Path) -> Result<()> {
+    for nm in ["nm", "llvm-nm"] {
+        match Command::new(nm)
+            .arg("-g")
+            .arg("--defined-only")
+            .arg(ko)
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let has_exit = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().nth(2))
+                    .any(|s| s == "narf_module_exit");
+                if !has_exit {
+                    bail!(
+                        "{} defines no `narf_module_exit` — the loader would unload it with no driver teardown; \
+                         use `narf_driver!` (which emits the exit by default) or define the symbol by hand",
+                        ko.display()
+                    );
+                }
+                return Ok(());
+            }
+            _ => continue,
+        }
+    }
+    bail!("could not run `nm -g --defined-only` (install binutils or llvm-tools)")
 }
 
 /// Canonical kernel rustflags per arch, mirroring `.cargo/config.toml`.
@@ -17093,6 +17133,14 @@ fn host_test_cmd() -> Result<()> {
             // plus the module-installed entropy source.
             "kernel-free narf-crypto",
             &["test", "-p", "narf-crypto", "--no-default-features"],
+        ),
+        (
+            // Its own invocation too: the `module` feature selects the
+            // `narf_driver!` module-glue expansion (including the generated
+            // `narf_module_exit`) in the macro crate's own test suite, and
+            // must not leak onto the crates in the shared invocation above.
+            "narf-driver-macros module expansion",
+            &["test", "-p", "narf-driver-macros", "--features", "module"],
         ),
         (
             "isolated login-core workspace",
