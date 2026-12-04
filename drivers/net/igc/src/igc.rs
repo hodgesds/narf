@@ -673,7 +673,20 @@ impl Igc {
         .map_err(|_| IgcError::BarMapFailed)?;
         verify_memory_only(cap, device)?;
         let hw = Hardware { mmio, cap: *cap };
-        hardware::reset(&hw, 4)?;
+        if let Err(error) = hardware::reset(&hw, 4) {
+            let _ = core::fmt::write(
+                &mut narf_console::Writer,
+                format_args!(
+                    "[igc] reset failed at {:?}: BAR0={:#x} command={:x?} power={:?} upstream={:x?}\n",
+                    device.addr,
+                    mmio.phys.raw(),
+                    narf_bus::pci::read_command(cap, device),
+                    narf_bus::pci::power_state(cap, device),
+                    narf_bus::pci::upstream_bridge_commands(device),
+                ),
+            );
+            return Err(error);
+        }
         let mac = hardware::read_mac(&hw)?;
         // PCI Revision ID is config-space offset 8, low byte.
         let pci_revision = narf_bus::pci::read_config32(cap, device, 8)
