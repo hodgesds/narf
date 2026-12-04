@@ -763,6 +763,101 @@ fn smoke_pci_bus_master_enables_upstream_bridge() -> TestResult {
 kernel_test_in!("bus", smoke_pci_bus_master_enables_upstream_bridge);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_pci_memory_probe_behind_parked_bridge() -> TestResult {
+    use crate::pci::{self, cmd};
+    use crate::{bootstrap_registry_authority, claim_device_cap, devices, BusKind};
+
+    // The QEMU fixture attaches its unclaimed EDU device to a dedicated root port.
+    let inventory = devices();
+    let Some(dev) = inventory
+        .iter()
+        .find(|d| (d.id.vendor, d.id.device) == (0x1234, 0x11e8))
+    else {
+        return TestResult::Skip("QEMU EDU fixture unavailable");
+    };
+    let BusKind::Pcie { addr, .. } = dev.kind else {
+        return TestResult::Fail("EDU is not a PCI function");
+    };
+    let Some(bridge) = pci::upstream_bridge(dev) else {
+        return TestResult::Fail("EDU lacks its upstream root port");
+    };
+    if pci::bridge_bus_range(&bridge) != Some((addr.bus, addr.bus))
+        || inventory.iter().any(|d| {
+            matches!(d.kind, BusKind::Pcie { addr: a, .. }
+            if a != addr && a.segment == addr.segment && a.bus == addr.bus)
+        })
+    {
+        return TestResult::Skip("EDU does not have a dedicated port");
+    }
+    let authority = bootstrap_registry_authority();
+    let (Ok((_, cap)), Ok((_, parent))) = (
+        claim_device_cap(&authority, dev.addr),
+        claim_device_cap(&authority, bridge.addr),
+    ) else {
+        return TestResult::Fail("could not claim PCI fixture");
+    };
+    let (Ok(saved), Ok(original)) = (
+        pci::save_config(&cap, dev),
+        pci::read_command(&parent, &bridge),
+    ) else {
+        return TestResult::Fail("could not snapshot PCI fixture");
+    };
+    let forwarding = cmd::MEM_SPACE | cmd::BUS_MASTER;
+    // SAFETY: EDU has no driver or outstanding operations, and this test
+    // exclusively owns its single-function bus for the duration.
+    let Ok(mmio) = (unsafe { crate::map_bar_control(dev, 0) }) else {
+        return TestResult::Fail("could not map EDU registers");
+    };
+    let run = || -> Result<(), &'static str> {
+        for restore in [false, true] {
+            pci::clear_command(&cap, dev, forwarding | cmd::IO_SPACE)
+                .map_err(|_| "could not park endpoint")?;
+            pci::clear_command(&parent, &bridge, forwarding)
+                .map_err(|_| "could not park bridge")?;
+            if pci::read_command(&parent, &bridge).map_err(|_| "bridge read failed")? & forwarding
+                != 0
+            {
+                return Err("bridge failed to park");
+            }
+            if restore {
+                let mut mmio_only = saved;
+                mmio_only.command = (saved.command & !cmd::BUS_MASTER) | cmd::MEM_SPACE;
+                pci::restore_config(&cap, dev, &mmio_only).map_err(|_| "MMIO restore failed")?;
+            } else {
+                pci::set_command(&cap, dev, cmd::MEM_SPACE).map_err(|_| "MMIO probe failed")?;
+            }
+            if pci::read_command(&cap, dev).map_err(|_| "endpoint read failed")? & forwarding
+                != cmd::MEM_SPACE
+            {
+                return Err("MMIO-only endpoint command incorrect");
+            }
+            if pci::read_command(&parent, &bridge).map_err(|_| "bridge read failed")?
+                & cmd::MEM_SPACE
+                == 0
+            {
+                return Err("bridge still blocks BAR reads");
+            }
+            // SAFETY: BAR0 offset 0 is the EDU device's read-only identification register.
+            if unsafe { mmio.read32(0) } & 0xff != 0xed {
+                return Err("BAR read did not reach EDU with endpoint DMA parked");
+            }
+        }
+        Ok(())
+    };
+    let result = run();
+    if pci::clear_command(&cap, dev, forwarding | cmd::IO_SPACE).is_err()
+        || pci::restore_config(&cap, dev, &saved).is_err()
+        || pci::clear_command(&parent, &bridge, forwarding & !original).is_err()
+        || pci::set_command(&parent, &bridge, forwarding & original).is_err()
+    {
+        return TestResult::Fail("could not restore PCI fixture");
+    }
+    result.map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("bus", smoke_pci_memory_probe_behind_parked_bridge);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_pci_match_specificity() -> TestResult {
     // Specificity rules: VendorDevice > Class > Vendor.
     use crate::MatchKind;

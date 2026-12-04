@@ -184,6 +184,11 @@ for a function without PM). A missing function or failed state/readback returns
 `PciError::NotReady`. It never enables mastering or memory decode, and is not
 a completion fence for previously published DMA.
 
+`pci::set_command` enables upstream bridge forwarding before granting
+endpoint memory decode or bus mastering. A memory-only probe can read BAR
+registers while the endpoint's bus mastering stays parked. Restoring a
+saved Command follows the same ordering after restoring the BARs.
+
 `module_pci_prepare_probe(owner, token)` exposes that initial preparation to
 the caller's fresh module context; existing BAR/DMA/MSI-X/poller/interface
 resources return `-EBUSY`. The module serializes initial setup. Waiting for

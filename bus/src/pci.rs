@@ -165,14 +165,21 @@ pub fn set_command(
     // SAFETY: same window.
     let old = unsafe { cfg_read16(cfg, COMMAND_OFFSET) };
     let new = old | bits;
+    enable_bridges_for_command(device, bits);
     // SAFETY: same window; caller owns the device exclusively.
     unsafe {
         cfg_write16(cfg, COMMAND_OFFSET, new);
     }
-    if bits & cmd::BUS_MASTER != 0 {
+    Ok(new)
+}
+
+// Linux pci_enable_device_flags enables the parent even for
+// pci_enable_device_mem. Drivers must be able to read BARs while BME is
+// still clear on the endpoint and its DMA rings are not yet owned.
+fn enable_bridges_for_command(device: &BusDevice, command: u16) {
+    if command != u16::MAX && command & (cmd::MEM_SPACE | cmd::BUS_MASTER) != 0 {
         enable_upstream_bridges(device);
     }
-    Ok(new)
 }
 
 /// The Command value a bridge needs to forward its secondary side's
@@ -215,7 +222,7 @@ pub fn upstream_bridge_commands(device: &BusDevice) -> alloc::vec::Vec<(crate::P
     out
 }
 
-/// Linux `pci_enable_bridge`: before a function may master the bus, every
+/// Linux `pci_enable_bridge`: before a function uses MMIO or DMA, every
 /// bridge between it and the root must decode memory and forward upstream
 /// requests. Firmware is not required to leave that enabled on ports it
 /// did not boot from. Returns how many bridges had to be changed.
@@ -706,16 +713,14 @@ pub fn restore_config(
         // INTx pin / Min_Gnt / Max_Lat are RO on real silicon —
         // skip writes to avoid spurious config aborts on devices
         // that aren't tolerant.
+    }
+    enable_bridges_for_command(device, saved.command);
+    // SAFETY: same live configuration window and exclusive endpoint.
+    unsafe {
         // Command register LAST — re-enables MEM / BUS_MASTER /
         // INTx-disable in a single atomic-ish write, matching the
         // state the driver was running in before suspend.
         cfg_write16(cfg, 0x04, saved.command);
-    }
-    // A restored function that masters the bus needs its bridges forwarding
-    // again, exactly as on the first grant: a port can come back from a low
-    // power state with Bus Master Enable clear.
-    if saved.command != u16::MAX && saved.command & cmd::BUS_MASTER != 0 {
-        enable_upstream_bridges(device);
     }
     Ok(())
 }
