@@ -55,6 +55,11 @@ narf_driver! {
         author: "narf",
         description: "Intel I225/I226 2.5GbE NIC",
         target_domain: "net",
+        // The module build imports cap-gated KABI exports (DmaBuffer for
+        // the DMA ring/buffer calls, BusDevice for MSI-X/IRQ/poller, NetIface
+        // for interface registration/RX); without this line the relocator
+        // refuses the load with CapMissing (#2876).
+        required_caps: "DmaBuffer:Write,BusDevice:Write,NetIface:Write",
     },
     register: do_register,
     exit: module_probe::exit,
