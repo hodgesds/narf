@@ -331,13 +331,31 @@ pub(crate) fn route_lookup_raw_oif_in(
     ip: Ipv4Addr,
     oif: Option<&str>,
 ) -> Option<Route> {
-    ROUTE_TABLE
-        .lock()
-        .iter()
-        .find(|r| {
-            r.net_ns_id == net_ns_id && oif.is_none_or(|name| r.iface == name) && r.dst.contains(ip)
-        })
-        .cloned()
+    lookup_raw(net_ns_id, ip, oif, None)
+}
+
+fn lookup_raw(
+    net_ns_id: u64,
+    ip: Ipv4Addr,
+    oif: Option<&str>,
+    preferred: Option<&str>,
+) -> Option<Route> {
+    let table = ROUTE_TABLE.lock();
+    let mut matches = table.iter().filter(|r| {
+        r.net_ns_id == net_ns_id && oif.is_none_or(|name| r.iface == name) && r.dst.contains(ip)
+    });
+    let best = matches.next()?;
+    if let Some(name) = preferred.filter(|name| *name != best.iface) {
+        // The FIB is sorted by longest prefix, then lowest metric. Only
+        // equally ranked routes can use the arrival device as a tiebreaker.
+        if let Some(route) = matches
+            .take_while(|r| r.dst.prefix_len == best.dst.prefix_len && r.metric == best.metric)
+            .find(|r| r.table == best.table && r.iface == name)
+        {
+            return Some(route.clone());
+        }
+    }
+    Some(best.clone())
 }
 
 /// Full lookup: returns a `RouteResult` with the egress iface, nexthop
@@ -352,11 +370,19 @@ pub fn route_lookup(dst: Ipv4Addr) -> Option<RouteResult> {
 }
 
 pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
-    let route = route_lookup_raw_in(net_ns_id, dst)?;
+    route_lookup_preferred_in(net_ns_id, dst, None)
+}
+
+pub(crate) fn route_lookup_preferred_in(
+    net_ns_id: u64,
+    dst: Ipv4Addr,
+    preferred: Option<&str>,
+) -> Option<RouteResult> {
+    let route = lookup_raw(net_ns_id, dst, None, preferred)?;
     let nexthop = route.gateway.unwrap_or(dst);
     let src = choose_src(&route, nexthop);
     Some(RouteResult {
-        iface: route.iface.clone(),
+        iface: route.iface,
         nexthop,
         src,
         gateway: route.gateway,
