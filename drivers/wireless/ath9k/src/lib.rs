@@ -46,6 +46,11 @@ narf_driver! {
         required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
     },
     register: do_register,
+    // Module exit (`rmmod`): remove the bound radio as built-in device
+    // removal does, then stop the module's executor. The macro generates
+    // `narf_module_exit` and calls this hook; the driver never hand-writes
+    // the symbol.
+    exit: ath9k::exit_module,
 }
 
 #[cfg(feature = "builtin")]
@@ -56,12 +61,4 @@ fn do_register() {
 #[cfg(feature = "module")]
 fn do_register() {
     ath9k::register_module();
-}
-
-/// Module exit (`rmmod`): remove the bound radio as built-in device removal
-/// does, then stop the module's executor.
-#[cfg(feature = "module")]
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
-    ath9k::exit_module();
 }

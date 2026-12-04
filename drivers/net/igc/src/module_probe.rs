@@ -728,8 +728,8 @@ impl super::hardware::Registers for ModuleRegisters {
 
 /// The kernel stops callbacks before exit. Failed drains leave registry-held
 /// DMA allocations quarantined even after module text/context destruction.
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
+/// Called by the macro-generated `narf_module_exit` (`exit:` hook).
+pub fn exit() {
     for state in &DEVICES {
         state.ready.store(false, Ordering::Release);
         let dev = state.dev_token.load(Ordering::Acquire);

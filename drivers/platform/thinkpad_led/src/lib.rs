@@ -52,17 +52,12 @@ narf_driver! {
         required_caps: "PlatformDriver:Write",
     },
     register: do_register,
+    exit: module_probe::exit,
 }
 
 #[cfg(feature = "builtin")]
 fn do_register() {
     builtin::register();
-}
-
-#[cfg(feature = "module")]
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
-    module_probe::exit();
 }
 
 #[cfg(feature = "module")]

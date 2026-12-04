@@ -11,8 +11,8 @@
 //!     from task-context IRQ/poller callbacks.
 //!
 //! The [`narf_driver!`] macro generates the shared `register()` entry and, for
-//! the `module` build, the `narf_module_init` entry point, `.modinfo` lines and
-//! panic handler.
+//! the `module` build, the `narf_module_init` / `narf_module_exit` entry points,
+//! `.modinfo` lines and panic handler.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]

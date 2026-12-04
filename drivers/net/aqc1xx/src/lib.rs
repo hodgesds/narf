@@ -117,6 +117,7 @@ narf_driver! {
         required_caps: "DmaBuffer:Write,BusDevice:Write,NetIface:Write",
     },
     register: do_register => i32,
+    exit: module_probe::exit,
 }
 
 /// Register every driver in the family. The facade calls this once from its

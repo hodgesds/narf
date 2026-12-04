@@ -48,6 +48,11 @@ narf_driver! {
         required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
     },
     register: do_register,
+    // Module exit (`rmmod`): Linux `ath11k_pci_remove` for the bound radio —
+    // the station closed, `wlan_mode OFF`, the HIF powered down into reset —
+    // then the executor stops. The macro generates `narf_module_exit` and
+    // calls this hook; the driver never hand-writes the symbol.
+    exit: ath11k::pci::exit,
 }
 
 #[cfg(feature = "builtin")]
@@ -67,13 +72,4 @@ static KPARAMS: [u8; 29] = *b"ssid=\npsk=\npassphrase=\nscan=\n";
 #[cfg(feature = "module")]
 fn do_register() {
     ath11k::register_module();
-}
-
-/// Module exit (`rmmod`): Linux `ath11k_pci_remove` for the bound radio —
-/// the station closed, `wlan_mode OFF`, the HIF powered down into reset —
-/// then the executor stops.
-#[cfg(feature = "module")]
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
-    ath11k::pci::exit();
 }

@@ -6,7 +6,8 @@ registration once and compile two ways from one source, selected by cargo
 feature: as a built-in (`builtin`, the default), where the crate is an rlib
 dependency of a subsystem facade and the generated `register()` is called
 from a `Stage::Subsys` initcall; or as a loadable `.ko` (`module`), where
-the macro emits the `narf_module_init` entry point, the `.modinfo` key=value
+the macro emits the `narf_module_init` entry point, a `narf_module_exit`
+(a no-op unless the driver passes `exit:`), the `.modinfo` key=value
 lines the loader parses, and the module's own `#[panic_handler]`.
 `compile_error!` guards require exactly one of the two features, so a
 misconfigured feature set fails at build time. A hidden `__modinfo_line!`
