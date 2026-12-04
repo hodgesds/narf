@@ -410,8 +410,16 @@ fn e2e_load_to_live() -> TestResult {
         return TestResult::Fail("/proc/modules missing test module line");
     }
 
-    // /sys/module/<name>/refcnt + version.
-    let kobj = crate::sysfs_module::install_module(&m);
+    // /sys/module/<name>/refcnt + version — installed by the load path
+    // itself (sys_init_module), not by a manual call here: a lookup in
+    // the sysfs tree must find the entry the load just installed.
+    let kobj = narf_filesystem::sysfs::get_root()
+        .get_child("class")
+        .and_then(|c| c.get_child("module"))
+        .and_then(|c| c.get_child("e2e_load_to_live"));
+    let Some(kobj) = kobj else {
+        return TestResult::Fail("/sys/module/e2e_load_to_live missing after load");
+    };
     if kobj.attr_show("refcnt").as_deref().map(str::trim) != Some("0") {
         return TestResult::Fail("/sys refcnt should read 0");
     }
@@ -574,11 +582,22 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
         exit_addr: smoke_exit as usize as u64,
     });
 
-    let m = match sys_init_module(&elf) {
+    let _m = match sys_init_module(&elf) {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("load failed"),
     };
-    let _kobj = crate::sysfs_module::install_module(&m);
+
+    // The load path installs /sys/module/<name>/; the unload must remove
+    // it again (this test's name is cleans_proc_and_sys for a reason).
+    let sysfs_entry = || {
+        narf_filesystem::sysfs::get_root()
+            .get_child("class")
+            .and_then(|c| c.get_child("module"))
+            .and_then(|c| c.get_child("e2e_cleanup"))
+    };
+    if sysfs_entry().is_none() {
+        return TestResult::Fail("/sys/module/e2e_cleanup missing after load");
+    }
 
     // Symbol must be visible before unload.
     let manifest = crate::manifest::Manifest::default();
@@ -598,6 +617,9 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
     }
     if crate::registry::contains("e2e_cleanup") {
         return TestResult::Fail("registry still lists module after delete");
+    }
+    if sysfs_entry().is_some() {
+        return TestResult::Fail("/sys/module/e2e_cleanup still present after delete");
     }
 
     // DESIGN.md §6: the KSYMTAB entry registered during init must have
@@ -628,6 +650,10 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
     }
     if crate::symbols::resolve("e2e_cleanup_alive", None, &manifest).is_err() {
         return TestResult::Fail("e2e_cleanup_alive not visible after re-load");
+    }
+    // The reload re-installs a fresh /sys entry (not the removed one).
+    if sysfs_entry().is_none() {
+        return TestResult::Fail("/sys/module/e2e_cleanup missing after re-load");
     }
     // Clean up.
     let _ = sys_delete_module("e2e_cleanup");

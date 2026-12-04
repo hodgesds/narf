@@ -368,7 +368,7 @@ veneer is needed. If the window ever moves further, Linux's
                 └────────┬────────┘
                          ▼
                 ┌─────────────────┐
-                │ insert_unique   │  + install /sys/module/<name>/
+                │ insert_unique   │  refuse a duplicate name
                 └────────┬────────┘
                          ▼
                 ┌─────────────────┐
@@ -377,6 +377,10 @@ veneer is needed. If the window ever moves further, Linux's
                          ▼
                 ┌─────────────────┐
                 │ invoke_init     │  state Loading → Live
+                └────────┬────────┘
+                         ▼
+                ┌─────────────────┐
+                │ install sysfs   │  /sys/module/<name>/, once Live
                 └─────────────────┘
 ```
 
