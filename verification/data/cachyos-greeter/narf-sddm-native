@@ -1,0 +1,62 @@
+#!/usr/bin/bash
+set -euo pipefail
+cmdline=" $(cat /proc/cmdline) "
+if [[ $cmdline != *' narf.disks=root-rw '* || $cmdline != *' amdgpu.phoenix_native_display=1 '* ]]; then
+    exec /usr/bin/sddm "$@"
+fi
+umask 077
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+output=/narf-diagnostics/native-gpu-$boot_id
+mkdir -p "$output"
+exec > >(tee -a "$output/startup.log") 2>&1
+notify() {
+    echo "$*"
+    { echo "$*" > /dev/console; } 2>/dev/null || true
+}
+notify 'NARF: waiting for native AMDGPU before graphical login'
+node=
+for ((attempt=0; attempt<120; attempt++)); do
+    for card in /sys/class/drm/card[0-9]*; do
+        [[ ${card##*/} =~ ^card[0-9]+$ ]] || continue
+        if grep -q '^DRIVER=amdgpu$' "$card/uevent" 2>/dev/null && [[ -c /dev/dri/${card##*/} ]]; then
+            node=/dev/dri/${card##*/}
+            break
+        fi
+    done
+    [[ -z $node ]] || break
+    sleep 1
+done
+if [[ -z $node ]]; then
+    notify 'NARF: native AMDGPU did not publish; graphical login stopped'
+    exit 1
+fi
+unset LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE
+export MESA_LOADER_DRIVER_OVERRIDE=radeonsi GALLIUM_DRIVER=radeonsi
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+# Explicit modifiers make KWin honor the primary plane's LINEAR-only
+# IN_FORMATS blob; disabling them permits implicit AMD tiled allocations.
+export KWIN_DRM_DEVICES="$node" KWIN_COMPOSE=O2ES KWIN_DRM_USE_MODIFIERS=1
+# The maintained gate requires AMD GBM, shader readback and RADV. It rejects
+# missing nodes, CPU renderers and signal exits before SDDM may start.
+if ! timeout --kill-after=5s 120s env \
+    MESA_AMD_REQUIRE_HW=1 MESA_AMD_VIDEO_PROBES=0 MESA_AMD_TRACE= \
+    MESA_AMD_RADV_ICD="$VK_DRIVER_FILES" \
+    MESA_AMD_PROBE=/usr/local/libexec/mesa_amd_probe \
+    MESA_AMD_SMOKE_WORK="$output/probe" \
+    /usr/bin/bash /usr/local/libexec/mesa-amd-smoke.sh; then
+    notify 'NARF: AMD rendering gate failed; graphical login stopped'
+    exit 1
+fi
+# This runtime file is read through a dangling-on-Linux configuration link.
+# SDDM explicitly passes the native-only renderer selection to its greeter.
+mkdir -p /run/narf-desktop
+cat > /run/narf-desktop/sddm-native.conf <<CONF
+[General]
+DisplayServer=wayland
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell,MESA_LOADER_DRIVER_OVERRIDE=radeonsi,GALLIUM_DRIVER=radeonsi,KWIN_COMPOSE=O2ES,KWIN_DRM_DEVICES=$node,KWIN_DRM_USE_MODIFIERS=1,VK_DRIVER_FILES=$VK_DRIVER_FILES
+[Wayland]
+CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1
+CONF
+sync -f "$output"
+notify "NARF: hardware rendering passed on $node; starting SDDM Wayland"
+exec /usr/bin/sddm "$@"

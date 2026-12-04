@@ -131,6 +131,8 @@ pub enum Gfx11Die {
     Navi32,
     /// GC 11.0.2: RX 7600/7600 XT, Radeon Pro W7500.
     Navi33,
+    /// GC11.0.1 integrated Phoenix/HawkPoint; backend admission stays separate.
+    Phoenix,
 }
 impl Gfx11Die {
     /// The die's discovered GC version.
@@ -139,15 +141,17 @@ impl Gfx11Die {
             Gfx11Die::Navi31 => (11, 0, 0),
             Gfx11Die::Navi32 => (11, 0, 3),
             Gfx11Die::Navi33 => (11, 0, 2),
+            Gfx11Die::Phoenix => (11, 0, 1),
         }
     }
-    /// The die for a discovered GC version, or `None` — Phoenix GC 11.0.1
-    /// is explicitly not an RDNA3 die.
+    /// The die for a discovered GC version; this selects an encoder table,
+    /// never a platform startup or client-readiness gate.
     pub const fn from_gc(major: u8, minor: u8, revision: u8) -> Option<Self> {
         match (major, minor, revision) {
             (11, 0, 0) => Some(Gfx11Die::Navi31),
             (11, 0, 3) => Some(Gfx11Die::Navi32),
             (11, 0, 2) => Some(Gfx11Die::Navi33),
+            (11, 0, 1) => Some(Gfx11Die::Phoenix),
             _ => None,
         }
     }
@@ -175,7 +179,7 @@ pub struct GfxHubRegs {
 /// Navi32's alone.
 pub const fn gfxhub_regs(die: Gfx11Die) -> GfxHubRegs {
     match die {
-        Gfx11Die::Navi31 | Gfx11Die::Navi33 => GfxHubRegs {
+        Gfx11Die::Navi31 | Gfx11Die::Navi33 | Gfx11Die::Phoenix => GfxHubRegs {
             // linux: gc_11_0_0_offset.h
             ptb_lo: 0x16f3,
             inv_req: 0x16ab,
@@ -672,6 +676,12 @@ pub fn validate(ring: Ring, vm: VmRef, ibs: &[Ib]) -> Result<(), Error> {
 /// `ring_for` refuses it — so a half-built platform (gfx only, say) still
 /// submits on what exists instead of failing the whole card.
 pub trait RingBackend: Send + Sync {
+    /// Close physical queue admission without releasing backing memory.
+    /// Platforms retain published buffers until reset or observed retirement.
+    fn withdraw(&self) {}
+    /// Failure-only snapshot of retained queues before admission closes.
+    /// Never fabricate completion or release unconfirmed backing memory.
+    fn diagnose_timeout(&self, _ring: Ring, _sequence: u32, _vmid: u8) {}
     /// GPU address of `ring`'s fence writeback slot (the `RELEASE_MEM`
     /// target), or `None` when the ring is not provisioned.
     fn fence_address(&self, ring: Ring) -> Option<u64>;
@@ -970,6 +980,13 @@ pub(crate) fn abandon(error: FsError) {
     }
 }
 
+/// Current native Phoenix readiness, including terminal/lost-device state.
+pub(crate) fn ready(card: u32) -> bool {
+    current()
+        .filter(|s| s.card == card && s.die == Gfx11Die::Phoenix && s.preamble_installed())
+        .is_some_and(|s| s.progress().is_some())
+}
+
 /// One job's inputs to [`Navi31Submitter::encode_and_emit`]: the VMID
 /// request and grant, the owning context, and the IBs.
 struct Emit<'a> {
@@ -984,6 +1001,17 @@ impl Navi31Submitter {
     /// [`register`](Self::register) does that, after the platform lane
     /// has installed the preamble and proven the rings.
     pub fn new(card: u32, config: SubmitterConfig, backend: Arc<dyn RingBackend>) -> Arc<Self> {
+        Self::new_epoch(card, config, backend, 0)
+    }
+
+    /// A fresh physical queue lifetime must use a fresh ticket epoch, so
+    /// its completions cannot retire an older owner's quarantined work.
+    pub(crate) fn new_epoch(
+        card: u32,
+        config: SubmitterConfig,
+        backend: Arc<dyn RingBackend>,
+        epoch: u64,
+    ) -> Arc<Self> {
         let mut rings = [RingState::new(), RingState::new()];
         for state in &mut rings {
             state.configure_gds(config.gc);
@@ -994,7 +1022,7 @@ impl Navi31Submitter {
             layout: config.layout,
             hub: gfxhub_regs(config.die),
             backend,
-            epoch: 0,
+            epoch,
             vmids: IrqSafeSpinLock::new(VmidManager::new(
                 config.client_vmids.0,
                 config.client_vmids.1,
@@ -1005,7 +1033,7 @@ impl Navi31Submitter {
                 crate::amdgpu_admission::Queue::new(),
                 crate::amdgpu_admission::Queue::new(),
             ],
-            jobs: IrqSafeSpinLock::new(Jobs::new(0)),
+            jobs: IrqSafeSpinLock::new(Jobs::new(epoch)),
             preamble: AtomicBool::new(false),
         })
     }
@@ -1024,12 +1052,114 @@ impl Navi31Submitter {
         submitter
     }
 
+    /// Bind a unique, still-unpublished engine to its final DRM index.
+    /// Current/registry weak or strong references make Arc::get_mut fail.
+    pub(crate) fn bind_card(this: &mut Arc<Self>, card: u32) -> Result<(), Error> {
+        let engine = Arc::get_mut(this).ok_or(Error::Busy)?;
+        if engine.rings.lock().iter().any(|r| r.seq != 0) {
+            return Err(Error::Busy);
+        }
+        engine.card = card;
+        Ok(())
+    }
+    /// Publish an already prepared and preamble-proven submitter. Native
+    /// platforms call this only after their independent execution probes.
+    pub(crate) fn publish(self: &Arc<Self>) -> Result<(), Error> {
+        if !self.preamble_installed() {
+            return Err(Error::Invalid);
+        }
+        self.sample().ok_or(Error::NoDevice)?;
+        *CURRENT.lock() = Some(Arc::downgrade(self));
+        crate::amdgpu_cs::register_submitter(self.card, self.clone());
+        Ok(())
+    }
+
     /// Stop accepting submissions for DRM card `card`.
     pub fn unregister(card: u32) {
         crate::amdgpu_cs::unregister_submitter(card);
         if let Some(submitter) = current().filter(|s| s.card == card) {
+            let _ = submitter.progress();
+            submitter.backend.withdraw();
             submitter.jobs.lock().finish(FsError::NoDevice);
         }
+    }
+
+    /// A service pass only observes real writebacks, including after lost IVs.
+    pub(crate) fn poll_clients(&self) -> bool {
+        let ready = self.progress().is_some();
+        crate::amdgpu_fence_navi22::notify_all();
+        ready
+    }
+    /// One bounded hang watcher for a published native queue lifetime.
+    /// It observes normal writebacks first; a timeout wakes clients with
+    /// errors but never supplies a physical-retirement receipt.
+    pub(crate) fn start_watchdog(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        narf_scheduler::spawn(async move {
+            let mut seen = [None; RING_IDS];
+            loop {
+                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(10).as_instant()).await;
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if engine.progress().is_none() {
+                    engine.backend.withdraw();
+                    return;
+                }
+                let now = narf_time::monotonic_ns();
+                let mut timed_out = None;
+                for (ring, seen) in seen.iter_mut().enumerate() {
+                    let oldest = engine.jobs.lock().oldest(ring).map(|j| j.0);
+                    let previous = seen.as_ref().map(|&(ticket, _)| ticket);
+                    if oldest != previous {
+                        *seen = oldest.map(|t| (t, now));
+                    }
+                    if seen.is_some_and(|(_, at)| now.saturating_sub(at) >= THROTTLE_NS) {
+                        timed_out = Some(ring);
+                        break;
+                    }
+                }
+                if let Some(ring) = timed_out {
+                    // A completion may have landed at the deadline. Observe
+                    // once more before blaming the still-pending oldest job.
+                    if engine.progress().is_none() {
+                        engine.backend.withdraw();
+                        return;
+                    }
+                    let pending = engine.jobs.lock().oldest(ring);
+                    let Some((ticket, vmid)) = pending else {
+                        continue;
+                    };
+                    if seen[ring].map(|(previous, _)| previous) != Some(ticket) {
+                        continue;
+                    }
+                    engine.backend.diagnose_timeout(
+                        if ring == 0 { Ring::Gfx } else { Ring::Compute },
+                        ticket as u32,
+                        vmid,
+                    );
+                    engine.jobs.lock().hang(ring);
+                    engine.backend.withdraw();
+                    crate::amdgpu_fence_navi22::notify_all();
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: Phoenix client ring {ring} timed out; unconfirmed memory retained"
+                    );
+                    if engine.die == Gfx11Die::Phoenix
+                        && crate::amdgpu_platform::gpu_recovery_enabled()
+                    {
+                        if let Err(error) = crate::amdgpu_platform::recover().await {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "amdgpu: phoenix recovery failed: {error:?}"
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        });
     }
 
     /// The die this submitter runs on.
@@ -1206,6 +1336,9 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         submission_ring(&submission.ibs).map(|_| ())
     }
     fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
+        if self.jobs.lock().terminal.is_some() {
+            return None;
+        }
         ring_id(ip_type, ip_instance, ring)
             .filter(|&id| {
                 let r = if id == 0 { Ring::Gfx } else { Ring::Compute };
@@ -1343,9 +1476,26 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                             let state = self.rings.lock();
                             u64::from(index) << 32 | u64::from(Self::throttle_seq(&state[id]))
                         };
-                        if !self.wait_for(oldest, deadline).await? {
+                        // Backend capacity can be exhausted even when the
+                        // throttle fence already signalled (or before the
+                        // first client job exists). Never retry that Ready
+                        // future in a tight loop inside this executor poll.
+                        if narf_time::monotonic_ns() >= deadline
+                            || !self.wait_for(oldest, deadline).await?
+                        {
+                            let ring = if id == 0 { Ring::Gfx } else { Ring::Compute };
+                            let sequence = self.rings.lock()[id].seq.wrapping_add(1).max(1);
+                            use core::fmt::Write as _;
+                            let _ = writeln!(narf_console::Writer,
+                                "amdgpu: GFX11 {ring:?} admission timed out before seq={sequence} vmid={}; no new job published", grant.vmid);
+                            self.backend.diagnose_timeout(ring, sequence, grant.vmid);
                             return Err(FsError::Busy);
                         }
+                        narf_scheduler::yield_now().await;
+                        narf_time::SleepUntil::new(
+                            narf_time::Deadline::after_ns(POLL_NS).as_instant(),
+                        )
+                        .await;
                     }
                     Err(error) => return Err(error.to_fs()),
                 }

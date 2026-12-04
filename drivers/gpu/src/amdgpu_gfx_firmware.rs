@@ -143,6 +143,14 @@ impl<'a> Image<'a> {
         }
         Self::parse_for_gc(Source::Rlc, bytes, 12, 3)
     }
+    /// The same F32 CP and RLC formats on GC11.0.1. No RDNA2 image
+    /// admission or hardware path is broadened by this parser entry point.
+    pub(crate) fn parse_gc11(source: Source, bytes: &'a [u8]) -> Result<Self, Error> {
+        if !matches!(source, Source::Pfp | Source::Me | Source::Mec | Source::Rlc) {
+            return Err(Error::Unsupported);
+        }
+        Self::parse_for_gc(source, bytes, 11, 0x10003)
+    }
     fn parse_for_gc(source: Source, bytes: &'a [u8], gc: u32, dcn: u32) -> Result<Self, Error> {
         // linux-lit: 32=sizeof(struct common_firmware_header)
         if bytes.len() < 32 || bytes.len() > MAX_CONTAINER {

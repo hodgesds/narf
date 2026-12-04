@@ -8,7 +8,7 @@
 //! Sources: Linux `gfx_v11_0_gpu_early_init` (GB_ADDR_CONFIG),
 //! `gfx_v11_0_setup_rb` / `gfx_v11_0_get_rb_active_bitmap`,
 //! `gfx_v11_0_get_cu_info` / `gfx_v11_0_get_wgp_active_bitmap_per_sh`,
-//! `gfx_v11_0_get_tcc_info` and `nbio_v7_2_get_rev_id`. Offsets are the ones
+//! `gfx_v11_0_get_tcc_info` and `nbio_v7_7_get_rev_id`. Offsets are the ones
 //! `gfx_v11_0.c` uses: `gc_11_0_0_offset.h` / `gc_11_0_0_sh_mask.h`.
 //!
 //! Differences from GFX10 (`amdgpu_gfx10_topology`), all verified against
@@ -29,11 +29,10 @@
 //!   bits[23:16]); Linux reads it once as a global mask in `setup_rb`, so
 //!   the derive uses the SE0/SH0 sample.
 //!
-//! The NBIO strap register is the 7.x default `RCC_DEV0_EPF0_STRAP0`
-//! (0x0011, `amdgpu_nbio_v7_2::strap0`'s default arm); Phoenix's NBIO
-//! version is discovery-driven and unpinned, so the bank resolve is
-//! version-ungated like the GMC owner's — a future NBIO audit can tighten
-//! both the version and the strap here.
+//! Phoenix/HawkPoint NBIO 7.7.0/7.7.1 uses
+//! `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0` at 0x0015 on BASE_IDX 2
+//! (`nbio_7_7_0_offset.h`, `nbio_v7_7_get_rev_id`). The old 7.x default
+//! 0x0011 is a different register. Unknown NBIO versions fail closed.
 //!
 //! Strix Point's NBIO is 7.11, whose strap register is
 //! `RCC_STRAP1_RCC_DEV0_EPF0_STRAP0` — 0x0015 on 7.11.0–7.11.3
@@ -77,8 +76,8 @@ const CGTS_TCC_DISABLE: Reg = Reg(1, 0x5006);
 const CGTS_USER_TCC_DISABLE: Reg = Reg(1, 0x5b96);
 const CC_GC_SA_UNIT_DISABLE: Reg = Reg(0, 0x0fe9);
 const GC_USER_SA_UNIT_DISABLE: Reg = Reg(1, 0x5b92);
-/// `mmRCC_DEV0_EPF0_STRAP0` (NBIO BASE_IDX 2).
-const RCC_DEV0_EPF0_STRAP0: u32 = 0x0011;
+/// `regRCC_STRAP0_RCC_DEV0_EPF0_STRAP0` (NBIO7.7 BASE_IDX 2).
+const RCC_STRAP0_RCC_DEV0_EPF0_STRAP0: u32 = 0x0015;
 /// `mmRCC_STRAP1_RCC_DEV0_EPF0_STRAP0` (NBIO BASE_IDX 2) on NBIO
 /// 7.11.0–7.11.3 (`nbio_7_11_0_offset.h`, `nbio_v7_11_get_rev_id`).
 const RCC_STRAP1_711: u32 = 0x0015;
@@ -95,7 +94,8 @@ const MAX_SH: u32 = 2;
 /// Linux's `adev->gfx.config` / `cu_info` values that `AMDGPU_INFO` reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topology {
-    /// `adev->rev_id`, `STRAP_ATI_REV_ID`. `external_rev` is this + 0x32.
+    /// `adev->rev_id`, `STRAP_ATI_REV_ID`. Phoenix's external revision is
+    /// this +1 (`soc21_common_early_init` GC11.0.1); other dies differ.
     pub rev_id: u32,
     /// `adev->gfx.config.gb_addr_config`, answered for READ_MMR_REG 0x263e.
     pub gb_addr_config: u32,
@@ -282,7 +282,14 @@ impl Layout {
                 bank(gpu, ip::HW_ID_GC, &[(11, 0, 1)], 1, 0x5b96)
                     .map_err(|_| Error::Unsupported)?,
             ],
-            nbio: nbio_bank(gpu, RCC_DEV0_EPF0_STRAP0)?,
+            nbio: bank(
+                gpu,
+                ip::HW_ID_NBIF,
+                &[(7, 7, 0), (7, 7, 1)],
+                2,
+                RCC_STRAP0_RCC_DEV0_EPF0_STRAP0,
+            )
+            .map_err(|_| Error::Unsupported)?,
         })
     }
     fn resolve_strix(gpu: &AmdGpu) -> Result<Self, Error> {
@@ -331,7 +338,8 @@ fn strap_dword(gpu: &AmdGpu) -> Result<u32, Error> {
 }
 /// Resolve the NBIF bank without gating on an NBIO version (see the GMC
 /// owner): BASE_IDX 2, bounded by the BAR. `last` is the highest strap
-/// dword the caller reads (0x0011 Phoenix, 0x0021 Strix).
+/// dword the Strix caller reads (up to 0x0021). Phoenix uses bank() with
+/// its exact NBIO7.7 version gate instead.
 fn nbio_bank(gpu: &AmdGpu, last: u32) -> Result<u64, Error> {
     let ip = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0).ok_or(Error::Unsupported)?;
     if ip.num_bases < 3 {
@@ -413,7 +421,11 @@ pub unsafe fn read_revision_phoenix(
     let layout = Layout::resolve_phoenix(gpu).map_err(|_| Error::Unsupported)?;
     authority
         .invoke(Op(|| {
-            sample_revision(&mut Mmio(gpu.regs), &layout, RCC_DEV0_EPF0_STRAP0)
+            sample_revision(
+                &mut Mmio(gpu.regs),
+                &layout,
+                RCC_STRAP0_RCC_DEV0_EPF0_STRAP0,
+            )
         }))
         .map_err(|_| Error::Revoked)?
 }
@@ -433,7 +445,12 @@ pub unsafe fn read_phoenix(
     let layout = Layout::resolve_phoenix(gpu).map_err(|_| Error::Unsupported)?;
     let raw = authority
         .invoke(Op(|| {
-            sample(&mut Mmio(gpu.regs), &layout, limits, RCC_DEV0_EPF0_STRAP0)
+            sample(
+                &mut Mmio(gpu.regs),
+                &layout,
+                limits,
+                RCC_STRAP0_RCC_DEV0_EPF0_STRAP0,
+            )
         }))
         .map_err(|_| Error::Revoked)??;
     derive(limits, &raw)

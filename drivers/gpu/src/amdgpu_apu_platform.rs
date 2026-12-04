@@ -107,6 +107,20 @@ pub(crate) fn publish_and_begin_epoch<B: MetricsBuffer, M: SmuMmio>(
 /// `amdgpu_platform::start` proceeds without telemetry.
 pub(crate) fn attach() {
     use core::fmt::Write as _;
+    if crate::amdgpu::with_controller(|gpu| {
+        crate::amdgpu_phoenix_handoff::owns_graphics_mailbox(
+            gpu.chip.vid,
+            gpu.chip.did,
+            narf_boot::args().raw(),
+        )
+    }) == Some(true)
+    {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: native Phoenix graphics owns the SMU mailbox; telemetry not attached"
+        );
+        return;
+    }
     if ATTACHED.swap(true, Ordering::AcqRel) {
         let _ = writeln!(
             narf_console::Writer,

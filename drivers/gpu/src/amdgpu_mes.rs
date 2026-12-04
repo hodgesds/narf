@@ -48,8 +48,9 @@
 
 extern crate alloc;
 
+use crate::amdgpu_kernel_memory::{Allocator, Memory};
 use alloc::vec::Vec;
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId, MmioRegion};
+use narf_driver_runtime::MmioRegion;
 
 // ── API constants verbatim from mes_v11_api_def.h ──────────────────
 
@@ -278,6 +279,34 @@ pub fn build_set_hw_resources(res: &MesHwResources) -> Vec<u32> {
     dws[f::FLAGS] = res.flags;
     dws[f::OVERSUBSCRIPTION_TIMER] = res.oversubscription_timer;
     dws
+}
+
+// ── MESAPI_SET_HW_RESOURCES_1 ─────────────────────────────────────
+
+/// MES11 uses pack(4): this command's status starts immediately after
+/// the header, at dword 1. MES12's naturally aligned layout is different.
+pub const SET_HW_RESOURCES_1_API_STATUS: usize = 1;
+
+/// Native (non-SR-IOV) MES11 secondary resources. The caller owns a zeroed,
+/// GPU-visible page at `cleaner_shader_fence`, retained until MES is reset.
+/// `mes_v11_0_set_hw_resources_1` sets the info-context enable bit even when
+/// SR-IOV is off, leaving the info address and size zero in that case.
+///
+/// This serializer accepts only a complete, page-aligned allocation in the
+/// 48-bit MC address space. Completion is bound by `MesQueue::submit`.
+pub fn build_set_hw_resources_1(cleaner_shader_fence: u64) -> Option<Vec<u32>> {
+    if cleaner_shader_fence == 0
+        || cleaner_shader_fence % 4096 != 0
+        || cleaner_shader_fence.checked_add(4096)? > 1 << 48
+    {
+        return None;
+    }
+    let mut dws = frame(MesApiOpcode::SetHwRsrc1);
+    // header 0, status 1..4, timestamp 5..6, flags 7, info address 8..9,
+    // info size 10, reserved 11..12, cleaner fence 13..14.
+    dws[7] = 1;
+    put64(&mut dws, 13, cleaner_shader_fence);
+    Some(dws)
 }
 
 // ── MESAPI__ADD_QUEUE ─────────────────────────────────────────────
@@ -640,6 +669,8 @@ pub enum MesError {
     Rejected,
     /// The ring fence never reached this submission's sequence number.
     Timeout,
+    Busy,
+    Revoked,
 }
 
 impl MesRing {
@@ -711,7 +742,7 @@ impl MesRing {
 pub struct MesQueue {
     ring: MesRing,
     /// The ring itself, in GPU-visible sysmem.
-    backing: DmaBuffer,
+    backing: Memory,
     /// Writeback page: the per-command status slot, the ring fence slot, the
     /// wptr shadow, and the two addresses `SET_HW_RSRC` names — at
     /// [`WB_STATUS_OFFSET`], [`WB_FENCE_OFFSET`], [`WB_WPTR_OFFSET`],
@@ -720,12 +751,12 @@ pub struct MesQueue {
     /// The last two are in here rather than in buffers of their own because
     /// that is what they are in Linux: `amdgpu_mes_init` takes both from
     /// `amdgpu_wb_get`, the same allocator a ring's rptr slot comes from.
-    wb: DmaBuffer,
+    wb: Memory,
     /// This pipe's queue descriptor, which the firmware reads and keeps queue
     /// state in.
-    mqd: DmaBuffer,
+    mqd: Memory,
     /// This pipe's end-of-pipe buffer, [`crate::amdgpu_mqd::MES_EOP_BYTES`].
-    eop: DmaBuffer,
+    eop: Memory,
     /// `ring->doorbell_index`, kept so the descriptor and the HQD registers
     /// can be derived from the queue rather than re-supplied.
     doorbell_index: u32,
@@ -733,6 +764,7 @@ pub struct MesQueue {
     /// `mes_v11_0_submit_pkt_and_poll_completion` uses `++ring->fence_drv
     /// .sync_seq`, so it starts at 1.
     seq: u64,
+    pending: bool,
 }
 
 /// Writeback slots, at the same 32-byte spacing `amdgpu_wb_get` hands out.
@@ -747,7 +779,8 @@ pub const WB_SCH_CTX_OFFSET: u64 = 3 * crate::amdgpu_gfx::WB_SLOT_BYTES;
 /// `mes->query_status_fence_gpu_addr[pipe]`, the next `amdgpu_wb_get` after it.
 pub const WB_QUERY_STATUS_FENCE_OFFSET: u64 = 4 * crate::amdgpu_gfx::WB_SLOT_BYTES;
 /// Five slots: status, fence, wptr, scheduler context, query-status fence.
-const WB_BYTES: usize = 5 * crate::amdgpu_gfx::WB_SLOT_BYTES as usize;
+pub const WB_RPTR_OFFSET: u64 = 5 * crate::amdgpu_gfx::WB_SLOT_BYTES;
+const WB_BYTES: usize = 6 * crate::amdgpu_gfx::WB_SLOT_BYTES as usize;
 
 /// The MES pipe's queue descriptor, 512 dwords like any `v11_compute_mqd`.
 const MES_MQD_BYTES: usize = crate::amdgpu_mqd::COMPUTE_MQD_DWORDS * 4;
@@ -756,10 +789,77 @@ const MES_MQD_BYTES: usize = crate::amdgpu_mqd::COMPUTE_MQD_DWORDS * 4;
 /// (`timeout = 2100000` µs in `mes_v11_0_submit_pkt_and_poll_completion`).
 pub const MES_POLL_BUDGET: u32 = 2_100_000;
 
+/// Linux gfx11_kiq_map_queues followed by gfx_v11_0_ring_test_ring.
+fn build_scheduler_map_probe(doorbell: u32, mqd: u64, wptr: u64, scratch: u32) -> [u32; 256] {
+    let mut packet =
+        [crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, 0x3fff); 256];
+    let map = crate::amdgpu_compute::build_map_queue(
+        crate::amdgpu_compute::RingKind::Mes,
+        0,
+        0,
+        doorbell,
+        mqd,
+        wptr,
+    );
+    packet[..7].copy_from_slice(&map);
+    packet[7..12].copy_from_slice(&crate::amdgpu_cp_rdna3::build_kiq_ring_test_packet(scratch));
+    packet
+}
+
+#[cfg(feature = "kernel-test")]
+fn smoke_mes_kiq_scheduler_bootstrap_stream() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let packet = build_scheduler_map_probe(0x16, 0x80_01234000, 0x80_05678040, 0xc040);
+    if packet[..12]
+        != [
+            0xc005_a200,
+            0x3408_0000,
+            0x58,
+            0x01234000,
+            0x80,
+            0x05678040,
+            0x80,
+            0xc003_3700,
+            0x10000,
+            0xc040,
+            0,
+            0xdead_beef,
+        ]
+        || packet[12..].iter().any(|&v| v != 0xffff_1000)
+    {
+        return TestResult::Fail("KIQ scheduler map/proof or 256-DWORD PM4 padding");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("drivers/gpu/mes", smoke_mes_kiq_scheduler_bootstrap_stream);
+
+struct QueueOp<F>(F);
+impl<F: FnOnce() -> T, T> narf_capabilities::CapOp<narf_bus::BusDeviceCap, narf_capabilities::Write>
+    for QueueOp<F>
+{
+    type Output = T;
+    fn execute(
+        self,
+        _: &narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    ) -> Result<T, narf_capabilities::CapError> {
+        Ok((self.0)())
+    }
+}
 impl MesQueue {
+    pub(crate) fn uses_vram(&self) -> bool {
+        self.backing.is_vram() && self.wb.is_vram() && self.mqd.is_vram() && self.eop.is_vram()
+    }
     /// Allocate a MES command ring of `frames` 64-dword frames, plus its
     /// writeback page.
     pub fn new(frames: usize, doorbell_index: u32) -> Result<Self, MesError> {
+        Self::new_with_allocator(frames, doorbell_index, &Allocator::Coherent)
+    }
+    pub(crate) fn new_with_allocator(
+        frames: usize,
+        doorbell_index: u32,
+        allocator: &Allocator,
+    ) -> Result<Self, MesError> {
         let dwords = frames
             .checked_mul(MES_API_FRAME_DWORDS)
             .ok_or(MesError::BadRingSize)?;
@@ -767,21 +867,22 @@ impl MesQueue {
             .checked_mul(4)
             .filter(|b| *b > 0 && b.is_power_of_two())
             .ok_or(MesError::BadRingSize)?;
-        let backing = alloc_coherent(bytes, DomainId::DRIVER_0).map_err(|_| MesError::NoMemory)?;
-        let wb = alloc_coherent(WB_BYTES, DomainId::DRIVER_0).map_err(|_| MesError::NoMemory)?;
+        let backing = allocator.allocate(bytes).map_err(|_| MesError::NoMemory)?;
+        let wb = allocator
+            .allocate(WB_BYTES)
+            .map_err(|_| MesError::NoMemory)?;
         // SAFETY: identity-mapped DMA pages this queue owns.
         unsafe {
             for offset in (0..WB_BYTES as u64).step_by(8) {
                 core::ptr::write_volatile(wb.cpu_mut_ptr_at::<u64>(offset), 0);
             }
         }
-        let mqd =
-            alloc_coherent(MES_MQD_BYTES, DomainId::DRIVER_0).map_err(|_| MesError::NoMemory)?;
-        let eop = alloc_coherent(
-            crate::amdgpu_mqd::MES_EOP_BYTES as usize,
-            DomainId::DRIVER_0,
-        )
-        .map_err(|_| MesError::NoMemory)?;
+        let mqd = allocator
+            .allocate(MES_MQD_BYTES)
+            .map_err(|_| MesError::NoMemory)?;
+        let eop = allocator
+            .allocate(crate::amdgpu_mqd::MES_EOP_BYTES as usize)
+            .map_err(|_| MesError::NoMemory)?;
         // Both zeroed: every descriptor field `mes_mqd_init` does not set is
         // meant to read zero, and the firmware's first completion record
         // should not be whatever the page held.
@@ -794,7 +895,7 @@ impl MesQueue {
                 core::ptr::write_volatile(eop.cpu_mut_ptr_at::<u64>(offset), 0);
             }
         }
-        let ring = MesRing::new(backing.dma_addr().raw(), bytes as u32, doorbell_index)?;
+        let ring = MesRing::new(backing.gpu_address(), bytes as u32, doorbell_index)?;
         Ok(Self {
             ring,
             backing,
@@ -803,24 +904,25 @@ impl MesQueue {
             eop,
             doorbell_index,
             seq: 0,
+            pending: false,
         })
     }
 
     /// GPU address of this pipe's queue descriptor.
     pub fn mqd_phys(&self) -> u64 {
-        self.mqd.dma_addr().raw()
+        self.mqd.gpu_address()
     }
     /// GPU address of this pipe's end-of-pipe buffer.
     pub fn eop_phys(&self) -> u64 {
-        self.eop.dma_addr().raw()
+        self.eop.gpu_address()
     }
     /// GPU address of the scheduler context, for `SET_HW_RSRC`.
     pub fn sch_ctx_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_SCH_CTX_OFFSET
+        self.wb.gpu_address() + WB_SCH_CTX_OFFSET
     }
     /// GPU address of the query-status fence, for `SET_HW_RSRC`.
     pub fn query_status_fence_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_QUERY_STATUS_FENCE_OFFSET
+        self.wb.gpu_address() + WB_QUERY_STATUS_FENCE_OFFSET
     }
 
     /// One dword of the queue descriptor, by its `v11_compute_mqd` index.
@@ -847,7 +949,7 @@ impl MesQueue {
             // The MES reports its read pointer into the status slot's page and
             // polls the wptr shadow, the same two slots the submit protocol
             // uses.
-            rptr_gpu_addr: self.wb.dma_addr().raw() + WB_STATUS_OFFSET,
+            rptr_gpu_addr: self.wb.gpu_address() + WB_RPTR_OFFSET,
             wptr_gpu_addr: self.wptr_phys(),
             queue_size: u64::from(self.ring.ring_size_bytes),
             doorbell_index: self.doorbell_index,
@@ -869,6 +971,7 @@ impl MesQueue {
                 core::ptr::write_volatile(self.mqd.cpu_mut_ptr_at::<u32>((i * 4) as u64), *dw);
             }
         }
+        self.mqd.flush().map_err(|_| MesError::Revoked)?;
         Ok(())
     }
 
@@ -892,26 +995,26 @@ impl MesQueue {
 
     /// GPU address of the ring, for `SET_HW_RESOURCES`.
     pub fn ring_phys(&self) -> u64 {
-        self.backing.dma_addr().raw()
+        self.backing.gpu_address()
     }
     /// GPU address of the ring's fence slot.
     pub fn fence_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_FENCE_OFFSET
+        self.wb.gpu_address() + WB_FENCE_OFFSET
     }
     /// GPU address of the per-command status slot.
     pub fn status_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_STATUS_OFFSET
+        self.wb.gpu_address() + WB_STATUS_OFFSET
     }
     /// GPU address of the wptr shadow MES polls.
     pub fn wptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_WPTR_OFFSET
+        self.wb.gpu_address() + WB_WPTR_OFFSET
     }
     /// Base of the writeback page, so a test can check the slot layout.
     ///
     /// Ungated for the same reason the other accessors are: the kernel-test
     /// modules compile in the plain build too.
     pub fn wb_phys_for_test(&self) -> u64 {
-        self.wb.dma_addr().raw()
+        self.wb.gpu_address()
     }
     pub fn mapped_queues(&self) -> u32 {
         self.ring.mapped_queues
@@ -950,17 +1053,151 @@ impl MesQueue {
     /// `bar2` must map this GPU's doorbell window and the caller owns this
     /// queue's doorbell.
     pub unsafe fn commit(&self, bar2: &MmioRegion) {
+        // Compatibility surface; production owned submissions propagate errors.
+        // SAFETY: delegated BAR/queue ownership contract.
+        let _ = unsafe { self.commit_checked(bar2) };
+    }
+
+    unsafe fn commit_checked(&self, bar2: &MmioRegion) -> Result<(), MesError> {
+        let off = u64::from(self.ring.doorbell_index) * 4;
+        if off % 8 != 0 || off.checked_add(8).is_none_or(|end| end > bar2.len) {
+            return Err(MesError::BadRingAlignment);
+        }
         let wptr = u64::from(self.ring.wptr_dw);
-        // SAFETY: the queue's own writeback page.
+        // SAFETY: this queue's pinned, aligned shadow slot.
         unsafe {
             core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u64>(WB_WPTR_OFFSET), wptr);
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let off = u64::from(self.ring.doorbell_index) * crate::amdgpu_ring::DOORBELL_STRIDE_BYTES;
-        // SAFETY: caller-asserted doorbell ownership; one aligned 64-bit store.
+        self.wb.flush().map_err(|_| MesError::Revoked)?;
+        self.backing.flush().map_err(|_| MesError::Revoked)?;
+        // SAFETY: complete aligned BAR2 quadword checked above; caller owns it.
         unsafe { bar2.write64(off, wptr) };
+        Ok(())
     }
 
+    /// Bootstrap a fresh MES scheduler through its KIQ, before MES owns KIQ.
+    /// PM4 MAP_QUEUES + WRITE_DATA scratch proof, padded to GFX11 KIQ's
+    /// 256-DWORD fetch alignment. This is not a MES API frame.
+    /// Leaves KIQ spent even on error: cancellation/timeout cannot reuse a
+    /// ring whose ownership may have passed to MES firmware.
+    /// # Safety
+    /// Both queues, MQDs, shadows and scratch belong to this GPU; scheduler
+    /// is inactive, KIQ HQD is initialized, and BAR2 is retained.
+    pub(crate) unsafe fn publish_scheduler_map_owned(
+        &mut self,
+        scheduler: &MesQueue,
+        scratch_dword: u32,
+        bar2: &MmioRegion,
+        authority: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    ) -> Result<(), MesError> {
+        if self.pending
+            || self.ring.wptr_dw != 0
+            || self.seq != 0
+            || scheduler.pending
+            || scheduler.ring.wptr_dw != 0
+            || self.doorbell_index == scheduler.doorbell_index
+        {
+            return Err(MesError::Busy);
+        }
+        self.pending = true;
+        authority
+            .invoke(QueueOp(|| {
+                scheduler.mqd.flush().map_err(|_| MesError::Revoked)?;
+                scheduler.wb.flush().map_err(|_| MesError::Revoked)?;
+                let packet = build_scheduler_map_probe(
+                    scheduler.doorbell_index,
+                    scheduler.mqd_phys(),
+                    scheduler.wptr_phys(),
+                    scratch_dword,
+                );
+                self.write_frames(&packet)?;
+                // SAFETY: delegated queue and BAR2 ownership contract.
+                unsafe { self.commit_checked(bar2) }
+            }))
+            .map_err(|_| MesError::Revoked)?
+    }
+
+    /// Cooperative, capability-bound command protocol for an owned queue.
+    /// Cancellation/timeout leaves `pending` set: no later command can reuse
+    /// its status or completion slot until this queue is reset and rebuilt.
+    /// # Safety
+    /// Same engine, address lifetime and BAR2 ownership contract as submit.
+    pub(crate) async unsafe fn submit_owned(
+        &mut self,
+        packet: &mut [u32],
+        api_status_dw: usize,
+        bar2: &MmioRegion,
+        authority: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    ) -> Result<(), MesError> {
+        if self.pending {
+            return Err(MesError::Busy);
+        }
+        self.pending = true;
+        authority
+            .invoke(QueueOp(|| {
+                // SAFETY: exclusive writeback slot, kept pinned by this queue.
+                unsafe {
+                    core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u64>(WB_STATUS_OFFSET), 0);
+                }
+                self.seq += 1;
+                let frames = pair_with_status_query(
+                    packet,
+                    api_status_dw,
+                    self.status_phys(),
+                    self.fence_phys(),
+                    self.seq,
+                )?;
+                self.write_frames(&frames)?;
+                // SAFETY: caller owns this queue and BAR2; invocation is current.
+                unsafe { self.commit_checked(bar2) }
+            }))
+            .map_err(|_| MesError::Revoked)??;
+        let deadline = narf_time::Deadline::after_ms(2100);
+        loop {
+            let result = authority
+                .invoke(QueueOp(|| {
+                    // SAFETY: distinct pinned writeback slots; only MES writes.
+                    unsafe {
+                        let fence =
+                            core::ptr::read_volatile(self.wb.cpu_ptr_at::<u64>(WB_FENCE_OFFSET));
+                        let status =
+                            core::ptr::read_volatile(self.wb.cpu_ptr_at::<u64>(WB_STATUS_OFFSET));
+                        (fence, status)
+                    }
+                }))
+                .map_err(|_| MesError::Revoked)?;
+            if result.0 >= self.seq {
+                self.ring.drain((2 * MES_API_FRAME_DWORDS) as u32);
+                self.pending = false;
+                return if result.1 == MES_COMMAND_COMPLETE {
+                    Ok(())
+                } else {
+                    Err(MesError::Rejected)
+                };
+            }
+            if deadline.expired() {
+                return Err(MesError::Timeout);
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+    /// # Safety
+    /// As submit_owned; the MQD and poll shadow stay pinned while mapped.
+    pub(crate) async unsafe fn map_legacy_owned(
+        &mut self,
+        args: &MesMapLegacyQueueArgs,
+        bar2: &MmioRegion,
+        authority: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+    ) -> Result<(), MesError> {
+        let mut packet = build_map_legacy_queue(args);
+        // SAFETY: same ownership, mappings and authority are forwarded.
+        unsafe {
+            self.submit_owned(&mut packet, add_queue::API_STATUS, bar2, authority)
+                .await
+        }?;
+        self.ring.mapped_queues += 1;
+        Ok(())
+    }
     /// Submit one command frame and wait for MES to answer it.
     ///
     /// `api_status_dw` is where that packet keeps its `MES_API_STATUS` block —
@@ -976,6 +1213,10 @@ impl MesQueue {
         api_status_dw: usize,
         bar2: &MmioRegion,
     ) -> Result<(), MesError> {
+        if self.pending {
+            return Err(MesError::Busy);
+        }
+        self.pending = true;
         // Zero the status slot first: a nonzero left over from a previous
         // command would read as instant success.
         // SAFETY: the queue's own writeback page.
@@ -1006,6 +1247,7 @@ impl MesQueue {
                     core::ptr::read_volatile(self.wb.cpu_ptr_at::<u64>(WB_STATUS_OFFSET))
                 };
                 self.ring.drain(frames.len() as u32);
+                self.pending = false;
                 return if status == MES_COMMAND_COMPLETE {
                     Ok(())
                 } else {
@@ -1134,6 +1376,7 @@ mod smoke_tests {
             page + WB_WPTR_OFFSET,
             q.sch_ctx_phys(),
             q.query_status_fence_phys(),
+            page + WB_RPTR_OFFSET,
         ];
         for (i, a) in slots.iter().enumerate() {
             for b in slots.iter().skip(i + 1) {
@@ -1172,6 +1415,11 @@ mod smoke_tests {
             | u64::from(q.mqd_dword(m::C_CP_HQD_EOP_BASE_ADDR_LO));
         if eop << 8 != q.eop_phys() {
             return TestResult::Fail("the descriptor does not name this queue's EOP buffer");
+        }
+        let rptr = (u64::from(q.mqd_dword(m::C_CP_HQD_PQ_RPTR_REPORT_ADDR_HI)) << 32)
+            | u64::from(q.mqd_dword(m::C_CP_HQD_PQ_RPTR_REPORT_ADDR_LO));
+        if rptr != page + WB_RPTR_OFFSET || rptr == q.status_phys() {
+            return TestResult::Fail("hardware rptr aliases command completion");
         }
         // Active, which is what distinguishes this descriptor from a compute
         // queue's — nothing maps the scheduler.
@@ -1227,7 +1475,54 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_pipe_describes_itself);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_pipe_describes_itself);
+
+    fn mes_commit_rings_the_dword_index_programmed_in_its_mqd() -> TestResult {
+        // Phoenix sched/KIQ assignments 0x0b/0x0c become DWORD 0x16/0x18.
+        // Canary-fill the whole BAR so an extra factor of two is observable.
+        #[repr(align(8))]
+        struct DoorbellPage([u64; 64]);
+        for index in [0x16, 0x18] {
+            let mut queue = MesQueue::new(4, index).unwrap();
+            queue.write_mqd().unwrap();
+            queue.write_frames(&[0; MES_API_FRAME_DWORDS]).unwrap();
+            let mut page = DoorbellPage([u64::MAX; 64]);
+            let bar = MmioRegion {
+                phys: narf_memory::PhysAddr::new(0),
+                virt: page.0.as_mut_ptr() as u64,
+                len: core::mem::size_of_val(&page) as u64,
+                kind: narf_bus::BarKind::Mmio64 {
+                    prefetchable: false,
+                },
+            };
+            let programmed = (queue.mqd_dword(crate::amdgpu_mqd::C_CP_HQD_PQ_DOORBELL_CONTROL)
+                >> 2)
+                & 0x03ff_ffff;
+            assert_eq!(programmed, index);
+            // SAFETY: aligned fixture BAR; this queue owns the selected slot.
+            unsafe { queue.commit(&bar) };
+            for (slot, value) in page.0.iter().enumerate() {
+                assert_eq!(
+                    *value,
+                    if slot == programmed as usize / 2 {
+                        MES_API_FRAME_DWORDS as u64
+                    } else {
+                        u64::MAX
+                    }
+                );
+            }
+            // The poll shadow and actual doorbell must announce the same WPTR.
+            // SAFETY: the live queue owns this bounded writeback slot.
+            let shadow =
+                unsafe { core::ptr::read_volatile(queue.wb.cpu_ptr_at::<u64>(WB_WPTR_OFFSET)) };
+            assert_eq!(shadow, page.0[programmed as usize / 2]);
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        mes_commit_rings_the_dword_index_programmed_in_its_mqd
+    );
 
     fn smoke_mes_header_layout() -> TestResult {
         let h = make_api_header(MesApiOpcode::AddQueue, MES_API_FRAME_DWORDS as u32);
@@ -1248,7 +1543,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_header_layout);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_header_layout);
 
     /// Dword indices are literals here, not the module's constants: a wrong
     /// index must fail rather than be restated. From `offsetof` on
@@ -1327,7 +1622,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_set_hw_resources_field_placement);
+    kernel_test_in!("drivers/gpu/mes", smoke_set_hw_resources_field_placement);
 
     /// Dword indices from `offsetof` on `union MESAPI__ADD_QUEUE`.
     fn smoke_add_queue_field_placement() -> TestResult {
@@ -1417,7 +1712,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_add_queue_field_placement);
+    kernel_test_in!("drivers/gpu/mes", smoke_add_queue_field_placement);
 
     /// `mes_v11_0_map_legacy_queue` — the GFX11 kernel graphics ring's actual
     /// registration, which is the same opcode carrying six fields.
@@ -1496,7 +1791,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_map_legacy_queue_is_not_add_queue);
+    kernel_test_in!("drivers/gpu/mes", smoke_map_legacy_queue_is_not_add_queue);
 
     /// The whole `union MESAPI__ADD_QUEUE` tail, against `offsetof` run by
     /// gcc on `mes_v11_api_def.h` under its own `#pragma pack(push, 4)`.
@@ -1534,7 +1829,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_add_queue_tail_offsets);
+    kernel_test_in!("drivers/gpu/mes", smoke_add_queue_tail_offsets);
 
     /// Dword indices from `offsetof` on `union MESAPI__REMOVE_QUEUE`.
     fn smoke_remove_queue_field_placement() -> TestResult {
@@ -1567,7 +1862,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_remove_queue_field_placement);
+    kernel_test_in!("drivers/gpu/mes", smoke_remove_queue_field_placement);
 
     fn smoke_mes_ring_rejects_misaligned() -> TestResult {
         match MesRing::new(0x1001, 4096, 0) {
@@ -1580,7 +1875,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_ring_rejects_misaligned);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_ring_rejects_misaligned);
 
     fn smoke_mes_ring_push_advances() -> TestResult {
         let mut r = MesRing::new(0x10_0000, 8192, 0x80).expect("ring");
@@ -1595,7 +1890,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_ring_push_advances);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_ring_push_advances);
 
     fn smoke_mes_ring_rejects_wrong_dwsize() -> TestResult {
         let mut r = MesRing::new(0x10_0000, 8192, 0x80).expect("ring");
@@ -1606,7 +1901,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_ring_rejects_wrong_dwsize);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_ring_rejects_wrong_dwsize);
 
     fn smoke_mes_ring_full() -> TestResult {
         // Ring of exactly 64 dws — first push fits, second fails.
@@ -1627,7 +1922,7 @@ mod smoke_tests {
         let _ = r;
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_ring_full);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_ring_full);
     /// The status-query packet's layout and the two-fence pairing, against
     /// `mes_v11_api_def.h:551-566` compiled under `#pragma pack(push, 4)` and
     /// `mes_v11_0_submit_pkt_and_poll_completion`.
@@ -1696,7 +1991,7 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_status_query_and_fence_pairing);
+    kernel_test_in!("drivers/gpu/mes", smoke_mes_status_query_and_fence_pairing);
 
     /// The owning queue: real backing, distinct writeback slots, and frames
     /// that actually land in the ring.
@@ -1755,5 +2050,54 @@ mod smoke_tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/gpu", smoke_mes_queue_writes_frames_into_its_ring);
+    kernel_test_in!(
+        "drivers/gpu/mes",
+        smoke_mes_queue_writes_frames_into_its_ring
+    );
+}
+
+#[cfg(feature = "kernel-test")]
+mod owned_tests {
+    use super::*;
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    fn cancelled_mes_command_cannot_reuse_status_slots() -> TestResult {
+        let mut queue = MesQueue::new(16, 0x16).unwrap();
+        let backing =
+            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+                .unwrap();
+        let bar = MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: backing.cpu_ptr_at::<u8>(0) as u64,
+            len: backing.len() as u64,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        };
+        let authority = narf_capabilities::Cap::bootstrap();
+        let mut packet = build_set_hw_resources(&MesHwResources::default());
+        {
+            // SAFETY: inert model owns its doorbell and queue storage.
+            let mut future = pin!(unsafe { queue.submit_owned(&mut packet, 50, &bar, authority) });
+            let mut cx = Context::from_waker(Waker::noop());
+            if !matches!(future.as_mut().poll(&mut cx), Poll::Pending) {
+                return TestResult::Fail("missing MES answer did not yield");
+            }
+        }
+        // SAFETY: same inert queue and doorbell model.
+        let mut future = pin!(unsafe { queue.submit_owned(&mut packet, 50, &bar, authority) });
+        let mut cx = Context::from_waker(Waker::noop());
+        if future.as_mut().poll(&mut cx) != Poll::Ready(Err(MesError::Busy)) {
+            return TestResult::Fail("cancelled command's slots were reused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/mes",
+        cancelled_mes_command_cannot_reuse_status_slots
+    );
 }

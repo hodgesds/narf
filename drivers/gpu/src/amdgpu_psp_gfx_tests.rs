@@ -706,3 +706,6 @@ kernel_test_in!(
     "drivers/gpu/psp-ring",
     psp_raphael_graphics_loads_beside_resident_pmfw
 );
+
+#[path = "amdgpu_psp_phoenix_tests.rs"]
+mod phoenix;

@@ -2604,7 +2604,7 @@ impl AmdGpu {
     /// Build the probe-time KMS topology from a VBIOS image (#1712).
     ///
     /// Pure over the image bytes: parse the ATOM display-object
-    /// table (data table 0x05), mint one connector per path and one
+    /// table (atomfirmware v2.1 slot22, or legacy slot0x05), mint one connector per path and one
     /// CRTC per pipe, then bind each path's first chain encoder to
     /// its connector. The encoder's DIG comes from the chain link
     /// via `translate_encoder_to_transmitter`; a non-UNIPHY encoder
@@ -2634,13 +2634,7 @@ impl AmdGpu {
         let _ = family;
         let mut kms = KmsState::new(4);
         let hpd = crate::amdgpu_hpd::HpdMachine::new();
-        let Ok(atom) = crate::amdgpu_atombios::Atombios::parse(vbios) else {
-            return (kms, hpd);
-        };
-        let Ok(raw) = atom.data_table(0x05) else {
-            return (kms, hpd);
-        };
-        let Ok(mut table) = DisplayObjectTable::parse(raw) else {
+        let Ok(mut table) = DisplayObjectTable::from_vbios(vbios) else {
             return (kms, hpd);
         };
         // Walk once, collecting (path, first encoder link): ingest
@@ -3607,7 +3601,7 @@ impl crate::amdgpu_smu::SmuMmio for SmuRegsOwned {
 /// `regs` must map BAR5 of an AMD GPU; the caller must hold
 /// exclusive ownership of the register window for the duration
 /// of the read (MM_INDEX is a shared latch).
-unsafe fn mm_read(regs: &MmioRegion, addr: u32) -> u32 {
+pub(crate) unsafe fn mm_read(regs: &MmioRegion, addr: u32) -> u32 {
     // SAFETY: caller owns the live >=8-byte BAR5 mapping and its index
     // latch under PCI authority. The helper converts DWORD IDs to bytes.
     unsafe { index::read(regs, addr) }
@@ -4064,7 +4058,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // Register with the DRM card registry so /sys/class/drm/card<N>/
     // and /dev/dri/card<N> appear after Stage::Late.
     // Linux ref: drm_dev_register (drivers/gpu/drm/drm_drv.c).
-    {
+    if publishes_drm_card(bound_family) {
         let drm_count = crate::drm_registry::count() as u32;
         let card_name = alloc::format!("card{}", drm_count);
         let amdgpu_card = crate::drm_devfs_bridge::AmdgpuCard::new(
@@ -4076,6 +4070,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             vbios_version,
         );
         crate::drm_registry::register_drm_card(alloc::sync::Arc::new(amdgpu_card));
+    } else {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: {bound_family:?} has no KMS: no DRM card, the boot framebuffer stays with simpledrm",
+        );
     }
     // Register against the device PM registry. AMDGPU suspend
     // saves the current Mode so set_mode can re-program it on
@@ -4105,6 +4105,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         crate::amdgpu_panel_backlight::register_panel_owner();
     }
     Ok(())
+}
+
+/// Whether a bound device of `family` registers `/dev/dri/card<N>`.
+///
+/// Phoenix/HawkPoint has no KMS publisher (its DCN 3.1.4 path never builds
+/// mode state) and no render path, so its card would only answer every KMS
+/// ioctl with ENOTSUP and shadow the firmware framebuffer's simpledrm card.
+/// Linux registers no DRM device for an amdgpu whose probe fails, and keeps
+/// simpledrm. A native DCN 3.1.4 KMS registers its own card once it can
+/// drive the display, after `sysfb::remove_conflicting_framebuffers`. The
+/// probe's other effects (PM, backlight, the controller the Stage::Late
+/// display initcalls use) are unchanged.
+pub(crate) fn publishes_drm_card(family: Family) -> bool {
+    family != Family::Phoenix
 }
 
 /// Stash so the resume handler can re-program the same Mode the
@@ -5847,4 +5861,12 @@ mod hdmi_dp_audio_kms_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/gpu", smoke_amdgpu_kms_resume_reenables_audio);
+}
+
+/// Kernel tests outside this module: put `gpu` in the controller slot and
+/// return what it held. Callers check [`is_probed`] first and put the old
+/// value back.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_swap_controller(gpu: Option<AmdGpu>) -> Option<AmdGpu> {
+    core::mem::replace(&mut *CONTROLLER.lock(), gpu)
 }

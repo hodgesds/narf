@@ -477,6 +477,7 @@ impl Plan {
                     read,
                 );
                 let mut plan = plan.inspect_err(|error| {
+                    log_inventory_failure(error, fields, vbios.bytes(), read);
                     use core::fmt::Write;
                     let _ = writeln!(
                         narf_console::Writer,
@@ -484,7 +485,16 @@ impl Plan {
                         gpu.vram.size, gpu.fb_bar.phys.raw(), gpu.fb_bar.len, gpu.fb_bar.virt
                     );
                 })?;
-                if apu && display != fields {
+                // FB_TOP is not the size authority on Phoenix. Firmware can
+                // leave it stale while base/offset still describe the live GOP.
+                let same_aperture = if crate::amdgpu_gmc_navi31::Gfx11Die::of(gpu)
+                    == Some(crate::amdgpu_gmc_navi31::Gfx11Die::Phoenix)
+                {
+                    display[0] == fields[0] && display[2] == fields[2]
+                } else {
+                    display == fields
+                };
+                if apu && !same_aperture {
                     // Do not reinterpret inherited surfaces or DMCUB addresses.
                     // A headless EFI boot can leave these DCN copies unset.
                     let cntl = read(amdgpu_dmub::Regs::DCN314.cntl);
@@ -661,8 +671,9 @@ impl Plan {
     }
 }
 
-/// GC is the source of the physical framebuffer geometry on GMC10/11.
-/// DCN is a consumer and its mirror can be unset before display init.
+/// GMC supplies the physical framebuffer geometry; DCN is a consumer whose
+/// mirror can be unset before display init. Phoenix uses MMHUB before PSP
+/// autoload, as gmc_v11_0_vram_gtt_location does.
 pub(crate) unsafe fn apu_fb_fields(gpu: &AmdGpu) -> Result<[u32; 3], Error> {
     use crate::{amdgpu_discovery as ip, amdgpu_psp_ring::bank};
     let gc = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_GC, 0).ok_or(Error::Unsupported)?;
@@ -675,9 +686,23 @@ pub(crate) unsafe fn apu_fb_fields(gpu: &AmdGpu) -> Result<[u32; 3], Error> {
         (11, 5, 0) => (0x167c, 0x15a7),
         _ => return Err(Error::Unsupported),
     };
-    let base = bank(gpu, ip::HW_ID_GC, &[version], 0, first).map_err(|_| Error::Unsupported)?;
-    // SAFETY: both registers are inside the discovered GC bank. The caller
-    // holds matching PCI authority during these reads.
+    let (base, first, offset) = if version == (11, 0, 1) {
+        // mmhub_v3_0_get_fb_location/get_mc_fb_offset. Phoenix's 3.0.1
+        // registers are on BASE_IDX 1, unlike the discrete 3.0.0 bank.
+        (
+            bank(gpu, ip::HW_ID_MMHUB, &[(3, 0, 1)], 1, 0x08ec).map_err(|_| Error::Unsupported)?,
+            0x08ec, // regMMMC_VM_FB_LOCATION_BASE
+            0x08d7, // regMMMC_VM_FB_OFFSET
+        )
+    } else {
+        (
+            bank(gpu, ip::HW_ID_GC, &[version], 0, first).map_err(|_| Error::Unsupported)?,
+            first,
+            offset,
+        )
+    };
+    // SAFETY: both registers are inside the discovered and bounded bank.
+    // The caller holds matching PCI authority during these reads.
     let (start, offset) = unsafe {
         (
             gpu.regs.read32(base + u64::from(first) * 4),
@@ -799,7 +824,10 @@ fn snapshot_with_layout(
     mut read: impl FnMut(u32) -> u32,
 ) -> Result<Plan, Error> {
     let fields = layout.fields;
-    if fields.contains(&u32::MAX) {
+    if fields[0] == u32::MAX
+        || fields[2] == u32::MAX
+        || (layout.size.is_none() && fields[1] == u32::MAX)
+    {
         return Err(Error::Invalid);
     }
     let gpu_base = ((fields[0] & 0xff_ffff) as u64) << 24;
@@ -812,6 +840,13 @@ fn snapshot_with_layout(
         .checked_sub(gpu_base)
         .filter(|n| *n >= VGA_RESERVATION)
         .ok_or(Error::Invalid)?;
+    if gpu_end > 1 << 48
+        || fb_offset
+            .checked_add(vram_size)
+            .is_none_or(|end| end > 1 << 48)
+    {
+        return Err(Error::Invalid);
+    }
     mapping.len = mapping.len.min(vram_size);
     if mapping.len == 0
         || mapping.len % 4096 != 0
@@ -874,8 +909,10 @@ fn snapshot_with_layout(
             .ok_or(Error::Invalid)?;
         plan.protect_gpu(Owner::OtherClient, range.start, size)?;
     }
-    // REGION0..2 have no offset register, so they cannot name VRAM; Linux
-    // never programs or reads them. REGION7 is inventoried below on DCN3.0.
+    // This DCN3.1 path does not implement REGION0..2's inherited addressing.
+    // DCN314 exposes their OFFSET/HIGH registers at 0x18e..0x193; absence
+    // from Linux's setup_windows is not evidence of an empty reservation.
+    // REGION7 is inventoried below on DCN3.0.
     let refused: &[u32] = if layout.dcn30 {
         &[]
     } else {
@@ -888,7 +925,7 @@ fn snapshot_with_layout(
             return Err(Error::Invalid);
         }
         if top & ENABLE != 0 {
-            return Err(Error::Unsupported);
+            return Err(refused_dmub_window(reg, top));
         }
     }
     for index in 0..8 {
@@ -905,7 +942,7 @@ fn snapshot_with_layout(
             // This DCN314 path does not implement those window layouts.
             // DCN3.0 maps CW2 (bss/data) itself and its CW2..CW7 offsets are
             // plain GPU addresses ("hardwired virtual addressing").
-            return Err(Error::Unsupported);
+            return Err(refused_dmub_window(0x1ad + index, top));
         }
         let base = read(0x1a5 + index); // linux-lit: 0x1a5=mmDMCUB_REGION3_CW0_BASE_ADDRESS@dcn
                                         // linux-lit: 0x1b5=mmDMCUB_REGION3_CW0_OFFSET@dcn; 2=mmDMCUB_REGION3_CW1_OFFSET - mmDMCUB_REGION3_CW0_OFFSET
@@ -983,7 +1020,7 @@ fn snapshot_with_layout(
             _ => false,
         };
         if !layout.dcn30 && !supported {
-            return Err(Error::Unsupported);
+            return Err(refused_dmub_window(0x1a1 + index, top));
         }
         // linux-lit: 0x196=mmDMCUB_REGION4_OFFSET@dcn; 2=mmDMCUB_REGION5_OFFSET - mmDMCUB_REGION4_OFFSET
         let low = read(0x196 + index * 2);
@@ -1010,6 +1047,64 @@ fn snapshot_with_layout(
         }
     }
     Ok(plan)
+}
+
+fn refused_dmub_window(top_register: u32, value: u32) -> Error {
+    use core::fmt::Write;
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: VRAM refused DMUB window top register={top_register:#x} value={value:#010x}"
+    );
+    Error::Unsupported
+}
+
+/// Failure-only evidence. The caller bounds the complete DCN bank and
+/// retains live PCI authority; this function performs no device writes.
+fn log_inventory_failure(
+    error: &Error,
+    fields: [u32; 3],
+    vbios: &[u8],
+    mut read: impl FnMut(u32) -> u32,
+) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: VRAM inventory {error:?}: FB base/top/offset={fields:08x?}"
+    );
+    if let Ok(header) = atombios::header::parse_rom_header(vbios) {
+        if let Ok(directory) = atombios::tables::MasterDataTable::parse(vbios, &header) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: VRAM ATOM directory={}.{} FirmwareInfo={:?} VRAMUsage={:?}",
+                directory.format_revision,
+                directory.content_revision,
+                directory.table_slice(4).map(|t| (t[2], t[3], t.len())),
+                directory.table_slice(11).map(|t| (t[2], t[3], t.len())),
+            );
+        }
+    }
+    // Capture all windows: a GOP may leave several refused layouts active.
+    // DCN314 REGION0..2/4..7: top0x19e..0x1a4, offset0x18e..0x19d.
+    for index in (0..8u32).filter(|&index| index != 3) {
+        let slot = if index < 3 { index } else { index - 1 };
+        let top = read(0x19e + slot);
+        let low = read(0x18e + index * 2);
+        let high = read(0x18f + index * 2);
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: VRAM DMUB REGION{index}: top={top:08x} offset={high:08x}:{low:08x}"
+        );
+    }
+    for index in 0..8u32 {
+        let base = read(0x1a5 + index);
+        let top = read(0x1ad + index);
+        let low = read(0x1b5 + index * 2);
+        let high = read(0x1b6 + index * 2);
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: VRAM DMUB CW{index}: base={base:08x} top={top:08x} offset={high:08x}:{low:08x}"
+        );
+    }
 }
 
 fn firmware_reservations(

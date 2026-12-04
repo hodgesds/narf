@@ -655,6 +655,22 @@ impl Hubp {
             blank_stalls: 0,
         }))
     }
+    /// # Safety
+    /// The caller verified this live Phoenix HUBP is unblanked and acquired
+    /// its sole ownership, including the inherited surface and timing.
+    pub(crate) unsafe fn adopt_phoenix(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        instance: u8,
+    ) -> Result<Self, Error> {
+        if Profile::resolve(gpu)? != Profile::Dcn314 {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: forwarded exact pipe and permanent mapping ownership.
+        let mut owner = unsafe { Self::new(gpu, authority, instance) }?;
+        owner.0.blanked = false;
+        Ok(owner)
+    }
     pub fn instance(&self) -> u8 {
         self.0.instance
     }

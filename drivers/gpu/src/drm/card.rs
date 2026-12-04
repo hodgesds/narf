@@ -2763,6 +2763,16 @@ impl Card {
             return Err(CardError::BadGemHandle);
         }
         let info = m::check_fb_cmd(cmd).map_err(|_| CardError::InvalidDimensions)?;
+        if linear
+            && crate::amdgpu_phoenix_kms::registered()
+            && !crate::amdgpu_phoenix_kms::framebuffer_admitted(
+                cmd.pitches[0],
+                cmd.width,
+                cmd.height,
+            )
+        {
+            return Err(CardError::InvalidDimensions);
+        }
         let dcc = object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_GFX12_DCC) != 0;
         let formats = self.all_plane_formats();
         // The linear-primary card is GFX10.3 (Navi22): its BOs carry the

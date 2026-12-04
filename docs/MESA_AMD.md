@@ -170,6 +170,62 @@ user-namespace chroot on the build host; on a Linux host with an amdgpu GPU
 that yields the Linux reference trace for the same binaries
 (`target/narf-mesa-amd/host-check.log`).
 
+## Hardware-required rendering gate
+
+The maintained payload is `verification/data/musl-demo/mesa-amd-smoke.sh`;
+the image recipe installs that file unchanged. For an AMDGPU test, run:
+
+```sh
+MESA_AMD_REQUIRE_HW=1 /bin/busybox sh /mesa-amd-smoke.sh
+```
+
+Under NARF's demo-root launcher, the equivalent payload is
+`chroot_run /bin/busybox sh -c 'MESA_AMD_REQUIRE_HW=1 /bin/busybox sh /mesa-amd-smoke.sh'`.
+It requires an amdgpu node, an AMD-vendor RADV device, AMD-rendered EGL
+GBM contexts and successful triangle pixel readback through both normal and
+forced-radeonsi loading. Any software/virgl/unknown renderer in these EGL
+results, a missing device, wrong pixels or a crashing probe fails the run.
+The explicit lavapipe and llvmpipe exercises are skipped in this mode.
+Device-platform EGL success without a working GBM context fails this gate.
+Failure prints `MESA-AMD-FAIL` and exits nonzero. A `MESA-AMD-OK` from the
+default QEMU compatibility mode is not hardware-rendering evidence.
+
+`MESA_AMD_REQUIRE_HW=1 MESA_AMD_HOST_CHECK=1` also makes the image recipe's
+Linux-host reference check require hardware and propagate failure. Linux
+host success validates the userspace build, not NARF's driver. Native Rust
+transcript regressions for the maintained script run with:
+
+```sh
+rustc --edition=2021 --test verification/data/musl-demo/mesa_amd_gate_tests.rs -o /tmp/mesa-amd-gate-tests
+/tmp/mesa-amd-gate-tests
+```
+
+This probe establishes device enumeration and rendered pixels; full desktop
+acceptance additionally needs KWin's own hardware renderer, a visible active
+output, responsive input/applications and persistence on the writable root.
+
+## Phoenix native desktop checkpoint (2026-12-04)
+
+Physical HawkPoint/Phoenix Radeon 780M boot
+`f9442dc5-be79-479e-b712-fe4a99229e03` passed six native radeonsi shader/pixel
+readbacks, GBM on primary and render nodes, RADV enumeration and the required
+hardware gate. SDDM displayed its Wayland greeter, login succeeded, and the
+installed CachyOS Plasma Wayland session reached its workspace target. The
+user confirmed the visible desktop. No llvmpipe fallback was accepted.
+
+The tested EFI SHA256 is
+`6717a9eb99234483fe83ca42fa305b062e5e5c14491fd7f82904710a6f3373ee`.
+It included the separate writable LUKS/ext4 boot integration, all in-tree
+driver registrations and firmware imported at build time. The GPU checkpoint
+alone does not contain that boot/root integration. Formatting, x86 GPU/input
+clippy and the production EFI build passed; test execution and ARM were
+skipped by request. Other APUs/GPUs are not qualified by this one boot.
+
+Touchpad and Wi-Fi were not functional: the touchpad exposed only generic
+PS/2 input and WCN6855 initialization failed with `LinkDown`. Session services
+also logged compatibility failures. This records successful native graphics
+and visible Plasma, with peripheral and broader desktop qualification open.
+
 ## Results so far (2026-10-17)
 
 **NARF under QEMU** (default backend: virtio-gpu 2D `card0`/`renderD128` +

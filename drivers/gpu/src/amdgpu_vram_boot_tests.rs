@@ -380,6 +380,35 @@ kernel_test_in!(
     vram_boot_v21_driver_area_and_v35_protection
 );
 
+fn phoenix_vram_accepts_observed_reservation_metadata() -> TestResult {
+    // Synthesized from the laptop's reported table revisions and sizes; no
+    // published VBIOS bytes are embedded. FirmwareInfo 3.4 reserves 2 MiB,
+    // while VRAMUsage 2.1 reports no firmware/driver allocation.
+    let mut image = bios();
+    put32(&mut image, 0x154, 2048);
+    image[0x200..0x20c].fill(0);
+    image[0x200..0x204].copy_from_slice(&[12, 0, 2, 1]);
+    let Ok(plan) = plan(128 * MIB, &image, &registers(), &[]) else {
+        return TestResult::Fail("observed Phoenix firmware reservations refused");
+    };
+    if !plan
+        .protected()
+        .iter()
+        .any(|r| r.owner == Owner::FirmwareTail && r.range == (126 * MIB..128 * MIB))
+        || plan
+            .protected()
+            .iter()
+            .any(|r| matches!(r.owner, Owner::FirmwareUsage | Owner::DriverUsage))
+    {
+        return TestResult::Fail("observed firmware tail or zero-usage semantics lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vram",
+    phoenix_vram_accepts_observed_reservation_metadata
+);
+
 fn vram_boot_rejects_unknown_or_impossible_metadata() -> TestResult {
     for (offset, value) in [(0xc2, 1), (0x102, 2), (0x103, 6), (0x203, 3), (0x200, 12)] {
         let mut image = bios();

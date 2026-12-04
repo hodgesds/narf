@@ -16,8 +16,8 @@ esac
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
 case "$boot_id" in ''|*[!a-fA-F0-9-]*) exit 1 ;; esac
 output=/narf-diagnostics/plasma-$boot_id
-mkdir -p "$output/process-maps" || exit 1
-printf 'capture-version: 13-netlog\n' > "$output/capture-version.txt"
+mkdir -p "$output/process-maps" "$output/mesa-stacks" || exit 1
+printf 'capture-version: 14-mesa-waits\n' > "$output/capture-version.txt"
 
 # Keep stream writes bounded and batched: dmesg's per-line writes otherwise
 # force repeated root-filesystem transactions while other services page in.
@@ -137,8 +137,9 @@ kwin_read_snapshots() {
 }
 
 process_snapshots() {
-    local round=0 process comm field thread sample pid
-    local -A mapped_comm=()
+    local round=0 process comm field thread sample pid line nr rsp rip key dest count
+    local -A mapped_comm=() mesa_stack_seen=() mesa_stack_count=()
+    local -a mesa_syscall=()
     while :; do
         # One append per sample: many tiny Btrfs writes distort boot timing.
         printf -v sample '\n===== process sample %d =====\nuptime: %s\n' "$round" "$(</proc/uptime)"
@@ -149,7 +150,7 @@ process_snapshots() {
                 pid=${process##*/}
                 printf -v sample '%spid=%s comm=%s\n' "$sample" "$pid" "$comm"
                 case "$comm" in
-                    systemd|plasmalogin*|plasma-login*|startplasma*|kwin*|plasma*|ksplash*|kded*|konsole*|cachyos-hello|systemd-execut*|systemd-tmpfile*|mount|\(mount\)|dbus*|systemd-logind|systemd-journal*|journalctl|timeout|NetworkManager|wpa_supplicant)
+                    systemd|plasmalogin*|plasma-login*|startplasma*|kwin*|plasma*|ksplash*|kded*|konsole*|cachyos-hello|systemd-execut*|systemd-tmpfile*|mount|\(mount\)|dbus*|systemd-logind|systemd-journal*|journalctl|timeout|NetworkManager|wpa_supplicant|mesa_amd_probe)
                         for field in status syscall wchan; do
                             if [ -r "$process/$field" ]; then
                                 printf -v sample '%s%s:\n%s\n' "$sample" "$field" "$(<"$process/$field")"
@@ -163,6 +164,30 @@ process_snapshots() {
                                     printf -v sample '%s  %s: %s\n' "$sample" "$field" "$(<"$thread/$field")"
                                 fi
                             done
+                            # Only the one-shot rendering gate: retain bounded
+                            # userspace stacks for a wait in Mesa or a DRM ioctl.
+                            # No trap hooks or kernel/hardware memory access.
+                            if [ "$comm" = mesa_amd_probe ] && [ -r "$thread/syscall" ]; then
+                                line=$(<"$thread/syscall")
+                                read -r -a mesa_syscall <<< "$line"
+                                nr=${mesa_syscall[0]-}
+                                rsp=${mesa_syscall[7]-}
+                                rip=${mesa_syscall[8]-}
+                                key=${thread##*/}-$nr-$rsp-$rip
+                                count=${mesa_stack_count[${thread##*/}]-0}
+                                if [[ $nr =~ ^[0-9]+$ && $rsp =~ ^0x[0-9a-fA-F]+$ ]] &&
+                                   ((rsp > 0 && rsp < 0x0000800000000000 && count < 4)) &&
+                                   [ "${mesa_stack_seen[$key]-}" != 1 ]; then
+                                    mesa_stack_seen[$key]=1
+                                    mesa_stack_count[${thread##*/}]=$((count+1))
+                                    dest="$output/mesa-stacks/pid-$pid-tid-${thread##*/}-sample-$round"
+                                    printf 'pid=%s tid=%s syscall=%s\n' "$pid" "${thread##*/}" "$line" > "$dest.txt"
+                                    cat "$process/maps" > "$dest.maps"
+                                    # A fault while reading the target stack must
+                                    # not hold up the independent process stream.
+                                    timeout --kill-after=1s 2s dd if="$process/mem" of="$dest.bin" iflag=skip_bytes,count_bytes skip="$((rsp))" count=4096 status=none &
+                                fi
+                            fi
                         done
                         if [ "${mapped_comm[$pid]-}" != "$comm" ] && [ -r "$process/maps" ]; then
                             cat "$process/maps" > "$output/process-maps/$pid.maps"

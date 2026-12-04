@@ -191,6 +191,9 @@ pub struct DisplayObjectTable<'a> {
     /// walk stops there even if a corrupt `usSize` would otherwise
     /// carry the cursor into non-path data.
     yielded: usize,
+    /// None retains the existing variable-length path format. ATOM firmware
+    /// v1.4/v1.5 uses fixed 16-byte paths and embeds encoder ids at +4/+6.
+    atomfirmware_revision: Option<u8>,
 }
 
 impl<'a> DisplayObjectTable<'a> {
@@ -214,6 +217,52 @@ impl<'a> DisplayObjectTable<'a> {
             n_paths,
             cursor: 8,
             yielded: 0,
+            atomfirmware_revision: None,
+        })
+    }
+
+    /// Select the display table by its master-directory revision. Modern
+    /// atomfirmware v2.1 stores displayobjectinfo at index 22, not the old
+    /// slot 0x05. The v1.4/v1.5 paths are fixed-size records (atomfirmware.h),
+    /// with object id at 0, encoder at 4, and device tag at 12.
+    pub fn from_vbios(vbios: &'a [u8]) -> Result<Self, DisplayObjError> {
+        let header = crate::atombios::header::parse_rom_header(vbios)
+            .map_err(|_| DisplayObjError::Truncated)?;
+        let directory = crate::atombios::tables::MasterDataTable::parse(vbios, &header)
+            .map_err(|_| DisplayObjError::Truncated)?;
+        if (directory.format_revision, directory.content_revision) != (2, 1) {
+            if directory.format_revision >= 2 {
+                return Err(DisplayObjError::UnsupportedVersion(
+                    directory.content_revision,
+                ));
+            }
+            let atom = crate::amdgpu_atombios::Atombios::parse(vbios)
+                .map_err(|_| DisplayObjError::Truncated)?;
+            return Self::parse(
+                atom.data_table(0x05)
+                    .map_err(|_| DisplayObjError::Truncated)?,
+            );
+        }
+        // linux: offsetof(atom_master_list_of_data_tables_v2_1, displayobjectinfo) / 2
+        let raw = directory
+            .table_slice(22)
+            .ok_or(DisplayObjError::Truncated)?;
+        if raw.len() < 8 {
+            return Err(DisplayObjError::Truncated);
+        }
+        if raw[2] != 1 || !matches!(raw[3], 4 | 5) {
+            return Err(DisplayObjError::UnsupportedVersion(raw[3]));
+        }
+        let n_paths = usize::from(raw[6]);
+        if raw.len() < 8 + n_paths * 16 {
+            return Err(DisplayObjError::Truncated);
+        }
+        Ok(Self {
+            raw,
+            n_paths,
+            cursor: 8,
+            yielded: 0,
+            atomfirmware_revision: Some(raw[3]),
         })
     }
 
@@ -243,8 +292,11 @@ impl<'a> DisplayObjectTable<'a> {
     /// The chain starts at `path_off + 8` and continues until
     /// either the sentinel or the path's `usSize` bound.
     pub fn chain_at<'b>(&'b self, path_off: usize, path_size: usize) -> ObjectLinkIter<'b> {
-        let start = path_off + 8;
-        let end = (path_off + path_size).min(self.raw.len());
+        let (start, end) = match self.atomfirmware_revision {
+            Some(revision) => (path_off + 4, path_off + if revision == 4 { 8 } else { 6 }),
+            None => (path_off + 8, path_off.saturating_add(path_size)),
+        };
+        let end = end.min(self.raw.len());
         ObjectLinkIter {
             raw: self.raw,
             cursor: start,
@@ -263,6 +315,37 @@ impl<'a> DisplayObjectTable<'a> {
     /// words as path headers. A `usSize` below 8 is corrupt; the
     /// walk steps the header so a bad record cannot stall it.
     pub fn next_with_chain(&mut self) -> Option<(DisplayPath, ObjectLinkIter<'a>)> {
+        if let Some(revision) = self.atomfirmware_revision {
+            while self.yielded < self.n_paths {
+                let off = self.cursor;
+                self.cursor += 16;
+                self.yielded += 1;
+                let word =
+                    |index| u16::from_le_bytes([self.raw[off + index], self.raw[off + index + 1]]);
+                let connector = ObjectLink::from_raw(word(0));
+                let encoder = ObjectLink::from_raw(word(4));
+                // bios_parser2 skips encoder-only and generic object paths.
+                // They do not describe a connector or grant an encoder route.
+                if !connector.is_connector() || connector.enum_id == 0 || !encoder.is_encoder() {
+                    continue;
+                }
+                return Some((
+                    DisplayPath {
+                        device_tag: word(12),
+                        connector_kind: ConnectorKind::from_object_enum(connector.instance),
+                        connector_index: connector.enum_id,
+                        gpu_object_id: 0,
+                    },
+                    ObjectLinkIter {
+                        raw: self.raw,
+                        cursor: off + 4,
+                        // v1.5's +6 word is reserved USB-C data, not an encoder.
+                        end: off + if revision == 4 { 8 } else { 6 },
+                    },
+                ));
+            }
+            return None;
+        }
         if self.yielded >= self.n_paths {
             return None;
         }

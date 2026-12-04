@@ -96,6 +96,103 @@ epoch lease. Adopted native scanouts require their owner's live publication;
 boot GPU quarantine refuses copy targets. This does not grant a physical
 fbdev mmap of rebased generic scanouts.
 
+### Firmware framebuffer KMS: sysfb and simpledrm
+
+`sysfb` is Linux's `drivers/firmware/sysfb.c` and
+`drivers/gpu/drm/sysfb/simpledrm.c`. It publishes the boot framebuffer as a
+fixed-mode KMS card when no native display driver registered one.
+
+- `sysfb::record_boot_framebuffer(GenericFb)`: called by
+  `narf_fb::register_generic`. The first framebuffer is kept, with its
+  physical address. `boot_framebuffer()` returns it.
+- `sysfb::register` is the `simpledrm` `Stage::Late` initcall. It runs
+  after `bochs-drm-card` and every PCI probe, and before the devfs and
+  sysfs bridges. `decide(boot, claimed, present_cards)` is its rule:
+  - `Publish` needs a linear 32-bpp framebuffer with a whole-pixel pitch
+    of at least one row, no claim on its range, and no registered DRM
+    card that is still present.
+  - Otherwise it returns `NoFramebuffer`, `Unusable`, `Claimed` or
+    `NativeCard`.
+  - A native driver for the boot display therefore always wins: bochs,
+    virtio-gpu, Intel's display or fixed-mode card, amdgpu Navi 2x/4x.
+- The card (`SimpleDrmCard`, `fixed_mode_card`) is shaped like simpledrm's:
+  - `DRM_IOCTL_VERSION` reports `simpledrm`, `DRM driver for
+    simple-framebuffer platform devices`, 1.0.0.
+  - CRTC 1, encoder 2 (`DRM_MODE_ENCODER_NONE`) and connector 3
+    (`DRM_MODE_CONNECTOR_Unknown`, connected).
+  - The only mode is the boot geometry as `DRM_MODE_INIT(60)`: no blanking,
+    a clock of `w*h*60/1000` kHz, `DRIVER|PREFERRED`, published as the
+    connector's native timing, so SETCRTC accepts only it.
+  - The primary plane takes `XRGB8888` only (`drm_sysfb_build_fourcc_list`).
+  - The CRTC starts enabled in that mode, as fbdev emulation leaves
+    simpledrm's.
+- Dumb buffers, ADDFB/ADDFB2, SETCRTC, PAGE_FLIP (with flip-complete
+  events) and DIRTYFB present by CPU copy into the boot framebuffer, under
+  the scanout lease above. DIRTYFB copies only the rows its clip rectangles
+  cover. The first copy takes the framebuffer from the console. The
+  device's last close gives it back.
+  - LINUX-GAP: simpledrm is `DRIVER_ATOMIC`. This card takes legacy KMS
+    only, as the bochs card does, and `DRM_CLIENT_CAP_ATOMIC` is
+    `EOPNOTSUPP`.
+  - A console adopted onto another scanout (an AMD external DP stream)
+    no longer matches the boot framebuffer, so the card's copies are
+    dropped.
+- A dumb buffer exported through PRIME re-imports on the same present card
+  through either primary-node open. This resolves the existing live
+  card-global GEM handle and its exact retained backing before attempting a
+  VirtIO resource import. A different card or stale backing returns EINVAL;
+  an unplugged card returns ENODEV. This retains the legacy card-global
+  namespace; it does not create an independent per-open GEM handle.
+- `sysfb::remove_conflicting_framebuffers(base, size, name)` is
+  `aperture_remove_conflicting_devices`. A native driver calls it with
+  each range it is about to drive, before it registers its own card.
+  - If the boot framebuffer overlaps the range, the range is claimed and
+    the call returns `true`.
+  - A published simpledrm card is then unplugged: its minor leaves sysfs
+    with a `remove` uevent, and the card is never published again.
+  - A native DCN 3.1.4 KMS on Phoenix takes the display back this way.
+
+The registry gains what the card needs:
+
+- `DrmCard::render_node()` (default `true`): `false` means no
+  `renderD<N+128>` in devfs or sysfs, as for a driver without
+  `DRIVER_RENDER`.
+- `DrmCard::platform_device() -> Option<PlatformDevice { name, driver }>`
+  (default `None`): the minor hangs off a platform device instead of a PCI
+  function (`drm_sysfs_bridge::populate_platform_card_node`).
+  - simpledrm's device is `simple-framebuffer.0`, driver
+    `simple-framebuffer`, with modalias `platform:simple-framebuffer`.
+  - It sits under the PCI display function whose memory `resource` holds
+    the whole framebuffer (`sysfb::parent_pci`, `sysfb_parent_dev`), or
+    under `/sys/devices/platform`.
+  - It has `subsystem` and `driver` links, and the
+    `/sys/bus/platform/{devices,drivers/simple-framebuffer}` entries.
+  - The minor is `.../simple-framebuffer.0/drm/card<N>`, linked from
+    `/sys/class/drm` and `/sys/dev/char/226:<N>`. Its `device/uevent`
+    carries `DRIVER=simple-framebuffer`.
+  - libdrm's platform bus info needs `OF_FULLNAME` and fails here, as it
+    does for simpledrm on x86 Linux.
+  - `remove_platform_card_node(N)` undoes the minor.
+- `drm_registry::unplug(N)` is `drm_dev_unplug`. The index stays allocated.
+  - `is_present(N)` turns false. The card leaves `/dev/dri`, and every
+    ioctl on an existing open fails with `ENODEV`.
+  - `has_render_node(N)` is `is_present(N) && render_node()`.
+
+amdgpu registers no DRM card for `Family::Phoenix` (Phoenix1/2 and
+HawkPoint1 `1002:1900`): `amdgpu::publishes_drm_card`. Its DCN 3.1.4 path
+publishes no KMS state, so such a card answered every KMS ioctl with
+`ENOTSUP` and hid the boot framebuffer from simpledrm.
+
+- The probe's other effects are unchanged: PM registration, backlight,
+  `CONTROLLER` for the `Stage::Late` display and `amdgpu-usbc` initcalls,
+  and the boot framebuffer record.
+- Every other family registers its card as before.
+
+The `drivers/gpu/simpledrm` kernel tests cover the publication rule, the
+amdgpu rule, the fixed mode, the parent lookup, the platform sysfs topology,
+and, on x86_64 over the live scanout, the KMS ioctls, presentation, master
+arbitration and takeover.
+
 ### Intel USB-C display transports
 
 Display-14 Meteor/Arrow Lake external sessions accept DP-alt pin D with
@@ -12486,6 +12583,15 @@ including SDMA2/3). `amdgpu_vm::VmState` tracks sixteen ring slots. Fences are r
 by `amdgpu_cp_navi22::FenceReader` (`ColdBoot::client_fence_reader`) without
 the owner. `unregister` runs at the start of recovery.
 
+The GFX11 client watchdog re-samples completion at the hang deadline before
+blaming the oldest still-pending job. `RingBackend::diagnose_timeout` is a
+failure-only hook before withdrawal; Phoenix reports the job and separate
+VM-programming writeback slots, expected sequence and VMID, then its retained
+queue/MQD state under current device authority. The VM fence precedes client
+IBs, so these observations distinguish a missing pre-IB completion from a
+missing job completion without claiming a physical cause. The default hook
+is empty. No success-path logging or synthetic retirement is added.
+
 Client page tables live in the card's VRAM, as `amdgpu_vm_pt_create` places
 them on a dGPU (`AMDGPU_GEM_DOMAIN_VRAM` unless `is_app_apu`); MMHUB cannot
 walk the system-RAM tables NARF used before (the RX 6750 XT's VCN faulted
@@ -12509,7 +12615,17 @@ following `amdgpu_vm_clear_freed`'s same-VM dependencies and
 sampling those jobs through the edit, excluding new submission publication.
 Waits have a five-second deadline; cancellation, timeout, device loss or an
 error without hardware retirement leaves the mappings and PTEs intact.
-The synchronous entry returns `Busy` for pending work. The ioctl snapshots
+The synchronous entry returns `Busy` for pending work, including input
+syncobj fences. Input-fence waits occur before card placement admission,
+matching `amdgpu_gem_add_input_fence` before Linux's buffer reservations;
+otherwise a producer requiring that admission cannot submit the work that
+signals the fence. The wait retains the original fence references and
+aborts on terminal card loss. A zero input handle or a syncobj without a
+submitted payload is `InvalidData`; an unknown handle is `NotFound`, and a
+nonempty array at a null pointer is `BadAddress`, before any VA mutation.
+Admission is acquired afterwards, then the
+VM's prior jobs are sampled anew and physical retirement is required before
+a destructive edit. The ioctl snapshots
 its request before parking and executes that same snapshot; disjoint MAP
 does not drain older jobs. Holding backing references alone is insufficient:
 running shaders must retain their translations too.
@@ -12529,9 +12645,9 @@ recovery teardowns withdraw it. GFX12 VRAM directories are
 `vram_base_offset + mc - vram_start | VALID` (`gmc_v12_0_get_vm_pde`; GMC12
 never sets `translate_further`, so no BFS/TF bits) and never carry
 `AMDGPU_PDE_PTE_GFX12`, which marks only a leaf directory. Phoenix registers
-no table heap and keeps system-RAM tables with per-entry cache flushes
-(LINUX-GAP: Linux uses GTT tables only for `is_app_apu` parts; Phoenix's go
-to its carve-out VRAM).
+a table heap in its CPU-visible carve-out VRAM, with the same MC-to-PA
+encoding and HDP commit, before publishing its native client submitter;
+Linux uses GTT tables only for `is_app_apu` parts.
 
 Job fences carry Linux's `dma_fence.timestamp`: the jobs tracker stamps
 every job the sample that completes it with `CLOCK_MONOTONIC` now (as
@@ -14988,6 +15104,377 @@ Discrete GPUs retain their older ROM-version fallback, which does not supply
 loader data. Boot ACPI tables and GPU mappings must remain readable during
 the probe's unsafe acquisition operation.
 
+### Phoenix / HawkPoint native display admission
+
+`amdgpu_rdna2::options::BootOptions::phoenix_native_display` parses
+`amdgpu.phoenix_native_display` and defaults to false. For
+`Family::Phoenix` (Phoenix1, Phoenix2 and HawkPoint1),
+`amdgpu_platform::prepare()` refuses the native PSP/DMCUB display handoff
+before opening firmware unless this option is enabled. Firmware staged in
+an initramfs or installed on the root filesystem does not opt a boot in.
+The existing DAL mailbox attachment remains available when handoff is refused
+before inherited DMCUB retirement; after retirement it is blocked. The boot
+framebuffer remains reserved. Other families retain their existing policy.
+
+With the option enabled, `amdgpu-usbc` starts immediately if the registry
+already holds the handoff's PSP image and DMCUB firmware and, with
+`amdgpu.rdna2_accel` enabled, the complete graphics set. Otherwise it
+defers both native startup and DAL attachment. The public
+`register_rootfs_firmware_initcalls()` registers the Stage::Late
+`amdgpu-phoenix-display` initcall after `firmware-scan-rootfs`; the frame
+boot path calls it immediately after registering that scan. The deferred
+initcall requests the exact MP0-selected PSP image and DCN-selected DMCUB
+name and the enabled graphics set through `narf_firmware::request`, outside
+the GPU controller lock, then runs the existing startup path. Failed requests retain the existing
+handoff refusal and DAL fallback. Firmware authentication and unsigned
+admission remain owned by the firmware registry.
+
+`amdgpu_phoenix_handoff::INITRAMFS_GLOBS` names the five build-time glob
+patterns covering the thirteen Phoenix firmware entries. It is packaging
+metadata and grants no display or firmware authority. Native Phoenix
+startup remains opt-in pending silicon validation.
+
+### Phoenix / HawkPoint graphics firmware
+
+`amdgpu_phoenix_firmware::Firmware::open(gpu, registry_read_cap)` admits
+only Phoenix1/Phoenix2/HawkPoint1 with discovered GC11.0.1, MP0 13.0.4,
+SDMA6.0.1, one VCN4.0.2 and DCN3.1.4. It performs no device I/O. Every
+registry and blob read invokes its capability; the result owns immutable
+copies of all ten graphics/media containers before any upload begins.
+`Image::parse(source, bytes)` checks bounded, aligned container/payload
+ranges and exact header/IP identities. GC11 F32 CP containers reuse the
+reviewed CP/RLC layouts with a GC11 identity; RS64 CP containers are refused
+until their startup is implemented. SDMA v2 splits context/control threads;
+MES and IMU split instructions/data. DMCUB uploads only signed instructions.
+Header CRC is not authentication; PSP remains the signature verifier.
+
+The sched MES name follows Linux `amdgpu_mes_init_microcode`: try
+`gc_11_0_1_mes_2.bin`, then `gc_11_0_1_mes.bin` only when absent. Invalid or
+rejected assets never trigger this fallback. KIQ uses its own `mes1` image.
+`Firmware::mes_start_addrs()` returns each image's instruction PC as
+`[sched, KIQ]`; an image's data PC is not a second pipe's instruction PC.
+The deferred rootfs loader uses the same filename policy and checks all
+enabled graphics sources even when TOC/DMCUB are already staged.
+
+`Loader::set_graphics_phoenix(set)` requires a prepared Phoenix PSP session,
+no existing graphics set and signed DMCUB instructions identical to the
+display loader's copy. `Psp::load_gfx_phoenix(set)` preflights the complete
+set, then uploads in Linux UCODE_ID order: SDMA threads, PFP/ME/MEC, sched
+MES and KIQ code/data, IMU code/data, RLC restore lists and RLC_G, VCN,
+DMCUB. AUTOLOAD_RLC immediately follows RLC_G. Phoenix PMFW is BIOS-resident;
+no synthetic SMU image is loaded. `wait_gfx_boot_phoenix()` requires CP idle
+and BOOTLOAD_COMPLETE at GC11.0.1's RLC offset 0x4e7e, not GC11.0.0's 0x4e82.
+Only this proof publishes MES PCs to the existing sixteen-stage coordinator.
+Phoenix's IH, GMC PASID layout and MES resource segments admit OSSSYS6.0.1
+as well as 6.0.0: Linux selects ih_v6_0 for both and uses the same 6.0.0
+offset headers. This addition is Phoenix-specific; other family gates stay
+unchanged. The captured running-Linux HawkPoint metadata is 6.0.1.
+MES resource packets copy raw discovery dword segment bases, including high
+firmware segments outside the CPU MMIO aperture, as Linux copies reg_offset;
+CPU byte-address conversion and MMIO bounds do not apply to this metadata.
+Phoenix topology/revision reads admit only NBIO7.7.0/7.7.1, using BASE_IDX2
+strap dword0x15 (`nbio_v7_7_get_rev_id` / nbio_7_7_0_offset.h), bounded by
+BAR5. The older 7.x default0x11 is not the Phoenix revision strap. Revision
+extraction is bits27:24; external revision for GC11.0.1 is strap revision+1.
+`amdgpu_mes::build_set_hw_resources_1(cleaner_shader_fence)` serializes
+MES11 opcode 19 with packed dword-1 API status, dword-7 info-context enable
+and dword-13 cleaner-fence address. It accepts a complete aligned page in
+48-bit MC space; native mode leaves SR-IOV info address/size zero. This is
+not MES12's layout. The Phoenix coordinator reserves an owned VRAM page,
+zeros it through the current capability and publishes its exclusion before
+submitting. Scheduler revision >=0x52 (low twelve version bits) requires this
+command to complete before mapping client-capable kernel queues; failure
+stops bring-up and retains the page. `MesProof::hw_rsrc_1_completed` records
+whether this firmware required and completed it, false for older firmware.
+Before initializing MES queues, Phoenix rejects zero/all-ones firmware reads
+and schedulers below revision0x47: only the legacy-kernel-queue ADD_QUEUE path
+is implemented. MES doorbell indices are DWORD indices in both the MQD and
+BAR2 (`index * 4` bytes for a64-bit store); assignment-enum QWORD indices
+must be converted before constructing a MES queue. The Phoenix coordinator
+bounds every direct dword access against BAR5 and validates SDMA0 through
+MINOR_PTR_UPDATE0xb5, including its poll-address and doorbell-offset registers.
+Boot scratch probes convert the coordinator's byte bases to discovery DWORD
+bases before encoding SET_UCONFIG_REG; the CPU poll addresses that same resolved
+register. ComputeContext IB control includes INDIRECT_BUFFER_VALID(bit23), as
+GFX11 compute requires; GFX keeps its separate control encoding.
+Partial/cancelled uploads refuse retry and normal TMR release; unsafe reset
+teardown retains its existing all-consumers-reset contract.
+
+Firmware acceptance alone does not advertise client work. Native Phoenix
+client publication is a further gate, described below. Hardware desktop
+acceptance requires AMD/radeonsi rendering, GPU fence completion and a
+writable test root; llvmpipe/softpipe/lavapipe are failures.
+The maintained Mesa smoke exposes `MESA_AMD_REQUIRE_HW=1`: it skips explicit
+software exercises and requires an AMD DRM node, AMD-vendor RADV device and
+AMD EGL pixel readback with no fallback renderer. Its failure exits nonzero;
+the default compatibility smoke's success is not hardware acceptance.
+Local Linux reference: `b90c984d615e`, amdgpu_ucode.{h,c}, amdgpu_psp.c,
+amdgpu_mes.c, gfx_v11_0.c and imu_v11_0.c.
+
+### Phoenix kernel-memory and cold-start contract
+
+Phoenix kernel queues use the shared AMD `amdgpu_kernel_memory` allocator
+with the inventory-derived CPU-visible VRAM pool. CPU pointers, PCI/DMA
+addresses and GPU MC addresses remain distinct. All GFX/compute/SDMA/MES
+rings, MQDs, EOPs, shadows, writebacks, clear-state storage and test IBs,
+including the late client writeback, stay owned and pinned. Publication uses
+an ordered HDP flush before the doorbell. A dropped VRAM allocation is
+quarantined until a proven complete reset permits reclamation. Existing
+coherent-memory users retain their explicit GPU-mapping responsibility;
+this path opens no identity host-memory aperture. Preparing empty client
+GPUVM roots does not create a kernel GART.
+
+The opted-in native graphics path excludes the independent telemetry
+producer from its SMU mailbox. Before replacement modifies inherited DMCUB
+state, the platform calibrates the boot clock and preflights the complete firmware set, TOC and DMCUB layout and
+inventories active scanouts/cursors/VM clients. Its capability-bound,
+non-cloneable retirement receipt identifies the exact permanent register
+mapping, retains exclusive mailbox ownership and requires readback of
+DMCUB reset, hub reset and disabled execution. Only then may REGION0/1/2/4–7
+and CW2–7 be cleared. Secure PSP CW0/1, other clients, scanouts, cursor and
+firmware exclusions remain reserved. Cancellation and failure block DAL
+firmware attachment after retirement; the existing claim transfers into the
+replacement loader. The early wait is self-waking and may use the IRQ-safe
+sync bridge while the controller lock is held.
+
+Phoenix's physical-device init follows Linux's phase boundaries:
+COMMON/NBIO (request policy, HDP remap and global doorbell aperture),
+MMHUB VMID0 with HDP/TLB completion, then IH, all before PSP ring creation.
+The PSP loads TOC/TMR and the firmware set, issuing AUTOLOAD_RLC immediately
+after RLC_G. SMU initialization and display/DMCUB boot follow. Only then does
+GC wait for CP idle and RLC boot completion, enable GFXHUB, program golden
+settings/constants, start MES-KIQ and map compute/GFX queues. SDMA startup
+and its IV proof follow GC, then media/client publication. A non-cloneable
+early-hardware receipt transfers the original GMC, IH and SMU owners into
+the graphics coordinator. Late GFX initialization verifies the retained
+MMHUB receipt without clearing its backing pages or reprogramming MMHUB.
+Failure or cancellation spends a phase; retry requires the existing verified
+all-engine reset contract and fresh owners, retaining published allocations.
+
+Phoenix SMU uses MP1 window1 C2PMSG66 as **message**, C2PMSG82 as
+**argument/result**, and C2PMSG90 as response. Version discovery reads the
+driver interface before PMFW, logs an interface mismatch as Linux does,
+and issues no sentinel-echo probe. Cold boot sends EnableGfxImu(0x16,1)
+before media power-up and display/GC startup; reset skips IMU enable.
+Control exchanges use a cooperative two-second deadline. PSP control waits
+require `(CTRL & 0x8000ffff) == 0x80000000`, including readiness, CREATE and
+DESTROY acknowledgements. Completed bare-metal firmware replies use Linux's
+warning policy for nonzero status; fence timeouts and unproven secure-memory
+teardown remain failures. Failure-only diagnostics identify the exact wait,
+command/type, sequence, control registers, observed fence and CP/RLC status.
+
+The GC11 initialization helpers are shared; the production selector currently
+requires the validated Phoenix GC11.0.1/NBIO7.7.0 profile. They establish
+SH_MEM_CONFIG and private/shared aperture bases for driver VMIDs0–7, clear
+user GDS/GWS/OA access while preserving VMID0, program GRBM timeout and CP
+context/device constants, install an owned CSIB and enable SRM on the
+PSP-loaded RLC path, then explicitly unhalt F32 ME/PFP/MEC. They do not
+restart PSP-loaded RLC or admit KFD/RS64 queues. GFX startup executes the
+clear-state stream and observes a RELEASE_MEM fence before the IB probes.
+Both queue descriptors must be populated and flushed before MES mapping.
+
+Before MMHUB and IH are enabled, NBIO7.7 common startup programs request/strap
+policy through the serialized PCIe INDEX2/DATA2 pair (NBIO segment0, DWORD
+offsets0x0e/0x0f), remaps HDP and opens the global doorbell aperture. Regular
+register IDs convert from DWORDs to byte addresses at that boundary. MM_INDEX
+is not the transport for high NBIO/SMN registers. IH control follows MMHUB
+initialization and precedes IH enable. GC/SDMA startup later establishes the self-ring aperture
+and routes SDMA0's DWORD-index0x200 range of20 through RSMU INDEX/DATA. The
+RSMU selector carries the target register's **byte** address (`reg * 4`), not
+the DWORD ID. High NBIO register IDs are never CPU BAR offsets. PCIe and RSMU
+transactions use the shared latch for the complete read/modify/write; RSMU
+selection is restored and posted on success and error. Failures retain their
+phase, transport, target byte address and access/readback details. Polled IH disables host dummy-memory reads. Phoenix uses
+IH ring0 without ring1 redirects, following the APU routing policy. Its
+interrupt proof drains stale IVs, submits an aligned SDMA FENCE+TRAP and
+requires both the exact SDMA0/client0x0a/source49/queue0 IV and its writeback.
+Overflow cannot satisfy the proof. This proves polled IV delivery; it does
+not establish host MSI delivery. Other families retain their own selection.
+
+Boot GFX/compute IB probes use the same256-DWORD padded ring publication
+and RELEASE_MEM fence protocol as production submission, with distinct
+compute INDIRECT_BUFFER_VALID encoding. SDMA packets use eight-DWORD
+alignment and byte read pointers are converted to DWORD capacity units.
+Phoenix MES commands use a2.1-second deadline, yield and invoke current
+capability on each publication/poll. The hardware read-pointer slot is
+separate from command status. Phoenix SMU messages likewise use cooperative
+elapsed-time waits. Cancellation/timeout leaves command storage spent until
+reset, preventing a late completion from satisfying a new command. Reset
+teardown quarantines the TMR until all engine consumers have proven reset;
+PSP ring destruction alone cannot authorize its memory reuse.
+
+These source and fixture contracts do not establish silicon qualification
+for another APU or discrete GPU. Native AMD rendering and writable-root
+checks remain required on each physical desktop trial; software rendering
+cannot satisfy admission.
+
+### Phoenix IH register semantics
+
+IH6 readback errors carry the BAR byte address, mask, expected and observed
+values through `Interrupts(Readback { .. })`. Ring addresses and stable control
+fields remain verified. WPTR readback checks only its writable OFFSET; hardware
+RB_LEFT_NONE/RB_MAY_OVERFLOW/RB_OVERFLOW status does not have to echo a zero
+pointer write. Overflow-clear follows the Linux 0→1→0 command sequence while
+readback verifies stable fields, including when command bits self-clear. Each
+enabled ring receives the sequence at enable and on overflow recovery.
+Phoenix and Strix Point use only ring0, following Linux's APU gate, and do not
+program the ring1 client redirect table. HDP posting
+read failures propagate instead of being ignored. Published ring storage stays
+quarantined on error, revocation or cancellation, and real generated IV/fence
+proofs remain required before graphics admission.
+
+### Phoenix memory geometry and queue startup
+
+GMC11 derives framebuffer bounds from MMHUB `FB_BASE` plus NBIO `MEMSIZE`,
+and MC-to-PA translation from MMHUB `FB_OFFSET`, as Linux
+`gmc_v11_0_vram_gtt_location` does. Pre-PSP startup does not depend on the
+GFXHUB framebuffer copy or either inherited `FB_TOP`. IH consumes the same
+retained GMC bounds. PSP, DMCUB and the boot inventory use MEMSIZE for bounds;
+PSP/DCN base and offset must agree with GMC before PSP ring publication.
+Allocations remain bounded to installed VRAM, the CPU-visible BAR mapping,
+the 48-bit address space and existing client/firmware exclusions.
+
+Phoenix uses the asynchronous GFX/MES queue path: initialize descriptors,
+program both CP graphics and compute doorbell ranges before MES queue mapping,
+then map and start the owned queues. It does not also activate legacy CP_RB0
+registers for the same ring. SDMA6 startup programs the semaphore timeout,
+watchdog and UTCL1 response/cache policy, preserves unrelated F32 bits and
+releases HALT/TH1_RESET before RB/IB enable. Generic register sequences post
+writes without treating hardware-owned/reset fields as immutable. Stable
+configuration checks and actual firmware/fence/IV execution proofs remain
+mandatory. Failure-only diagnostics retain the rejecting geometry/readback
+and CP/MES/SDMA status; they do not run in successful polling paths.
+
+Phoenix's SOC21 `GRBM_GFX_CNTL` writes use bounded posting reads without
+requiring an identical selector echo. Firmware versions remain independently
+validated after selection. Non-awaiting selection scopes restore neutral
+state on successful and failed operand access. MES global reset/activation
+uses neutral selection; per-pipe selection covers entry-point writes only.
+Only the KIQ HQD is programmed by the host. Scheduler MQD publication is
+followed by KIQ PM4 `MAP_QUEUES` (ME2, engine5) and `WRITE_DATA` to the seeded
+scratch register, padded to256 DWORDs. The scratch change must occur within
+100ms before `SET_HW_RSRC` or any scheduler API is submitted. KIQ remains
+spent after publication, including cancellation/failure; MES owns it after
+the handoff. `Error::KiqRing { observed }` identifies a failed execution proof.
+Owned MES publication propagates HDP/authority failures and rejects incomplete
+or unaligned64-bit BAR2 doorbells. Failure-only state includes selected MES
+versions, PCs and HQD state, always restoring the selector before returning.
+
+Phoenix GC11 graphics and compute rings allocate 2048 DWORDs, matching
+Linux's max1024-DWORD submission and two hardware submissions. Each `Ring`
+retains its logical capacity; wrapping, free space, read-pointer
+normalization and MQD queue-size encoding use that same value. Existing default
+constructors retain their1024-DWORD layout for other owners. GC11 constructors
+select the larger geometry explicitly. The960-DWORD clear-state block plus
+first startup commit pads to 1024 DWORDs. A separate 256-DWORD scratch-probe
+commit follows, leaving 768 raw DWORD slots (767 publishable with the
+reserved slot) before any read-pointer update.
+`GfxContext::start_gc11` publishes clear state plus SET_UCONFIG_REG, without
+creating a job fence. The coordinator seeds the scratch register and requires
+the GPU-written value within100ms; `Error::GfxRing { observed }` identifies a
+failed startup proof. Subsequent GFX/compute IB and production-frame fence
+proofs remain required before DRM publication. Failure-only diagnostics include
+owned queue addresses, capacity, doorbell, producer/consumer/shadow pointers,
+fence values, MQD words and selected graphics HQD state. They do not run on
+successful submissions or polling paths.
+
+### Phoenix native client submission and inherited-mode KMS
+
+`amdgpu_phoenix_client::register(&mut PhoenixColdBoot)` is internal platform
+publication, after all sixteen boot stages. It transfers the original tested
+GFX and compute queues once, retains their backend/heap in the coordinator,
+installs the common GC11 preamble and requires fresh production-frame fence
+proofs on both queues. Probe slots never alias client job or VM fences.
+Only then does it register the bound PCI identity's amdgpu DRM card and the
+common GFX11 submitter. The platform publishes that late card's PCI sysfs
+ancestry, primary/render devnum links and replayable udev ADD events after
+INFO/KMS preparation; a missing PCI projection withdraws the queues. `ACCEL_WORKING` requires that published identity,
+installed preamble and a live nonterminal engine. Failure does not advertise
+acceleration or return the transferred queue backing to the allocator.
+
+The exact layout gate is GC11.0.1, NBIF7.7.0/7.7.1, OSSSYS6.0.0/6.0.1,
+HDP5.2.1 and the validated firmware profile. GFX/compute invalidators are
+0/1; firmware retains 2/3/5 and the CPU uses 17. Client VMIDs are 1–7,
+with dedicated VM writebacks, no retry/page-in, and VRAM page tables with
+MC-to-physical translation. NBIO7.7 HDP request/done are bank2 dwords
+0x106/0x107, masks1/4; HDP5.2 has no read-cache invalidate callback. Ring
+commits include GC11's 256-dword alignment in their single capacity check.
+The32-bit readback is normalized modulo the actual ring capacity, so
+wrapped ring indices and cumulative reports select the same consumer lap.
+Every padded publication keeps one DWORD unused: equal modulo indices then
+mean empty, never full. Admission checks the entire padded frame before
+any store and refuses a frame as large as the ring; startup, boot probes
+and client emissions all use this same rule. This consumer index grants
+ring space only; observed job fences remain the only retirement receipts.
+A backend capacity refusal always yields before retrying, including before
+the first client job exists or when the throttle fence already signalled.
+The original ten-second admission deadline bounds every such retry; failure
+records the owned queue state and returns Busy without publishing a job.
+No secondary GFX, SDMA or media client queue is published by this owner.
+
+`RingBackend::withdraw()` closes physical admission; it does not supply a
+retirement receipt. Every native lifetime uses a distinct ticket epoch.
+Unregister, faults, cancellation and the 10-second hang watcher wake API
+waiters with errors while unconfirmed hardware resources remain retained.
+Only observed writebacks retire client jobs. The coordinator keeps GFXOFF
+excluded for the whole queue lifetime; Phoenix suspend/resume remains
+unsupported and is refused before hardware changes when clients exist.
+
+A generation-bound service polls/drains the selected IH6 rings in bounded batches
+(Phoenix ring0 only)
+(at most sixteen vectors per ring per pass), yields when more remain, and
+resamples real fence slots even after a recovered overflow. This is a polling
+service, not an IRQ-delivery proof. Client context fault masks preserve the
+existing geometry/default-page policy. GC/VMC source0 faults read the proper
+hub status, perform GC's dummy read, acknowledge only status bit0 and cache
+the PASID/address/status/hub. A nonzero VM fault or GC CP source183–185
+withdraws all client queues. EOP181 is only a wake hint. Released PASIDs
+remain quarantined until subsequent complete IH drains. Service generations
+are closed before reset so stale tasks cannot drain a replacement owner.
+
+`amdgpu_info_phoenix` publishes the actual harvested GC topology/revision,
+loaded firmware metadata and running MES versions; it does not grant media,
+preemption, TMZ or gang submission. `READ_MMR_REG` permits only one cached
+GB_ADDR_CONFIG word at alias0x263e/canonical0x13de, instance0xffffffff,
+flags0. The timestamp reader uses HawkPoint's discovered SMUIO13.0.7 bank1
+GC11 golden counter pair0x2d/0x2e and HDP5.2.1 live-device probe; every
+sample invokes current device authority. Other layouts are refused.
+
+`amdgpu_phoenix_kms::{prepare,publish}` separately claims a single inherited
+DCN3.1.4 HUBP/OTG. Preparation proves the exact active linear8888 GOP buffer,
+pitch, viewport, routing and both in-use addresses, plus a hardware frame
+counter advance before publication. `Flip::new_phoenix` and
+`Hubp::adopt_phoenix` are unsafe ownership constructors for that proved pipe;
+other generations retain their existing constructors. DCN3.1.4's shifted
+OTG tail registers are selected explicitly. Firmware link/timing/pacing are
+retained. The sole nominal60Hz fixed-mode descriptor follows sysfb policy;
+it is not a claim that the mode was newly programmed or measured at60Hz.
+
+The card advertises one full-screen primary, XR24/AR24, LINEAR, original
+extent/pitch, native atomic commits and hardware frame-count vblank sampling.
+No overlays, hardware cursor, scaling, new modes, gamma, HDR, VRR or color
+controls are advertised. Userspace must preserve explicit modifier negotiation
+(`DRM_CAP_ADDFB2_MODIFIERS` and the primary's LINEAR-only `IN_FORMATS` blob).
+The CachyOS native wrapper enables KWin modifier support; disabling it makes
+KWin ignore the blob and request implicit layouts that this owner cannot scan.
+ADDFB2 failures log the command layout, BO size/tiling and validation error
+at most eight times per boot, after releasing the card lock. Successful
+framebuffer creation and frame presentation do not run those diagnostics.
+Native page flips use the card's pinned VRAM BO
+directly, after implicit producer WRITE fences succeed outside the display
+lock. There is no CPU scanout copy. The pending pin is retained before any
+address write; the shown pin retires only after EARLIEST_INUSE and flip-pending
+prove the new surface latched. Timeout, revoked authority and cancelled
+futures retain both. Failed owners remain quarantined across reset. Mailbox
+requests carry the validated generation and cannot cross recovery. Reset
+first closes admission and tries to restore the excluded original GOP
+surface; only a confirmed restoration releases scanout pins. Vblank time is
+the polling observation time, not a hardware interrupt timestamp.
+
+These are native Rust implementation and register-model contracts. Phoenix
+silicon firmware startup, Mesa rendering/fences, visible compositor output
+and the final writable desktop remain separate hardware acceptance gates.
+
 ### AMD DCN 3.1.4 USB-C display transport
 
 `amdgpu_dmub::Firmware::open(&AmdGpu, &Cap<FirmwareRegistry, Read>)`
@@ -15041,6 +15528,15 @@ pool-relative range permanently, as `amdgpu_bo_create_kernel_at` pins a
 firmware range: it may cover protected ranges (merged with them) but is
 `Busy` over any live or retired reservation and `Invalid` past the pool.
 
+`amdgpu_atom_displayobj::DisplayObjectTable::from_vbios` selects
+atomfirmware master-directory v2.1's `displayobjectinfo` (index 22), accepting
+v1.4/v1.5 fixed 16-byte paths. Connector id is at 0, encoder at 4, device tag
+at 12; v1.4's optional external encoder is at 6, while v1.5's reserved word
+never becomes an encoder. Encoder-only and generic paths publish no connector.
+Probe-time KMS uses this decoder; older directory layouts retain the existing
+slot 0x05 variable-path decoder. A malformed or unsupported modern table
+leaves topology empty and never falls back to a different slot.
+
 `amdgpu_smu::detect_version(mmio, mp1_base, mp1_ip)` queries the telemetry
 interface only on MP1 12.0.0/1 or 13.0.4/11 and requires the matching
 Renoir or Phoenix metrics schema. Other IPs receive no metrics probe.
@@ -15055,8 +15551,9 @@ that pipe unavailable to the framebuffer console.
 
 `amdgpu_vram_boot::Plan::read` builds a read-only VRAM inventory through
 live PCI authority. On DCN3 Raphael, Phoenix and Strix APUs, the GPU
-framebuffer base and MC offset come from GFXHUB and the size comes from
-RCC_CONFIG_MEMSIZE. The PCI BAR still bounds CPU allocations. An x86
+framebuffer base and MC offset come from GMC and the size comes from
+RCC_CONFIG_MEMSIZE. Phoenix uses MMHUB 3.0.1 before PSP autoload; its inherited
+DCN FB_TOP is not a size authority. Other supported APUs use GFXHUB. The PCI BAR still bounds CPU allocations. An x86
 bootloader framebuffer may also address UMA through the MC physical alias.
 If a headless boot leaves the three DCN framebuffer registers stale, the
 display owner installs and verifies the GMC aperture after inventory and
@@ -15091,6 +15588,11 @@ It is unsafe: the caller must have included all other scanouts, cursors,
 PSP/GART buffers and existing pools, own the unprotected memory, and serialize
 future GPU reconfiguration. An inventory alone is not ownership authority.
 No hardware is modified while gathering reservations or creating the pool.
+On a failed DCN3.1 inventory, diagnostics capture the actual aperture triplet,
+ATOM reservation revisions/sizes, and all DMUB REGION/CW base/top/offset
+registers before the loader can alter inherited state. Reads remain inside
+live PCI capability invocation and the bounded DCN bank. Successful inventory
+has no additional MMIO reads or console output; refusal rules are unchanged.
 
 `unsafe Plan::read_navi22(gpu, pci_cap, boot_framebuffer, other_clients)`
 provides the equivalent inventory for physical 1002:73df / GC10.3.2 / DCN3.0.0.
@@ -15126,6 +15628,26 @@ for a failed PSP load. Uploads yield after each 4 KiB; all waits use scheduler
 futures. Only a completed boot exposes HPD/AUX/Type-C commands, whose every
 future poll revalidates PCI authority through `Cap::invoke`.
 
+`amdgpu_dmub_boot::Error::ConfigurationFailed` carries the DCN bank-relative
+DWORD register, stable-field mask, expected and observed values. Window/address
+readback compares both sides under the Linux field mask. Failure-only diagnostics
+capture reset/status, mailbox configuration and cache windows under live authority;
+successful boot and mailbox operation have no diagnostic output added.
+
+The loader's `Dmub::attach_owned_regions` verifies the exact retained mailbox
+GPU-address range and framebuffer base, then bounds both CPU ring mappings by
+the visible BAR. It does not use inherited DCN `FB_TOP` as a size authority.
+An address/window-size change fails attachment even if it stays inside the BAR.
+Firmware-only attachment without an owned reservation keeps its separate inherited
+aperture validation. DAL/mailbox readiness and disjoint aligned ring-pointer checks
+remain mandatory on both paths.
+
+Reset release selects the hub-reset register from the same version table
+used to assert reset: DCN2.1 uses0x343, DCN3.1.4/3.2 uses0x342, and DCN3.5
+uses0x341. DCN2.1 mapping bounds cover its highest register (GPINT at0x32a2),
+with an exclusive end of0x32a3. DCN2.1 explicitly clears CNTL.SOFT_RESET after enabling the engine;
+DCN3.x instead clears CNTL2.SOFT_RESET, matching the respective Linux paths.
+
 `Loader::from_boot_memory` combines the retained VBIOS, the reservation plan
 and allocator with the same direct-load lifecycle. It requires a complete
 boot/client inventory under exclusive ownership and does not reset or upload
@@ -15154,8 +15676,9 @@ power-management ownership. It validates the TOC container and retains its own
 copies of the signed instruction payload and TOC, so no registry borrow
 survives construction. `boot` then starts the ring, installs the TMR and loads
 DMCUB through the PSP, and the secure instruction and stack windows stay owned
-by the PSP: they are verified as enabled rather than programmed, and are never
-cleared by mailbox teardown. A failed PSP load does not fall back to direct
+by the PSP. Host boot neither programs them nor requires readable enable bits;
+the completed PSP load in the retained session authorizes reset release, as
+Linux's `load_inst_const=false` path does. Mailbox teardown leaves them intact. A failed PSP load does not fall back to direct
 load, and a dropped boot future cannot start a second attempt. Phoenix now
 rejects the legacy and multi-firmware PSP load helpers outright, so no other
 path can race this ring. The TOC is the one named for the discovered PSP
@@ -16097,6 +16620,15 @@ and primary-plane binding; the boot resource is never exposed as a GEM object.
   render node emit ordered ADD uevents inside the bounded boot replay window.
   This is the interface by which udev applies the `master-of-seat` tag and
   logind reports the default seat as graphical to display managers.
+
+### Combined Phoenix desktop handover
+
+After Phoenix inherited-mode admission attaches native KMS state, it calls
+`sysfb::remove_conflicting_framebuffers` for that exact scanout extent before
+accepting native flips. The previous simpledrm minor is unplugged and its
+platform sysfs node removed. A render-only Phoenix card leaves the firmware
+card in place. Late PCI/DRM publication refuses unplugged cards.
+
 
 ## 4. Invariants & safety properties
 

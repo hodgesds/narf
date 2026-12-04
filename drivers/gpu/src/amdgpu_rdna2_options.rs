@@ -12,7 +12,9 @@
 //! (`amdgpu.rdna2_accel=0`, `amdgpu.native_display=0`,
 //! `amdgpu.gpu_recovery=0`, ...).
 //! Multi-display stays opt-in: secondary CRTCs light but cannot present or
-//! deliver vblank yet.
+//! deliver vblank yet. So does the native Phoenix / HawkPoint display
+//! handoff (`amdgpu.phoenix_native_display`), which has not run on that
+//! silicon.
 //!
 //! None of this has run on RX 6000 silicon. Power saving still passes every
 //! display-admission and driver prerequisite through
@@ -77,6 +79,11 @@ pub struct BootOptions<'a> {
     /// (`pg_flags &= amdgpu_pg_mask`; `0` disables power gating). Every bit
     /// by default.
     pub pg_mask: u32,
+    /// `amdgpu.phoenix_native_display`: let the native display handoff
+    /// (PSP TOC session, DMCUB reload, native modeset) take a Phoenix or
+    /// HawkPoint display from the boot framebuffer. Off by default until it
+    /// has run on that silicon; see [`crate::amdgpu_phoenix_handoff`].
+    pub phoenix_native_display: bool,
 }
 /// `amdgpu_pp_feature_mask`'s default (amdgpu_drv.c).
 // linux-lit: 0xfff7bfff=amdgpu_pp_feature_mask default
@@ -167,6 +174,7 @@ impl<'a> BootOptions<'a> {
                 Some(Some(v)) => parse_uint(v).unwrap_or(u32::MAX),
                 _ => u32::MAX,
             },
+            phoenix_native_display: switch("amdgpu.phoenix_native_display", None, false),
         }
     }
 }
@@ -204,6 +212,10 @@ mod tests {
         assert!(BootOptions::parse("amdgpu.gpu_recovery=-1").gpu_recovery);
         assert!(!BootOptions::parse("amdgpu.gpu_recovery=0").gpu_recovery);
         assert!(!default.multi);
+        // The Phoenix handoff is opt-in until it has run on silicon.
+        assert!(!default.phoenix_native_display);
+        assert!(BootOptions::parse("amdgpu.phoenix_native_display").phoenix_native_display);
+        assert!(!BootOptions::parse("amdgpu.phoenix_native_display=maybe").phoenix_native_display);
         // Linux's Navi22 media power path (MM_DPM_PG) unless turned off.
         assert!(default.vcn_smu_pg);
         assert!(!BootOptions::parse("amdgpu.rdna2_vcn_smu_pg=0").vcn_smu_pg);

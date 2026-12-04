@@ -1254,6 +1254,12 @@ pub fn dispatch(
         return Err(FsError::Unsupported);
     }
     let bytes = copy_va_request(cmd, arg)?;
+    let fences = snapshot_input_fences(&bytes, syncobjs)?;
+    // A synchronous caller cannot park. In particular, do not take the
+    // card gate and then wait for a producer which needs it to submit.
+    if fences.iter().any(|f| !f.is_signalled()) {
+        return Err(FsError::Busy);
+    }
     let _placement = match vm.card() {
         Some(card) => Some(crate::amdgpu_gem::try_placement_live(card)?.ok_or(FsError::Busy)?),
         None => None,
@@ -1265,15 +1271,14 @@ pub fn dispatch(
             }
         }
     }
-    let fences = snapshot_input_fences(&bytes, syncobjs)?;
     dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
 }
 
 /// User ioctl path parks for relocation admission and, for destructive
 /// updates, the VM's outstanding jobs before editing live page tables.
-/// Input-fence syncobjs park here too (see `wait_input_fences`): the
-/// synchronous wait inside `dispatch_inner` cannot park, so the user path
-/// must arrive with its fences already signalled.
+/// Input-fence syncobjs park before placement admission, allowing their
+/// producers to submit. The admitted destructive edit then samples all VM
+/// jobs, including any published while those input fences were pending.
 pub async fn dispatch_async(
     cmd: u32,
     arg: usize,
@@ -1290,6 +1295,17 @@ pub async fn dispatch_async(
         Ok(bytes) => bytes,
         Err(error) => return Some(Err(error)),
     };
+    // Linux amdgpu_gem_add_input_fence waits before drm_exec takes any
+    // buffer reservations. Here placement admission excludes submissions,
+    // including the producer of an input fence, so it must follow the wait.
+    // Retain both the request and these exact fence references while parked.
+    let fences = match snapshot_input_fences(&bytes, syncobjs) {
+        Ok(fences) => fences,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Err(error) = wait_input_fences(&fences, vm.card()).await {
+        return Some(Err(error));
+    }
     let _placement = match vm.card() {
         Some(card) => match crate::amdgpu_gem::lock_placement_live(card).await {
             Ok(guard) => Some(guard),
@@ -1299,6 +1315,8 @@ pub async fn dispatch_async(
     };
     Some(
         async {
+            // Producers could publish jobs during the input-fence wait.
+            // Sample only after admission, retained through the actual edit.
             if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
                 let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
                 for ticket in jobs {
@@ -1316,15 +1334,6 @@ pub async fn dispatch_async(
                     }
                 }
             }
-            // Park for the input fences before the synchronous VA op: its
-            // own wait can only spin (see `dispatch_inner`), and a VA op
-            // whose dependency is still in flight must not burn a CPU in
-            // this ioctl's poll body. The snapshot comes from `bytes`, the
-            // single user copy `copy_va_request` took — never a second one.
-            // An unknown handle fails here, exactly as it would inside
-            // `dispatch_inner`.
-            let fences = snapshot_input_fences(&bytes, syncobjs)?;
-            wait_input_fences(&fences).await;
             dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
         }
         .await,
@@ -1384,24 +1393,26 @@ fn copy_va_request(cmd: u32, arg: usize) -> Result<Vec<u8>, FsError> {
 /// resolved to their current fences. No waiting — the caller waits in its
 /// own context. `bytes` is the single snapshot `copy_va_request` took: the
 /// handles are read from it, never from a second user copy. An unknown
-/// handle is -ENOENT, as `drm_syncobj_array_find` reports it; no syncobj
-/// table, a short (40-byte) layout, or no input handles is an empty list
-/// (the op proceeds without waiting, as before).
+/// handle is -ENOENT, a zero handle or missing fence payload is -EINVAL,
+/// and a nonempty array with a null pointer is -EFAULT, as Linux's
+/// `amdgpu_gem_add_input_fence` and `drm_syncobj_find_fence` require.
+/// A short (40-byte) layout or no input handles is an empty list.
 fn snapshot_input_fences(
     bytes: &[u8],
     syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<Vec<Arc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
-    let Some(syncobjs) = syncobjs else {
-        return Ok(Vec::new());
-    };
     if bytes.len() < 64 {
         return Ok(Vec::new());
     }
     let num = u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize;
     let ptr = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
-    if num == 0 || ptr == 0 {
+    if num == 0 {
         return Ok(Vec::new());
     }
+    if ptr == 0 {
+        return Err(FsError::BadAddress);
+    }
+    let syncobjs = syncobjs.ok_or(FsError::NotFound)?;
     // SAFETY: bounds-checked copy of input syncobj handle array
     let handle_bytes = unsafe { copy_in(ptr as usize, num * 4)? };
     let handles: Vec<u32> = handle_bytes
@@ -1411,10 +1422,13 @@ fn snapshot_input_fences(
     let table = syncobjs.lock();
     let mut fences = Vec::new();
     for h in handles {
-        let obj = table.get(h).map_err(|_| FsError::NotFound)?;
-        if let Some(fence) = obj.fence() {
-            fences.push(fence);
+        // amdgpu_gem_add_input_fence rejects zero, and
+        // drm_syncobj_find_fence rejects an object with no submitted payload.
+        if h == 0 {
+            return Err(FsError::InvalidData);
         }
+        let obj = table.get(h).map_err(|_| FsError::NotFound)?;
+        fences.push(obj.fence().ok_or(FsError::InvalidData)?);
     }
     Ok(fences)
 }
@@ -1424,16 +1438,21 @@ fn snapshot_input_fences(
 /// until the next fence interrupt or the deadline, whichever is first. The
 /// sequence is taken before sampling and `wait_change` registers before
 /// re-checking, so a completion between the sample and the registration
-/// cannot be lost. Engines without an IRQ wake (GFX11, Navi48) still
-/// re-sample at most 100 µs after they complete, since polling stays the
-/// mandatory completion path. Unbounded, as the synchronous wait it
-/// replaces: a VA op must not proceed before its input fences, however
-/// long they take — it just must not burn a CPU while it waits.
-async fn wait_input_fences(fences: &[Arc<dyn crate::drm::syncobj::DmaFence>]) {
+/// cannot be lost. Engines without a direct IRQ wake still re-sample at
+/// most 100 µs after completion, since polling remains mandatory.
+/// Unbounded while the card is live, as Linux's input-fence wait: a VA op
+/// must not proceed before its dependencies, however long they take.
+async fn wait_input_fences(
+    fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    card: Option<u32>,
+) -> Result<(), FsError> {
     loop {
         let observed = crate::amdgpu_fence_navi22::change_sequence();
+        if let Some(card) = card {
+            crate::amdgpu_gem::ensure_placement_live(card)?;
+        }
         if fences.iter().all(|f| f.is_signalled()) {
-            return;
+            return Ok(());
         }
         crate::amdgpu_fence_navi22::wait_change(
             observed,
@@ -1471,16 +1490,10 @@ fn dispatch_inner(
         (0, 0, 0, 0)
     };
 
-    // Synchronous callers (the `FileOps::ioctl` fallback and the kernel-test
-    // harness) cannot park: `block_on` panics inside an executor poll, and
-    // `block_on_spin` would only trade this loop for the same burn with a
-    // timer tick. The user path never reaches this loop unsignalled —
-    // `dispatch_async` parks first — so it is a fast re-check there. The
-    // fences were snapshotted once by the caller, from the same `bytes`.
-    for fence in input_fences {
-        while !fence.is_signalled() {
-            core::hint::spin_loop();
-        }
+    // Async admission already waited for these one-shot fences. A
+    // synchronous caller reports Busy rather than spinning under admission.
+    if input_fences.iter().any(|f| !f.is_signalled()) {
+        return Err(FsError::Busy);
     }
 
     let va = validate_va(&vm.geometry, va_raw, size, flags)?;

@@ -88,6 +88,26 @@ impl ClockReader {
             live,
         })
     }
+    /// GC11 bare-metal gfx_v11_0_get_gpu_clock_counter uses the same
+    /// golden TSC at SMUIO13.0.6 bank1. HawkPoint discovers SMUIO13.0.7,
+    /// whose counter layout is the GC11 accessor's bank1 pair.
+    pub(crate) fn new_phoenix(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+    ) -> Result<Self, Error> {
+        crate::amdgpu_phoenix_firmware::check_device(gpu).map_err(|_| Error::Unsupported)?;
+        let base = bank(gpu, ip::HW_ID_SMUIO, &[(13, 0, 7)], 1, LOWER as u32)
+            .map_err(|_| Error::Unsupported)?;
+        let live = bank(gpu, ip::HW_ID_HDP, &[(5, 2, 1)], 0, HDP_LIVE)
+            .map_err(|_| Error::Unsupported)?
+            + u64::from(HDP_LIVE) * 4;
+        Ok(Self {
+            regs: gpu.regs,
+            authority,
+            base,
+            live,
+        })
+    }
     /// The counter now; None once the device or the capability is gone.
     pub fn read(&self) -> Option<u64> {
         let (regs, base, live) = (self.regs, self.base, self.live);

@@ -1011,6 +1011,35 @@ impl FileOps for DriCardFile {
         {
             return self.amdgpu_gem.import(&amdgpu.object);
         }
+        // Legacy KMS dumb buffers use the card-global GEM namespace. They
+        // are not VirtIO resources: resolve their existing handle before the
+        // VirtIO downcast. The exported lease pins the backing; do not grant
+        // another card a coincidentally equal handle.
+        if let Some(prime) = dmabuf
+            .as_any()
+            .and_then(|any| any.downcast_ref::<PrimeDmaBufFile>())
+        {
+            if prime.backing.card_index != self.index {
+                return Err(FsError::InvalidData);
+            }
+            if !crate::drm_registry::is_present(self.index) {
+                return Err(FsError::NoDevice);
+            }
+            let mode_state =
+                crate::drm_registry::mode_state(self.index).ok_or(FsError::NoDevice)?;
+            let card = mode_state.lock();
+            let live =
+                card.gem.lookup(prime.gem_handle).is_some_and(|object| {
+                    object.phys == prime.phys && object.size == prime.byte_len
+                }) && card.dumb_backing(prime.gem_handle).is_some_and(|backing| {
+                    backing.phys == prime.phys && backing.byte_len == prime.byte_len
+                });
+            return if live {
+                Ok(prime.gem_handle)
+            } else {
+                Err(FsError::InvalidData)
+            };
+        }
         let prime = dmabuf
             .as_any()
             .and_then(|any| any.downcast_ref::<VirtGpuPrimeDmaBufFile>())
@@ -1263,6 +1292,10 @@ fn retain_dumb_mapping(card_index: u32, offset: u64, len: usize) -> Option<Arc<D
 }
 
 impl FileOps for PrimeDmaBufFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn ino(&self) -> u64 {
         self.inode.ino
     }
@@ -2082,8 +2115,8 @@ impl DirOps for DriDir {
         // card<N>
         if let Some(rest) = name.strip_prefix("card") {
             if let Ok(idx) = rest.parse::<u32>() {
-                // Only expose registered cards.
-                if (idx as usize) < crate::drm_registry::count() {
+                // Only expose registered cards that are still plugged in.
+                if crate::drm_registry::is_present(idx) {
                     return DriCardFile::new(idx).map(|file| Arc::new(file) as Arc<dyn FileOps>);
                 }
             }
@@ -2093,7 +2126,9 @@ impl DirOps for DriDir {
             if let Ok(render_idx) = rest.parse::<u32>() {
                 if render_idx >= 128 {
                     let idx = render_idx - 128;
-                    if (idx as usize) < crate::drm_registry::count() {
+                    // A driver without DRIVER_RENDER (simpledrm) has no
+                    // render minor at all.
+                    if crate::drm_registry::has_render_node(idx) {
                         let metadata = crate::drm_registry::node_metadata(idx, true)?;
                         #[cfg(feature = "intel")]
                         let intel_client = crate::intel_gpu_ccs_control::client_open(idx).ok()?;
@@ -2135,8 +2170,13 @@ impl DirOps for DriDir {
         let count = crate::drm_registry::count();
         let mut all: Vec<(String, FileType)> = Vec::with_capacity(count * 2);
         for idx in 0..count as u32 {
+            if !crate::drm_registry::is_present(idx) {
+                continue;
+            }
             all.push((format!("card{}", idx), FileType::Special));
-            all.push((format!("renderD{}", idx + 128), FileType::Special));
+            if crate::drm_registry::has_render_node(idx) {
+                all.push((format!("renderD{}", idx + 128), FileType::Special));
+            }
             #[cfg(feature = "intel")]
             if crate::intel_gpu_guc_log::visible(idx) {
                 all.push((format!("guc-log{idx}"), FileType::File));

@@ -125,6 +125,31 @@ pub trait DrmCard: Send + Sync {
     fn intel_user_backend(&self) -> Option<Arc<dyn crate::intel_gpu_user::UserBackend>> {
         None
     }
+
+    /// Whether the device has a render minor (`/dev/dri/renderD<N+128>`).
+    /// Linux allocates one only for a driver with `DRIVER_RENDER`; simpledrm
+    /// has none, so Mesa finds no render node to bind a hardware driver to.
+    fn render_node(&self) -> bool {
+        true
+    }
+
+    /// The platform device the DRM minors hang off instead of a PCI function
+    /// (`simple-framebuffer.0` for simpledrm). `None` for PCI cards.
+    fn platform_device(&self) -> Option<PlatformDevice> {
+        None
+    }
+}
+
+/// A platform-bus parent for a DRM card (Linux `struct platform_device`):
+/// its sysfs name (`<name>.<id>`) and the platform driver bound to it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PlatformDevice {
+    /// `dev_name()`, e.g. `"simple-framebuffer.0"`.
+    pub name: &'static str,
+    /// `platform_driver.driver.name`, e.g. `"simple-framebuffer"`. Also the
+    /// device's `platform:<driver>` modalias, as sysfb names the device
+    /// after the driver it is created for.
+    pub driver: &'static str,
 }
 
 // ── Global registry ────────────────────────────────────────────────────────
@@ -143,6 +168,10 @@ pub struct DrmCardEntry {
     /// haven't yet built a `drm::card::Card` (early bring-up). The
     /// DRM ioctl path returns ENOTSUP for those cards.
     pub mode_state: Option<Arc<IrqSafeSpinLock<crate::drm::card::Card>>>,
+    /// `drm_dev_unplug`: the device is gone. Its index stays allocated (the
+    /// table is indexed by position), but no new open finds it and every
+    /// ioctl on an existing open fails with ENODEV.
+    pub unplugged: bool,
 }
 
 /// Mutable devfs policy applied by udev to one DRM node.
@@ -225,6 +254,7 @@ pub fn register_drm_card(card: Arc<dyn DrmCard>) -> u32 {
         index,
         card,
         mode_state: None,
+        unplugged: false,
     });
     g.metadata.push(DrmCardMetadata {
         primary: default_primary_metadata(),
@@ -248,6 +278,7 @@ pub fn register_drm_card_with_state(
         index,
         card,
         mode_state: Some(Arc::new(IrqSafeSpinLock::new(mode_state))),
+        unplugged: false,
     });
     g.metadata.push(DrmCardMetadata {
         primary: default_primary_metadata(),
@@ -267,6 +298,42 @@ pub fn attach_mode_state(index: u32, mode_state: crate::drm::card::Card) -> bool
     } else {
         false
     }
+}
+
+/// `drm_dev_unplug` for card `index`: hide it from new opens and fail the
+/// ioctls of the opens that remain. Returns `false` if `index` is out of
+/// range or the card was already unplugged.
+pub fn unplug(index: u32) -> bool {
+    let mut g = REGISTRY.lock();
+    match g.cards.get_mut(index as usize) {
+        Some(entry) if !entry.unplugged => {
+            entry.unplugged = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether card `index` is registered and has not been unplugged.
+pub fn is_present(index: u32) -> bool {
+    REGISTRY
+        .lock()
+        .cards
+        .get(index as usize)
+        .is_some_and(|entry| !entry.unplugged)
+}
+
+/// Whether card `index` is present and has a render minor
+/// ([`DrmCard::render_node`]).
+pub fn has_render_node(index: u32) -> bool {
+    let card = {
+        let g = REGISTRY.lock();
+        match g.cards.get(index as usize) {
+            Some(entry) if !entry.unplugged => entry.card.clone(),
+            _ => return false,
+        }
+    };
+    card.render_node()
 }
 
 /// Look up the mode-setting state Arc for a card index. Cheap clone
@@ -291,6 +358,7 @@ pub fn driver_name(index: u32) -> Option<&'static str> {
         Some("virtio_gpu") => Some("virtio_gpu"),
         Some("amdgpu") => Some("amdgpu"),
         Some("intel-gpu") => Some("intel-gpu"),
+        Some("simpledrm") => Some("simpledrm"),
         _ => None,
     }
 }

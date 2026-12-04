@@ -39,6 +39,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +89,14 @@ static int cmd_libs(void)
     // stub kept for external DRI loaders (Xorg). radeonsi itself has no
     // exported symbol; the amdgpu winsys it sits on does.
     const char *gallium = "/usr/lib/libgallium-" NARF_MESA_VER ".so";
+    // Distributions may append a package suffix to the Gallium filename.
+    // Mesa's installed VA alias resolves to that same Gallium library.
+    char installed_gallium[PATH_MAX];
+    if (realpath("/usr/lib/dri/radeonsi_drv_video.so", installed_gallium)) {
+        const char *base = strrchr(installed_gallium, '/');
+        if (base && strncmp(base + 1, "libgallium-", 11) == 0)
+            gallium = installed_gallium;
+    }
     void *h = dlopen(gallium, RTLD_NOW | RTLD_LOCAL);
     P("libs path=%s dlopen=%s%s%s\n", gallium, h ? "ok" : "fail", h ? "" : " err=", h ? "" : dlerror());
     if (h) {
@@ -153,7 +162,10 @@ static int dri_nodes(char paths[][64], int max)
     while ((e = readdir(d)) && n < max) {
         if (strncmp(e->d_name, "card", 4) && strncmp(e->d_name, "renderD", 7))
             continue;
-        snprintf(paths[n++], 64, "/dev/dri/%s", e->d_name);
+        int len = snprintf(paths[n], 64, "/dev/dri/%s", e->d_name);
+        if (len < 0 || len >= 64)
+            continue;
+        n++;
     }
     closedir(d);
     // Stable order: cards first, then render nodes, each ascending.
@@ -340,10 +352,12 @@ static GLuint compile(GLenum type, const char *src)
 // read back the centre and a corner. Returns 0 when both pixels are right.
 static int triangle(void)
 {
+    P("egl   tri step=renderbuffer begin\n");
     GLuint rb, fb;
     glGenRenderbuffers(1, &rb);
     glBindRenderbuffer(GL_RENDERBUFFER, rb);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, 64, 64);
+    P("egl   tri step=renderbuffer done\n");
     glGenFramebuffers(1, &fb);
     glBindFramebuffer(GL_FRAMEBUFFER, fb);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
@@ -351,10 +365,16 @@ static int triangle(void)
         P("egl   tri fbo=incomplete\n");
         return 1;
     }
+    P("egl   tri step=framebuffer done\n");
+    P("egl   tri step=vertex-shader begin\n");
     GLuint prog = glCreateProgram();
     glAttachShader(prog, compile(GL_VERTEX_SHADER, "attribute vec2 p; void main(){gl_Position=vec4(p,0.0,1.0);}"));
+    P("egl   tri step=vertex-shader done\n");
+    P("egl   tri step=fragment-shader begin\n");
     glAttachShader(prog, compile(GL_FRAGMENT_SHADER,
                                  "precision mediump float; void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}"));
+    P("egl   tri step=fragment-shader done\n");
+    P("egl   tri step=link begin\n");
     glBindAttribLocation(prog, 0, "p");
     glLinkProgram(prog);
     GLint linked = 0;
@@ -363,17 +383,26 @@ static int triangle(void)
         P("egl   tri link=fail\n");
         return 1;
     }
+    P("egl   tri step=link done\n");
+    P("egl   tri step=clear begin\n");
     static const GLfloat v[] = { -0.8f, -0.8f, 0.8f, -0.8f, 0.0f, 0.8f };
     glViewport(0, 0, 64, 64);
     glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    P("egl   tri step=clear done\n");
+    P("egl   tri step=draw begin\n");
     glUseProgram(prog);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, v);
     glEnableVertexAttribArray(0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    P("egl   tri step=draw done\n");
+    P("egl   tri step=readback-centre begin\n");
     uint8_t c[4] = { 0 }, k[4] = { 0 };
     glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+    P("egl   tri step=readback-centre done\n");
+    P("egl   tri step=readback-corner begin\n");
     glReadPixels(1, 62, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, k);
+    P("egl   tri step=readback-corner done\n");
     GLenum err = glGetError();
     int ok = err == GL_NO_ERROR && c[0] > 200 && c[1] < 50 && c[2] < 50 && k[0] < 50 && k[2] > 200;
     P("egl   tri centre=%02x%02x%02x corner=%02x%02x%02x glerr=0x%x %s\n", c[0], c[1], c[2], k[0], k[1], k[2], err,
@@ -468,7 +497,14 @@ static int cmd_egl(void)
             continue;
         }
         char label[96];
-        snprintf(label, sizeof(label), "gbm node=%s backend=%s", paths[i], gbm_device_get_backend_name(g));
+        int len = snprintf(label, sizeof(label), "gbm node=%s backend=%s", paths[i], gbm_device_get_backend_name(g));
+        if (len < 0 || len >= (int)sizeof(label)) {
+            P("egl gbm label=too-long\n");
+            bad = 1;
+            gbm_device_destroy(g);
+            close(fd);
+            continue;
+        }
         bad |= egl_session(label, get_platform ? get_platform(EGL_PLATFORM_GBM_KHR, g, NULL) : EGL_NO_DISPLAY);
         gbm_device_destroy(g);
         close(fd);
@@ -512,7 +548,9 @@ static int cmd_va(void)
         if (strncmp(de->d_name, "renderD", 7))
             continue;
         char path[64];
-        snprintf(path, sizeof(path), "/dev/dri/%s", de->d_name);
+        int len = snprintf(path, sizeof(path), "/dev/dri/%s", de->d_name);
+        if (len < 0 || len >= (int)sizeof(path))
+            continue;
         int fd = open(path, O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             P("va node=%s open=%d\n", path, -errno);

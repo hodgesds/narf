@@ -63,6 +63,8 @@ struct FixtureBackend {
     completed: [AtomicU32; 3],
     vm_completed: [AtomicU32; 3],
     dark: AtomicBool,
+    busy: AtomicBool,
+    attempts: AtomicU32,
 }
 impl FixtureBackend {
     fn new() -> Self {
@@ -73,6 +75,8 @@ impl FixtureBackend {
             completed: [const { AtomicU32::new(0) }; 3],
             vm_completed: [const { AtomicU32::new(0) }; 3],
             dark: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            attempts: AtomicU32::new(0),
         }
     }
     fn id(ring: Ring) -> usize {
@@ -123,6 +127,10 @@ impl RingBackend for FixtureBackend {
         }
     }
     fn emit(&self, ring: Ring, words: &[u32]) -> Result<(), Error> {
+        self.attempts.fetch_add(1, Ordering::AcqRel);
+        if self.busy.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
         self.emitted.lock().push((ring, words.to_vec()));
         Ok(())
     }
@@ -207,6 +215,7 @@ fn gfx11_die_table_matches_corrected_pairing() -> TestResult {
         ((11u8, 0u8, 0u8), Gfx11Die::Navi31),
         ((11, 0, 3), Gfx11Die::Navi32),
         ((11, 0, 2), Gfx11Die::Navi33),
+        ((11, 0, 1), Gfx11Die::Phoenix),
     ] {
         if Gfx11Die::from_gc(gc.0, gc.1, gc.2) != Some(die) {
             return TestResult::Fail("a corrected die did not resolve from its GC version");
@@ -215,9 +224,9 @@ fn gfx11_die_table_matches_corrected_pairing() -> TestResult {
             return TestResult::Fail("a die did not round-trip its GC version");
         }
     }
-    // Phoenix GC 11.0.1 is explicitly not an RDNA3 die.
-    if Gfx11Die::from_gc(11, 0, 1).is_some() || Gfx11Die::from_gc(12, 0, 1).is_some() {
-        return TestResult::Fail("Phoenix or Navi48 resolved as an RDNA3 die");
+    // Encoding admission never admits another generation.
+    if Gfx11Die::from_gc(11, 5, 0).is_some() || Gfx11Die::from_gc(12, 0, 1).is_some() {
+        return TestResult::Fail("Strix or Navi48 resolved as a GC11.0 die");
     }
     TestResult::Pass
 }
@@ -977,4 +986,83 @@ fn gfx11_dark_device_fails_waits_without_wedging() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_dark_device_fails_waits_without_wedging
+);
+
+fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0818;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let backend = Arc::new(FixtureBackend::new());
+    let mut engine = Navi31Submitter::new_epoch(0, cfg, backend.clone(), 7);
+    assert_eq!(engine.publish(), Err(Error::Invalid));
+    engine.install_preamble(1).unwrap();
+    Navi31Submitter::bind_card(&mut engine, CARD).unwrap();
+    engine.publish().unwrap();
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    let ticket = run(engine.submit(&vm, &gfx_submission(17, VA), &health)).unwrap();
+    assert!(!engine.signalled(ticket));
+    assert!(!engine.retired(ticket));
+    assert!(Navi31Submitter::bind_card(&mut engine, CARD + 1).is_err());
+    // Withdrawal returns an error to userspace without a hardware receipt.
+    Navi31Submitter::unregister(CARD);
+    assert!(!engine.retired(ticket));
+    let next_backend = Arc::new(FixtureBackend::new());
+    let next = Navi31Submitter::new_epoch(CARD, cfg, next_backend.clone(), 8);
+    next.install_preamble(1).unwrap();
+    next.publish().unwrap();
+    assert_eq!(
+        run(next.submit(&vm, &gfx_submission(18, VA), &health)),
+        Err(FsError::Canceled)
+    );
+    let fresh_health = Arc::new(Health::default());
+    let next_ticket = run(next.submit(&vm, &gfx_submission(18, VA), &fresh_health)).unwrap();
+    assert_ne!(ticket, next_ticket);
+    next_backend.complete(Ring::Gfx, 1);
+    assert!(next.signalled(next_ticket));
+    assert!(next.retired(next_ticket));
+    assert!(!engine.retired(ticket));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_client_epochs_separate_recovery_and_require_real_fences
+);
+
+fn gfx11_first_capacity_refusal_yields_and_cancellation_preserves_sequence() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x9d31_0810;
+    const VA: u64 = 0xffff_8001_0007_0000;
+    let backend = Arc::new(FixtureBackend::new());
+    let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
+    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    submitter.install_preamble(1).unwrap();
+    backend.busy.store(true, Ordering::Release);
+    let attempts = backend.attempts.load(Ordering::Acquire);
+    let sub = gfx_submission(7, VA);
+    let mut future = submitter.submit(&vm, &sub, &health);
+    let mut cx = Context::from_waker(Waker::noop());
+    // No older client fence exists. A Ready wait must not trap this poll
+    // retrying a full backend forever. The retry must park after one try.
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(backend.attempts.load(Ordering::Acquire), attempts + 1);
+    assert_eq!(backend.emitted_count(Ring::Gfx), 1);
+    drop(future);
+    backend.busy.store(false, Ordering::Release);
+    let ticket = run(submitter.submit(&vm, &sub, &health)).unwrap();
+    assert_eq!(ticket as u32, 1);
+    assert_eq!(backend.emitted_count(Ring::Gfx), 2);
+    backend.complete(Ring::Gfx, 1);
+    assert_eq!(run(submitter.wait(ticket, u64::MAX)), Ok(true));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_first_capacity_refusal_yields_and_cancellation_preserves_sequence
 );
