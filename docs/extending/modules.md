@@ -70,10 +70,11 @@ one operation without adding either crate to the NARF workspace.
 
 The `.modinfo` manifest names the module and may declare `version`, `license`,
 `author`, `description`, `depends`, `required_caps`, `target_domain`, and
-`kernel_abi`. The loader enforces the ABI hash, checks that dependencies are
-already loaded, and refuses cap-gated imports that were not declared in
-`required_caps`. It records dependency references so a live provider cannot
-be unloaded. It does not autoload dependencies.
+`kernel_abi`. The loader enforces the ABI hash and refuses cap-gated imports that were not declared in
+`required_caps`. It does not check `depends=`: the manifest field is parsed and never read
+on the load path, so there is no load-order check and no dependency autoloading. The only
+real dependency edges are the symbols a module actually resolves, and the loader records
+those references so a live provider cannot be unloaded.
 
 Initial string parameters can be embedded in `.narf_kparams` and appear under
 `/sys/module/<name>/parameters/`. The syscall boundary accepts a Linux-shaped
