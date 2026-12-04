@@ -34,6 +34,24 @@ pub enum ManifestError {
     BadCapSpec(String),
     /// `target_domain` mentioned a domain the kernel doesn't expose.
     UnknownDomain(String),
+    /// A `depends=` entry is not a valid module name. `depends=` is
+    /// module names only — no version constraints (`foo>=1.2`,
+    /// `foo=1.2`) and no characters outside `[A-Za-z0-9_-]`.
+    /// Carries the offending entry.
+    BadDepends(String),
+}
+
+/// True iff `name` is a valid module name for `depends=` (and `name=`):
+/// ASCII alphanumeric plus `_` and `-`. Version-looking entries
+/// (`foo>=1.2`, `foo=1.2`) and anything else — dots, slashes, spaces —
+/// fail. `depends=` is module names only; versioning lives in the
+/// whole-table `kernel_abi=` hash and per-symbol CRCs (modprobe design
+/// record, §4.1).
+pub(crate) fn is_valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Capability requirement: a kind + a right.
@@ -115,11 +133,17 @@ impl Manifest {
             "author" => self.author = val.to_string(),
             "description" => self.description = val.to_string(),
             "depends" => {
-                self.depends = val
+                let deps: Vec<String> = val
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                for dep in &deps {
+                    if !is_valid_module_name(dep) {
+                        return Err(ManifestError::BadDepends(dep.clone()));
+                    }
+                }
+                self.depends = deps;
             }
             "required_caps" => {
                 for spec in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {

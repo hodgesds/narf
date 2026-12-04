@@ -158,8 +158,11 @@ The format is one `key=value` per line. Recognised keys:
     references a cap-gated export it didn't declare. Example:
     `required_caps=DmaBuffer:Write,BusDevice:Write,NetIface:Write`.
   * `depends=` — comma-separated list of module names this module
-    needs loaded first. Phase 1 doesn't auto-load deps; modprobe
-    is expected to.
+    needs loaded first. Names only: an entry like `foo>=1.2` or
+    `foo=1.2`, or one containing characters outside `[A-Za-z0-9_-]`,
+    fails manifest parsing (`-EINVAL`). Load-order enforcement and
+    autoloading arrive with the kernel-side resolver; until then the
+    field is parsed and validated but not yet acted on.
   * `kernel_abi=` — 32-bit hex hash of the kernel's exported ABI
     surface. Get it from `cat /sys/kernel/abi_hash` after boot. It is
     derived from the export table, so it changes when the symbols you
