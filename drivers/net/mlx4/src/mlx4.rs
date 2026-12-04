@@ -1330,10 +1330,15 @@ impl Mlx4Eth {
         let Some(_busy) = Busy::enter(&self.drain_busy) else {
             return 0;
         };
-        let (cq_base_cpu, cq_number, mut cons) = {
+        let (cq_base_cpu, rx_base_cpu, cq_number, mut cons) = {
             let dp = self.datapath.lock();
             match dp.as_ref() {
-                Some(dp) => (dp.cq_buf.cpu_ptr::<u8>() as usize, dp.cq_number, dp.cq_cons),
+                Some(dp) => (
+                    dp.cq_buf.cpu_ptr::<u8>() as usize,
+                    dp.rx_pool.cpu_mut_ptr_at::<u8>(0),
+                    dp.cq_number,
+                    dp.cq_cons,
+                ),
                 None => return 0,
             }
         };
@@ -1400,7 +1405,9 @@ impl Mlx4Eth {
                     }
                 }
             } else {
-                self.rx_complete(&cqe);
+                // SAFETY: setup_datapath pins this pool for the controller's lifetime.
+                // The acquired CQE hands us the slot; this drain alone can repost it.
+                unsafe { self.rx_complete(rx_base_cpu, &cqe) };
                 received += 1;
             }
             cons = cons.wrapping_add(1);
@@ -1453,51 +1460,36 @@ impl Mlx4Eth {
         }
     }
 
-    fn rx_complete(&self, cqe: &cq::CqeView) {
+    /// # Safety
+    /// `rx_base` must address this controller's queue_depth() pinned RX slots.
+    /// The caller owns the completed slot until delivery returns.
+    unsafe fn rx_complete(&self, rx_base: *mut u8, cqe: &cq::CqeView) {
         if cqe.bad_fcs() || cqe.is_error() || !(14..=RX_SLOT_LEN as u32).contains(&cqe.byte_cnt) {
             return;
         }
-        let slot = cqe.wqe_index as usize & (self.queue_depth() - 1);
-        let len = (cqe.byte_cnt as usize).min(RX_SLOT_LEN);
-        let (slot_ptr, l4_ok, ip_ok) = {
-            let dp = self.datapath.lock();
-            match dp.as_ref() {
-                Some(dp) => (
-                    dp.rx_pool.cpu_ptr_at::<u8>((slot * RX_SLOT_LEN) as u64),
-                    cqe.l4_csum_ok(),
-                    cqe.ip_csum_ok(),
-                ),
-                None => return,
+        let slot = usize::from(cqe.wqe_index) & (self.queue_depth() - 1);
+        let len = cqe.byte_cnt as usize;
+        // SAFETY: the mask selects an allocated slot, the length fits that slot,
+        // and the HCA cannot reuse it before the drain publishes the RX producer.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(rx_base.add(slot * RX_SLOT_LEN), len) };
+        #[cfg(feature = "builtin")]
+        if let Ok(mut buf) = alloc_coherent(len, DomainId::DRIVER_0) {
+            buf.as_mut_slice()[..len].copy_from_slice(bytes);
+            let mut f = Frame::new(buf, len as u32);
+            f.set_rx_meta(narf_net::RxMeta {
+                csum_l3: cqe.ip_csum_ok(),
+                csum_l4: cqe.l4_csum_ok(),
+                ..Default::default()
+            });
+            if let Some(prod) = self.rx_ipc_prod.lock().as_mut() {
+                let _ = prod.try_send(f);
             }
-        };
-        #[cfg(feature = "module")]
-        let _ = (l4_ok, ip_ok);
-        if len > 0 {
-            #[cfg(feature = "builtin")]
-            if let Ok(buf) = alloc_coherent(len, DomainId::DRIVER_0) {
-                // SAFETY: `slot_ptr` names `RX_SLOT_LEN` resident bytes
-                // the HCA just filled; `len` is clamped to the slot.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(slot_ptr, buf.cpu_mut_ptr_at::<u8>(0), len);
-                }
-                let mut f = Frame::new(buf, len as u32);
-                f.set_rx_meta(narf_net::RxMeta {
-                    csum_l3: ip_ok,
-                    csum_l4: l4_ok,
-                    ..Default::default()
-                });
-                if let Some(prod) = self.rx_ipc_prod.lock().as_mut() {
-                    let _ = prod.try_send(f);
-                }
-            }
-            // SAFETY: same resident slot bounds; `deliver_rx` returns
-            // before the slot is reposted below.
-            let bytes = unsafe { core::slice::from_raw_parts_mut(slot_ptr as *mut u8, len) };
-            #[cfg(feature = "builtin")]
-            crate::publish::deliver_rx(self.ifname(), bytes);
-            #[cfg(feature = "module")]
-            crate::module_probe::deliver(self.device.token, bytes);
         }
+        #[cfg(feature = "builtin")]
+        crate::publish::deliver_rx(self.ifname(), bytes);
+        #[cfg(feature = "module")]
+        crate::module_probe::deliver(self.device.token, bytes);
     }
 }
 
