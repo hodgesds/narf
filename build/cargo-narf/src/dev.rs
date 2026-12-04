@@ -6353,6 +6353,19 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
             Ok(_) => {}
             Err(e) => println!("cargo narf: e1000 driver module unavailable ({e})"),
         }
+        // The igc driver `.ko` for the igc/e1000 unload/reload pair smoke
+        // (`modules/e2e`: `e2e_igc_module_unload_and_reload`).
+        match build_module_fixture("narf-drivers-net-igc", args.arch, &root) {
+            Ok(bytes)
+                if !fixtures
+                    .iter()
+                    .any(|(name, _)| name == "lib/modules/narf_drivers_net_igc.ko") =>
+            {
+                fixtures.push(("lib/modules/narf_drivers_net_igc.ko".into(), bytes));
+            }
+            Ok(_) => {}
+            Err(e) => println!("cargo narf: igc driver module unavailable ({e})"),
+        }
         // Whole drivers as loadable modules, for the `modules/e2e` registration
         // smokes. They are the bulk of the initramfs, which stays resident in
         // guest RAM for the whole boot, so they ride as `.ko.lz4` envelopes

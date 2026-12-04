@@ -1237,6 +1237,25 @@ kernel_abi! {
         }
     }
 
+    /// Deregister the Ethernet interface `ifindex` on device `dev`: the
+    /// explicit counterpart of [`narf_netif_register_with_context`]. The
+    /// interface leaves the net registry and the bus context, so no new
+    /// frame reaches module text through the TX bridge afterwards. The
+    /// unload sweep still tears down an interface the module never
+    /// deregisters (`teardown_device_ctx` unregisters whatever remains),
+    /// so this is the deterministic per-device path, not the only one.
+    /// `-ENODEV` for a foreign device or no interface on it, `-EINVAL`
+    /// when the device has an interface under another ifindex.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context. The kernel
+    /// validates device/interface ownership.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_unregister(dev: u64, ifindex: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::driver_match::module_netif_unregister(owner, dev, ifindex)
+    }
+
     /// Register metadata-aware copy-mode TX (nic_protocol ABI v1).
     /// # Safety
     /// MAC/output must be valid and callback has signature
@@ -4111,6 +4130,7 @@ fn smoke_kabi_netif_exports_require_cap() -> TestResult {
     for name in [
         "narf_netif_register",
         "narf_netif_register_with_context",
+        "narf_netif_unregister",
         "narf_netif_link_state",
         "narf_netif_set_link_layer",
         "narf_netif_monitor_begin",

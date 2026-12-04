@@ -2876,6 +2876,42 @@ fn module_netif_register_inner(
     Ok(ifindex)
 }
 
+/// Deregister one module-owned Ethernet interface: the explicit counterpart
+/// of [`module_netif_register_inner`]. Takes the interface out of the bus
+/// context (resetting its TX queue first) and out of the net registry, so
+/// no new frame reaches module text through the TX bridge afterwards.
+///
+/// The unload sweep still tears the interface down without this call:
+/// `teardown_device_ctx` unregisters whatever `net_iface` remains. This
+/// export exists so a module's own exit (or a per-device remove) can drop
+/// the interface deterministically before the sweep, in the same order
+/// teardown uses. `-ENODEV` for a foreign device or no interface on it,
+/// `-EINVAL` when the device has an interface under another ifindex.
+pub fn module_netif_unregister(owner: u64, token: u64, ifindex: u32) -> i32 {
+    let iface = {
+        let mut g = DEVICE_CTXS.lock();
+        let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+            return -19;
+        };
+        if ctx.cap.invoke(DeviceOp(|| ())).is_err() {
+            return -19;
+        }
+        match ctx.net_iface.take() {
+            None => return -19,
+            Some(iface) if iface.ifindex != ifindex => {
+                ctx.net_iface = Some(iface);
+                return -22;
+            }
+            Some(iface) => iface,
+        }
+    };
+    if let Some(queue) = iface.tx_queue {
+        queue.reset(false);
+    }
+    let _ = narf_net::iface::unregister(&iface.name);
+    0
+}
+
 /// Switch this module interface's transmit callback to a
 /// [`ModuleTxMetaFn`], so frames reach the module with their offload
 /// requests. `-ENODEV` / `-EINVAL` for a foreign device or ifindex.

@@ -583,6 +583,11 @@ pub fn module_netif_register(
     mac: [u8; 6],
     tx_callback: ModuleTxFn,
 ) -> Result<u32, i32>;
+/// Deregister one module-owned interface (explicit counterpart of
+/// `module_netif_register*`): takes it out of the bus context and the net
+/// registry. The unload sweep still tears down an interface the module
+/// never deregisters, via `teardown_device_ctx`.
+pub fn module_netif_unregister(owner: u64, dev: u64, ifindex: u32) -> i32;
 pub fn module_netif_rx(
     owner: u64,
     dev: u64,
