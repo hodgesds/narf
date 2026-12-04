@@ -727,12 +727,8 @@ fn quiesce_device(dev: u64, bar: u64) -> Result<(), i32> {
 /// the registry-held DMA allocations retained (quarantined) even after
 /// module text/context destruction, exactly as igc's exit does.
 ///
-/// This is hand-written: `narf_driver!` emits only `narf_module_init`
-/// (`driver-macros/src/lib.rs:142`), so a macro-generated default exit
-/// would collide with this symbol if one ever lands — the lane adding it
-/// must skip crates that already define their own exit.
-#[unsafe(no_mangle)]
-pub extern "C" fn narf_module_exit() {
+/// Called by the macro-generated 'narf_module_exit' ('exit:' hook).
+pub fn exit() {
     for state in &DEVICES {
         state.ready.store(false, Ordering::Release);
         let dev = state.dev_token.load(Ordering::Acquire);
