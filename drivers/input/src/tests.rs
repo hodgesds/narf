@@ -1101,7 +1101,10 @@ fn smoke_i8042_mouse_elantech_v4_head_motion_status() -> TestResult {
             if t.slot == 0 && t.state == TouchState::Move && t.x == 1010 && t.y == 205 => {}
         _ => return TestResult::Fail("v4 motion must deliver Touch Move slot 0 (1010, 205)"),
     }
-    // Status packet: no fingers down — release at the last position.
+    // Status packet: no fingers down — release at the last
+    // position, carrying the head packet's id 0 (#2857 ring
+    // shape: a release carries the old id, as in the
+    // image-sensor path).
     for b in [0x00u8, 0x00, 0x00, 0x10, 0x00, 0x00] {
         i8042_mouse::feed_byte_for_test(b);
     }
@@ -1109,7 +1112,7 @@ fn smoke_i8042_mouse_elantech_v4_head_motion_status() -> TestResult {
         Some(InputEvent::Touch(t))
             if t.slot == 0
                 && t.state == TouchState::Up
-                && t.tracking_id.is_none()
+                && t.tracking_id == Some(0)
                 && t.x == 1010
                 && t.y == 205 => {}
         _ => return TestResult::Fail("v4 status must deliver Touch Up slot 0 at (1010, 205)"),
@@ -12341,9 +12344,11 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         _ => return fail(id, "ring must carry two Touch Downs with ids 2/3"),
     }
 
-    // Single-finger frame (w=3 → 1 finger): slot 0 goes live
-    // with the next fresh id 4, slot 1 releases its id-3
-    // contact; BTN_TOOL_FINGER follows the count.
+    // Single-finger frame (w=3 → 1 finger): slot 0's contact
+    // never lifted — same finger, same position — so it keeps
+    // its held id 2 as a Move and nothing is re-reported for
+    // it; slot 1 releases its id-3 contact; BTN_TOOL_FINGER
+    // follows the count.
     for b in [0x85, 0x73, 50, 0xC4, 0xE8, 0xD0] {
         i8042_mouse::feed_byte_for_test(b);
     }
@@ -12357,24 +12362,38 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         .iter()
         .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
         .count();
+    // The held slot 0 stays silent: no slot selection, no new
+    // tracking id, no position / X / Y / pressure re-report
+    // (the release on slot 1 is the only tracking-id event,
+    // with value -1).
+    let held_slot0_silent = !events.iter().any(|e| {
+        e.type_ == EventType::Abs
+            && ((e.code == abs::ABS_MT_SLOT && e.value == 0)
+                || (e.code == abs::ABS_MT_TRACKING_ID && e.value != -1)
+                || e.code == abs::ABS_MT_POSITION_X
+                || e.code == abs::ABS_MT_POSITION_Y
+                || e.code == abs::ABS_X
+                || e.code == abs::ABS_Y
+                || e.code == abs::ABS_PRESSURE)
+    });
     if n_released != 1
-        || !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
-        || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 4)
-        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
-        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3856)
-        || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !held_slot0_silent
         || !has(EventType::Key, key::BTN_TOOL_FINGER, 1)
         || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
         || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
         || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
     {
-        return fail(id, "single-finger frame must report slot 0 with fresh id 4");
+        return fail(
+            id,
+            "single-finger frame must keep slot 0's id 2 and release slot 1",
+        );
     }
     match (pop_touch(), pop_touch()) {
         (Some(t0), Some(t1))
             if t0.slot == 0
-                && t0.tracking_id == Some(4)
-                && t0.state == TouchState::Down
+                && t0.tracking_id == Some(2)
+                && t0.state == TouchState::Move
                 && t0.x == 1000
                 && t0.y == 3856
                 && t1.slot == 1
@@ -12385,7 +12404,7 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         _ => {
             return fail(
                 id,
-                "ring must carry Touch Down id 4 on slot 0 and Touch Up id 3 on slot 1",
+                "ring must carry Touch Move id 2 on slot 0 and Touch Up id 3 on slot 1",
             )
         }
     }
