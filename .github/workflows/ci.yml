@@ -137,7 +137,7 @@ jobs:
       - name: Package, install, verify, and remove an isolated UEFI payload
         run: packaging/test-packaging.sh
 
-  # ── Dual-build wifi crates as loadable .ko modules ──────────────
+  # ── Dual-build crates as loadable .ko modules ──────────────────
   # The eight wifi family crates (ath9k, ath10k, ath11k, iwlwifi, mt76,
   # brcm, rtw, rtl) are dual-build: `builtin` (default) links them into
   # the kernel, `module` builds them as a loadable `.ko` against the
@@ -149,13 +149,16 @@ jobs:
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
+  # The same applies to the five dual-build crates with real `.ko`
+  # datapaths outside wifi (e1000, igc, FTDI, USB mass storage, NVMe),
+  # built by the second step below (issue #2860).
   #
   # Ungated (like `fmt` / `packaging`): gating on the affected plan
   # would need a new `cargo narf ci affected` output, which is a follow-up,
   # not part of this config-only change. The job builds `.ko` outputs
   # only; it uploads no artifacts.
   build-module:
-    name: build-module / wifi .ko / ${{ matrix.arch }}
+    name: build-module / .ko / ${{ matrix.arch }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -186,6 +189,26 @@ jobs:
             narf-drivers-wireless-brcm \
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
+      # The five dual-build crates with real `.ko` datapaths outside wifi
+      # (issue #2860): e1000 + igc (net), FTDI + USB mass storage (usb),
+      # NVMe (storage). Same invocation as the wifi step; the `nm -u`
+      # KSYMTAB gate inside `build-module` is crate-agnostic (it reads
+      # the allowed set from `modules/src/kabi.rs` at build time), so no
+      # xtask change is needed to cover them.
+      - name: Build net/usb/nvme crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-net-e1000 \
+            narf-drivers-net-igc \
+            narf-drivers-usb-ftdi \
+            narf-drivers-usb-storage \
+            narf-drivers-nvme; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
