@@ -4282,6 +4282,34 @@ fn smoke_kabi_register_all_is_idempotent() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_register_all_is_idempotent);
 
+/// `resolve` must honour an expected CRC: a matching one resolves,
+/// a wrong one returns `CrcMismatch` carrying both values, and `None`
+/// still resolves (the cap-gating smokes above keep using `None`).
+/// The loader always passes `Some` — see `relocator.rs` — so this is
+/// the gate a version-skewed module actually hits.
+fn smoke_kabi_resolve_honours_crc() -> TestResult {
+    crate::symbols::__reset_for_test();
+    crate::symbols::export("narf_crc_probe", 0x1234usize, 0xABCD);
+    let mf = crate::manifest::Manifest::default();
+
+    if crate::symbols::resolve("narf_crc_probe", Some(0xABCD), &mf).is_err() {
+        return TestResult::Fail("resolve with the matching CRC should succeed");
+    }
+    match crate::symbols::resolve("narf_crc_probe", Some(0x9999), &mf) {
+        Err(crate::symbols::ResolveError::CrcMismatch { expected, got }) => {
+            if expected != 0xABCD || got != 0x9999 {
+                return TestResult::Fail("CrcMismatch carries the wrong CRC values");
+            }
+        }
+        _ => return TestResult::Fail("resolve with a wrong CRC should return CrcMismatch"),
+    }
+    if crate::symbols::resolve("narf_crc_probe", None, &mf).is_err() {
+        return TestResult::Fail("resolve with no expected CRC should succeed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_resolve_honours_crc);
+
 /// The CRC must track the signature. If it did not, a module built against
 /// an old signature would be called with the wrong stack layout instead of
 /// being refused — the exact failure MODVERSIONS exists to prevent.

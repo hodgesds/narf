@@ -94,7 +94,11 @@ integer/pointer primitives and explicitly `repr(C)` records only. Do not pass
 Rust trait objects, references whose validity is not bounded by the call, or
 `repr(Rust)` structures across the boundary. Per-symbol signature CRCs and the
 whole export-table hash detect mismatches, but they do not make an unstable
-layout safe.
+layout safe. The CRCs are enforced on the load path: `build-module` writes
+the CRC each imported symbol was built against into a `.narf_versions`
+section in the `.ko`, and the loader checks it at relocation time, refusing
+the load with a CRC mismatch — or with `MissingVersions` when the section
+is absent, so a `.ko` built before this enforcement must be rebuilt.
 
 The current device subset includes PCI enable/registration, bounded BAR MMIO,
 coherent DMA via opaque handles, MSI-X/deferred callbacks, responsive waits,

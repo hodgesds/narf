@@ -27,6 +27,12 @@ pub const SECT_NARF_CAPS: &str = ".narf_caps";
 /// NARF-only: kernel-parameter descriptors. ASCII k=v, one per line.
 pub const SECT_NARF_KPARAMS: &str = ".narf_kparams";
 
+/// NARF-only: per-symbol CRC expectations, one `{ u32 crc; char
+/// name[64]; }` entry per imported symbol, little-endian. Generated
+/// by `cargo narf build build-module` from the kernel's export table;
+/// see `crate::versions`.
+pub const SECT_NARF_VERSIONS: &str = ".narf_versions";
+
 /// Section-name classification used by the loader.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SectionKind {
@@ -37,6 +43,7 @@ pub enum SectionKind {
     Bss,
     NarfCaps,
     NarfKparams,
+    NarfVersions,
     Symtab,
     Strtab,
     /// Section we don't load but might walk (rela, note, etc.).
@@ -53,6 +60,7 @@ pub fn classify(name: &str) -> SectionKind {
         SECT_BSS => SectionKind::Bss,
         SECT_NARF_CAPS => SectionKind::NarfCaps,
         SECT_NARF_KPARAMS => SectionKind::NarfKparams,
+        SECT_NARF_VERSIONS => SectionKind::NarfVersions,
         ".symtab" => SectionKind::Symtab,
         ".strtab" => SectionKind::Strtab,
         _ => SectionKind::Other,

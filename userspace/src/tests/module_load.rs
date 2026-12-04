@@ -110,6 +110,12 @@ fn smoke_module_load_real_ko_round_trip() -> TestResult {
                         }
                         R::SymbolNotFound(_) => "sys_init_module: unresolved symbol",
                         R::CapMissing(_) => "sys_init_module: export needs an undeclared cap",
+                        R::CrcMismatch { .. } => {
+                            "sys_init_module: version skew — module disagrees about a symbol's CRC"
+                        }
+                        R::MissingVersion(_) => {
+                            "sys_init_module: imported symbol has no entry in .narf_versions"
+                        }
                         R::NoTargetSection => {
                             "sys_init_module: rela targets a non-loadable section"
                         }
@@ -130,6 +136,12 @@ fn smoke_module_load_real_ko_round_trip() -> TestResult {
                 }
                 E::Load(LoadError::NoSymbols) => "sys_init_module: no symbols",
                 E::Load(LoadError::MissingInit) => "sys_init_module: no narf_module_init",
+                E::Load(LoadError::MissingVersions) => {
+                    "sys_init_module: .ko has no .narf_versions section (rebuild through build-module)"
+                }
+                E::Load(LoadError::BadVersions(_)) => {
+                    "sys_init_module: malformed .narf_versions section"
+                }
                 E::Load(LoadError::AlreadyLoaded(_)) => "sys_init_module: already loaded",
                 E::Load(LoadError::WrongArch { .. }) => "sys_init_module: wrong architecture",
                 E::InitFailed(_) => "sys_init_module: narf_module_init returned non-zero",

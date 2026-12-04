@@ -28,6 +28,7 @@ use crate::refcount::RefCount;
 use crate::relocator::{apply_all_relas, RelocContext, RelocatorError, SectionPlacement};
 use crate::sign;
 use crate::symbols::{kernel_abi, ModuleId};
+use crate::versions::{parse_versions, VersionsError};
 
 /// Errors raised at any step of the load pipeline. Each variant
 /// carries enough context to surface a meaningful diagnostic to
@@ -54,6 +55,15 @@ pub enum LoadError {
     BadSection(&'static str),
     /// A relocation couldn't be applied.
     Relocator(RelocatorError),
+    /// The `.ko` carries no `.narf_versions` section. Fail closed:
+    /// without expected CRCs no imported symbol can be version-checked,
+    /// so the load is rejected before any relocation is applied. Every
+    /// `.ko` must be rebuilt through the new `build-module` to gain
+    /// the section; no module source changes are needed.
+    MissingVersions,
+    /// The `.narf_versions` section is present but malformed; the
+    /// message names the defect.
+    BadVersions(&'static str),
     /// A module with that name is already registered.
     AlreadyLoaded(String),
     /// The mandatory `narf_module_init` symbol is missing.
@@ -93,6 +103,15 @@ impl From<RelocatorError> for LoadError {
 impl From<crate::domain::DomainError> for LoadError {
     fn from(e: crate::domain::DomainError) -> Self {
         LoadError::Domain(e)
+    }
+}
+
+impl From<VersionsError> for LoadError {
+    fn from(e: VersionsError) -> Self {
+        match e {
+            VersionsError::Missing => LoadError::MissingVersions,
+            VersionsError::Malformed(msg) => LoadError::BadVersions(msg),
+        }
     }
 }
 
@@ -630,11 +649,16 @@ fn build_image(
         .then(|| Plt::new(mem.entry_base() + layout.plt_offset, layout.plt_slots));
     let mut got = (layout.got_slots > 0)
         .then(|| Got::new(mem.entry_base() + layout.got_offset, layout.got_slots));
+    // Parse the versions table before any relocation is applied: a
+    // `.ko` without `.narf_versions` is rejected here, fail closed,
+    // and every relocation below is then checked against it.
+    let versions = parse_versions(bytes, hdr)?;
     let mut ctx = RelocContext {
         manifest,
         plt: plt.as_mut(),
         got: got.as_mut(),
         deps: Vec::new(),
+        versions: &versions,
     };
     let _ = apply_all_relas(bytes, hdr, &symbols, &mut placements, &mut ctx)?;
 

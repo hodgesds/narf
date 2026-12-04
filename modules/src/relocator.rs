@@ -28,6 +28,7 @@ use crate::got::Got;
 use crate::manifest::Manifest;
 use crate::plt::Plt;
 use crate::symbols::{resolve, ResolveError};
+use crate::versions::VersionTable;
 
 /// Everything the relocator needs beyond the ELF itself.
 ///
@@ -50,6 +51,11 @@ pub struct RelocContext<'a> {
     /// reference on each of these so a provider cannot be unloaded out from
     /// under a consumer holding a relocated pointer into its text.
     pub deps: alloc::vec::Vec<crate::symbols::ModuleId>,
+    /// The module's `.narf_versions` table, parsed once by the loader
+    /// before any relocation is applied. Every undefined symbol must
+    /// have an entry here; its CRC is handed to `resolve` as the
+    /// expected version.
+    pub versions: &'a VersionTable,
 }
 
 /// Errors raised by the relocator.
@@ -60,6 +66,24 @@ pub enum RelocatorError {
     /// Symbol referenced by a relocation wasn't found in the kernel
     /// ksymtab or in the module's local symbols.
     SymbolNotFound(alloc::string::String),
+    /// Version skew: the module was built against a different
+    /// signature for this symbol than the kernel exports.
+    /// `expected` is the kernel's registered CRC, `got` is the CRC
+    /// the module's `.narf_versions` entry carries. The load aborts
+    /// before any module code executes; this used to be downgraded
+    /// to `SymbolNotFound`, misreporting a version disagreement as a
+    /// missing symbol and discarding both CRCs.
+    CrcMismatch {
+        symbol: alloc::string::String,
+        expected: u32,
+        got: u32,
+    },
+    /// An imported symbol has no entry in the module's
+    /// `.narf_versions` table. The module was built by a toolchain
+    /// that did not know the symbol; resolving it unchecked is
+    /// exactly the crash versioning exists to prevent, so the load
+    /// is rejected rather than resolved without a version check.
+    MissingVersion(alloc::string::String),
     /// Cap requirement: the export wants a cap the module didn't declare.
     CapMissing(alloc::string::String),
     /// Section index referenced by a rela wasn't classified as a
@@ -166,7 +190,14 @@ pub fn apply_one_rela_section(
 
         let sym_value = if sym.is_undefined() {
             let name = symbols.name(&sym);
-            match resolve(name, None, ctx.manifest) {
+            // Every imported symbol must carry an expected CRC in the
+            // module's `.narf_versions` table; a missing entry rejects
+            // the load rather than resolving unchecked.
+            let expected_crc = ctx
+                .versions
+                .lookup(name)
+                .ok_or_else(|| RelocatorError::MissingVersion(name.into()))?;
+            match resolve(name, Some(expected_crc), ctx.manifest) {
                 Ok(res) => {
                     if res.owner != crate::symbols::KERNEL_MODULE_ID
                         && !ctx.deps.contains(&res.owner)
@@ -181,8 +212,20 @@ pub fn apply_one_rela_section(
                 Err(ResolveError::CapMissing(_)) => {
                     return Err(RelocatorError::CapMissing(name.into()));
                 }
-                Err(ResolveError::CrcMismatch { .. }) => {
-                    return Err(RelocatorError::SymbolNotFound(name.into()));
+                Err(ResolveError::CrcMismatch { expected, got }) => {
+                    // Linux wording (`kernel/module/main.c::
+                    // check_version`): the symbol exists, the versions
+                    // disagree — and the two CRCs are the diagnosis.
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  {}: disagrees about version of symbol {} (kernel crc {:#010x}, module crc {:#010x})",
+                        ctx.manifest.name, name, expected, got
+                    );
+                    return Err(RelocatorError::CrcMismatch {
+                        symbol: name.into(),
+                        expected,
+                        got,
+                    });
                 }
             }
         } else {

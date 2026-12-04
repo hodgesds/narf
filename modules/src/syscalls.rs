@@ -332,6 +332,12 @@ impl ModuleSyscallError {
             ModuleSyscallError::Load(LoadError::NoSymbols) => -22,
             ModuleSyscallError::Load(LoadError::BadSection(_)) => -22,
             ModuleSyscallError::Load(LoadError::Relocator(_)) => -8,
+            // -ENOEXEC: a recognised NARF module that cannot be
+            // version-checked (missing or malformed `.narf_versions`)
+            // is the wrong module for this kernel, same class as a
+            // relocation failure.
+            ModuleSyscallError::Load(LoadError::MissingVersions) => -8,
+            ModuleSyscallError::Load(LoadError::BadVersions(_)) => -8,
             ModuleSyscallError::Load(LoadError::AlreadyLoaded(_)) => -17,
             ModuleSyscallError::Load(LoadError::MissingInit) => -22,
             // -ENOMEM: no module VA, no frames, or the image could not be
