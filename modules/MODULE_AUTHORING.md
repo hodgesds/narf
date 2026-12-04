@@ -41,6 +41,21 @@ architecture-comparison overview, see the workspace-root
 > The source's own `kernel_abi=` line is a placeholder; `--kernel-abi`
 > overwrites it in place.
 >
+> `build-module` also attaches a `.narf_versions` section to every
+> `.ko`: one `{ u32 crc; char name[64]; }` entry per undefined symbol,
+> with the expected CRC taken from the kernel's own export table
+> (`modules/src/kabi.rs`) — the same table the whole-table `kernel_abi`
+> hash folds. You do nothing to opt in; rebuilding through
+> `build-module` regenerates it. The full table is written to
+> `target/<triple>/kabi.symvers` on every build. If your module imports
+> a symbol provided by another module rather than the kernel, pass that
+> provider's table with `--symvers <path>` (repeatable, `name crc` per
+> line); an undefined symbol absent from every table fails the build
+> naming it. A `.ko` built by an older `build-module` carries no
+> versions section — rebuild it through the current `build-module`
+> before loading it on a kernel with per-symbol CRC enforcement on the
+> load path.
+>
 > Production kernels require an Ed25519 signature. Configure their trusted
 > raw public keys with the absolute build-time path
 > `NARF_MODULE_TRUSTED_KEYS`, one 64-hex-digit key per line. Have the release

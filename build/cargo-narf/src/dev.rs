@@ -4207,6 +4207,15 @@ pub(crate) struct BuildModuleArgs {
     #[arg(long)]
     kernel_abi: Option<String>,
 
+    /// Extra symvers files (`name crc` per line) supplying expected CRCs
+    /// for symbols provided by other modules (inter-module imports).
+    /// Repeatable; the kernel's own table always comes from
+    /// `modules/src/kabi.rs` and is written to
+    /// `target/<triple>/kabi.symvers` on every build. An undefined
+    /// symbol absent from every table fails the build naming it.
+    #[arg(long, value_name = "PATH")]
+    symvers: Vec<PathBuf>,
+
     /// Wrap the final ABI-stamped ELF in NARF's bounded LZ4 module envelope.
     /// The default output suffix becomes `.ko.lz4` unless `--out` is given.
     #[arg(long)]
@@ -5071,6 +5080,10 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     // teardown at all, only the bus-teardown sweep.
     check_module_has_exit(&out)?;
 
+    // Attach the expected-CRC table before any stamping, compression or
+    // signing, so the signature covers it. See `attach_narf_versions`.
+    attach_narf_versions(&out, root, triple, &args.symvers)?;
+
     if let Some(raw) = &args.kernel_abi {
         let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
         let value = u32::from_str_radix(hex, 16)
@@ -5137,6 +5150,7 @@ fn build_module_fixture_inner(
         features: vec!["module".into()],
         no_default_features: true,
         kernel_abi: kernel_abi.map(|hash| format!("0x{hash:08x}")),
+        symvers: Vec::new(),
         compress,
         signature: None,
         public_key: None,
@@ -5145,29 +5159,13 @@ fn build_module_fixture_inner(
     Ok(std::fs::read(&ko)?)
 }
 
-/// Compute exactly the ABI hash that `modules/src/kabi.rs` publishes.
-///
-/// The signature CRCs are built from `stringify!($type)` inside the kernel's
-/// `kernel_abi!` macro. Reimplementing Rust token stringification in cargo narf
-/// would be a second, subtly different ABI definition, so this helper extracts
-/// the real macro invocation and feeds it to a tiny host-side macro with the
-/// same matcher and hash expressions. Function bodies remain unexpanded token
-/// trees, which means the helper needs none of the kernel crate graph.
-fn kernel_abi_hash_from_source(root: &Path) -> Result<u32> {
-    let path = root.join("modules").join("src").join("kabi.rs");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading kernel ABI source {}", path.display()))?;
-    let start = text
-        .find("kernel_abi! {")
-        .ok_or_else(|| anyhow!("{} has no kernel_abi! invocation", path.display()))?;
-    let marker = "\n// ── In-kernel smokes";
-    let end = text[start..]
-        .find(marker)
-        .map(|offset| start + offset)
-        .ok_or_else(|| anyhow!("{} has no end marker after kernel_abi!", path.display()))?;
-
-    let mut helper = String::from(
-        r#"
+/// Host-side stand-in for the kernel's `kernel_abi!` macro: the same
+/// matcher and the same FNV-1a hash expressions, so a helper compiles
+/// the real macro invocation from `modules/src/kabi.rs` without any
+/// kernel crate. `{MAIN}` is replaced by the caller's `main` body —
+/// one per consumer (hash vs symvers) — so the matcher exists exactly
+/// once and the two consumers cannot drift apart.
+const KABI_HELPER_MACRO: &str = r#"
 macro_rules! kernel_abi {
     ($(
         $(#[$meta:meta])*
@@ -5183,32 +5181,40 @@ macro_rules! kernel_abi {
             hash
         }
         fn main() {
-            let mut abi = 0u32;
-            $(
-                let crc = fnv(concat!(
-                    stringify!($name),
-                    "(",
-                    $(stringify!($aty), ",",)*
-                    ")",
-                    $("->", stringify!($ret),)?
-                ).as_bytes());
-                let mut bytes = Vec::from(stringify!($name).as_bytes());
-                bytes.extend_from_slice(&crc.to_le_bytes());
-                abi = abi.wrapping_add(fnv(&bytes));
-            )*
-            println!("{abi:08x}");
+{MAIN}
         }
     };
 }
-"#,
-    );
-    helper.push_str(&text[start..end]);
+"#;
 
+/// The `kernel_abi! { … }` block from `modules/src/kabi.rs`, extracted
+/// verbatim. Shared by the hash and symvers helpers so both read the
+/// same table.
+fn kernel_abi_block(root: &Path) -> Result<String> {
+    let path = root.join("modules").join("src").join("kabi.rs");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading kernel ABI source {}", path.display()))?;
+    let start = text
+        .find("kernel_abi! {")
+        .ok_or_else(|| anyhow!("{} has no kernel_abi! invocation", path.display()))?;
+    let marker = "\n// ── In-kernel smokes";
+    let end = text[start..]
+        .find(marker)
+        .map(|offset| start + offset)
+        .ok_or_else(|| anyhow!("{} has no end marker after kernel_abi!", path.display()))?;
+    Ok(text[start..end].to_string())
+}
+
+/// Compile the real `kernel_abi!` block against the stand-in macro and
+/// run it, returning its stdout. `stem` disambiguates the scratch files
+/// between consumers (`kabi-hash`, `kabi-symvers`).
+fn run_kabi_helper(root: &Path, stem: &str, main: &str) -> Result<String> {
+    let helper = KABI_HELPER_MACRO.replace("{MAIN}", main) + &kernel_abi_block(root)?;
     let scratch = root.join("target").join("xtask-kabi-hash");
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
     let suffix = std::process::id();
-    let source = scratch.join(format!("kabi-hash-{suffix}.rs"));
-    let binary = scratch.join(format!("kabi-hash-{suffix}"));
+    let source = scratch.join(format!("{stem}-{suffix}.rs"));
+    let binary = scratch.join(format!("{stem}-{suffix}"));
     std::fs::write(&source, helper).with_context(|| format!("writing {}", source.display()))?;
 
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -5233,9 +5239,268 @@ macro_rules! kernel_abi {
     if !output.status.success() {
         bail!("kernel ABI helper exited with {}", output.status);
     }
-    let raw = String::from_utf8(output.stdout)?.trim().to_string();
-    u32::from_str_radix(&raw, 16)
+    String::from_utf8(output.stdout).context("kernel ABI helper returned non-UTF-8 output")
+}
+
+/// `main` body for the hash helper: fold every export's CRC into one
+/// `kernel_abi` hash. The body is a string, not code in this file,
+/// because it is pasted into the stand-in macro above.
+const KABI_HASH_MAIN: &str = r#"
+            let mut abi = 0u32;
+            $(
+                let crc = fnv(concat!(
+                    stringify!($name),
+                    "(",
+                    $(stringify!($aty), ",",)*
+                    ")",
+                    $("->", stringify!($ret),)?
+                ).as_bytes());
+                let mut bytes = Vec::from(stringify!($name).as_bytes());
+                bytes.extend_from_slice(&crc.to_le_bytes());
+                abi = abi.wrapping_add(fnv(&bytes));
+            )*
+            println!("{abi:08x}");
+"#;
+
+/// `main` body for the symvers helper: one `name crc` line per export.
+const KABI_SYMVERS_MAIN: &str = r#"
+            $(
+                let crc = fnv(concat!(
+                    stringify!($name),
+                    "(",
+                    $(stringify!($aty), ",",)*
+                    ")",
+                    $("->", stringify!($ret),)?
+                ).as_bytes());
+                println!("{} {:08x}", stringify!($name), crc);
+            )*
+"#;
+
+/// Compute exactly the ABI hash that `modules/src/kabi.rs` publishes.
+///
+/// The signature CRCs are built from `stringify!($type)` inside the kernel's
+/// `kernel_abi!` macro. Reimplementing Rust token stringification in cargo narf
+/// would be a second, subtly different ABI definition, so this helper extracts
+/// the real macro invocation and feeds it to a tiny host-side macro with the
+/// same matcher and hash expressions. Function bodies remain unexpanded token
+/// trees, which means the helper needs none of the kernel crate graph.
+fn kernel_abi_hash_from_source(root: &Path) -> Result<u32> {
+    let raw = run_kabi_helper(root, "kabi-hash", KABI_HASH_MAIN)?;
+    let raw = raw.trim();
+    u32::from_str_radix(raw, 16)
         .with_context(|| format!("kernel ABI helper returned invalid hash `{raw}`"))
+}
+
+/// Every kernel export's expected CRC, as `(name, crc)` pairs, read
+/// from the kernel's own `kernel_abi!` table via the host helper —
+/// the symvers table `build-module` stamps into each `.ko`'s
+/// `.narf_versions` section. Same source of truth as the whole-table
+/// hash; the two cannot drift.
+fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
+    let out = run_kabi_helper(root, "kabi-symvers", KABI_SYMVERS_MAIN)?;
+    parse_symvers_text(&out)
+}
+
+/// Parse `name crc` lines (`crc` is hex, as printed by the symvers
+/// helper). Blank lines and `#` comments are skipped. A malformed
+/// line, or a name listed twice with different CRCs, is an error — a
+/// symvers file is a build input, and silently accepting a corrupt one
+/// would ship a `.ko` the loader must reject.
+fn parse_symvers_text(text: &str) -> Result<Vec<(String, u32)>> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let name = parts
+            .next()
+            .ok_or_else(|| anyhow!("symvers line {} is empty", lineno + 1))?;
+        let crc = parts
+            .next()
+            .ok_or_else(|| anyhow!("symvers line {} ({name}) has no CRC", lineno + 1))?;
+        if parts.next().is_some() {
+            bail!("symvers line {} ({name}) has trailing fields", lineno + 1);
+        }
+        let crc = u32::from_str_radix(crc, 16).with_context(|| {
+            format!(
+                "symvers line {} ({name}) has a non-hex CRC `{crc}`",
+                lineno + 1
+            )
+        })?;
+        if let Some((_, prev)) = out.iter().find(|(n, _)| n == name) {
+            if *prev != crc {
+                bail!("symvers lists {name} twice with different CRCs ({prev:08x} vs {crc:08x})");
+            }
+            continue;
+        }
+        out.push((name.to_string(), crc));
+    }
+    if out.is_empty() {
+        bail!("symvers table is empty");
+    }
+    Ok(out)
+}
+
+/// Read one `--symvers` file into `(name, crc)` pairs.
+fn load_symvers_file(path: &Path) -> Result<Vec<(String, u32)>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading symvers file {}", path.display()))?;
+    parse_symvers_text(&text).with_context(|| format!("parsing symvers file {}", path.display()))
+}
+
+/// `.narf_versions` entry layout, mirroring Linux's `struct
+/// modversion_info` but with NARF's `u32` CRCs: `{ u32 crc; char
+/// name[64]; }`, little-endian (all NARF targets are LE), NUL-
+/// terminated name, non-alloc — the loader reads it from the raw image
+/// bytes at load time and never maps it.
+const NARF_VERSIONS_SECTION: &str = ".narf_versions";
+const NARF_VERSION_NAME_LEN: usize = 64;
+const NARF_VERSION_ENTRY_SIZE: usize = 68;
+/// Upper bound on entries per section: far above any real import list,
+/// and it keeps the loader's parse allocation bounded.
+const NARF_VERSION_MAX_ENTRIES: usize = 4096;
+
+/// Serialize `(name, crc)` pairs into `.narf_versions` bytes: entries
+/// sorted by name (deterministic output for a given table), CRC as a
+/// little-endian `u32` followed by the NUL-terminated, NUL-padded name.
+fn narf_versions_section(entries: &[(String, u32)]) -> Result<Vec<u8>> {
+    if entries.len() > NARF_VERSION_MAX_ENTRIES {
+        bail!(
+            ".narf_versions would carry {} entries, over the {NARF_VERSION_MAX_ENTRIES} bound",
+            entries.len()
+        );
+    }
+    let mut sorted: Vec<&(String, u32)> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut bytes = Vec::with_capacity(sorted.len() * NARF_VERSION_ENTRY_SIZE);
+    for (name, crc) in sorted {
+        if name.len() >= NARF_VERSION_NAME_LEN {
+            bail!(
+                "symbol {name} is {} bytes, too long for a .narf_versions name ({NARF_VERSION_NAME_LEN} bytes incl. NUL)",
+                name.len()
+            );
+        }
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        let mut field = [0u8; NARF_VERSION_NAME_LEN];
+        field[..name.len()].copy_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&field);
+    }
+    Ok(bytes)
+}
+
+/// Locate an `objcopy` that can attach a section to a `.ko` of either
+/// arch. Prefers the `llvm-objcopy` shipped with the Rust toolchain
+/// (`llvm-tools-preview`, same lookup as the UEFI image build); falls
+/// back to a system `objcopy` on `$PATH`.
+fn versions_objcopy() -> Result<PathBuf> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(output) = Command::new(rustc).args(["--print", "sysroot"]).output() {
+        if output.status.success() {
+            if let Ok(sysroot) = String::from_utf8(output.stdout) {
+                let rustlib = PathBuf::from(sysroot.trim()).join("lib/rustlib");
+                if let Ok(entries) = std::fs::read_dir(&rustlib) {
+                    if let Some(objcopy) = entries
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.path().join("bin/llvm-objcopy"))
+                        .find(|path| path.is_file())
+                    {
+                        return Ok(objcopy);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(objcopy) = which("objcopy") {
+        return Ok(objcopy);
+    }
+    bail!("no llvm-objcopy (install llvm-tools-preview) or objcopy (install binutils) to attach .narf_versions")
+}
+
+/// Generate the `.narf_versions` section for a freshly linked `.ko` and
+/// attach it with objcopy, between the link and the `--kernel-abi`
+/// stamp / compression / signing — so the signature covers it.
+///
+/// Every undefined symbol in the module gets one entry carrying the
+/// CRC from the kernel's own export table (plus any `--symvers`
+/// provider tables). An undefined symbol absent from every table fails
+/// the build naming the symbol: it is an import no known provider
+/// covers, and shipping it would produce a `.ko` the loader must
+/// reject. The full kernel table is also written to
+/// `target/<triple>/kabi.symvers` so out-of-tree module builds can
+/// pass it via `--symvers`.
+fn attach_narf_versions(
+    ko: &Path,
+    root: &Path,
+    triple: &str,
+    extra_symvers: &[PathBuf],
+) -> Result<()> {
+    let kernel_table = kernel_symvers_from_source(root)?;
+    let symvers_path = root.join("target").join(triple).join("kabi.symvers");
+    let artifact = kernel_table
+        .iter()
+        .map(|(name, crc)| format!("{name} {crc:08x}\n"))
+        .collect::<String>();
+    if let Some(parent) = symvers_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&symvers_path, artifact)
+        .with_context(|| format!("writing {}", symvers_path.display()))?;
+
+    let mut table: std::collections::HashMap<String, u32> = kernel_table.into_iter().collect();
+    for extra in extra_symvers {
+        for (name, crc) in load_symvers_file(extra)? {
+            match table.get(&name) {
+                Some(prev) if *prev != crc => bail!(
+                    "{name} has CRC {crc:08x} in {} but {prev:08x} in the kernel table — provider tables must agree",
+                    extra.display()
+                ),
+                Some(_) => {}
+                None => {
+                    table.insert(name, crc);
+                }
+            }
+        }
+    }
+
+    let undefined = module_undefined_symbols(ko)?;
+    let mut entries: Vec<(String, u32)> = Vec::with_capacity(undefined.len());
+    for name in &undefined {
+        match table.get(name) {
+            Some(crc) => entries.push((name.clone(), *crc)),
+            None => bail!(
+                "{name} is undefined in {} but appears in no symvers table — \
+                 supply the provider's table with --symvers <path> (name crc per line)",
+                ko.display()
+            ),
+        }
+    }
+    let section = narf_versions_section(&entries)?;
+    let section_file =
+        std::env::temp_dir().join(format!("narf-versions-{}.bin", std::process::id()));
+    std::fs::write(&section_file, &section)
+        .with_context(|| format!("writing {}", section_file.display()))?;
+    let objcopy = versions_objcopy()?;
+    let attached = run_checked(
+        Command::new(&objcopy)
+            .arg("--add-section")
+            .arg(format!(
+                "{NARF_VERSIONS_SECTION}={}",
+                section_file.display()
+            ))
+            .arg(ko),
+        &format!("attaching {NARF_VERSIONS_SECTION} to {}", ko.display()),
+    );
+    let _ = std::fs::remove_file(&section_file);
+    attached?;
+    println!(
+        "cargo narf build build-module: attached {NARF_VERSIONS_SECTION} ({} entries) via {}",
+        entries.len(),
+        objcopy.display()
+    );
+    Ok(())
 }
 
 /// The kernel-ABI export names a `.ko` is allowed to leave undefined, read
@@ -5377,6 +5642,115 @@ fn check_module_has_exit(ko: &Path) -> Result<()> {
     bail!("could not run `nm -g --defined-only` (install binutils or llvm-tools)")
 }
 
+#[cfg(test)]
+mod narf_versions_tests {
+    use super::*;
+
+    /// Workspace root for tests: `cargo test` runs with the package dir
+    /// as cwd, so locate the checkout from the manifest dir instead of
+    /// relying on the current directory.
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root exists")
+    }
+
+    #[test]
+    fn kernel_abi_hash_matches_golden() {
+        // Golden value, captured at 746df27f. The hash folds the whole
+        // `kernel_abi!` table, so any export add/remove/signature change
+        // moves it — update this in the same PR as the KABI change.
+        assert_eq!(
+            kernel_abi_hash_from_source(&workspace_root()).unwrap(),
+            0x3a12_1c32
+        );
+    }
+
+    #[test]
+    fn symvers_table_matches_kabi_exports() {
+        // The symvers table and the `nm -u` gate read the same
+        // `kernel_abi!` block, so their name sets must agree exactly —
+        // otherwise `build-module` would attach CRCs for symbols the
+        // gate allows (or miss ones it allows).
+        let root = workspace_root();
+        let symvers = kernel_symvers_from_source(&root).unwrap();
+        let mut names: Vec<&str> = symvers.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        let mut expected = allowed_kabi_exports(&root).unwrap();
+        expected.sort();
+        assert_eq!(
+            names,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn symvers_crc_matches_independent_fnv_oracle() {
+        // Independent FNV-1a over the exact signature string the
+        // `kernel_abi!` macro feeds `crc_for_signature` — guards the
+        // host-helper trick against a stringification drift. The
+        // helper's output is authoritative; this oracle pins one
+        // instance of it.
+        fn fnv(bytes: &[u8]) -> u32 {
+            let mut h = 0x811c_9dc5u32;
+            for b in bytes {
+                h ^= *b as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+            h
+        }
+        let symvers = kernel_symvers_from_source(&workspace_root()).unwrap();
+        let crc = symvers
+            .iter()
+            .find(|(n, _)| n == "narf_printk")
+            .expect("narf_printk is exported")
+            .1;
+        assert_eq!(crc, fnv(b"narf_printk(*const u8,usize,)->i32"));
+    }
+
+    #[test]
+    fn symvers_parser_accepts_and_rejects() {
+        let ok = parse_symvers_text("# comment\n\nnarf_printk 0123abcd\nnarf_kmalloc deadbeef\n")
+            .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                ("narf_printk".to_string(), 0x0123_abcd),
+                ("narf_kmalloc".to_string(), 0xdead_beef),
+            ]
+        );
+        assert!(parse_symvers_text("narf_printk nothex\n").is_err());
+        assert!(parse_symvers_text("narf_printk\n").is_err());
+        assert!(parse_symvers_text("narf_printk 0123abcd extra\n").is_err());
+        assert!(parse_symvers_text("").is_err());
+        // Same CRC twice is fine; conflicting CRCs are an error.
+        assert!(parse_symvers_text("narf_printk 0123abcd\nnarf_printk 0123abcd\n").is_ok());
+        assert!(parse_symvers_text("narf_printk 0123abcd\nnarf_printk 4567abcd\n").is_err());
+    }
+
+    #[test]
+    fn versions_section_layout_is_linux_shaped() {
+        let bytes = narf_versions_section(&[
+            ("narf_b".to_string(), 0x0200_0000),
+            ("narf_a".to_string(), 0x0100_0000),
+        ])
+        .unwrap();
+        // Sorted by name, 68 bytes per entry: LE CRC, then the
+        // NUL-terminated, NUL-padded 64-byte name.
+        assert_eq!(bytes.len(), 2 * NARF_VERSION_ENTRY_SIZE);
+        assert_eq!(&bytes[0..4], &0x0100_0000u32.to_le_bytes());
+        assert_eq!(&bytes[4..10], b"narf_a");
+        assert_eq!(bytes[10], 0);
+        assert!(bytes[11..68].iter().all(|b| *b == 0));
+        assert_eq!(&bytes[68..72], &0x0200_0000u32.to_le_bytes());
+        assert_eq!(&bytes[72..78], b"narf_b");
+        // A name that leaves no room for the NUL terminator is rejected.
+        let long = "n".repeat(NARF_VERSION_NAME_LEN);
+        assert!(narf_versions_section(&[(long, 1)]).is_err());
+    }
+}
+
 /// Canonical kernel rustflags per arch, mirroring `.cargo/config.toml`.
 ///
 /// We set these explicitly through `CARGO_ENCODED_RUSTFLAGS` instead of letting
@@ -5478,6 +5852,7 @@ fn build_composition_modules(
                 component,
             )),
             kernel_abi: Some(format!("0x{abi:08x}")),
+            symvers: Vec::new(),
             compress: component.compress,
             signature: component.signature.clone(),
             public_key: component.public_key.clone(),
@@ -6348,6 +6723,7 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
                 features: Vec::new(),
                 no_default_features: false,
                 kernel_abi: None,
+                symvers: Vec::new(),
                 compress,
                 signature: None,
                 public_key: None,
@@ -6373,6 +6749,7 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
             features: Vec::new(),
             no_default_features: false,
             kernel_abi: None,
+            symvers: Vec::new(),
             compress: false,
             signature: None,
             public_key: None,
@@ -15127,6 +15504,7 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
             features: Vec::new(),
             no_default_features: false,
             kernel_abi: None,
+            symvers: Vec::new(),
             compress: false,
             signature: None,
             public_key: None,
