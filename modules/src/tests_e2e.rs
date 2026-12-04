@@ -948,7 +948,6 @@ fn crc_probe_elf(
         relas: alloc::vec![(0, 3, ABS64_RELOC, 0)],
         versions: versions.to_vec(),
         omit_versions,
-        ..Default::default()
     })
 }
 
