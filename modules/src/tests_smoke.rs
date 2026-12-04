@@ -831,6 +831,49 @@ fn smoke_manifest_rejects_abi_mismatch() -> TestResult {
 }
 kernel_test_in!("modules/manifest", smoke_manifest_rejects_abi_mismatch);
 
+fn smoke_manifest_depends_parsed() -> TestResult {
+    let raw = b"name=m\ndepends=a,b\nkernel_abi=0x12345678\n";
+    let m = match Manifest::parse(raw, 0x12345678) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("manifest parse"),
+    };
+    if m.depends != vec![String::from("a"), String::from("b")] {
+        return TestResult::Fail("depends=a,b not parsed");
+    }
+    // Empty entries are dropped.
+    let raw = b"name=m\ndepends=a,,b,\nkernel_abi=0x12345678\n";
+    let m = match Manifest::parse(raw, 0x12345678) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("manifest parse with empty entries"),
+    };
+    if m.depends != vec![String::from("a"), String::from("b")] {
+        return TestResult::Fail("empty depends entries must be dropped");
+    }
+    // A quoted value unwraps before splitting.
+    let raw = b"name=m\ndepends=\"a,b\"\nkernel_abi=0x12345678\n";
+    let m = match Manifest::parse(raw, 0x12345678) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("manifest parse with quoted depends"),
+    };
+    if m.depends != vec![String::from("a"), String::from("b")] {
+        return TestResult::Fail("quoted depends not unwrapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/manifest", smoke_manifest_depends_parsed);
+
+fn smoke_manifest_depends_rejects_bad() -> TestResult {
+    for bad in ["foo>=1.2", "foo=1.2", "foo bar", "foo/bar", "foo.ko"] {
+        let raw = format!("name=m\ndepends={bad}\nkernel_abi=0x12345678\n");
+        match Manifest::parse(raw.as_bytes(), 0x12345678) {
+            Err(ManifestError::BadDepends(entry)) if entry == bad => {}
+            _ => return TestResult::Fail("bad depends entry must fail with BadDepends"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/manifest", smoke_manifest_depends_rejects_bad);
+
 fn smoke_kernel_symbol_lookup_round_trip() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::symbols::export("narf_io_alloc_coherent", 0xDEAD_BEEF_CAFEusize, 0xABCD);
@@ -1554,6 +1597,32 @@ fn smoke_real_module_failures_are_not_foreign() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/compat", smoke_real_module_failures_are_not_foreign);
+
+fn smoke_depends_errors_map_to_errno() -> TestResult {
+    use crate::loader::LoadError;
+    use crate::syscalls::ModuleSyscallError;
+    let missing = ModuleSyscallError::Load(LoadError::MissingDependency {
+        module: String::from("consumer"),
+        dep: String::from("provider"),
+    });
+    if missing.is_foreign_image() || missing.to_errno() != -2 {
+        return TestResult::Fail("missing dependency must surface as ENOENT");
+    }
+    let cycle = ModuleSyscallError::Load(LoadError::CircularDependency {
+        cycle: String::from("a -> b -> a"),
+    });
+    if cycle.is_foreign_image() || cycle.to_errno() != -40 {
+        return TestResult::Fail("circular dependency must surface as ELOOP");
+    }
+    let bad = ModuleSyscallError::Load(LoadError::Manifest(ManifestError::BadDepends(
+        String::from("foo>=1.2"),
+    )));
+    if bad.to_errno() != -22 {
+        return TestResult::Fail("BadDepends must surface as EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/compat", smoke_depends_errors_map_to_errno);
 
 fn smoke_load_foreign_ko_shape_is_foreign() -> TestResult {
     use crate::syscalls::{sys_init_module, ModuleSyscallError};

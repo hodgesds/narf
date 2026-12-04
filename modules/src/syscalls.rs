@@ -312,7 +312,9 @@ impl ModuleSyscallError {
     /// register. The wire numbers match Linux:
     ///   * `-EBUSY = -16` — refcount > 0, or the module is not Live
     ///     (still initialising, or another unload owns it), in delete_module.
-    ///   * `-ENOENT = -2` — module name not found.
+    ///   * `-ENOENT = -2` — module name not found, or a declared
+    ///     dependency could not be found.
+    ///   * `-ELOOP = -40` — a declared dependency graph contains a cycle.
     ///   * `-EBADF = -9` — invalid image.
     ///   * `-EINVAL = -22` — manifest / arch / sig rejection.
     ///   * `-EKEYREJECTED = -129` — signature rejected.
@@ -333,6 +335,8 @@ impl ModuleSyscallError {
             ModuleSyscallError::Load(LoadError::BadSection(_)) => -22,
             ModuleSyscallError::Load(LoadError::Relocator(_)) => -8,
             ModuleSyscallError::Load(LoadError::AlreadyLoaded(_)) => -17,
+            ModuleSyscallError::Load(LoadError::MissingDependency { .. }) => -2,
+            ModuleSyscallError::Load(LoadError::CircularDependency { .. }) => -40,
             ModuleSyscallError::Load(LoadError::MissingInit) => -22,
             // -ENOMEM: no module VA, no frames, or the image could not be
             // given its final permissions.

@@ -56,6 +56,13 @@ pub enum LoadError {
     Relocator(RelocatorError),
     /// A module with that name is already registered.
     AlreadyLoaded(String),
+    /// A declared dependency is not loaded and could not be autoloaded.
+    /// Names the requester (`module`) and the missing dep (`dep`).
+    /// Unreachable until the resolver lane (Lane 2) lands.
+    MissingDependency { module: String, dep: String },
+    /// A declared dependency graph contains a cycle, e.g. `a -> b -> a`.
+    /// Unreachable until the resolver lane (Lane 2) lands.
+    CircularDependency { cycle: String },
     /// The mandatory `narf_module_init` symbol is missing.
     MissingInit,
     /// The module image could not be mapped, or its regions could not be
