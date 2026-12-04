@@ -221,8 +221,9 @@ alone does not contain that boot/root integration. Formatting, x86 GPU/input
 clippy and the production EFI build passed; test execution and ARM were
 skipped by request. Other APUs/GPUs are not qualified by this one boot.
 
-Touchpad and Wi-Fi were not functional: the touchpad exposed only generic
-PS/2 input and WCN6855 initialization failed with `LinkDown`. Session services
+Touchpad and Wi-Fi were not functional: no HID-over-I2C touchpad was bound,
+only the PS/2 pointer was available, and WCN6855 initialization failed with
+`LinkDown`. Session services
 also logged compatibility failures. This records successful native graphics
 and visible Plasma, with peripheral and broader desktop qualification open.
 
