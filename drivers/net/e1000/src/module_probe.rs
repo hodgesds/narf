@@ -176,7 +176,9 @@ unsafe extern "C" {
         tx_callback: usize,
         out_ifindex: *mut u32,
     ) -> i32;
+    fn narf_netif_unregister(dev: u64, ifindex: u32) -> i32;
     fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32;
+    fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
 }
 
 fn log(msg: &str) {
@@ -600,6 +602,14 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
     if let Err(errno) = init_dma_rings(state, dev_token, bar0) {
         return errno;
     }
+    // Retain the DMA rings across teardown until exit proves the device
+    // quiesced: the igc protocol (`narf_dma_retain_on_teardown(dev, 1)` in
+    // probe, `(dev, 0)` in exit). Without this, a failed drain at unload
+    // would free buffers a still-mastering device can write.
+    // SAFETY: C-ABI kernel export; `dev_token` is this probe's live context.
+    if unsafe { narf_dma_retain_on_teardown(dev_token, 1) } != 0 {
+        return -5;
+    }
     // Allocating the persistent rings must not make the freed scratch handle
     // valid again. Opaque handles are monotonic for one device-context
     // lifetime, so stale module state cannot alias a newer DMA allocation.
@@ -683,5 +693,61 @@ pub fn register() {
             E1000_DEV_82540EM,
             probe_c as usize,
         );
+    }
+}
+
+/// Stop one 82540EM: mask interrupts and clear the RX/TX enable bits, then
+/// give in-flight DMA a bounded window to drain. Mirrors igc's
+/// `hardware::quiesce` shape; the 82540 has no master-idle status bit, so
+/// the drain is a 1 ms deadline wait on a condition that cannot become true
+/// (the responsive-wait idiom igc's `ModuleRegisters::delay` uses), never a
+/// spin on a hardware register. `Err` when an enable-bit clear did not go
+/// through, so the caller keeps the DMA retained instead of freeing it.
+fn quiesce_device(dev: u64, bar: u64) -> Result<(), i32> {
+    mmio_write(dev, bar, E1000_IMC, u32::MAX)?;
+    let _ = mmio_read(dev, bar, E1000_ICR);
+    let rctl = mmio_read(dev, bar, E1000_RCTL)?;
+    mmio_write(dev, bar, E1000_RCTL, rctl & !RCTL_EN)?;
+    let tctl = mmio_read(dev, bar, E1000_TCTL)?;
+    mmio_write(dev, bar, E1000_TCTL, tctl & !TCTL_EN)?;
+    // SAFETY: mask 0 with expected 1 never matches; this is a bounded 1 ms
+    // drain window through the kernel's responsive wait primitive.
+    let _ = unsafe { narf_mmio_wait32(dev, bar, E1000_STATUS, 0, 1, 1_000_000) };
+    Ok(())
+}
+
+/// The kernel stops callbacks before exit. For each bound device: drop the
+/// kernel's TX bridge into this module first, quiesce the hardware, and
+/// only then release the DMA-retain the probe set — mirroring igc's exit
+/// (`drivers/net/igc/src/module_probe.rs:732`). A failed quiesce leaves
+/// the registry-held DMA allocations retained (quarantined) even after
+/// module text/context destruction, exactly as igc's exit does.
+///
+/// This is hand-written: `narf_driver!` emits only `narf_module_init`
+/// (`driver-macros/src/lib.rs:142`), so a macro-generated default exit
+/// would collide with this symbol if one ever lands — the lane adding it
+/// must skip crates that already define their own exit.
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_module_exit() {
+    for state in &DEVICES {
+        state.ready.store(false, Ordering::Release);
+        let dev = state.dev_token.load(Ordering::Acquire);
+        let bar = state.bar0.load(Ordering::Acquire);
+        let ifindex = state.ifindex.load(Ordering::Acquire);
+        if dev == 0 || bar == 0 {
+            continue;
+        }
+        // No new frame reaches module text while the hardware is quiesced.
+        // SAFETY: `dev`/`ifindex` are this module's own bound device and
+        // interface; the kernel validates ownership. Errors are ignored:
+        // the unload sweep unregisters whatever remains.
+        if ifindex != 0 {
+            let _ = unsafe { narf_netif_unregister(dev, ifindex) };
+        }
+        if quiesce_device(dev, bar).is_ok() {
+            // SAFETY: the controller is quiesced, so no outstanding master
+            // transaction can touch the retained DMA buffers.
+            let _ = unsafe { narf_dma_retain_on_teardown(dev, 0) };
+        }
     }
 }

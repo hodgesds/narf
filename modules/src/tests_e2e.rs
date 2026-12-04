@@ -1519,6 +1519,30 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
         }
     };
 
+    // Net-stack side of the unload question (issue #2864): the interface
+    // must be visible in `narf_net::iface` while the module drives it,
+    // gone after unload, and back after reload. The pre-existing
+    // assertions only covered the bus-side context count, which says
+    // nothing about the net registry itself.
+    let netdev_of = |owner: u64| -> Option<(String, u32)> {
+        narf_bus::driver_match::__module_netif_instances_for_test(owner)
+            .into_iter()
+            .next()
+            .and_then(|(token, ifindex)| {
+                narf_bus::driver_match::module_netif_name(owner, token, ifindex)
+                    .map(|name| (name, ifindex))
+            })
+    };
+    let netdev = if nics != 0 { netdev_of(owner) } else { None };
+    if let Some((name, ifindex)) = &netdev {
+        if narf_net::iface::lookup(name).is_none()
+            || narf_net::iface::ifindex_of(name) != Some(*ifindex)
+        {
+            narf_bus::driver_match::__reset_for_test();
+            return TestResult::Fail("the driven interface is missing from the net registry");
+        }
+    }
+
     // A refused unload (from inside a call into the module) must not break
     // it: its poller keeps running and its interface stays up.
     let refused = crate::call_in_module_context(owner, || match sys_delete_module("e1000") {
@@ -1540,7 +1564,10 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
         return TestResult::Fail("a refused unload stopped the module driving its device");
     }
 
-    // Unload for real: matches, bindings, contexts and interfaces all go.
+    // Unload for real: matches, bindings, contexts and interfaces all go —
+    // including the net-registry entry, which the sweep tears down through
+    // `teardown_device_ctx` even though the module never called
+    // `narf_netif_unregister` itself.
     let unloaded = |owner: u64| {
         sys_delete_module("e1000").is_ok()
             && narf_bus::driver_match::__module_thunk_for_test(E1000_VENDOR, E1000_DEV_82540EM)
@@ -1549,6 +1576,10 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
             && narf_bus::driver_match::__module_netif_count_for_test(owner) == 0
             && narf_bus::driver_match::__bound_count_for_test(MATCH_NAME) == 0
             && !crate::registry::contains("e1000")
+            && netdev.as_ref().is_none_or(|(name, _)| {
+                narf_net::iface::lookup(name).is_none()
+                    && narf_net::iface::ifindex_of(name).is_none()
+            })
     };
     if !unloaded(owner) {
         narf_bus::driver_match::__reset_for_test();
@@ -1563,6 +1594,18 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
             return TestResult::Fail(why);
         }
     };
+    // Redrive: the reloaded module's interface is back in the net registry
+    // under the same name, and its poller already proved it drives again
+    // inside `bring_up`.
+    if nics != 0 {
+        match netdev_of(owner) {
+            Some((name, _)) if narf_net::iface::lookup(&name).is_some() => {}
+            _ => {
+                narf_bus::driver_match::__reset_for_test();
+                return TestResult::Fail("the reloaded module did not re-register its interface");
+            }
+        }
+    }
     let clean = unloaded(owner);
     narf_bus::driver_match::__reset_for_test();
     if !clean {
@@ -1571,6 +1614,179 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e", e2e_driver_module_unload_and_reload);
+
+/// igc's half of the pair: the same unload/reload/redrive shape as
+/// [`e2e_driver_module_unload_and_reload`], against `igc.ko` — the module
+/// whose hand-written exit (`drivers/net/igc/src/module_probe.rs:732`)
+/// this lane mirrors for e1000. QEMU's q35 machine exposes no I225/I226,
+/// so the device half is a no-op there and the lifecycle half (load,
+/// unload runs exit, reload, unload clean) is what runs; on a host with
+/// an I225 the NIC count and net-registry assertions engage like e1000's.
+fn e2e_igc_module_unload_and_reload() -> TestResult {
+    const IGC_VENDOR: u16 = 0x8086;
+    const IGC_IDS: &[u16] = &[
+        0x15f2, 0x15f3, 0x0d9f, 0x15f8, 0x15f7, 0x3100, 0x3101, 0x5502, 0x15fd, 0x125b, 0x125c,
+        0x125d, 0x3102, 0x5503, 0x125f, 0x125e,
+    ];
+    const MATCH_NAME: &str = "igc";
+
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("no staged initramfs for driver module smoke");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/narf_drivers_net_igc.ko")
+    else {
+        return TestResult::Skip("narf_drivers_net_igc.ko was not staged");
+    };
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::AcceptAll));
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    narf_bus::driver_match::__reset_for_test();
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("driver module has no ABI placeholder");
+    };
+
+    // How many I225/I226s this guest has. aarch64 has none: the lifecycle
+    // part of the test still runs, the device part does not.
+    #[cfg(target_arch = "x86_64")]
+    let nics = {
+        // SAFETY: ECAM_DEFAULT_BASE is the q35 MMCONFIG window the harness
+        // maps; `init` only walks that ECAM region and is idempotent.
+        let _ = unsafe { narf_bus::init(narf_bus::x86_64::ECAM_DEFAULT_BASE) };
+        narf_bus::devices()
+            .iter()
+            .filter(|d| {
+                matches!(&d.kind, narf_bus::BusKind::Pcie { .. })
+                    && d.id.vendor == IGC_VENDOR
+                    && IGC_IDS.contains(&d.id.device)
+            })
+            .count()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let nics = 0usize;
+
+    // Load, bind every I225/I226, and run the poller once. Returns the owner.
+    let bring_up = |round: &'static str| -> Result<u64, &'static str> {
+        let module = sys_init_module_with_params(&image, "domain=driver2").map_err(|_| round)?;
+        let owner = module.id.0;
+        if nics != 0 {
+            let authority = narf_bus::bootstrap_registry_authority();
+            match narf_bus::probe_all_pci(&authority) {
+                Ok(n) if n as usize >= nics => {}
+                _ => return Err("probe_all did not bind the module to every I225/I226"),
+            }
+            let _ = narf_scheduler::poll_one_round();
+            if narf_bus::driver_match::__module_netif_count_for_test(owner) != nics
+                || narf_bus::driver_match::__module_callback_invocation_count_for_test(owner) == 0
+            {
+                return Err("the module did not drive the NIC (interface or poller missing)");
+            }
+        }
+        Ok(owner)
+    };
+
+    let owner = match bring_up("igc.ko failed to load") {
+        Ok(owner) => owner,
+        Err(why) => {
+            narf_bus::driver_match::__reset_for_test();
+            return TestResult::Fail(why);
+        }
+    };
+
+    let netdev_of = |owner: u64| -> Option<(String, u32)> {
+        narf_bus::driver_match::__module_netif_instances_for_test(owner)
+            .into_iter()
+            .next()
+            .and_then(|(token, ifindex)| {
+                narf_bus::driver_match::module_netif_name(owner, token, ifindex)
+                    .map(|name| (name, ifindex))
+            })
+    };
+    let netdev = if nics != 0 { netdev_of(owner) } else { None };
+    if let Some((name, ifindex)) = &netdev {
+        if narf_net::iface::lookup(name).is_none()
+            || narf_net::iface::ifindex_of(name) != Some(*ifindex)
+        {
+            narf_bus::driver_match::__reset_for_test();
+            return TestResult::Fail("the driven interface is missing from the net registry");
+        }
+    }
+
+    // A refused unload (from inside a call into the module) must not break
+    // it: its poller keeps running and its interface stays up.
+    let refused = crate::call_in_module_context(owner, || match sys_delete_module("igc") {
+        Err(ModuleSyscallError::ExitFailed(crate::lifecycle::LifecycleError::Busy(_))) => 0,
+        _ => -1,
+    });
+    let callbacks = narf_bus::driver_match::__module_callback_invocation_count_for_test(owner);
+    let still_driving = nics == 0
+        || narf_scheduler::responsive_spin_until(
+            || {
+                let _ = narf_scheduler::poll_one_round();
+                narf_bus::driver_match::__module_callback_invocation_count_for_test(owner)
+                    > callbacks
+            },
+            narf_time::Deadline::after_ms(100),
+        );
+    if refused != 0 || !still_driving {
+        narf_bus::driver_match::__reset_for_test();
+        return TestResult::Fail("a refused unload stopped the module driving its device");
+    }
+
+    // Unload for real: matches, bindings, contexts and interfaces all go —
+    // including the net-registry entry, which the sweep tears down through
+    // `teardown_device_ctx` even though the module never called
+    // `narf_netif_unregister` itself.
+    let unloaded = |owner: u64| {
+        sys_delete_module("igc").is_ok()
+            && narf_bus::driver_match::__module_thunk_for_test(IGC_VENDOR, IGC_IDS[0]).is_none()
+            && narf_bus::driver_match::__module_device_context_count_for_test(owner) == 0
+            && narf_bus::driver_match::__module_netif_count_for_test(owner) == 0
+            && narf_bus::driver_match::__bound_count_for_test(MATCH_NAME) == 0
+            && !crate::registry::contains("igc")
+            && netdev.as_ref().is_none_or(|(name, _)| {
+                narf_net::iface::lookup(name).is_none()
+                    && narf_net::iface::ifindex_of(name).is_none()
+            })
+    };
+    if !unloaded(owner) {
+        narf_bus::driver_match::__reset_for_test();
+        return TestResult::Fail("unload left a match, binding, context or interface behind");
+    }
+
+    // Reload the same image: it must bind and drive the device again.
+    let owner = match bring_up("igc.ko failed to reload") {
+        Ok(owner) => owner,
+        Err(why) => {
+            narf_bus::driver_match::__reset_for_test();
+            return TestResult::Fail(why);
+        }
+    };
+    // Redrive: the reloaded module's interface is back in the net registry
+    // under the same name, and its poller already proved it drives again
+    // inside `bring_up`.
+    if nics != 0 {
+        match netdev_of(owner) {
+            Some((name, _)) if narf_net::iface::lookup(&name).is_some() => {}
+            _ => {
+                narf_bus::driver_match::__reset_for_test();
+                return TestResult::Fail("the reloaded module did not re-register its interface");
+            }
+        }
+    }
+    let clean = unloaded(owner);
+    narf_bus::driver_match::__reset_for_test();
+    if !clean {
+        return TestResult::Fail("the reloaded module did not unload cleanly");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_igc_module_unload_and_reload);
 
 /// Copy a staged fixture with `abi` written over its `kernel_abi=` placeholder.
 ///
