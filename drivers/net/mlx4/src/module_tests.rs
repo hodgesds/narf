@@ -313,12 +313,50 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             entry[24..26].copy_from_slice(&(wqe as u16).to_be_bytes());
             entry[31] = 0x40 | if ci & CQ_DEPTH != 0 { 0x80 } else { 0 };
         }
+        // Put two receives from distinct posted RQ slots after the last send.
+        // Their lengths and payloads differ so a repeated slot is observable.
+        for (index, packet) in [request.as_slice(), frame.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let slot = 2 + index; // Slots 0 and 1 already completed above.
+            let ci = first_wqe + 65 + 2 + index;
+            // SAFETY: the model owns the live RQ, its posted packet buffers, and CQ.
+            unsafe {
+                let rq = core::slice::from_raw_parts(
+                    (m.wq_cpu + DEPTH * 64 + slot * 16) as *const u8,
+                    16,
+                );
+                let buffer = m.ptr(hw::be64(&rq[8..]));
+                core::ptr::copy_nonoverlapping(packet.as_ptr(), buffer, packet.len());
+                let entry = core::slice::from_raw_parts_mut(
+                    (m.cq_cpu + (ci % CQ_DEPTH) * 32) as *mut u8,
+                    32,
+                );
+                entry.fill(0);
+                entry[20..24].copy_from_slice(&(packet.len() as u32).to_be_bytes());
+                entry[24..26].copy_from_slice(&(slot as u16).to_be_bytes());
+                entry[31] = if ci & CQ_DEPTH != 0 { 0x80 } else { 0 };
+            }
+        }
     }
     assert_eq!(hw::poll(1), 1);
     assert_eq!(hw::MODEL.lock().unwrap().tx_pending.len(), USABLE_TX - 64);
     assert_eq!(hw::poll(1), 1);
     assert_eq!(hw::MODEL.lock().unwrap().tx_pending.len(), USABLE_TX - 65);
     assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.rx.len(), 3);
+        assert_eq!(m.rx[1], request);
+        assert_eq!(m.rx[2], frame);
+        let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
+        // SAFETY: this is the model's live, aligned receive doorbell.
+        assert_eq!(
+            unsafe { u32::from_be(db.cast::<u32>().read()) },
+            DEPTH as u32 + 4
+        );
+    }
     // Fresh model HCR after previous completed toggle: cold interface at zero.
     for (token, stuck, stale) in [(2, true, false), (3, false, true)] {
         {

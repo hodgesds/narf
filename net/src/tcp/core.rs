@@ -418,14 +418,24 @@ impl From<iface::NetIfaceSnapshot> for CachedEgress {
 
 /// A route resolves to one device and one next hop on that device. Looking
 /// up the gateway as a second destination can select another Ethernet port.
-fn ipv4_tcp_route(net_ns_id: u64, peer: [u8; 4], oif: u32) -> Result<iface::Ipv4Egress, i32> {
+fn ipv4_tcp_route(
+    net_ns_id: u64,
+    peer: [u8; 4],
+    oif: u32,
+    dif: u32,
+) -> Result<iface::Ipv4Egress, i32> {
     let dst = crate::ipv4::Ipv4Addr(peer);
     if oif != 0 {
         let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
         let route = crate::route::route_lookup_oif_in(net_ns_id, dst, &dev.name);
         return Ok(iface::Ipv4Egress::from_route(dev, route));
     }
-    let route = crate::route::route_lookup_in(net_ns_id, dst).ok_or(errno::ENETUNREACH as i32)?;
+    let ingress = (dif != 0)
+        .then(|| iface::by_index_in(net_ns_id, dif))
+        .flatten();
+    let preferred = ingress.as_ref().map(|dev| dev.name.as_str());
+    let route = crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
+        .ok_or(errno::ENETUNREACH as i32)?;
     let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
@@ -2217,7 +2227,7 @@ pub fn connect_start_in(
         dev: iface,
         nexthop,
         src,
-    } = ipv4_tcp_route(net_ns_id, remote_addr, options.oif)?;
+    } = ipv4_tcp_route(net_ns_id, remote_addr, options.oif, 0)?;
     let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
@@ -4925,7 +4935,7 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen(&listen_arc, src, dst, &hdr, segment);
+                accept_into_listen(&listen_arc, src, dst, &hdr, segment, dif);
                 return;
             }
         }
@@ -4940,12 +4950,12 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     // passive open. The accept-enqueue (add_to_listener_accept_queue)
     // re-selects within the SO_REUSEPORT group by flow hash.
     if let Some(listen_arc) = listener() {
-        accept_into_listen(&listen_arc, src, dst, &hdr, segment);
+        accept_into_listen(&listen_arc, src, dst, &hdr, segment, dif);
         return;
     }
     // No connection and no listener: the port is CLOSED.
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-    send_stateless_rst(net_ns_id, 0, src, dst, &hdr, payload_len);
+    send_stateless_rst(net_ns_id, 0, dif, src, dst, &hdr, payload_len);
 }
 
 pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8]) {
@@ -5053,6 +5063,7 @@ fn send_stateless_rst6(
 fn send_stateless_rst(
     net_ns_id: u64,
     oif: u32,
+    dif: u32,
     src: [u8; 4],
     dst: [u8; 4],
     hdr: &TcpHeader,
@@ -5076,7 +5087,7 @@ fn send_stateless_rst(
         dev: iface,
         nexthop,
         ..
-    }) = ipv4_tcp_route(net_ns_id, src, oif)
+    }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
     else {
         return;
     };
@@ -5114,6 +5125,7 @@ fn accept_into_listen(
     dst: [u8; 4],
     hdr: &TcpHeader,
     segment: &[u8],
+    dif: u32,
 ) {
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
@@ -5125,7 +5137,7 @@ fn accept_into_listen(
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst(net_ns_id, oif, src, dst, hdr, payload_len);
+            send_stateless_rst(net_ns_id, oif, dif, src, dst, hdr, payload_len);
         }
         return;
     }
@@ -5138,7 +5150,8 @@ fn accept_into_listen(
     };
     let parsed = ParsedOptions::parse(opts_raw);
 
-    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(net_ns_id, src, oif) else {
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
+    else {
         return;
     };
     // Resolution may be pending; queue the SYN-ACK on the route's device.

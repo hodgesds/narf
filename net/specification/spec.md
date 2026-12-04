@@ -1754,6 +1754,9 @@ accepted TCP children inherit their listener's namespace. IPv4 next-hop mappings
 belong to the output device in its namespace. Among routes to the same prefix
 in the main table, the lower metric wins. A bound output interface limits the
 lookup to that device, including for `ip route get fibmatch ... oif DEV`.
+For an unbound IPv4 TCP listener or a closed-port reset, the arrival device
+breaks a tie between routes with the same prefix length and metric. The
+accepted connection uses the selected device for its replies.
 ICMP echo and raw delivery, plus ICMP-originated TCP/UDP errors, are
 restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
 interfaces and routes and traverses that namespace's `LOCAL_OUT` and

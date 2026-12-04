@@ -4000,6 +4000,25 @@ fn smoke_tcp_ipv4_neighbour_belongs_to_output_device() -> TestResult {
         return TestResult::Fail("bound listener's SYN-ACK did not use its device");
     }
 
+    // A wildcard listener may answer B's address through A when the FIB
+    // prefers A. With equal routes, keep the handshake on its arrival link.
+    crate::tcp_stack::rx_handler(B, &mut inbound(B_MAC, B_IP, 32001, FLAG_SYN));
+    if !sent(&drain_captured(), A_MAC, GW_A, FLAG_SYN | FLAG_ACK) {
+        return TestResult::Fail("arrival on B overrode the lower route metric on A");
+    }
+    default_via(B, GW, 100);
+    if listen([0; 4], 32003, 4).is_err() {
+        return TestResult::Fail("wildcard listen on second port failed");
+    }
+    crate::tcp_stack::rx_handler(B, &mut inbound(B_MAC, B_IP, 32003, FLAG_SYN));
+    if !sent(&drain_captured(), B_MAC, GW_B, FLAG_SYN | FLAG_ACK) {
+        return TestResult::Fail("equal-cost SYN-ACK left through the other link");
+    }
+    crate::tcp_stack::rx_handler(B, &mut inbound(B_MAC, B_IP, 32000, FLAG_ACK));
+    if !sent(&drain_captured(), B_MAC, GW_B, crate::pkt_tcp::FLAG_RST) {
+        return TestResult::Fail("equal-cost closed-port reset left through the other link");
+    }
+
     arp_cache::remove(A, GW);
     if core::connect_start_in(0, REMOTE, 80, core::ConnectOptions::default()).is_err() {
         return TestResult::Fail("cold connect failed before ARP");
