@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -5207,12 +5207,22 @@ fn kernel_abi_block(root: &Path) -> Result<String> {
 
 /// Compile the real `kernel_abi!` block against the stand-in macro and
 /// run it, returning its stdout. `stem` disambiguates the scratch files
-/// between consumers (`kabi-hash`, `kabi-symvers`).
+/// between consumers (`kabi-hash`, `kabi-symvers`); a per-call sequence
+/// number disambiguates concurrent calls sharing one stem — the host
+/// tests run in parallel threads of one test process, so the pid alone
+/// does not (two symvers calls once shared one source/binary pair, and
+/// one call's `fs::write` truncated the file while the other's rustc
+/// read it, failing the link with "undefined symbol: main").
 fn run_kabi_helper(root: &Path, stem: &str, main: &str) -> Result<String> {
     let helper = KABI_HELPER_MACRO.replace("{MAIN}", main) + &kernel_abi_block(root)?;
     let scratch = root.join("target").join("xtask-kabi-hash");
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-    let suffix = std::process::id();
+    static HELPER_SEQ: AtomicU64 = AtomicU64::new(0);
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        HELPER_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let source = scratch.join(format!("{stem}-{suffix}.rs"));
     let binary = scratch.join(format!("{stem}-{suffix}"));
     std::fs::write(&source, helper).with_context(|| format!("writing {}", source.display()))?;
