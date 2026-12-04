@@ -126,6 +126,18 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
     kobj
 }
 
+/// Remove `/sys/module/<name>/` for an unloaded module.
+///
+/// Returns false if no entry for `name` was installed. The entry must go
+/// on unload: its attribute closures hold `Arc<Module>` clones, so leaving
+/// it would keep a dead module alive, and `get_or_create_child` returns an
+/// existing child rather than replacing it, so a reload would otherwise
+/// inherit the previous load's tree.
+pub fn remove_module(name: &str) -> bool {
+    let class_module = class_register("module");
+    class_module.remove_child(name)
+}
+
 // re-export Box so the macro-free path above compiles cleanly.
 use alloc::boxed::Box;
 

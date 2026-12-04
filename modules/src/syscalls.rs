@@ -103,6 +103,12 @@ pub fn sys_init_module_with_params(
         unsafe { loader::release_image(&module) };
         return Err(ModuleSyscallError::InitFailed(e));
     }
+
+    // The module is Live: publish /sys/module/<name>/. Installed here,
+    // after a successful init, so a failed init leaves no stale entry —
+    // and this one call covers both the syscall and the initramfs-autoload
+    // paths, which both funnel through here.
+    crate::sysfs_module::install_module(&module);
     Ok(module)
 }
 
@@ -232,6 +238,11 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     let _removed = crate::symbols::unregister_exports_of(module.id);
 
     registry::remove(name);
+
+    // Drop /sys/module/<name>/ with the module. Its attribute closures
+    // hold Arc<Module> clones, so leaving it would keep a dead module
+    // alive and a reload would inherit the previous load's tree.
+    crate::sysfs_module::remove_module(name);
 
     // Unmap the image last. Everything above has already made the module
     // unreachable — it is out of the registry and its exports are gone — so
