@@ -1576,7 +1576,7 @@ fn e2e_driver_module_unload_and_reload() -> TestResult {
             && narf_bus::driver_match::__module_netif_count_for_test(owner) == 0
             && narf_bus::driver_match::__bound_count_for_test(MATCH_NAME) == 0
             && !crate::registry::contains("e1000")
-            && netdev.as_ref().map_or(true, |(name, _)| {
+            && netdev.as_ref().is_none_or(|(name, _)| {
                 narf_net::iface::lookup(name).is_none()
                     && narf_net::iface::ifindex_of(name).is_none()
             })
@@ -1749,7 +1749,7 @@ fn e2e_igc_module_unload_and_reload() -> TestResult {
             && narf_bus::driver_match::__module_netif_count_for_test(owner) == 0
             && narf_bus::driver_match::__bound_count_for_test(MATCH_NAME) == 0
             && !crate::registry::contains("igc")
-            && netdev.as_ref().map_or(true, |(name, _)| {
+            && netdev.as_ref().is_none_or(|(name, _)| {
                 narf_net::iface::lookup(name).is_none()
                     && narf_net::iface::ifindex_of(name).is_none()
             })
