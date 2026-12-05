@@ -35,9 +35,13 @@ pub enum PixelFmt {
     /// Frame-based compressed (H.264, H.265). Passthrough.
     FrameBased,
     /// Stream-based transport (e.g. MPEG-2 TS, `VS_FORMAT_STREAM_BASED`).
-    /// Passthrough: segment boundaries are in-band, so frame size comes
-    /// from Probe/Commit `dwMaxVideoFrameSize`, not frame descriptors —
-    /// a stream-based format has no frame modes.
+    /// Segment boundaries are in-band, so frame size comes from
+    /// Probe/Commit `dwMaxVideoFrameSize`, not frame descriptors —
+    /// a stream-based format has no frame modes. Linux does not
+    /// support stream-based formats yet (`uvc_driver.c`
+    /// `uvc_parse_format()`: `UVC_VS_FORMAT_MPEG2TS` /
+    /// `UVC_VS_FORMAT_STREAM_BASED` → "Not supported yet"), so a
+    /// stream-based format has no V4L2 fourcc (#2524).
     StreamBased,
     /// Unrecognised GUID.
     Unknown,
@@ -115,6 +119,15 @@ pub struct StreamFormat {
     /// 1-based format index within the VS interface.
     pub format_index: u8,
     pub pixel_fmt: PixelFmt,
+    /// `guidFormat` from the FORMAT descriptor, retained for
+    /// stream-based formats (`VS_FORMAT_STREAM_BASED`, #2524) so the
+    /// stream-encoding format stays identifiable: no spec- or
+    /// Linux-defined stream GUID exists to discriminate on (Linux's
+    /// `uvc_fmts[]` has no MPEG entry and `uvc_parse_format()`
+    /// rejects stream-based formats as "Not supported yet"), so the
+    /// GUID is retained, not matched. `None` for formats whose GUID
+    /// is already discriminated into `pixel_fmt` at parse time.
+    pub guid_format: Option<[u8; 16]>,
     pub default_frame_index: u8,
     pub frames: Vec<FrameMode>,
 }
@@ -200,6 +213,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::Mjpeg,
+                        guid_format: None,
                         default_frame_index: f.default_frame_index,
                         frames: Vec::new(),
                     });
@@ -234,6 +248,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt,
+                        guid_format: None,
                         default_frame_index: f.default_frame_index,
                         frames: Vec::new(),
                     });
@@ -262,6 +277,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     formats.push(StreamFormat {
                         format_index: slice[3],
                         pixel_fmt: PixelFmt::FrameBased,
+                        guid_format: None,
                         default_frame_index: slice[22],
                         frames: Vec::new(),
                     });
@@ -293,9 +309,14 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                     // 1-based frame index). `packet_length` is recorded
                     // on the parsed descriptor; the reassembler needs
                     // only the negotiated max segment size, not it.
+                    // `guid_format` is retained on the `StreamFormat`
+                    // (#2524): it identifies the stream-encoding
+                    // format, but is not matched — Linux defines no
+                    // stream GUID to match it against.
                     formats.push(StreamFormat {
                         format_index: f.format_index,
                         pixel_fmt: PixelFmt::StreamBased,
+                        guid_format: Some(f.guid_format),
                         default_frame_index: 0,
                         frames: Vec::new(),
                     });

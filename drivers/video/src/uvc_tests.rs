@@ -792,6 +792,10 @@ fn smoke_uvc_stream_based_format_descriptor() -> TestResult {
     if formats[0].format_index != 1 || !formats[0].frames.is_empty() {
         return TestResult::Fail("stream-based format must have no frame modes");
     }
+    // #2524: the walker retains the stream-encoding GUID.
+    if formats[0].guid_format != Some(*b"STREAM-BASED-FIX") {
+        return TestResult::Fail("walker must retain guid_format on StreamFormat");
+    }
     if formats[0].find_frame(640, 480, 30).is_some() {
         return TestResult::Fail("stream-based format must match no frame mode");
     }
@@ -802,39 +806,44 @@ kernel_test_in!(
     smoke_uvc_stream_based_format_descriptor
 );
 
-// ── Smoke 9i: Stream-based V4L2 mapping (#2503) ──────────────────────
-// A `StreamBased` format maps to the V4L2 multiplexed-stream fourcc
-// ('MPEG', `V4L2_PIX_FMT_MPEG`) and is advertised with an empty size
-// list — there are no frame modes to advertise, and the segment size
-// is negotiated, not described.
+// ── Smoke 9i: Stream-based formats are NOT exposed to V4L2 (#2524) ───
+// Linux parity: `uvc_parse_format()` rejects `UVC_VS_FORMAT_MPEG2TS`
+// and `UVC_VS_FORMAT_STREAM_BASED` as "Not supported yet", and its
+// GUID table has no MPEG entry — there is no MPEG-2 TS GUID to
+// qualify on, so no stream-based format maps to the 'MPEG' fourcc
+// (the blanket mapping #2503 added is removed). The GUID is still
+// retained on `StreamFormat`; it is just not matched.
 
-fn smoke_uvc_stream_based_v4l2_mpeg_mapping() -> TestResult {
+fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
     use crate::uvc::{PixelFmt, StreamFormat};
     use crate::v4l2_ioctl::uvc_to_v4l2_formats;
 
-    let formats = alloc::vec![StreamFormat {
-        format_index: 1,
-        pixel_fmt: PixelFmt::StreamBased,
-        default_frame_index: 0,
-        frames: alloc::vec![],
-    }];
+    // Two stream-based formats with different GUIDs: neither maps.
+    let formats = alloc::vec![
+        StreamFormat {
+            format_index: 1,
+            pixel_fmt: PixelFmt::StreamBased,
+            guid_format: Some(*b"STREAM-BASED-FIX"),
+            default_frame_index: 0,
+            frames: alloc::vec![],
+        },
+        StreamFormat {
+            format_index: 2,
+            pixel_fmt: PixelFmt::StreamBased,
+            guid_format: Some([0xAA; 16]),
+            default_frame_index: 0,
+            frames: alloc::vec![],
+        },
+    ];
     let table = uvc_to_v4l2_formats(&formats);
-    if table.len() != 1 {
-        return TestResult::Fail("stream-based format must be advertised");
-    }
-    if table[0].fourcc != u32::from_le_bytes(*b"MPEG") {
-        return TestResult::Fail("stream-based format must map to the 'MPEG' fourcc");
-    }
-    if !table[0].compressed {
-        return TestResult::Fail("'MPEG' is a compressed (passthrough) format");
-    }
-    if !table[0].sizes.is_empty() {
-        return TestResult::Fail("stream-based format must advertise no frame sizes");
+    if !table.is_empty() {
+        return TestResult::Fail("stream-based formats must not be advertised to V4L2");
     }
     // Masking-defeating: a frame-based format still maps with sizes.
     let yuyv = alloc::vec![StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Yuyv,
+        guid_format: None,
         default_frame_index: 1,
         frames: alloc::vec![crate::uvc::FrameMode {
             frame_index: 1,
@@ -853,10 +862,7 @@ fn smoke_uvc_stream_based_v4l2_mpeg_mapping() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!(
-    "drivers/video/uvc",
-    smoke_uvc_stream_based_v4l2_mpeg_mapping
-);
+kernel_test_in!("drivers/video/uvc", smoke_uvc_stream_based_v4l2_unmapped);
 
 // ── Smoke 9h: StreamHandle with a stream-based config (#1334) ───────
 // The video-side pump path completes on length through `ingest_packet`.
@@ -948,6 +954,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
     let formats = [StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Mjpeg,
+        guid_format: None,
         default_frame_index: 1,
         frames: vec![
             FrameMode {

@@ -2581,14 +2581,14 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
 /// (temporally-encoded) streams, so the declaration no longer gates
 /// which streams the driver can reassemble.
 ///
-/// A stream-based format (`V4L2_PIX_FMT_MPEG`, #2503) has no frame
-/// descriptors, so there is no frame mode to look up: it is probed
-/// with frame index 0 — UVC 1.5 §4.3.1.1: "For video payloads with
-/// no defined frame descriptor, this field shall be set to zero (0)"
-/// — and the nominal 30 fps interval. Its segment size is
-/// negotiated, not picked from a frame descriptor; the device
-/// returns its accepted values in GET_CUR, and the pump uses only
-/// the negotiated `dwMaxVideoFrameSize` + `bmFramingInfo`.
+/// Stream-based formats have no V4L2 fourcc (Linux parity, #2524):
+/// Linux `uvc_parse_format()` rejects `UVC_VS_FORMAT_MPEG2TS` and
+/// `UVC_VS_FORMAT_STREAM_BASED` as "Not supported yet", so 'MPEG' is
+/// never advertised and this function returns `None` for it — a
+/// stream-based format cannot be selected for STREAMON. The
+/// reassembler / framing-validation paths still key off the
+/// retained format table and negotiated state; they are driven
+/// directly (negotiation fixtures), not through this function.
 /// `pub(crate)` so the negotiation fixture drives the production
 /// desired-construction path instead of hand-building a payload.
 pub(crate) fn desired_probe_commit(
@@ -2604,24 +2604,18 @@ pub(crate) fn desired_probe_commit(
         PixelFmt::Mjpeg
     } else if format.fourcc == u32::from_le_bytes(*b"H264") {
         PixelFmt::FrameBased
-    } else if format.fourcc == u32::from_le_bytes(*b"MPEG") {
-        // `V4L2_PIX_FMT_MPEG` ('MPEG', "MPEG-1/2/4 Multiplexed",
-        // videodev2.h) is the V4L2 fourcc for a multiplexed stream —
-        // the fourcc a UVC stream-based format (`VS_FORMAT_STREAM_BASED`,
-        // e.g. MPEG-2 TS) is selected under (#2503).
-        PixelFmt::StreamBased
     } else {
+        // Unmapped fourcc — including 'MPEG': stream-based formats
+        // have no V4L2 fourcc (Linux parity, #2524), so 'MPEG' is
+        // never advertised and cannot name a stream-based format.
         return None;
     };
     let stream_format = device
         .formats
         .iter()
         .find(|candidate| candidate.pixel_fmt == pixel)?;
-    let (frame_index, frame_interval) = if pixel == PixelFmt::StreamBased {
-        (0, 333_333)
-    } else {
-        stream_format.find_frame(format.width as u16, format.height as u16, 30)?
-    };
+    let (frame_index, frame_interval) =
+        stream_format.find_frame(format.width as u16, format.height as u16, 30)?;
     let v15 = device.uvc_version >= 0x0110;
     Some(VsProbeCommit {
         hint: 1,

@@ -236,11 +236,6 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 const V4L2_PIX_FMT_YUYV: u32 = fourcc(b'Y', b'U', b'Y', b'V');
 const V4L2_PIX_FMT_MJPEG: u32 = fourcc(b'M', b'J', b'P', b'G');
 const V4L2_PIX_FMT_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
-/// V4L2_PIX_FMT_MPEG (`'MPEG'`, "MPEG-1/2/4 Multiplexed",
-/// videodev2.h): the V4L2 fourcc for a multiplexed stream. This is
-/// the fourcc a UVC stream-based format (`VS_FORMAT_STREAM_BASED`,
-/// e.g. MPEG-2 TS) is selected under (#2503).
-const V4L2_PIX_FMT_MPEG: u32 = fourcc(b'M', b'P', b'E', b'G');
 
 /// Page size for buffer backing.
 const PAGE: usize = 4096;
@@ -750,15 +745,17 @@ fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)>
         PixelFmt::Nv12 => (V4L2_PIX_FMT_NV12, "NV12 4:2:0", false),
         PixelFmt::Mjpeg => (V4L2_PIX_FMT_MJPEG, "Motion-JPEG", true),
         PixelFmt::FrameBased => (fourcc(b'H', b'2', b'6', b'4'), "H.264", true),
-        // Stream-based transports map to the V4L2 multiplexed-stream
-        // fourcc (`V4L2_PIX_FMT_MPEG`, 'MPEG', "MPEG-1/2/4
-        // Multiplexed", videodev2.h): the stream-based example in
-        // the UVC payload specs is MPEG-2 TS, and `StreamFormat`
-        // retains no GUID, so the fourcc is the caller's declaration
-        // that the bytestream is MPEG-multiplexed (#2503).
-        // GUID-qualified discrimination (retaining `guid_format` on
-        // `StreamFormat`) is a follow-up, not this lane.
-        PixelFmt::StreamBased => (V4L2_PIX_FMT_MPEG, "MPEG multiplexed stream", true),
+        // Stream-based transports have no V4L2 fourcc (#2524,
+        // Linux parity): Linux `uvc_parse_format()`
+        // (`drivers/media/usb/uvc/uvc_driver.c`) rejects
+        // `UVC_VS_FORMAT_MPEG2TS` and `UVC_VS_FORMAT_STREAM_BASED`
+        // as "Not supported yet", and its GUID table
+        // (`drivers/media/common/uvc.c` `uvc_fmts[]`) has no MPEG
+        // entry — there is no MPEG-2 TS GUID to qualify on, so the
+        // blanket 'MPEG' mapping #2503 added is removed rather than
+        // GUID-qualified. The GUID is retained on `StreamFormat`
+        // (`guid_format`) for when Linux supports these formats.
+        PixelFmt::StreamBased => return None,
         PixelFmt::Unknown => return None,
     })
 }
@@ -783,12 +780,9 @@ fn interval_to_fract(interval_100ns: u32) -> (u32, u32) {
 
 /// Build a V4L2 `ENUM_FMT` table from parsed UVC streaming descriptors
 /// (`uvc::parse_streaming_descriptors`). Formats with no mapped fourcc,
-/// or (except stream-based) with no frame sizes, are skipped.
-/// Stream-based formats have no frame modes — their segment size is
-/// negotiated, not described — so they are advertised with an empty
-/// size list (#2503): `S_FMT` keeps the requested dimensions
-/// (`resolve_format` falls back to them when no size matches) and
-/// STREAMON ignores them (frame index 0, no frame-mode lookup).
+/// or with no frame sizes, are skipped — including stream-based
+/// formats, which have no V4L2 fourcc (Linux parity, #2524) and no
+/// frame modes to advertise.
 /// Returns an empty vec if nothing maps — callers should fall back to
 /// [`default_formats`].
 pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry> {
@@ -814,7 +808,7 @@ pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry
                 intervals,
             });
         }
-        if sizes.is_empty() && f.pixel_fmt != crate::uvc::PixelFmt::StreamBased {
+        if sizes.is_empty() {
             continue;
         }
         out.push(FmtEntry {
