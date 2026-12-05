@@ -40,12 +40,12 @@
 //!    existing `RMI_DEVICE_TABLE` / `ELAN_DEVICE_TABLE` and hands
 //!    the config blob here. Elan entries whose table bus is
 //!    `I2cHid` never match on USB.
-//! 2. The HID interface is located (Elan prefers interface 1, per
-//!    Linux; anything else takes the first HID interface with an
-//!    interrupt-IN endpoint), the Report Descriptor is fetched, and
-//!    the RMI output-report size is derived from its Output items
-//!    (falling back to the endpoint MPS — both device-derived, never
-//!    invented).
+//! 2. The HID interface is located (Elan REQUIRES interface 1, per
+//!    Linux `is_not_elan_touchpad` — issue #2796; RMI takes the first
+//!    HID interface with an interrupt-IN endpoint), the Report
+//!    Descriptor is fetched, and the RMI output-report size is
+//!    derived from its Output items (falling back to the endpoint
+//!    MPS — both device-derived, never invented).
 //! 3. Endpoints are configured, SET_CONFIGURATION +
 //!    SET_PROTOCOL(Report) + SET_IDLE run, and the interrupt-IN
 //!    endpoint is armed — the same sequence as `hid::touchpad`.
@@ -60,9 +60,12 @@
 //!    and enables absolute mode.
 //! 5. On probe success the binding is registered with MT evdev caps
 //!    and the supervisor's pump cycle drains ATTN / Elan reports
-//!    into `TouchEvent`s. On probe failure the binder falls back to
-//!    generic HID (`hid::generic`) for the same interface — the
-//!    device is never dropped by this branch.
+//!    into `TouchEvent`s. On RMI probe failure the binder falls back
+//!    to generic HID (`hid::generic`) for the same interface — the
+//!    device is never dropped by this branch. On Elan probe failure
+//!    the binder declines the bind instead (issue #2796 — Linux
+//!    `elan_probe` fails into `hid_hw_stop`), and the device falls
+//!    through the rest of the attach cascade unbound.
 //!
 //! ## Sync → async bridge
 //!
@@ -161,9 +164,10 @@ pub const RT_DEV_TO_HOST_CLASS_IFACE: u8 = 0xA1;
 
 /// Elan USB touchpad interface number (Linux `ELAN_TP_USB_INTF`,
 /// `hid-elan.c:49`). On composite Elan devices the touchpad lives
-/// on interface 1; the finder prefers it but falls back to the
-/// first HID interface when no interface 1 exists, so
-/// single-interface devices still bind.
+/// on interface 1, and Linux refuses the touchpad bind on any
+/// other interface (`is_not_elan_touchpad`, `hid-elan.c:51-60`):
+/// a single-interface Elan device is not a touchpad. The finder
+/// hard-gates on this number for Elan (issue #2796).
 pub const ELAN_TP_USB_INTF: u8 = 1;
 
 /// Per-poll buffer size for interrupt-IN reads. RMI ATTN /
@@ -325,9 +329,16 @@ pub struct HidEndpoints {
 /// Walk a configuration descriptor for HID interfaces with an
 /// interrupt-IN endpoint (and an interrupt-OUT endpoint when the
 /// interface offers one). When `prefer_interface` is `Some(n)`,
-/// the interface numbered `n` wins if it qualifies (the Elan
-/// interface-1 rule); otherwise the first qualifying interface
-/// wins. Returns `None` when no HID interface has interrupt-IN.
+/// the interface numbered `n` is REQUIRED: it wins if it
+/// qualifies, and `None` is returned when it does not exist or
+/// does not qualify (the Elan interface-1 rule — Linux
+/// `is_not_elan_touchpad`, `hid-elan.c:51-60`, refuses the
+/// touchpad bind on any other interface, so there is no fallback
+/// to the first qualifying interface; issue #2796). When
+/// `prefer_interface` is `None` (the RMI path, which has no
+/// interface-number gate in Linux `hid-rmi.c`), the first
+/// qualifying interface wins. Returns `None` when no HID
+/// interface has interrupt-IN.
 pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Option<HidEndpoints> {
     let mut candidates: Vec<HidEndpoints> = Vec::new();
     let mut iface_num: Option<u8> = None;
@@ -414,9 +425,13 @@ pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Opti
         &mut candidates,
     );
     if let Some(want) = prefer_interface {
-        if let Some(found) = candidates.iter().find(|c| c.interface_num == want) {
-            return Some(*found);
-        }
+        // Hard gate (issue #2796): the preferred interface is
+        // required, never fallen back from. Linux
+        // `is_not_elan_touchpad` (`hid-elan.c:51-60`) refuses the
+        // touchpad bind when the USB interface is not 1, so a
+        // single-interface Elan device must not bind as a touchpad
+        // on interface 0.
+        return candidates.into_iter().find(|c| c.interface_num == want);
     }
     candidates.into_iter().next()
 }
@@ -1744,17 +1759,28 @@ fn elan_caps(params: &ElanDeviceParams, has_led: bool) -> DeviceCaps {
 ///
 /// Returns `Err(HidError::NotBootKeyboard)` when the VID/PID is
 /// not in either vendor table and the descriptor carries no
-/// `HID_GROUP_RMI` group signals, when no HID interface qualifies,
-/// or when the vendor probe fails — the attach dispatcher treats
-/// any error as "try the next binder". A probe failure is NOT
-/// returned to the dispatcher directly: this function falls back
-/// to generic HID for the same interface first, so the device
-/// stays bound. The RMI bring-up validates the reports before
-/// setting ATTN mode and restores mouse-emulation mode on any
-/// later probe failure (issue #2794), so the generic dispatcher
-/// sees the device in its power-on mode, never stranded in ATTN
-/// mode with vendor reports it cannot decode; a device that
-/// answers nothing is broken either way.
+/// `HID_GROUP_RMI` group signals, when no HID interface qualifies
+/// (including an Elan device with no interface 1 — the hard gate
+/// of issue #2796), or when the Elan vendor probe fails — the
+/// attach dispatcher treats any error as "try the next binder".
+/// An Elan probe failure is returned, not papered over: Linux
+/// `elan_probe` (`hid-elan.c`) fails into `hid_hw_stop` when
+/// `elan_start_multitouch` or the LED init fails, so the device is
+/// stopped with no input device. NARF's equivalent is to decline
+/// the bind — the remaining cascade binders cannot reconfigure the
+/// already-configured endpoint (`configure_endpoints` refuses it),
+/// `settle_outcome`'s raw-HID bind fails the same way, and the
+/// device ends up addressed but unbound: no input device, no pump,
+/// and the one armed TRB completes once and is never re-armed, so
+/// the endpoint goes quiet. An RMI probe failure is NOT returned to
+/// the dispatcher directly: this function falls back to generic HID
+/// for the same interface first, so the device stays bound. The RMI
+/// bring-up validates the reports before setting ATTN mode and
+/// restores mouse-emulation mode on any later probe failure (issue
+/// #2794), so the generic dispatcher sees the device in its
+/// power-on mode, never stranded in ATTN mode with vendor reports
+/// it cannot decode; a device that answers nothing is broken either
+/// way.
 pub async fn try_bind_rmi_elan_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
@@ -1880,8 +1906,9 @@ pub async fn try_bind_rmi_elan_already_addressed(
     let out_dci = eps.interrupt_out.map(|e| (e.ep_addr & 0x0F) * 2);
     let out_size = output_report_size(&parsed, eps.interrupt_out.as_ref(), &eps.interrupt_in);
 
-    // Vendor probe. Any failure falls back to generic HID for the
-    // same (already configured + armed) interface.
+    // Vendor probe. RMI failure falls back to generic HID for the
+    // same (already configured + armed) interface; Elan failure
+    // declines the bind (issue #2796) — see the `Err` arm below.
     match probe_and_register(
         xhci_dev,
         slot_id,
@@ -1900,6 +1927,32 @@ pub async fn try_bind_rmi_elan_already_addressed(
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             use core::fmt::Write as _;
+            // Elan probe failure (issue #2796): do NOT fall back
+            // to generic HID. Linux `elan_probe` (`hid-elan.c:494-
+            // 508`) fails into `hid_hw_stop` when
+            // `elan_start_multitouch` or the LED init fails, so
+            // the device is stopped with no input device — never
+            // left live under a generic driver, possibly with
+            // absolute mode half-set. Return the error to the
+            // attach dispatcher: the remaining cascade binders
+            // cannot reconfigure the already-configured endpoint
+            // (`configure_endpoints` refuses it), and
+            // `settle_outcome`'s raw-HID bind fails the same way,
+            // so the device ends up addressed but unbound — no
+            // input device, no pump, and the one armed TRB
+            // completes once and is never re-armed, so the
+            // endpoint goes quiet. That is the closest NARF
+            // equivalent to `hid_hw_stop` without breaking the
+            // dispatcher rule that binders must not call
+            // `disable_slot` themselves.
+            if matches!(kind, VendorKind::Elan { .. }) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  usb-hid: rmi-elan slot={} elan probe failed ({:?}); declining bind (no generic-HID fallback, issue #2796)",
+                    slot_id, e
+                );
+                return Err(HidError::NotBootKeyboard);
+            }
             let _ = writeln!(
                 narf_console::Writer,
                 "  usb-hid: rmi-elan slot={} vendor probe failed ({:?}); falling back to generic HID",
@@ -1934,7 +1987,8 @@ struct VendorProbeParams {
 
 /// Run the vendor probe and register the binding. Every error is
 /// mapped to `HidError::NotBootKeyboard` — the value is only a
-/// "not bound" signal for the generic-HID fallback in the caller.
+/// "not bound" signal for the caller (which falls back to generic
+/// HID for RMI, and declines the bind for Elan — issue #2796).
 #[allow(clippy::too_many_arguments)]
 async fn probe_and_register(
     xhci_dev: &Xhci,
@@ -3006,6 +3060,51 @@ pub(crate) mod tests {
         let bare: Vec<u8> = alloc::vec![0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0x80, 0x32];
         if find_rmi_elan_interface(&bare, None).is_some() {
             return TestResult::Fail("bare config must yield no interface");
+        }
+        // Hard gate (issue #2796): preferring interface 1 must NOT
+        // fall back to interface 0. A single-interface device
+        // (iface 0 only) yields nothing for the Elan path, so it
+        // cannot bind as a touchpad — Linux `is_not_elan_touchpad`
+        // refuses the bind on any interface but 1.
+        let mut single: Vec<u8> = alloc::vec![
+            0x09, 0x02, 0x00, 0x00, 0x01, 0x01, 0x00, 0x80,
+            0x32, // config (total patched below)
+            0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, // iface 0, HID
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x40, 0x00, // HID desc
+            0x07, 0x05, 0x81, 0x03, 0x40, 0x00, 0x0A, // ep IN 0x81, mps 64
+        ];
+        let single_total = single.len() as u16;
+        single[2..4].copy_from_slice(&single_total.to_le_bytes());
+        if find_rmi_elan_interface(&single, Some(1)).is_some() {
+            return TestResult::Fail(
+                "preferring iface 1 on a single-interface device must yield no interface",
+            );
+        }
+        // ... while the no-preference (RMI) path still takes iface 0.
+        if find_rmi_elan_interface(&single, None).is_none() {
+            return TestResult::Fail(
+                "single-interface device must yield iface 0 without preference",
+            );
+        }
+        // Interface 1 present but without an interrupt-IN endpoint
+        // does not qualify either: the hard gate requires the
+        // interface to qualify, not merely to exist.
+        let mut no_in: Vec<u8> = alloc::vec![
+            0x09, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x80,
+            0x32, // config (total patched below)
+            0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, // iface 0, HID
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x40, 0x00, // HID desc
+            0x07, 0x05, 0x81, 0x03, 0x40, 0x00, 0x0A, // ep IN 0x81, mps 64
+            0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, // iface 1, HID
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x40, 0x00, // HID desc
+            0x07, 0x05, 0x02, 0x03, 0x40, 0x00, 0x0A, // ep OUT 0x02 only, mps 64
+        ];
+        let no_in_total = no_in.len() as u16;
+        no_in[2..4].copy_from_slice(&no_in_total.to_le_bytes());
+        if find_rmi_elan_interface(&no_in, Some(1)).is_some() {
+            return TestResult::Fail(
+                "iface 1 without interrupt-IN must not satisfy the preference",
+            );
         }
         TestResult::Pass
     }
