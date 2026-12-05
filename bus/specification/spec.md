@@ -687,7 +687,16 @@ through the domain/lifecycle gate. After each successful IRQ callback the
 worker cooperatively yields before checking for another interrupt, so a
 continuously advancing vector cannot keep multiple callbacks inside one
 executor poll. Counter changes remain coalesced and the idle path still waits
-for an IRQ or its 10-ms teardown fallback. Poller callbacks use the same
+for an IRQ or its 10-ms teardown fallback. The worker constructs its IRQ
+wait before rechecking the earlier `fire_count` observation: a dispatch
+between that observation and construction bypasses parking immediately,
+while a dispatch after construction completes the existing wait. This
+preserves the interrupt-to-owned-work notification used by Linux reference
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+`drivers/net/wireless/ath/ath11k/pcic.c::ath11k_pcic_ce_interrupt_handler`
+and `ath11k_pcic_ext_interrupt_handler`, with
+`kernel/softirq.c::__tasklet_schedule`; NARF uses its own lifecycle-gated
+counter/wait bridge rather than copying Linux C. Poller callbacks use the same
 task-context path. Teardown function-masks and disables MSI-X, clears command-register
 bits, disables and detaches each handler, calls `synchronize_irq`, frees
 vectors, unregisters the module netif, and only then revokes/frees DMA and

@@ -2198,6 +2198,23 @@ fn clear_irq_callback(owner: u64, token: u64, vector: u8, callback_id: u64) {
     irq.callback_id = 0;
 }
 
+/// Preserve the worker's pre-arm observation: an IRQ between its comparison
+/// and construction of WaitForIrq must not become an unseen new baseline.
+///
+/// Linux reference b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+/// drivers/net/wireless/ath/ath11k/pcic.c::{ath11k_pcic_ce_interrupt_handler,
+/// ath11k_pcic_ext_interrupt_handler} schedule owned tasklet/NAPI work from
+/// the interrupt, and kernel/softirq.c::__tasklet_schedule preserves that
+/// notification. NARF adapts the notification to its counter/wait future;
+/// this arm/recheck sequence copies no Linux C implementation.
+fn module_irq_wait_if_unchanged(
+    vector: u8,
+    observed: u64,
+) -> Option<narf_time::Timeout<narf_interrupts::WaitForIrq>> {
+    let wait = narf_interrupts::wait_for_irq_until(vector, narf_time::Deadline::after_ms(10));
+    (narf_interrupts::fire_count(vector) == observed).then_some(wait)
+}
+
 /// Attach a task-context callback to a vector claimed from this device's
 /// MSI-X table. The hard handler only accounts/wakes; module code runs here.
 pub fn module_irq_set_handler(
@@ -2253,14 +2270,55 @@ pub fn module_irq_set_handler(
                 narf_scheduler::yield_now().await;
                 continue;
             }
-            // The timeout bounds teardown latency. An IRQ racing between the
-            // sample and waiter construction is noticed by the next sample.
-            let _ = narf_interrupts::wait_for_irq_until(vector, narf_time::Deadline::after_ms(10))
-                .await;
+            // Construct before rechecking the pre-arm count. An IRQ between
+            // the earlier sample and construction is handled on the next loop
+            // immediately, rather than after the 10-ms teardown fallback.
+            if let Some(wait) = module_irq_wait_if_unchanged(vector, observed) {
+                let _ = wait.await;
+            }
         }
     });
     0
 }
+
+/// Drive both IRQ arm races through the production worker's wait helper:
+/// an earlier edge bypasses parking; a later edge completes the armed future.
+fn smoke_module_irq_worker_preserves_prearm_fire_count() -> narf_kernel_test::TestResult {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use narf_kernel_test::TestResult;
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        return TestResult::Fail("IRQ arm fixture has no vector");
+    };
+    let result = (|| {
+        let observed = narf_interrupts::fire_count(vector);
+        // The caller already compared this count, then the hard IRQ ran
+        // before the wait could snapshot its baseline.
+        narf_interrupts::on_irq(vector);
+        if module_irq_wait_if_unchanged(vector, observed).is_some() {
+            return TestResult::Fail("pre-arm IRQ was hidden in a newer wait baseline");
+        }
+        let observed = narf_interrupts::fire_count(vector);
+        let Some(wait) = module_irq_wait_if_unchanged(vector, observed) else {
+            return TestResult::Fail("unchanged IRQ counter unexpectedly skipped parking");
+        };
+        let mut wait = alloc::boxed::Box::pin(wait);
+        // An edge after construction but before the first poll belongs to
+        // this existing future and must complete it without a timeout.
+        narf_interrupts::on_irq(vector);
+        let mut cx = Context::from_waker(Waker::noop());
+        if !matches!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(count)) if count != observed) {
+            return TestResult::Fail("post-arm IRQ did not complete the worker's wait");
+        }
+        TestResult::Pass
+    })();
+    let _ = narf_interrupts::vector::free(vector);
+    result
+}
+narf_kernel_test::kernel_test_in!(
+    "bus/module-irq",
+    smoke_module_irq_worker_preserves_prearm_fire_count
+);
 
 // ── Device datapath: identity, plain MSI, ASPM, mapped DMA ──────────────
 
