@@ -4301,6 +4301,13 @@ pub(crate) const ACCESS_OK_LIMIT: u64 = (1 << 47) - 4096;
 pub(crate) const ACCESS_OK_LIMIT: u64 = 1 << 48;
 
 /// True when `a` is a canonical *user-half* address.
+///
+/// Only compiled with the `kernel-test` feature: the sole remaining
+/// caller is the `kernel-test`-only bridge in
+/// `validate_fanotify_copy_range`. The production range checks use
+/// the end-based `ACCESS_OK_LIMIT` test instead, so an unconditional
+/// definition is dead code in production builds.
+#[cfg(feature = "kernel-test")]
 #[inline]
 fn in_user_half(a: u64) -> bool {
     a < USER_VA_LIMIT
@@ -4314,9 +4321,10 @@ fn in_user_half(a: u64) -> bool {
 ///   0x7FFF_8000_0000_0000 (bit 63 clear, middle bits set)
 /// slipped through and the copy took a kernel #GP.
 ///
-/// The production predicate is [`in_user_half`], which is strictly
-/// stronger; this laxer form exists only to keep the `kernel-test`
-/// opt-in from ever admitting a hole-spanning range.
+/// The production check is the end-based `ACCESS_OK_LIMIT` test,
+/// which is strictly stronger; this laxer form exists only to keep
+/// the `kernel-test` opt-in from ever admitting a hole-spanning
+/// range.
 #[cfg(feature = "kernel-test")]
 #[inline]
 fn canonical(a: u64) -> bool {
