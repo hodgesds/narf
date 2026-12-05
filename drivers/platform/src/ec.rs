@@ -16,16 +16,24 @@
 //!
 //! 1. Snapshot PM1 status — emit a `PlatformEvent` for any set
 //!    PWRBTN_STS / SLPBTN_STS bit, then W1C-clear it.
-//! 2. Walk every GPE-block status register. For each set bit:
-//!    - If it's the EC's own GPE: issue `EC_QUERY` (0x84), read the
-//!      query byte, and evaluate `<EC>._Qxx` on the AML namespace.
-//!    - Otherwise: try `\_GPE._Lxx` then `\_GPE._Exx` per ACPI §5.6.4.
+//! 2. Walk every GPE-block status register. For each set bit,
+//!    dispatch through `narf_aml::gpe::dispatch` — the single dispatch
+//!    table (Linux `acpi_ev_gpe_dispatch`): the EC's own GPE runs its
+//!    registered native handler (`EC_QUERY` drain + `<EC>._Qxx`,
+//!    installed by `init_sci`), any other GPE runs its
+//!    `\_GPE._Lxx` / `\_GPE._Exx` method per ACPI §5.6.4, and a GPE
+//!    nothing claims falls through to the implicit-notify /
+//!    `UnclaimedGpe` path. A registered native handler runs instead
+//!    of the AML method, never both.
 //!    - W1C-clear the GPE status bit.
 //!
 //! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 //! drivers/acpi/ec.c::ec_install_handlers and
 //! drivers/acpi/acpica/evregion.c::acpi_ev_execute_reg_methods for installing
-//! the EC backend before scoped _REG connection. Independently implemented Rust;
+//! the EC backend before scoped _REG connection. GPE dispatch follows
+//! drivers/acpi/acpica/evgpe.c::acpi_ev_gpe_dispatch (v7.4-rc5,
+//! fe6ff8d5d675c01793b9f051d16055dd4aa75244): one dispatch table,
+//! handler instead of method. Independently implemented Rust;
 //! this reference does not claim full ACPICA handler coverage.
 
 use alloc::boxed::Box;
@@ -413,16 +421,11 @@ static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);
 static EC_QUERIES: AtomicU64 = AtomicU64::new(0);
 
-/// Cached EC GPE bit (from ECDT or `_GPE` evaluation). `u32::MAX`
-/// when no EC is registered — the dispatcher then skips the
-/// EC-query path and treats every set bit as a non-EC GPE.
-static EC_GPE_BIT: AtomicU64 = AtomicU64::new(u64::MAX);
-
 // ── Deferred SCI dispatch ───────────────────────────────────────────
 //
 // `dispatch_sci` runs from IRQ context (IF=0, in_irq_depth=1). Every
 // path below it — `gpe_block_status` (Vec alloc), `handle_gpe`
-// (format! + AML evaluate_method alloc), `handle_ec_gpe`
+// (gpe::dispatch + AML evaluate_method alloc), `handle_ec_gpe`
 // (find_device_by_hid + format! allocs), `notify` (subscriber
 // closures that call writeln!/power_off) — allocates from the
 // sleepable heap and panics under `AllocContext::Sleepable`'s
@@ -623,27 +626,20 @@ async fn sci_drain_task() {
 }
 
 fn handle_gpe(gpe_num: u32) {
-    let ec_bit = EC_GPE_BIT.load(Ordering::Acquire);
-    if ec_bit != u64::MAX && ec_bit as u32 == gpe_num {
-        handle_ec_gpe();
+    // Route every GPE through the single dispatch table
+    // (`narf_aml::gpe`, populated at boot by `install_aml_handlers`
+    // and by `init_sci` for the EC's own bit) — Linux
+    // `acpi_ev_gpe_dispatch` (drivers/acpi/acpica/evgpe.c, v7.4-rc5):
+    // a registered handler runs instead of the `_Lxx`/`_Exx` method,
+    // never both. `dispatch` returns `false` when nothing claimed
+    // the GPE, and only then do we fall through below.
+    if narf_aml::gpe::dispatch(gpe_num) {
         return;
     }
-
-    let hex = format!("{:02X}", gpe_num);
-    // ACPI §5.6.4: Lxx = level-triggered, Exx = edge-triggered. The
-    // namespace path is `\_GPE._Lxx` / `\_GPE._Exx`. Try both — the
-    // firmware author picks one.
-    let l_path = format!("\\_GPE._L{}", hex);
-    let e_path = format!("\\_GPE._E{}", hex);
-    let l_ok = narf_aml::eval::evaluate_method(&l_path, &[]).is_ok();
-    let e_ok = if l_ok {
-        false
-    } else {
-        narf_aml::eval::evaluate_method(&e_path, &[]).is_ok()
-    };
-    // No method: ACPICA's implicit notify (Notify(dev, 2) to the devices
-    // whose _PRW names this GPE) claims it; otherwise it is unclaimed.
-    if !l_ok && !e_ok && !narf_power::acpi_device_pm::acpi_ev_implicit_notify(gpe_num) {
+    // No handler or method: ACPICA's implicit notify (Notify(dev, 2)
+    // to the devices whose _PRW names this GPE) claims it; otherwise
+    // it is unclaimed.
+    if !narf_power::acpi_device_pm::acpi_ev_implicit_notify(gpe_num) {
         notify(PlatformEvent::UnclaimedGpe(gpe_num));
     }
 }
@@ -682,6 +678,18 @@ fn handle_ec_gpe() {
             let _ = narf_aml::eval::evaluate_method(&path, &[]);
         }
     }
+}
+
+/// Native GPE handler for the EC's GPE bit, registered with
+/// `narf_aml::gpe` by `init_sci`. Linux analogue:
+/// `drivers/acpi/ec.c::install_gpe_event_handler` (v7.4-rc5) installs
+/// the EC's handler in the same ACPICA dispatch table the `_Lxx`/
+/// `_Exx` methods live in, so the EC bit is owned by the EC driver:
+/// `gpe::dispatch` runs this handler *instead of* any `_Lxx`/`_Exx`
+/// method for the EC bit, and the EC_QUERY drain below is exactly
+/// what the old `handle_gpe` EC special-case did.
+fn ec_gpe_native_handler(_gpe_num: u32) {
+    handle_ec_gpe();
 }
 
 impl AcpiEc {
@@ -745,15 +753,15 @@ pub fn __test_reset_sci() {
     SUBSCRIBERS.lock().clear();
     SCI_FIRES.store(0, Ordering::Release);
     EC_QUERIES.store(0, Ordering::Release);
-    EC_GPE_BIT.store(u64::MAX, Ordering::Release);
 }
 
 /// Test helper: invoke the per-GPE dispatcher without going through
-/// the GPE block read (which needs live MMIO/PIO). Subscribers see
-/// the same `PlatformEvent::UnclaimedGpe` / `EcQuery` notifications
-/// the real path would generate; AML evaluation is genuine — when
-/// the namespace is loaded with `\\_GPE._L42` the test sees that
-/// method evaluated, otherwise the unclaimed-GPE notification fires.
+/// the GPE block read (which needs live MMIO/PIO). Routing is genuine:
+/// the GPE goes through `narf_aml::gpe::dispatch`, so a registered
+/// native handler or an installed `\\_GPE._L42` method runs when one
+/// is registered, otherwise the unclaimed-GPE notification fires.
+/// Subscribers see the same `PlatformEvent::UnclaimedGpe` / `EcQuery`
+/// notifications the real path would generate.
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub fn __test_handle_gpe(gpe_num: u32) {
@@ -807,8 +815,21 @@ pub fn __test_dispatch_synthetic_block(base_gsi: u32, status: &[u8]) {
 /// the platform from legacy (SMI-driven) to ACPI (SCI-driven)
 /// mode via FADT.SMI_CMD.
 pub fn init_sci(ec_gpe_bit: Option<u8>) {
+    // Register the EC's GPE with the single dispatch table before any
+    // SCI can fire: from here on `handle_gpe` routes the EC bit to
+    // `ec_gpe_native_handler` (the EC_QUERY drain) via `gpe::dispatch`,
+    // and any `_Lxx`/`_Exx` method for the EC bit is not evaluated —
+    // matching Linux, where the EC installs its handler in the ACPICA
+    // dispatch table (`drivers/acpi/ec.c::install_gpe_event_handler`,
+    // v7.4-rc5). This runs on all arches (like the `EC_GPE_BIT` store
+    // it replaces) so the handler stays live on aarch64 too, where
+    // the SCI line below is not wired; registration there is inert
+    // because the drain task that calls `handle_gpe` never spawns.
+    // It is also race-free on x86_64: the SCI IRQ is wired later in
+    // this function, so no GPE can be dispatched before the handler
+    // is in place.
     if let Some(b) = ec_gpe_bit {
-        EC_GPE_BIT.store(b as u64, Ordering::Release);
+        narf_aml::gpe::register_native_handler(b as u32, ec_gpe_native_handler);
     }
     #[cfg(target_arch = "x86_64")]
     {

@@ -2255,6 +2255,221 @@ fn smoke_aml_gpe_dispatch_aml() -> TestResult {
 }
 kernel_test_in!("aml", smoke_aml_gpe_dispatch_aml);
 
+fn smoke_aml_gpe_dispatch_native_suppresses_aml() -> TestResult {
+    // Linux `acpi_ev_gpe_dispatch` (evgpe.c): "If a handler exists, we
+    // invoke it and do not attempt to run the method." Register a native
+    // handler AND an AML method for the same GPE 0x05; dispatch must run
+    // the native handler and NOT evaluate the method.
+    // Synthetic AML: Scope(\\_GPE) { Method(_L05, 0) { Notify(\TGN_, 0xAB) } }
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    static HITS: AtomicU32 = AtomicU32::new(0);
+    static NOTIFY_VAL: AtomicU64 = AtomicU64::new(0);
+
+    fn handler(gpe: u32) {
+        if gpe == 0x05 {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn notify_handler(_target: &str, value: u64) {
+        NOTIFY_VAL.store(value, Ordering::Relaxed);
+    }
+
+    crate::__reset_for_test();
+    crate::sync::__reset_for_test();
+    crate::gpe::__reset_for_test();
+    HITS.store(0, Ordering::Relaxed);
+    NOTIFY_VAL.store(0, Ordering::Relaxed);
+
+    crate::sync::register_notify_handler("\\TGN", notify_handler);
+
+    // Declare Name(\TGN_, 0) so \TGN exists in the namespace.
+    let mut blob: Vec<u8> = Vec::new();
+    blob.push(0x08); // NameOp
+    blob.push(b'\\');
+    blob.extend_from_slice(b"TGN_"); // \TGN_
+    blob.push(0x00); // ZeroOp
+
+    let method_body: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x86); // NotifyOp
+        v.push(b'\\');
+        v.extend_from_slice(b"TGN_"); // \TGN_
+        v.push(0x0A);
+        v.push(0xABu8); // BytePrefix 0xAB
+        v.push(0xA4);
+        v.push(0x01); // Return(One)
+        v
+    };
+    let method_l05: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x14); // MethodOp
+        let pkg_total: u8 = (1 + 4 + 1 + method_body.len()) as u8;
+        v.push(pkg_total);
+        v.extend_from_slice(b"_L05"); // relative NameSeg
+        v.push(0x00); // MethodFlags
+        v.extend_from_slice(&method_body);
+        v
+    };
+
+    blob.push(0x10); // ScopeOp
+    let pkg_len_pos = blob.len();
+    blob.push(0u8); // PkgLength placeholder
+    blob.push(b'\\');
+    blob.extend_from_slice(b"_GPE");
+    blob.extend_from_slice(&method_l05);
+    let pkg_total = blob.len() - pkg_len_pos;
+    blob[pkg_len_pos] = pkg_total as u8;
+
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("_L05 scope parse failed");
+    }
+
+    let installed = crate::gpe::install_aml_handlers();
+    if installed == 0 {
+        return TestResult::Fail("install_aml_handlers found no GPE methods");
+    }
+
+    crate::gpe::register_native_handler(0x05, handler);
+    let handled = crate::gpe::dispatch(0x05);
+
+    if !handled {
+        return TestResult::Fail("dispatch should report GPE 0x05 handled");
+    }
+    if HITS.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("native GPE handler not called exactly once");
+    }
+    if NOTIFY_VAL.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("AML method ran despite a registered native handler");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml", smoke_aml_gpe_dispatch_native_suppresses_aml);
+
+fn smoke_aml_gpe_dispatch_unregistered_returns_false() -> TestResult {
+    // `dispatch` reports whether the GPE was handled, so callers
+    // (`drivers/platform` `handle_gpe`) can fall through to the
+    // implicit-notify / unclaimed path when nothing claimed it.
+    crate::gpe::__reset_for_test();
+    if crate::gpe::dispatch(0x77) {
+        return TestResult::Fail("dispatch of an unregistered GPE must return false");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml", smoke_aml_gpe_dispatch_unregistered_returns_false);
+
+fn smoke_aml_gpe_install_first_method_wins() -> TestResult {
+    // Linux `acpi_ev_match_gpe_method` (evgpeinit.c): "If there is
+    // already a method, ignore this method." A scope with both _L05
+    // and _E05 for the same GPE installs one handler, and dispatch
+    // runs the first method found (_L05's Notify 0xAB, not _E05's
+    // Notify 0xCD).
+    // Synthetic AML: Scope(\\_GPE) { Method(_L05, 0) { Notify(\TGN_, 0xAB) }
+    //                                Method(_E05, 0) { Notify(\TGN_, 0xCD) } }
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static NOTIFY_VAL: AtomicU64 = AtomicU64::new(0);
+
+    fn notify_handler(_target: &str, value: u64) {
+        NOTIFY_VAL.store(value, Ordering::Relaxed);
+    }
+
+    crate::__reset_for_test();
+    crate::sync::__reset_for_test();
+    crate::gpe::__reset_for_test();
+    NOTIFY_VAL.store(0, Ordering::Relaxed);
+
+    crate::sync::register_notify_handler("\\TGN", notify_handler);
+
+    // Declare Name(\TGN_, 0) so \TGN exists in the namespace.
+    let mut blob: Vec<u8> = Vec::new();
+    blob.push(0x08); // NameOp
+    blob.push(b'\\');
+    blob.extend_from_slice(b"TGN_"); // \TGN_
+    blob.push(0x00); // ZeroOp
+
+    let method_body_ab: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x86); // NotifyOp
+        v.push(b'\\');
+        v.extend_from_slice(b"TGN_"); // \TGN_
+        v.push(0x0A);
+        v.push(0xABu8); // BytePrefix 0xAB
+        v.push(0xA4);
+        v.push(0x01); // Return(One)
+        v
+    };
+    let method_l05: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x14); // MethodOp
+        let pkg_total: u8 = (1 + 4 + 1 + method_body_ab.len()) as u8;
+        v.push(pkg_total);
+        v.extend_from_slice(b"_L05"); // relative NameSeg
+        v.push(0x00); // MethodFlags
+        v.extend_from_slice(&method_body_ab);
+        v
+    };
+    let method_body_cd: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x86); // NotifyOp
+        v.push(b'\\');
+        v.extend_from_slice(b"TGN_"); // \TGN_
+        v.push(0x0A);
+        v.push(0xCDu8); // BytePrefix 0xCD
+        v.push(0xA4);
+        v.push(0x01); // Return(One)
+        v
+    };
+    let method_e05: Vec<u8> = {
+        let mut v = Vec::new();
+        v.push(0x14); // MethodOp
+        let pkg_total: u8 = (1 + 4 + 1 + method_body_cd.len()) as u8;
+        v.push(pkg_total);
+        v.extend_from_slice(b"_E05"); // relative NameSeg
+        v.push(0x00); // MethodFlags
+        v.extend_from_slice(&method_body_cd);
+        v
+    };
+
+    blob.push(0x10); // ScopeOp
+    let pkg_len_pos = blob.len();
+    blob.push(0u8); // PkgLength placeholder
+    blob.push(b'\\');
+    blob.extend_from_slice(b"_GPE");
+    blob.extend_from_slice(&method_l05);
+    blob.extend_from_slice(&method_e05);
+    let pkg_total = blob.len() - pkg_len_pos;
+    blob[pkg_len_pos] = pkg_total as u8;
+
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("_L05/_E05 scope parse failed");
+    }
+
+    let installed = crate::gpe::install_aml_handlers();
+    if installed != 1 {
+        return TestResult::Fail(
+            "install_aml_handlers should install exactly one handler for GPE 0x05",
+        );
+    }
+    if crate::gpe::handler_count() != 1 {
+        return TestResult::Fail("handler_count() should be 1 for one GPE number");
+    }
+
+    let handled = crate::gpe::dispatch(0x05);
+    if !handled {
+        return TestResult::Fail("dispatch should report GPE 0x05 handled");
+    }
+    if NOTIFY_VAL.load(Ordering::Relaxed) == 0xAB {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("dispatch should run the first method (_L05, Notify 0xAB)")
+    }
+}
+kernel_test_in!("aml", smoke_aml_gpe_install_first_method_wins);
+
 // ── _PRT / _CRS bridge smoke tests ───────────────────────────────────────────
 
 fn smoke_aml_prt_evaluation_round_trip() -> TestResult {
