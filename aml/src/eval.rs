@@ -1713,7 +1713,15 @@ fn eval_term_arg_inner(
 
         // ACPICA allocates max(declared size, initializer bytes), zero-filled.
         BUFFER_OP => {
-            let pkg_end = read_data_pkg_end(buf, cur)?;
+            // SEC-F4 (#1291): clamp pkg_end to the enclosing buffer
+            // end so a lying PkgLength cannot inflate the initializer
+            // past the bytes actually present. No-op when the length
+            // is honest. (PackageOp keeps the strict end check in
+            // `read_data_pkg_end`: a lying package length is a hard
+            // `Truncated`, per `declared_extents`.)
+            let pkg_start = *cur;
+            let pkg_len = read_pkg_length(buf, cur)?;
+            let pkg_end = pkg_start.saturating_add(pkg_len).min(buf.len());
             let size = eval_term_arg(&buf[..pkg_end], cur, state)?.as_integer();
             let size = usize::try_from(size).map_err(|_| AmlError::ExecutionLimit)?;
             let initializer = &buf[*cur..pkg_end];
