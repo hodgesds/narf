@@ -695,10 +695,25 @@ fn reprogram_after_enqueue(
     let idx = timer.base_index.load(Ordering::Relaxed) as usize;
     let expires = sub_offset(timer.expires(), base_offset(idx));
     if idx >= HRTIMER_BASE_SOFT {
-        if inner.softirq_activated || expires >= inner.softirq_expires_next {
+        // A pending softirq is not a promise that the clockevent will be
+        // re-programmed for this timer: the softirq only runs on the next
+        // executor round, and contexts without one — the kernel-test
+        // runner, or any sync spin-wait for an IRQ — never run it. A soft
+        // timer enqueued behind a raised softirq would then sit with no
+        // clockevent armed for it, and `update_next_event` still excludes
+        // soft timers while the softirq is pending, so even an unrelated
+        // interrupt would not arm it: the timer strands until something
+        // happens to drain the softirq (#2657 — the HPET-fallback wake
+        // path never delivered for exactly this reason). Program the
+        // clockevent anyway when this expiry is earlier than the
+        // programmed event; the pending softirq still expires its due
+        // timers when it runs, and the IRQ that fires first merely
+        // re-programs. Skip only when a strictly earlier soft expiry is
+        // already tracked and no softirq is pending.
+        if !inner.softirq_activated && expires >= inner.softirq_expires_next {
             return None;
         }
-        inner.softirq_expires_next = expires;
+        inner.softirq_expires_next = inner.softirq_expires_next.min(expires);
     }
     if expires >= inner.expires_next {
         return None;

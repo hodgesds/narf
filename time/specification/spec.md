@@ -290,6 +290,11 @@ CPU's due soft timers and any hard timer whose interrupt was not taken (a CPU
 that runs with interrupts masked — the kernel-test runner — gets no timer
 interrupt). Code that waits for a timer while spinning with interrupts
 masked must run such a round; Linux never sleeps with interrupts off.
+`reprogram_after_enqueue` does not rely on that round to arm a newly
+enqueued soft timer: even while its softirq is pending it still programs
+the clockevent when the new expiry is earlier than the programmed event,
+so a timer enqueued in a context without an executor round is never left
+with no clockevent armed for it (#2657).
 
 A sleeper whose waker is a scheduler task waker (`set_hardirq_waker_predicate`)
 is queued on a hard base and woken from the timer interrupt with
