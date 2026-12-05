@@ -13,13 +13,48 @@ cargo narf run run --arch=x86_64
 #    (check lsblk first; disk-write is destructive):
 cargo narf build image --arch=x86_64
 sudo cargo narf disk disk-write --device=/dev/sdX
+
+# 3. One-shot graphical boot: build one EFI image and boot it once —
+#    nothing is installed. The pattern is the same for any GPU: import
+#    that GPU's firmware, build the image with its firmware globs and
+#    systemd.unit=graphical.target, then boot the EFI file. (The command
+#    line is baked in at build time; a different one means rebuilding
+#    the image. See [Finding your GPU's firmware](#finding-your-gpus-firmware)
+#    for where the firmware comes from and where the boot looks for it.)
+#    HawkPoint (AMD Phoenix/HawkPoint-class iGPU, LUKS root — replace
+#    <LUKS_UUID> with the container's UUID):
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor amdgpu
+cargo narf build efi-image --arch=x86_64 \
+  --output target/narf-desktop.efi \
+  --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
+  --initramfs-firmware 'amdgpu/gc_11_0_1_*' \
+  --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
+  --initramfs-firmware 'amdgpu/vcn_4_0_2.bin' \
+  --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin' \
+  --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
+rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
+amdgpu.rdna2_accel=1 systemd.unit=graphical.target"
+#    Tiger Lake (Intel Gen12, LUKS root — same <LUKS_UUID> replacement):
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor i915
+cargo narf build efi-image --arch=x86_64 \
+  --output target/narf-desktop-intel.efi \
+  --initramfs-firmware 'i915/tgl_guc_70.bin' \
+  --initramfs-firmware 'i915/tgl_dmc_ver2_12.bin' \
+  --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
+rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
+systemd.unit=graphical.target"
 ```
 
 Outcome: QEMU reaches a NARF login; the USB stick boots the machine to a
-NARF console without touching the installed system. Keep `linux-cachyos`
+NARF console without touching the installed system. Either EFI image
+boots to a Plasma login — see [One-shot graphical
+boot](#one-shot-graphical-boot) for the details and first-trial advice.
+Keep `linux-cachyos`
 installed and selected by default. To boot the installed CachyOS root
 instead, read [Booting the installed root](#booting-the-installed-root)
-and run `cargo narf smoke cachyos-gate` first.
+and run `cargo narf smoke cachyos-gate` first. For a permanent install
+rather than a one-shot boot, see [Native package](#native-package):
+the installed config is remembered for upgrades.
 
 Two things to know before you start:
 
@@ -764,13 +799,26 @@ guarantee for a specific revision or laptop wiring. Keep a USB keyboard
 and a wired Ethernet adapter attached for first boots, and capture the
 serial console when the platform exposes one.
 
-### AMD desktop with integrated AMDGPU graphics and a writable encrypted root
+### One-shot graphical boot
 
-One EFI image for a desktop with an AMD Phoenix/HawkPoint-class
-integrated GPU (GC 11.0.1, DCN 3.1.4, PSP 13.0.4, SDMA 6.0.1, VCN
-4.0.2), a LUKS-encrypted root, and a Plasma session. Native display is
-on by default for Phoenix/HawkPoint (validated on a physical Radeon
-780M, 2026-12-04). `amdgpu.phoenix_native_display=0` opts out: the boot
+One EFI image for a desktop with a LUKS-encrypted root and a Plasma
+session, booted once — nothing is installed. The pattern is the same
+for any GPU: import that GPU's firmware, build the image with its
+firmware globs and `systemd.unit=graphical.target`, then boot the EFI
+file. The command line is baked in at build time; a different one
+means rebuilding the image. For a permanent install rather than a
+one-shot boot, see [Native package](#native-package). For a first
+trial, use `systemd.unit=multi-user.target` instead of
+`graphical.target` and confirm the console login before the desktop.
+Which firmware a GPU needs is listed in the tree, per driver — see
+[Finding your GPU's firmware](#finding-your-gpus-firmware).
+
+#### HawkPoint (AMD Phoenix/HawkPoint-class iGPU)
+
+An AMD Phoenix/HawkPoint-class integrated GPU (GC 11.0.1, DCN 3.1.4,
+PSP 13.0.4, SDMA 6.0.1, VCN 4.0.2). Native display is on by default
+for Phoenix/HawkPoint (validated on a physical Radeon 780M,
+2026-12-04). `amdgpu.phoenix_native_display=0` opts out: the boot
 framebuffer keeps the display and the driver only attaches to the
 display firmware the platform already runs.
 
@@ -792,9 +840,7 @@ The five firmware patterns select the 13 files the driver lists for
 this family (`PHOENIX_FW` in `drivers/gpu/src/amdgpu.rs`). With
 acceleration enabled (the default), the handoff prepares the complete
 set before uploading; `amdgpu.rdna2_accel=0` selects display-only
-startup with TOC/DMCUB. For a first trial, use
-`systemd.unit=multi-user.target` instead of `graphical.target` and
-confirm the console login before the desktop. A software renderer
+startup with TOC/DMCUB. A software renderer
 (llvmpipe, softpipe or lavapipe) fails the desktop test: the
 compositor must be using AMD/radeonsi with GPU jobs completing. See
 [the GPU contract](../drivers/gpu/specification/spec.md#phoenix--hawkpoint-graphics-firmware).
@@ -822,6 +868,46 @@ Capture the `amdgpu: phoenix` stage lines through
 `ReadTopology: complete` and its ready report. A failed stage or
 timeout must be resolved before desktop tests; fixture passes do not
 establish engine startup on silicon.
+
+#### Tiger Lake (Intel Gen12)
+
+An Intel Gen12 integrated GPU (Tiger Lake class). The driver takes
+over the firmware-lit display on its own: unlike the AMD path, no
+GPU-specific flag is needed on the command line, only
+`systemd.unit=graphical.target`.
+
+```sh
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor i915
+cargo narf build efi-image --arch=x86_64 \
+  --output target/narf-desktop-intel.efi \
+  --initramfs-firmware 'i915/tgl_guc_70.bin' \
+  --initramfs-firmware 'i915/tgl_dmc_ver2_12.bin' \
+  --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
+rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
+systemd.unit=graphical.target"
+```
+
+The two firmware files are the set the driver loads for a Gen12
+desktop: the GuC (`i915/tgl_guc_70.bin`, command submission) and the
+DMC (`i915/tgl_dmc_ver2_12.bin`, display). Media decode is a separate
+opt-in: the HuC (`i915/tgl_huc.bin`) loads only with
+`narf.intel.huc=1`, and only on exact Tiger Lake — Alder Lake and
+later gain no HuC profile.
+
+Other Gen12 classes take the same shape with different firmware names
+(`GuCProfile::guc()` in `drivers/gpu/src/intel_gpu_gt.rs`,
+`dmc_firmware_names()` in
+`drivers/gpu/src/intel_gpu_gen12_dmc.rs`):
+
+| Class | GuC | DMC |
+| --- | --- | --- |
+| Alder Lake-S | `i915/tgl_guc_70.bin` | `i915/adls_dmc_ver2_01.bin` |
+| Alder Lake-P | `i915/adlp_guc_70.bin` | `i915/adlp_dmc.bin` (fallback `i915/adlp_dmc_ver2_16.bin`) |
+| Rocket Lake | `i915/tgl_guc_70.bin` | `i915/rkl_dmc_ver2_03.bin` |
+
+Gen12 has booted to a desktop — one demonstrated example of this path
+working, not a qualification of Intel graphics generally; broader
+Intel/Mesa acceptance remains open.
 
 ### Laptop with ath11k Wi-Fi (QCNFA765 / WCN6855 class)
 
@@ -927,6 +1013,36 @@ can mount must be selected explicitly, for example with
 `--initramfs-firmware "vendor/*"` on the `image` command. Import only
 the vendor required for the test; a complete host firmware tree can
 make the image unnecessarily large.
+
+### Finding your GPU's firmware
+
+Which blobs a GPU needs is listed in the tree, per driver — do not
+guess filenames from the distro tree. AMD lists its set as
+`PHOENIX_FW` in `drivers/gpu/src/amdgpu.rs`; Intel lists GuC names in
+`GuCProfile::guc()` (`drivers/gpu/src/intel_gpu_gt.rs`), DMC names in
+`dmc_firmware_names()`
+(`drivers/gpu/src/intel_gpu_gen12_dmc.rs`), and HuC names in
+`firmware_name()` (`drivers/gpu/src/intel_gpu_huc.rs`).
+
+The flow is: import, then select. `cargo narf firmware
+import-firmware --source /usr/lib/firmware` (the Arch/CachyOS
+firmware directory; the default `--source` is `/lib/firmware`) copies
+blobs into the ignored `target/firmware/` staging area, keeping each
+blob's path relative to the source. `--vendor` is a path-component
+prefix filter (`amdgpu`, `i915`, `iwlwifi`): it imports only files
+under that subdirectory. `--initramfs-firmware '<glob>'` on the
+`build efi-image` (or `build image`) command then selects which staged
+blobs go into the image: a glob matches against the path under
+`target/firmware/`, with `*` matching within one path component only
+(no `**` — use `vendor/*` for a whole subdirectory). Selected blobs
+are packed into the image's archive as `firmware/<rel>` and registered
+by the `firmware-scan-initramfs` initcall before the root mounts.
+
+At boot, a driver asking for a blob looks first in the mounted root's
+`/lib/firmware` (`<name>`, then `<name>.zst`, under `updates/` first),
+then in the initramfs registry. Priority is HotInstall, then Rootfs,
+then Initramfs, then InTree — so a blob packed into the image is found
+even when the root's firmware tree does not supply it.
 
 The normal development image enables the explicit unsigned-firmware
 bring-up policy and logs each unsigned handout. A distribution build
