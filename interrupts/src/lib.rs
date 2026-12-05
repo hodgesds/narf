@@ -56,6 +56,8 @@ pub use dispatch::{
 pub use wait::{wait_for_irq, wait_for_irq_until, WaitForIrq};
 
 #[cfg(target_arch = "x86_64")]
+pub mod speculation;
+#[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64 as current;

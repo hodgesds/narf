@@ -175,6 +175,7 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
     let unowned = 1u64 << 40;
     let features = SpecCtrlFeatures {
         ibrs: true,
+        ibpb: false,
         stibp: false,
         ssbd: true,
         l1d_flush: false,
@@ -204,6 +205,114 @@ kernel_test_in!(
     "arch/speculation",
     smoke_spec_ctrl_policy_mask_preserves_unowned_bits
 );
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_amd_speculation_registers() -> TestResult {
+    use crate::x86_64::msr::{MsrFault::GeneralProtection, IA32_EFER};
+    use crate::x86_64::spec_ctrl::{
+        apply_controls, ApplyResult, SpecCtrlFeatures, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
+        SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP, VERIFIED_AUTO_IBRS,
+    };
+    use core::cell::Cell;
+
+    let ibpb = SpecCtrlFeatures::from_leaves(0, 1 << 12 | 1 << 25, 0);
+    if !ibpb.ibpb || ibpb.ibrs || ibpb.ssbd {
+        return TestResult::Fail("AMD IBPB-only or virtual SSBD decoded as SPEC_CTRL");
+    }
+    let amd_ibrs = SpecCtrlFeatures::from_leaves(0, 1 << 14, 0);
+    let intel_ibrs = SpecCtrlFeatures::from_leaves(1 << 26, 0, 0);
+    if !amd_ibrs.ibrs || amd_ibrs.ibpb || !intel_ibrs.ibrs || !intel_ibrs.ibpb {
+        return TestResult::Fail("independent AMD and combined architectural IBRS/IBPB bits");
+    }
+    let auto_only = SpecCtrlFeatures::from_leaves(0, 0, 1 << 8);
+    let efer = Cell::new(0x901);
+    let read = |reg| {
+        if reg == IA32_EFER {
+            Ok(efer.get())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    let write = |reg, value| {
+        if reg == IA32_EFER {
+            efer.set(value);
+            Ok(())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    if apply_controls(auto_only, true, read, write) != Ok(VERIFIED_AUTO_IBRS)
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+        || apply_controls(auto_only, false, read, write) != Ok(0)
+        || efer.get() != 0x901
+    {
+        return TestResult::Fail(
+            "AutoIBRS-only enable/disable touched SPEC_CTRL or changed unrelated EFER bits",
+        );
+    }
+
+    // A hypervisor which silently ignores AIBRSE must either use verified
+    // legacy IBRS or fail when unavailable.
+    if apply_controls(auto_only, true, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
+        return TestResult::Fail("ignored AutoIBRS write reported protection");
+    }
+    let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
+    let ctrl = Cell::new(1 << 42 | SPEC_CTRL_IBRS);
+    let read = |reg| match reg {
+        IA32_EFER => Ok(efer.get()),
+        MSR_IA32_SPEC_CTRL => Ok(ctrl.get()),
+        _ => Err(GeneralProtection),
+    };
+    let write = |reg, value| match reg {
+        IA32_EFER => {
+            efer.set(value);
+            Ok(())
+        }
+        MSR_IA32_SPEC_CTRL => {
+            ctrl.set(value);
+            Ok(())
+        }
+        _ => Err(GeneralProtection),
+    };
+    let amd_bits = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
+    if !ryzen.ibpb
+        || apply_controls(ryzen, true, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
+        || ctrl.get() != 1 << 42 | amd_bits
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+        || apply_controls(ryzen, false, read, write) != Ok(0)
+        || ctrl.get() != 1 << 42
+        || efer.get() != 0x901
+    {
+        return TestResult::Fail("Ryzen 7600X policy failed enable or disable/readback");
+    }
+    let ignore_auto = |reg, value| {
+        if reg == IA32_EFER {
+            Ok(())
+        } else {
+            write(reg, value)
+        }
+    };
+    if apply_controls(ryzen, true, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8) {
+        return TestResult::Fail("failed AutoIBRS readback did not select legacy IBRS");
+    }
+    // Simulate a SPEC_CTRL implementation ignoring writes. Once the requested
+    // legacy IBRS clear fails, the successful EFER change must be undone.
+    let ignore_ctrl = |reg, value| {
+        if reg == MSR_IA32_SPEC_CTRL {
+            Ok(())
+        } else {
+            write(reg, value)
+        }
+    };
+    if apply_controls(ryzen, true, read, ignore_ctrl) != Err(ApplyResult::Fault)
+        || efer.get() != 0x901
+    {
+        return TestResult::Fail("SPEC_CTRL readback failure did not roll back AutoIBRS");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_amd_speculation_registers);
 
 fn smoke_arch_percpu_basic() -> TestResult {
     use crate::percpu::{current_cpu_id, ThisCpu, MAX_CPUS};

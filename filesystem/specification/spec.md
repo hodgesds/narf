@@ -1564,6 +1564,25 @@ On x86 with extended CPUID topology and a complete MADT logical CPU map,
 socket and SMT membership follow the hardware APIC address layout. Other
 targets retain the single-package, one-logical-CPU-per-core fallback.
 
+On x86, Linux-compatible read-only files in
+`/sys/devices/system/cpu/vulnerabilities/` report `spectre_v2` and
+`spec_store_bypass`. Each read samples the online CPU mask and the controls
+verified by the most recent per-CPU policy transition. A common verified
+AutoIBRS configuration reports the mechanism, STIBP and IBPB policy. A common
+verified SSBD setting reports disabled speculative store bypass. Other outcomes
+describe the known state or report unknown, including mixed or unverified
+online CPUs. CPU vulnerability classification outside these controls is
+unassessed.
+
+On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
+`disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
+logical CPUs. A host `CAP_SYS_ADMIN` writer can write `protected` to reapply
+and verify the baseline across an already protected, fully online CPU set.
+Concurrent writes and unavailable CPUs can return `EBUSY`. An explicit
+`disabled` write returns `EPERM` because sysfs credentials alone do not
+establish workload isolation. Changes on authorized isolated workloads can
+be coordinated by the kernel interrupt subsystem.
+
 On x86 the CPU telemetry worker snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
 The long-mode flag supplies the x86-64 operating mode to `lscpu`. AVX-family

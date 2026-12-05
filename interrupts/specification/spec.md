@@ -70,6 +70,16 @@ The installed handler is named `hpet-timer` in `/proc/interrupts`, and boot logs
 identify the selected route and vector. Failed IOAPIC routing removes the
 handler before releasing its vector.
 
+On x86, `speculation::apply_all(policy)` applies a kernel-authorized baseline
+to a fully online CPU set, including every SMT sibling. The caller owns the
+workload isolation required by `arch::speculation::Policy::Disabled`.
+Requests run on each target under IRQ exclusion, acknowledge their own
+register readback and serialize against competing system policy writes. An
+undelivered request can be cancelled. A failed transaction attempts to restore
+each touched CPU, including a CPU that returned a register error. Any failure
+to restore is reported to the caller. `speculation::reapply_protected()`
+only accepts an already protected CPU set and verifies that baseline again.
+
 CPU masks handed to `apic::send_fixed_ipi` (reschedule, TLB shootdown,
 membarrier) and the panic-stop / stall NMIs name **logical** CPUs; each
 target is resolved to its APIC ID through `narf_acpi::apic_id_of_cpu`

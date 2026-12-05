@@ -11,7 +11,10 @@ STIBP + SSBD on x86_64; aarch64 uses PSTATE.SSBS. Automatic IBRS is enabled
 through `IA32_EFER.AIBRSE` and legacy `IA32_SPEC_CTRL.IBRS` is then cleared, so
 the privilege-transition protection does not penalise user-mode indirect
 branches. A hypervisor that enumerates but rejects AIBRSE falls back to legacy
-IBRS. Every transition preserves unrelated MSR bits and verifies the selected
+IBRS only if that control is available and the original EFER is restored.
+The AMD extended leaves enumerate IBPB, IBRS, STIBP and architectural SSBD
+independently. An AutoIBRS-only processor programs EFER without accessing
+SPEC_CTRL. Every transition preserves unrelated MSR bits and verifies the selected
 mechanism on each logical CPU. Unlike a boot-global switch, the API can later
 be invoked by a pinned IPI/rendezvous on one selected CPU. Unsupported hardware
 degrades explicitly; a transition whose privileged write or read-back cannot
@@ -30,11 +33,17 @@ The transition masks ordinary IRQs and restores the entry mask exactly. This
 prevents an IRQ handler from crossing a boundary mid-transition, while the
 per-CPU atomic exclusion flag rejects recursive/NMI attempts. NMI/SError itself
 cannot be masked and must tolerate either completed hardware policy. State is
-published only after the hardware read-back. Disabling is an unsafe primitive:
+published only after the hardware read-back. While a transition is underway,
+or after a raw SPEC_CTRL write, the reported state is unconfigured. Disabling is an unsafe primitive:
 the policy layer must prove the CPU is pinned, non-preemptible, authorised, and
 quiescent from boundaries that require protection.
 
-A future syscall/cgroup controller belongs above this HAL. It resolves policy
+On x86, the interrupt subsystem can coordinate this primitive across all CPUs.
+The host sysfs interface reports the current policy and can reapply a protected
+baseline. Runtime requests to weaken the baseline still require a workload
+isolation authority above the HAL.
+
+A per-workload syscall/cgroup controller belongs above this HAL. It resolves policy
 to a CPU set, pins or drains affected tasks, accounts for SMT siblings, then
 runs `configure_current_cpu` through an IPI rendezvous on each target. It must
 roll back already-changed CPUs if any target returns `Failed`, and it must not
