@@ -3397,6 +3397,20 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
         // Hold the previous "leaf candidate" — if there's another
         // segment after it, it has to have been a directory.
         if let Some(prev) = last_component.take() {
+            // Per-component dcache fallback (#2901 D1): the whole-path
+            // RCU probe above only fires when every component is warm.
+            // A hit descends without a filesystem lookup; a negative
+            // dentry is final (published only after both lookup shapes
+            // miss); Retry falls through to the reference walk below.
+            match pathwalk::resolve_directory(current.clone(), prev) {
+                pathwalk::FastDirectory::Hit(directory) => {
+                    current = directory;
+                    last_component = Some(segment);
+                    continue;
+                }
+                pathwalk::FastDirectory::Negative => return Err(FsError::NotFound),
+                pathwalk::FastDirectory::Retry => {}
+            }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
             let token = pathwalk::lookup_token(&current, prev);
             match current_dir.try_lookup_dir(prev) {
@@ -3435,6 +3449,13 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
     }
 
     let leaf = last_component.ok_or(FsError::InvalidPath)?;
+    // Per-component dcache fallback (#2901 D1) for the leaf: a warm
+    // leaf skips the filesystem lookup; a negative dentry is final.
+    match pathwalk::resolve_file(current.clone(), leaf) {
+        pathwalk::FastFile::Hit(file) => return Ok(file),
+        pathwalk::FastFile::Negative => return Err(FsError::NotFound),
+        pathwalk::FastFile::Retry => {}
+    }
     let current_dir = current.directory().ok_or(FsError::NotFound)?;
     let token = pathwalk::lookup_token(&current, leaf);
     let file = match current_dir.try_lookup(leaf) {
@@ -3505,6 +3526,18 @@ fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>
         if component == ".." {
             return Err(FsError::InvalidPath);
         }
+        // Per-component dcache fallback (#2901 D1): same shape as
+        // `resolve_async_dentry_ext` — a warm component skips the
+        // filesystem lookup; a negative dentry is final (published
+        // only after both lookup shapes miss).
+        match pathwalk::resolve_directory(current.clone(), component) {
+            pathwalk::FastDirectory::Hit(directory) => {
+                current = directory;
+                continue;
+            }
+            pathwalk::FastDirectory::Negative => return Err(FsError::NotFound),
+            pathwalk::FastDirectory::Retry => {}
+        }
         let directory = current.directory().ok_or(FsError::NotFound)?;
         let token = pathwalk::lookup_token(&current, component);
         let next = match directory.try_lookup_dir(component) {
@@ -3567,6 +3600,18 @@ pub fn resolve_directory_dentry_async<'a>(
             if component == ".." {
                 return Err(FsError::InvalidPath);
             }
+            // Per-component dcache fallback (#2901 D1): same shape as
+            // `resolve_async_dentry_ext` — a warm component skips the
+            // filesystem lookup; a negative dentry is final (published
+            // only after both lookup shapes miss).
+            match pathwalk::resolve_directory(current.clone(), component) {
+                pathwalk::FastDirectory::Hit(directory) => {
+                    current = directory;
+                    continue;
+                }
+                pathwalk::FastDirectory::Negative => return Err(FsError::NotFound),
+                pathwalk::FastDirectory::Retry => {}
+            }
             let directory = current.directory().ok_or(FsError::NotFound)?;
             let token = pathwalk::lookup_token(&current, component);
             let next = match directory.lookup_dir_async(component).await {
@@ -3592,7 +3637,11 @@ pub fn resolve_directory_dentry_async<'a>(
                     };
                     if let Some(file) = file {
                         if let Some(token) = token {
-                            let file_type = file.stat_async().await?.mode.file_type;
+                            // The walk needs only the file TYPE, which
+                            // never changes; `stat_async` re-reads the
+                            // INODE_ITEM from the tree for it (#2901 D2).
+                            // The cached `stat()` is the walk's view.
+                            let file_type = file.stat().mode.file_type;
                             let _ =
                                 pathwalk::cache_file(&current, component, token, file, file_type);
                         }
@@ -3751,6 +3800,37 @@ pub fn resolve_async_dentry_ext<'a>(
             // returns `NotFound` for those, but they're legitimate
             // intermediate components, so swallow the NotFound and
             // fall through to the lookup_dir_async branch below.
+            // Per-component dcache fallback (#2901 D1): the whole-path RCU
+            // probe above only fires when every component is warm.
+            // Chromium stats thousands of distinct cache files, so the
+            // leaf is almost always cold while its parents are warm —
+            // without this probe every stat pays a full from-root
+            // reference walk that re-resolves each warm parent through
+            // the filesystem. A hit skips the filesystem lookup
+            // entirely; a negative dentry is final (published only after
+            // both lookup shapes miss); Retry falls through to the
+            // reference walk below. Symlinks always take the reference
+            // walk: the fast path returns Retry for them.
+            if is_final {
+                match pathwalk::resolve_file(current.clone(), &seg) {
+                    pathwalk::FastFile::Hit(f) => return Ok(f),
+                    pathwalk::FastFile::Negative => return Err(FsError::NotFound),
+                    pathwalk::FastFile::Retry => {}
+                }
+            } else {
+                match pathwalk::resolve_directory(current.clone(), &seg) {
+                    pathwalk::FastDirectory::Hit(directory) => {
+                        parent_chain
+                            .try_reserve(1)
+                            .map_err(|_| FsError::OutOfMemory)?;
+                        parent_chain.push(current);
+                        current = directory;
+                        continue;
+                    }
+                    pathwalk::FastDirectory::Negative => return Err(FsError::NotFound),
+                    pathwalk::FastDirectory::Retry => {}
+                }
+            }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
@@ -3820,7 +3900,15 @@ pub fn resolve_async_dentry_ext<'a>(
                 }
                 Err(e) => return Err(e),
             };
-            let kind = f.stat_async().await?.mode.file_type;
+            // The walk needs only the file TYPE, which never changes
+            // (S_IFMT is immutable); `stat_async` re-reads the
+            // INODE_ITEM from the tree on every component for it
+            // (#2901 D2). The cached `stat()` is the walk's view — the
+            // syscall stat path reports it the same way — so use it
+            // here and skip the redundant re-read. The refresh is not
+            // consumed anywhere else: the two walkers are `stat_async`'s
+            // only callers for a type probe.
+            let kind = f.stat().mode.file_type;
             if let Some(token) = file_token {
                 let _ = pathwalk::cache_file(&current, &seg, token, f.clone(), kind);
             }
