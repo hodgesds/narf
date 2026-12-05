@@ -76,6 +76,21 @@ pub trait IwlMmio {
     }
     fn read(&mut self, offset: u32) -> u32;
     fn write(&mut self, offset: u32, value: u32);
+    /// Write one byte of a 32-bit CSR word (read-modify-write).
+    /// The live BAR mapping only admits aligned dwords, and Linux's
+    /// byte-wide CSR writes (e.g. `CSR_INT_PERIODIC_REG`, the second
+    /// byte of `CSR_INT_COALESCING`) have no dword equivalent; the
+    /// other bytes of the word are preserved. A `u32::MAX` read is
+    /// the device-gone sentinel — the word is left untouched.
+    fn write8(&mut self, offset: u32, value: u8) {
+        let word = offset & !3;
+        let shift = (offset & 3) * 8;
+        let old = self.read(word);
+        if old == u32::MAX {
+            return;
+        }
+        self.write(word, (old & !(0xff << shift)) | (u32::from(value) << shift));
+    }
 }
 
 // ── Errors ─────────────────────────────────────────────────────────
@@ -974,6 +989,44 @@ pub mod tests {
         TestResult::Pass
     }
 
+    fn smoke_iwlwifi_mmio_write8_preserves_other_bytes() -> TestResult {
+        let mut m = MockMmio::new();
+        // CSR_INT_PERIODIC_REG is the second byte of
+        // CSR_INT_COALESCING: a byte write must leave bytes 0, 2, 3
+        // of the dword alone.
+        m.stage_read(regs::CSR_INT_COALESCING, 0xAABB_CCDD);
+        m.write8(regs::CSR_INT_PERIODIC_REG, regs::CSR_INT_PERIODIC_ENA);
+        if m.last_write_to(regs::CSR_INT_COALESCING) != Some(0xAABB_FFDD) {
+            return TestResult::Fail("write8 clobbered neighbouring bytes");
+        }
+        m.stage_read(regs::CSR_INT_COALESCING, 0xAABB_FFDD);
+        m.write8(regs::CSR_INT_PERIODIC_REG, regs::CSR_INT_PERIODIC_DIS);
+        if m.last_write_to(regs::CSR_INT_COALESCING) != Some(0xAABB_00DD) {
+            return TestResult::Fail("write8 disable did not clear the byte");
+        }
+        TestResult::Pass
+    }
+
+    fn smoke_iwlwifi_mmio_write8_skips_device_gone() -> TestResult {
+        let mut m = MockMmio::new();
+        m.stage_read(regs::CSR_INT_COALESCING, u32::MAX);
+        m.write8(regs::CSR_INT_PERIODIC_REG, regs::CSR_INT_PERIODIC_ENA);
+        if m.count_writes_to(regs::CSR_INT_COALESCING) != 0 {
+            return TestResult::Fail("write8 wrote through the device-gone sentinel");
+        }
+        TestResult::Pass
+    }
+
+    fn smoke_iwlwifi_ini_mask_enables_rx_periodic() -> TestResult {
+        // Linux CSR_INI_SET_MASK (iwl-csr.h:208-221) includes
+        // CSR_INT_BIT_RX_PERIODIC; without it the periodic cause can
+        // never assert and the one-shot net is dead.
+        if regs::CSR_INI_SET_MASK & regs::csr_int::RX_PERIODIC == 0 {
+            return TestResult::Fail("CSR_INI_SET_MASK omits RX_PERIODIC");
+        }
+        TestResult::Pass
+    }
+
     kernel_test_in!(
         "drivers/wireless/iwlwifi/transport",
         smoke_iwlwifi_apm_init_clock_ready_succeeds
@@ -997,6 +1050,18 @@ pub mod tests {
     kernel_test_in!(
         "drivers/wireless/iwlwifi/transport",
         smoke_iwlwifi_boot_gen3_programs_csrs
+    );
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/transport",
+        smoke_iwlwifi_mmio_write8_preserves_other_bytes
+    );
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/transport",
+        smoke_iwlwifi_mmio_write8_skips_device_gone
+    );
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/transport",
+        smoke_iwlwifi_ini_mask_enables_rx_periodic
     );
     kernel_test_in!(
         "drivers/wireless/iwlwifi/transport",
