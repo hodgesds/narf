@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 
 use narf_input::{
     evdev::{DeviceNode, MtContactUpdate, MtEvdevState},
-    push_global, InputEvent, PointerButtons, PointerEvent, TouchEvent, TouchState,
+    push_global, InputEvent, TouchEvent, TouchState,
 };
 
 pub use narf_input::rmi4::{
@@ -1055,10 +1055,21 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
 //
 // Every vendor transport ends the same way: a positional array of
 // contacts (slot = index) plus a clickpad button state, published
-// as `TouchEvent`s on the global ring, a relative-pointer feed
-// off the first contact, and a slot-protocol-B frame on the
-// device's evdev node. One implementation keeps the three
+// as `TouchEvent`s on the global ring and a slot-protocol-B frame
+// on the device's evdev node. One implementation keeps the three
 // transports' event streams identical.
+//
+// Linux emits no relative-pointer feed for RMI4 absolute sensors
+// (issue #2771): F11 reports relative motion only when the sensor
+// is rel-only (`rmi_f11.c::rmi_f11_finger_handler`, abs and rel
+// are exclusive branches, rel from the device's own `rel_pos`
+// bytes), and F12 never reports its Data9 relative data at all
+// (`rmi_f12.c::rmi_f12_attention` processes Data1 only;
+// `rmi_f12_config` clears the rel IRQ). The pump therefore emits
+// no `PointerEvent`: absolute contacts plus the evdev BTN_LEFT
+// state are the whole stream, as on Linux; pointer motion for
+// these devices is a consumer-side derivation from the absolute
+// contacts (the way libinput does it), not a synthesised feed.
 
 /// Maximum simultaneously tracked contacts in the shared RMI4
 /// pump. Matches the F$11/F$12 five-finger panels with room for
@@ -1096,7 +1107,6 @@ pub struct Rmi4PumpState {
     slots: [bool; RMI4_PUMP_MAX_SLOTS],
     last_pos: [(i32, i32); RMI4_PUMP_MAX_SLOTS],
     evdev: MtEvdevState,
-    last_pointer: Option<(i32, i32)>,
     last_button: bool,
 }
 
@@ -1106,7 +1116,6 @@ impl Rmi4PumpState {
             slots: [false; RMI4_PUMP_MAX_SLOTS],
             last_pos: [(0, 0); RMI4_PUMP_MAX_SLOTS],
             evdev: MtEvdevState::new(RMI4_PUMP_MAX_SLOTS),
-            last_pointer: None,
             last_button: false,
         }
     }
@@ -1126,13 +1135,9 @@ impl Rmi4PumpState {
     ) -> usize {
         let mut pushed = 0usize;
         let mut updates: Vec<MtContactUpdate> = Vec::new();
-        let mut first: Option<(i32, i32)> = None;
         for (i, c) in contacts.iter().enumerate().take(RMI4_PUMP_MAX_SLOTS) {
             let slot = i as u8;
             if c.present {
-                if first.is_none() {
-                    first = Some((c.x, c.y));
-                }
                 let state = if self.slots[i] {
                     TouchState::Move
                 } else {
@@ -1182,28 +1187,15 @@ impl Rmi4PumpState {
             }
         }
         // `None` holds the previous button state (see above).
+        // The button state still reaches the evdev node via
+        // `dispatch_frame` below; the global ring carries no
+        // relative-pointer feed for RMI4 absolute sensors (Linux
+        // parity, issue #2771 — see the module docs).
         let btn = btn_left.unwrap_or(self.last_button);
         if let Some(node) = node {
             self.evdev.dispatch_frame(node, &updates, btn, false);
         }
-        // Relative-pointer feed off the first contact, mirroring
-        // the PTP pump's first-contact semantics.
-        let (dx, dy) = match (first, self.last_pointer) {
-            (Some((x, y)), Some((px, py))) => (x - px, y - py),
-            (Some(_), None) => (0, 0),
-            (None, _) => (0, 0),
-        };
-        self.last_pointer = first;
-        let button_changed = btn != self.last_button;
         self.last_button = btn;
-        if dx != 0 || dy != 0 || button_changed {
-            let buttons = if btn {
-                PointerButtons::LEFT
-            } else {
-                PointerButtons::EMPTY
-            };
-            let _ = push_global(InputEvent::Pointer(PointerEvent { dx, dy, buttons }));
-        }
         pushed
     }
 }

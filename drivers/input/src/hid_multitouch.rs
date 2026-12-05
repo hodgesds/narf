@@ -105,8 +105,10 @@
 //! output and no relative-motion output, so the transports keep
 //! their own pumps for those sinks: the evdev ABS_MT frames
 //! (`i2c_hid_touch::pump_ptp_report_to_evdev` and the touchscreen
-//! evdev frame) and the first-contact relative-pointer feed that
-//! drives the cursor. The touchscreen pump's global-ring half is
+//! evdev frame) and the PTP first-contact relative-pointer feed
+//! that drives the cursor. (RMI absolute sensors carry no such
+//! feed — Linux emits none for them, issue #2771 — so the RMI
+//! pumps emit only absolute contacts plus the evdev button state.) The touchscreen pump's global-ring half is
 //! the one parallel path this driver retires — its `TouchEvent`
 //! stream now comes from [`MtDevice::pump_screen`].
 
