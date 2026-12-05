@@ -4268,18 +4268,46 @@ fn copy_user_path_raw(ptr: u64, len: usize) -> Option<alloc::string::String> {
 /// 16 MiB per-call cap.
 const MAX_USER_COPY: usize = 16 * 1024 * 1024;
 
-/// First address above the user half of a 48-bit canonical VA space.
+/// First address above the user half of the canonical VA space.
 ///
-/// Both supported architectures split at bit 47: a user-half VA has
-/// bits 47..=63 all zero, so `addr < USER_VA_LIMIT` is simultaneously
-/// the canonicality test and the user/kernel-half test. The highest
-/// legal user byte is `USER_VA_LIMIT - 1` (0x0000_7FFF_FFFF_FFFF).
+/// x86_64 splits at bit 47 (a user-half VA has bits 47..=63 all zero);
+/// aarch64 splits at bit 48 (48-bit VA, bits 48..=63 all zero). So
+/// `addr < USER_VA_LIMIT` is simultaneously the canonicality test and
+/// the user/kernel-half test on each architecture. The highest legal
+/// user byte is `USER_VA_LIMIT - 1`.
 ///
 /// Linux analogue: `TASK_SIZE_MAX`, against which `__access_ok()`
 /// (`include/asm-generic/access_ok.h`) tests `addr <= limit - size`.
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) const USER_VA_LIMIT: u64 = 1 << 47;
+/// aarch64: `arch/arm64/include/asm/processor.h` sets `TASK_SIZE_MAX`
+/// to `1 << VA_BITS`, 48-bit here.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const USER_VA_LIMIT: u64 = 1 << 48;
+
+/// Highest `ptr + len` Linux `__access_ok` admits (`TASK_SIZE_MAX`):
+/// x86_64's `USER_PTR_MAX = TASK_SIZE_MAX = (1 << 47) - PAGE_SIZE`
+/// (`arch/x86/include/asm/uaccess_64.h`, `arch/x86/kernel/cpu/common.c`,
+/// `arch/x86/include/asm/page_64.h::task_size_max`, 4-level paging);
+/// aarch64's `TASK_SIZE_MAX = 1 << VA_BITS = 1 << 48`
+/// (`arch/arm64/include/asm/processor.h`,
+/// `arch/arm64/include/asm/memory.h`). `__access_ok` admits
+/// `addr + size <= limit` with no wrap (`include/asm-generic/access_ok.h`,
+/// `arch/x86/include/asm/uaccess_64.h`), so null passes and faults at
+/// the copy instead.
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const ACCESS_OK_LIMIT: u64 = (1 << 47) - 4096;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ACCESS_OK_LIMIT: u64 = 1 << 48;
 
 /// True when `a` is a canonical *user-half* address.
+///
+/// Only compiled with the `kernel-test` feature: the sole remaining
+/// caller is the `kernel-test`-only bridge in
+/// `validate_fanotify_copy_range`. The production range checks use
+/// the end-based `ACCESS_OK_LIMIT` test instead, so an unconditional
+/// definition is dead code in production builds.
+#[cfg(feature = "kernel-test")]
 #[inline]
 fn in_user_half(a: u64) -> bool {
     a < USER_VA_LIMIT
@@ -4293,9 +4321,10 @@ fn in_user_half(a: u64) -> bool {
 ///   0x7FFF_8000_0000_0000 (bit 63 clear, middle bits set)
 /// slipped through and the copy took a kernel #GP.
 ///
-/// The production predicate is [`in_user_half`], which is strictly
-/// stronger; this laxer form exists only to keep the `kernel-test`
-/// opt-in from ever admitting a hole-spanning range.
+/// The production check is the end-based `ACCESS_OK_LIMIT` test,
+/// which is strictly stronger; this laxer form exists only to keep
+/// the `kernel-test` opt-in from ever admitting a hole-spanning
+/// range.
 #[cfg(feature = "kernel-test")]
 #[inline]
 fn canonical(a: u64) -> bool {
@@ -4399,24 +4428,32 @@ pub(crate) mod kernel_buf_scope {
     }
 }
 
-/// Validate that `[ptr, ptr + len)` is a plausible *user-space* range.
+/// Validate that `[ptr, ptr + len)` is a plausible *user-space* range,
+/// in Linux `__access_ok`'s exact shape: `ptr + len` must not wrap and
+/// must stay at or below `ACCESS_OK_LIMIT` (`TASK_SIZE_MAX`).
 ///
 /// Rejects:
-/// - `ptr == 0` (null) → EFAULT
 /// - `len > MAX_USER_COPY` → EINVAL
 /// - Integer overflow of `ptr + len` → EFAULT
-/// - A FIRST or LAST byte address outside the user half — either
-///   non-canonical (bits 47–63 partial) or canonical-but-kernel
-///   (≥ 0xFFFF_8000_0000_0000) → EFAULT.
+/// - An end address above `ACCESS_OK_LIMIT` — past the user half into
+///   the canonical hole or the kernel half, or past the last admissible
+///   user byte — → EFAULT.
 ///
-/// Checking the last byte matters twice over. A canonical user-half
-/// base whose `len` pushes the range across 0x0000_8000_0000_0000
-/// would walk the kernel copy into the canonical hole — a mid-`rep
-/// movsb` **#GP**, not #PF, because non-canonical linear addresses are
-/// the one data-access fault x86_64 reports as #GP (stress-ng --vma's
+/// Null passes, exactly as in Linux: `__access_ok(NULL, size)` is true
+/// for any `size <= TASK_SIZE_MAX`, and the fault-guarded copy then
+/// reports `EFAULT` for a nonzero length (or succeeds for length 0).
+/// The old explicit null rejection is gone on purpose: every caller
+/// funnels into a fault-guarded copy, so a null range is never
+/// dereferenced directly.
+///
+/// Checking the end matters twice over. A canonical user-half base
+/// whose `len` pushes the range across the user-half ceiling would
+/// walk the kernel copy into the canonical hole — a mid-`rep movsb`
+/// **#GP**, not #PF, because non-canonical linear addresses are the
+/// one data-access fault x86_64 reports as #GP (stress-ng --vma's
 /// randomized write() buffers hit exactly this). And a base one byte
-/// below `USER_VA_LIMIT` with a large `len` would otherwise put all
-/// but the first byte of the transfer in the kernel half.
+/// below the limit with a large `len` would otherwise put all but the
+/// first byte of the transfer in the kernel half.
 ///
 /// # Why the kernel half must be rejected here
 ///
@@ -4442,29 +4479,29 @@ pub(crate) fn validate_user_range(ptr: u64, len: usize) -> Result<(), u64> {
     if len > MAX_USER_COPY {
         return Err(EINVAL as u64);
     }
-    if ptr == 0 {
+    // Reject integer overflow of the range end. Null passes here, as in
+    // Linux — the fault-guarded copy reports EFAULT for a nonzero null
+    // range and succeeds for a zero-length one.
+    let Some(end) = ptr.checked_add(len as u64) else {
         return Err(EFAULT as u64);
-    }
-    // Reject integer overflow of the range end.
-    if ptr.checked_add(len as u64).is_none() {
-        return Err(EFAULT as u64);
-    }
+    };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        // `ptr + len` can't overflow — checked above — so
-        // `ptr + len - 1` can't either for len > 0.
-        let last = if len > 0 { ptr + (len as u64 - 1) } else { ptr };
-        if !in_user_half(ptr) || !in_user_half(last) {
+        if end > ACCESS_OK_LIMIT {
             // The kernel-test opt-in is the only way past this, and it
             // still demands a canonical range in ONE half so a test
             // buffer can never be handed a hole-spanning transfer.
+            // `last` is the range's final byte for that check.
             #[cfg(feature = "kernel-test")]
-            if kernel_buf_scope::active()
-                && canonical(ptr)
-                && canonical(last)
-                && (ptr >> 63) == (last >> 63)
             {
-                return Ok(());
+                let last = if len > 0 { end - 1 } else { ptr };
+                if kernel_buf_scope::active()
+                    && canonical(ptr)
+                    && canonical(last)
+                    && (ptr >> 63) == (last >> 63)
+                {
+                    return Ok(());
+                }
             }
             return Err(EFAULT as u64);
         }
@@ -11580,8 +11617,9 @@ pub(crate) fn get_futex_key_flags(
         return Err(EINVAL);
     }
     // `access_ok(uaddr, size)`. A null address is not special-cased here;
-    // it simply fails range validation, which is exactly how Linux rejects
-    // it and why no separate `uaddr == 0` arm should ever be written again.
+    // it passes range validation, as in Linux, and the futex access
+    // below faults on it — which is exactly how Linux rejects it and
+    // why no separate `uaddr == 0` arm should ever be written again.
     if validate_user_range(uaddr, span as usize).is_err() {
         return Err(EFAULT);
     }
