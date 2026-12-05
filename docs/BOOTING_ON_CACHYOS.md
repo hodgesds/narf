@@ -41,7 +41,7 @@ Two things to know before you start:
 | Install the native Arch package on a UEFI GRUB system | Implemented through a package-owned Limine EFI payload |
 | Boot the installed CachyOS root to a console login | Experimental: `narf.disks=root-ro` / `root-rw` (see below); run `cachyos-gate` first |
 | Boot an encrypted CachyOS root | Implemented in QEMU (`cachyos-root-smoke --luks`); hardware validation pending; not through the native package entry |
-| Plasma desktop on the native AMDGPU path | See the native desktop checkpoint in [MESA_AMD.md](MESA_AMD.md); broader desktop qualification remains open |
+| Plasma desktop on the native AMDGPU path | Native desktop checkpoint reached 2026-12-04; broader desktop qualification remains open |
 | CachyOS Limine, systemd-boot, or rEFInd | Implemented through native registration, BLS, or EFI discovery |
 | Signed native package with Secure Boot enabled | Implemented; enforcement is OVMF-gated, physical firmware validation pending |
 | Loadable kernel modules (`.ko`) in a release build | Not yet — no release has been published. Build modules with `cargo narf build build-module` |
@@ -796,8 +796,8 @@ startup with TOC/DMCUB. For a first trial, use
 confirm the console login before the desktop. A software renderer
 (llvmpipe, softpipe or lavapipe) fails the desktop test: the
 compositor must be using AMD/radeonsi with GPU jobs completing. See
-[the GPU contract](../drivers/gpu/specification/spec.md#phoenix--hawkpoint-graphics-firmware)
-and the native desktop checkpoint in [MESA_AMD.md](MESA_AMD.md).
+[the GPU contract](../drivers/gpu/specification/spec.md#phoenix--hawkpoint-graphics-firmware).
+The native desktop checkpoint (2026-12-04) requires the same.
 
 To check graphics bring-up alone first, build a console-only image
 with the opt-in embedded and no desktop:
@@ -1046,6 +1046,5 @@ failure is device-specific, identify the vendor/device ID and firmware
 revision rather than only the product name.
 
 For the authoritative implementation status, see [STATUS.md](../STATUS.md),
-the [desktop compatibility track](DESKTOP_LINUX_PLAN.md), the
-[release-packaging guide](../packaging/README.md), and
+the [release-packaging guide](../packaging/README.md), and
 [NATIVE_UEFI.md](NATIVE_UEFI.md).
