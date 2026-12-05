@@ -987,8 +987,7 @@ interfaces and limits.
   Linux syscall and device ABI cases; `oci_smoke` exercises the container
   path. A dynamically linked Alpine BusyBox has also run from an ext2 rootfs
   under `chroot`; that rootfs is generated locally and is not an automatic CI
-  case. See [docs/PERSONAS.md](docs/PERSONAS.md) and
-  [docs/DESKTOP_LINUX_PLAN.md](docs/DESKTOP_LINUX_PLAN.md).
+  case. See [docs/PERSONAS.md](docs/PERSONAS.md).
 - **Storage and network on QEMU:** NVMe, virtio block and network, and
   several emulated PCI NIC paths are in-tree. The block registry, VFS,
   ext2/Btrfs implementations, TCP/UDP stack, and Linux-facing file and
@@ -3825,8 +3824,7 @@ the entries below are a dated log.
   on `card<N>/` and `card<N>/device/`.
 - Hardware evidence: RX 6750 XT VFIO firmware/queue startup, HDMI to the
   CachyOS login screen, damage copies and JPEG ring proof. Bare-metal boot,
-  Mesa rendering/video and reset/power acceptance remain pending; see
-  `docs/amdgpu_bringup.md`.
+  Mesa rendering/video and reset/power acceptance remain pending.
 - Open: multi-display presentation on secondary
   CRTCs (opt-in until then); GDDR6 short-training resume (training boots
   cannot recover); physical VCN idle/resume and GFXOFF validation;
@@ -4174,7 +4172,7 @@ Mesa 26.2.4 radeonsi + RADV (ACO-only, llvmpipe fallback kept) now builds
 reproducibly for NARF's musl userspace and stages into a rootfs; the
 `mesa-amd-smoke` passes inside NARF under QEMU with no AMD GPU (clean
 decline, software fallback renders) and the same binaries render on a Linux
-amdgpu host ([Mesa AMD](docs/MESA_AMD.md)). libdrm_amdgpu's `GET_CLIENT` on
+amdgpu host. libdrm_amdgpu's `GET_CLIENT` on
 primary nodes is the first NARF gap Mesa hits.
 The firmware path now follows Linux on the GOP-booted (SOS not alive) cold
 path: KM-type PSP rings on every PSP generation, LOAD_TOC → SMC → SETUP_TMR
@@ -4215,8 +4213,7 @@ power gating (DPG) and any hardware boot remain open. See the
    supplicant interoperability remain open. See
    [the implemented driver contract](drivers/wireless/specification/spec.md#31-implemented-iwlwifi-mld-station-profile).
 2. **Compatibility and desktop:** extend tested Linux ABI and graphical
-   application coverage on QEMU. Use runnable cases in
-   [docs/DESKTOP_LINUX_PLAN.md](docs/DESKTOP_LINUX_PLAN.md) and the feature
+   application coverage on QEMU. Use the feature
    boundaries in [docs/PERSONAS.md](docs/PERSONAS.md), rather than treating
    the Stage 4 shell result as full Linux compatibility.
 3. **Isolation validation:** run PCID and real-device cross-domain tests on

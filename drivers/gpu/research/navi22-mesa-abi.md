@@ -268,8 +268,7 @@ path; Mesa 26.2.4 computes the VCN 3.0 caps itself in `ac_fill_video_info`
 once VCN rings are advertised. Both are M10. VIDEO_CAPS now answers the
 Sienna Cichlid tables with `harvest_config` applied; the VCN/JPEG rings are
 client-submittable through `amdgpu_vcn_navi22_cs` behind
-`amdgpu.navi22_accel` (see `docs/MESA_AMD.md` for the VA-API/Vulkan video
-userspace).
+`amdgpu.navi22_accel`.
 
 ## 10. Memory and submission ioctls
 

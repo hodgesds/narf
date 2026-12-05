@@ -90,9 +90,7 @@ combinations independently.
 The important boundary is deliberate: Linux programs see the ABI they
 expect, while NARF retains isolated kernel domains and an async-first
 implementation underneath. See
-[`docs/PERSONAS.md`](docs/PERSONAS.md) for feature composition and
-[`docs/DESKTOP_LINUX_PLAN.md`](docs/DESKTOP_LINUX_PLAN.md) for the
-end-to-end compatibility track.
+[`docs/PERSONAS.md`](docs/PERSONAS.md) for feature composition.
 
 ---
 
