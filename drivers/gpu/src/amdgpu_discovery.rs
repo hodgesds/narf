@@ -4,8 +4,14 @@
 // Copyright 2018-2024 Advanced Micro Devices, Inc. All rights reserved.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/include/discovery.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/discovery.h
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/include/soc15_hw_ip.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/soc15_hw_ip.h
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

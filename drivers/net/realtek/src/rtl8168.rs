@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/realtek/r8169_phy_config.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6/drivers/net/ethernet/realtek/r8169_phy_config.c
+//   Original authors: ShuChen, Francois Romieu
+// - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6/drivers/net/ethernet/realtek/r8169_main.c
+//   Original authors: ShuChen, Francois Romieu
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! RTL8168 / RTL8111-family PHY init tables for the r8169 driver.
 //!

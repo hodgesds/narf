@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/drm_edid.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/drm_edid.c
+//   Original authors: Luc Verhaegen (quirks list), Intel Corporation, Red Hat, Inc, Dennis Munsie
+// - drivers/gpu/drm/i915/display/intel_display.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_display.c
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/i915/display/intel_hdmi.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_hdmi.c
+//   Original authors: Dave Airlie, Intel Corporation
+// - drivers/gpu/drm/i915/display/intel_ddi.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_ddi.c
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/i915/display/intel_dp.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_dp.c
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/display/drm_dp_helper.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/display/drm_dp_helper.c
+//   Original authors: Keith Packard
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Native fixtures for the display-14+ deep colour and YCbCr 4:4:4 helpers
 //! (`narf.intel.hdmi14_ext`). Every value is derived from Linux 7.4

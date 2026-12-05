@@ -2,6 +2,8 @@
 // Copyright (C) 2020 Marvell International Ltd.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/aquantia/atlantic/hw_atl2/hw_atl2_llh_internal.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/hw_atl2/hw_atl2_llh_internal.h
+//   Original authors: Marvell International Ltd
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Atlantic 2 (`hw_atl2`, AQC113/113C/113CA/113CS/114CS/115C/116C) register

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/display/drm_dp_tunnel.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/display/drm_dp_tunnel.c
+//   Original authors: Intel Corporation
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Native fixtures for the DP tunnel BW allocation against a scripted USB4
 //! DP IN adapter whose connection manager grants or refuses requests. Every

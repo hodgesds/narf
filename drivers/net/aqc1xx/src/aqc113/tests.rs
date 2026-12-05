@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/aquantia/atlantic/aq_nic.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_nic.c
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! aqc113 driver smokes — co-located per project convention.
 //!

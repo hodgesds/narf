@@ -2,6 +2,8 @@
 // Copyright 2013 Intel Corporation
 // Linux sources for portions of this file:
 // - include/drm/intel/pciids.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/drm/intel/pciids.h
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

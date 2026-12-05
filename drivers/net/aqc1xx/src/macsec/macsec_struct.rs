@@ -3,6 +3,8 @@
 // Copyright (C) 2020 Marvell International Ltd.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/aquantia/atlantic/macsec/macsec_struct.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/macsec/macsec_struct.h
+//   Original authors: Marvell International Ltd
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! The MSS table records and counters — a mechanical port of Linux

@@ -9,7 +9,11 @@
 // Copyright (C) 2007-2016 Broadcom Corporation.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/broadcom/tg3.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/broadcom/tg3.c
+//   Original authors: David S. Miller, Jeff Garzik, Sun Microsystems Inc, Broadcom Corporation, Broadcom Limited, Broadcom Ltd
 // - drivers/net/ethernet/broadcom/tg3.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/broadcom/tg3.h
+//   Original authors: David S. Miller, Jeff Garzik, Sun Microsystems Inc, Broadcom Corporation, Broadcom Limited
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Broadcom Tigon3 (`tg3`) Gigabit Ethernet driver — BCM57xx family.

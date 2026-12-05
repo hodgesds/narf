@@ -2,8 +2,14 @@
 // Copyright(c) 2013 - 2021 Intel Corporation.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/intel/i40e/i40e_type.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_type.h
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_main.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_main.c
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_common.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_common.c
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! i40e TX/RX rings — descriptor formats, queue contexts, and the

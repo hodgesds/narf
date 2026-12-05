@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/ixgbe/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/intel/ixgbe/ixgbe_type.h (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/intel/ixgbe/ixgbe_type.h
+//   Original authors: Intel Corporation
+// - drivers/net/ethernet/intel/ixgbe/ixgbe_main.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/intel/ixgbe/ixgbe_main.c
+//   Original authors: Intel Corporation
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! ixgbe Wake-on-LAN — WUFC / WUC / WUS / IPAV (+ IP4AT/IP6AT).
 //!

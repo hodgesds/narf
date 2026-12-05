@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/realtek/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/realtek/r8169_main.c
+//   Original authors: ShuChen, Francois Romieu
+// - drivers/net/phy/realtek.c (GPL-2.0+)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.12/drivers/net/phy/realtek.c
+//   Original authors: Freescale Semiconductor, Inc
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! RTL8127 PHY access — OCP register window, firmware interpreter,
 //! and the PHY-config table walker.

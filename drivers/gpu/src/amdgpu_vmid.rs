@@ -4,8 +4,14 @@
 // Copyright 2021 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/amdgpu_ids.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/amdgpu_ids.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/gmc_v9_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/gmc_v9_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 
