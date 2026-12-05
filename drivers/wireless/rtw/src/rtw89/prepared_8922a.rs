@@ -162,14 +162,16 @@
 //!   diff / ref / SAR-diff, PHY_0).
 //! - The 8922A set_channel owner ([`Prepared8922a::set_channel`],
 //!   `channel_be`): the `rtw8922a_set_channel_mac` program
-//!   (RFMOD / TX-sub-band / TXRATE_CHK / SIFS) and the
-//!   `rtw8922a_set_channel_bb` program (minus the gain sub-legs),
-//!   followed by the register-level TX-power program
+//!   (RFMOD / TX-sub-band / TXRATE_CHK / SIFS), the
+//!   `rtw8922a_set_channel_bb` program (with the gain sub-legs
+//!   once [`Self::record_gain`] has stored the decoded tables +
+//!   calibration; the plain program until then), and the
+//!   `rtw8922a_set_channel_rf` program (sync, over the BAR2 HWSI
+//!   port), followed by the register-level TX-power program
 //!   ([`Self::set_txpwr`], its first live caller), with the
 //!   programmed channel retained and the band change reported
-//!   for the async channel-RFK follow-up. The RF channel program
-//!   (async, needs a native BE `Interface`), the help bracket,
-//!   the BTC switch-band notify and the async RFK steps are NOT
+//!   for the async channel-RFK follow-up. The help bracket, the
+//!   BTC switch-band notify and the async RFK steps are NOT
 //!   programmed here (see `channel_be`).
 //! - The mac_pre_init owner (`mac_pre_init_8922a`): the MAC
 //!   reset (`reset_pwr_state`) + full `pwr_on_func` tail run in
@@ -205,6 +207,7 @@ use super::dma_8922a;
 use super::dma_be::{self, Regs};
 use super::efuse_be::BeFactory;
 use super::eht::{EhtOperation, EhtStation, EHT_8922A};
+use super::factory_be::Calibration;
 use super::fwcmd_8922a::{self, FramedH2c, H2cCmd, Released};
 use super::h2c::H2cSeqAllocator;
 use super::irq_be::BindingBe;
@@ -217,6 +220,7 @@ use super::operating_channel_c::{Band as ChanBand, Profile};
 use super::power;
 use super::ra_mask::{self, StationCaps};
 use super::radio_assets::Element;
+use super::radio_gain_be::Gain;
 use super::rx_packet::Ack;
 use super::station_8922a::{self, LinkRequest, MldStation, Request, Station};
 use super::tx_8922a::{self, H2cPrepared, PrepareArgs, Prepared, Retained, TXWD_INFO_SIZE};
@@ -639,6 +643,15 @@ impl super::fwdl_be::Regs for MmioRegs<'_> {
 pub(crate) struct Prepared8922a {
     factory: BeFactory,
     chip_version: u8,
+    /// Decoded BE gain tables + efuse calibration, recorded at
+    /// bring-up via [`Self::record_gain`] (Linux `rtwdev->bb_gain.be`
+    /// + `rtwdev->efuse_gain`). `None` until recorded: the probe-time
+    ///   owner is built from the raw `BeFactory` alone — the decoded
+    ///   `Tables` and checked `Snapshot` live in the bootstrap runtime,
+    ///   not at probe — so `set_channel` programs the plain BB leg
+    ///   until they are handed over.
+    gain: Option<Gain>,
+    calibration: Option<Calibration>,
     pool: station_8922a::MacIdPool,
     stations: Vec<Station>,
     /// Admitted MLD stations, keyed by base MACID
@@ -738,6 +751,8 @@ impl Prepared8922a {
         Ok(Self {
             factory,
             chip_version,
+            gain: None,
+            calibration: None,
             pool: station_8922a::MacIdPool::new(),
             stations: Vec::new(),
             mlds: Vec::new(),
@@ -787,6 +802,23 @@ impl Prepared8922a {
     /// for every generation — `core.c:7134`).
     pub(super) fn chip_version(&self) -> u8 {
         self.chip_version
+    }
+
+    /// Record the decoded BE gain tables + efuse calibration for
+    /// `set_channel` (Linux `rtw89_phy_config_bb_gain_be`,
+    /// phy_be.c:398, + `rtw8922a_efuse_parsing_gain_offset`).
+    /// Decoded once at bring-up from the radio tables + the checked
+    /// efuse snapshot; reused per channel set, never decoded per
+    /// call. Until recorded, `set_channel` programs the plain BB
+    /// leg; once recorded it programs BB-with-gain. No production
+    /// caller records them yet: the live 8922A owner is the
+    /// bootstrap's adopted `Prepared` (whose `CheckedPrepared`
+    /// wrapper exposes no station API) and the tables are decoded
+    /// after adoption — the station-path lane that opens
+    /// `set_channel` records them there.
+    pub(super) fn record_gain(&mut self, gain: Gain, calibration: Calibration) {
+        self.gain = Some(gain);
+        self.calibration = Some(calibration);
     }
 
     /// EHT operation profile for this chip (`eht::EHT_8922A`):
@@ -1183,32 +1215,29 @@ impl Prepared8922a {
     /// core.c `__rtw89_set_channel` for the parts this owner
     /// programs (see `channel_be`): the
     /// `rtw8922a_set_channel_mac` program for `profile`, then
-    /// the `rtw8922a_set_channel_bb` program (minus the gain
-    /// sub-legs, which need a BE gain owner that does not exist
-    /// yet), then `rtw8922a_set_txpwr` for the admitted station
-    /// `macid` (the first live caller of [`Self::set_txpwr`]),
-    /// then the retained channel record. `center` for the power
-    /// program is `profile.center()` (the `rtw89_chan.channel`;
-    /// 20 MHz: the primary, wider: the channel plan's center).
+    /// the `rtw8922a_set_channel_bb` program (with the gain
+    /// sub-legs when [`Self::record_gain`] has stored the decoded
+    /// tables + calibration; the plain program until then), then
+    /// the `rtw8922a_set_channel_rf` program (sync, over the BAR2
+    /// HWSI port with a 100 us spin after each CFGCH write), then
+    /// `rtw8922a_set_txpwr` for the admitted station `macid`
+    /// (the first live caller of [`Self::set_txpwr`]), then the
+    /// retained channel record. `center` for the power program is
+    /// `profile.center()` (the `rtw89_chan.channel`; 20 MHz: the
+    /// primary, wider: the channel plan's center).
     ///
     /// The requested channel must match the admitted station's
     /// geometry (band, primary, width) exactly: a channel-set
     /// for a station admitted on another channel is refused
     /// with nothing written, as is a width no station can hold
-    /// (320 MHz). A `set_txpwr` refusal after the MAC+BB program
-    /// leaves the MAC+BB registers on the new channel with the
-    /// old power program and records no channel, so a retry
-    /// re-programs the MAC+BB idempotently before retrying power.
-    /// The RF channel program (`rtw8922a_set_channel_rf`) is an
-    /// async `rfk::Interface` owner
-    /// (`channel_be::program_set_channel_rf`) and cannot run in
-    /// this sync owner: it needs 100 us sleeps and an RF
-    /// transport, and no native BE `Interface` exists on the
-    /// 8922A path yet. The BB/RF channel programs, the help
-    /// bracket, the BTC switch-band notify and the async RFK steps
-    /// are NOT run here: the outcome reports the band change
-    /// (`!entity_active || band_changed`, core.c:599) for the
-    /// follow-up that owns them.
+    /// (320 MHz). A `set_txpwr` refusal after the MAC+BB+RF
+    /// program leaves the MAC+BB+RF registers on the new channel
+    /// with the old power program and records no channel, so a
+    /// retry re-programs them idempotently before retrying power.
+    /// The help bracket, the BTC switch-band notify and the async
+    /// RFK steps are NOT run here: the outcome reports the band
+    /// change (`!entity_active || band_changed`, core.c:599) for
+    /// the follow-up that owns them.
     pub(super) fn set_channel(
         &mut self,
         macid: u8,
@@ -1231,7 +1260,26 @@ impl Prepared8922a {
             return Err(Error::Channel(super::rfk::Error::Policy));
         }
         channel_be::program_set_channel_mac(regs, profile).map_err(Error::Channel)?;
-        channel_be::program_set_channel_bb(regs, profile).map_err(Error::Channel)?;
+        match (&self.gain, &self.calibration) {
+            (Some(gain), Some(calibration)) => {
+                channel_be::program_set_channel_bb_with_gain(regs, profile, gain, calibration)
+            }
+            _ => channel_be::program_set_channel_bb(regs, profile),
+        }
+        .map_err(Error::Channel)?;
+        // SAFETY: same exclusive BAR2 ownership the MAC+BB legs above
+        // run under (the caller's owner lock); the RF leg's HWSI
+        // transactions are bounded spins (100 us per CFGCH write,
+        // 3800 us per HWSI wait) in this sync context.
+        unsafe {
+            channel_be::program_set_channel_rf_sync(
+                regs,
+                profile,
+                self.chip_version,
+                &mut channel_be::spin_delay_us,
+            )
+        }
+        .map_err(Error::Channel)?;
         self.set_txpwr(macid, elements, country, profile.center(), regs)?;
         let band_changed = self.channel.map(|c| c.band()) != Some(profile.band());
         self.channel = Some(profile);
