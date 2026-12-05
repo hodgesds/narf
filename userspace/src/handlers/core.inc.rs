@@ -604,7 +604,10 @@ pub fn __test_reset_task_id_lookup() {
     TASK_LOOKUP.store(0, Ordering::Release);
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+// Only caller is the resctrl kernel test, and `mod resctrl` is
+// `#[cfg(target_arch = "x86_64")]`; without the arch gate this helper
+// is dead code on aarch64 `kernel-test` builds.
+#[cfg(all(any(test, feature = "kernel-test"), target_arch = "x86_64"))]
 pub(crate) fn with_test_task_id<R>(lookup: fn() -> u64, f: impl FnOnce() -> R) -> R {
     let previous = TASK_LOOKUP.swap(lookup as usize, Ordering::AcqRel);
     let result = f();
@@ -18813,21 +18816,41 @@ pub(crate) fn may_delete_in(
     Ok(())
 }
 
-/// The owner of the name `leaf` inside `dir`, for [`may_delete_in`].
+/// The owner of the name `leaf` inside `dir`, for [`may_delete_in`],
+/// plus the victim's `FS_*_FL` flag word.
 ///
 /// A name that resolves to nothing yields `None`; the caller then reports
 /// the ENOENT it would have reported anyway rather than inventing a
 /// permission answer about a victim that does not exist.
-pub(crate) fn entry_owner(dir: &dyn narf_filesystem::DirOps, leaf: &str) -> Option<(u32, u32)> {
+///
+/// The flags ride along so `unlink` can enforce the privileged-victim
+/// refusal from this same leaf lookup (#2901 D4) instead of a second
+/// full VFS walk (`path_inode_flags`). A directory-only victim has no
+/// flag word to read (`DirOps` carries none) and reports 0 — the same
+/// answer the walk probe gave there, since the full-path resolve fails
+/// for dir-only entries. Note the flags are the LINK's own: the old
+/// probe followed the final symlink and read the target's flags, so a
+/// symlink naming an immutable file was refused; Linux's `may_delete`
+/// checks the victim dentry's inode, so the link's flags are the
+/// correct ones.
+pub(crate) fn entry_owner(
+    dir: &dyn narf_filesystem::DirOps,
+    leaf: &str,
+) -> Option<(u32, u32, u32)> {
     if let Some(file) = dir.lookup(leaf) {
-        return Some(file.owners());
+        let (uid, gid) = file.owners();
+        return Some((uid, gid, file.inode_flags()));
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
-        return Some(sub.dir_owners());
+        let (uid, gid) = sub.dir_owners();
+        return Some((uid, gid, 0));
     }
     poll_blocking(dir.lookup_async(leaf))
         .and_then(|r| r.ok())
-        .map(|file| file.owners())
+        .map(|file| {
+            let (uid, gid) = file.owners();
+            (uid, gid, file.inode_flags())
+        })
 }
 
 /// [`may_create_in`] for a path whose parent has not been resolved yet.

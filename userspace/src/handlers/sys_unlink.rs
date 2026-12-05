@@ -87,18 +87,23 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
-    // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable or
-    // append-only file cannot be removed, which is what makes `chattr +i`
-    // survive an `rm -f` by root.
-    if path_inode_flags(path) & narf_filesystem::FS_PRIVILEGED_FL != 0 {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
     let task = current_task_id();
     let mut refused = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
-        if let Some((victim_uid, victim_gid)) = entry_owner(&*parent, leaf) {
+        if let Some((victim_uid, victim_gid, victim_flags)) = entry_owner(&*parent, leaf) {
+            // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
+            // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable
+            // or append-only file cannot be removed, which is what makes
+            // `chattr +i` survive an `rm -f` by root. The flags are read
+            // from this parent walk's leaf lookup instead of a second
+            // full VFS walk (`path_inode_flags`, #2901 D4): every unlink
+            // used to pay two walks plus the unlink itself. A victim
+            // that does not resolve has no flags to enforce, exactly as
+            // the old probe's `unwrap_or(0)` answered.
+            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
+                refused = Some(-EPERM);
+                return (false, None);
+            }
             if let Err(errno) = may_delete_in(&*parent, victim_uid, victim_gid, task) {
                 refused = Some(errno);
                 return (false, None);

@@ -278,10 +278,12 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // combine its inode with the proc link's mount ID/root attribute.
         // Some((None, false)) deliberately retains an unknown target identity.
         let (mnt, is_mount_root) = executable_mount.unwrap_or_else(|| {
-            (
-                current_mount_id_at(&path_owned),
-                current_path_is_mount_root(&path_owned),
-            )
+            // One covering-mount lookup returns both facts (#2901 D4b).
+            // The old form paid two scans, one of which rebuilt the
+            // whole mount list as a fresh Vec<String> on every statx.
+            current_mount_identity_at(&path_owned)
+                .map(|(id, root)| (Some(id), root))
+                .unwrap_or((None, false))
         });
         (st, mnt, is_mount_root, path_owned)
     };
