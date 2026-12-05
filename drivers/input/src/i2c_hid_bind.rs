@@ -1814,7 +1814,7 @@ pub(crate) async fn pump_rmi_attn(
         if let Some(f01) = find_function(&probe.table, F01_DEVICE_CONTROL) {
             let mut status = [0u8; 1];
             if session
-                .read_block(f01.data_base as u16, &mut status)
+                .read_block(f01.data_addr(), &mut status)
                 .await
                 .is_ok()
             {
@@ -1826,7 +1826,7 @@ pub(crate) async fn pump_rmi_attn(
                         .await;
                     state.release_all(Some(node), probe.sensor_bounds());
                     let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-                    let _ = session.write_block(f01.control_base as u16, &[ctrl]).await;
+                    let _ = session.write_block(f01.control_addr(), &[ctrl]).await;
                     return;
                 }
             }
@@ -1867,7 +1867,7 @@ pub(crate) async fn pump_rmi_attn(
                 // error and returns `IRQ_RETVAL(error)`.
                 let nobj = probe.f12_max_objects();
                 let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-                match session.read_block(f12.data_base as u16, &mut buf).await {
+                match session.read_block(f12.data_addr(), &mut buf).await {
                     Ok(()) => decode_f12_data1(&buf, nobj).ok(),
                     Err(e) => {
                         let _ = writeln!(
@@ -1913,7 +1913,7 @@ pub(crate) async fn pump_rmi_attn(
                 TouchpadReport::parse(attn.data, max_fingers).ok()
             } else {
                 let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(max_fingers)];
-                match session.read_block(f11.data_base as u16, &mut buf).await {
+                match session.read_block(f11.data_addr(), &mut buf).await {
                     Ok(()) => TouchpadReport::parse(&buf, max_fingers).ok(),
                     Err(e) => {
                         let _ = writeln!(
@@ -1964,11 +1964,7 @@ async fn read_rmi_buttons(
     // (capped at 32 lines / 4 bytes).
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if session
-        .read_block(f30.data_base as u16, &mut buf)
-        .await
-        .is_err()
-    {
+    if session.read_block(f30.data_addr(), &mut buf).await.is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {

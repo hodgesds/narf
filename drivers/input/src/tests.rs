@@ -4576,8 +4576,12 @@ mod i2c_hid_touch_smokes {
                                           // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
-        // (3)-(6) Probe reads, in the session's order: three PDT
-        // entries, the terminator, the F$01 query, the F$30 query.
+        // (3)-(10) Probe reads, in the session's order: three PDT
+        // entries, the terminator, the F$01 bootloader check
+        // (status 0x00: not bootloader), the page-1 and page-2
+        // terminators (two consecutive empty pages stop the
+        // scan, issue #2777), the PDT properties byte (0x00),
+        // the F$01 query, the F$30 query.
         bus.stage_read(read_data_report(&pdt_entry(
             0x00, 0x01, 0x02, 0x03, 0x01, 0x12,
         )));
@@ -4588,11 +4592,15 @@ mod i2c_hid_touch_smokes {
             0x20, 0x21, 0x22, 0x23, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
         bus.stage_read(read_data_report(&[
             0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
-        // (7)-(14) F$12 sensor-maximum decode, in the session's
+        // (11)-(18) F$12 sensor-maximum decode, in the session's
         // order: Query 0 (descriptors present), the control
         // descriptor (register 8 present, size 15, subpackets
         // 0–4), the data descriptor (register 1 present, size
@@ -4608,11 +4616,11 @@ mod i2c_hid_touch_smokes {
         let mut ctrl8 = [0u8; 15];
         ctrl8[0..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x40]);
         bus.stage_read(read_data_report(&ctrl8));
-        // (15) F$01 device-status read at bring-up (issue
+        // (19) F$01 device-status read at bring-up (issue
         // #2774): 0x00 = configured, no reset — probe proceeds
         // with no recovery.
         bus.stage_read(read_data_report(&[0x00]));
-        // (16)-(17) Phase-2 fallback reads, consumed by the
+        // (20)-(21) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$12 Data 1
         // read): the F$30 data byte (0xFE: GPIO 0 low = clickpad
@@ -4625,7 +4633,7 @@ mod i2c_hid_touch_smokes {
         f12_data[3..5].copy_from_slice(&0x2000u16.to_le_bytes());
         f12_data[5] = 0x80;
         bus.stage_read(read_data_report(&f12_data));
-        // (18) Phase-3 F$01 status read: the reset ATTN's
+        // (22) Phase-3 F$01 status read: the reset ATTN's
         // device-status byte, 0x81 (UNCONFIGURED + "Reset
         // Occurred").
         bus.stage_read(read_data_report(&[0x81]));
@@ -4672,6 +4680,11 @@ mod i2c_hid_touch_smokes {
             if probe.f12.is_none() || probe.f30.is_none() {
                 return TestResult::Fail("probe missed F$12 or F$30");
             }
+            // No bootloader mode on this image; the PDT
+            // properties byte is 0x00 (issue #2777).
+            if probe.bootloader_mode || probe.pdt_properties != 0 {
+                return TestResult::Fail("probe must not report bootloader mode or properties");
+            }
             if probe.source_mask_for(0x12) != 0x01 || probe.source_mask_for(0x30) != 0x04 {
                 return TestResult::Fail("interrupt map wrong");
             }
@@ -4682,9 +4695,12 @@ mod i2c_hid_touch_smokes {
                 _ => return TestResult::Fail("probe must decode the F$12 sensor maxima"),
             }
             // The probe issued one read-addr output report per
-            // register read (4 PDT + F$01 query + F$30 query +
-            // 8 F$12 sensor-maximum reads + 1 F$01 status read
-            // at bring-up) plus one set-page output report.
+            // register read (4 PDT + 1 F$01 bootloader check +
+            // 2 empty-page terminators + 1 PDT properties + F$01
+            // query + F$30 query + 8 F$12 sensor-maximum reads
+            // + 1 F$01 status read at bring-up) plus one
+            // set-page output report per page switch (page 0 →
+            // 1 → 2 → 0).
             // Non-quirk output reports go to the output register
             // (issue #2792, Linux `rmi_write_report`,
             // `hid-rmi.c:165`): [wOutputRegister 0x0004][length
@@ -4693,11 +4709,11 @@ mod i2c_hid_touch_smokes {
             let is_out = |w: &alloc::vec::Vec<u8>, id: u8| {
                 w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == id
             };
-            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 15 {
-                return TestResult::Fail("probe must issue 15 read-addr output reports");
+            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 19 {
+                return TestResult::Fail("probe must issue 19 read-addr output reports");
             }
-            if writes.iter().filter(|w| is_out(w, 0x09)).count() != 1 {
-                return TestResult::Fail("probe must issue 1 set-page output report");
+            if writes.iter().filter(|w| is_out(w, 0x09)).count() != 4 {
+                return TestResult::Fail("probe must issue 4 set-page output reports");
             }
             let caps =
                 crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
@@ -5001,8 +5017,12 @@ mod i2c_hid_touch_smokes {
                                           // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
-        // (3)-(6) Probe reads: three PDT entries, the terminator,
-        // the F$01 query, the F$30 query.
+        // (3)-(10) Probe reads: three PDT entries, the
+        // terminator, the F$01 bootloader check (status 0x00:
+        // not bootloader), the page-1 and page-2 terminators
+        // (two consecutive empty pages stop the scan, issue
+        // #2777), the PDT properties byte (0x00), the F$01
+        // query, the F$30 query.
         bus.stage_read(read_data_report(&pdt_entry(
             0x50, 0x51, 0x52, 0x60, 0x01, 0x11,
         )));
@@ -5013,16 +5033,26 @@ mod i2c_hid_touch_smokes {
             0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
         bus.stage_read(read_data_report(&[
             0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
-        // (7)-(8) F$11 sensor-maximum decode: Query 1
+        // (11)-(12) F$11 sensor-maximum decode: Query 1
         // (nr_fingers = 4 → 5 fingers, has_abs), then Control
         // 6/8 (maxima 0x1000 x 0x2000).
         bus.stage_read(read_data_report(&[0x14]));
         bus.stage_read(read_data_report(&[0x00, 0x10, 0x00, 0x20]));
-        // (9)-(10) Phase-2 fallback reads, consumed by the
+        // (13) F$01 device-status read at bring-up (issue
+        // #2774): 0x00 = configured, no reset. This read was
+        // missing from the staging before — the status read
+        // consumed the phase-2 F$30 byte instead, so the
+        // phase-2 F$11 read-back starved.
+        bus.stage_read(read_data_report(&[0x00]));
+        // (14)-(15) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$11 data
         // read): the F$30 data byte (0xFF: no buttons), then
@@ -5063,6 +5093,11 @@ mod i2c_hid_touch_smokes {
             }
             if probe.f11.is_none() || probe.f12.is_some() {
                 return TestResult::Fail("probe must find F$11 only");
+            }
+            // No bootloader mode on this image; the PDT
+            // properties byte is 0x00 (issue #2777).
+            if probe.bootloader_mode || probe.pdt_properties != 0 {
+                return TestResult::Fail("probe must not report bootloader mode or properties");
             }
             match probe.f11_sensor {
                 Some(s) if s.max_x == 0x1000 && s.max_y == 0x2000 && s.max_fingers == 5 => {}
@@ -5228,6 +5263,369 @@ fn smoke_rmi4_pdt_three_function_walk() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_three_function_walk);
+
+// Issue #2777: the PDT scan must cover every page (Linux
+// `rmi_scan_pdt`, `rmi_driver.c:555`), stop after two
+// consecutive empty pages or on bootloader mode, break on a
+// 0xFF function number, and read down to slot 0x0005. These
+// smokes drive `scan_pdt` through a four-page fake image and
+// track the highest page touched, so the stop rules are pinned
+// by observation, not by re-reading the code.
+
+/// Four-page fake transport for the PDT-scan smokes: reads are
+/// answered from the page image (zeros past the last page —
+/// an empty page), writes succeed, and `max_page_read` records
+/// the highest page any read touched.
+struct FakePages {
+    pages: [[u8; 256]; 4],
+    max_page_read: u8,
+}
+
+impl FakePages {
+    fn new() -> Self {
+        Self {
+            pages: [[0u8; 256]; 4],
+            max_page_read: 0,
+        }
+    }
+
+    /// Lay one 6-byte PDT entry at `offset` on `page`:
+    /// [query, cmd, ctrl, data, intr|ver, func].
+    fn put_entry(
+        &mut self,
+        page: usize,
+        offset: usize,
+        query: u8,
+        cmd: u8,
+        ctrl: u8,
+        data: u8,
+        intr_ver: u8,
+        func: u8,
+    ) {
+        self.pages[page][offset..offset + 6]
+            .copy_from_slice(&[query, cmd, ctrl, data, intr_ver, func]);
+    }
+}
+
+impl crate::rmi4_core::Rmi4Transport for FakePages {
+    fn read_block(
+        &mut self,
+        addr: u16,
+        dst: &mut [u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        let page = (addr >> 8) as u8;
+        if page > self.max_page_read {
+            self.max_page_read = page;
+        }
+        let lo = (addr & 0xFF) as usize;
+        if (page as usize) < self.pages.len() {
+            let n = dst.len().min(256 - lo);
+            dst[..n].copy_from_slice(&self.pages[page as usize][lo..lo + n]);
+            dst[n..].fill(0);
+        } else {
+            // Past the image: an empty page (terminator zeros).
+            dst.fill(0);
+        }
+        Ok(())
+    }
+
+    fn write_block(
+        &mut self,
+        _addr: u16,
+        _src: &[u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        Ok(())
+    }
+}
+
+fn smoke_rmi4_pdt_scan_finds_higher_page_functions() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F34_FLASH_REFLASH,
+        F54_TEST_AND_REPORTING, PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // Page 0: F$01 + F$12, terminator at the next slot.
+    fake.put_entry(0, last, 0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL);
+    fake.put_entry(
+        0,
+        last - 6,
+        0x30,
+        0x31,
+        0x32,
+        0x33,
+        0x01,
+        F12_2D_TOUCHPAD_NEXT,
+    );
+    // Page 1: F$34 v2 (byte 4 0x41 = version 2, 1 source),
+    // status 0x00 = not bootloader.
+    fake.put_entry(1, last, 0x00, 0x01, 0x02, 0x10, 0x41, F34_FLASH_REFLASH);
+    // Page 2: F$54 diagnostics.
+    fake.put_entry(
+        2,
+        last,
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x01,
+        F54_TEST_AND_REPORTING,
+    );
+    // PDT properties at 0x00EF: HAS_BSR set.
+    fake.pages[0][0xEF] = 0x02;
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if scan.table.len() != 4 {
+        return TestResult::Fail("scan must find all four functions across pages 0-2");
+    }
+    let f34 = match find_function(&scan.table, F34_FLASH_REFLASH) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$34 on page 1 invisible to the scan"),
+    };
+    if f34.page != 1 || f34.data_addr() != 0x0110 {
+        return TestResult::Fail("F$34 entry must carry its page");
+    }
+    let f54 = match find_function(&scan.table, F54_TEST_AND_REPORTING) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$54 on page 2 invisible to the scan"),
+    };
+    if f54.page != 2 {
+        return TestResult::Fail("F$54 entry must carry its page");
+    }
+    if scan.bootloader_mode {
+        return TestResult::Fail("status 0x00 must not report bootloader mode");
+    }
+    if scan.pdt_properties != 0x02 || !scan.has_bsr() {
+        return TestResult::Fail("PDT properties byte must be read from 0x00EF");
+    }
+    // Pages 3 and 4 are empty (count 2) — the scan stops there
+    // and never touches page 5.
+    if fake.max_page_read != 4 {
+        return TestResult::Fail("scan must stop after two consecutive empty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pdt_scan_finds_higher_page_functions
+);
+
+fn smoke_rmi4_pdt_scan_breaks_on_ff() -> TestResult {
+    use crate::rmi4_core::{scan_pdt, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, PDT_LAST_SLOT_OFFSET};
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    fake.put_entry(0, last, 0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL);
+    // 0xFF slot: end-of-table (Linux `RMI4_END_OF_PDT`).
+    fake.put_entry(0, last - 6, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF);
+    // F$11 below the 0xFF slot — Linux never sees it, neither
+    // must the scan.
+    fake.put_entry(0, last - 12, 0x50, 0x51, 0x52, 0x53, 0x01, F11_2D_TOUCHPAD);
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if scan.table.len() != 1 || scan.table[0].function_number != F01_DEVICE_CONTROL {
+        return TestResult::Fail("0xFF must end the page table; entries below it are invisible");
+    }
+    if fake.max_page_read != 2 {
+        return TestResult::Fail("scan must stop after two consecutive empty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_breaks_on_ff);
+
+fn smoke_rmi4_pdt_scan_reads_down_to_0005() -> TestResult {
+    use crate::rmi4_core::{find_function, scan_pdt, F30_GPIO_LED, PDT_LAST_SLOT_OFFSET};
+    let mut fake = FakePages::new();
+    // Fill every slot from 0xE9 down to 0x0B with F$54 entries
+    // so the walk descends to the floor, and put F$30 at the
+    // last slot, 0x0005.
+    let mut offset = PDT_LAST_SLOT_OFFSET as usize;
+    while offset > 0x0005 {
+        fake.put_entry(0, offset, 0x40, 0x41, 0x42, 0x43, 0x01, 0x54);
+        offset -= 6;
+    }
+    fake.put_entry(0, 0x0005, 0x20, 0x21, 0x22, 0x23, 0x01, F30_GPIO_LED);
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    // Slots 0xE9..0x0005 step 6: (0xE9 - 0x05) / 6 + 1 = 39.
+    if scan.table.len() != 39 {
+        return TestResult::Fail("scan must walk down to slot 0x0005");
+    }
+    let f30 = match find_function(&scan.table, F30_GPIO_LED) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$30 at slot 0x0005 invisible to the scan"),
+    };
+    if f30.query_base != 0x20 {
+        return TestResult::Fail("F$30 at the floor decoded wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_reads_down_to_0005);
+
+fn smoke_rmi4_pdt_scan_bootloader_f34_stops_scan() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F34_FLASH_REFLASH,
+        F54_TEST_AND_REPORTING, PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    fake.put_entry(0, last, 0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL);
+    fake.put_entry(
+        0,
+        last - 6,
+        0x30,
+        0x31,
+        0x32,
+        0x33,
+        0x01,
+        F12_2D_TOUCHPAD_NEXT,
+    );
+    // Page 1: F$34 v2 with status bit 7 set (bootloader), then
+    // F$54 on the same page — the page finishes, then the scan
+    // stops.
+    fake.put_entry(1, last, 0x00, 0x01, 0x02, 0x10, 0x41, F34_FLASH_REFLASH);
+    fake.put_entry(
+        1,
+        last - 6,
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x01,
+        F54_TEST_AND_REPORTING,
+    );
+    fake.pages[1][0x10] = 0x80;
+    // Page 2: F$54 — must never be reached.
+    fake.put_entry(
+        2,
+        last,
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x01,
+        F54_TEST_AND_REPORTING,
+    );
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if !scan.bootloader_mode {
+        return TestResult::Fail("F$34 status bit 7 must report bootloader mode");
+    }
+    if scan.table.len() != 4 {
+        return TestResult::Fail("scan must finish the reporting page, then stop");
+    }
+    if find_function(&scan.table, F54_TEST_AND_REPORTING).map(|e| e.page) != Some(1) {
+        return TestResult::Fail("only the page-1 F$54 may be in the table");
+    }
+    if fake.max_page_read != 1 {
+        return TestResult::Fail("scan must stop at the bootloader page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pdt_scan_bootloader_f34_stops_scan
+);
+
+fn smoke_rmi4_pdt_scan_bootloader_f01() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F54_TEST_AND_REPORTING,
+        PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // F$01 data base 0x40; status bit 6 (flash programming).
+    fake.put_entry(0, last, 0x10, 0x11, 0x12, 0x40, 0x01, F01_DEVICE_CONTROL);
+    fake.put_entry(
+        0,
+        last - 6,
+        0x30,
+        0x31,
+        0x32,
+        0x33,
+        0x01,
+        F12_2D_TOUCHPAD_NEXT,
+    );
+    fake.pages[0][0x40] = 0x40;
+    // Page 1: F$54 — must never be reached.
+    fake.put_entry(
+        1,
+        last,
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x01,
+        F54_TEST_AND_REPORTING,
+    );
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if !scan.bootloader_mode {
+        return TestResult::Fail("F$01 status bit 6 must report bootloader mode");
+    }
+    if find_function(&scan.table, F54_TEST_AND_REPORTING).is_some() {
+        return TestResult::Fail("scan must stop at the bootloader page");
+    }
+    if fake.max_page_read != 0 {
+        return TestResult::Fail("scan must not touch page 1 in bootloader mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_bootloader_f01);
+
+fn smoke_rmi4_probe_finds_higher_page_f11() -> TestResult {
+    use crate::rmi4_core::{probe_device, F11SensorInfo, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD};
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // Page 0: F$01 only (query 0x10, data 0x13 = status 0x00).
+    fake.put_entry(0, last, 0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL);
+    fake.pages[0][0x10..0x1B].copy_from_slice(&[
+        0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+    ]);
+    // Page 1: F$11 (query 0x50, control 0x52) with Query 1
+    // (0x04 → 5 fingers) and maxima 0x0C80 x 0x0960 at
+    // control_base + 6 — on page 1, not page 0.
+    fake.put_entry(1, last, 0x50, 0x51, 0x52, 0x53, 0x01, F11_2D_TOUCHPAD);
+    fake.pages[1][0x51] = 0x04;
+    fake.pages[1][0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
+    // Page-0 decoys at the same low addresses: a page-0
+    // misread would decode 1 finger and fallback maxima.
+    fake.pages[0][0x51] = 0x00;
+    let probe = match probe_device(&mut fake) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the two-page image"),
+    };
+    let f11 = match probe.f11 {
+        Some(f) => f,
+        None => return TestResult::Fail("F$11 on page 1 invisible to probe"),
+    };
+    if f11.page != 1 || f11.query_addr() != 0x0150 {
+        return TestResult::Fail("F$11 entry must carry page 1");
+    }
+    if probe.f11_sensor
+        != Some(F11SensorInfo {
+            max_x: 0x0C80,
+            max_y: 0x0960,
+            max_fingers: 5,
+        })
+    {
+        return TestResult::Fail("F$11 sensor decode must read page-1 registers");
+    }
+    if probe.bootloader_mode {
+        return TestResult::Fail("status 0x00 must not report bootloader mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_probe_finds_higher_page_f11);
 
 fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     use crate::rmi4_core::{F01ProductInfo, RMI_MANUFACTURER_SYNAPTICS};
@@ -11085,7 +11483,7 @@ mod smbus_rmi_smokes {
             None => return TestResult::Fail("probe missed F$12"),
         };
         let mut buf = [0u8; 8];
-        if t.read_block(f12.data_base as u16, &mut buf).is_err() {
+        if t.read_block(f12.data_addr(), &mut buf).is_err() {
             return TestResult::Fail("F$12 data read failed");
         }
         let objs = match decode_f12_data1(&buf, 1) {

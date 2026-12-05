@@ -49,7 +49,8 @@ pub use narf_input::rmi4::{
     F01_STATUS_CONFIG_CRC_FAILURE, F01_STATUS_DEVICE_FAILURE, F01_STATUS_FIRMWARE_CRC_FAILURE,
     F01_STATUS_FIRMWARE_INTEGRITY_FAILURE, F01_STATUS_INVALID_CONFIG, F01_STATUS_OK,
     F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
-    F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET,
+    F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE,
+    PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION, RMI4_MAX_PAGE, RMI_PDT_PROPS_HAS_BSR,
 };
 
 // ── F$01 Product info ──────────────────────────────────────────────
@@ -798,7 +799,7 @@ pub fn decode_f11_sensor(
 ) -> Result<F11SensorInfo, SensorDecodeError> {
     let mut query1 = [0u8; 1];
     transport
-        .read_block(f11.query_base as u16 + 1, &mut query1)
+        .read_block(f11.query_addr() + 1, &mut query1)
         .map_err(|_| SensorDecodeError::ReadFailed)?;
     // Control registers 6..9 hold the maxima (two LE u16s in
     // one 4-byte read at control_base + 6; Linux reads X and Y
@@ -807,7 +808,7 @@ pub fn decode_f11_sensor(
     let mut ctrl = [0u8; 4];
     transport
         .read_block(
-            f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+            f11.control_addr() + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
             &mut ctrl,
         )
         .map_err(|_| SensorDecodeError::ReadFailed)?;
@@ -837,7 +838,7 @@ pub fn decode_f12_sensor(
 ) -> Result<F12SensorInfo, SensorDecodeError> {
     let mut query0 = [0u8; 1];
     transport
-        .read_block(f12.query_base as u16, &mut query0)
+        .read_block(f12.query_addr(), &mut query0)
         .map_err(|_| SensorDecodeError::ReadFailed)?;
     if (query0[0] & F12_QUERY_HAS_DESCRIPTORS) == 0 {
         return Err(SensorDecodeError::NoDescriptors);
@@ -846,9 +847,9 @@ pub fn decode_f12_sensor(
     // (control), + 7 (data), three RMI addresses apart (Linux
     // `rmi_f12_probe`). The query descriptor itself is never
     // consumed after parsing — Linux reads it, we skip it.
-    let ctrl_desc = read_register_descriptor(transport, f12.query_base as u16 + 4)
+    let ctrl_desc = read_register_descriptor(transport, f12.query_addr() + 4)
         .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
-    let data_desc = read_register_descriptor(transport, f12.query_base as u16 + 7)
+    let data_desc = read_register_descriptor(transport, f12.query_addr() + 7)
         .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
     let item = ctrl_desc
         .item(F12_CTRL_SENSOR_TUNING)
@@ -863,7 +864,7 @@ pub fn decode_f12_sensor(
     let mut buf = [0u8; 15];
     transport
         .read_block(
-            f12.control_base as u16 + offset as u16,
+            f12.control_addr() + offset as u16,
             &mut buf[..item.reg_size],
         )
         .map_err(|_| SensorDecodeError::ReadFailed)?;
@@ -968,14 +969,15 @@ pub fn read_f01_status(
         .copied()
         .ok_or(TransportError::Protocol)?;
     let mut buf = [0u8; 1];
-    transport.read_block(f01.data_base as u16, &mut buf)?;
+    transport.read_block(f01.data_addr(), &mut buf)?;
     Ok(F01DeviceStatus::decode(buf[0]))
 }
 
 /// Issue the F$01 reset command (Linux `rmi_initial_reset`):
 /// write `RMI_DEVICE_RESET_CMD` to the F$01 command base.
-/// F$01 always lives on page 0, so the command base is used
-/// as-is (Linux: `pdt->page_start + pdt->command_base_addr`).
+/// The command address is page-qualified (Linux:
+/// `pdt->page_start + pdt->command_base_addr`); F$01 normally
+/// lives on page 0, so this is the page-0 address in practice.
 pub fn issue_f01_reset(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
@@ -983,7 +985,7 @@ pub fn issue_f01_reset(
     let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
         .copied()
         .ok_or(TransportError::Protocol)?;
-    transport.write_block(f01.command_base as u16, &[RMI_DEVICE_RESET_CMD])
+    transport.write_block(f01.command_addr(), &[RMI_DEVICE_RESET_CMD])
 }
 
 /// Re-apply the F$01 device-control byte (sleep normal,
@@ -998,7 +1000,7 @@ pub fn apply_f01_config(
         .copied()
         .ok_or(TransportError::Protocol)?;
     let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-    transport.write_block(f01.control_base as u16, &[ctrl])
+    transport.write_block(f01.control_addr(), &[ctrl])
 }
 
 /// Recover from a spontaneous device reset (Linux
@@ -1025,12 +1027,21 @@ pub fn recover_from_reset(
 // ── Page Description Table walk ────────────────────────────────────
 //
 // Linux: `drivers/input/rmi4/rmi_driver.c` `rmi_scan_pdt_page()`
-// (around line 990 in the version we shipped — exact line moves
-// across LTS branches). Walks `0x00E9` down to `0x0010` in
-// `PDT_ENTRY_SIZE`-byte chunks.
+// (`:504`) / `rmi_scan_pdt()` (`:555`). Each page is walked
+// `0x00E9` down to `0x0005` (`PDT_START_SCAN_LOCATION` /
+// `PDT_END_SCAN_LOCATION`, `rmi_driver.h:34-35`) in
+// `PDT_ENTRY_SIZE`-byte chunks; a function number of 0x00 or
+// 0xFF ends the page's table (`RMI4_END_OF_PDT`,
+// `rmi_driver.h:36`). Pages are scanned `0..=RMI4_MAX_PAGE`,
+// stopping after two consecutive empty pages or as soon as a
+// function reports bootloader mode.
 
-/// Lowest PDT slot offset (Synaptics public app notes §4.4).
-pub const PDT_FIRST_SLOT_OFFSET: u16 = 0x0010;
+/// Lowest PDT slot offset (Linux `PDT_END_SCAN_LOCATION`,
+/// `rmi_driver.h:35`). The old 0x0010 floor skipped the
+/// 0x000B and 0x0005 slots, which Linux reads. (The issue text
+/// named slot 0x000A, but 0x000A is not on the 6-byte grid
+/// from 0xE9, so neither Linux nor NARF reads it.)
+pub const PDT_FIRST_SLOT_OFFSET: u16 = 0x0005;
 
 /// Walk the Page Description Table on the given page, returning
 /// every non-empty function entry it finds. Walks high-to-low
@@ -1038,7 +1049,9 @@ pub const PDT_FIRST_SLOT_OFFSET: u16 = 0x0010;
 ///
 /// `transport.read_block` handles paging — the caller is
 /// responsible for ensuring `page` is what the transport's
-/// page-tracking state expects.
+/// page-tracking state expects. Entries carry their page, so
+/// their base registers address the right page (see
+/// [`PdtEntry::addr`]).
 pub fn walk_pdt_page(
     transport: &mut dyn Rmi4Transport,
     page: u8,
@@ -1049,26 +1062,117 @@ pub fn walk_pdt_page(
     let base = (page as u16) << 8;
     while offset >= PDT_FIRST_SLOT_OFFSET {
         transport.read_block(base + offset, &mut buf)?;
-        // `PdtEntry::decode` returns Ok(None) for an empty slot
-        // (function_number == 0x00 or 0xFF). We stop on 0x00
-        // (end-of-table marker) per §4.4; 0xFF means "no
-        // function this slot" and we keep walking.
-        if buf[5] == 0x00 {
+        // End of table (Linux `RMI4_END_OF_PDT`): 0x00 or 0xFF
+        // in the function-number byte ends the page's table.
+        // The old code skipped 0xFF slots and kept walking,
+        // registering functions Linux never sees.
+        if buf[5] == 0x00 || buf[5] == 0xFF {
             break;
         }
-        match PdtEntry::decode(&buf) {
+        match PdtEntry::decode(&buf, page) {
             Ok(Some(entry)) => out.push(entry),
-            Ok(None) => {} // 0xFF empty slot — skip and continue.
+            Ok(None) => {} // Unreachable: 0x00/0xFF break above.
             Err(_) => break,
         }
         // Step to the next slot. Underflow protection — the
-        // walk terminates at 0x0010.
+        // walk terminates at 0x0005.
         if offset < PDT_FIRST_SLOT_OFFSET + PDT_ENTRY_SIZE as u16 {
             break;
         }
         offset -= PDT_ENTRY_SIZE as u16;
     }
     Ok(out)
+}
+
+/// Result of a full multi-page PDT scan: every function entry
+/// in scan order, whether the device reported bootloader mode,
+/// and the PDT-properties byte (0x00 when the read failed —
+/// Linux assumes 0x00, `rmi_driver.c:1221`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdtScan {
+    pub table: Vec<PdtEntry>,
+    pub bootloader_mode: bool,
+    pub pdt_properties: u8,
+}
+
+impl PdtScan {
+    /// True when the PDT-properties byte reports BSR support
+    /// (Linux `RMI_PDT_PROPS_HAS_BSR`, `rmi_driver.h:26`).
+    /// Linux stores the byte but consumes no bit of it in the
+    /// RMI core; this accessor exists so a future consumer
+    /// does not have to re-read the register.
+    pub fn has_bsr(&self) -> bool {
+        self.pdt_properties & RMI_PDT_PROPS_HAS_BSR != 0
+    }
+}
+
+/// Check one PDT entry for bootloader mode (Linux
+/// `rmi_check_bootloader_mode`, `rmi_driver.c:790`): an F$34
+/// entry with function version > 1 reports bootloader mode
+/// via status bit 7, and F$01 via its status bit 6 (flash
+/// programming mode). A failed status read propagates — Linux
+/// fails the scan on it too.
+fn check_bootloader_mode(
+    transport: &mut dyn Rmi4Transport,
+    entry: &PdtEntry,
+) -> Result<bool, TransportError> {
+    if entry.function_number == F34_FLASH_REFLASH && entry.function_version > 1 {
+        let mut status = [0u8; 1];
+        transport.read_block(entry.data_addr(), &mut status)?;
+        return Ok(status[0] & F34_STATUS_BOOTLOADER_MODE != 0);
+    }
+    if entry.function_number == F01_DEVICE_CONTROL {
+        let mut status = [0u8; 1];
+        transport.read_block(entry.data_addr(), &mut status)?;
+        return Ok(F01DeviceStatus::decode(status[0]).flash_programming_mode);
+    }
+    Ok(false)
+}
+
+/// Scan the whole PDT, pages `0..=RMI4_MAX_PAGE` (Linux
+/// `rmi_scan_pdt`, `rmi_driver.c:555`): walk each page,
+/// stop after two consecutive empty pages or as soon as a
+/// function reports bootloader mode (the scan stops *after*
+/// the page that reported it — Linux finishes the current
+/// page, then returns `RMI_SCAN_DONE`), and read the PDT
+/// properties byte at 0x00EF on page 0 (best-effort, 0x00 on
+/// failure). A page with no entries before its end-of-table
+/// slot counts as empty; a bus error aborts the scan.
+///
+/// Functions living on pages above 0 (e.g. F$34/F$54) are
+/// invisible to a page-0-only walk — the defect this scan
+/// fixes (issue #2777).
+pub fn scan_pdt(transport: &mut dyn Rmi4Transport) -> Result<PdtScan, TransportError> {
+    let mut scan = PdtScan::default();
+    let mut empty_pages = 0u8;
+    let mut page: u16 = 0;
+    while page <= RMI4_MAX_PAGE as u16 {
+        let entries = walk_pdt_page(transport, page as u8)?;
+        if entries.is_empty() {
+            empty_pages += 1;
+        } else {
+            empty_pages = 0;
+        }
+        for entry in &entries {
+            if check_bootloader_mode(transport, entry)? {
+                scan.bootloader_mode = true;
+            }
+        }
+        scan.table.extend(entries);
+        if scan.bootloader_mode || empty_pages >= 2 {
+            break;
+        }
+        page += 1;
+    }
+    // PDT properties (Linux `rmi_driver.c:1221`): warn-and-
+    // continue on failure, assuming 0x00. The read is a plain
+    // page-0 register read, so it cannot disturb the device.
+    let mut props = [0u8; 1];
+    scan.pdt_properties = match transport.read_block(PDT_PROPERTIES_LOCATION, &mut props) {
+        Ok(()) => props[0],
+        Err(_) => 0x00,
+    };
+    Ok(scan)
 }
 
 /// Look up the first PDT entry matching `function_number` in a
@@ -1080,13 +1184,13 @@ pub fn find_function(table: &[PdtEntry], function_number: u8) -> Option<&PdtEntr
 
 // ── Shared device probe (HID + SMBus) ─────────────────────────────
 //
-// Both transports run the same probe — PDT walk on page 0, F$01
-// product-info query, locate the 2D sensor (F$11 or F$12) and the
-// F$30 buttons — and both need the same interrupt-source map, so
-// it lives here once instead of once per transport.
+// Both transports run the same probe — full multi-page PDT scan,
+// F$01 product-info query, locate the 2D sensor (F$11 or F$12)
+// and the F$30 buttons — and both need the same interrupt-source
+// map, so it lives here once instead of once per transport.
 
-/// One probed RMI4 device: the page-0 PDT plus the functions the
-/// pump needs, resolved once at bind time.
+/// One probed RMI4 device: the full multi-page PDT plus the
+/// functions the pump needs, resolved once at bind time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rmi4DeviceProbe {
     pub table: Vec<PdtEntry>,
@@ -1094,6 +1198,16 @@ pub struct Rmi4DeviceProbe {
     pub f11: Option<PdtEntry>,
     pub f12: Option<PdtEntry>,
     pub f30: Option<PdtEntry>,
+    /// True when the PDT scan found the device in bootloader
+    /// (flash-programming) mode (issue #2777, Linux
+    /// `rmi_check_bootloader_mode`). The scan stops at the
+    /// reporting page; probe otherwise continues — Linux warns
+    /// and continues too (`rmi_driver.c:1092`).
+    pub bootloader_mode: bool,
+    /// PDT-properties byte read at 0x00EF after the scan
+    /// (0x00 when the read failed — Linux assumes 0x00,
+    /// `rmi_driver.c:1221`).
+    pub pdt_properties: u8,
     /// GPIO/LED line count from the F$30 query (0 when the device
     /// has no F$30 function or the query read failed — the button
     /// reader then defaults to a 1-byte bitmap).
@@ -1127,6 +1241,12 @@ impl Rmi4DeviceProbe {
             .iter()
             .find(|(_, m)| m & (1 << bit) != 0)
             .map(|(f, _)| *f)
+    }
+
+    /// True when the PDT-properties byte reports BSR support
+    /// (Linux `RMI_PDT_PROPS_HAS_BSR`, `rmi_driver.h:26`).
+    pub fn has_bsr(&self) -> bool {
+        self.pdt_properties & RMI_PDT_PROPS_HAS_BSR != 0
     }
 
     /// Maximum F$11 fingers the sensor reports. A function the
@@ -1212,22 +1332,26 @@ pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u8)> {
     out
 }
 
-/// Probe a device over a synchronous transport: walk the page-0
-/// PDT, read the F$01 product-info query block, and resolve the
+/// Probe a device over a synchronous transport: scan the whole
+/// PDT (issue #2777 — functions on pages above 0 are visible
+/// now), read the F$01 product-info query block, and resolve the
 /// 2D sensor + F$30 entries. Fails when the device has no F$01
 /// or no 2D sensor — the caller then falls back to generic HID
 /// routing (or, for SMBus, declines the device). A 2D sensor
 /// whose limits fail to decode is dropped from the probe
 /// (issue #2778; Linux fails that function probe instead of
 /// binding it on placeholder maxima), and the probe fails
-/// when no usable 2D sensor is left.
+/// when no usable 2D sensor is left. A device in bootloader
+/// mode is flagged on the probe, not failed — Linux warns and
+/// continues (`rmi_driver.c:1092`).
 pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe, TransportError> {
-    let table = walk_pdt_page(transport, 0)?;
+    let scan = scan_pdt(transport)?;
+    let table = scan.table;
     let f01 = find_function(&table, F01_DEVICE_CONTROL)
         .copied()
         .ok_or(TransportError::Protocol)?;
     let mut query = [0u8; 11];
-    transport.read_block(f01.query_base as u16, &mut query)?;
+    transport.read_block(f01.query_addr(), &mut query)?;
     let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
     let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
     let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
@@ -1242,10 +1366,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
     let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
     if let Some(f30e) = &f30 {
         let mut qbuf = [0u8; 2];
-        if transport
-            .read_block(f30e.query_base as u16, &mut qbuf)
-            .is_ok()
-        {
+        if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
             if let Ok(q) = F30Query::decode(&qbuf) {
                 f30_gpio_count = q.gpio_led_count;
             }
@@ -1305,6 +1426,8 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         f11,
         f12,
         f30,
+        bootloader_mode: scan.bootloader_mode,
+        pdt_properties: scan.pdt_properties,
         f30_gpio_count,
         f11_sensor,
         f12_sensor,

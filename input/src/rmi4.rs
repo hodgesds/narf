@@ -27,12 +27,17 @@
 //! describing one *Function* implemented on that page. Walking
 //! consists of:
 //!
-//!   1. Set page = 0.
-//!   2. Read PDT entries from `0xE9` downwards in 6-byte chunks
-//!      until you hit one whose Function Number is 0 (terminator).
+//!   1. Scan pages `0..=RMI4_MAX_PAGE`, high-to-low within a page
+//!      from `0xE9` down to `0x0005` in 6-byte chunks, until a
+//!      0x00 or 0xFF function number ends the page's table.
+//!   2. Stop after two consecutive empty pages, or as soon as a
+//!      function reports bootloader mode (Linux
+//!      `rmi_scan_pdt` / `rmi_scan_pdt_page`, `rmi_driver.c:504`).
 //!   3. For each entry, the Function Number identifies the
 //!      register block (e.g. F$01 = Device Control, F$11 = 2D
 //!      Touchpad Sensor, F$30 = GPIO/LED, F$34 = Flash Reflash).
+//!      Base registers are page-relative: combine them with the
+//!      entry's page (see [`PdtEntry::addr`]) to form an address.
 //!
 //! ## PDT entry layout (6 bytes)
 //!
@@ -56,6 +61,23 @@ pub const PDT_ENTRY_SIZE: usize = 6;
 /// Highest PDT slot offset on classic 256-byte pages.
 pub const PDT_LAST_SLOT_OFFSET: u16 = 0x00E9;
 
+/// Highest RMI4 page number (Linux `RMI4_MAX_PAGE`,
+/// `drivers/input/rmi4/rmi_driver.c:30`).
+pub const RMI4_MAX_PAGE: u8 = 0xFF;
+
+/// PDT properties register (Linux `PDT_PROPERTIES_LOCATION`,
+/// `drivers/input/rmi4/rmi_driver.h:23`). Read once after the
+/// PDT scan; a failed read assumes 0x00 (Linux warns and
+/// continues, `rmi_driver.c:1221`).
+pub const PDT_PROPERTIES_LOCATION: u16 = 0x00EF;
+
+/// PDT-properties bit (Linux `RMI_PDT_PROPS_HAS_BSR`,
+/// `drivers/input/rmi4/rmi_driver.h:26`). Linux reads and
+/// stores the properties byte but consumes no bit of it in the
+/// RMI core; NARF does the same — the value is exposed, not
+/// acted on.
+pub const RMI_PDT_PROPS_HAS_BSR: u8 = 0x02;
+
 // ── Function Numbers (a representative subset) ─────────────────────
 
 pub const F01_DEVICE_CONTROL: u8 = 0x01;
@@ -76,6 +98,12 @@ pub enum Rmi4Error {
 /// One Page Description Table entry.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PdtEntry {
+    /// Page the entry was found on (Linux `pdt_entry.page_start`).
+    /// Base registers are page-relative: combine them with this
+    /// page via [`PdtEntry::addr`] to form a 16-bit address.
+    /// Page 0 for entries decoded before multi-page scanning
+    /// (the `Default`).
+    pub page: u8,
     pub function_number: u8,
     pub function_version: u8,
     pub interrupt_source_count: u8,
@@ -86,23 +114,48 @@ pub struct PdtEntry {
 }
 
 impl PdtEntry {
-    /// Decode one 6-byte PDT entry. Returns `None` for an empty slot
-    /// (function number == 0x00 marks end-of-table).
-    pub fn decode(buf: &[u8]) -> Result<Option<Self>, Rmi4Error> {
+    /// 16-bit address of a page-relative base register (Linux
+    /// `pdt->page_start + base`, `rmi_driver.c:464`).
+    pub const fn addr(&self, base: u8) -> u16 {
+        ((self.page as u16) << 8) | base as u16
+    }
+
+    /// 16-bit address of the query base register.
+    pub const fn query_addr(&self) -> u16 {
+        self.addr(self.query_base)
+    }
+
+    /// 16-bit address of the command base register.
+    pub const fn command_addr(&self) -> u16 {
+        self.addr(self.command_base)
+    }
+
+    /// 16-bit address of the control base register.
+    pub const fn control_addr(&self) -> u16 {
+        self.addr(self.control_base)
+    }
+
+    /// 16-bit address of the data base register.
+    pub const fn data_addr(&self) -> u16 {
+        self.addr(self.data_base)
+    }
+
+    /// Decode one 6-byte PDT entry found on `page`. Returns `None`
+    /// for an empty slot (function number == 0x00 or 0xFF marks
+    /// end-of-table per Linux `RMI4_END_OF_PDT`,
+    /// `rmi_driver.h:36`).
+    pub fn decode(buf: &[u8], page: u8) -> Result<Option<Self>, Rmi4Error> {
         if buf.len() < PDT_ENTRY_SIZE {
             return Err(Rmi4Error::Short);
         }
         let function_number = buf[5];
-        if function_number == 0 {
-            return Ok(None);
-        }
-        if function_number == 0xFF {
-            // Empty slot but more entries may follow.
+        if function_number == 0 || function_number == 0xFF {
             return Ok(None);
         }
         let interrupt_source_count = buf[4] & 0x07;
         let function_version = (buf[4] >> 5) & 0x03;
         Ok(Some(Self {
+            page,
             function_number,
             function_version,
             interrupt_source_count,
@@ -336,3 +389,9 @@ pub const F34_CMD_WRITE_CONFIG_BLOCK: u8 = 0x06;
 pub const F34_CMD_ERASE_CONFIG: u8 = 0x07;
 pub const F34_CMD_DISABLE_FLASH_PROG: u8 = 0x08;
 pub const F34_CMD_ENABLE_FLASH_PROG: u8 = 0x0F;
+
+/// F$34 status bit 7: the device is in bootloader
+/// (flash-programming) mode (Linux `rmi_check_bootloader_mode`,
+/// `drivers/input/rmi4/rmi_driver.c:790` — set only for F$34
+/// entries with function version > 1).
+pub const F34_STATUS_BOOTLOADER_MODE: u8 = 1 << 7;

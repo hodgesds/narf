@@ -56,9 +56,9 @@ use crate::rmi4_core::{
     F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
     RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
     F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
-    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
-    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
-    RMI_REG_DESC_STRUCT_MAX,
+    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, F34_FLASH_REFLASH,
+    F34_STATUS_BOOTLOADER_MODE, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET,
+    PDT_PROPERTIES_LOCATION, RMI4_MAX_PAGE, RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
@@ -890,12 +890,12 @@ impl<'d> HidRmiSession<'d> {
         f11: &PdtEntry,
     ) -> Result<F11SensorInfo, SensorDecodeError> {
         let mut query1 = [0u8; 1];
-        self.read_block(f11.query_base as u16 + 1, &mut query1)
+        self.read_block(f11.query_addr() + 1, &mut query1)
             .await
             .map_err(|_| SensorDecodeError::ReadFailed)?;
         let mut ctrl = [0u8; 4];
         self.read_block(
-            f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+            f11.control_addr() + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
             &mut ctrl,
         )
         .await
@@ -946,7 +946,7 @@ impl<'d> HidRmiSession<'d> {
         f12: &PdtEntry,
     ) -> Result<F12SensorInfo, SensorDecodeError> {
         let mut query0 = [0u8; 1];
-        self.read_block(f12.query_base as u16, &mut query0)
+        self.read_block(f12.query_addr(), &mut query0)
             .await
             .map_err(|_| SensorDecodeError::ReadFailed)?;
         if (query0[0] & F12_QUERY_HAS_DESCRIPTORS) == 0 {
@@ -958,11 +958,11 @@ impl<'d> HidRmiSession<'d> {
         // is never consumed after parsing — Linux reads it, we
         // skip it.
         let ctrl_desc = self
-            .read_register_descriptor(f12.query_base as u16 + 4)
+            .read_register_descriptor(f12.query_addr() + 4)
             .await
             .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
         let data_desc = self
-            .read_register_descriptor(f12.query_base as u16 + 7)
+            .read_register_descriptor(f12.query_addr() + 7)
             .await
             .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
         let item = ctrl_desc
@@ -977,7 +977,7 @@ impl<'d> HidRmiSession<'d> {
             .ok_or(SensorDecodeError::TuningInvalid)?;
         let mut buf = [0u8; 15];
         self.read_block(
-            f12.control_base as u16 + offset as u16,
+            f12.control_addr() + offset as u16,
             &mut buf[..item.reg_size],
         )
         .await
@@ -985,9 +985,85 @@ impl<'d> HidRmiSession<'d> {
         f12_sensor_from_descriptors(&ctrl_desc, &data_desc, &buf[..item.reg_size])
     }
 
-    /// Probe the device: set RMI mode with ATTN reports, walk the
-    /// page-0 PDT, read the F$01 product-info query block, and
-    /// decode the F$11/F$12 sensor-maximum queries. A sensor
+    /// Check one PDT entry for bootloader mode — the async
+    /// mirror of `rmi4_core::check_bootloader_mode` (Linux
+    /// `rmi_check_bootloader_mode`, `rmi_driver.c:790`).
+    async fn check_bootloader_mode(&mut self, entry: &PdtEntry) -> Result<bool, TransportError> {
+        if entry.function_number == F34_FLASH_REFLASH && entry.function_version > 1 {
+            let mut status = [0u8; 1];
+            self.read_block(entry.data_addr(), &mut status).await?;
+            return Ok(status[0] & F34_STATUS_BOOTLOADER_MODE != 0);
+        }
+        if entry.function_number == F01_DEVICE_CONTROL {
+            let mut status = [0u8; 1];
+            self.read_block(entry.data_addr(), &mut status).await?;
+            return Ok(F01DeviceStatus::decode(status[0]).flash_programming_mode);
+        }
+        Ok(false)
+    }
+
+    /// Scan the whole PDT, pages `0..=RMI4_MAX_PAGE` — the async
+    /// mirror of `rmi4_core::scan_pdt` (Linux `rmi_scan_pdt`,
+    /// `rmi_driver.c:555`): stop after two consecutive empty
+    /// pages or as soon as a function reports bootloader mode,
+    /// then read the PDT properties byte at 0x00EF (best-effort,
+    /// 0x00 on failure). Returns `(table, bootloader_mode,
+    /// pdt_properties)`.
+    async fn scan_pdt(&mut self) -> Result<(Vec<PdtEntry>, bool, u8), TransportError> {
+        let mut table = Vec::new();
+        let mut bootloader_mode = false;
+        let mut empty_pages = 0u8;
+        let mut page: u16 = 0;
+        while page <= RMI4_MAX_PAGE as u16 {
+            // One page, high-to-low — same scan and termination
+            // rules as `walk_pdt_page` in rmi4_core.
+            let mut entries = Vec::new();
+            let mut offset = PDT_LAST_SLOT_OFFSET;
+            let mut buf = [0u8; PDT_ENTRY_SIZE];
+            let base = page << 8;
+            while offset >= PDT_FIRST_SLOT_OFFSET {
+                self.read_block(base + offset, &mut buf).await?;
+                if buf[5] == 0x00 || buf[5] == 0xFF {
+                    break;
+                }
+                match PdtEntry::decode(&buf, page as u8) {
+                    Ok(Some(entry)) => entries.push(entry),
+                    Ok(None) => {} // Unreachable: 0x00/0xFF break above.
+                    Err(_) => break,
+                }
+                if offset < PDT_FIRST_SLOT_OFFSET + PDT_ENTRY_SIZE as u16 {
+                    break;
+                }
+                offset -= PDT_ENTRY_SIZE as u16;
+            }
+            if entries.is_empty() {
+                empty_pages += 1;
+            } else {
+                empty_pages = 0;
+            }
+            for entry in &entries {
+                if self.check_bootloader_mode(entry).await? {
+                    bootloader_mode = true;
+                }
+            }
+            table.extend(entries);
+            if bootloader_mode || empty_pages >= 2 {
+                break;
+            }
+            page += 1;
+        }
+        let mut props = [0u8; 1];
+        let pdt_properties = match self.read_block(PDT_PROPERTIES_LOCATION, &mut props).await {
+            Ok(()) => props[0],
+            Err(_) => 0x00,
+        };
+        Ok((table, bootloader_mode, pdt_properties))
+    }
+
+    /// Probe the device: set RMI mode with ATTN reports, scan
+    /// the whole PDT (issue #2777 — functions on pages above 0
+    /// are visible now), read the F$01 product-info query block,
+    /// and decode the F$11/F$12 sensor-maximum queries. A sensor
     /// whose limits fail to decode is dropped from the probe
     /// (issue #2778; Linux fails that function probe instead of
     /// binding it on placeholder maxima), and the probe fails
@@ -999,31 +1075,12 @@ impl<'d> HidRmiSession<'d> {
     pub async fn probe(&mut self) -> Result<Rmi4DeviceProbe, TransportError> {
         use core::fmt::Write as _;
         self.set_mode(RMI_MODE_ATTN_REPORTS).await?;
-        // PDT walk, page 0 — same high-to-low scan and
-        // termination rules as `walk_pdt_page` in rmi4_core.
-        let mut table = Vec::new();
-        let mut offset = PDT_LAST_SLOT_OFFSET;
-        let mut buf = [0u8; PDT_ENTRY_SIZE];
-        while offset >= PDT_FIRST_SLOT_OFFSET {
-            self.read_block(offset, &mut buf).await?;
-            if buf[5] == 0x00 {
-                break;
-            }
-            match PdtEntry::decode(&buf) {
-                Ok(Some(entry)) => table.push(entry),
-                Ok(None) => {} // 0xFF empty slot — skip and continue.
-                Err(_) => break,
-            }
-            if offset < PDT_FIRST_SLOT_OFFSET + PDT_ENTRY_SIZE as u16 {
-                break;
-            }
-            offset -= PDT_ENTRY_SIZE as u16;
-        }
+        let (table, bootloader_mode, pdt_properties) = self.scan_pdt().await?;
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
         let mut query = [0u8; 11];
-        self.read_block(f01.query_base as u16, &mut query).await?;
+        self.read_block(f01.query_addr(), &mut query).await?;
         let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
@@ -1037,11 +1094,7 @@ impl<'d> HidRmiSession<'d> {
         let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
         if let Some(f30e) = &f30 {
             let mut qbuf = [0u8; 2];
-            if self
-                .read_block(f30e.query_base as u16, &mut qbuf)
-                .await
-                .is_ok()
-            {
+            if self.read_block(f30e.query_addr(), &mut qbuf).await.is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
                 }
@@ -1095,16 +1148,13 @@ impl<'d> HidRmiSession<'d> {
         // as before — the first F$01-source ATTN runs the full
         // recovery if the device is still unconfigured.
         let mut status = [0u8; 1];
-        let reset_at_probe = self
-            .read_block(f01.data_base as u16, &mut status)
-            .await
-            .is_ok()
+        let reset_at_probe = self.read_block(f01.data_addr(), &mut status).await.is_ok()
             && F01DeviceStatus::decode(status[0]).reset_detected();
         if reset_at_probe {
             self.invalidate_page_cache();
             let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
             let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-            let _ = self.write_block(f01.control_base as u16, &[ctrl]).await;
+            let _ = self.write_block(f01.control_addr(), &[ctrl]).await;
         }
         Ok(Rmi4DeviceProbe {
             table,
@@ -1112,6 +1162,8 @@ impl<'d> HidRmiSession<'d> {
             f11,
             f12,
             f30,
+            bootloader_mode,
+            pdt_properties,
             f30_gpio_count,
             f11_sensor,
             f12_sensor,

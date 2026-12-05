@@ -290,10 +290,7 @@ fn read_smbus_rmi_buttons(
     // (capped at 32 lines / 4 bytes).
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if transport
-        .read_block(f30.data_base as u16, &mut buf)
-        .is_err()
-    {
+    if transport.read_block(f30.data_addr(), &mut buf).is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
@@ -339,7 +336,7 @@ pub fn service_attn(
     // module docs). The probe maps at most 8 sources, so one
     // status byte covers the whole interrupt map.
     let mut status = [0u8; 1];
-    transport.read_block(f01.data_base as u16 + 1, &mut status)?;
+    transport.read_block(f01.data_addr() + 1, &mut status)?;
     let sources = status[0];
     if sources == 0 {
         return Ok(0);
@@ -392,7 +389,7 @@ pub fn service_attn(
             // (fallback 5).
             let nobj = probe.f12_max_objects();
             let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-            if let Err(e) = transport.read_block(f12.data_base as u16, &mut buf) {
+            if let Err(e) = transport.read_block(f12.data_addr(), &mut buf) {
                 let _ = writeln!(
                     narf_console::Writer,
                     "  smbus-rmi-pump: F$12 data read failed ({:?}); frame dropped",
@@ -431,7 +428,7 @@ pub fn service_attn(
             // (issue #2773).
             let nfingers = probe.f11_max_fingers();
             let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(nfingers)];
-            if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
+            if let Err(e) = transport.read_block(f11.data_addr(), &mut buf) {
                 let _ = writeln!(
                     narf_console::Writer,
                     "  smbus-rmi-pump: F$11 data read failed ({:?}); frame dropped",

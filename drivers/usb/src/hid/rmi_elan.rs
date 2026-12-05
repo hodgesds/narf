@@ -131,7 +131,7 @@ use narf_input_driver::{
     },
     hid_rmi::{self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport},
     rmi4_core::{
-        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function, walk_pdt_page,
+        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function, scan_pdt,
         F01ProductInfo, F12SensorInfo, F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL,
         F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED,
         RMI4_FALLBACK_MAX_COUNT,
@@ -709,9 +709,10 @@ impl ElanHidIo for UsbHidIo {
 // (PR #1686, unmerged at authoring time) against the synchronous
 // `Rmi4Transport` surface, so the two transports agree on what
 // "probed" means without either depending on the other's branch:
-// walk PDT page 0, require F$01 plus a 2D sensor (F$11 or F$12),
-// read the F$01 product info (which also proves the register
-// round-trip works end to end), and learn the F$30 GPIO count.
+// scan the whole PDT (issue #2777), require F$01 plus a 2D sensor
+// (F$11 or F$12), read the F$01 product info (which also proves
+// the register round-trip works end to end), and learn the F$30
+// GPIO count.
 
 /// Interrupt-source map: `(function_number, source_mask)` in PDT
 /// order. Linux `rmi_scan_pdt` assigns interrupt sources
@@ -744,6 +745,14 @@ pub struct RmiProbe {
     pub f11: Option<PdtEntry>,
     pub f12: Option<PdtEntry>,
     pub f30: Option<PdtEntry>,
+    /// True when the PDT scan found the device in bootloader
+    /// (flash-programming) mode (issue #2777, Linux
+    /// `rmi_check_bootloader_mode`). Flagged, not failed.
+    pub bootloader_mode: bool,
+    /// PDT-properties byte read at 0x00EF after the scan
+    /// (0x00 when the read failed — Linux assumes 0x00,
+    /// `rmi_driver.c:1221`).
+    pub pdt_properties: u8,
     pub f30_gpio_count: u8,
     /// Decoded F$12 sensor limits (`None` when the device has
     /// no F$12 function). A decode failure fails the probe
@@ -765,12 +774,13 @@ impl RmiProbe {
     /// error as "fall back to generic HID").
     pub fn probe(transport: &mut dyn Rmi4Transport) -> Result<Self, TransportError> {
         use core::fmt::Write as _;
-        let table = walk_pdt_page(transport, 0)?;
+        let scan = scan_pdt(transport)?;
+        let table = scan.table;
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
         let mut query = [0u8; 11];
-        transport.read_block(f01.query_base as u16, &mut query)?;
+        transport.read_block(f01.query_addr(), &mut query)?;
         let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
@@ -785,10 +795,7 @@ impl RmiProbe {
         let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
         if let Some(f30e) = &f30 {
             let mut qbuf = [0u8; 2];
-            if transport
-                .read_block(f30e.query_base as u16, &mut qbuf)
-                .is_ok()
-            {
+            if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
                 }
@@ -823,6 +830,8 @@ impl RmiProbe {
             f11,
             f12,
             f30,
+            bootloader_mode: scan.bootloader_mode,
+            pdt_properties: scan.pdt_properties,
             f30_gpio_count,
             f12_sensor,
             interrupt_map,
@@ -868,10 +877,7 @@ fn read_rmi_buttons(
     }
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if transport
-        .read_block(f30.data_base as u16, &mut buf)
-        .is_err()
-    {
+    if transport.read_block(f30.data_addr(), &mut buf).is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
@@ -1064,7 +1070,7 @@ fn pump_rmi_report(
                     // descriptor (fallback 5).
                     let nobj = probe.f12_max_objects();
                     let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-                    match t.read_block(f12.data_base as u16, &mut buf) {
+                    match t.read_block(f12.data_addr(), &mut buf) {
                         Ok(()) => decode_f12_data1(&buf, nobj).ok(),
                         Err(_) => None,
                     }
@@ -1097,7 +1103,7 @@ fn pump_rmi_report(
                     TouchpadReport::parse(attn.data, 5).ok()
                 } else {
                     let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(5)];
-                    match t.read_block(f11.data_base as u16, &mut buf) {
+                    match t.read_block(f11.data_addr(), &mut buf) {
                         Ok(()) => TouchpadReport::parse(&buf, 5).ok(),
                         Err(_) => None,
                     }
@@ -2033,11 +2039,16 @@ pub(crate) mod tests {
                     let len = u16::from_le_bytes([report[4], report[5]]) as usize;
                     // The transport stages read-data responses for
                     // page 0 only (the fixture image is page 0).
-                    // Silicon chunks reads at the input-report
-                    // size, so a read longer than one 62-byte
-                    // chunk stages one read-data response per
-                    // chunk, in order — the transport's drain
-                    // loop polls until the request is filled.
+                    // Higher pages are unpopulated: zeros, i.e. an
+                    // end-of-table slot, so the PDT scan stops
+                    // after two consecutive empty pages (issue
+                    // #2777) instead of re-reading page 0's
+                    // entries on every page. Silicon chunks reads
+                    // at the input-report size, so a read longer
+                    // than one 62-byte chunk stages one read-data
+                    // response per chunk, in order — the
+                    // transport's drain loop polls until the
+                    // request is filled.
                     let lo = (addr & 0xFF) as usize;
                     if len == 0 {
                         self.staged_in
@@ -2051,7 +2062,11 @@ pub(crate) mod tests {
                             break;
                         }
                         let mut resp = alloc::vec![rmi::RMI_READ_DATA_REPORT_ID, take as u8];
-                        resp.extend_from_slice(&self.page[off..off + take]);
+                        if self.cur_page == 0 {
+                            resp.extend_from_slice(&self.page[off..off + take]);
+                        } else {
+                            resp.extend_from_slice(&[0u8; 62][..take]);
+                        }
                         self.staged_in.push_back(resp);
                         off += take;
                         remaining -= take;
@@ -2785,6 +2800,16 @@ pub(crate) mod tests {
         }
         if probe.f30.is_none() || probe.f30_gpio_count != 8 {
             return TestResult::Fail("F30 must be present with 8 GPIO lines");
+        }
+        // Multi-page scan (issue #2777): only page 0 carries
+        // functions in this fixture — pages 1 and 2 are empty,
+        // so the table holds exactly the three page-0 entries,
+        // no bootloader mode, and PDT properties 0x00.
+        if probe.table.len() != 3 {
+            return TestResult::Fail("scan must find exactly the three page-0 functions");
+        }
+        if probe.bootloader_mode || probe.pdt_properties != 0 {
+            return TestResult::Fail("probe must not report bootloader mode or properties");
         }
         // F$12 sensor limits from the query registers: the
         // fixture's Data-1 descriptor reports 10 objects and

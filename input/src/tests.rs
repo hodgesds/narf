@@ -345,7 +345,7 @@ fn smoke_rmi4_pdt_entry_round_trip() -> TestResult {
     // PDT entry: query/cmd/ctl/data bases at 0x40/0x41/0x42/0x43,
     // interrupt source count = 1, version = 0, function number = 0x11.
     let buf = [0x40, 0x41, 0x42, 0x43, 0x01, F11_2D_TOUCHPAD];
-    let entry = PdtEntry::decode(&buf)
+    let entry = PdtEntry::decode(&buf, 2)
         .expect("decode")
         .expect("non-terminal");
     if entry.function_number != F11_2D_TOUCHPAD {
@@ -357,6 +357,14 @@ fn smoke_rmi4_pdt_entry_round_trip() -> TestResult {
     if entry.query_base != 0x40 || entry.data_base != 0x43 {
         return TestResult::Fail("base register layout lost");
     }
+    if entry.page != 2 {
+        return TestResult::Fail("decode must record the page it scanned");
+    }
+    // Page-qualified addresses: base registers are page-relative
+    // (Linux `pdt->page_start + base`).
+    if entry.query_addr() != 0x0240 || entry.data_addr() != 0x0243 {
+        return TestResult::Fail("page-qualified address wrong");
+    }
     TestResult::Pass
 }
 kernel_test_in!("input/rmi4", smoke_rmi4_pdt_entry_round_trip);
@@ -365,12 +373,26 @@ fn smoke_rmi4_pdt_terminator_short_circuits() -> TestResult {
     use crate::rmi4::PdtEntry;
     // Function number 0x00 = end-of-table.
     let buf = [0u8; 6];
-    match PdtEntry::decode(&buf).expect("decode") {
+    match PdtEntry::decode(&buf, 0).expect("decode") {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("function-number 0x00 must terminate the walk"),
     }
 }
 kernel_test_in!("input/rmi4", smoke_rmi4_pdt_terminator_short_circuits);
+
+fn smoke_rmi4_pdt_ff_terminates_like_zero() -> TestResult {
+    use crate::rmi4::PdtEntry;
+    // Function number 0xFF = end-of-table too (Linux
+    // `RMI4_END_OF_PDT`, `rmi_driver.h:36`) — the old code
+    // skipped 0xFF slots and kept walking, registering
+    // functions Linux never sees (issue #2777).
+    let buf = [0x40, 0x41, 0x42, 0x43, 0x01, 0xFF];
+    match PdtEntry::decode(&buf, 0).expect("decode") {
+        None => TestResult::Pass,
+        Some(_) => TestResult::Fail("function-number 0xFF must terminate the walk"),
+    }
+}
+kernel_test_in!("input/rmi4", smoke_rmi4_pdt_ff_terminates_like_zero);
 
 fn smoke_rmi4_f01_device_status_decode() -> TestResult {
     use crate::rmi4::F01DeviceStatus;
