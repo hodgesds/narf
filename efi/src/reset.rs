@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): drivers/firmware/efi/reboot.c.
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/firmware/efi/reboot.c
 
 //! `ResetSystem()` parameters — UEFI 2.10 §8.5.1.
 

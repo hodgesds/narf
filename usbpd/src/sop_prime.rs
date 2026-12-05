@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - drivers/usb/typec/tcpm/tcpm.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/usb/typec/tcpm/tcpm.c
 // - include/linux/usb/pd_vdo.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/include/linux/usb/pd_vdo.h
 
 //! USB Type-C SOP' / SOP'' cable VDM extensions — clean-room.
 //!

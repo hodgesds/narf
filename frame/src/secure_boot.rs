@@ -3,8 +3,14 @@
 // Copyright (C) 2014 Red Hat, Inc. All Rights Reserved.
 // Linux sources for portions of this file:
 // - crypto/asymmetric_keys/pkcs7_parser.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/asymmetric_keys/pkcs7_parser.c
+//   Original authors: Red Hat, Inc
 // - crypto/asymmetric_keys/verify_pefile.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/crypto/asymmetric_keys/verify_pefile.c
+//   Original authors: Red Hat, Inc
 // - arch/x86/boot/compressed/efi.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/boot/compressed/efi.c
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/arch/x86/boot/compressed/efi.c
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! UEFI Secure Boot + Authenticode verification.

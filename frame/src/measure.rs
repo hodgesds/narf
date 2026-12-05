@@ -4,7 +4,11 @@
 // Copyright (C) 2014 Intel Corporation
 // Linux sources for portions of this file:
 // - security/integrity/ima/ima_crypto.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/security/integrity/ima/ima_crypto.c
+//   Original authors: IBM Corporation
 // - drivers/char/tpm/tpm-chip.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/char/tpm/tpm-chip.c
+//   Original authors: IBM Corporation, Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Measured Boot Support — hardware-anchored TCB integrity.

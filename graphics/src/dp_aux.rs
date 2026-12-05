@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - drivers/gpu/drm/display/drm_dp_helper.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/display/drm_dp_helper.c
 // - include/drm/display/drm_dp.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/include/drm/display/drm_dp.h
 
 //! DisplayPort AUX channel + DPCD register set (clean-room).
 //!

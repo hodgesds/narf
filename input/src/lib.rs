@@ -4,6 +4,8 @@
 // Copyright (c) 2015 Hans de Goede <hdegoede@redhat.com>
 // Linux sources for portions of this file:
 // - include/uapi/linux/input-event-codes.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/input-event-codes.h
+//   Original authors: Vojtech Pavlik, Hans de Goede
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! narf-input — shared input event types + per-device event ring.
