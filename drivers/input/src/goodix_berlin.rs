@@ -545,7 +545,7 @@ impl BerlinBus for I2cBerlinBus {
 /// `reset-gpios` `GPIO_ACTIVE_LOW`, all three QRD DTS nodes), and
 /// NARF's [`GpioController`] drives physical levels, so asserting
 /// reset drives the pin low and releasing it drives the pin high.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FixedSupplyPower {
     reset: Option<(Arc<dyn GpioController>, u16)>,
 }
@@ -724,8 +724,8 @@ impl BerlinSink for BerlinEvdevSink {
                 touch_major: Some(c.w as i32),
             });
         }
-        for slot in 0..BERLIN_MAX_TOUCH {
-            if self.prev[slot] && !present[slot] {
+        for (slot, prev) in self.prev.iter().enumerate() {
+            if *prev && !present[slot] {
                 updates.push(MtContactUpdate {
                     slot,
                     active: false,
@@ -912,7 +912,7 @@ impl<B: BerlinBus, P: BerlinPower> BerlinCore<B, P> {
             .raw_read(self.ic_data.ic_info_addr, &mut len_buf)
             .await?;
         let length = u16::from_le_bytes(len_buf) as usize;
-        if length < 2 || length >= BERLIN_IC_INFO_MAX_LEN {
+        if !(2..BERLIN_IC_INFO_MAX_LEN).contains(&length) {
             return Err(BerlinError::InvalidIcInfo);
         }
         let mut buf = alloc::vec![0u8; length];
@@ -1901,7 +1901,7 @@ pub mod tests {
         }
         // The second read addressed touch_data_addr + 26.
         let second = (FIXTURE_TOUCH_ADDR + 26).to_be_bytes().to_vec();
-        if !bus.writes().iter().any(|w| *w == second) {
+        if !bus.writes().contains(&second) {
             return TestResult::Fail("second contact read never issued");
         }
         TestResult::Pass
