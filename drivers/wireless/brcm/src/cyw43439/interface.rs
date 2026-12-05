@@ -616,6 +616,11 @@ impl<R: Fullmac + 'static> Device<R> {
         }
     }
 
+    /// Frames drained from the runtime per `step`, both on the live path
+    /// and while closing (Linux `NAPI_POLL_WEIGHT`; Linux errors on any
+    /// weight above 64 since commit `82dc3c63`, so never raise this).
+    const RX_STEP_BUDGET: usize = 64;
+
     fn step(&self) -> Vec<Received> {
         if matches!(self.ap_mode(), 3 | 6) {
             return Vec::new();
@@ -628,7 +633,7 @@ impl<R: Fullmac + 'static> Device<R> {
                 self.power_save.store(2, Ordering::Release);
             }
             state.clear_transmit();
-            for _ in 0..32 {
+            for _ in 0..Self::RX_STEP_BUDGET {
                 if state.station.runtime.pop_data().is_none() {
                     break;
                 }
@@ -662,7 +667,7 @@ impl<R: Fullmac + 'static> Device<R> {
         };
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut output = Vec::new();
-        for _ in 0..32 {
+        for _ in 0..Self::RX_STEP_BUDGET {
             if state.station.check_connection_policy().is_err() {
                 state.clear_transmit();
                 self.power_save.store(2, Ordering::Release);
