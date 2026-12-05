@@ -676,7 +676,7 @@ fn build_image(
         // Relocation pinned providers as it resolved them; a failed
         // load must drop those pins or the provider could never unload.
         crate::drop_provider_pins(&mut ctx.deps);
-        return Err(e);
+        return Err(LoadError::Relocator(e));
     }
 
     // Resolved before sealing so that every step which can fail is on the

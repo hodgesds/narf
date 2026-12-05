@@ -489,7 +489,11 @@ impl BlockDeviceSync for ModuleDisk {
 /// this to pin the owner while the mount holds the disk — Linux
 /// `bdev.c:994` (`try_module_get(disk->fops->owner)` on open).
 pub fn owner_of_disk(name: &str) -> Option<u64> {
-    DISKS.lock().iter().find(|d| d.name == name).map(|d| d.owner)
+    DISKS
+        .lock()
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| d.owner)
 }
 
 /// Disks `owner` has registered (test introspection).

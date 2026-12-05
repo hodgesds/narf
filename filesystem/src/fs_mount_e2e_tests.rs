@@ -370,7 +370,10 @@ fn smoke_mount_pin_hooks_pin_and_release_inner() -> TestResult {
 
     TestResult::Pass
 }
-kernel_test_in!("filesystem/e2e/mount", smoke_mount_pin_hooks_pin_and_release);
+kernel_test_in!(
+    "filesystem/e2e/mount",
+    smoke_mount_pin_hooks_pin_and_release
+);
 
 fn smoke_vfs_mount_read_unmount() -> TestResult {
     const CONTENT: &[u8] = b"hello from narf";

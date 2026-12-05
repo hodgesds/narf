@@ -6950,8 +6950,7 @@ impl VfsRegistry {
                 devname,
                 // The reattached old root shares the covering mount's
                 // hold on its owning module(s).
-                module_pins: covering_mount(&q[..], old_root)
-                    .and_then(|m| m.module_pins.clone()),
+                module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
             },
             None => {
                 let top = q
