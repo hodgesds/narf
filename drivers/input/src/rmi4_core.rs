@@ -42,10 +42,13 @@ use narf_input::{
 };
 
 pub use narf_input::rmi4::{
-    F01DeviceStatus, Finger, PdtEntry, Rmi4Error, TouchpadReport, F01_CONFIGURED,
-    F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH, F01_SLEEP_NORMAL, F01_SLEEP_RESERVED,
-    F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
-    F30_GPIO_LED, F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET,
+    f01_device_control_byte, F01DeviceStatus, Finger, PdtEntry, Rmi4Error, TouchpadReport,
+    F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH, F01_SLEEP_NORMAL,
+    F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL,
+    F01_STATUS_CONFIG_CRC_FAILURE, F01_STATUS_DEVICE_FAILURE, F01_STATUS_FIRMWARE_CRC_FAILURE,
+    F01_STATUS_FIRMWARE_INTEGRITY_FAILURE, F01_STATUS_INVALID_CONFIG, F01_STATUS_OK,
+    F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
+    F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET,
 };
 
 // ── F$01 Product info ──────────────────────────────────────────────
@@ -810,6 +813,123 @@ pub trait Rmi4Transport {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError>;
     /// Write `src` bytes to RMI4 register `addr`.
     fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError>;
+    /// Drop the host-side transport state a device reset
+    /// invalidates (issue #2774). The device flushes its own
+    /// state on reset — the SMBus v2 mapping table, the cached
+    /// page-select — and a host that keeps driving the stale
+    /// copy issues transfers against the wrong registers.
+    /// Linux: `rmi_smb_clear_state` (`rmi_smbus.c:223`) memsets
+    /// the mapping table on reset; the HID transport drops its
+    /// page cache the same way. The default is a no-op for
+    /// transports that keep no such state.
+    fn reset_transport(&mut self) {}
+}
+
+// ── F$01 reset detection + recovery (issue #2774) ─────────────────
+//
+// Linux (`drivers/input/rmi4/`, v7.4-rc5 `fe6ff8d5`):
+//   * `rmi_f01_attention` (`rmi_f01.c:682`) reads the F$01 device
+//     status on every F$01-source ATTN, warns on bootloader mode,
+//     and invokes the reset handler on UNCONFIGURED (`:700`);
+//     `rmi_f01_probe` (`:383`) fails probe on unconfigured status
+//     (`:562`).
+//   * `rmi_driver_reset_handler` (`rmi_driver.c:429`) re-reads the
+//     IRQ mask and re-applies per-function config (reset +
+//     config requests); `rmi_initial_reset` (`:837`) issues the
+//     reset command (`RMI_DEVICE_RESET_CMD` 0x01, `:34`) at probe
+//     and waits `DEFAULT_RESET_DELAY_MS` 100 ms (`:35`).
+//   * `rmi_smb_reset` (`rmi_smbus.c:260`) clears the mapping
+//     table + re-enables SMBus mode; `rmi_hid_reset`
+//     (`hid-rmi.c:507`) re-sets ATTN mode + the core reset
+//     handler.
+//
+// NARF's shape mirrors that, minus the pieces NARF does not own:
+// NARF holds no host-side IRQ mask (the interrupt map is derived
+// from the PDT, which survives a reset, and NARF never programs
+// the F$01 IRQ-enable mask at `control_base + 1`), so the
+// "re-read the IRQ mask" step has no NARF counterpart — the
+// re-applied config is the F$01 control byte, the only config
+// NARF writes. Likewise NARF issues the reset command only when
+// F$01 status actually reports a reset at bring-up, not
+// unconditionally at probe: the probe is synchronous (no delay
+// available) and a 100 ms stall on every healthy bind buys
+// nothing the status check does not already cover.
+
+/// F$01 command-register value that resets the device (Linux
+/// `RMI_DEVICE_RESET_CMD`, `rmi_driver.c:34`).
+pub const RMI_DEVICE_RESET_CMD: u8 = 0x01;
+
+/// Delay a resetting device needs before it answers again
+/// (Linux `DEFAULT_RESET_DELAY_MS`, `rmi_driver.c:35`). The
+/// async pumps sleep this long after a bring-up reset; the
+/// synchronous ATTN recovery path needs no delay — the device
+/// reset itself before asserting ATTN, so it is already alive
+/// enough to take the re-applied config (as in Linux's reset
+/// handler, which reconfigures immediately).
+pub const RMI_DEFAULT_RESET_DELAY_MS: u64 = 100;
+
+/// Read the F$01 device-status byte (`data_base + 0`, app notes
+/// §4.5.5) over the transport.
+pub fn read_f01_status(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<F01DeviceStatus, TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    let mut buf = [0u8; 1];
+    transport.read_block(f01.data_base as u16, &mut buf)?;
+    Ok(F01DeviceStatus::decode(buf[0]))
+}
+
+/// Issue the F$01 reset command (Linux `rmi_initial_reset`):
+/// write `RMI_DEVICE_RESET_CMD` to the F$01 command base.
+/// F$01 always lives on page 0, so the command base is used
+/// as-is (Linux: `pdt->page_start + pdt->command_base_addr`).
+pub fn issue_f01_reset(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<(), TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    transport.write_block(f01.command_base as u16, &[RMI_DEVICE_RESET_CMD])
+}
+
+/// Re-apply the F$01 device-control byte (sleep normal,
+/// `CONFIGURED`) — the "host has configured the device"
+/// handshake Linux's `rmi_f01_config` (`rmi_f01.c:584`) performs,
+/// and the whole of the per-function config NARF owns.
+pub fn apply_f01_config(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<(), TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
+    transport.write_block(f01.control_base as u16, &[ctrl])
+}
+
+/// Recover from a spontaneous device reset (Linux
+/// `rmi_driver_reset_handler`): drop the host-side transport
+/// state the reset flushed, release the pump's stale contacts
+/// (the device forgot every finger; the host must surface the
+/// lifts instead of tracking ghosts), and re-apply the F$01
+/// config. Returns the number of release (`Up`) events pushed.
+/// The reset command itself is NOT re-issued here — the device
+/// already reset itself; Linux's handler likewise reconfigures
+/// without resetting again.
+pub fn recover_from_reset(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+    state: &mut Rmi4PumpState,
+    node: Option<&DeviceNode>,
+) -> Result<usize, TransportError> {
+    transport.reset_transport();
+    let released = state.release_all(node, probe.sensor_bounds());
+    apply_f01_config(transport, probe)?;
+    Ok(released)
 }
 
 // ── Page Description Table walk ────────────────────────────────────
@@ -1197,6 +1317,24 @@ impl Rmi4PumpState {
         }
         self.last_button = btn;
         pushed
+    }
+
+    /// Release every tracked contact and the button (issue
+    /// #2774): pump one empty frame with the button released,
+    /// so each active slot surfaces an `Up` on the global ring
+    /// and the evdev node, then forget the slots. Used by the
+    /// reset-recovery path — a reset device forgot every finger,
+    /// and the host must not keep tracking ghosts — and by pump
+    /// teardown when the transport goes away (there is no
+    /// hot-unbind event in NARF; pump exit is the teardown
+    /// point). Returns the number of `Up` events pushed.
+    pub fn release_all(&mut self, node: Option<&DeviceNode>, bounds: Rmi4PumpBounds) -> usize {
+        // A positional all-absent frame, not an empty slice:
+        // `pump_contacts` only visits the slots the slice
+        // covers, so `&[]` would leave every active slot
+        // tracked (and silent) instead of releasing it.
+        let absent = [Rmi4Contact::default(); RMI4_PUMP_MAX_SLOTS];
+        self.pump_contacts(node, &absent, Some(false), bounds)
     }
 }
 

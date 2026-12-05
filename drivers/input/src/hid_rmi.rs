@@ -51,13 +51,14 @@ use alloc::vec::Vec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, decode_f12_sensor_tuning, find_function, parse_register_descriptor,
-    register_descriptor_header, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30Query, PdtEntry,
-    Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, TransportError, F01_DEVICE_CONTROL,
-    F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
-    F12_CTRL_SENSOR_TUNING, F12_DATA_OBJECT_DATA, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
-    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI4_FALLBACK_F11_MAX,
-    RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT, RMI4_PUMP_MAX_SLOTS, RMI_REG_DESC_PRESENCE_MAX,
+    build_interrupt_map, decode_f12_sensor_tuning, f01_device_control_byte, find_function,
+    parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ProductInfo,
+    F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
+    RmiRegDescriptor, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
+    F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING,
+    F12_DATA_OBJECT_DATA, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
+    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
+    RMI4_FALLBACK_MAX_COUNT, RMI4_PUMP_MAX_SLOTS, RMI_REG_DESC_PRESENCE_MAX,
     RMI_REG_DESC_STRUCT_MAX,
 };
 
@@ -423,6 +424,13 @@ impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
         let buf = encode_write_block(addr, src, self.output_report_size);
         self.io.output_report(&buf)
     }
+
+    fn reset_transport(&mut self) {
+        // The device flushed its state on reset; the cached
+        // page-select is stale (issue #2774 — same invalidation
+        // as the SMBus transport's mapping-table clear).
+        self.current_page = None;
+    }
 }
 
 // ── ATTN report intake ─────────────────────────────────────────────
@@ -579,6 +587,15 @@ impl<'d> HidRmiSession<'d> {
             .map_err(map_hid_error)?;
         self.current_page = Some(page);
         Ok(())
+    }
+
+    /// Drop the cached page-select (issue #2774): a device reset
+    /// invalidates the page the host thinks is selected, so the
+    /// next register access must re-issue the page write instead
+    /// of trusting the cache. The async-session mirror of
+    /// `Rmi4Transport::reset_transport`.
+    pub fn invalidate_page_cache(&mut self) {
+        self.current_page = None;
     }
 
     /// Read `dst.len()` bytes from RMI4 register `addr`.
@@ -843,6 +860,27 @@ impl<'d> HidRmiSession<'d> {
         let mut f12_sensor = None;
         if let Some(f) = &f12 {
             f12_sensor = self.decode_f12_sensor(f).await;
+        }
+        // F$01 status at bring-up (issue #2774, Linux
+        // `rmi_f01_probe` reads the status at `rmi_f01.c:553`):
+        // a device that reset before probe finished reports
+        // UNCONFIGURED here. Recover the same way the ATTN path
+        // does (Linux `rmi_hid_reset`, `hid-rmi.c:507`): drop
+        // the stale page cache, re-set ATTN mode, and re-apply
+        // the F$01 control byte. A failed status read proceeds
+        // as before — the first F$01-source ATTN runs the full
+        // recovery if the device is still unconfigured.
+        let mut status = [0u8; 1];
+        let reset_at_probe = self
+            .read_block(f01.data_base as u16, &mut status)
+            .await
+            .is_ok()
+            && F01DeviceStatus::decode(status[0]).reset_detected();
+        if reset_at_probe {
+            self.invalidate_page_cache();
+            let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
+            let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
+            let _ = self.write_block(f01.control_base as u16, &[ctrl]).await;
         }
         Ok(Rmi4DeviceProbe {
             table,

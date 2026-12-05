@@ -389,6 +389,45 @@ fn smoke_rmi4_f01_device_status_decode() -> TestResult {
 }
 kernel_test_in!("input/rmi4", smoke_rmi4_f01_device_status_decode);
 
+fn smoke_rmi4_f01_device_status_reset_and_fault() -> TestResult {
+    use crate::rmi4::F01DeviceStatus;
+    // Issue #2774: the reset trigger is UNCONFIGURED (bit 7,
+    // Linux `rmi_f01_attention`) or status code 1 ("Reset
+    // Occurred"); the hard-fault codes (2, 4–7) are observed,
+    // not recovered.
+    if !F01DeviceStatus::decode(0x80).reset_detected() {
+        return TestResult::Fail("unconfigured alone must trigger reset recovery");
+    }
+    if !F01DeviceStatus::decode(0x81).reset_detected() {
+        return TestResult::Fail("unconfigured + code 1 must trigger reset recovery");
+    }
+    if !F01DeviceStatus::decode(0x01).reset_detected() {
+        return TestResult::Fail("code 1 alone must trigger reset recovery");
+    }
+    if F01DeviceStatus::decode(0x00).reset_detected() {
+        return TestResult::Fail("code 0 configured must not trigger reset recovery");
+    }
+    if F01DeviceStatus::decode(0x40).reset_detected() {
+        return TestResult::Fail("bootloader mode alone must not trigger reset recovery");
+    }
+    for code in [0x02u8, 0x04, 0x05, 0x06, 0x07] {
+        let s = F01DeviceStatus::decode(code);
+        if s.reset_detected() {
+            return TestResult::Fail("fault codes must not trigger reset recovery");
+        }
+        if !s.status_is_fault() {
+            return TestResult::Fail("fault codes must classify as faults");
+        }
+    }
+    if F01DeviceStatus::decode(0x00).status_is_fault()
+        || F01DeviceStatus::decode(0x01).status_is_fault()
+    {
+        return TestResult::Fail("OK / reset-occurred must not classify as faults");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input/rmi4", smoke_rmi4_f01_device_status_reset_and_fault);
+
 fn smoke_rmi4_f01_device_control_byte_pack() -> TestResult {
     use crate::rmi4::{
         f01_device_control_byte, F01_CONFIGURED, F01_REPORT_RATE_HIGH, F01_SLEEP_NORMAL,

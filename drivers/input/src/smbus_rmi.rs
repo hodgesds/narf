@@ -504,6 +504,19 @@ impl<H: SmbusIo> Rmi4Transport for SmbusRmiTransport<H> {
             SmbusRmiVersion::V2 => self.v2_write_block(addr, src),
         }
     }
+
+    fn reset_transport(&mut self) {
+        // Linux `rmi_smb_clear_state` (`rmi_smbus.c:223`): the
+        // device flushed its mapping table on reset, so the
+        // host-side copy is stale — drop it (slots are
+        // re-programmed lazily by the next transfer) along with
+        // the v1 page cache, whose selected page the reset also
+        // invalidated. The negotiated version survives: it is a
+        // device property, re-read only by a fresh probe.
+        self.map = [MappingEntry::default(); RMI_SMB2_MAP_SIZE];
+        self.map_next = 0;
+        self.page = None;
+    }
 }
 
 /// Probe one SMBus address as an RMI4 touchpad: negotiate the
