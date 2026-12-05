@@ -346,6 +346,7 @@ fn futex_lock_pi(
         unsafe {
             (*uctx).futex_uaddr.store(0, Ordering::Release);
             (*uctx).futex_namespace.store(0, Ordering::Release);
+            (*uctx).futex_park_pi.store(false, Ordering::Release);
         }
     }
     let task = current_task_id();
@@ -455,7 +456,10 @@ fn futex_lock_pi(
             // The park loop re-validates the word against this, so an
             // unlock that rewrote it unparks even if its wake raced ahead.
             uc.futex_val.store(parked_on, Ordering::Release);
-            futex_park_publish(uc, uaddr, key, FUTEX_BITSET_MATCH_ANY);
+            // A PI locker parks as a PI waiter, so the unlock path may
+            // designate it; a plain waiter on the same word is refused
+            // -EINVAL instead (Refs #2574).
+            futex_park_publish(uc, uaddr, key, FUTEX_BITSET_MATCH_ANY, true);
             uc.sleep_deadline_ns.store(deadline, Ordering::Release);
             ctx.save_user_state(uc.state.get() as *mut u8);
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_YIELDED;
@@ -474,8 +478,11 @@ fn futex_lock_pi(
 }
 
 /// `kernel/futex/pi.c::futex_unlock_pi`: release the PI lock at `uaddr`.
-/// EFAULT, then EPERM unless the caller owns it. With tasks parked on it,
-/// ownership transfers DIRECTLY to the head waiter: the word is rewritten
+/// EFAULT, then EPERM unless the caller owns it. A plain `FUTEX_WAIT`
+/// waiter at the head is -EINVAL (Linux `__futex_unlock_pi`): the word
+/// stays owned, nobody is woken, and no PI waiter behind it is reached.
+/// With PI tasks parked on it, ownership transfers DIRECTLY to the head
+/// waiter: the word is rewritten
 /// with the head waiter's TID (keeping FUTEX_WAITERS while further waiters
 /// remain), and the waiter is woken. The woken waiter re-executes
 /// FUTEX_LOCK_PI, finds itself the owner with a handoff grant, and
@@ -504,8 +511,18 @@ fn futex_unlock_pi(ctx: &mut dyn TrapContext, uaddr: u64, key: FutexKey) {
     }
     // Designate BEFORE rewriting the word (see `futex_pi_designate_head`).
     // With no live head waiter this is None and the word below falls back
-    // to the old unowned shape.
-    let designated = futex_pi_designate_head(key, uaddr);
+    // to the old unowned shape. A plain waiter at the head is Linux's
+    // -EINVAL (`__futex_unlock_pi`: `top_waiter->pi_state == NULL`): the
+    // word stays owned, nobody is woken, and no PI waiter behind it is
+    // reached — the futex is inconsistent, and the caller is told so.
+    let designated = match futex_pi_designate_head(key, uaddr) {
+        FutexPiDesignationOutcome::Designated(designation) => Some(designation),
+        FutexPiDesignationOutcome::NoWaiter => None,
+        FutexPiDesignationOutcome::PlainHeadWaiter => {
+            ctx.set_return(SyscallReturn::ok((-EINVAL) as u64));
+            return;
+        }
+    };
     let newval = match &designated {
         Some(designation) => {
             (designation.linux_tid as u32 & FUTEX_TID_MASK)

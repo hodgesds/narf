@@ -133,6 +133,28 @@ fn queue(private: bool, uaddr: u64, bitset: u32, tid: u64) -> Result<Arc<AtomicU
     Ok(hits)
 }
 
+/// [`queue`] for a PI waiter: registers `tid` exactly as a parked
+/// `FUTEX_LOCK_PI` would, so `futex_unlock_pi` may designate it. A
+/// plain [`queue`] waiter on a PI word must be refused with -EINVAL
+/// (Refs #2574); the two helpers exist so tests can pin that distinction.
+fn queue_pi(
+    private: bool,
+    uaddr: u64,
+    bitset: u32,
+    tid: u64,
+) -> Result<Arc<AtomicU32>, &'static str> {
+    let hits = Arc::new(AtomicU32::new(0));
+    crate::handlers::__test_futex_register_current_pi(
+        private,
+        uaddr,
+        bitset,
+        tid,
+        counting_waker(hits.clone()),
+    )
+    .map_err(|_| "queueing a PI futex waiter failed")?;
+    Ok(hits)
+}
+
 // ════════════════════════════════════════════════════════════════════
 // Bug: non-private futexes were keyed globally by virtual address.
 // ════════════════════════════════════════════════════════════════════
@@ -1147,10 +1169,13 @@ fn smoke_abi_futex_pi_lock_unlock_protocol() -> TestResult {
         if futex_timeout(p, FUTEX_LOCK_PI | FUTEX_CLOCK_REALTIME, 0) != Some(ENOSYS) {
             return Err("FUTEX_LOCK_PI | FUTEX_CLOCK_REALTIME must be ENOSYS");
         }
-        // With a task parked: taking keeps FUTEX_WAITERS set, and the unlock
-        // hands the word to the waiters (no owner, WAITERS) and wakes one.
+        // With a PI task parked: taking keeps FUTEX_WAITERS set, and the
+        // unlock hands the word to the waiters (no owner, WAITERS) and
+        // wakes one. T1 is a PI waiter with no live task ctx, so no grant
+        // can be recorded and the old-shape fallback runs (cf. the
+        // handoff test's T2).
         const T1: u64 = 0x7e_0052;
-        let parked = queue(true, p, MATCH_ANY, T1)?;
+        let parked = queue_pi(true, p, MATCH_ANY, T1)?;
         let r = (|| {
             if p_op(FUTEX_LOCK_PI) != Some(0) || get() != (me | PI_WAITERS) {
                 return Err("taking a PI futex with a parked waiter must set FUTEX_WAITERS");
@@ -1181,10 +1206,10 @@ kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_lock_unlock_protocol);
 /// The harness cannot really park (no yield hook), so the head waiter is
 /// a real registered task whose `LOCK_PI` re-execution is driven by
 /// switching the harness's current task to it (`set_task`); its queue
-/// entry is the same one a parked `FUTEX_WAIT` would register. The
-/// second waiter is a ctx-less fake tid, which the unlock path cannot
-/// designate — it exercises the old-shape fallback and proves the
-/// second waiter is still reached once the head releases.
+/// entry is registered as a PI waiter, exactly as a parked `FUTEX_LOCK_PI`
+/// would register. The second waiter is a ctx-less fake tid, which the
+/// unlock path cannot designate — it exercises the old-shape fallback
+/// and proves the second waiter is still reached once the head releases.
 fn smoke_abi_futex_pi_ordered_handoff() -> TestResult {
     with_setup(|| {
         let me = call(Syscall::Gettid.raw(), a0(0)).ok_or("gettid")? as u32;
@@ -1204,8 +1229,8 @@ fn smoke_abi_futex_pi_ordered_handoff() -> TestResult {
         crate::handlers::register_pid_task_mapping(w1_id, w1_id);
         crate::handlers::register_task_to_pid(w1_id, w1_id);
         const T2: u64 = 0x7e_0055;
-        let woken1 = queue(true, p, MATCH_ANY, w1_id)?;
-        let woken2 = queue(true, p, MATCH_ANY, T2)?;
+        let woken1 = queue_pi(true, p, MATCH_ANY, w1_id)?;
+        let woken2 = queue_pi(true, p, MATCH_ANY, T2)?;
         let r = (|| {
             // Owner takes with two waiters queued: FUTEX_WAITERS set.
             if p_op(FUTEX_LOCK_PI) != Some(0) || get() != (me | PI_WAITERS) {
@@ -1256,6 +1281,164 @@ fn smoke_abi_futex_pi_ordered_handoff() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_ordered_handoff);
+
+/// A plain `FUTEX_WAIT` waiter parked on a PI word must never receive a
+/// PI designation (Refs #2574): the park loop registers plain waits and
+/// PI lock waits on the same slot 0, so the old `slot == FUTEX_PARK_SLOT`
+/// test could not tell them apart and the unlock path could transfer the
+/// lock (grant + word) to a task that will never call `LOCK_PI`, bricking
+/// the word until that task dies.
+///
+/// Linux (`kernel/futex/pi.c::__futex_unlock_pi` at v7.4-rc5): the top
+/// waiter is taken as-is, and a top waiter with no `pi_state` is
+/// -EINVAL — the word stays owned, nobody is woken, and no PI waiter
+/// behind it is reached. The three legs pin each half: a plain waiter
+/// alone at the head, a plain waiter ahead of a genuine PI waiter, and
+/// a genuine PI waiter ahead of a plain waiter (which still hands off —
+/// and whose new owner then also gets -EINVAL while the plain waiter
+/// remains at the head).
+fn smoke_abi_futex_pi_plain_waiter_is_not_designated() -> TestResult {
+    with_setup(|| {
+        let me = call(Syscall::Gettid.raw(), a0(0)).ok_or("gettid")? as u32;
+        let word = core::sync::atomic::AtomicU32::new(0);
+        let p = &word as *const _ as u64;
+        let get = || word.load(Ordering::SeqCst);
+        let p_op = |op: u64| futex(p, op | FUTEX_PRIVATE_FLAG, 0, 0);
+        // A real registered task, so the unlock path COULD carry a grant
+        // on its ctx: under the old slot-0 test this waiter would have
+        // been designated. Its Linux TID resolves back to itself.
+        let plain_id = narf_scheduler::alloc_task_id().raw();
+        if plain_id as u32 == me {
+            return Err("plain waiter task id must differ from the owner's TID");
+        }
+        let plain = crate::task::Task::new_registered(plain_id, plain_id);
+        crate::handlers::register_pid_task_mapping(plain_id, plain_id);
+        crate::handlers::register_task_to_pid(plain_id, plain_id);
+        // A genuine PI waiter: driven through a real `FUTEX_LOCK_PI`
+        // (EAGAIN in the harness — no yield hook — after setting
+        // `FUTEX_WAITERS`), then published exactly as `futex_lock_pi`
+        // does and registered by the park loop, which stamps it PI from
+        // the task's park flag.
+        let pi_id = narf_scheduler::alloc_task_id().raw();
+        if pi_id as u32 == me || pi_id == plain_id {
+            return Err("PI waiter task id must differ from the owner and the plain waiter");
+        }
+        let pi = crate::task::Task::new_registered(pi_id, pi_id);
+        crate::handlers::register_pid_task_mapping(pi_id, pi_id);
+        crate::handlers::register_task_to_pid(pi_id, pi_id);
+        // Drive the PI waiter through LOCK_PI and publish the park state
+        // exactly as `futex_lock_pi` does, then run the park loop's
+        // register-and-check as the waiter and assert it resolves Stay
+        // (the waiter is now queued as a PI waiter). `hits` counts its
+        // wakes.
+        let register_pi_waiter = |hits: Arc<AtomicU32>| -> Result<(), &'static str> {
+            let key =
+                crate::handlers::get_futex_key(true, p).map_err(|_| "get_futex_key failed")?;
+            // Seqlock order: sample the generation BEFORE the word read
+            // below (and before LOCK_PI's own internal read — nothing
+            // can bump in between in the single-threaded harness, so
+            // this is the generation LOCK_PI sampled).
+            let gen = crate::handlers::futex_gen_key(key);
+            set_task(pi_id);
+            if p_op(FUTEX_LOCK_PI) != Some(EAGAIN) {
+                set_task(FAKE_TASK);
+                return Err("PI waiter LOCK_PI must return EAGAIN in the harness");
+            }
+            let parked_on = get();
+            if parked_on != me | PI_WAITERS {
+                set_task(FAKE_TASK);
+                return Err("PI waiter LOCK_PI must set FUTEX_WAITERS");
+            }
+            crate::user_task::with_user_task_ctx(pi_id, |uc| {
+                uc.futex_park_gen.store(gen, Ordering::Release);
+                uc.futex_val.store(parked_on, Ordering::Release);
+                crate::handlers::futex_park_publish(uc, p, key, MATCH_ANY, true);
+            })
+            .ok_or("PI waiter task ctx is gone")?;
+            let waker = counting_waker(hits);
+            let check = crate::user_task::with_user_task_ctx(pi_id, |uc| {
+                crate::handlers::futex_park_register_and_check(uc, pi_id, &waker)
+            })
+            .ok_or("PI waiter task ctx is gone")?;
+            set_task(FAKE_TASK);
+            if !matches!(check, crate::handlers::FutexParkCheck::Stay) {
+                return Err("PI waiter park registration must resolve Stay");
+            }
+            Ok(())
+        };
+        let r = (|| {
+            // Owner takes the lock.
+            if p_op(FUTEX_LOCK_PI) != Some(0) || get() != me {
+                return Err("owner LOCK_PI must take the free word");
+            }
+            // Leg A — a plain waiter alone at the head: the unlock must
+            // refuse -EINVAL, leave the word owned, and wake nobody.
+            // (Under the old slot-0 test this waiter was designated and
+            // the word was transferred to it.)
+            let plain_hits = queue(true, p, MATCH_ANY, plain_id)?;
+            if p_op(FUTEX_UNLOCK_PI) != Some(EINVAL) || get() != me {
+                return Err("unlocking to a plain head waiter must be EINVAL, word owned");
+            }
+            let queued = crate::handlers::futex_waiter_count_key(
+                crate::handlers::get_futex_key(true, p).map_err(|_| "get_futex_key failed")?,
+            );
+            if plain_hits.load(Ordering::Acquire) != 0 || queued != 1 {
+                return Err("a refused plain head waiter must stay queued, unwoken");
+            }
+            // Leg B — the plain waiter ahead of a genuine PI waiter:
+            // Linux does not skip the plain waiter to reach the PI one.
+            let pi_hits_b = Arc::new(AtomicU32::new(0));
+            register_pi_waiter(pi_hits_b.clone())?;
+            if p_op(FUTEX_UNLOCK_PI) != Some(EINVAL) || get() != me | PI_WAITERS {
+                return Err("unlocking past a plain head waiter must be EINVAL, word owned");
+            }
+            if plain_hits.load(Ordering::Acquire) != 0 || pi_hits_b.load(Ordering::Acquire) != 0 {
+                return Err("a refused unlock must wake neither waiter");
+            }
+            // Leg C — the PI waiter at the head, the plain waiter behind:
+            // the handoff still goes to the PI waiter, and only to it.
+            crate::handlers::__test_futex_drop_current(true, p, plain_id);
+            crate::handlers::__test_futex_drop_current(true, p, pi_id);
+            let pi_hits = Arc::new(AtomicU32::new(0));
+            register_pi_waiter(pi_hits.clone())?;
+            let plain_hits_c = queue(true, p, MATCH_ANY, plain_id)?;
+            if p_op(FUTEX_UNLOCK_PI) != Some(0) || get() != (pi_id as u32 | PI_WAITERS) {
+                return Err("unlocking to a PI head waiter must transfer the word to it");
+            }
+            if pi_hits.load(Ordering::Acquire) != 1 || plain_hits_c.load(Ordering::Acquire) != 0 {
+                return Err("unlocking to a PI head waiter must wake only it");
+            }
+            // The head waiter re-executes LOCK_PI as itself: the grant
+            // turns the owner==me check into an acquire, not EDEADLK.
+            set_task(pi_id);
+            if p_op(FUTEX_LOCK_PI) != Some(0) || get() != (pi_id as u32 | PI_WAITERS) {
+                set_task(FAKE_TASK);
+                return Err("the designated head waiter must acquire via its handoff grant");
+            }
+            // The new owner releases with the plain waiter at the head:
+            // -EINVAL again, word still owned — the futex is
+            // inconsistent, and the caller is told so.
+            if p_op(FUTEX_UNLOCK_PI) != Some(EINVAL) || get() != (pi_id as u32 | PI_WAITERS) {
+                set_task(FAKE_TASK);
+                return Err("unlocking to a plain head waiter must be EINVAL, word owned");
+            }
+            set_task(FAKE_TASK);
+            Ok(())
+        })();
+        set_task(FAKE_TASK);
+        crate::handlers::__test_futex_drop_current(true, p, plain_id);
+        crate::handlers::__test_futex_drop_current(true, p, pi_id);
+        crate::task::abort_prepared_registration(&plain);
+        crate::task::abort_prepared_registration(&pi);
+        crate::handlers::release_reaped_task(plain_id);
+        crate::handlers::release_reaped_task(pi_id);
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/futex",
+    smoke_abi_futex_pi_plain_waiter_is_not_designated
+);
 
 /// The handoff's in-flight rule (`futex_lock_pi`): a designated waiter
 /// whose deadline has passed must NOT time out while the unlock path is
@@ -1381,7 +1564,7 @@ fn smoke_abi_futex_pi_waiters_registration_gen_guard() -> TestResult {
             crate::user_task::with_user_task_ctx(w1_id, |uc| {
                 uc.futex_park_gen.store(gen, Ordering::Release);
                 uc.futex_val.store(parked_on, Ordering::Release);
-                crate::handlers::futex_park_publish(uc, p, key, MATCH_ANY);
+                crate::handlers::futex_park_publish(uc, p, key, MATCH_ANY, true);
             })
             .ok_or("waiter task ctx is gone")?;
             // Published but unregistered: the park target is set and no
