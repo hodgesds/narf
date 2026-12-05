@@ -2,6 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! File-bind/clone identity reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! fs/namespace.c::clone_mnt/__do_loopback: retain the selected root inode.
+//! NARF expresses that policy through FsInstance/FileMount and its own
+//! capability-gated mount registry; no Linux C is copied by this repair.
+//! Coherent lookup identity additionally follows include/linux/path.h::path
+//! and fs/namei.c::path_get at that HEAD: retain the selected mount and dentry
+//! together before a callback can change the mount topology.
+//!
 //! narf-filesystem — VFS core, path resolution, mount tree, initramfs.
 //!
 //! Spec: `filesystem/specification/spec.md`. Stage-3 scope per
@@ -5296,6 +5304,16 @@ impl MountNamespace {
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..]))
     }
 
+    /// Resolve filesystem, canonical root, relative path, and mount identity
+    /// from one routing snapshot. The identity is `(mount_id, is_mount_root)`;
+    /// no registry lock or RCU read guard is held while `f` runs.
+    pub fn resolve_absolute_with_root_identity<R, F>(&self, abs: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+    {
+        self.store().resolve_absolute_with_root_identity(abs, f)
+    }
+
     /// Resolve an absolute path whose remaining component walk cannot cross
     /// another mount, returning the covering mount id alongside the usual
     /// filesystem-relative path. The registry lock is released before `f`.
@@ -5411,6 +5429,11 @@ impl MountNamespace {
         Some(f(&*fs, a_dir, a_leaf, b_dir, b_leaf))
     }
 
+    /// Mount identity and root membership in this namespace's visible view.
+    pub fn mount_identity_at(&self, abs: &str) -> Option<(u64, bool)> {
+        self.store().mount_identity_at(abs)
+    }
+
     /// Clone the filesystem object of the visible mount covering `abs`.
     ///
     /// Equal-length entries are mount stacks; the newest entry wins, matching
@@ -5427,19 +5450,10 @@ impl MountNamespace {
         self.store().mount_devname_at(abs)
     }
 
-    /// Clone the visible directory subtree rooted at `abs`.
+    /// Clone the visible file or directory rooted at `abs` as a detached tree.
     pub fn clone_tree_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
         let mount = self.store().lookup_covering_mount(abs)?;
-        let rel = &abs[mount.rel_start..];
-        let root_path = join_root_path(&mount.fs.show_root(), rel);
-        let root = resolve_directory_cached(mount.root, rel)?;
-        Some(Arc::new(BindMount {
-            root,
-            fs_name: String::from(mount.fs.name()),
-            backing_identity: mount.fs.backing_identity(),
-            source: mount.fs.clone(),
-            root_path,
-        }) as Arc<dyn FsInstance>)
+        build_clone_fs(&mount.fs, mount.root, &abs[mount.rel_start..]).ok()
     }
 
     /// List the mount paths in this namespace.
@@ -5972,6 +5986,27 @@ fn join_root_path(root: &str, rel: &str) -> String {
     out
 }
 
+/// Preserve the directory resolver's cached identity and dot-component
+/// semantics, then allow an ordinary file leaf or an existing file mount.
+fn build_clone_fs(
+    source_fs: &Arc<dyn FsInstance>,
+    source_root: Arc<Dentry>,
+    rel: &str,
+) -> Result<Arc<dyn FsInstance>, FsError> {
+    if source_fs.root_file().is_none() {
+        if let Some(root) = resolve_directory_cached(source_root.clone(), rel) {
+            return Ok(Arc::new(BindMount {
+                root,
+                fs_name: String::from(source_fs.name()),
+                backing_identity: source_fs.backing_identity(),
+                source: source_fs.clone(),
+                root_path: join_root_path(&source_fs.show_root(), rel),
+            }));
+        }
+    }
+    build_bind_fs(source_fs, source_root, rel)
+}
+
 /// Build the `FsInstance` for binding the node at relative path `rel` within
 /// `source_fs`: a directory leaf becomes a [`BindMount`], a FILE leaf a
 /// [`FileMount`] (so `mount --bind <file> <target>` works, which systemd relies
@@ -5988,6 +6023,12 @@ fn build_bind_fs(
     let fs_name = String::from(source_fs.name());
     let root_path = join_root_path(&source_fs.show_root(), rel);
     let comps: alloc::vec::Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    // Linux `clone_mnt(old, old_path.dentry, ...)` retains the selected
+    // inode, including a file at an existing mount root. FileMount::root()
+    // is only an empty compatibility directory, never that inode.
+    if comps.is_empty() && source_fs.root_file().is_some() {
+        return Ok(source_fs.clone());
+    }
     let source_root_dir = source_root.directory().ok_or(FsError::NotFound)?;
     if comps.is_empty() {
         // Binding the source mount's root directory itself.
@@ -6741,9 +6782,16 @@ impl VfsRegistry {
             })
     }
 
+    /// ID and root membership of the visible mount covering `abs`, sampled
+    /// from one routing generation. Open descriptions retain both values.
+    pub fn mount_identity_at(&self, abs: &str) -> Option<(u64, bool)> {
+        self.lookup_covering_mount(abs)
+            .map(|mount| (mount.id, mount.rel_start == abs.len()))
+    }
+
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
-        self.lookup_covering_mount(abs).map(|mount| mount.id)
+        self.mount_identity_at(abs).map(|identity| identity.0)
     }
 
     /// Unmount the FS at `path`. The `handle` cap must be live and
@@ -6851,6 +6899,20 @@ impl VfsRegistry {
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..]))
     }
 
+    /// Resolve filesystem, canonical root, relative path, and mount identity
+    /// from one routing snapshot. Retaining this tuple together prevents a
+    /// concurrent overmount from pairing an old inode with a newer mount ID.
+    /// The identity is `(mount_id, is_mount_root)`; no registry lock or RCU
+    /// read guard is held while `f` runs.
+    pub fn resolve_absolute_with_root_identity<R, F>(&self, abs: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+    {
+        let mount = self.lookup_covering_mount(abs)?;
+        let identity = (mount.id, mount.rel_start == abs.len());
+        Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..], identity))
+    }
+
     /// Namespace-aware counterpart of
     /// [`VfsRegistry::resolve_absolute_single_mount`].
     pub fn resolve_absolute_single_mount<R, F>(&self, abs: &str, f: F) -> Option<R>
@@ -6886,19 +6948,10 @@ impl VfsRegistry {
             .and_then(|mount| mount.devname.as_deref().map(String::from))
     }
 
-    /// Clone the directory subtree rooted at `abs` as a detached filesystem.
+    /// Clone the visible file or directory rooted at `abs` as a detached tree.
     pub fn clone_tree_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
         let mount = self.lookup_covering_mount(abs)?;
-        let rel = &abs[mount.rel_start..];
-        let root_path = join_root_path(&mount.fs.show_root(), rel);
-        let root = resolve_directory_cached(mount.root, rel)?;
-        Some(Arc::new(BindMount {
-            root,
-            fs_name: String::from(mount.fs.name()),
-            backing_identity: mount.fs.backing_identity(),
-            source: mount.fs.clone(),
-            root_path,
-        }) as Arc<dyn FsInstance>)
+        build_clone_fs(&mount.fs, mount.root, &abs[mount.rel_start..]).ok()
     }
 
     /// Resolve `abs` to its parent directory + leaf name and run

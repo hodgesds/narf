@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! The FileName constructor retains mount-root metadata consistently with
+//! Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad, include/linux/fs.h::file::f_path
+//! and fs/stat.c::vfs_statx_fd; the queue implementation is otherwise unchanged.
+//!
 //! Batch 8 — POSIX message queues (`mq_*`) and inotify watches.
 //!
 //! Both are fd-backed objects living in the per-task fd table like every
@@ -758,7 +762,15 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
     .flatten();
     if let Some((ops, description)) = opened {
         let is_dir = matches!(ops.stat().mode.file_type, narf_filesystem::FileType::Dir);
-        crate::fd::names::bind(&description, path, mount_id, is_dir);
+        // Sample the root bit with its mount id, then retain it on the open
+        // description. Looking up the pathname again during statx would
+        // describe a later overmount instead of this descriptor's f_path.
+        let identity = crate::handlers::mount_namespace_of(task).map_or_else(
+            || narf_filesystem::registry().mount_identity_at(&path),
+            |ns| ns.mount_identity_at(&path),
+        );
+        let mount_root = identity.is_some_and(|(id, root)| Some(id) == mount_id && root);
+        crate::fd::names::bind(&description, path, mount_id, mount_root, is_dir);
     }
 }
 

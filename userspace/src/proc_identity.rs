@@ -12,6 +12,23 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
 
+// Linux semantic reference (local reference HEAD
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad): kernel/fork.c
+// set_mm_exe_file/get_mm_exe_file/dup_mm_exe_file. Retain the executable
+// object across rename, unlink, chroot and fork; a pathname is display data.
+#[derive(Clone)]
+pub(crate) struct ExecutableFile {
+    pub ops: Arc<dyn narf_filesystem::FileOps>,
+    pub mount_id: Option<u64>,
+    pub mount_root: bool,
+}
+
+impl core::fmt::Debug for ExecutableFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ExecutableFile")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ImageMapping {
     pub start: u64,
@@ -52,6 +69,7 @@ impl Comm {
 pub(crate) struct Snapshot {
     pub comm: Option<Comm>,
     pub exe: Option<Arc<String>>,
+    pub exe_file: Option<ExecutableFile>,
     pub argv: Option<Arc<Vec<u8>>>,
     pub environ: Option<Arc<Vec<u8>>>,
     pub auxv: Option<Arc<Vec<u8>>>,
@@ -201,6 +219,7 @@ mod tests {
             let _child = crate::task::Task::new_registered(CHILD, CHILD);
             let bytes = Arc::new(alloc::vec![0x5a; 64 * 1024]);
             let exe = Arc::new(String::from("/bin/parent"));
+            let executable = narf_filesystem::memfs::new_anon_file();
             let mappings = Arc::new(alloc::vec![ImageMapping {
                 start: 0x1000,
                 end: 0x2000,
@@ -215,6 +234,11 @@ mod tests {
                 state.environ = Some(bytes.clone());
                 state.auxv = Some(bytes.clone());
                 state.exe = Some(exe.clone());
+                state.exe_file = Some(ExecutableFile {
+                    ops: executable.clone(),
+                    mount_id: Some(41),
+                    mount_root: false,
+                });
                 state.mappings = Some(mappings.clone());
             });
             inherit(PARENT, CHILD);
@@ -226,6 +250,22 @@ mod tests {
                 {
                     return Err("clone copied immutable bytes instead of sharing them");
                 }
+            }
+            if !Arc::ptr_eq(
+                &inherited
+                    .exe_file
+                    .as_ref()
+                    .ok_or("executable object missing")?
+                    .ops,
+                &executable,
+            ) {
+                return Err("fork copied or lost the retained executable object");
+            }
+            crate::handlers::set_proc_exe_with_file(CHILD, "/bin/replaced", None);
+            if read(CHILD, |state| state.exe_file.is_some()) != Some(false)
+                || read(PARENT, |state| state.exe_file.is_some()) != Some(true)
+            {
+                return Err("exec replacement affected the parent's executable object");
             }
             if !Arc::ptr_eq(inherited.exe.as_ref().ok_or("exe missing")?, &exe)
                 || !Arc::ptr_eq(

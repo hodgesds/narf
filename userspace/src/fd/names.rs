@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Mount-root identity reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! include/linux/fs.h::file::f_path and fs/stat.c::vfs_statx_fd. The opened
+//! mount-root fact is retained with NARF's existing shared name metadata.
+//!
 //! What an open file names — the `file->f_path` half of
 //! [`OpenFileDescription`].
 //!
@@ -40,6 +44,9 @@ pub(crate) struct FileName {
     pub(crate) path: Arc<str>,
     /// The mount the file was opened through (`mnt_id` in `fdinfo`).
     pub(crate) mount_id: Option<u64>,
+    /// Whether the opened dentry was this mount's root. Retained with the
+    /// open description across overmounts, detach, dup and SCM_RIGHTS.
+    pub(crate) mount_root: bool,
     /// Whether it names a directory (the close event says so).
     pub(crate) is_dir: bool,
     /// `d_unlinked`: the name was removed, or replaced by a rename, while
@@ -110,12 +117,14 @@ pub(crate) fn bind(
     file: &Arc<OpenFileDescription>,
     path: String,
     mount_id: Option<u64>,
+    mount_root: bool,
     is_dir: bool,
 ) {
     let path: Arc<str> = Arc::from(path);
     let previous = file.name.lock().replace(FileName {
         path: Arc::clone(&path),
         mount_id,
+        mount_root,
         is_dir,
         deleted: false,
     });
@@ -132,6 +141,7 @@ pub(crate) fn bind_unlinked(file: &OpenFileDescription, path: String, mount_id: 
     *file.name.lock() = Some(FileName {
         path: Arc::from(path),
         mount_id,
+        mount_root: false,
         is_dir: false,
         deleted: true,
     });

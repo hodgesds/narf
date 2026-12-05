@@ -470,13 +470,20 @@ deny. The id-map proc files retain host-absolute namespace-owner inode IDs,
 matching Linux `task_dump_owner()` and allowing the creator to open them
 before the first map is installed.
 
+`statx(fd, NULL/"", AT_EMPTY_PATH, ...)` returns the mount-root attribute
+retained by that open description, including O_PATH file and directory roots.
+Dup, fork and descriptor transfer share it; a later overmount or detach does
+not reclassify an older descriptor by its pathname. Anonymous/O_TMPFILE
+inodes are not mount roots.
+
 Linux `statx(2)` returns a stable `STATX_MNT_ID` whenever the resolved path
 has a covering NARF mount, even when the request mask names only basic fields.
 This is a deliberately useful Linux-permitted superset: service managers use
 the mount ID together with type and inode to decide whether inherited API
 filesystems are already mounted. `STATX_ATTR_MOUNT_ROOT` is advertised on
-every response and set exactly when the resolved path is the visible mount
-root, which is the modern systemd API-filesystem mount probe.
+every response. Pathname queries set it when the resolved path is the visible
+mount root; descriptor queries use the retained open-description identity.
+These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
 rounds a non-page-multiple length upward. It removes only the overlapping
@@ -987,7 +994,8 @@ observe changes made through any alias.
 
 The description also carries what the file names (`fd::names::FileName`, Linux
 `file->f_path`): the host-absolute, symlink-free path the open resolved, the
-mount it was opened through, and whether that name has since been removed.
+mount it was opened through, whether its opened dentry was that mount's root,
+and whether that name has since been removed.
 Every descriptor of the file — a `dup`, another `CLONE_FILES` thread, a forked
 child, an `SCM_RIGHTS` or `pidfd_getfd` receiver — therefore reads one name,
 whichever task asks, and closing the last one retires it; no per-task or
@@ -1783,9 +1791,32 @@ jumped by every path syscall: `resolve_cwd_path` and friends rewrite
 through the link reach the directory `N` names. A descriptor with no name
 (a pipe, a socket, a removed directory) is left as written and the walk's
 errno is Linux's (ENOTDIR for a non-directory, ENOENT under a dead one).
-`/proc/{self,thread-self,<pid>}/{root,cwd,exe}` are magic links whose target
-is an ordinary pathname. Following one — through `open(2)` or a path `stat`
-— restarts the walk at that pathname, so `open("/proc/<pid>/root",
+Executable magic-link stat follows Linux's retained `mm->exe_file` object
+(`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
+`proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`). Exec publishes the opened
+executable object together with its display name only at image commit. The
+selected mount ID and mount-root fact are captured in the same namespace lookup
+as the normal executable inode; a pathless fd image pins its FileOps and shared
+open-description metadata in the same fd-table lookup before copying bytes.
+Closing or reusing that fd cannot change the retained image. Fork
+shares that reference, replacement retires it outside the identity lock, and
+exit releases it. A followed stat through an actual procfs `exe` inode
+therefore retains the executable's identity after rename, unlink, or a later
+chroot, including lookup relative to a proc directory fd opened before chroot.
+Ordinary pathname lookup still obeys the current root; a proc-shaped fake
+symlink cannot acquire this behavior. Ptrace filesystem-credential access
+checks apply to the target, and `AT_SYMLINK_NOFOLLOW` still describes the
+procfs symlink itself. `statx` uses the retained executable's mount facts
+alongside its inode, including when the proc node is bound at another filename;
+unknown retained facts stay unknown instead of being filled from the proc
+pathname. These are retained metadata snapshots, not a complete live Linux
+`struct path`: mount topology and readlink rendering do not become live object
+references. Display-path rendering and executable-object lifetime are separate: this does not implement rename/deletion updates to readlink text.
+
+The remaining `/proc/{self,thread-self,<pid>}/{root,cwd,exe}` fallback uses
+its rendered target pathname. Following one through `open(2)`, or through a
+path `stat` without a retained executable object, restarts the walk at that pathname, so `open("/proc/<pid>/root",
 O_DIRECTORY)` yields the task's root directory and `stat("/proc/self/cwd")`
 describes a directory. The filesystem-local resolver cannot do this on its
 own: it restarts an absolute symlink target at the owning filesystem's mount

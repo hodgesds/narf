@@ -113,6 +113,14 @@ impl PidExtFile {
 }
 
 impl FileOps for PidExtFile {
+    // Linux semantic reference (local reference HEAD
+    // b90c984d615e8ce2af96f5b1411a962d83fed2ad): fs/proc/base.c
+    // proc_exe_link/proc_pid_get_link. The syscall layer validates the actual
+    // proc inode before jumping to the retained executable, never its spelling.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }

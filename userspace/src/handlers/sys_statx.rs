@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+// FD mount-root identity checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+// fs/stat.c::vfs_statx_fd and include/linux/fs.h::file::f_path. Pin the
+// inode operations and retained description in the same fd-table lookup.
+// Followed executable magic links use the retained target mount facts, as
+// fs/proc/base.c::proc_exe_link and fs/stat.c::vfs_statx use the jumped path.
 #[allow(unused_imports)]
 use super::*;
 
@@ -112,8 +117,17 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // on `statx(AT_EMPTY_PATH)` of a `/proc/self` fd. Cloning the Arc also
         // shortens the critical section to a single refcount bump — the 5
         // read-only FileOps queries no longer run under the lock.
-        let ops = fd::with_table(task, |t| t.get(dirfd as u32).map(|e| e.ops.clone())).flatten();
-        let st = ops.map(|ops| {
+        let opened = fd::with_table(task, |t| {
+            t.get(dirfd as u32)
+                .map(|entry| entry.ops.clone())
+                .zip(t.description(dirfd as u32))
+        })
+        .flatten();
+        let Some((ops, description)) = opened else {
+            ctx.set_return(errno_ret(EBADF));
+            return;
+        };
+        let st = {
             let (uid, gid) = ops.owners();
             (
                 ops.stat(),
@@ -123,25 +137,22 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
                 gid,
                 ops.inode_attrs(),
             )
-        });
-        let Some(st) = st else {
-            // vfs_statx_fd's `fd_empty(f)` arm. A closed descriptor is EBADF,
-            // never ENOENT: the caller asked about an fd, not a name.
-            ctx.set_return(errno_ret(EBADF));
-            return;
         };
         // The mount id of the mount this fd resides on. systemd's
         // path_is_root_at / fds_inode_and_mount_same compare STATX_MNT_ID to
         // distinguish a bind/pivoted root from the real root; absent it,
         // statx_mount_same returns -ENODATA and a service's mount-namespace
         // setup fails with 226/EXIT_NAMESPACE (systemd-udevd et al.).
-        // An O_PATH fd does not currently retain a mount-root marker.  Its
-        // mount identity remains available, while pathname statx below
-        // carries STATX_ATTR_MOUNT_ROOT for systemd's mount-point probe.
+        // The descriptor retains the opened dentry's mount-root bit with
+        // that identity. systemd probes O_PATH descriptors using AT_EMPTY_PATH;
+        // a later bind over the same pathname cannot change the old fd.
+        // Retain the same description as the queried inode: a CLONE_FILES
+        // sibling may close/reuse the descriptor number while queries run.
+        let name = description.name();
         (
             Ok(st),
-            crate::mqueue::fd_mount_id(task, dirfd as u32),
-            false,
+            name.as_ref().and_then(|name| name.mount_id),
+            name.is_some_and(|name| name.mount_root),
             alloc::string::String::new(),
         )
     } else {
@@ -248,12 +259,22 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         #[cfg(not(feature = "container"))]
         let ns_stat = None;
-        let st = match ns_stat {
-            Some(st) => Ok(st),
-            None => stat_ino_path_dir_aware_ext(&path_owned, follow_final),
+        let (st, executable_mount) = match ns_stat {
+            Some(st) => (Ok(st), None),
+            None => match stat_ino_path_dir_aware_with_mount(&path_owned, follow_final) {
+                Ok((st, mount)) => (Ok(st), mount),
+                Err(error) => (Err(error), None),
+            },
         };
-        let is_mount_root = current_path_is_mount_root(&path_owned);
-        let mnt = current_mount_id_at(&path_owned);
+        // An executable magic link changes the path being described. Never
+        // combine its inode with the proc link's mount ID/root attribute.
+        // Some((None, false)) deliberately retains an unknown target identity.
+        let (mnt, is_mount_root) = executable_mount.unwrap_or_else(|| {
+            (
+                current_mount_id_at(&path_owned),
+                current_path_is_mount_root(&path_owned),
+            )
+        });
         (st, mnt, is_mount_root, path_owned)
     };
 

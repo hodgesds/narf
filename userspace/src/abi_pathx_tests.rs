@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! FD mount-root fixture reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! fs/stat.c::vfs_statx_fd and fs/namespace.c::clone_mnt. Synthetic ABI
+//! calls cover retained identity across self-bind, dup and detach; no C copied.
+//!
 //! Linux syscall ABI conformance — path/fs *at + utimes group.
 //!
 //! The path/fs syscalls the first pass skipped: the `*at` directory-fd
@@ -5581,6 +5585,84 @@ fn smoke_abi_pathx_statx_errnos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_pathx_statx_errnos);
+
+// systemd's path_is_mount_point_full opens an O_PATH descriptor and asks
+// statx(AT_EMPTY_PATH) for STATX_ATTR_MOUNT_ROOT. The bit belongs to the
+// descriptor's opened mount+dentry, not whatever later covers that pathname.
+fn smoke_abi_pathx_statx_fd_retains_mount_root() -> TestResult {
+    with_memfs("/p2", "p2", &[("f", b"hi")], || {
+        const O_PATH: u64 = 0x20_0000;
+        const ROOT_BIT: u64 = 0x2000;
+        let file_path = b"/p2/f\0";
+        let root_path = b"/p2\0";
+        let open = |path: &[u8]| -> Result<u64, &'static str> {
+            match call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, path.as_ptr() as u64, O_PATH, 0),
+            ) {
+                Some(fd) if fd >= 0 => Ok(fd as u64),
+                _ => Err("O_PATH open failed"),
+            }
+        };
+        let check = |fd: u64, root: bool| -> Result<(), &'static str> {
+            let mut sx = [0u8; 256];
+            if call_statx(
+                fd,
+                0,
+                AT_EMPTY_PATH,
+                STATX_BASIC_STATS,
+                sx.as_mut_ptr() as u64,
+            ) != Some(0)
+            {
+                return Err("statx O_PATH/AT_EMPTY_PATH failed");
+            }
+            let attrs = u64::from_ne_bytes(sx[8..16].try_into().unwrap());
+            let supported = u64::from_ne_bytes(sx[56..64].try_into().unwrap());
+            if supported & ROOT_BIT == 0 || (attrs & ROOT_BIT != 0) != root {
+                return Err("statx fd returned the wrong mount-root bit");
+            }
+            Ok(())
+        };
+        let before = open(file_path)?;
+        let directory = open(root_path)?;
+        check(before, false)?;
+        check(directory, true)?;
+        let ns = narf_filesystem::MountNamespace::snapshot_global();
+        crate::handlers::install_mount_namespace(FAKE_TASK, ns.clone());
+        let result = (|| {
+            let auth = narf_filesystem::bootstrap_mount_authority();
+            ns.bind_mount_on_top(&auth, "/p2/f", "/p2/f")
+                .map_err(|_| "file self-bind failed")?;
+            // This old fd remains on the original parent mount.
+            check(before, false)?;
+            let bound = open(file_path)?;
+            check(bound, true)?;
+            let alias = match call(Syscall::Dup.raw(), a0(bound)) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("dup of file mount fd failed"),
+            };
+            check(alias, true)?;
+            // Model a detached mount while its open descriptions survive.
+            ns.unmount("/p2/f")
+                .map_err(|_| "file mount detach failed")?;
+            check(bound, true)?;
+            check(alias, true)?;
+            check(before, false)?;
+            let after = open(file_path)?;
+            check(after, false)?;
+            for fd in [bound, alias, after] {
+                let _ = call(Syscall::Close.raw(), a0(fd));
+            }
+            Ok(())
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        for fd in [before, directory] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pathx_statx_fd_retains_mount_root);
 
 // The AT_EMPTY_PATH branch: `statx(fd, "", AT_EMPTY_PATH, …)` goes through
 // do_statx_fd → vfs_statx_fd, which reports -EBADF for a dead descriptor and

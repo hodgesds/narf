@@ -2,13 +2,16 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+// File-mount root classification checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+// fs/namespace.c::clone_mnt/__do_loopback/graft_tree. NARF keeps the
+// source inode through its own FileMount adapter; this repair copies no C.
 #[allow(unused_imports)]
 use super::*;
 
 fn current_file_exists(path: &str) -> bool {
-    current_resolve_absolute(path, |_fs, root, rel| {
+    current_resolve_absolute(path, |fs, root, rel| {
         if rel.is_empty() {
-            return false;
+            return fs.root_file().is_some();
         }
         matches!(
             poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel)),
@@ -651,7 +654,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // non-NULL name, and `vfs_create_mount` stores `fc->source ?: "none"` as
     // `mnt_devname`: the string as the caller passed it, before any
     // resolution, which is what `/proc/mounts` prints for it.
-    let devname = if args.arg0 == 0 { "none" } else { source.as_str() };
+    let devname = if args.arg0 == 0 {
+        "none"
+    } else {
+        source.as_str()
+    };
     ctx.set_return(match fs_type.init(&request) {
         Ok(fs) => {
             match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {

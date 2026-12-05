@@ -1122,7 +1122,7 @@ fn smoke_abi_proc_arch_prctl_neg() -> TestResult {
                             "arch_prctl ARCH_SET_GS(>= TASK_SIZE_MAX) was not -EPERM"
                         } else {
                             "arch_prctl ARCH_SET_FS(>= TASK_SIZE_MAX) was not -EPERM"
-                        })
+                        });
                     }
                 }
             }
@@ -1152,7 +1152,7 @@ fn smoke_abi_proc_arch_prctl_gs_round_trip() -> TestResult {
                 match call(Syscall::ArchPrctl.raw(), a1(ARCH_SET_GS, base)) {
                     Some(0) => {}
                     Some(v) if v == EINVAL => {
-                        return Err("arch_prctl ARCH_SET_GS is still -EINVAL (unimplemented)")
+                        return Err("arch_prctl ARCH_SET_GS is still -EINVAL (unimplemented)");
                     }
                     _ => return Err("arch_prctl ARCH_SET_GS(valid base) did not return 0"),
                 }
@@ -2536,7 +2536,9 @@ fn smoke_abi_proc_wait4_pgid_selects_group() -> TestResult {
             let neg = (-(GB_LEADER_PID as i64)) as u64;
             match call(Syscall::Wait4.raw(), a3(neg, 0, 0, 0)) {
                 Some(v) if v as u64 == C2_PID => Ok(()),
-                Some(v) if v as u64 == C1_PID => Err("wait4(-pgid) reaped the first-queued child in the WRONG group — pgid filter missing (collapsed to any child)"),
+                Some(v) if v as u64 == C1_PID => Err(
+                    "wait4(-pgid) reaped the first-queued child in the WRONG group — pgid filter missing (collapsed to any child)",
+                ),
                 _ => Err("wait4(-pgid) returned an unexpected result"),
             }
         };
@@ -2585,7 +2587,9 @@ fn smoke_abi_proc_waitid_pgid_selects_group() -> TestResult {
             // C2 consumed; C1 (group A) must remain. wait4(-1) now reaps C1.
             match call(Syscall::Wait4.raw(), a3((-1i64) as u64, 0, 0, 0)) {
                 Some(v) if v as u64 == C1_PID => Ok(()),
-                Some(v) if v as u64 == C2_PID => Err("waitid(P_PGID, group B) reaped the WRONG (group A) child — pgid filter missing"),
+                Some(v) if v as u64 == C2_PID => Err(
+                    "waitid(P_PGID, group B) reaped the WRONG (group A) child — pgid filter missing",
+                ),
                 _ => Err("follow-up wait4 returned an unexpected result"),
             }
         })();
@@ -2631,7 +2635,7 @@ fn smoke_abi_proc_wait4_pgid_echild_when_group_empty() -> TestResult {
                 _ => {
                     return Err(
                         "wait4(-pgidA, WNOHANG) with a living group-A child should return 0",
-                    )
+                    );
                 }
             }
             // Group B has NO child of PARENT → ECHILD (the old any-child check
@@ -2639,7 +2643,9 @@ fn smoke_abi_proc_wait4_pgid_echild_when_group_empty() -> TestResult {
             let neg_b = (-(GB_LEADER_PID as i64)) as u64;
             match call(Syscall::Wait4.raw(), a3(neg_b, 0, WNOHANG, 0)) {
                 Some(v) if v == ECHILD => Ok(()),
-                Some(0) => Err("wait4(-pgidB, WNOHANG) returned 0 despite no child in group B — has_living_child ignored the pgid"),
+                Some(0) => Err(
+                    "wait4(-pgidB, WNOHANG) returned 0 despite no child in group B — has_living_child ignored the pgid",
+                ),
                 _ => Err("wait4(-pgidB, WNOHANG) returned an unexpected result"),
             }
         })();
@@ -4030,7 +4036,7 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
             match call(Syscall::Fork.raw(), a0(0)) {
                 Some(v) if v == EAGAIN => {}
                 Some(v) if v == ENOMEM => {
-                    return Err("a fork past pids.max reached the address-space path")
+                    return Err("a fork past pids.max reached the address-space path");
                 }
                 _ => return Err("a fork past pids.max was not -EAGAIN"),
             }
@@ -4079,7 +4085,7 @@ fn smoke_abi_proc_rlimit_nproc_refuses_fork() -> TestResult {
         match call(Syscall::Fork.raw(), a0(0)) {
             Some(v) if v == EAGAIN => {}
             Some(v) if v == ENOMEM => {
-                return Err("RLIMIT_NPROC was checked after the address space, not before")
+                return Err("RLIMIT_NPROC was checked after the address space, not before");
             }
             _ => return Err("fork over RLIMIT_NPROC was not -EAGAIN"),
         }
@@ -4200,7 +4206,7 @@ fn smoke_abi_proc_rlimit_nproc_defers_setuid_failure_to_execve() -> TestResult {
         match call(Syscall::Execve.raw(), a2(path.as_ptr() as u64, 0, 0)) {
             Some(v) if v == EAGAIN => {}
             Some(v) if v == ENOENT => {
-                return Err("the deferred RLIMIT_NPROC failure ran after path resolution")
+                return Err("the deferred RLIMIT_NPROC failure ran after path resolution");
             }
             _ => return Err("execve after an over-quota set*uid() was not -EAGAIN"),
         }
@@ -4596,3 +4602,272 @@ fn smoke_abi_proc_tracer_of_any_takes_a_task_id() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi", smoke_abi_proc_tracer_of_any_takes_a_task_id);
+
+// Linux semantic reference (local reference HEAD
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad): fs/proc/base.c
+// proc_exe_link/proc_pid_get_link, fs/namei.c nd_jump_link, and
+// kernel/fork.c dup_mm_exe_file. This drives real procfs nodes and fstatat,
+// rather than testing the pathname parser against a guessed target.
+fn smoke_abi_proc_exe_stat_retains_inode_across_chroot_unlink() -> TestResult {
+    use narf_filesystem::FsInstance;
+    const AT_FDCWD: u64 = (-100i64) as u64;
+    const O_DIRECTORY: u64 = 0o200000;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    with_setup(|| {
+        let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        let image = MemFs::with_seeds("exe-image", &[("program", b"executable image")]);
+        let executable = image
+            .root()
+            .lookup("program")
+            .ok_or("missing executable inode")?;
+        let ino = executable.ino();
+        let image_mount = registry()
+            .mount(&auth, "/exe-image", image)
+            .map_err(|_| "mount image fixture")?;
+        let proc_mount = registry()
+            .mount(&auth, "/exe-proc", narf_filesystem::procfs::ProcFs)
+            .map_err(|_| "mount real procfs fixture")?;
+        let jail_mount = registry()
+            .mount(&auth, "/exe-jail", MemFs::new("exe-jail"))
+            .map_err(|_| "mount empty jail fixture")?;
+        crate::handlers::set_proc_exe_with_file(
+            FAKE_TASK,
+            "/exe-image/program",
+            Some(executable.clone()),
+        );
+        let expected_mount = registry()
+            .mount_identity_at("/exe-image/program")
+            .ok_or("missing executable mount identity")?;
+        let bound = registry()
+            .bind_mount(&auth, "/exe-proc/self/exe", "/exe-jail/mapped-image")
+            .map_err(|_| "bind actual exe inode at an arbitrary filename")?;
+        let bound_mount = registry()
+            .mount_identity_at("/exe-jail/mapped-image")
+            .ok_or("missing proc-file bind mount identity")?;
+        let result = (|| {
+            if expected_mount.1 || !bound_mount.1 || expected_mount.0 == bound_mount.0 {
+                return Err("fixture must distinguish image and proc-file mount identities");
+            }
+            if call_symlink(
+                c"/mapped-image".as_ptr() as u64,
+                c"/exe-jail/image-link".as_ptr() as u64,
+            ) != Some(0)
+                || call_symlink(
+                    c"/exe-image/program".as_ptr() as u64,
+                    c"/exe-jail/exe".as_ptr() as u64,
+                ) != Some(0)
+            {
+                return Err("create ordinary symlink aliases");
+            }
+            let procfd = match call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, c"/exe-proc".as_ptr() as u64, O_DIRECTORY, 0),
+            ) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("open proc dirfd before chroot"),
+            };
+            // Rename and unlink the actual mapped inode. A retained path must
+            // still refer to it, never a new file created at the same name.
+            if call_rename(
+                c"/exe-image/program".as_ptr() as u64,
+                c"/exe-image/moved".as_ptr() as u64,
+            ) != Some(0)
+                || call_unlink(c"/exe-image/moved".as_ptr() as u64) != Some(0)
+            {
+                return Err("rename/unlink executable fixture");
+            }
+            if call(Syscall::Chroot.raw(), a0(c"/exe-jail".as_ptr() as u64)) != Some(0) {
+                return Err("chroot into empty fixture");
+            }
+            let stat = |path: &[u8], flags| {
+                let mut st = [0u8; 256];
+                let rc = call(
+                    Syscall::Newfstatat.raw(),
+                    a3(procfd, path.as_ptr() as u64, st.as_mut_ptr() as u64, flags),
+                );
+                (rc, st)
+            };
+            for path in [
+                c"self/exe".to_bytes_with_nul(),
+                c"thread-self/exe".to_bytes_with_nul(),
+            ] {
+                let (rc, st) = stat(path, 0);
+                if rc != Some(0) || stat_mode(&st) & 0o170000 != 0o100000 {
+                    return Err("followed proc exe did not land on retained regular inode");
+                }
+                if u64::from_ne_bytes(st[8..16].try_into().unwrap()) != ino {
+                    return Err("proc exe stat changed executable inode after unlink/chroot");
+                }
+                let (rc, st) = stat(path, AT_SYMLINK_NOFOLLOW);
+                if rc != Some(0) || stat_mode(&st) & 0o170000 != 0o120000 {
+                    return Err("NOFOLLOW must describe proc exe symlink");
+                }
+            }
+            // An actual proc exe can be a file-root bind with any name, or
+            // reached through an ordinary symlink. Validation is by inode
+            // type, never the final component's spelling.
+            for path in [c"/mapped-image".as_ptr(), c"/image-link".as_ptr()] {
+                let mut st = [0u8; 256];
+                if call_stat(path as u64, st.as_mut_ptr() as u64) != Some(0)
+                    || u64::from_ne_bytes(st[8..16].try_into().unwrap()) != ino
+                    || stat_mode(&st) & 0o170000 != 0o100000
+                {
+                    return Err("actual exe alias did not land on retained inode");
+                }
+            }
+            use crate::handlers::linux_compat::{
+                Statx, STATX_ATTR_MOUNT_ROOT, STATX_INO, STATX_MNT_ID,
+            };
+            for (flags, mount, file_type) in [
+                (0, expected_mount, 0o100000),
+                (AT_SYMLINK_NOFOLLOW, bound_mount, 0o120000),
+            ] {
+                let mut st = Statx::default();
+                if call(
+                    Syscall::Statx.raw(),
+                    a4(
+                        AT_FDCWD,
+                        c"/mapped-image".as_ptr() as u64,
+                        flags,
+                        (STATX_INO | STATX_MNT_ID) as u64,
+                        &mut st as *mut _ as u64,
+                    ),
+                ) != Some(0)
+                    || st.stx_mask & STATX_MNT_ID == 0
+                    || st.stx_mnt_id != mount.0
+                    || (st.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0) != mount.1
+                    || st.stx_mode & 0o170000 != file_type
+                    || (flags == 0 && st.stx_ino != ino)
+                {
+                    return Err("statx mixed proc pathname mount facts with executable inode");
+                }
+            }
+            let mut fake = [0u8; 256];
+            if call_stat(c"/exe".as_ptr() as u64, fake.as_mut_ptr() as u64) != Some(ENOENT)
+                || call_lstat(c"/exe".as_ptr() as u64, fake.as_mut_ptr() as u64) != Some(0)
+                || stat_mode(&fake) & 0o170000 != 0o120000
+            {
+                return Err("ordinary exe-named symlink acquired proc magic-link semantics");
+            }
+            // Retaining exe must not make its ordinary old pathname reachable
+            // through the process's new root.
+            let mut st = [0u8; 256];
+            if call(
+                Syscall::Newfstatat.raw(),
+                a3(
+                    AT_FDCWD,
+                    c"/exe-image/program".as_ptr() as u64,
+                    st.as_mut_ptr() as u64,
+                    0,
+                ),
+            ) != Some(ENOENT)
+            {
+                return Err("ordinary pathname escaped chroot through exe identity");
+            }
+            // A real proc inode must still enforce ptrace FSCREDS access;
+            // exposing the inode identity is not authority to follow it.
+            const TARGET: u64 = FAKE_TASK - 1;
+            let target = crate::task::Task::new_registered(TARGET, TARGET);
+            crate::handlers::register_task_to_pid(TARGET, TARGET);
+            crate::handlers::register_pid_task_mapping(TARGET, TARGET);
+            crate::handlers::set_proc_exe_with_file(
+                TARGET,
+                "/exe-image/program",
+                Some(executable.clone()),
+            );
+            let other = alloc::ffi::CString::new(alloc::format!("{TARGET}/exe"))
+                .map_err(|_| "numeric exe path")?;
+            let denied = if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) == Some(0) {
+                stat(other.to_bytes_with_nul(), 0).0 == Some(EACCES)
+            } else {
+                false
+            };
+            crate::handlers::__test_forget_task_pid(TARGET);
+            crate::task::release_task(TARGET);
+            drop(target);
+            if !denied {
+                return Err("following another owner's exe must return EACCES");
+            }
+            call(Syscall::Close.raw(), a0(procfd));
+            Ok(())
+        })();
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        let _ = registry().unmount(&bound, "/exe-jail/mapped-image");
+        let _ = registry().unmount(&jail_mount, "/exe-jail");
+        let _ = registry().unmount(&proc_mount, "/exe-proc");
+        let _ = registry().unmount(&image_mount, "/exe-image");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/proc_exe",
+    smoke_abi_proc_exe_stat_retains_inode_across_chroot_unlink
+);
+
+// Linux reference b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+// fs/exec.c::do_open_execat and kernel/fork.c::set_mm_exe_file keep the
+// opened source, rather than reopening a descriptor after reading its bytes.
+fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
+    with_setup(|| {
+        let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        let original_bytes = [0x31u8; 96];
+        let replacement_bytes = [0x72u8; 96];
+        let mount = registry()
+            .mount(
+                &auth,
+                "/exe-fd-source",
+                MemFs::with_seeds(
+                    "exe-fd-source",
+                    &[
+                        ("original", &original_bytes),
+                        ("replacement", &replacement_bytes),
+                    ],
+                ),
+            )
+            .map_err(|_| "mount fd image fixture")?;
+        let result = (|| {
+            let fd = call_open(c"/exe-fd-source/original".as_ptr() as u64, 0)
+                .filter(|fd| *fd >= 0)
+                .ok_or("open original image")? as u64;
+            let original = crate::fd::with_table(FAKE_TASK, |table| {
+                table.get(fd as u32).map(|entry| entry.ops.clone())
+            })
+            .flatten()
+            .ok_or("pin original image inode")?;
+            let expected_mount = registry()
+                .mount_identity_at("/exe-fd-source/original")
+                .ok_or("original image mount facts")?;
+            let image = crate::handlers::read_fd_image(FAKE_TASK, fd as u32)
+                .ok_or("copy pinned fd image")?;
+            if call(Syscall::Close.raw(), a0(fd)) != Some(0) {
+                return Err("close original descriptor");
+            }
+            let replacement = call_open(c"/exe-fd-source/replacement".as_ptr() as u64, 0)
+                .filter(|fd| *fd >= 0)
+                .ok_or("open replacement image")? as u64;
+            let replacement_ops = crate::fd::with_table(FAKE_TASK, |table| {
+                table.get(replacement as u32).map(|entry| entry.ops.clone())
+            })
+            .flatten()
+            .ok_or("replacement inode")?;
+            let replacement_ino = replacement_ops.ino();
+            let same = alloc::sync::Arc::ptr_eq(&original, &image.file.ops)
+                && image.bytes == original_bytes
+                && image.file.ops.ino() != replacement_ino
+                && image.file.mount_id == Some(expected_mount.0)
+                && image.file.mount_root == expected_mount.1;
+            call(Syscall::Close.raw(), a0(replacement));
+            if replacement != fd || !same {
+                return Err("fd reuse changed captured image bytes, inode or mount identity");
+            }
+            Ok(())
+        })();
+        let _ = registry().unmount(&mount, "/exe-fd-source");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/proc_exe",
+    smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse
+);

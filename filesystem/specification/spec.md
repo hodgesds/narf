@@ -514,6 +514,11 @@ pub fn resolve_absolute_with_root(
     f: impl FnOnce(&dyn FsInstance, Arc<Dentry>, &str) -> R,
 ) -> Option<R>; // canonical mount root + filesystem-relative path
 
+pub fn resolve_absolute_with_root_identity(
+    abs: &str,
+    f: impl FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+) -> Option<R>; // canonical root + relative path + (mount id, is mount root)
+
 pub fn with_mount_root(
     path: &str,
     f: impl FnOnce(&dyn FsInstance, Arc<Dentry>) -> R,
@@ -565,6 +570,17 @@ pub fn begin_path_mutation(
   filesystem, root, or replaced snapshot is never destroyed under the lock.
   Path walkers use `resolve_absolute_with_root`; metadata-only callers may use
   `resolve_absolute` without receiving the canonical root.
+  `resolve_absolute_with_root_identity`, on both `VfsRegistry` and
+  `MountNamespace`, obtains the filesystem, canonical root, relative suffix,
+  mount ID, and mount-root flag from the same selected attachment. Callers
+  retaining an opened inode retain this identity rather than querying the
+  current topology again after a filesystem callback or I/O. A callback may
+  overmount or detach the selected path; its references and identity still
+  describe the original selection. The root flag is true exactly when the
+  relative suffix is empty. This pairing follows Linux
+  `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+  `include/linux/path.h::path` and `fs/namei.c::path_get`; NARF uses owned
+  filesystem/dentry references and its own mount ID, without copying Linux C.
 - `Dentry` is the VFS name object, not a synonym for `DirOps` or `FileOps`.
   It has stable parent/name identity while hashed, carries either positive
   inode-operation references or an explicit negative state, and has a
@@ -1627,6 +1643,11 @@ Linux-compat mount namespaces hold a private snapshot of the mount table.
 Mount, bind-mount, and unmount operations after `CLONE_NEWNS` mutate that
 snapshot only. Private tables permit mount stacking; path resolution and
 unmount select the most recently attached mount at an equal path.
+`mount_identity_at(path)` returns the covering mount ID and whether `path`
+is its root from one routing snapshot, in either a registry or namespace.
+Open descriptions can retain that identity without querying a later mount
+that covers the same spelling.
+
 Every attachment receives a nonzero mount ID, and `mount_id_at` reports the
 newest visible mount so Linux `name_to_handle_at(2)` can expose mount identity.
 Open file descriptions retain the mount ID visible at open time, including for
@@ -1748,7 +1769,12 @@ A recursive bind whose normalized source and target are identical stacks the
 root only; its descendants are already attached at the required paths.
 Nested `unshare(CLONE_NEWNS)` and `clone(CLONE_NEWNS)` copy the caller's
 current private table rather than rebuilding from the global registry.
-`clone_tree_at` exposes an arbitrary directory subtree as a detached
+Binding an existing file mount root, including a repeated self-bind, retains
+the source file and its backing inode instead of exposing a directory.
+This identity rule follows Linux `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+`fs/namespace.c::clone_mnt` / `__do_loopback`; NARF retains its own
+capability-gated mount registry and filesystem adapters.
+`clone_tree_at` retains either a file or a directory subtree as a detached
 filesystem root for Linux `open_tree(2)` / `open_tree_attr(2)` and later
 `move_mount(2)`. `open_tree_attr(2)` validates the extensible Linux
 `mount_attr` record and its trailing extension bytes before publishing the
@@ -2451,7 +2477,12 @@ Procfs advertises the Linux filesystem type `proc`. Its magic links
 (`/proc/self`, `/proc/thread-self`, and per-task `exe`, `cwd`, `root`, `fd`,
 and namespace links) report symlink mode with `st_size == 0`, matching Linux;
 callers must use `readlink(2)` rather than infer a target length from stat
-metadata. A magic link's target is rendered in the READER's root
+metadata. The real `PidExtFile` exposes its existing `FileOps::as_any` downcast
+so the syscall layer can validate an executable magic inode before using the
+retained executable file; a pathname's spelling does not confer magic-link
+behavior. This follows `fs/proc/base.c::proc_exe_link/proc_pid_get_link` in
+Linux reference HEAD `b90c984d615e8ce2af96f5b1411a962d83fed2ad`.
+ A magic link's target is rendered in the READER's root
 frame, as Linux `d_path()` does (`fs/d_path.c`, reached from
 `proc_pid_readlink`): `/proc/<pid>/root` reads back as `/` whenever the target
 task's root is the reader's own — the case for every process inside one
