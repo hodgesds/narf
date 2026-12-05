@@ -501,3 +501,351 @@ fn smoke_module_wire_sched_scan_records() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_sched_scan_records);
+
+fn ap_config() -> crate::ApConfig {
+    crate::ApConfig {
+        ssid: b"narf-ap".to_vec(),
+        beacon_head: alloc::vec![0x80, 0x00, 0x00, 0x00],
+        beacon_tail: alloc::vec![0x01, 0x08, 0x82, 0x84, 0x8b, 0x96],
+        probe_resp: Some(alloc::vec![0x50, 0x00, 0x00, 0x00]),
+        beacon_interval: 100,
+        dtim_period: 2,
+        frequency_mhz: 2437,
+        channel_width: 0,
+        center_freq1_mhz: None,
+        center_freq2_mhz: None,
+        hidden_ssid: 0,
+        privacy: true,
+        mbssid: None,
+        mbssid_elems: alloc::vec![],
+        ema_rnr_elems: alloc::vec![],
+        fils_discovery: None,
+        unsol_bcast_probe_resp: None,
+        ftm_responder: None,
+        twt_responder: false,
+        he_obss_pd: None,
+        he_bss_color: None,
+    }
+}
+
+fn ap_settings() -> crate::ApStartSettings {
+    crate::ApStartSettings {
+        auth_type: Some(0),
+        wpa_versions: Some(2),
+        pairwise_ciphers: Some(alloc::vec![0x000f_ac04]),
+        group_cipher: Some(0x000f_ac04),
+        akms: Some(alloc::vec![0x000f_ac02]),
+        control_port: crate::ControlPort {
+            enabled: true,
+            ethertype: 0x888e,
+            no_encrypt: false,
+            over_nl80211: true,
+            no_preauth: false,
+        },
+        p2p_go: None,
+    }
+}
+
+/// `EVENT_AP_START` round-trips, including the multi-frame case with every
+/// optional sub-configuration present; oversize and malformed records are
+/// refused.
+fn smoke_module_wire_ap_start_round_trip() -> TestResult {
+    let config = ap_config();
+    let settings = ap_settings();
+    let Some(bytes) = encode_ap_start(7, &config, &settings) else {
+        return TestResult::Fail("AP START not encodable");
+    };
+    if decode_ap_start(&bytes) != Some((7, config.clone(), settings.clone())) {
+        return TestResult::Fail("AP START did not round-trip");
+    }
+    // Multi-frame case: every optional sub-configuration present.
+    let mut full = config.clone();
+    full.mbssid = Some(crate::MbssidConfig {
+        index: 1,
+        tx_ifindex: Some(3),
+        ema: true,
+    });
+    full.mbssid_elems = alloc::vec![alloc::vec![0x01, 0x02]];
+    full.ema_rnr_elems = alloc::vec![alloc::vec![0x03]];
+    full.fils_discovery = Some(crate::FilsDiscoveryConfig {
+        min_interval_tu: 20,
+        max_interval_tu: 40,
+        template: alloc::vec![0x04, 0x05],
+    });
+    full.unsol_bcast_probe_resp = Some(crate::UnsolBcastProbeRespConfig {
+        interval_tu: 10,
+        template: alloc::vec![0x06],
+    });
+    full.ftm_responder = Some(crate::FtmResponderConfig {
+        lci: alloc::vec![0x07],
+        civicloc: alloc::vec![0x08, 0x09],
+    });
+    full.twt_responder = true;
+    full.he_obss_pd = Some(crate::HeObssPdConfig {
+        min_offset: 1,
+        max_offset: 2,
+        non_srg_max_offset: 3,
+        sr_ctrl: 4,
+        bss_color_bitmap: [5, 6],
+        partial_bssid_bitmap: [7, 8],
+    });
+    full.he_bss_color = Some(crate::HeBssColorConfig {
+        color: 9,
+        disabled: false,
+        partial: true,
+    });
+    let mut full_settings = settings.clone();
+    full_settings.p2p_go = Some(crate::P2pGoPowerSave {
+        ctwindow_tu: Some(10),
+        opportunistic: Some(true),
+    });
+    let Some(full_bytes) = encode_ap_start(8, &full, &full_settings) else {
+        return TestResult::Fail("full AP START not encodable");
+    };
+    if decode_ap_start(&full_bytes) != Some((8, full, full_settings)) {
+        return TestResult::Fail("full AP START did not round-trip");
+    }
+    let mut long_ssid = config.clone();
+    long_ssid.ssid = alloc::vec![0x41; 33];
+    let mut long_head = config.clone();
+    long_head.beacon_head = alloc::vec![0x00; 481];
+    let mut long_probe = config.clone();
+    long_probe.probe_resp = Some(alloc::vec![0x00; 4033]);
+    let mut truncated = bytes.clone();
+    truncated.truncate(bytes.len() - 1);
+    let mut extended = bytes.clone();
+    extended.push(0);
+    let mut bad_bool = bytes.clone();
+    bad_bool[8] = 2;
+    if encode_ap_start(7, &long_ssid, &settings).is_some()
+        || encode_ap_start(7, &long_head, &settings).is_some()
+        || encode_ap_start(7, &long_probe, &settings).is_some()
+        || decode_ap_start(&truncated).is_some()
+        || decode_ap_start(&extended).is_some()
+        || decode_ap_start(&bad_bool).is_some()
+    {
+        return TestResult::Fail("malformed AP START accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-wire",
+    smoke_module_wire_ap_start_round_trip
+);
+
+fn station_config() -> crate::StationConfig {
+    crate::StationConfig {
+        mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        aid: 1,
+        listen_interval: 10,
+        supported_rates: alloc::vec![0x82, 0x84, 0x8b, 0x96],
+        wme: Some(true),
+        uapsd_queues: None,
+        uapsd_max_sp: None,
+        mfp: Some(false),
+        capability: Some(0x0431),
+        ext_capability: None,
+        ht_capability: None,
+        vht_capability: None,
+        he_capability: None,
+        he_6ghz_capability: None,
+        authorized: Some(true),
+        station_tx_power: Some(crate::StationTxPower::Limited(20)),
+    }
+}
+
+/// `EVENT_AP_SET_BEACON`, `EVENT_AP_ADD_STA` / `EVENT_AP_SET_STA` and
+/// `EVENT_AP_ADD_KEY` round-trip; oversize and malformed records refused.
+fn smoke_module_wire_ap_beacon_station_key_round_trip() -> TestResult {
+    let Some(beacon) = encode_ap_beacon(11, Some(&[0x80, 0x00]), None, Some(&[0x50])) else {
+        return TestResult::Fail("AP beacon not encodable");
+    };
+    if decode_ap_beacon(&beacon)
+        != Some((
+            11,
+            Some(alloc::vec![0x80, 0x00]),
+            None,
+            Some(alloc::vec![0x50]),
+        ))
+    {
+        return TestResult::Fail("AP beacon did not round-trip");
+    }
+    let mut long_head = beacon.clone();
+    long_head.push(0);
+    if encode_ap_beacon(11, Some(&[0x00; 481]), None, None).is_some()
+        || encode_ap_beacon(11, None, None, Some(&[0x00; 4033])).is_some()
+        || decode_ap_beacon(&long_head).is_some()
+        || decode_ap_beacon(&beacon[..beacon.len() - 1]).is_some()
+    {
+        return TestResult::Fail("malformed AP beacon accepted");
+    }
+    let station = station_config();
+    let Some(station_bytes) = encode_ap_station(12, &station) else {
+        return TestResult::Fail("AP station not encodable");
+    };
+    if decode_ap_station(&station_bytes) != Some((12, station.clone())) {
+        return TestResult::Fail("AP station did not round-trip");
+    }
+    let mut long_ht = station.clone();
+    long_ht.ht_capability = Some(alloc::vec![0x00; 27]);
+    if encode_ap_station(12, &long_ht).is_some()
+        || decode_ap_station(&station_bytes[..station_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("malformed AP station accepted");
+    }
+    let key = crate::KeyParams {
+        idx: 0,
+        pairwise: true,
+        peer: Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+        cipher: 0x000f_ac04,
+        key: alloc::vec![0x42; 16],
+        seq: alloc::vec![0u8; 6],
+        default_mgmt: false,
+    };
+    let Some(key_bytes) = encode_ap_key(13, &key) else {
+        return TestResult::Fail("AP key not encodable");
+    };
+    if decode_ap_key(&key_bytes) != Some((13, key.clone())) {
+        return TestResult::Fail("AP key did not round-trip");
+    }
+    let mut long_key = key.clone();
+    long_key.key = alloc::vec![0x00; 33];
+    if encode_ap_key(13, &long_key).is_some()
+        || decode_ap_key(&key_bytes[..key_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("malformed AP key accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-wire",
+    smoke_module_wire_ap_beacon_station_key_round_trip
+);
+
+/// `EVENT_AP_MGMT_TX`, `EVENT_AP_CONTROL_TX`, the small AP records,
+/// `OP_AP_RESULT` and `OP_AP_EVENT` round-trip; malformed records refused.
+fn smoke_module_wire_ap_tx_and_reports_round_trip() -> TestResult {
+    let mgmt = crate::MgmtTxRequest {
+        frequency_mhz: 2437,
+        frame: alloc::vec![
+            0x40, 0x00, 0, 0, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0
+        ],
+        offchannel_ok: false,
+        duration: 0,
+        no_cck: false,
+    };
+    let Some(mgmt_bytes) = encode_ap_mgmt_tx(21, 99, &mgmt) else {
+        return TestResult::Fail("AP mgmt TX not encodable");
+    };
+    let Some((seq, cookie, decoded)) = decode_ap_mgmt_tx(&mgmt_bytes) else {
+        return TestResult::Fail("AP mgmt TX did not decode");
+    };
+    if seq != 21
+        || cookie != 99
+        || decoded.frequency_mhz != mgmt.frequency_mhz
+        || decoded.frame != mgmt.frame
+        || decoded.offchannel_ok
+        || decoded.duration != 0
+        || decoded.no_cck
+        || decode_ap_mgmt_tx(&mgmt_bytes[..mgmt_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP mgmt TX did not round-trip");
+    }
+    let control = crate::ControlPortTxRequest::new(
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        0x888e,
+        alloc::vec![0x01, 0x02, 0x03],
+        false,
+        true,
+    );
+    let Some(control_bytes) = encode_ap_control_tx(22, &control) else {
+        return TestResult::Fail("AP control TX not encodable");
+    };
+    let Some((seq, decoded)) = decode_ap_control_tx(&control_bytes) else {
+        return TestResult::Fail("AP control TX did not decode");
+    };
+    if seq != 22
+        || decoded.dest != control.dest
+        || decoded.ethertype != control.ethertype
+        || decoded.no_encrypt != control.no_encrypt
+        || decoded.wait_for_ack != control.wait_for_ack
+        || decoded.pdu() != control.pdu()
+        || decode_ap_control_tx(&control_bytes[..control_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP control TX did not round-trip");
+    }
+    let del_sta = encode_ap_del_station(23, Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]), 3);
+    if decode_ap_del_station(&del_sta) != Some((23, Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]), 3))
+        || decode_ap_del_station(&del_sta[..del_sta.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP DEL_STATION did not round-trip");
+    }
+    let del_key = encode_ap_del_key(24, 1, true, None);
+    if decode_ap_del_key(&del_key) != Some((24, 1, true, None))
+        || decode_ap_del_key(&del_key[..del_key.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP DEL_KEY did not round-trip");
+    }
+    let default_key = encode_ap_default_key(25, 0, false, true, false, false);
+    if decode_ap_default_key(&default_key) != Some((25, 0, false, true, false, false))
+        || decode_ap_default_key(&default_key[..default_key.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP DEFAULT_KEY did not round-trip");
+    }
+    let Some(register) = encode_ap_register_frame(26, 0x00d0, &[0xaa, 0x00]) else {
+        return TestResult::Fail("AP REGISTER_FRAME not encodable");
+    };
+    if decode_ap_register_frame(&register) != Some((26, 0x00d0, alloc::vec![0xaa, 0x00]))
+        || encode_ap_register_frame(26, 0x00d0, &[0x00; 257]).is_some()
+        || decode_ap_register_frame(&register[..register.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP REGISTER_FRAME did not round-trip");
+    }
+    let Some(result) = encode_ap_result(27, EVENT_AP_MGMT_TX, 0, true) else {
+        return TestResult::Fail("AP RESULT not encodable");
+    };
+    if decode_ap_result(&result) != Some((27, EVENT_AP_MGMT_TX, 0, true))
+        || encode_ap_result(27, 0x12, 0, false).is_some()
+        || decode_ap_result(&result[..result.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP RESULT did not round-trip");
+    }
+    let mgmt_event = ApEvent::Management {
+        frequency_mhz: 2437,
+        signal_dbm: Some(-50),
+        frame: alloc::vec![
+            0x40, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ],
+    };
+    let Some(mgmt_event_bytes) = encode_ap_event(&mgmt_event) else {
+        return TestResult::Fail("AP mgmt event not encodable");
+    };
+    if decode_ap_event(&mgmt_event_bytes) != Some(mgmt_event) {
+        return TestResult::Fail("AP mgmt event did not round-trip");
+    }
+    let control_event = ApEvent::Control {
+        peer: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ethertype: 0x888e,
+        unencrypted: false,
+        pdu: alloc::vec![0x01, 0x02],
+    };
+    let Some(control_event_bytes) = encode_ap_event(&control_event) else {
+        return TestResult::Fail("AP control event not encodable");
+    };
+    if decode_ap_event(&control_event_bytes) != Some(control_event) {
+        return TestResult::Fail("AP control event did not round-trip");
+    }
+    let mut bad_kind = mgmt_event_bytes.clone();
+    bad_kind[0] = 2;
+    if decode_ap_event(&bad_kind).is_some()
+        || decode_ap_event(&mgmt_event_bytes[..mgmt_event_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("malformed AP event accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-wire",
+    smoke_module_wire_ap_tx_and_reports_round_trip
+);

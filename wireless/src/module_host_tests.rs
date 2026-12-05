@@ -168,6 +168,26 @@ fn find_shell(mac: [u8; 6]) -> Option<Arc<dyn WirelessNetIface>> {
         .find(|iface| iface.get_wireless_info().base_mac == mac)
 }
 
+/// Like [`register_modes`], but advertising AP (modes STATION | AP |
+/// MONITOR = 0x7) with `ext::AP`.
+fn register_ap(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x7,
+        0x1 | 0x4,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::AP.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return None;
+    }
+    find_shell(f.mac)
+}
+
 fn scan_result(bssid: [u8; 6], ssid: &[u8], freq: u32, channel: u8, ies: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&bssid);
@@ -759,6 +779,28 @@ extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: u
         }
         EVENT_DISCONNECT => {
             let _ = report(id, OP_DISCONNECTED, &disconnected(3, true));
+        }
+        wire::EVENT_AP_START
+        | wire::EVENT_AP_STOP
+        | wire::EVENT_AP_SET_BEACON
+        | wire::EVENT_AP_ADD_STA
+        | wire::EVENT_AP_SET_STA
+        | wire::EVENT_AP_DEL_STA
+        | wire::EVENT_AP_ADD_KEY
+        | wire::EVENT_AP_DEL_KEY
+        | wire::EVENT_AP_DEFAULT_KEY
+        | wire::EVENT_AP_MGMT_TX
+        | wire::EVENT_AP_REGISTER_FRAME
+        | wire::EVENT_AP_CONTROL_TX => {
+            // The module completes each AP operation at once, echoing the
+            // payload's leading `seq u64` in `OP_AP_RESULT`.
+            let seq = bytes
+                .get(..8)
+                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8])))
+                .unwrap_or(0);
+            if let Some(result) = wire::encode_ap_result(seq, event, 0, false) {
+                let _ = report(id, wire::OP_AP_RESULT, &result);
+            }
         }
         _ => {}
     }
@@ -2121,4 +2163,187 @@ fn smoke_module_host_sched_scan_follows_ext_flags() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_sched_scan_follows_ext_flags
+);
+
+/// AP advertisement: a station-only wiphy advertises no AP role, while an
+/// AP wiphy advertises the AP mode bit, the authenticator, a generation
+/// and the one interface combination; the AP control serial admits one
+/// reservation at a time.
+fn smoke_module_host_ap_advertised_and_one_combination() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(station) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(station_shell) = register(&station) else {
+        return TestResult::Fail("REGISTER_WIPHY failed");
+    };
+    if station_shell.supports_ap()
+        || station_shell.supports_ap_authenticator()
+        || station_shell.ap_control_generation().is_some()
+        || !station_shell.interface_combinations().is_empty()
+    {
+        return TestResult::Fail("station-only REGISTER_WIPHY advertised AP");
+    }
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_ap(&f) else {
+        return TestResult::Fail("AP REGISTER_WIPHY failed");
+    };
+    let expected = InterfaceCombination {
+        limits: alloc::vec![
+            InterfaceTypeLimit {
+                max: 2,
+                iftypes: alloc::vec![2, 8],
+            },
+            InterfaceTypeLimit {
+                max: 1,
+                iftypes: alloc::vec![3, 9],
+            },
+            InterfaceTypeLimit {
+                max: 1,
+                iftypes: alloc::vec![10],
+            },
+        ],
+        max_interfaces: 3,
+        max_channels: 1,
+        sta_ap_beacon_interval_match: false,
+        beacon_interval_min_gcd: None,
+        radar_detect_widths: None,
+    };
+    if !shell.get_wireless_info().modes.contains(WirelessModes::AP)
+        || !shell.supports_ap()
+        || !shell.supports_ap_authenticator()
+        || shell.ap_control_generation().is_none()
+        || shell.interface_combinations() != alloc::vec![expected]
+    {
+        return TestResult::Fail("AP wiphy did not advertise AP and one combination");
+    }
+    let first = match shell.reserve_ap_control() {
+        Ok(Some(reservation)) => reservation,
+        _ => return TestResult::Fail("AP control reservation refused"),
+    };
+    if shell.reserve_ap_control().is_ok() {
+        return TestResult::Fail("second AP control reservation admitted");
+    }
+    drop(first);
+    if shell.reserve_ap_control().is_err() {
+        return TestResult::Fail("AP control reservation not released");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_ap_advertised_and_one_combination
+);
+
+/// `SET_IFTYPE` to AP (3) reaches the module as the event with the
+/// documented payload and bumps the AP generation; P2P GO (9) and P2P
+/// device (10) are refused by the host and never reach it.
+fn smoke_module_host_ap_iftype_events() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_ap(&f) else {
+        return TestResult::Fail("AP REGISTER_WIPHY failed");
+    };
+    let before = shell.ap_control_generation();
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_iftype(9).is_ok()
+        || shell.set_iftype(10).is_ok()
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+        || shell.set_iftype(3).is_err()
+        || shell.current_iftype() != 3
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != 3
+    {
+        return TestResult::Fail(
+            "AP mode change did not reach the module as SET_IFTYPE, or a refused role did",
+        );
+    }
+    if before == shell.ap_control_generation() {
+        return TestResult::Fail("AP mode change did not bump the AP generation");
+    }
+    if shell.set_iftype(2).is_err()
+        || shell.current_iftype() != 2
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_U32.load(Ordering::Acquire) != 2
+    {
+        return TestResult::Fail("return to station mode did not reach the module");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/module-host", smoke_module_host_ap_iftype_events);
+
+/// AP event wiring: an `EVENT_AP_START` reaches the module through the
+/// shell's allow-list and the scripted module completes it at once, but
+/// the shell has no in-flight AP operation, so the completion is refused
+/// as stale; a native AP event while no AP runs is refused too.
+fn smoke_module_host_ap_result_and_event_refused() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    if register_ap(&f).is_none() {
+        return TestResult::Fail("AP REGISTER_WIPHY failed");
+    };
+    let config = crate::ApConfig {
+        ssid: b"narf-ap".to_vec(),
+        beacon_head: alloc::vec![],
+        beacon_tail: alloc::vec![],
+        probe_resp: None,
+        beacon_interval: 100,
+        dtim_period: 2,
+        frequency_mhz: 2437,
+        channel_width: 0,
+        center_freq1_mhz: None,
+        center_freq2_mhz: None,
+        hidden_ssid: 0,
+        privacy: false,
+        mbssid: None,
+        mbssid_elems: alloc::vec![],
+        ema_rnr_elems: alloc::vec![],
+        fils_discovery: None,
+        unsol_bcast_probe_resp: None,
+        ftm_responder: None,
+        twt_responder: false,
+        he_obss_pd: None,
+        he_bss_color: None,
+    };
+    let Some(start) = wire::encode_ap_start(42, &config, &crate::ApStartSettings::default()) else {
+        return TestResult::Fail("AP START not encodable");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if deliver_event(f.id, wire::EVENT_AP_START, &start) != 0
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 1
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(wire::EVENT_AP_START)
+    {
+        return TestResult::Fail("AP START event did not reach the module");
+    }
+    let Some(result) = wire::encode_ap_result(999, wire::EVENT_AP_START, 0, false) else {
+        return TestResult::Fail("AP RESULT not encodable");
+    };
+    if report(f.id, wire::OP_AP_RESULT, &result) != -22 {
+        return TestResult::Fail("stale AP RESULT accepted");
+    }
+    let event = wire::ApEvent::Management {
+        frequency_mhz: 2437,
+        signal_dbm: None,
+        frame: alloc::vec![
+            0x40, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ],
+    };
+    let Some(event_bytes) = wire::encode_ap_event(&event) else {
+        return TestResult::Fail("AP event not encodable");
+    };
+    if report(f.id, wire::OP_AP_EVENT, &event_bytes) != -107 {
+        return TestResult::Fail("AP event accepted while no AP runs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_ap_result_and_event_refused
 );

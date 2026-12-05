@@ -2488,6 +2488,35 @@ impl Transport {
     ) -> Result<bool, Error> {
         self.session.ap_send_management(authority, frame).await
     }
+    /// AP management TX from a full [`narf_wireless::MgmtTxRequest`]:
+    /// the same validation `boot_ap::apply` applies to the built-in
+    /// request — off-channel and timed TX are refused, and a nonzero
+    /// frequency must be the AP's own — then the frame goes out on the AP
+    /// channel. The cookie is a shell-side nl80211 identity and never
+    /// reaches the firmware.
+    pub(crate) async fn transmit_ap_management_request(
+        &mut self,
+        authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+        request: narf_wireless::MgmtTxRequest,
+    ) -> Result<bool, Error> {
+        let frequency = self
+            .session
+            .ap_owner
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .plan
+            .config
+            .frequency_mhz;
+        if request.offchannel_ok
+            || request.duration != 0
+            || request.frequency_mhz != 0 && request.frequency_mhz != frequency
+        {
+            return Err(Error::Bounds);
+        }
+        self.session
+            .ap_send_management(authority, &request.frame)
+            .await
+    }
     pub(crate) async fn transmit_ap_control(
         &mut self,
         authority: Arc<crate::platform::ap_control::ApControlAuthority>,
