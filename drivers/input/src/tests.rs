@@ -2780,9 +2780,7 @@ mod i2c_hid_smokes {
             // preamble has set the power state.
             let writes = bus_for_check.writes();
             if writes.len() != 4 {
-                return TestResult::Fail(
-                    "expected desc + POWER_ON + RESET + re-read writes",
-                );
+                return TestResult::Fail("expected desc + POWER_ON + RESET + re-read writes");
             }
             if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
                 return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");

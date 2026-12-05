@@ -474,9 +474,7 @@ pub mod tests {
         // [4] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
         //     [0x03][06 00][len 2+1+1=4 LE][07][03].
         if writes.len() != 5 {
-            return TestResult::Fail(
-                "expected desc + ON + RESET + re-read + SET_FEATURE writes",
-            );
+            return TestResult::Fail("expected desc + ON + RESET + re-read + SET_FEATURE writes");
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
@@ -600,9 +598,7 @@ pub mod tests {
         }
         let writes = bus.writes();
         if writes.len() != 4 {
-            return TestResult::Fail(
-                "0d42 resume must emit ON + RESET + re-read",
-            );
+            return TestResult::Fail("0d42 resume must emit ON + RESET + re-read");
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
