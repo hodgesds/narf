@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/arm64/tools/sysreg
+//   https://github.com/torvalds/linux/tree/v7.4-rc5/arch/arm64/tools/sysreg
 // - drivers/clocksource/arm_arch_timer.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/clocksource/arm_arch_timer.c
 
 //! aarch64 ECV — Enhanced Counter Virtualization.
 //!

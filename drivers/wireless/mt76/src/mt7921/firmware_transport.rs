@@ -5,11 +5,23 @@
 // Copyright (C) 2023 MediaTek Inc.
 // Linux sources for portions of this file:
 // - drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7921/pci_mcu.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7921/pci_mcu.c
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt792x_dma.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt792x_dma.c
+//   Original authors: MediaTek Inc.
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Retained CONNAC2 firmware transport, adapted from local Linux ecd997b0189a:

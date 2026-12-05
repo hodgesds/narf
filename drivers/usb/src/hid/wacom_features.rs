@@ -3,8 +3,14 @@
 
 // Linux sources for portions of this file:
 // - drivers/hid/wacom_wac.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hid/wacom_wac.h
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/drivers/hid/wacom_wac.h
 // - drivers/hid/wacom_wac.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hid/wacom_wac.c
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/drivers/hid/wacom_wac.c
 // - drivers/hid/wacom_sys.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hid/wacom_sys.c
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/drivers/hid/wacom_sys.c
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Wacom tablet — device feature table and mode-select feature report.

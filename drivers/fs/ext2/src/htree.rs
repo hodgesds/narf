@@ -4,7 +4,11 @@
 // Copyright (C) 1991, 1992 Linus Torvalds
 // Linux sources for portions of this file:
 // - fs/ext4/hash.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/fs/ext4/hash.c
+//   Original authors: Theodore Ts'o
 // - fs/ext4/namei.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/fs/ext4/namei.c
+//   Original authors: Remy Card, Linus Torvalds
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! ext3/4 HTREE directory indexing — read path.

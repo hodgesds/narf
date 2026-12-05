@@ -6,11 +6,23 @@
 // Copyright © 2023 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/i915/intel_uncore.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/intel_uncore.c
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/i915/gt/intel_gt_regs.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/gt/intel_gt_regs.h
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/i915/display/intel_de.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_de.h
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/i915/i915_reg.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/i915_reg.h
+//   Original authors: Tungsten Graphics, Inc., Cedar Park, Texas
 // - drivers/gpu/drm/xe/regs/xe_engine_regs.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/xe/regs/xe_engine_regs.h
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/xe/regs/xe_gt_regs.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/xe/regs/xe_gt_regs.h
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

@@ -2,7 +2,11 @@
 // Copyright (c) 2011, Tom Herbert <therbert@google.com>
 // Linux sources for portions of this file:
 // - lib/dynamic_queue_limits.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/lib/dynamic_queue_limits.c
+//   Original authors: Tom Herbert
 // - include/linux/dynamic_queue_limits.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/linux/dynamic_queue_limits.h
+//   Original authors: Tom Herbert
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Dynamic byte queue limits — Linux `lib/dynamic_queue_limits.c` and

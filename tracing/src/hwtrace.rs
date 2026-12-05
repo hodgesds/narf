@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/x86/events/intel/pt.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/events/intel/pt.c
 // - drivers/hwtracing/coresight/coresight-etm4x-core.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hwtracing/coresight/coresight-etm4x-core.c
 
 //! Hardware trace integration — Intel PT + ARM CoreSight ETM.
 //!

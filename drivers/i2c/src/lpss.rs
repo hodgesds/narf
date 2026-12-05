@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/i2c/busses/i2c-designware-platdrv.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/i2c/busses/i2c-designware-platdrv.c
+//   Original authors: Texas Instruments, MontaVista Software Inc., Provigent Ltd
+// - drivers/acpi/x86/lpss.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/x86/lpss.c
+//   Original authors: Intel Corporation
+// - drivers/mfd/intel-lpss.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mfd/intel-lpss.c
+//   Original authors: Intel Corporation
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Intel PCH LPSS I2C controller — Synopsys DesignWare core, INT3xxx /
 //! 80860Fxx / 808622xx ACPI HIDs.

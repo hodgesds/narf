@@ -2,7 +2,11 @@
 // Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
 // Linux sources for portions of this file:
 // - drivers/mmc/host/sdhci.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mmc/host/sdhci.c
+//   Original authors: Pierre Ossman
 // - drivers/mmc/host/sdhci.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mmc/host/sdhci.h
+//   Original authors: Pierre Ossman
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! SDHCI DMA mode selection and the ADMA2 descriptor table.

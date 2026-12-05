@@ -4,6 +4,8 @@
 // Copyright (c) a lot of people too. Please respect their work.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/realtek/r8169_main.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/realtek/r8169_main.c
+//   Original authors: ShuChen, Francois Romieu
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! RTL8168/8111 revision-specific MAC initialization.

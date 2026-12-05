@@ -3,8 +3,14 @@
 // Copyright © 2012 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/i915/display/intel_ddi_buf_trans.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_ddi_buf_trans.h
+//   Original authors: Intel Corporation
 // - drivers/gpu/drm/i915/display/intel_ddi.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_ddi.c
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

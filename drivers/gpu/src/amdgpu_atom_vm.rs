@@ -2,7 +2,11 @@
 // Copyright 2008 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/atom.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/atom.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/atom.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/atom.h
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

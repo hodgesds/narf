@@ -4,6 +4,8 @@
 // Copyright (C) 2008-2011, Red Hat, Inc., Peter Zijlstra
 // Linux UAPI source:
 // - include/uapi/linux/perf_event.h (GPL-2.0-only WITH Linux-syscall-note)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/perf_event.h
+//   Original authors: Linutronix GmbH, Thomas Gleixner, Red Hat, Inc., Ingo Molnar, Red Hat, Inc., Peter Zijlstra
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

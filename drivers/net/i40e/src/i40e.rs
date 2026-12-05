@@ -4,11 +4,23 @@
 // Copyright (C) 2025 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/intel/i40e/i40e_devids.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_devids.h
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_register.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_register.h
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_common.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_common.c
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_adminq.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_adminq.c
+//   Original authors: Intel Corporation
 // - drivers/net/ethernet/intel/i40e/i40e_adminq_cmd.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6/drivers/net/ethernet/intel/i40e/i40e_adminq_cmd.h
+//   Original authors: Intel Corporation
 // - include/linux/net/intel/libie/adminq.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/include/linux/net/intel/libie/adminq.h
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Intel Ethernet 700-series (`i40e`) — X710 / XL710 / XXV710 /

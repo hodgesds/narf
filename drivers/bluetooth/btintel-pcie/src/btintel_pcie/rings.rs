@@ -2,7 +2,11 @@
 // Copyright (C) 2024 Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/bluetooth/btintel_pcie.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/bluetooth/btintel_pcie.c
+//   Original authors: Intel Corporation
 // - drivers/bluetooth/btintel_pcie.h (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/bluetooth/btintel_pcie.h
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Intel PCIe Bluetooth DMA rings — the HCI transport.

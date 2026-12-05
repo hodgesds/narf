@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath11k/core.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/core.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/htc.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/htc.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/wmi.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/wmi.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Core bring-up tests: FW_READY → QMI firmware start → CE → HTC → WMI
 //! READY (`core.rs`, Linux `core.c::ath11k_core_qmi_firmware_ready` /

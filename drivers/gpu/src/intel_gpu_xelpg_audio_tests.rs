@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/display/intel_audio.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_audio.c
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/i915/display/intel_audio_regs.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_audio_regs.h
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/drm_edid.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/drm_edid.c
+//   Original authors: Luc Verhaegen (quirks list), Intel Corporation, Red Hat, Inc, Dennis Munsie
+// - include/drm/drm_eld.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/drm/drm_eld.h
+//   Original authors: Intel Corporation
+// - sound/hda/core/component.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/sound/hda/core/component.c
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/sound/hda/core/component.c
+// - sound/hda/codecs/hdmi/intelhdmi.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/sound/hda/codecs/hdmi/intelhdmi.c
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/sound/hda/codecs/hdmi/intelhdmi.c
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Native fixtures for the display-14+ audio codec and component
 //! (`narf.intel.hdmi14_ext`). Values are derived from Linux 7.4

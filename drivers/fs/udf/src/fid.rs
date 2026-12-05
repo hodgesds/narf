@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - fs/udf/ecma_167.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/fs/udf/ecma_167.h
 // - fs/udf/directory.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/fs/udf/directory.c
 
 //! UDF File Identifier Descriptor (FID) — directory-entry decode.
 //!

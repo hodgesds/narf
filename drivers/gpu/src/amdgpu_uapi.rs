@@ -5,6 +5,8 @@
 // Copyright 2014 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - include/uapi/drm/amdgpu_drm.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/drm/amdgpu_drm.h
+//   Original authors: Precision Insight, Inc., Cedar Park, Texas, VA Linux Systems, Inc., Fremont, California, Tungsten Graphics, Inc., Cedar Park, Texas, Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

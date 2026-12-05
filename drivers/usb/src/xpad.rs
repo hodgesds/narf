@@ -2,6 +2,8 @@
 // Copyright (c) 2002 Marko Friedemann <mfr@bmx-chemnitz.de>
 // Linux sources for portions of this file:
 // - drivers/input/joystick/xpad.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/input/joystick/xpad.c
+//   Original authors: Marko Friedemann
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Xbox gamepad driver (xpad) — pure packet-decode and event-emit.

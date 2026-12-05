@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/arm64/tools/sysreg
+//   https://github.com/torvalds/linux/tree/v7.4-rc5/arch/arm64/tools/sysreg
 // - arch/arm64/kvm/nested.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/arm64/kvm/nested.c
 
 //! aarch64 NV / NV2 — Nested Virtualization.
 //!

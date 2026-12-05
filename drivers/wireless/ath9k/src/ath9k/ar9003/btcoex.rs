@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath9k/btcoex.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/btcoex.c
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/btcoex.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/btcoex.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/reg.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/reg.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/hw.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/hw.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/hw.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/hw.c
+//   Original authors: Atheros Communications Inc.
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Bluetooth coexistence glue (`btcoex.c`): scheme selection, the MCI
 //! defaults, the WLAN weight tables, the 2WIRE/3WIRE enable/init paths

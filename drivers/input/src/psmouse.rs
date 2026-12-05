@@ -13,9 +13,17 @@
 // Copyright (c) 2009 Sebastian Kapfer <sebastian_kapfer@gmx.net>
 // Linux sources for portions of this file:
 // - drivers/input/input-mt.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/input/input-mt.c
+//   Original authors: Henrik Rydberg
 // - drivers/input/mouse/psmouse-base.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/input/mouse/psmouse-base.c
+//   Original authors: Vojtech Pavlik, Dmitry Torokhov
 // - drivers/input/mouse/synaptics.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/input/mouse/synaptics.c
+//   Original authors: Stefan Gmeiner, C. Scott Ananian, Bruce Kalk
 // - drivers/input/mouse/alps.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/input/mouse/alps.c
+//   Original authors: Neil Brown, Peter Osterlund, Dmitry Torokhov, Vojtech Pavlik, Sebastian Kapfer
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! PS/2 pointing-device protocol extensions.

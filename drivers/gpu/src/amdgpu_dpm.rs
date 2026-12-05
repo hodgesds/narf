@@ -4,9 +4,17 @@
 // Copyright 2019 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/pm/amdgpu_dpm.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/pm/amdgpu_dpm.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/pm/swsmu/smu12/smu_v12_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/pm/swsmu/smu12/smu_v12_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/pm/swsmu/inc/amdgpu_smu.h
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

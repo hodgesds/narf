@@ -2,7 +2,11 @@
 // Copyright (c) 2011-2014 PLUMgrid, http://plumgrid.com
 // Linux sources for portions of this file:
 // - include/uapi/linux/bpf_common.h (GPL-2.0-only WITH Linux-syscall-note)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/bpf_common.h
+//   Original authors: none named in the Linux source file header at v7.4-rc5 — see history: https://github.com/torvalds/linux/commits/v7.4-rc5/include/uapi/linux/bpf_common.h
 // - include/uapi/linux/bpf.h (GPL-2.0-only WITH Linux-syscall-note)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/bpf.h
+//   Original authors: PLUMgrid, http://plumgrid.com
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

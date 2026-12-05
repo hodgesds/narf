@@ -3,6 +3,8 @@
 // Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
 // Linux sources for portions of this file:
 // - drivers/soc/qcom/cmd-db.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/soc/qcom/cmd-db.c
+//   Original authors: The Linux Foundation, Qualcomm Innovation Center, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Command database (cmd-db): the bootloader-populated table that maps

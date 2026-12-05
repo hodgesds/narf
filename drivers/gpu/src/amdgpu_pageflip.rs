@@ -4,9 +4,17 @@
 // Copyright 2022 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/display/dc/hubp/dcn20/dcn20_hubp.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/hubp/dcn20/dcn20_hubp.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_offset.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_offset.h
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_sh_mask.h (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_1_4_sh_mask.h
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

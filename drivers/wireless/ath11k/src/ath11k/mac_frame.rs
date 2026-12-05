@@ -25,9 +25,17 @@
 // Copyright (c) 2018 - 2026 Intel Corporation
 // Linux sources for portions of this file:
 // - net/mac80211/mlme.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/net/mac80211/mlme.c
+//   Original authors: Jouni Malinen, Instant802 Networks, Inc, Devicescape Software, Inc, Jiri Benc, Michael Wu, Intel Mobile Communications GmbH, Intel Deutschland GmbH, Intel Corporation
 // - net/mac80211/util.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/net/mac80211/util.c
+//   Original authors: Instant802 Networks, Inc, Devicescape Software, Inc, Jiri Benc, Johannes Berg, Intel Mobile Communications GmbH, Intel Deutschland GmbH, Intel Corporation
 // - net/wireless/scan.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/net/wireless/scan.c
+//   Original authors: Johannes Berg, Intel Mobile Communications GmbH, Intel Deutschland GmbH, Intel Corporation
 // - include/linux/ieee80211.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/linux/ieee80211.h
+//   Original authors: SSH Communications Security Corp and Jouni Malinen, Jouni Malinen, Devicescape Software, Inc, Michael Wu, Intel Mobile Communications GmbH, Intel Deutschland GmbH, Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! 802.11 management frames and information elements for the ath11k

@@ -7,12 +7,26 @@
 // Copyright 2023-2026 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/display/dc/basics/fixpt31_32.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/basics/fixpt31_32.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/modules/color/color_gamma.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/modules/color/color_gamma.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/dc/basics/custom_float.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/basics/custom_float.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/dc/basics/conversion.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/basics/conversion.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_color.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/dc/dcn30/dcn30_cm_common.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/dcn30/dcn30_cm_common.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/display/dc/mpc/dcn401/dcn401_mpc.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/display/dc/mpc/dcn401/dcn401_mpc.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

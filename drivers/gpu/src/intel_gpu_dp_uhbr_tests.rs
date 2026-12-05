@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/i915/display/intel_dp.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_dp.c
+//   Original authors: Intel Corporation
+// - drivers/gpu/drm/display/drm_dp_helper.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/display/drm_dp_helper.c
+//   Original authors: Keith Packard
+// - drivers/gpu/drm/i915/display/intel_dp_link_training.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+//   Original authors: Intel Corporation
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! Native fixtures for the 128b/132b link layer against scripted DP 2.0
 //! sinks. Every expected sequence and number is derived from Linux 7.4

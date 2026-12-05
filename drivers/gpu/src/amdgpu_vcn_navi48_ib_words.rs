@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later AND MIT
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 
 // Fixed session data and protocol builders adapted from Linux amdgpu_vcn.c:

@@ -2,6 +2,8 @@
 // Copyright 2023 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/jpeg_v5_0_0.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/jpeg_v5_0_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 
 // Static-power sequence adapted from Linux jpeg_v5_0_0.c:

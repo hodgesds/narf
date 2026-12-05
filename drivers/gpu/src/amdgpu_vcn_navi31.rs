@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c
+//   Original authors: Advanced Micro Devices, Inc
+// - drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.h
+//   Original authors: Advanced Micro Devices, Inc
+// - drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_offset.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_offset.h
+//   Original authors: Advanced Micro Devices, Inc
+// - drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_sh_mask.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_sh_mask.h
+//   Original authors: Advanced Micro Devices, Inc
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! RDNA3 VCN 4.0 unified-queue owner for Navi31 (VCN instance 0).
 //!

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - drivers/hwtracing/coresight/coresight-etm4x-core.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hwtracing/coresight/coresight-etm4x-core.c
 
 //! aarch64 ETE — Embedded Trace Extension.
 //!

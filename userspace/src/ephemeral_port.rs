@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - net/ipv4/inet_hashtables.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/net/ipv4/inet_hashtables.c
 // - net/ipv4/udp.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/net/ipv4/udp.c
 
 //! Ephemeral-port allocator for unbound `connect()` auto-bind.
 //!

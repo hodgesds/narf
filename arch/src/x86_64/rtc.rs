@@ -3,6 +3,8 @@
 // Copyright (C) 2006 David Brownell (convert to new framework)
 // Linux sources for portions of this file:
 // - drivers/rtc/rtc-cmos.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/rtc/rtc-cmos.c
+//   Original authors: Paul Gortmaker (drivers/char/rtc.c), David Brownell (convert to new framework)
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! CMOS RTC (MC146818-compatible) — read, write, and alarm.

@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/x86/kernel/cpu/umwait.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/kernel/cpu/umwait.c
 // - arch/x86/include/asm/mwait.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/include/asm/mwait.h
 
 //! WAITPKG — `UMONITOR` / `UMWAIT` / `TPAUSE`.
 //!
