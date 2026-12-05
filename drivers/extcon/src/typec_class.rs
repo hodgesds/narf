@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::typec::TypecConnector;
+use crate::class::ExtconDevice;
+use crate::typec::{TypecConnector, TypecMux};
 
 /// All registered Type-C connector instances.
 ///
@@ -28,6 +29,66 @@ use crate::typec::TypecConnector;
 /// `drivers/usb/typec/class.c`.
 pub static TYPEC_REGISTRY: IrqSafeSpinLock<Vec<Arc<TypecConnector>>> =
     IrqSafeSpinLock::new(Vec::new());
+
+/// Board-registered Type-C muxes, keyed by connector name.
+///
+/// Linux analogue: the mux devices registered by their own drivers
+/// via `typec_mux_register()` (`drivers/usb/typec/mux.c:435`) and
+/// looked up by the port via `fwnode_typec_mux_get()` (mux.c:320),
+/// which matches on the firmware-node connection. NARF has no
+/// firmware-node graph, so the connector's stable name (e.g.
+/// `typec-usb-c0`) is the key: board code registers its mux under
+/// the name of the connector it serves, and the TCPC publication
+/// path binds it. A connector with no registered mux keeps
+/// `mux: None` — no mux is invented, and no board wiring is
+/// assumed.
+pub static MUX_REGISTRY: IrqSafeSpinLock<Vec<(&'static str, Arc<dyn TypecMux>)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Register a mux for the connector named `connector_name`.
+///
+/// Board code calls this during init, before the TCPC path
+/// publishes the connector; a later registration for the same
+/// name supersedes the earlier one. Linux analogue:
+/// `typec_mux_register()` (mux.c:435) — the mux driver registers
+/// itself, and the port looks it up by connection.
+pub fn register_mux(connector_name: &'static str, mux: Arc<dyn TypecMux>) {
+    let mut registry = MUX_REGISTRY.lock();
+    if let Some(slot) = registry
+        .iter_mut()
+        .find(|(name, _)| *name == connector_name)
+    {
+        slot.1 = mux;
+    } else {
+        registry.push((connector_name, mux));
+    }
+}
+
+/// Look up the mux registered for the connector named
+/// `connector_name`, if any. `None` means no board mux serves
+/// this connector — the Linux `fwnode_typec_mux_get()` NULL case.
+pub fn lookup_mux(connector_name: &str) -> Option<Arc<dyn TypecMux>> {
+    MUX_REGISTRY
+        .lock()
+        .iter()
+        .find(|(name, _)| *name == connector_name)
+        .map(|(_, mux)| mux.clone())
+}
+
+/// Bind the board-registered mux for this connector, if one
+/// exists; a connector with no registered mux is left unbound.
+///
+/// This is the TCPC publication binding: the TCPC path owns PD
+/// policy and the mux, so it binds at publication
+/// (`publish_tcpc_connector`). The UCSI path deliberately never
+/// calls this — firmware owns PD policy and the mux on ACPI
+/// laptops, and Linux UCSI never touches a mux (zero `mux`
+/// matches in `drivers/usb/typec/ucsi/ucsi.c`).
+pub fn bind_mux(conn: &Arc<TypecConnector>) {
+    if let Some(mux) = lookup_mux(conn.name()) {
+        conn.set_mux(mux);
+    }
+}
 
 /// Register a `TypecConnector`, making it visible to the sysfs bridge
 /// and any future in-kernel consumers.

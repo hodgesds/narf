@@ -386,3 +386,77 @@ kernel_test_in!(
     "drivers/extcon",
     firmware_state_notifies_without_mux_programming
 );
+
+/// The mux registry (#1213): a board mux registers under its
+/// connector's name and is found by lookup (Linux
+/// `typec_mux_register` / `fwnode_typec_mux_get`, mux.c:320, 435);
+/// an unregistered connector has no mux, and a re-registration
+/// supersedes the earlier one.
+fn typec_mux_registry_register_and_lookup() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct Mux(AtomicUsize);
+    impl TypecMux for Mux {
+        fn configure(&self, _: MuxSetting) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // Unknown name: no mux (the Linux fwnode_typec_mux_get NULL case).
+    if crate::typec_class::lookup_mux("mux-registry-unknown").is_some() {
+        return TestResult::Fail("unregistered connector must have no mux");
+    }
+    let first: Arc<dyn TypecMux> = Arc::new(Mux::default());
+    crate::typec_class::register_mux("mux-registry-test", first.clone());
+    match crate::typec_class::lookup_mux("mux-registry-test") {
+        Some(mux) if Arc::ptr_eq(&mux, &first) => {}
+        _ => return TestResult::Fail("registered mux was not found"),
+    }
+    let second: Arc<dyn TypecMux> = Arc::new(Mux::default());
+    crate::typec_class::register_mux("mux-registry-test", second.clone());
+    match crate::typec_class::lookup_mux("mux-registry-test") {
+        Some(mux) if Arc::ptr_eq(&mux, &second) => {}
+        _ => return TestResult::Fail("re-registration did not supersede"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/extcon", typec_mux_registry_register_and_lookup);
+
+/// The TCPC publication binding (#1213): a connector whose name
+/// has a board-registered mux gets it bound, and the mux is then
+/// programmed on orientation/Alt Mode changes; a connector with
+/// no registered mux stays unbound and programs nothing.
+fn typec_mux_bind_at_publication() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct Mux(AtomicUsize);
+    impl TypecMux for Mux {
+        fn configure(&self, _: MuxSetting) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mux = Arc::new(Mux::default());
+    crate::typec_class::register_mux("mux-bind-test", mux.clone());
+    let conn = Arc::new(TypecConnector::new("mux-bind-test"));
+    crate::typec_class::bind_mux(&conn);
+    conn.update_cc(CcStatus {
+        cc1: CcState::Open,
+        cc2: CcState::Rp3A0,
+    });
+    conn.set_alt_mode(AltMode::DisplayPort(DpPinAssign::C), true);
+    if mux.0.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("bound mux was never programmed");
+    }
+    // No registered mux: bind is a no-op and nothing is programmed.
+    let bare = Arc::new(TypecConnector::new("mux-bind-unregistered"));
+    crate::typec_class::bind_mux(&bare);
+    bare.update_cc(CcStatus {
+        cc1: CcState::Open,
+        cc2: CcState::Rp3A0,
+    });
+    bare.set_alt_mode(AltMode::DisplayPort(DpPinAssign::C), true);
+    if mux.0.load(Ordering::Relaxed) != 2 {
+        return TestResult::Fail("unbound connector programmed a mux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/extcon", typec_mux_bind_at_publication);

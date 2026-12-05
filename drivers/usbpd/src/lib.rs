@@ -221,6 +221,14 @@ pub(crate) fn publish_tcpc_connector(
     let conn = Arc::new(narf_drivers_extcon::typec::TypecConnector::new(name));
     narf_drivers_extcon::class::register(conn.clone());
     narf_drivers_extcon::typec_class::typec_register(conn.clone());
+    // The TCPC path owns PD policy and the mux (Linux `tcpm_mux_set`,
+    // tcpm.c:1219, routes orientation/mode through the port's mux),
+    // so bind the board-registered mux for this connector, if one
+    // exists. No mux is bound today — no board mux driver exists
+    // in-tree — and the connector keeps `mux: None` until one
+    // registers. The UCSI path deliberately never binds: firmware
+    // owns the mux there.
+    narf_drivers_extcon::typec_class::bind_mux(&conn);
     conn
 }
 
