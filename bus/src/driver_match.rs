@@ -750,6 +750,15 @@ impl ModuleTxCallback {
     fn supports_metadata(self) -> bool {
         matches!(self, Self::Metadata(_) | Self::WithMeta(..))
     }
+
+    fn accepts_metadata(self, meta: narf_net::TxMeta) -> bool {
+        // `more` is an optional doorbell hint, not an offload request. A
+        // legacy callback sends/queues the complete frame immediately and
+        // may ignore it, just as a Linux ndo_start_xmit may ignore xmit_more.
+        // Actual checksum, segmentation and VLAN work still needs a callback
+        // that can receive the request; never send partial checksums as data.
+        self.supports_metadata() || meta.with_more(false) == narf_net::TxMeta::plain()
+    }
 }
 
 /// A `TxMeta` as the `u64` a [`ModuleTxMetaFn`] receives: bits 0..1 the L4
@@ -2238,6 +2247,10 @@ pub fn module_irq_set_handler(
                     clear_irq_callback(owner, token, vector, callback_id);
                     return;
                 }
+                // A busy vector can advance during every callback. Return
+                // to the scheduler between callbacks even when the next
+                // interrupt is already pending.
+                narf_scheduler::yield_now().await;
                 continue;
             }
             // The timeout bounds teardown latency. An IRQ racing between the
@@ -2744,7 +2757,7 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
     if let Some(queue) = queue {
         return queue.send(frame, meta, &mut None, false).map_err(|_| ());
     }
-    if !callback.supports_metadata() && meta != narf_net::TxMeta::plain() {
+    if !callback.accepts_metadata(meta) {
         return Err(());
     }
     if cap.invoke(DeviceOp(|| ())).is_err() {
@@ -2758,6 +2771,111 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
         Err(())
     }
 }
+
+/// Ordinary software-checksummed burst frames reach a module with the
+/// legacy WithDevice ABI. xmit_more is optional; actual offloads are not.
+#[cfg(feature = "kernel-test")]
+fn smoke_module_tx_burst_hint_reaches_legacy_callback() -> narf_kernel_test::TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_kernel_test::{kt_assert_eq, TestResult};
+    use narf_net::{L4CsumKind, TxMeta};
+    const OWNER: u64 = 0xffff_ffda;
+    const TOKEN: u64 = 0xffff_ffdb;
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn receive(token: u64, frame: *const u8, len: usize) -> i32 {
+        if token != TOKEN || frame.is_null() || len != 60 {
+            return -22;
+        }
+        // SAFETY: the actual bridge lends these 60 frame bytes for this call.
+        let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
+        if bytes[12..14] != [0x08, 0x00] || bytes[23] != 6 {
+            return -22;
+        }
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    fn gate(owner: u64, callback: ModuleTxCallback, token: u64, frame: &[u8], _: TxMeta) -> i32 {
+        if owner != OWNER || token != TOKEN {
+            return -19;
+        }
+        match callback {
+            ModuleTxCallback::WithDevice(f) => f(token, frame.as_ptr(), frame.len()),
+            _ => -22,
+        }
+    }
+    let Some((_, index)) = __install_module_netif_for_test(OWNER, TOKEN, [2, 5, 6, 8, 10, 13])
+    else {
+        return TestResult::Fail("module burst fixture unavailable");
+    };
+    DEVICE_CTXS
+        .lock()
+        .iter_mut()
+        .find(|c| c.token == TOKEN)
+        .unwrap()
+        .net_iface
+        .as_mut()
+        .unwrap()
+        .tx_callback = ModuleTxCallback::WithDevice(receive);
+    let saved_gate = MODULE_TX_CALL_GATE.swap(gate as usize, Ordering::AcqRel);
+    CALLS.store(0, Ordering::Relaxed);
+    let result = (|| {
+        // One complete Ethernet/IPv4/TCP packet with six payload bytes and
+        // software-generated IPv4 and TCP checksums; no offload is needed.
+        let mut frame = [0u8; 60];
+        frame[..6].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+        frame[6..12].copy_from_slice(&[2, 5, 6, 8, 10, 13]);
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&46u16.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = 6;
+        let src = [10, 0, 2, 15];
+        let dst = [10, 0, 2, 2];
+        frame[26..30].copy_from_slice(&src);
+        frame[30..34].copy_from_slice(&dst);
+        frame[34..36].copy_from_slice(&31_127u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&443u16.to_be_bytes());
+        frame[46] = 5 << 4;
+        frame[47] = 0x18;
+        frame[48..50].copy_from_slice(&4096u16.to_be_bytes());
+        frame[54..].copy_from_slice(b"stream");
+        let csum = narf_net::pkt_tcp::ipv4_pseudo_checksum(src, dst, &frame[34..]);
+        frame[50..52].copy_from_slice(&csum.to_be_bytes());
+        narf_net::pkt::set_ipv4_checksum(&mut frame[14..34]);
+        let more = TxMeta::plain().with_more(true);
+        let offloads = [
+            TxMeta::with_csum(L4CsumKind::Tcp).with_more(true),
+            TxMeta::with_tso(1460).with_more(true),
+            TxMeta {
+                vlan_tag: Some(7),
+                ..more
+            },
+        ];
+        kt_assert_eq!(module_net_tx_bridge(TOKEN, &frame, more), Ok(()));
+        kt_assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        for meta in offloads {
+            kt_assert_eq!(module_net_tx_bridge(TOKEN, &frame, meta), Err(()));
+        }
+        kt_assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        kt_assert_eq!(module_netif_enable_tx_queue(OWNER, TOKEN, index, 4), 0);
+        kt_assert_eq!(module_net_tx_bridge(TOKEN, &frame, more), Ok(()));
+        kt_assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        for meta in offloads {
+            kt_assert_eq!(module_net_tx_bridge(TOKEN, &frame, meta), Err(()));
+        }
+        kt_assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        kt_assert_eq!(module_netif_tx_complete(OWNER, TOKEN, index, 1, 60), 0);
+        TestResult::Pass
+    })();
+    MODULE_TX_CALL_GATE.store(saved_gate, Ordering::Release);
+    __remove_module_device_for_test(TOKEN);
+    result
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "bus/module-tx",
+    smoke_module_tx_burst_hint_reaches_legacy_callback
+);
 
 fn record_module_tx(owner: u64, token: u64, result: i32) {
     if let Some(ctx) = DEVICE_CTXS

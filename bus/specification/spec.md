@@ -44,6 +44,11 @@ The module TX callback enum also supports metadata-aware callbacks through
 `module_netif_register_with_metadata`. The lifetime/domain gate receives the
 complete `TxMeta`; its queue retains 14–16384-byte packets and metadata for
 the opt-in ABI, while legacy callbacks retain plain-frame admission.
+The optional `TxMeta::more` batching hint is accepted by legacy callbacks in
+both direct and queued TX paths: they may enqueue or ring each frame
+immediately. A hint alone never causes a fully formed packet to be dropped.
+Checksum, TSO and VLAN insertion requests still require a metadata-aware
+callback; their admission and frame-length limits remain unchanged.
 `module_netif_has_metadata` validates eligibility before NIC controls attach.
 All callbacks remain bound to the owning module, device token and ifindex.
 
@@ -678,8 +683,12 @@ text is unmapped. DMA handles are revocable, bounds checked, and allocated in
 the effective load-time domain; the module never receives their CPU mapping.
 MSI-X hard handlers remain in FRAME and only claim/account the interrupt; an
 in-tree executor task observes `fire_count` and invokes module callbacks
-through the domain/lifecycle gate. Poller callbacks use the same task-context
-path. Teardown function-masks and disables MSI-X, clears command-register
+through the domain/lifecycle gate. After each successful IRQ callback the
+worker cooperatively yields before checking for another interrupt, so a
+continuously advancing vector cannot keep multiple callbacks inside one
+executor poll. Counter changes remain coalesced and the idle path still waits
+for an IRQ or its 10-ms teardown fallback. Poller callbacks use the same
+task-context path. Teardown function-masks and disables MSI-X, clears command-register
 bits, disables and detaches each handler, calls `synchronize_irq`, frees
 vectors, unregisters the module netif, and only then revokes/frees DMA and
 device capabilities. MMIO/DMA wait helpers use the scheduler's responsive,

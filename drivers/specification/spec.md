@@ -81,6 +81,11 @@ decision:
 
 ## 3. SDK boundary
 
+Module network adapters treat `TxMeta::more` as an optional batching hint:
+plain-frame PCI/USB callbacks and the default `Nic::transmit_meta` path may
+send each frame immediately. Checksum, TSO and VLAN insertion requests still
+require explicit metadata support and are rejected by a plain-frame adapter.
+
 The C module ABI includes `narf_dma_retain_on_teardown(dev, retain) -> i32`,
 cap-gated as DMA access. `retain` is 0/1; bad owner/token or invalid values fail.
 Modules exposing live ring addresses must set retention first. They may clear
