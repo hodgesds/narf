@@ -5772,17 +5772,25 @@ kernel_test_in!(
 /// non-edge, so the cpufreq governor learns about Idle↔Active
 /// transitions without polling.
 fn smoke_scheduler_cpu_state_hook_fires_on_edge() -> TestResult {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
-    fn hook(_cpu: crate::CpuId, _prev: crate::CpuState, _cur: crate::CpuState) {
-        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    static HOOK_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
+    fn hook(cpu: crate::CpuId, _prev: crate::CpuState, _cur: crate::CpuState) {
+        // The hook is global: every CPU's executor publishes Idle/Active
+        // edges through it. Count only the CPU this test drives, or an
+        // edge on any of the other 15 CPUs in the QEMU guest inflates the
+        // count past the two driven edges (see #2664).
+        if cpu.0 == HOOK_CPU.load(Ordering::Acquire) {
+            HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     fn noop_hook(_cpu: crate::CpuId, _prev: crate::CpuState, _cur: crate::CpuState) {}
+    let cpu = crate::CpuId(narf_lib::percpu::current_cpu() as u32);
+    HOOK_CPU.store(cpu.0, Ordering::Release);
     HOOK_CALLS.store(0, Ordering::Release);
     crate::set_cpu_state_hook(hook);
     crate::policy::__reset_cpu_states_for_test();
-    let cpu = crate::CpuId(narf_lib::percpu::current_cpu() as u32);
     // Already Active: no edge, no call.
     crate::policy::notify_cpu_state(cpu, crate::CpuState::Active, None);
     // Active→Idle→Active: one call per edge.
