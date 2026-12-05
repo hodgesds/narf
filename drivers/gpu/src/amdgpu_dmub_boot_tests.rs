@@ -222,7 +222,7 @@ fn raphael_psp_reset_release_requires_both_windows_in_the_new_tmr() -> TestResul
             if result.is_err() || engine.state != State::Running {
                 return TestResult::Fail("Linux replacement windows rejected");
             }
-        } else if result != Err(Error::ConfigurationFailed)
+        } else if result != Err(Error::Invalid)
             || !reset_confirmed(engine.regs, &mut engine.io)
             || engine.io.uploaded != 0
         {

@@ -4109,6 +4109,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // Rootfs firmware scan must execute AFTER the root filesystem is mounted
             // by root-mount-auto so /lib/firmware/ exists.
             narf_firmware::register_rootfs_scan_initcall();
+            // The opt-in Phoenix display handoff, when its firmware was not
+            // in the initramfs, requests it from /lib/firmware here.
+            narf_drivers_gpu::register_rootfs_firmware_initcalls();
             narf_drivers_bluetooth_btintel_pcie::register_firmware_initcalls();
             // Bluetooth bring-up runs AFTER the btintel PCIe
             // firmware download registers its transport (Stage::Late

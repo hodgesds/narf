@@ -291,7 +291,7 @@ fn verify_tmr_windows(
             use core::fmt::Write as _;
             let _ = writeln!(narf_console::Writer,
                 "amdgpu: PSP replacement CW{index} rejected, base={base:#x} top={top:#x} offset={high:#x}:{low:08x} MC TMR={tmr:#x?}");
-            return Err(Error::ConfigurationFailed);
+            return Err(Error::Invalid);
         }
         previous = window;
     }
