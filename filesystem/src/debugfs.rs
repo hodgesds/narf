@@ -19,8 +19,9 @@
 //! - `wake_preempt` (rw) — a CORE executor feature flag (à la Linux
 //!   `wakeup_preempt`/`resched_curr`): whether a wake asks the running task to
 //!   cede at its next syscall exit so the wakee runs promptly instead of after a
-//!   fair quantum. Off by default. Collapses producer/consumer handoff latency
-//!   (stress-ng `--futex`) at some cost to batching.
+//!   fair quantum. On by default (Linux parity: `SCHED_FEAT(WAKEUP_PREEMPTION,
+//!   true)` at torvalds/linux v7.4-rc5). Collapses producer/consumer handoff
+//!   latency (stress-ng `--futex`) at some cost to batching.
 //! - `policy` (ro) — the installed [`Scheduler`] name, bracketed first among
 //!   the four built-ins, Linux block-scheduler style
 //!   (`[class] eevdf fifo priority`), so the file is both the value and the

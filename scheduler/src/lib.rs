@@ -1252,18 +1252,23 @@ pub(crate) fn take_urgent_for_root(cpu: usize, root: u64) -> Result<Option<Arc<W
 /// `FUTEX_WAKE` loop that never blocks — otherwise monopolizes a single vCPU
 /// and a wait/wake handoff costs one quantum (~ms) instead of ~µs.
 ///
-/// Off by default: it trades a little batching for handoff latency and lives in
+/// On by default (Linux parity: `SCHED_FEAT(WAKEUP_PREEMPTION, true)` in
+/// `kernel/sched/features.h` at torvalds/linux v7.4-rc5; the Sponza
+/// diagnosis carried wake-preemption as a policy call, settled by deferring
+/// to Linux). It trades a little batching for handoff latency and lives in
 /// the same risk zone as [`WAKE_NEXT_ENABLED`] (reverted for de-batching redis
-/// pipelines, #235). Enable + A/B against redis/mt-echo before making default.
+/// pipelines, #235) — if a regression shows up, turn it off at runtime via
+/// debugfs `sched/wake_preempt` and report it rather than silently
+/// re-flipping the default.
 ///
 /// This is only the ENABLE gate; the per-CPU one-shot request flag and its
 /// syscall-exit consumer live next to the other own-stack yield machinery in
 /// `stackful` (see `note_wake_preempt`). The yield *policy* itself is decided in
 /// the pure, unit-testable `syscall_exit_yield_decision` — the seam a future
 /// pluggable `Scheduler` could own as a `wakeup_preempt` method.
-static WAKE_PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
+static WAKE_PREEMPT_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Enable wake-preemption. Opt-in (see [`WAKE_PREEMPT_ENABLED`]).
+/// Enable wake-preemption (on by default; see [`WAKE_PREEMPT_ENABLED`]).
 pub fn enable_wake_preempt() {
     WAKE_PREEMPT_ENABLED.store(true, Ordering::Release);
 }

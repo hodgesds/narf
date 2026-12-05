@@ -466,7 +466,7 @@ ownership, and PMU attribution. Switch-out saves the same state first. A
 contended, first-run, affinity-excluded, periodic, capped, donated,
 higher-class, or external-policy target declines to the ordinary
 exact-buddy/full-validation path and re-kicks its authoritative home. Generic
-every-wake preemption and wake-next remain opt-in. The direct path exchanges
+every-wake preemption is on by default (Linux parity: `SCHED_FEAT(WAKEUP_PREEMPTION, true)`, torvalds/linux v7.4-rc5); wake-next remains opt-in. The direct path exchanges
 the target's strong address-space owner into the CPU-local active slot under
 its IRQ-safe lock after activation succeeds. The displaced source owner is
 carried by the handoff in a non-locking per-CPU cell and moved back on return.
