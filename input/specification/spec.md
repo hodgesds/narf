@@ -95,7 +95,7 @@ All code is derived strictly from the references below.
   implementing Linux slot protocol B. The producer resolves wire
   contact ids to MT slots; the emitter owns the wire rules —
   per-slot `ABS_MT_SLOT` / `ABS_MT_TRACKING_ID` (`-1` on release) /
-  `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE`, single-touch
+  `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR`, single-touch
   `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the primary
   slot, integrated-button edges, and exactly one `SYN_REPORT` per
   non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported

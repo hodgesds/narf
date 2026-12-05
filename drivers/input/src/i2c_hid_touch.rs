@@ -461,6 +461,7 @@ fn pump_touchscreen_core(
                 x: c.x,
                 y: c.y,
                 pressure: c.pressure,
+                touch_major: None,
             });
         } else if let Some(slot) = state.slot_of(cid) {
             // Tip Switch dropped → release. Some firmwares emit
@@ -478,6 +479,7 @@ fn pump_touchscreen_core(
                 x: c.x,
                 y: c.y,
                 pressure: None,
+                touch_major: None,
             });
             state.release(cid);
         }
@@ -637,6 +639,7 @@ fn dispatch_ptp_frame(
                     x: 0,
                     y: 0,
                     pressure: None,
+                    touch_major: None,
                 });
             }
         }
@@ -655,6 +658,7 @@ fn dispatch_ptp_frame(
                         x: c.x,
                         y: c.y,
                         pressure: c.pressure,
+                        touch_major: None,
                     }),
                     None => continue,
                 }
@@ -666,6 +670,7 @@ fn dispatch_ptp_frame(
                     x: c.x,
                     y: c.y,
                     pressure: None,
+                    touch_major: None,
                 });
                 state.slots[slot] = None;
             }
