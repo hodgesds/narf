@@ -148,11 +148,15 @@ pub const CMD_SELECTOR_INFO: u8 = 0x04;
 /// position. A bit reads zero when the battery is not present,
 /// and is set automatically on insertion (SBSS §SelectorState).
 pub const SELECTOR_OK_TO_USE_MASK: u16 = 0x000F;
-/// SelectorState bits 8–11: `USE_NEXT_x` — the host sets exactly
-/// one bit to select which battery the selector uses next.
-pub const SELECTOR_USE_NEXT_MASK: u16 = 0x0F00;
-/// Bit position of the `USE_NEXT_x` nibble.
-pub const SELECTOR_USE_NEXT_SHIFT: u32 = 8;
+/// SelectorState bits 12–15: the host sets exactly one bit to select
+/// which battery answers at 0x0B (Linux `sbsm_select` writes
+/// `BIT(11 + chan)` for chan 1..4, drivers/power/supply/sbs-manager.c,
+/// Karl-Heinz Schneider). Bits 4–7 carry the charge-battery nibble.
+/// An earlier revision used bits 8–11 here, which a real manager
+/// ignores.
+pub const SELECTOR_USE_NEXT_MASK: u16 = 0xF000;
+/// Bit position of the battery-select nibble.
+pub const SELECTOR_USE_NEXT_SHIFT: u32 = 12;
 
 /// `BatteryMode()` bits (SBS Data Specification §5.1.4). Only
 /// the bits this driver consumes or reports are named.
@@ -557,7 +561,7 @@ fn selector_info<T: SbsTransport>(t: &T, kind: SelectorKind) -> Result<SelectorI
 }
 
 /// Point the selector at `slot`: read-modify-write of
-/// `SelectorState()` replacing only the `USE_NEXT_x` nibble.
+/// `SelectorState()` replacing only the battery-select nibble (bits 12–15).
 /// A no-op when the slot is already selected, so repeated polls
 /// don't generate bus traffic.
 fn selector_select<T: SbsTransport>(t: &T, kind: SelectorKind, slot: u8) -> Result<(), SbsError> {
@@ -1667,7 +1671,7 @@ mod tests {
     fn smoke_sbs_selector_two_batteries() -> TestResult {
         let selector = FakeSelector {
             info: 0x0023, // supports A+B, selector spec rev 1.1
-            use_next: 0x0100,
+            use_next: 0x1000,
             routed: 0,
             embedded: false,
         };
@@ -1717,7 +1721,7 @@ mod tests {
             e.op == Op::WriteWord
                 && e.addr == ADDR_MANAGER_OR_SELECTOR
                 && e.cmd == CMD_SELECTOR_STATE
-                && (e.value & 0x0F00) == 0x0200
+                && (e.value & 0xF000) == 0x2000
         });
         check!(
             write_idx.is_some(),
@@ -1741,7 +1745,7 @@ mod tests {
     fn smoke_sbs_selector_absent_slot_skipped() -> TestResult {
         let selector = FakeSelector {
             info: 0x0023,
-            use_next: 0x0100,
+            use_next: 0x1000,
             routed: 0,
             embedded: false,
         };
@@ -1774,7 +1778,7 @@ mod tests {
     fn smoke_sbs_charger_embedded_selector() -> TestResult {
         let selector = FakeSelector {
             info: 0x0023,
-            use_next: 0x0100,
+            use_next: 0x1000,
             routed: 0,
             embedded: true,
         };
