@@ -213,14 +213,16 @@ readers never read MSRs or wait for another CPU. Workers
 cover CPUs online at startup; bringing a later hotplugged CPU into telemetry
 is not implemented yet.
 
-The same `cpuN/cpufreq/` directories also carry the Linux cpufreq policy
-interface (`Documentation/admin-guide/pm/cpufreq.rst`), registered by
+Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
+The `cpuN/cpufreq` symlink resolves to the same directory. It carries
+the measured frequency and the Linux cpufreq policy controls, registered by
 `sysfs_bridge::register_cpufreq_sysfs()` from the `cpufreq-init` initcall
 once a backend is live. `scaling_governor` (read/write) takes only the
 Linux names — `performance`, `schedutil` (NARF's Balanced), `powersave`,
 `userspace`; there is no `balanced` alias. `scaling_available_governors`
-lists all four; `scaling_driver` reports `intel_pstate`, `amd-pstate`,
-or `acpi-cpufreq`. `cpuinfo_min_freq` / `cpuinfo_max_freq` are the
+lists all four. The read-only `scaling_driver` reports the backend detected
+at boot (`intel_pstate`, `amd-pstate`, or `acpi-cpufreq`).
+`cpuinfo_min_freq` / `cpuinfo_max_freq` are the
 hardware limits in kHz (Linux `cppc_perf_to_khz`, linear in perf
 anchored on the nominal frequency); `cpuinfo_cur_freq` is the measured
 busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
@@ -237,11 +239,14 @@ syscalls, which require the caller to run on the target CPU, a sysfs
 store accepts any CPU: a remote CPU's slot is mutated under the slot
 lock and its governor worker is kicked, so the change applies on the
 worker's next tick. `scaling_cur_freq` stays owned by the telemetry
-bridge and is not re-registered here. Omitted as remainders:
+bridge. On HWP and CPPC the `userspace` governor accepts a target in kHz
+through `scaling_setspeed`. The policy retains the requested value while the
+owning CPU clamps its hardware request to the frequency window and thermal
+ceiling. Switching governors discards the target. Other governors report
+`<unsupported>` and reject target writes with EINVAL. The ACPI P-state
+fallback has no hardware target setter. Omitted as remainders:
 `scaling_available_frequencies` (continuous perf range, no frequency
-table), `scaling_setspeed` (the Userspace policy has no desired-perf
-setter), `cpuinfo_avg_freq` / `bios_limit` (no backing), `policyX`
-directories (policies are per-CPU), and the `apply_freq_range`
+table), `cpuinfo_avg_freq` / `bios_limit` (no backing), and the `apply_freq_range`
 syscall stub, which is still unwired.
 
 ```rust

@@ -951,16 +951,27 @@ fn parse_khz(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
     text.trim().parse::<u64>().map_err(|_| FsError::InvalidData)
 }
 
-/// Register the Linux cpufreq policy attributes for one CPU under
-/// `cpu_dir` (`/sys/devices/system/cpu/`), i.e. in
-/// `cpuN/cpufreq/`. `cpu_dir` is a parameter (rather than the
-/// global root) so tests can pass a fresh kobject tree, following
-/// `cpu_frequency::install_sysfs_reader`.
+/// NARF has one frequency policy per logical CPU. Both telemetry and
+/// governor controls use the policy object, regardless of initcall order.
+/// Linux drivers/cpufreq/cpufreq.c exposes the per-CPU path as a symlink.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn cpufreq_policy(
+    cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>,
+    cpu: u32,
+) -> Arc<narf_filesystem::sysfs::Kobject> {
+    let policies = get_or_create_child(cpu_dir, "cpufreq");
+    let name = alloc::format!("policy{cpu}");
+    let policy = get_or_create_child(&policies, &name);
+    let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
+    device.add_symlink("cpufreq", alloc::format!("../cpufreq/{name}"));
+    policy
+}
+
+/// Register the Linux cpufreq controls on this CPU's policy.
 #[cfg(target_arch = "x86_64")]
 pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu: u32) {
     use narf_filesystem::FsError;
-    let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
-    let policy = get_or_create_child(&device, "cpufreq");
+    let policy = cpufreq_policy(cpu_dir, cpu);
 
     // scaling_governor (rw): the Linux governor name; `schedutil`
     // is NARF's Balanced. An unknown name is EINVAL; an unseeded
@@ -1063,6 +1074,20 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
         crate::cpufreq::backend(),
         crate::cpufreq::Backend::IntelHwp | crate::cpufreq::Backend::AmdCppc
     ) {
+        kobject_add_writable_attr(
+            &policy,
+            "scaling_setspeed",
+            move || {
+                crate::cpufreq::userspace_speed_khz(cpu).map_or_else(
+                    || String::from("<unsupported>\n"),
+                    |khz| alloc::format!("{khz}\n"),
+                )
+            },
+            move |data| {
+                let khz = u32::try_from(parse_khz(data)?).map_err(|_| FsError::InvalidData)?;
+                crate::cpufreq::set_userspace_speed(cpu, khz).map_err(|_| FsError::InvalidData)
+            },
+        );
         kobject_add_writable_attr(
             &policy,
             "energy_performance_preference",
@@ -1896,13 +1921,13 @@ mod tests {
         let root = Kobject::new_root("cpu");
         register_cpufreq_cpu(&root, 0);
         let policy = match root
-            .get_child("cpu0")
-            .and_then(|dev| dev.get_child("cpufreq"))
+            .get_child("cpufreq")
+            .and_then(|dir| dir.get_child("policy0"))
         {
             Some(p) => p,
             None => {
                 cleanup();
-                return TestResult::Fail("cpu0/cpufreq kobject missing");
+                return TestResult::Fail("cpufreq/policy0 kobject missing");
             }
         };
         // scaling_cur_freq is owned by the telemetry bridge, not
@@ -1943,9 +1968,13 @@ mod tests {
             cleanup();
             return TestResult::Fail("available governors content");
         }
-        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n") {
+        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n")
+            || policy
+                .attr_store("scaling_driver", b"acpi-cpufreq")
+                .is_some()
+        {
             cleanup();
-            return TestResult::Fail("scaling driver must be amd-pstate");
+            return TestResult::Fail("scaling_driver must report the detected driver read-only");
         }
         if policy
             .attr_show("energy_performance_available_preferences")
@@ -2025,6 +2054,17 @@ mod tests {
             cleanup();
             return TestResult::Fail("unknown EPP profile must be refused");
         }
+        if policy.attr_show("scaling_setspeed").as_deref() != Some("<unsupported>\n")
+            || policy.attr_store("scaling_setspeed", b"3800000") != Some(Err(FsError::InvalidData))
+            || policy.attr_store("scaling_governor", b"userspace\n") != Some(Ok(()))
+            || policy.attr_store("scaling_setspeed", b"4294967296")
+                != Some(Err(FsError::InvalidData))
+            || policy.attr_store("scaling_setspeed", b"3800000\n") != Some(Ok(()))
+            || policy.attr_show("scaling_setspeed").as_deref() != Some("3800000\n")
+        {
+            cleanup();
+            return TestResult::Fail("userspace governor must accept a kHz request and report it");
+        }
         cleanup();
         TestResult::Pass
     }
@@ -2052,16 +2092,17 @@ mod tests {
         let root = Kobject::new_root("cpu");
         register_cpufreq_cpu(&root, 0);
         let policy = match root
-            .get_child("cpu0")
-            .and_then(|dev| dev.get_child("cpufreq"))
+            .get_child("cpufreq")
+            .and_then(|dir| dir.get_child("policy0"))
         {
             Some(p) => p,
             None => {
                 cleanup();
-                return TestResult::Fail("cpu0/cpufreq kobject missing");
+                return TestResult::Fail("cpufreq/policy0 kobject missing");
             }
         };
-        if policy.attr_show("energy_performance_preference").is_some()
+        if policy.has_attr("scaling_setspeed")
+            || policy.attr_show("energy_performance_preference").is_some()
             || policy
                 .attr_show("energy_performance_available_preferences")
                 .is_some()
@@ -2106,13 +2147,13 @@ mod tests {
         let root = Kobject::new_root("cpu");
         register_cpufreq_cpu(&root, 0);
         let policy = match root
-            .get_child("cpu0")
-            .and_then(|dev| dev.get_child("cpufreq"))
+            .get_child("cpufreq")
+            .and_then(|dir| dir.get_child("policy0"))
         {
             Some(p) => p,
             None => {
                 cleanup();
-                return TestResult::Fail("cpu0/cpufreq kobject missing");
+                return TestResult::Fail("cpufreq/policy0 kobject missing");
             }
         };
         if policy.attr_show("scaling_governor").as_deref() != Some("") {

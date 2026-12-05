@@ -10,9 +10,8 @@
 //! to autonomously pick a P-state inside the supplied window. This
 //! module applies policy and thermal bounds on the owning CPU. Intel HWP
 //! and AMD CPPC select performance autonomously within that window
-//! under Balanced and Powersave (desired 0, EPP hint); only the
-//! Performance policy and the legacy `_PSS` backend write an
-//! explicit desired performance.
+//! under Balanced and Powersave (desired 0, EPP hint). Performance and
+//! an explicit userspace target request a thermally bounded performance level.
 //!
 //! ## Backend priority
 //!
@@ -30,8 +29,8 @@
 //!   3. **`Backend::AcpiPss`** — fallback for older parts without
 //!      HWP/CPPC. Per-processor `_PSS` object lists P-state
 //!      `{CoreFreq, Power, Latency, BusMasterLatency, Control,
-//!      Status}` tuples; the governor selects an entry and writes
-//!      `Control` to the per-processor `_PCT` register.
+//!      Status}` tuples. The fallback decodes the table and computes
+//!      a target. Programming the per-processor `_PCT` register is pending.
 //!   4. **`Backend::None`** — neither path available (virt
 //!      hypervisor with no HWP / no CPPC / no _PSS), or every
 //!      bring-up attempt #GP'd.
@@ -158,7 +157,7 @@ pub enum Policy {
     Balanced,
     /// Scale only up to nominal performance with an energy-biased EPP.
     Powersave,
-    /// Leave desired performance autonomous; explicit range/EPP controls win.
+    /// Follow the userspace frequency request, with an autonomous default.
     Userspace,
 }
 
@@ -242,6 +241,7 @@ struct PerCpu {
     nominal_perf: u8,
     hw_max_perf: u8,
     /// Active policy request.
+    userspace_speed: Option<(u32, u8)>,
     min_perf: u8,
     max_perf: u8,
     epp: u8,
@@ -258,6 +258,7 @@ static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
         hw_min_perf: 0,
         nominal_perf: 0,
         hw_max_perf: 0,
+        userspace_speed: None,
         min_perf: 0,
         max_perf: 0,
         epp: cppc_epp::BALANCED_PERFORMANCE,
@@ -579,6 +580,9 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     if b == Backend::IntelHwp {
         return sync_hwp_policy(cpu);
     }
+    if b == Backend::AmdCppc {
+        return write_cppc_policy(cpu);
+    }
     let (min, max, prev, policy) = {
         let pc = PERCPU.lock();
         let s = pc[cpu];
@@ -592,20 +596,10 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     // cap binds `Performance` as well as the utilisation-shaped
     // policies.
     let max = thermal_capped_max(min, max);
-    // Linux amd-pstate ACTIVE (EPP) mode sets desired_perf = 0 and
-    // leaves frequency selection to the firmware under the EPP
-    // hint. The CPPC path used to write an explicit graded target
-    // instead — and with the old binary proxy that target was
-    // min_perf for a lone running thread (its ready queue was empty
-    // while it ran), pinning the CPU low for the whole run. The HWP
-    // path already writes desired 0 for these policies
-    // (`update_hwp_request`); CPPC now matches it. The legacy
-    // `_PSS` backend has no autonomous firmware selector, so it
-    // keeps the explicit graded schedutil target.
+    // Legacy ACPI P-states use the explicit schedutil target.
     let target = match policy {
         Policy::Performance => max,
         Policy::Userspace => 0,
-        Policy::Balanced | Policy::Powersave if b == Backend::AmdCppc => 0,
         Policy::Balanced | Policy::Powersave => target_perf(sample_utilization(cpu), min, max),
     };
     // Hysteresis suppression — except when the previously written
@@ -652,6 +646,9 @@ pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError> {
 }
 
 fn apply_policy_to_slot(s: &mut PerCpu, policy: Policy) {
+    if s.policy != policy {
+        s.userspace_speed = None;
+    }
     s.policy = policy;
     match policy {
         Policy::Performance => {
@@ -845,6 +842,36 @@ pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
         perf_to_khz(min, nominal, reference_khz),
         perf_to_khz(max, nominal, reference_khz),
     ))
+}
+
+/// Last userspace request in kHz. Before the first request, report the
+/// measured frequency when available and zero while the CPU is autonomous.
+pub(crate) fn userspace_speed_khz(cpu: u32) -> Option<u64> {
+    let slot = *PERCPU.lock().get(cpu as usize)?;
+    if slot.policy != Policy::Userspace || slot.hw_max_perf == 0 {
+        return None;
+    }
+    Some(slot.userspace_speed.map_or_else(
+        || crate::cpu_frequency::current_khz(cpu).unwrap_or(0),
+        |(khz, _)| u64::from(khz),
+    ))
+}
+
+pub(crate) fn set_userspace_speed(cpu: u32, khz: u32) -> Result<(), CpuFreqError> {
+    let reference = crate::cpu_frequency::reference_khz().ok_or(CpuFreqError::NotEnabled)?;
+    {
+        let mut slots = PERCPU.lock();
+        let slot = slots.get_mut(cpu as usize).ok_or(CpuFreqError::NoSuchCpu)?;
+        if slot.policy != Policy::Userspace || slot.hw_max_perf == 0 {
+            return Err(CpuFreqError::NotEnabled);
+        }
+        slot.userspace_speed = Some((
+            khz,
+            khz_to_perf(u64::from(khz), slot.nominal_perf, reference),
+        ));
+    }
+    kick_cpu(cpu);
+    Ok(())
 }
 
 /// Set the policy on any CPU. The slot mutation lands under the
@@ -1140,6 +1167,7 @@ fn seed_all_windows(lowest: u8, nominal: u8, highest: u8) {
 }
 
 fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
+    slot.userspace_speed = None;
     slot.hw_min_perf = lowest;
     slot.nominal_perf = nominal;
     slot.hw_max_perf = highest;
@@ -1409,7 +1437,7 @@ fn write_desired(b: Backend, cpu: usize, desired: u8) -> Result<u32, CpuFreqErro
     }
     match b {
         Backend::IntelHwp => sync_hwp_policy(cpu),
-        Backend::AmdCppc => write_desired_cppc(cpu, desired),
+        Backend::AmdCppc => write_cppc_policy(cpu),
         Backend::AcpiPss => write_desired_pss(desired).map(|()| 1),
         Backend::None => Err(CpuFreqError::NoBackend),
     }
@@ -1442,10 +1470,7 @@ fn update_hwp_request(
     let max = capped_max(slot.min_perf, slot.max_perf, thermal_limit);
     // A running task can have an empty ready queue. Hardware observes its
     // demand directly when desired performance is zero.
-    let desired = match slot.policy {
-        Policy::Performance => max,
-        Policy::Balanced | Policy::Powersave | Policy::Userspace => 0,
-    };
+    let desired = hardware_target(slot, max);
     let epp = slot.hwp_epp_supported.then_some(slot.epp);
     let request = crate::hwp::request_value(slot.min_perf, max, desired, epp);
     if slot.last_hwp_request == Some(request) {
@@ -1459,8 +1484,8 @@ fn update_hwp_request(
 
 /// Serialize the cached CPPC request and its MSR write on the
 /// owning CPU.
-fn write_desired_cppc(cpu: usize, desired: u8) -> Result<u32, CpuFreqError> {
-    update_cppc_request(cpu, desired, |req| {
+fn write_cppc_policy(cpu: usize) -> Result<u32, CpuFreqError> {
+    update_cppc_request(cpu, |req| {
         wrmsr_or_gp(MSR_AMD_CPPC_REQ, req).map_err(|_| CpuFreqError::RequestGp)
     })
 }
@@ -1474,21 +1499,35 @@ fn write_desired_cppc(cpu: usize, desired: u8) -> Result<u32, CpuFreqError> {
 /// passes the `wrmsr_or_gp` write.
 fn update_cppc_request(
     cpu: usize,
-    desired: u8,
     write: impl FnOnce(u64) -> Result<(), CpuFreqError>,
 ) -> Result<u32, CpuFreqError> {
     let mut pc = PERCPU.lock();
     let slot = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
+    if slot.hw_max_perf == 0 {
+        return Err(CpuFreqError::NoSuchCpu);
+    }
     // As with HWP: the CPPC request's max bounds autonomous
     // selection, so the thermal ceiling applies to it as well.
     let max = thermal_capped_max(slot.min_perf, slot.max_perf);
+    let desired = hardware_target(slot, max);
     let req = CppcRequest::build(slot.min_perf, max, desired, slot.epp).0;
     if slot.last_cppc_request == Some(req) {
         return Ok(0);
     }
     write(req)?;
     slot.last_cppc_request = Some(req);
+    slot.last_desired = desired;
     Ok(1)
+}
+
+fn hardware_target(slot: &PerCpu, capped_max: u8) -> u8 {
+    match slot.policy {
+        Policy::Performance => capped_max,
+        Policy::Userspace => slot.userspace_speed.map_or(0, |(_, perf)| {
+            perf.clamp(slot.min_perf.max(1).min(capped_max), capped_max)
+        }),
+        Policy::Balanced | Policy::Powersave => 0,
+    }
 }
 
 fn write_desired_pss(_desired: u8) -> Result<(), CpuFreqError> {
@@ -1934,7 +1973,7 @@ mod smoke_tests {
                 writes.push(req);
                 Ok(())
             };
-            if update_cppc_request(cpu, 0, &mut write) != Ok(1) {
+            if update_cppc_request(cpu, &mut write) != Ok(1) {
                 __reset_for_test();
                 return TestResult::Fail("balanced CPPC request must write once");
             }
@@ -1962,7 +2001,7 @@ mod smoke_tests {
                 writes.push(req);
                 Ok(())
             };
-            if update_cppc_request(cpu, 0, &mut write) != Ok(0) {
+            if update_cppc_request(cpu, &mut write) != Ok(0) {
                 __reset_for_test();
                 return TestResult::Fail("identical CPPC request must skip the WRMSR");
             }
@@ -1978,7 +2017,7 @@ mod smoke_tests {
                 writes.push(req);
                 Ok(())
             };
-            if update_cppc_request(cpu, 0, &mut write) != Ok(1) {
+            if update_cppc_request(cpu, &mut write) != Ok(1) {
                 __reset_for_test();
                 return TestResult::Fail("thermal cap change must re-program the CPPC request");
             }
@@ -2003,7 +2042,7 @@ mod smoke_tests {
                 writes.push(req);
                 Ok(())
             };
-            if update_cppc_request(cpu, 200, &mut write) != Ok(1) {
+            if update_cppc_request(cpu, &mut write) != Ok(1) {
                 __reset_for_test();
                 return TestResult::Fail("performance CPPC request must write");
             }
@@ -2025,11 +2064,60 @@ mod smoke_tests {
                 "performance CPPC request must be (100, 200, desired 200, EPP 0x00)",
             );
         }
+        {
+            let mut slots = PERCPU.lock();
+            let slot = &mut slots[cpu];
+            apply_policy_to_slot(slot, Policy::Userspace);
+            slot.userspace_speed = Some((4_750_000, 125));
+        }
+        set_thermal_limit_permille(500);
+        let mut user_request = None;
+        let result = update_cppc_request(cpu, |value| {
+            user_request = Some(CppcRequest(value));
+            Ok(())
+        });
+        if result != Ok(1) || user_request.map(|r| r.desired_perf()) != Some(110) {
+            __reset_for_test();
+            return TestResult::Fail("userspace CPPC request exceeded the thermal cap");
+        }
         set_thermal_limit_permille(1000);
         __reset_for_test();
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_cppc_autonomous_desired);
+
+    fn smoke_userspace_frequency_limits() -> TestResult {
+        let mut slot = PerCpu::default();
+        seed_slot(&mut slot, 10, 100, 200);
+        apply_policy_to_slot(&mut slot, Policy::Userspace);
+        slot.userspace_speed = Some((3_800_000, 100));
+        for (min, max, thermal, target) in [
+            (10, 200, 1000, 100),
+            (120, 180, 1000, 120),
+            (10, 70, 1000, 70),
+            (10, 200, 200, 48),
+            (10, 200, 1000, 100),
+        ] {
+            slot.min_perf = min;
+            slot.max_perf = max;
+            let mut written = None;
+            if update_hwp_request(&mut slot, thermal, |request| {
+                written = Some(request.to_le_bytes()[2]);
+                Ok(())
+            }) != Ok(1)
+                || written != Some(target)
+            {
+                return TestResult::Fail("userspace target must follow window and thermal limits");
+            }
+        }
+        apply_policy_to_slot(&mut slot, Policy::Balanced);
+        apply_policy_to_slot(&mut slot, Policy::Userspace);
+        if slot.userspace_speed.is_some() || hardware_target(&slot, 200) != 0 {
+            return TestResult::Fail("a new userspace policy inherited an expired target");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_userspace_frequency_limits);
 
     /// Scheduler-edge hook: a disabled governor ignores edges; an
     /// enabled governor raises one worker event per Idle↔Active
