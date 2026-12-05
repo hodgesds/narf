@@ -51,14 +51,13 @@ use alloc::vec::Vec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, decode_f12_sensor_tuning, f01_device_control_byte, find_function,
+    build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, find_function,
     parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ProductInfo,
     F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
-    RmiRegDescriptor, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
-    F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING,
-    F12_DATA_OBJECT_DATA, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
-    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
-    RMI4_FALLBACK_MAX_COUNT, RMI4_PUMP_MAX_SLOTS, RMI_REG_DESC_PRESENCE_MAX,
+    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
+    F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
+    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
+    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
     RMI_REG_DESC_STRUCT_MAX,
 };
 
@@ -883,36 +882,29 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Decode the F$11 sensor limits over this session (see
-    /// `crate::rmi4_core::decode_f11_sensor` for the layout).
-    async fn decode_f11_sensor(&mut self, f11: &PdtEntry) -> Option<F11SensorInfo> {
+    /// `crate::rmi4_core::decode_f11_sensor` for the layout and
+    /// the Linux failure rules — any failed read fails the
+    /// decode instead of falling back to placeholder maxima).
+    async fn decode_f11_sensor(
+        &mut self,
+        f11: &PdtEntry,
+    ) -> Result<F11SensorInfo, SensorDecodeError> {
         let mut query1 = [0u8; 1];
         self.read_block(f11.query_base as u16 + 1, &mut query1)
             .await
-            .ok()?;
-        let mut info = F11SensorInfo {
-            max_x: RMI4_FALLBACK_F11_MAX,
-            max_y: RMI4_FALLBACK_F11_MAX,
-            max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
-        };
+            .map_err(|_| SensorDecodeError::ReadFailed)?;
         let mut ctrl = [0u8; 4];
-        if self
-            .read_block(
-                f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
-                &mut ctrl,
-            )
-            .await
-            .is_ok()
-        {
-            let max_x = u16::from_le_bytes([ctrl[0], ctrl[1]]);
-            let max_y = u16::from_le_bytes([ctrl[2], ctrl[3]]);
-            if max_x > 0 {
-                info.max_x = max_x;
-            }
-            if max_y > 0 {
-                info.max_y = max_y;
-            }
-        }
-        Some(info)
+        self.read_block(
+            f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+            &mut ctrl,
+        )
+        .await
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
+        Ok(F11SensorInfo {
+            max_x: u16::from_le_bytes([ctrl[0], ctrl[1]]),
+            max_y: u16::from_le_bytes([ctrl[2], ctrl[3]]),
+            max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
+        })
     }
 
     /// Read one register descriptor over this session (see
@@ -943,14 +935,22 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Decode the F$12 sensor limits over this session (see
-    /// `crate::rmi4_core::decode_f12_sensor` for the layout).
-    async fn decode_f12_sensor(&mut self, f12: &PdtEntry) -> Option<F12SensorInfo> {
+    /// `crate::rmi4_core::decode_f12_sensor` for the layout and
+    /// the Linux failure rules — any failed step fails the
+    /// decode instead of falling back to placeholder maxima).
+    /// The descriptor validation itself is the shared
+    /// `f12_sensor_from_descriptors`, so both transports
+    /// enforce the same rules.
+    async fn decode_f12_sensor(
+        &mut self,
+        f12: &PdtEntry,
+    ) -> Result<F12SensorInfo, SensorDecodeError> {
         let mut query0 = [0u8; 1];
         self.read_block(f12.query_base as u16, &mut query0)
             .await
-            .ok()?;
+            .map_err(|_| SensorDecodeError::ReadFailed)?;
         if (query0[0] & F12_QUERY_HAS_DESCRIPTORS) == 0 {
-            return None;
+            return Err(SensorDecodeError::NoDescriptors);
         }
         // Descriptors live at query_base + 1 (query), + 4
         // (control), + 7 (data), three RMI addresses apart
@@ -960,71 +960,44 @@ impl<'d> HidRmiSession<'d> {
         let ctrl_desc = self
             .read_register_descriptor(f12.query_base as u16 + 4)
             .await
-            .ok();
+            .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
         let data_desc = self
             .read_register_descriptor(f12.query_base as u16 + 7)
             .await
-            .ok();
-        if ctrl_desc.is_none() && data_desc.is_none() {
-            return None;
+            .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
+        let item = ctrl_desc
+            .item(F12_CTRL_SENSOR_TUNING)
+            .ok_or(SensorDecodeError::TuningInvalid)?;
+        // Linux caps the tuning read at its 15-byte buffer.
+        if item.reg_size > 15 {
+            return Err(SensorDecodeError::TuningInvalid);
         }
-        let mut info = F12SensorInfo {
-            max_x: RMI4_FALLBACK_F12_MAX,
-            max_y: RMI4_FALLBACK_F12_MAX,
-            max_objects: RMI4_FALLBACK_MAX_COUNT,
-        };
-        if let Some(desc) = &ctrl_desc {
-            if let Some(item) = desc.item(F12_CTRL_SENSOR_TUNING) {
-                // Linux caps the tuning read at its 15-byte buffer.
-                if item.reg_size <= 15 {
-                    if let Some(offset) = desc.reg_offset(F12_CTRL_SENSOR_TUNING) {
-                        let mut buf = [0u8; 15];
-                        if self
-                            .read_block(
-                                f12.control_base as u16 + offset as u16,
-                                &mut buf[..item.reg_size],
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            if let Some((max_x, max_y)) =
-                                decode_f12_sensor_tuning(item, &buf[..item.reg_size])
-                            {
-                                if max_x > 0 {
-                                    info.max_x = max_x;
-                                }
-                                if max_y > 0 {
-                                    info.max_y = max_y;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(desc) = &data_desc {
-            if let Some(data1) = desc.item(F12_DATA_OBJECT_DATA) {
-                if data1.num_subpackets > 0 {
-                    // Clamped to the pump's fixed slot table (Linux
-                    // allocates `nbr_fingers` slots dynamically; our
-                    // `Rmi4PumpState` holds `RMI4_PUMP_MAX_SLOTS`).
-                    info.max_objects = (data1.num_subpackets as usize).min(RMI4_PUMP_MAX_SLOTS);
-                }
-            }
-        }
-        Some(info)
+        let offset = ctrl_desc
+            .reg_offset(F12_CTRL_SENSOR_TUNING)
+            .ok_or(SensorDecodeError::TuningInvalid)?;
+        let mut buf = [0u8; 15];
+        self.read_block(
+            f12.control_base as u16 + offset as u16,
+            &mut buf[..item.reg_size],
+        )
+        .await
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
+        f12_sensor_from_descriptors(&ctrl_desc, &data_desc, &buf[..item.reg_size])
     }
 
     /// Probe the device: set RMI mode with ATTN reports, walk the
     /// page-0 PDT, read the F$01 product-info query block, and
-    /// decode the F$11/F$12 sensor-maximum queries (best-effort —
-    /// a failed sensor read leaves the probe field `None` and
-    /// the consumers fall back to the placeholders).
+    /// decode the F$11/F$12 sensor-maximum queries. A sensor
+    /// whose limits fail to decode is dropped from the probe
+    /// (issue #2778; Linux fails that function probe instead of
+    /// binding it on placeholder maxima), and the probe fails
+    /// when no usable 2D sensor is left.
     /// Returns the shared [`Rmi4DeviceProbe`] the bind pump and
     /// the SMBus transport both consume. Fails when the device
     /// does not answer in RMI mode or has no F$01 function — the
     /// caller then falls back to generic HID routing.
     pub async fn probe(&mut self) -> Result<Rmi4DeviceProbe, TransportError> {
+        use core::fmt::Write as _;
         self.set_mode(RMI_MODE_ATTN_REPORTS).await?;
         // PDT walk, page 0 — same high-to-low scan and
         // termination rules as `walk_pdt_page` in rmi4_core.
@@ -1075,15 +1048,42 @@ impl<'d> HidRmiSession<'d> {
             }
         }
         let interrupt_map = build_interrupt_map(&table);
-        // F$11 / F$12 sensor maxima (best-effort — see the
-        // doc comment on `probe`).
+        // F$11 / F$12 sensor maxima (issue #2778 — same
+        // drop-on-failure rule as `rmi4_core::probe_device`:
+        // a failed decode drops that function, logged, and the
+        // probe fails only when no 2D sensor is left).
+        let mut f11 = f11;
+        let mut f12 = f12;
         let mut f11_sensor = None;
         if let Some(f) = &f11 {
-            f11_sensor = self.decode_f11_sensor(f).await;
+            match self.decode_f11_sensor(f).await {
+                Ok(info) => f11_sensor = Some(info),
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  hid-rmi: dropping F$11 sensor: decode failed ({:?}); Linux refuses this function (rmi_f11_initialize error)",
+                        e
+                    );
+                    f11 = None;
+                }
+            }
         }
         let mut f12_sensor = None;
         if let Some(f) = &f12 {
-            f12_sensor = self.decode_f12_sensor(f).await;
+            match self.decode_f12_sensor(f).await {
+                Ok(info) => f12_sensor = Some(info),
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  hid-rmi: dropping F$12 sensor: decode failed ({:?}); Linux refuses this function (rmi_f12_probe error)",
+                        e
+                    );
+                    f12 = None;
+                }
+            }
+        }
+        if f11.is_none() && f12.is_none() {
+            return Err(TransportError::Protocol);
         }
         // F$01 status at bring-up (issue #2774, Linux
         // `rmi_f01_probe` reads the status at `rmi_f01.c:553`):
