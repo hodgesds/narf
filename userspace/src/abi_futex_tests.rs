@@ -1392,9 +1392,7 @@ fn smoke_abi_futex_pi_plain_waiter_is_not_designated() -> TestResult {
             if p_op(FUTEX_UNLOCK_PI) != Some(EINVAL) || get() != me | PI_WAITERS {
                 return Err("unlocking past a plain head waiter must be EINVAL, word owned");
             }
-            if plain_hits.load(Ordering::Acquire) != 0
-                || pi_hits_b.load(Ordering::Acquire) != 0
-            {
+            if plain_hits.load(Ordering::Acquire) != 0 || pi_hits_b.load(Ordering::Acquire) != 0 {
                 return Err("a refused unlock must wake neither waiter");
             }
             // Leg C — the PI waiter at the head, the plain waiter behind:
@@ -1407,9 +1405,7 @@ fn smoke_abi_futex_pi_plain_waiter_is_not_designated() -> TestResult {
             if p_op(FUTEX_UNLOCK_PI) != Some(0) || get() != (pi_id as u32 | PI_WAITERS) {
                 return Err("unlocking to a PI head waiter must transfer the word to it");
             }
-            if pi_hits.load(Ordering::Acquire) != 1
-                || plain_hits_c.load(Ordering::Acquire) != 0
-            {
+            if pi_hits.load(Ordering::Acquire) != 1 || plain_hits_c.load(Ordering::Acquire) != 0 {
                 return Err("unlocking to a PI head waiter must wake only it");
             }
             // The head waiter re-executes LOCK_PI as itself: the grant
