@@ -234,25 +234,90 @@ fn which(tool: &str) -> Option<PathBuf> {
     None
 }
 
+/// Mirrors tried in order. `NARF_BUSYBOX_MIRROR` (a base URL, no
+/// trailing slash, serving `busybox-<VERSION>.tar.bz2`) is tried
+/// first when set. Every candidate is checked against `BB_SHA256`,
+/// so a mirror is never trusted for integrity.
+const MIRRORS: &[&str] = &[
+    "https://busybox.net/downloads",
+    "https://sources.buildroot.net/busybox",
+];
+
+/// Attempts per mirror before moving on to the next one.
+const ATTEMPTS_PER_MIRROR: u32 = 3;
+
 fn download(downloader: &str, dst: &Path) {
-    let url = format!(
-        "https://busybox.net/downloads/busybox-{}.tar.bz2",
-        BB_VERSION
-    );
-    eprintln!("narf-busybox: downloading {} → {}", url, dst.display());
+    let mut bases: Vec<String> = Vec::new();
+    if let Ok(m) = std::env::var("NARF_BUSYBOX_MIRROR") {
+        let m = m.trim_end_matches('/').to_string();
+        if !m.is_empty() {
+            bases.push(m);
+        }
+    }
+    bases.extend(MIRRORS.iter().map(|m| m.to_string()));
+
+    for base in &bases {
+        let url = format!("{}/busybox-{}.tar.bz2", base, BB_VERSION);
+        for attempt in 1..=ATTEMPTS_PER_MIRROR {
+            eprintln!(
+                "narf-busybox: downloading {} → {} (attempt {}/{})",
+                url,
+                dst.display(),
+                attempt,
+                ATTEMPTS_PER_MIRROR
+            );
+            let _ = std::fs::remove_file(dst);
+            let ok = fetch_once(downloader, &url, dst)
+                && sha256_of(dst).is_none_or(|got| got == BB_SHA256);
+            if ok {
+                return;
+            }
+            let _ = std::fs::remove_file(dst);
+            if attempt < ATTEMPTS_PER_MIRROR {
+                std::thread::sleep(std::time::Duration::from_secs(5 * attempt as u64));
+            }
+        }
+        eprintln!("narf-busybox: giving up on {base}, trying next mirror");
+    }
+    panic!("narf-busybox: download failed from all mirrors");
+}
+
+fn fetch_once(downloader: &str, url: &str, dst: &Path) -> bool {
+    let dst_s = dst.to_str().unwrap();
     let status = match downloader {
         "curl" => Command::new("curl")
-            .args(["-L", "--fail", "-o", dst.to_str().unwrap(), &url])
+            .args([
+                "-L",
+                "--fail",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "-o",
+                dst_s,
+                url,
+            ])
             .status(),
         "wget" => Command::new("wget")
-            .args(["-q", "-O", dst.to_str().unwrap(), &url])
+            .args(["-q", "--timeout=30", "--tries=1", "-O", dst_s, url])
             .status(),
         _ => unreachable!(),
     };
-    if !status.map(|s| s.success()).unwrap_or(false) {
-        let _ = std::fs::remove_file(dst);
-        panic!("narf-busybox: download failed");
-    }
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
+/// Hex SHA-256 of `path`, or `None` when `sha256sum` is unavailable
+/// (callers then skip the check, matching `verify_sha256`).
+fn sha256_of(path: &Path) -> Option<String> {
+    which("sha256sum")?;
+    let out = Command::new("sha256sum").arg(path).output().ok()?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(String::from)
+            .unwrap_or_default(),
+    )
 }
 
 fn verify_sha256(path: &Path) {
