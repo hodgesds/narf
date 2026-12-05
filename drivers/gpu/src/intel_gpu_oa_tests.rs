@@ -249,12 +249,16 @@ fn device(card: u32, platform: GtPlatform, graphics: u16) -> Device {
     }
 }
 
-/// UserBackend over a real Unit; configuration jobs execute as the ring's
-/// MI_LOAD_REGISTER_IMM writes against the same register model.
+/// UserBackend over real Units; configuration jobs execute as the ring's
+/// MI_LOAD_REGISTER_IMM writes against the same register model. The OAG
+/// unit lives in `unit`; a device with media engines additionally owns
+/// the first OAM unit in `oam`, and control/read route by the session's
+/// unit — one backend, two independent units (issue #1853).
 struct Backend {
     device: Device,
     hw: Arc<Hw>,
     unit: IrqSafeSpinLock<Option<Unit<Allocator>>>,
+    oam: IrqSafeSpinLock<Option<Unit<Allocator>>>,
     configs: IrqSafeSpinLock<Vec<Arc<Config>>>,
     jobs: IrqSafeSpinLock<Vec<Vec<u32>>>,
     now: AtomicU64,
@@ -275,17 +279,39 @@ impl Backend {
             device.graphics,
             &Window(hw.clone()),
             || true,
+            Regs::oag(),
         )
         .unwrap();
+        hw.take();
+        let oam = device.has_oam().then(|| {
+            Unit::new(
+                Allocator(hw.clone()),
+                device.platform,
+                device.graphics,
+                &Window(hw.clone()),
+                || true,
+                Regs::oam(OAM_SAG_BASE),
+            )
+            .unwrap()
+        });
         hw.take();
         Arc::new(Self {
             device,
             hw,
             unit: IrqSafeSpinLock::new(Some(unit)),
+            oam: IrqSafeSpinLock::new(oam),
             configs: IrqSafeSpinLock::new(Vec::new()),
             jobs: IrqSafeSpinLock::new(Vec::new()),
             now: AtomicU64::new(0),
         })
+    }
+    /// The lock holding the unit a session owns (OAM when `unit == 1`).
+    fn unit_for(&self, unit: u32) -> &IrqSafeSpinLock<Option<Unit<Allocator>>> {
+        if unit == 1 && self.oam.lock().is_some() {
+            &self.oam
+        } else {
+            &self.unit
+        }
     }
     fn poll(&self, now: u64) {
         self.unit
@@ -293,6 +319,9 @@ impl Backend {
             .as_mut()
             .unwrap()
             .poll(&Window(self.hw.clone()), now, || true);
+        if let Some(oam) = self.oam.lock().as_mut() {
+            oam.poll(&Window(self.hw.clone()), now, || true);
+        }
     }
     fn execute(&self, words: &[u32]) {
         let mut at = 0;
@@ -338,17 +367,17 @@ impl UserBackend for Backend {
         Box::pin(async move {
             let now = self.now.load(Ordering::Relaxed);
             let io = Window(self.hw.clone());
-            let jobs =
-                self.unit
-                    .lock()
-                    .as_mut()
-                    .unwrap()
-                    .begin(&io, &session, &request, now, || true)?;
+            let jobs = self
+                .unit_for(session.oa_unit())
+                .lock()
+                .as_mut()
+                .unwrap()
+                .begin(&io, &session, &request, now, || true)?;
             for job in &jobs {
                 self.jobs.lock().push(job.words().to_vec());
                 self.execute(job.words());
             }
-            self.unit
+            self.unit_for(session.oa_unit())
                 .lock()
                 .as_mut()
                 .unwrap()
@@ -362,13 +391,13 @@ impl UserBackend for Backend {
         blocking: bool,
     ) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            self.unit.lock().as_mut().unwrap().read(
-                &Window(self.hw.clone()),
-                &session,
-                output,
-                blocking,
-                || true,
-            )
+            self.unit_for(session.oa_unit())
+                .lock()
+                .as_mut()
+                .unwrap()
+                .read(&Window(self.hw.clone()), &session, output, blocking, || {
+                    true
+                })
         })
     }
     fn submit<'a>(
@@ -957,8 +986,11 @@ fn open_stream_on_queue(
     wire.file()
 }
 fn session_of(backend: &Backend) -> Arc<Session> {
+    session_of_unit(backend, 0)
+}
+fn session_of_unit(backend: &Backend, unit: u32) -> Arc<Session> {
     backend
-        .unit
+        .unit_for(unit)
         .lock()
         .as_ref()
         .unwrap()
@@ -1373,6 +1405,7 @@ fn unit_with_stream(card: u32, hw: &Arc<Hw>) -> (Unit<Allocator>, Arc<Session>) 
         1270,
         &Window(hw.clone()),
         || true,
+        Regs::oag(),
     )
     .unwrap();
     let config = Arc::new(Config::new(1, uuid(1), vec![(0x9888, 1)], 1, 0, 0));
@@ -1416,6 +1449,7 @@ fn unit_with_unexposed_stream(card: u32, hw: &Arc<Hw>) -> (Unit<Allocator>, Arc<
         1270,
         &Window(hw.clone()),
         || true,
+        Regs::oag(),
     )
     .unwrap();
     let config = Arc::new(Config::new(1, uuid(1), vec![(0x9888, 1)], 1, 0, 0));
@@ -1507,6 +1541,7 @@ fn smoke_oa_reset_suspend_loss_and_buffer_retention() -> TestResult {
             1270,
             &Window(hw.clone()),
             || true,
+            Regs::oag(),
         )
         .unwrap(),
     );
@@ -1518,13 +1553,21 @@ fn smoke_oa_reset_suspend_loss_and_buffer_retention() -> TestResult {
             MTL,
             1270,
             &Window(hw.clone()),
-            || true
+            || true,
+            Regs::oag()
         ),
         Err(FsError::Unsupported)
     ));
     assert_eq!(hw.freed.load(Ordering::Relaxed), 2);
     assert!(matches!(
-        Unit::new(Allocator(Hw::new()), MTL, 1260, &Window(Hw::new()), || true),
+        Unit::new(
+            Allocator(Hw::new()),
+            MTL,
+            1260,
+            &Window(Hw::new()),
+            || true,
+            Regs::oag()
+        ),
         Err(FsError::Unsupported)
     ));
 
@@ -3322,9 +3365,10 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     assert!(mtl.has_oam());
 
     // The logical card shares its configuration namespace and stream permits.
-    // Each synthetic GT has its own register window, buffer, and stream owner.
+    // One backend holds both units (OAG + OAM), as the production GTs do:
+    // the OAG stream and the OAM stream open on the same backend and each
+    // programs only its own unit's registers.
     let backend = Backend::new(mtl);
-    let graphics = Backend::new(mtl);
     let wire = Wire::new();
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
 
@@ -3371,7 +3415,7 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     let fd = ready(open(Some(backend.clone()), at, &wire, &queues, ALLOW, None)).unwrap();
     assert_eq!(fd, 41);
     let oam_file = wire.file();
-    let oam_session = session_of(&backend);
+    let oam_session = session_of_unit(&backend, 1);
     assert_eq!(oam_session.oa_unit(), 1);
     assert_eq!(oam_session.format.kind, MPEC);
     assert_eq!(oam_session.engine(), Engine::Vcs0);
@@ -3400,7 +3444,7 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     ];
     let at_oag = wire.chain(0x1200, &oag_props);
     let fd_oag = ready(open(
-        Some(graphics.clone()),
+        Some(backend.clone()),
         at_oag,
         &wire,
         &queues,
@@ -3410,18 +3454,25 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     .unwrap();
     assert_eq!(fd_oag, 41);
     let oag_file = wire.file();
-    assert_eq!(session_of(&graphics).oa_unit(), 0);
-    assert!(Arc::ptr_eq(&session_of(&backend), &oam_session));
+    assert_eq!(session_of(&backend).oa_unit(), 0);
+    assert!(Arc::ptr_eq(&session_of_unit(&backend, 1), &oam_session));
 
     // Both units active on card 32:
     assert!(ACTIVE[32][0].load(Ordering::Acquire));
     assert!(ACTIVE[32][1].load(Ordering::Acquire));
 
+    // Each unit programmed its own control register: the OAG stream's
+    // enable landed at OACONTROL 0xdaf4 (select at bits 4:2) and the OAM
+    // stream's at the SAG unit's control 0x13000 + 0x194 (select at
+    // bits 3:1). A shared unit would have overwritten one of them.
+    assert_eq!(backend.hw.get(OACONTROL), (5 << 2) | 1);
+    assert_eq!(backend.hw.get(OAM_SAG_BASE + 0x194), (1 << 1) | 1);
+
     // Trying to open Unit 0 again also returns Busy:
     let at_oag_busy = wire.chain(0x1300, &oag_props);
     assert_eq!(
         ready(open(
-            Some(graphics.clone()),
+            Some(backend.clone()),
             at_oag_busy,
             &wire,
             &queues,
@@ -3564,7 +3615,6 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     );
 
     backend.poll(1);
-    graphics.poll(1);
     TestResult::Pass
 }
 kernel_test_in!(

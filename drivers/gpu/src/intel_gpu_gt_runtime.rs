@@ -469,19 +469,36 @@ impl crate::intel_gpu_user::UserBackend for Backend {
             let owner = self.owner.upgrade().ok_or(FsError::NoDevice)?;
             let _awake = Awake::take(&owner).await?;
             let epoch = owner.user_epoch.load(Ordering::Acquire);
-            let jobs = owner
-                .oa_locked(epoch, &session, |gt, now, access| {
-                    gt.oa_begin(&session, &request, now, access)
-                })
-                .await?;
+            // Unit 1 is the media GT's OAM unit; unit 0 is GT0's OAG unit.
+            let jobs = if session.oa_unit() == 1 {
+                owner
+                    .oa_locked_media(epoch, &session, |guc, now, access| {
+                        guc.oa_begin(&session, &request, now, access)
+                    })
+                    .await?
+            } else {
+                owner
+                    .oa_locked(epoch, &session, |gt, now, access| {
+                        gt.oa_begin(&session, &request, now, access)
+                    })
+                    .await?
+            };
             let configured = !jobs.is_empty();
             // xe_oa_emit_oa_config: each job retires before the next queues.
             for job in &jobs {
-                let fence = owner
-                    .oa_locked(epoch, &session, |gt, now, _| {
-                        gt.submit_oa_job(now, &session, job)
-                    })
-                    .await?;
+                let fence = if session.oa_unit() == 1 {
+                    owner
+                        .oa_locked_media(epoch, &session, |guc, now, _| {
+                            guc.submit_oa_job(now, &session, job)
+                        })
+                        .await?
+                } else {
+                    owner
+                        .oa_locked(epoch, &session, |gt, now, _| {
+                            gt.submit_oa_job(now, &session, job)
+                        })
+                        .await?
+                };
                 if fence.wait().await.is_err() {
                     session.fail(FsError::NoDevice);
                     return Err(FsError::NoDevice);
@@ -495,11 +512,19 @@ impl crate::intel_gpu_user::UserBackend for Backend {
                 )
                 .await;
             }
-            owner
-                .oa_locked(epoch, &session, |gt, now, access| {
-                    gt.oa_finish(&session, &request, now, access)
-                })
-                .await
+            if session.oa_unit() == 1 {
+                owner
+                    .oa_locked_media(epoch, &session, |guc, now, access| {
+                        guc.oa_finish(&session, &request, now, access)
+                    })
+                    .await
+            } else {
+                owner
+                    .oa_locked(epoch, &session, |gt, now, access| {
+                        gt.oa_finish(&session, &request, now, access)
+                    })
+                    .await
+            }
         })
     }
     fn oa_read<'a>(
@@ -514,11 +539,20 @@ impl crate::intel_gpu_user::UserBackend for Backend {
                 .upgrade()
                 .ok_or(narf_filesystem::FsError::NoDevice)?;
             let epoch = owner.user_epoch.load(Ordering::Acquire);
-            owner
-                .oa_locked(epoch, &session, |gt, _, access| {
-                    gt.oa_read(&session, &mut *output, blocking, access)
-                })
-                .await
+            // Unit 1 is the media GT's OAM unit; unit 0 is GT0's OAG unit.
+            if session.oa_unit() == 1 {
+                owner
+                    .oa_locked_media(epoch, &session, |guc, _, access| {
+                        guc.oa_read(&session, &mut *output, blocking, access)
+                    })
+                    .await
+            } else {
+                owner
+                    .oa_locked(epoch, &session, |gt, _, access| {
+                        gt.oa_read(&session, &mut *output, blocking, access)
+                    })
+                    .await
+            }
         })
     }
     fn huc_version(&self) -> narf_filesystem::FsFuture<'_, (u8, u8, u8)> {
@@ -3306,6 +3340,12 @@ impl Owner {
             narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
                 == Ok(Some(narf_bus::pci::PciPowerState::D0))
         });
+        if matches!(polled, core::task::Poll::Ready(Ok(MediaGucState::Running))) {
+            guc.poll_oa(now, || {
+                narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
+                    == Ok(Some(narf_bus::pci::PciPowerState::D0))
+            });
+        }
         if let Some(running) = guc.huc_outcome() {
             // RUNNING was reached by this owner's own authentication, or by
             // adopting one an earlier media GuC of this owner established.
@@ -3980,6 +4020,54 @@ impl Owner {
                         == Ok(Some(narf_bus::pci::PciPowerState::D0))
             };
             let result = step(gt, narf_time::monotonic_ns(), &mut access);
+            if result.as_ref().err() != Some(&FsError::WouldBlock) {
+                return result;
+            }
+            drop(state);
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(FsError::Busy);
+            }
+            narf_scheduler::yield_now().await;
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(50).as_instant()).await;
+        }
+    }
+
+    /// One OA step under the media GuC, mirroring `oa_locked`: unit-1
+    /// sessions own the OAM unit, so their begin/finish/read run against
+    /// the media GT instead of contending for GT0's OAG unit.
+    async fn oa_locked_media<T>(
+        &self,
+        epoch: u64,
+        session: &crate::intel_gpu_oa::Session,
+        mut step: impl FnMut(
+            &mut crate::intel_gpu_gt::media::MediaGuc<AuthorizedWindow, SharedArena>,
+            u64,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<T, narf_filesystem::FsError>,
+    ) -> Result<T, narf_filesystem::FsError> {
+        use narf_filesystem::FsError;
+        let deadline = narf_time::monotonic_ns().saturating_add(50_000_000);
+        loop {
+            let mut state = self.lock_running().await;
+            if !crate::intel_gpu_oa::capable() {
+                session.fail(FsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
+            }
+            if epoch == 0
+                || epoch != self.user_epoch.load(Ordering::Acquire)
+                || state.phase != Phase::Running
+                || self.suspended.load(Ordering::Acquire)
+                || session.device().card != self.pending.index
+            {
+                return Err(FsError::NoDevice);
+            }
+            let guc = state.media_guc.as_mut().ok_or(FsError::NoDevice)?;
+            let mut access = || {
+                crate::intel_gpu_oa::capable()
+                    && narf_bus::pci::power_state(&self.pending.cap, &self.pending.device)
+                        == Ok(Some(narf_bus::pci::PciPowerState::D0))
+            };
+            let result = step(guc, narf_time::monotonic_ns(), &mut access);
             if result.as_ref().err() != Some(&FsError::WouldBlock) {
                 return result;
             }

@@ -1617,6 +1617,11 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
             reference_clock,
             topology: self.topology,
         });
+        if crate::intel_gpu_oa::enabled() {
+            // The OA buffer is reserved under the same rule as GT0; the
+            // inner GuC's media role selects the OAM register map.
+            let _ = self.gt.prepare_oa();
+        }
         self.step = Step::Published;
         self.state = MediaGucState::Running;
         Ok(true)
@@ -1693,6 +1698,51 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
             self.begin_stop(now);
         }
         result
+    }
+
+    pub(crate) fn oa_begin(
+        &mut self,
+        session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
+        request: &crate::intel_gpu_oa::Request,
+        now: u64,
+        access: impl FnMut() -> bool,
+    ) -> Result<alloc::vec::Vec<crate::intel_gpu_oa::Job>, narf_filesystem::FsError> {
+        self.gt.oa_begin(session, request, now, access)
+    }
+
+    pub(crate) fn submit_oa_job(
+        &mut self,
+        now: u64,
+        session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
+        job: &crate::intel_gpu_oa::Job,
+    ) -> Result<alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>, narf_filesystem::FsError>
+    {
+        self.gt.submit_oa_job(now, session, job)
+    }
+
+    pub(crate) fn oa_finish(
+        &mut self,
+        session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
+        request: &crate::intel_gpu_oa::Request,
+        now: u64,
+        access: impl FnMut() -> bool,
+    ) -> Result<(), narf_filesystem::FsError> {
+        self.gt.oa_finish(session, request, now, access)
+    }
+
+    pub(crate) fn oa_read(
+        &mut self,
+        session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
+        output: &mut [u8],
+        blocking: bool,
+        access: impl FnMut() -> bool,
+    ) -> Result<usize, narf_filesystem::FsError> {
+        self.gt.oa_read(session, output, blocking, access)
+    }
+
+    /// The 200 Hz tail check and close teardown for the OAM unit.
+    pub(crate) fn poll_oa(&mut self, now: u64, access: impl FnMut() -> bool) {
+        self.gt.poll_oa(now, access)
     }
 
     /// DRM_XE_DEVICE_QUERY_ENGINE_CYCLES for a published GT1 engine
