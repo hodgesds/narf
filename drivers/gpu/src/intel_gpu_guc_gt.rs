@@ -911,12 +911,23 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
         }
         let ip = crate::intel_gpu_gt::GraphicsIp::read(window, platform)
             .map_err(|_| FsError::NoDevice)?;
+        // Per-GT register map (Linux `__xe_oa_init_oa_units`): the primary
+        // GuC owns the OAG unit; a media GuC owns the first OAM unit
+        // (`XE_OAM_SAG_BASE`), so the media GT's streams program OAM
+        // registers instead of contending for the OAG unit.
+        let regs = match self.parts.boot.role() {
+            crate::intel_gpu_guc_boot::GuCRole::Primary => crate::intel_gpu_oa::Regs::oag(),
+            crate::intel_gpu_guc_boot::GuCRole::Media(_) => {
+                crate::intel_gpu_oa::Regs::oam(crate::intel_gpu_oa::OAM_SAG_BASE)
+            }
+        };
         let unit = crate::intel_gpu_oa::Unit::new(
             self.parts.boot.diagnostic_allocator(),
             platform,
             ip.version,
             window,
             || observation_awake(window, platform, hardware),
+            regs,
         )?;
         self.parts.oa = Some(unit);
         Ok(())

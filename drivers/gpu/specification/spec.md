@@ -1501,7 +1501,7 @@ or op is EINVAL. The OA ops follow `xe_oa.c`'s errno order and C widths:
 - Privilege is EACCES. Unprivileged open is permitted for an exec queue stream without sampling (`sample: false`); periodic timer sampling (`sample: true`), preemption holding (`no_preempt: true`), or queue-less global streams require current CAP_PERFMON/CAP_SYS_ADMIN.
 - Stream open and `DRM_XE_OA_IOCTL_CONFIG` accept `DRM_XE_OA_PROPERTY_NUM_SYNCS` (10) and `DRM_XE_OA_PROPERTY_SYNCS` (11) for up to two syncs: in-fences are awaited, and out-fences and user-fences are signaled on completion.
 - Unit 1 (OAM) streams require `device.has_oam()`, an exec queue mapped to a media engine (VCS/VECS), and an MPEC format (8 or 9), rejecting timer sampling; non-MPEC formats on OAM and MPEC formats on OAG (Unit 0) are rejected.
-- Concurrency permits are maintained independently per unit (`ACTIVE: [[AtomicBool; 2]; 64]`), so Unit 0 and Unit 1 can be open simultaneously on the same card; a second stream on the same unit is EBUSY.
+- Concurrency permits are maintained independently per unit (`ACTIVE: [[AtomicBool; 2]; 64]`), so Unit 0 and Unit 1 can be open simultaneously on the same card; a second stream on the same unit is EBUSY. Each unit programs only its own register map (OAG fixed addresses; OAM base-relative from `XE_OAM_SAG_BASE` 0x13000, counter-select at bits 3:1), so concurrent OAG and OAM streams never share a control, buffer, head, tail, debug, status or context-control register.
 - Add returns EADDRINUSE for a duplicate uuid and otherwise the lowest
   free id from 1. Remove returns ENOENT for an unknown id.
 

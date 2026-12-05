@@ -98,6 +98,89 @@ const DISABLE_CLK_RATIO: u32 = 1 << 5;
 const DISABLE_CTX_SWITCH: u32 = 1 << 1;
 const OASTATUS: u64 = 0xdafc;
 const STATUS_RELEVANT: u32 = (1 << 6) | (1 << 2) | (1 << 1) | 1;
+
+/// OAM unit base (Linux `XE_OAM_SAG_BASE`, xe_oa_regs.h): the first
+/// media-GT OAM unit. Linux enumerates two more bases for multi-unit
+/// media GTs (`XE_OAM_SCMI_0_BASE` 0x14000, `XE_OAM_SCMI_1_BASE`
+/// 0x14800); NARF reports one OAM unit, so only the SAG base is used.
+pub(crate) const OAM_SAG_BASE: u64 = 0x13000;
+/// OAM register offsets from the unit base (Linux `OAM_*_OFFSET`, xe_oa_regs.h).
+const OAM_HEAD_POINTER_OFFSET: u64 = 0x1a0;
+const OAM_TAIL_POINTER_OFFSET: u64 = 0x1a4;
+const OAM_BUFFER_OFFSET: u64 = 0x1a8;
+const OAM_CONTEXT_CONTROL_OFFSET: u64 = 0x1bc;
+const OAM_CONTROL_OFFSET: u64 = 0x194;
+const OAM_DEBUG_OFFSET: u64 = 0x198;
+const OAM_STATUS_OFFSET: u64 = 0x19c;
+/// OAM counter-select field (Linux `OAM_CONTROL_COUNTER_SEL_MASK`, GENMASK(3, 1)).
+const OAM_COUNTER_SEL_MASK: u32 = 0xe;
+/// OAM control used bits (Linux `OAM_OACONTROL_USED_BITS`): counter-select
+/// plus enable. BC/counter-size are computed by `__format_to_oactrl` but
+/// masked out of the RMW.
+const OAM_CONTROL_USED: u32 = OAM_COUNTER_SEL_MASK | COUNTER_ENABLE;
+
+/// One OA unit's register map (Linux `struct xe_oa_regs`, xe_oa.c
+/// `__oag_regs` / `__oam_regs`): the OAG unit's fixed addresses, or an
+/// OAM unit's base-relative addresses on the media GT. A `Unit` programs
+/// only its own map, so an OAM stream never touches OAG registers and
+/// concurrent OAG + OAM streams (issue #1853) each own a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Regs {
+    pub(crate) head: u64,
+    pub(crate) tail: u64,
+    pub(crate) buffer: u64,
+    pub(crate) ctx_ctrl: u64,
+    pub(crate) control: u64,
+    pub(crate) debug: u64,
+    pub(crate) status: u64,
+    /// Counter-select mask for `__format_to_oactrl` (OAG bits 4:2, OAM bits 3:1).
+    pub(crate) counter_sel_mask: u32,
+    /// True for a media-GT OAM unit: PES disambiguation does not apply
+    /// (Linux `xe_oa_enable` gates it on `DRM_XE_OA_UNIT_TYPE_OAG`).
+    pub(crate) oam: bool,
+}
+
+impl Regs {
+    /// The main-GT OAG map (Linux `__oag_regs`).
+    pub(crate) const fn oag() -> Self {
+        Self {
+            head: OAHEADPTR,
+            tail: OATAILPTR,
+            buffer: OABUFFER,
+            ctx_ctrl: OAGLBCTXCTRL,
+            control: OACONTROL,
+            debug: OA_DEBUG,
+            status: OASTATUS,
+            counter_sel_mask: COUNTER_SEL,
+            oam: false,
+        }
+    }
+
+    /// A media-GT OAM map at `base` (Linux `__oam_regs(base)`); the first
+    /// unit uses `OAM_SAG_BASE`.
+    pub(crate) const fn oam(base: u64) -> Self {
+        Self {
+            head: base + OAM_HEAD_POINTER_OFFSET,
+            tail: base + OAM_TAIL_POINTER_OFFSET,
+            buffer: base + OAM_BUFFER_OFFSET,
+            ctx_ctrl: base + OAM_CONTEXT_CONTROL_OFFSET,
+            control: base + OAM_CONTROL_OFFSET,
+            debug: base + OAM_DEBUG_OFFSET,
+            status: base + OAM_STATUS_OFFSET,
+            counter_sel_mask: OAM_COUNTER_SEL_MASK,
+            oam: true,
+        }
+    }
+
+    /// RMW mask for the control register (Linux `__oactrl_used_bits`).
+    pub(crate) const fn control_used(&self) -> u32 {
+        if self.oam {
+            OAM_CONTROL_USED
+        } else {
+            OACONTROL_USED
+        }
+    }
+}
 const SQCNT1: u64 = 0x8718;
 const SQCNT1_BITS: u32 = (1 << 30) | (1 << 29);
 const ROW_CHICKEN: u64 = 0xe4f0;
@@ -206,9 +289,11 @@ pub(crate) const FORMATS: [Format; 19] = [
     format(4, 320, PEC, true, 1, 0),
 ];
 impl Format {
-    /// __format_to_oactrl for the OAG counter-select field (bits 4:2).
-    fn control(self) -> u32 {
-        ((self.select << 2) & COUNTER_SEL)
+    /// __format_to_oactrl for the given counter-select mask: the select
+    /// sits at the mask's LSB (OAG bits 4:2, OAM bits 3:1); BC and
+    /// counter-size keep their OACONTROL positions.
+    fn control(self, counter_sel_mask: u32) -> u32 {
+        ((self.select << counter_sel_mask.trailing_zeros()) & counter_sel_mask)
             | u32::from(self.bc) << 9
             | u32::from(self.counter_size) << 8
     }
@@ -216,9 +301,7 @@ impl Format {
     /// the select sits one bit lower than in the OAG OACONTROL field
     /// (bits 4:2); BC and counter-size keep their OACONTROL positions.
     fn per_context_control(self) -> u32 {
-        ((self.select << 1) & OAR_COUNTER_SEL_MASK)
-            | u32::from(self.bc) << 9
-            | u32::from(self.counter_size) << 8
+        self.control(OAR_COUNTER_SEL_MASK)
     }
     /// The DRM_XE_OA_PROPERTY_OA_FORMAT encoding of this format.
     #[cfg(feature = "kernel-test")]
@@ -2614,10 +2697,17 @@ fn host_frames<B: GpuBacking>(backing: &B, pages: u32) -> Option<Vec<u64>> {
     Some(frames)
 }
 
-/// The main-GT OAG unit and its retained buffer, owned by GuCGt's Parts.
-/// Closing or disabling never frees or rebinds the buffer; only verified full
+/// One OA unit (OAG on the main GT, OAM on the media GT) and its
+/// retained buffer, owned by its GT's `GuCGt` parts. A unit programs
+/// only its own register map (`regs`); the OAG and OAM units are
+/// independent, so concurrent streams on different units coexist
+/// (Linux `xe_oa_init_gt` gives each GT one `xe_oa_unit` per unit,
+/// each with its own `regs` and `exclusive_stream`). Closing or
+/// disabling never frees or rebinds the buffer; only verified full
 /// GT reset releases storage that the unit was ever pointed at.
 pub(crate) struct Unit<A: BootAllocator> {
+    /// This unit's register map (OAG fixed, OAM base-relative).
+    regs: Regs,
     /// `Some` until the unit's drop takes it: either freed there, or
     /// handed to the last live mapping with the backing (free at last
     /// munmap). `Option` because `Drop` must move it out of `&mut self`.
@@ -2641,12 +2731,15 @@ pub(crate) struct Unit<A: BootAllocator> {
 }
 impl<A: BootAllocator> Unit<A> {
     /// xe_oa_init_gt/__xe_oa_init_oa_units plus the reservation.
+    /// `regs` is this unit's register map: the OAG map on the main GT,
+    /// an OAM map on the media GT.
     pub(crate) fn new(
         mut allocator: A,
         platform: GtPlatform,
         graphics: u16,
         io: &impl MmioWindow,
         access: impl FnMut() -> bool,
+        regs: Regs,
     ) -> Result<Self, FsError> {
         Profile::of(platform, graphics).ok_or(FsError::Unsupported)?;
         let pages = DEFAULT_BUFFER / 4096;
@@ -2667,13 +2760,14 @@ impl<A: BootAllocator> Unit<A> {
             lost: false,
         };
         if let Err(error) = io
-            .write(OACONTROL, 0)
-            .and_then(|()| io.write(OA_DEBUG, masked(DISABLE_MMIO_TRG, DISABLE_MMIO_TRG)))
+            .write(regs.control, 0)
+            .and_then(|()| io.write(regs.debug, masked(DISABLE_MMIO_TRG, DISABLE_MMIO_TRG)))
         {
             allocator.free(backing);
             return Err(error);
         }
         Ok(Self {
+            regs,
             allocator: Some(allocator),
             backing: Some(backing),
             pages: Pages::new(frames),
@@ -2837,7 +2931,7 @@ impl<A: BootAllocator> Unit<A> {
         };
         if session.hwe.is_compute() {
             io.rmw(
-                OACONTROL,
+                self.regs.control,
                 CCS_SELECT,
                 (session.hwe.physical_instance() << 16) & CCS_SELECT,
             )?;
@@ -2992,7 +3086,7 @@ impl<A: BootAllocator> Unit<A> {
             debug |= START_TRIGGER_SCOPE | DISABLE_TRG_2_QUAL | DISABLE_TRG_1_QUAL;
         }
         io.write(
-            OA_DEBUG,
+            self.regs.debug,
             masked(debug, debug)
                 | masked(
                     DISABLE_CTX_SWITCH,
@@ -3016,7 +3110,7 @@ impl<A: BootAllocator> Unit<A> {
                 ),
         )?;
         io.write(
-            OAGLBCTXCTRL,
+            self.regs.ctx_ctrl,
             1 | session
                 .exponent
                 .map_or(0, |e| 2 | ((u32::from(e) << 2) & 0xfc)),
@@ -3036,7 +3130,7 @@ impl<A: BootAllocator> Unit<A> {
             io.write(ROW_CHICKEN, masked(1 << 5, 0))?;
             io.write(ROW_CHICKEN2, masked(1, 0))?;
         }
-        io.write(OA_DEBUG, masked(DISABLE_MMIO_TRG, DISABLE_MMIO_TRG))?;
+        io.write(self.regs.debug, masked(DISABLE_MMIO_TRG, DISABLE_MMIO_TRG))?;
         io.rmw(RPM_CONFIG1, GT_NOA_ENABLE, 0)?;
         io.rmw(SQCNT1, SQCNT1_BITS, 0)?;
         self.configured = false;
@@ -3062,27 +3156,27 @@ impl<A: BootAllocator> Unit<A> {
         let gtt = self.gtt()?;
         let field = buffer_field(session.buffer);
         self.exposed = true;
-        io.write(OASTATUS, 0)?;
-        io.write(OAHEADPTR, gtt & PTR_MASK)?;
+        io.write(self.regs.status, 0)?;
+        io.write(self.regs.head, gtt & PTR_MASK)?;
         self.head = 0;
         // "This MMIO must be set before the OATAILPTR register and after the
         // OAHEADPTR register."
-        io.write(OABUFFER, gtt | 1 | (field << 3))?;
-        io.write(OATAILPTR, gtt & PTR_MASK)?;
+        io.write(self.regs.buffer, gtt | 1 | (field << 3))?;
+        io.write(self.regs.tail, gtt & PTR_MASK)?;
         self.tail = 0;
         let backing = self.backing.as_ref().ok_or(FsError::NoDevice)?;
         for at in (0..u64::from(session.buffer)).step_by(4) {
             backing.write32(at, 0);
         }
         fence(Ordering::Release);
-        let mut control = session.format.control() | COUNTER_ENABLE;
+        let mut control = session.format.control(self.regs.counter_sel_mask) | COUNTER_ENABLE;
         if session.hwe.is_compute() {
             control |= (session.hwe.physical_instance() << 16) & CCS_SELECT;
         }
-        if self.profile() == Profile::Xe2 {
+        if self.profile() == Profile::Xe2 && !self.regs.oam {
             control |= PES_DISAG_EN;
         }
-        io.rmw(OACONTROL, OACONTROL_USED, control)?;
+        io.rmw(self.regs.control, self.regs.control_used(), control)?;
         // NO_PREEMPT + query sampling (issue #1774), applied only once
         // the MMIO enable has succeeded: the schedule override and the
         // per-batch query sampler live on the bound context from here
@@ -3163,7 +3257,7 @@ impl<A: BootAllocator> Unit<A> {
         if !self.active {
             return Ok(());
         }
-        io.rmw(OACONTROL, OACONTROL_USED, 0)?;
+        io.rmw(self.regs.control, self.regs.control_used(), 0)?;
         self.active = false;
         self.per_context = false;
         self.quiesce = Some((Quiesce::Counter, now.saturating_add(QUIESCE_NS)));
@@ -3178,7 +3272,7 @@ impl<A: BootAllocator> Unit<A> {
             match self.quiesce {
                 None => return Ok(()),
                 Some((Quiesce::Counter, deadline)) => {
-                    if io.read(OACONTROL)? & COUNTER_ENABLE != 0 && now < deadline {
+                    if io.read(self.regs.control)? & COUNTER_ENABLE != 0 && now < deadline {
                         return Ok(());
                     }
                     self.quiesce = if self.graphics <= 1270 && self.graphics != 1260 {
@@ -3230,7 +3324,7 @@ impl<A: BootAllocator> Unit<A> {
         };
         let result = (|| -> Result<(), FsError> {
             if self.active {
-                io.rmw(OACONTROL, OACONTROL_USED, 0)?;
+                io.rmw(self.regs.control, self.regs.control_used(), 0)?;
                 self.active = false;
             }
             self.per_context = false;
@@ -3311,7 +3405,7 @@ impl<A: BootAllocator> Unit<A> {
                 tail + circ - head
             }
         };
-        let hw = (io.read(OATAILPTR)? & PTR_MASK).wrapping_sub(self.gtt()?);
+        let hw = (io.read(self.regs.tail)? & PTR_MASK).wrapping_sub(self.gtt()?);
         if hw >= circ {
             // Malformed occupancy: the unit names memory outside its ring.
             return Err(FsError::InvalidData);
@@ -3362,7 +3456,7 @@ impl<A: BootAllocator> Unit<A> {
                 return Ok(None);
             }
             // Only clear our bits to avoid side effects.
-            let status = io.rmw(OASTATUS, STATUS_RELEVANT, 0)?;
+            let status = io.rmw(self.regs.status, STATUS_RELEVANT, 0)?;
             session.stream.lock().status = status;
             if status & STATUS_RELEVANT != 0 {
                 return Ok(Some((0, None, true)));
@@ -3444,7 +3538,7 @@ impl<A: BootAllocator> Unit<A> {
         }
         if copied != 0 {
             fence(Ordering::Release);
-            io.write(OAHEADPTR, head.wrapping_add(gtt) & PTR_MASK)?;
+            io.write(self.regs.head, head.wrapping_add(gtt) & PTR_MASK)?;
             self.head = head;
         }
         Ok((copied, error))
