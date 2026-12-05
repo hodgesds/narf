@@ -274,10 +274,10 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
     /// Negotiate the protocol version: read a byte at
     /// `SMB_PROTOCOL_VERSION_ADDRESS`; the version is the value
     /// + 1 (`rmi_smb_get_version`). Linux
-    /// `rmi_smb_enable_smbus_mode` accepts only versions 2 and
-    /// 3 — version 1 has no framing in `rmi_smbus.c` at all —
-    /// so byte 0 (v1) and anything else decline the device.
-    /// v2 and v3 share the mapping-table framing below.
+    ///   `rmi_smb_enable_smbus_mode` accepts only versions 2 and
+    ///   3 — version 1 has no framing in `rmi_smbus.c` at all —
+    ///   so byte 0 (v1) and anything else decline the device.
+    ///   v2 and v3 share the mapping-table framing below.
     pub fn probe_version(&mut self) -> Result<SmbusRmiVersion, TransportError> {
         let v = self
             .io
