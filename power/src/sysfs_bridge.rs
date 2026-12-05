@@ -360,17 +360,10 @@ impl BatteryReading {
             "manufacturer" => return Ok(format!("{}\n", info()?.oem_info)),
             "serial_number" => return Ok(format!("{}\n", info()?.serial_number)),
             "technology" => {
-                let chemistry = info()?.battery_type.to_ascii_lowercase();
-                let technology = match chemistry.as_str() {
-                    "lion" | "li-ion" => "Li-ion",
-                    "lip" | "li-poly" => "Li-poly",
-                    "nimh" => "NiMH",
-                    "nicd" => "NiCd",
-                    "lif" | "life" => "LiFe",
-                    "limn" => "LiMn",
-                    _ => "Unknown",
-                };
-                return Ok(format!("{technology}\n"));
+                return Ok(format!(
+                    "{}\n",
+                    narf_acpi::battery::canonical_technology_name(&info()?.battery_type)
+                ));
             }
             _ => {
                 let unit = info()?.power_unit;
@@ -1342,6 +1335,17 @@ mod tests {
         if !matches!(reading.property("charge_now"), Err(FsError::NoDevice)) {
             return TestResult::Fail("energy battery exposed a charge property");
         }
+        // The shared canonical table covers the SBS chemistries
+        // too (Refs #2733).
+        reading.info.as_mut().unwrap().battery_type = "PbAc".into();
+        if reading.property("technology").ok().as_deref() != Some("PbAc\n") {
+            return TestResult::Fail("PbAc chemistry did not map to the canonical technology");
+        }
+        reading.info.as_mut().unwrap().battery_type = "XYZ".into();
+        if reading.property("technology").ok().as_deref() != Some("Unknown\n") {
+            return TestResult::Fail("unknown chemistry did not map to Unknown");
+        }
+        reading.info.as_mut().unwrap().battery_type = "LION".into();
         // Alarm (Refs #2734): unset reads as NoDevice; a set alarm
         // at or above remaining capacity reads Low, above it reads
         // Normal — Linux's CAPACITY_LEVEL order.

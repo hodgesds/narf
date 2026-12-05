@@ -3380,3 +3380,34 @@ fn smoke_acpi_xsdt_itself_out_of_window_rejected() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi", smoke_acpi_xsdt_itself_out_of_window_rejected);
+
+fn smoke_battery_technology_canonical_names() -> TestResult {
+    // Shared canonical table: Linux's ACPI type-string mapping
+    // (drivers/acpi/battery.c:147-161) union Linux's SBS
+    // chemistry mapping (drivers/power/supply/sbs-battery.c:841-875),
+    // pinned v7.4-rc5 fe6ff8d5. Case-insensitive; unknown reads
+    // "Unknown" (Refs #2733).
+    use crate::battery::canonical_technology_name;
+    for (raw, expected) in [
+        ("LION", "Li-ion"),
+        ("LI-ION", "Li-ion"),
+        ("lip", "Li-poly"),
+        ("LiP", "Li-poly"),
+        ("NiCd", "NiCd"),
+        ("NiMH", "NiMH"),
+        ("PbAc", "PbAc"),
+        ("NiZn", "NiZn"),
+        ("RAM", "RAM"),
+        ("ZnAr", "ZnAr"),
+        ("LiFe", "LiFe"),
+        ("LiMn", "LiMn"),
+        ("XYZ", "Unknown"),
+        ("", "Unknown"),
+    ] {
+        if canonical_technology_name(raw) != expected {
+            return TestResult::Fail("chemistry did not map to the canonical technology");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/battery", smoke_battery_technology_canonical_names);
