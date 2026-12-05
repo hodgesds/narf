@@ -333,8 +333,10 @@ impl Smbus {
     ///
     /// Needs silicon validation like the rest of this host
     /// driver (no I2C block read has run against real
-    /// hardware in this tree yet); the RMI4-over-SMBus v1
-    /// transport is the first consumer.
+    /// hardware in this tree yet). No in-tree transport
+    /// consumes it since the RMI4-over-SMBus v1 framing was
+    /// removed (issue #2784); it stays on the host surface
+    /// for fixtures and future transports.
     pub fn read_i2c_block_data(
         &self,
         addr: u8,

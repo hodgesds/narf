@@ -17,58 +17,28 @@
 //! The constants and framing below cite it directly:
 //!
 //! - `SMB_PROTOCOL_VERSION_ADDRESS 0xFD` — probe reads a byte
-//!   here; the protocol version is the value + 1 (`rmi_smb_probe`).
-//! - `RMI_PAGE_SELECT_REGISTER 0xFF`, `RMI_SMB_PAGE(addr)` —
-//!   the 16-bit RMI4 space is paged through register 0xFF on
-//!   every page (`rmi_set_page`).
+//!   here; the protocol version is the value + 1
+//!   (`rmi_smb_get_version`).
 //! - `SMB_MAX_COUNT 32` — SMBus block transfers cap at 32 bytes.
-//! - v1 ("smb1"): page-select is a 2-byte master send
-//!   `{0xFF, page}`; a register write is a master send of
-//!   `{addr_lo, data...}`; a register read sends `{addr_lo}`
-//!   then receives `len` bytes (`rmi_smb_v1_write_block` /
-//!   `rmi_smb_v1_read_block`).
-//! - v2 ("smb2"): an 8-entry mapping table of 4-byte entries
+//! - v2/v3 ("smb2"): an 8-entry mapping table of 4-byte entries
 //!   `{rmiaddr:u16 LE, readcount:u8, flags:u8 (WE=0x01)}`,
 //!   programmed with a block write to command code `0x80+i`;
 //!   reads/writes then go through `i2c_smbus_read_block_data` /
 //!   `i2c_smbus_write_block_data` with the table index as the
 //!   command code (`rmi_smb_v2_get_command_code`,
 //!   `smb_v2_block_read`, `smb_v2_block_write`). Chunks are
-//!   ≤32 bytes and `rmiaddr` advances by the chunk size.
+//!   ≤32 bytes and `rmiaddr` advances by the chunk size. The
+//!   two versions share this framing — Linux
+//!   `rmi_smb_enable_smbus_mode` accepts version 2 or 3 and
+//!   `rmi_smbus.c` contains no v1/page-select framing at all,
+//!   so a v1 device is declined at probe. A read programs
+//!   `flags` 0; only a write sets `WE`
+//!   (`rmi_smb_get_command_code`:
+//!   `new_map.flags = !isread ? RMI_SMB2_MAP_FLAGS_WE : 0`).
 //!
 //! NARF mapping notes (where the ICH host differs from Linux's
 //! `i2c_client` adapter):
 //!
-//! - v1 page-select `{0xFF, page}` is wire-identical to an SMBus
-//!   Write Byte Data transaction with command `0xFF` and data
-//!   `page`, so it goes through the existing `write_byte_data`
-//!   host op. Likewise a 1-byte v1 write is `write_byte_data`
-//!   with command `addr_lo`, and a 2-byte v1 write is
-//!   `write_word_data` — both produce exactly the v1 master-send
-//!   bytes. Longer v1 writes are issued as sequential byte-data
-//!   writes to incrementing addresses, which is semantically
-//!   identical to one master send because the device
-//!   auto-increments its register pointer.
-//! - v1 reads are one I2C Block Read per ≤32-byte chunk
-//!   (`read_i2c_block_data`): the ICH host issues the
-//!   host-counted, count-byte-free form the v1 device speaks
-//!   (Linux `i2c_smbus_read_i2c_block_data`, as
-//!   `rmi_smb_v1_read_block` used it) — HST_CNT protocol 110
-//!   / 111, command in HST_D1, count in HST_D0, one byte per
-//!   BYTE_DONE. A chunk never crosses a page boundary: the
-//!   device's auto-increment wraps inside the page and 0xFF
-//!   is the page-select register, so a chunk is split at the
-//!   page end and the next chunk re-selects the page. That
-//!   also means a packet register block laid out across 0xFF
-//!   would read the page-select value as its middle byte and
-//!   fail to parse — by RMI4 layout descriptor packets fit
-//!   within a page, so this is a documented corner, not a
-//!   supported layout. Reads longer than 32 bytes chunk at
-//!   32 with the address advancing, as the reference v1
-//!   loop does; a single packet register larger than 32
-//!   bytes cannot be read as one packet by any SMBus
-//!   transport, and F$12 descriptor packets are a few
-//!   bytes, so this does not bite in practice.
 //! - v2 reads use the existing `read_block_data` host op
 //!   (SMBus Block Read, count-led — exactly what
 //!   `smb_v2_block_read` wraps). v2 writes need the new
@@ -83,12 +53,15 @@
 //! by the PS/2 companion driver. NARF has no such companion, so
 //! the probe tries the de-facto Synaptics address `0x2C` (the
 //! address Linux logs as `rmi4_smbus 6-002c` on ThinkPads) once
-//! the SMBus controller is up, and declines anything whose F$01
-//! manufacturer is not Synaptics. A stray version read at
-//! `0xFD` on an unrelated device at `0x2C` is a benign SMBus
-//! read; the only write a non-RMI4 device can see is one
-//! page-select to register `0xFF`, which unimplemented-register
-//! writes ignore or NAK.
+//! the SMBus controller is up, and accepts any manufacturer:
+//! Linux `rmi_f01_probe` logs an unknown manufacturer and
+//! proceeds, and so does NARF (the bind line below reports the
+//! manufacturer ID). A stray version read at `0xFD` on an
+//! unrelated device at `0x2C` is a benign SMBus read, and
+//! version negotiation itself writes nothing; only a device
+//! that answers the version read goes on to see mapping-table
+//! block writes during the PDT walk, which a non-RMI4 device
+//! ignores or NAKs.
 //!
 //! The ATTN-driven report pump lives in [`crate::smbus_rmi_attn`]:
 //! it routes the attention GPIO/IRQ from the touchpad's ACPI
@@ -113,10 +86,6 @@ pub const SMBUS_RMI_DEFAULT_ADDR: u8 = 0x2C;
 /// (`rmi_smbus.c:40`). The version is the returned byte + 1.
 pub const SMB_PROTOCOL_VERSION_ADDRESS: u8 = 0xFD;
 
-/// RMI4 page-select register — present at 0xFF of every page
-/// (`rmi_smbus.c:42`).
-pub const RMI_PAGE_SELECT_REGISTER: u8 = 0xFF;
-
 /// SMBus block-transfer cap, in bytes (`rmi_smbus.c:46`).
 pub const SMB_MAX_COUNT: usize = 32;
 
@@ -133,12 +102,14 @@ pub const RMI_SMB2_MAP_CMD_BASE: u8 = 0x80;
 pub const RMI_SMB2_MAP_FLAGS_WE: u8 = 0x01;
 
 /// RMI4-over-SMBus protocol version, negotiated by the probe.
+/// v2 and v3 share the mapping-table framing; Linux accepts
+/// exactly those two (`rmi_smb_enable_smbus_mode`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SmbusRmiVersion {
-    /// v1 ("smb1"): plain master send/recv framing.
-    V1,
     /// v2 ("smb2"): mapping-table + SMBus block transfers.
     V2,
+    /// v3 ("smb3"): same mapping-table framing as v2.
+    V3,
 }
 
 /// Minimal SMBus host surface the transport needs. Implemented
@@ -152,9 +123,11 @@ pub trait SmbusIo: core::fmt::Debug {
     fn read_block_data(&self, addr: u8, cmd: u8, buf: &mut [u8]) -> Result<usize, SmbusError>;
     /// I2C Block Read: read exactly `buf.len()` host-counted
     /// bytes at `cmd` (no Count byte from the slave), the
-    /// plain-I2C form the RMI4 v1 device speaks. Returns the
-    /// number of bytes read (always `buf.len()` on success);
-    /// 0-length and over-32-byte buffers are framing errors.
+    /// plain-I2C form. Retained on the host surface for
+    /// fixtures and future transports; the v2/v3 mapping-table
+    /// path does not use it. Returns the number of bytes read
+    /// (always `buf.len()` on success); 0-length and
+    /// over-32-byte buffers are framing errors.
     fn read_i2c_block_data(&self, addr: u8, cmd: u8, buf: &mut [u8]) -> Result<usize, SmbusError>;
     fn write_block_data(&self, addr: u8, cmd: u8, data: &[u8]) -> Result<(), SmbusError>;
 }
@@ -233,10 +206,6 @@ pub struct SmbusRmiTransport<H: SmbusIo> {
     io: H,
     addr: u8,
     version: Option<SmbusRmiVersion>,
-    /// Last page written via the page-select register —
-    /// `Some(page)` only after `set_page` succeeded. v1 only;
-    /// v2 addressing goes through the mapping table.
-    page: Option<u8>,
     map: [MappingEntry; RMI_SMB2_MAP_SIZE],
     /// Next mapping slot to allocate (round-robin, as the
     /// reference driver's `table_index`).
@@ -253,13 +222,12 @@ pub struct SmbusRmiTransport<H: SmbusIo> {
 /// pass rebuilds a transport from this state
 /// ([`SmbusRmiTransport::from_state`]) and writes it back
 /// ([`SmbusRmiTransport::into_state`]) — the negotiated
-/// version, the v1 page cache, and the v2 mapping table survive
-/// across passes, so the device-side mapping table is not
-/// re-programmed on every touch frame.
+/// version and the v2 mapping table survive across passes, so
+/// the device-side mapping table is not re-programmed on every
+/// touch frame.
 #[derive(Clone, Debug, Default)]
 pub struct SmbusRmiSessionState {
     version: Option<SmbusRmiVersion>,
-    page: Option<u8>,
     map: [MappingEntry; RMI_SMB2_MAP_SIZE],
     map_next: usize,
 }
@@ -270,14 +238,13 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
             io,
             addr,
             version: None,
-            page: None,
             map: [MappingEntry::default(); RMI_SMB2_MAP_SIZE],
             map_next: 0,
         }
     }
 
     /// Rebuild a transport from pump-carried session state —
-    /// same negotiated version / page / mapping table as the
+    /// same negotiated version / mapping table as the
     /// transport the state came from, so no re-negotiation or
     /// mapping-table re-programming happens on the next pass.
     pub fn from_state(io: H, addr: u8, state: SmbusRmiSessionState) -> Self {
@@ -285,7 +252,6 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
             io,
             addr,
             version: state.version,
-            page: state.page,
             map: state.map,
             map_next: state.map_next,
         }
@@ -295,7 +261,6 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
     pub fn into_state(self) -> SmbusRmiSessionState {
         SmbusRmiSessionState {
             version: self.version,
-            page: self.page,
             map: self.map,
             map_next: self.map_next,
         }
@@ -308,102 +273,39 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
 
     /// Negotiate the protocol version: read a byte at
     /// `SMB_PROTOCOL_VERSION_ADDRESS`; the version is the value
-    /// + 1 (`rmi_smb_probe`). v1 additionally sets the page to 0
-    ///   — which both puts the page-select register in a known
-    ///   state and proves the device answers. Any other version
-    ///   (or a failed read) declines the device.
+    /// + 1 (`rmi_smb_get_version`). Linux
+    ///   `rmi_smb_enable_smbus_mode` accepts only versions 2 and
+    ///   3 — version 1 has no framing in `rmi_smbus.c` at all —
+    ///   so byte 0 (v1) and anything else decline the device.
+    ///   v2 and v3 share the mapping-table framing below.
     pub fn probe_version(&mut self) -> Result<SmbusRmiVersion, TransportError> {
         let v = self
             .io
             .read_byte_data(self.addr, SMB_PROTOCOL_VERSION_ADDRESS)
             .map_err(map_smbus_error)?;
         let version = match v.wrapping_add(1) {
-            1 => SmbusRmiVersion::V1,
             2 => SmbusRmiVersion::V2,
+            3 => SmbusRmiVersion::V3,
             _ => return Err(TransportError::Protocol),
         };
         self.version = Some(version);
-        if version == SmbusRmiVersion::V1 {
-            self.set_page(0)?;
-        }
         Ok(version)
-    }
-
-    /// Switch RMI page via the page-select register (v1 only).
-    /// Cached so repeated reads in the same page don't re-issue.
-    /// Wire-identical to the reference `{0xFF, page}` master
-    /// send: an SMBus Write Byte Data with command `0xFF`.
-    fn set_page(&mut self, page: u8) -> Result<(), TransportError> {
-        if self.page == Some(page) {
-            return Ok(());
-        }
-        self.io
-            .write_byte_data(self.addr, RMI_PAGE_SELECT_REGISTER, page)
-            .map_err(map_smbus_error)?;
-        self.page = Some(page);
-        Ok(())
     }
 
     fn require_version(&self) -> Result<SmbusRmiVersion, TransportError> {
         self.version.ok_or(TransportError::NotReady)
     }
 
-    // ── v1 (plain master send/recv framing) ─────────────────────
-
-    fn v1_read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
-        // One I2C Block Read per chunk: the reference does one
-        // master-recv of the whole block with the device
-        // auto-incrementing (`rmi_smb_v1_read_block` via
-        // `i2c_smbus_read_i2c_block_data`), and the ICH host
-        // issues exactly that op (`read_i2c_block_data`). A
-        // chunk is capped at SMB_MAX_COUNT and never crosses a
-        // page boundary — the next chunk re-selects the page
-        // (see the module docs for the 0xFF corner). This is
-        // what makes multi-byte packet registers (the F$12
-        // descriptor presence/structure packets) read
-        // correctly: every byte of a packet streams from the
-        // ONE packet address, instead of the word/byte
-        // assembly mixing in the next register's first byte.
-        let mut off = 0usize;
-        while off < dst.len() {
-            let cur = addr.wrapping_add(off as u16);
-            self.set_page((cur >> 8) as u8)?;
-            let to_page_end = 0x100 - (cur & 0xFF) as usize;
-            let chunk_len = (dst.len() - off).min(SMB_MAX_COUNT).min(to_page_end);
-            let n = self
-                .io
-                .read_i2c_block_data(self.addr, cur as u8, &mut dst[off..off + chunk_len])
-                .map_err(map_smbus_error)?;
-            if n != chunk_len {
-                return Err(TransportError::Short);
-            }
-            off += chunk_len;
-        }
-        Ok(())
-    }
-
-    fn v1_write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
-        // Sequential byte-data writes to incrementing addresses —
-        // semantically identical to one `{addr_lo, data...}`
-        // master send (see the module docs).
-        for (i, b) in src.iter().enumerate() {
-            let cur = addr.wrapping_add(i as u16);
-            self.set_page((cur >> 8) as u8)?;
-            self.io
-                .write_byte_data(self.addr, cur as u8, *b)
-                .map_err(map_smbus_error)?;
-        }
-        Ok(())
-    }
-
-    // ── v2 (mapping table + SMBus block transfers) ──────────────
+    // ── v2/v3 (mapping table + SMBus block transfers) ────────
 
     /// Resolve (or allocate) the command code for a transfer,
     /// mirroring `rmi_smb_v2_get_command_code`: reuse an entry
     /// matching `(rmiaddr, readcount)` for reads or
     /// `(rmiaddr, WE)` for writes; otherwise allocate the next
     /// round-robin slot and program the device's mapping table
-    /// with a block write to `0x80 + i`.
+    /// with a block write to `0x80 + i`. Reads program `flags`
+    /// 0; only writes set `WE` (Linux:
+    /// `new_map.flags = !isread ? RMI_SMB2_MAP_FLAGS_WE : 0`).
     fn v2_command_code(
         &mut self,
         rmiaddr: u16,
@@ -423,10 +325,11 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
         }
         let i = self.map_next;
         self.map_next = (i + 1) % RMI_SMB2_MAP_SIZE;
+        let flags = if is_read { 0 } else { RMI_SMB2_MAP_FLAGS_WE };
         let entry = MappingEntry {
             rmiaddr,
             readcount: bytecount,
-            flags: RMI_SMB2_MAP_FLAGS_WE,
+            flags,
         };
         // Program the device-side table: block write to
         // 0x80+i with data [0x80+i, rmiaddr_lo, rmiaddr_hi,
@@ -439,7 +342,7 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
             (rmiaddr & 0xFF) as u8,
             (rmiaddr >> 8) as u8,
             bytecount,
-            RMI_SMB2_MAP_FLAGS_WE,
+            flags,
         ];
         self.io
             .write_block_data(self.addr, cmd, &tx)
@@ -493,15 +396,13 @@ impl<H: SmbusIo> SmbusRmiTransport<H> {
 impl<H: SmbusIo> Rmi4Transport for SmbusRmiTransport<H> {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         match self.require_version()? {
-            SmbusRmiVersion::V1 => self.v1_read_block(addr, dst),
-            SmbusRmiVersion::V2 => self.v2_read_block(addr, dst),
+            SmbusRmiVersion::V2 | SmbusRmiVersion::V3 => self.v2_read_block(addr, dst),
         }
     }
 
     fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
         match self.require_version()? {
-            SmbusRmiVersion::V1 => self.v1_write_block(addr, src),
-            SmbusRmiVersion::V2 => self.v2_write_block(addr, src),
+            SmbusRmiVersion::V2 | SmbusRmiVersion::V3 => self.v2_write_block(addr, src),
         }
     }
 
@@ -509,22 +410,21 @@ impl<H: SmbusIo> Rmi4Transport for SmbusRmiTransport<H> {
         // Linux `rmi_smb_clear_state` (`rmi_smbus.c:223`): the
         // device flushed its mapping table on reset, so the
         // host-side copy is stale — drop it (slots are
-        // re-programmed lazily by the next transfer) along with
-        // the v1 page cache, whose selected page the reset also
-        // invalidated. The negotiated version survives: it is a
-        // device property, re-read only by a fresh probe.
+        // re-programmed lazily by the next transfer). The
+        // negotiated version survives: it is a device property,
+        // re-read only by a fresh probe.
         self.map = [MappingEntry::default(); RMI_SMB2_MAP_SIZE];
         self.map_next = 0;
-        self.page = None;
     }
 }
 
 /// Probe one SMBus address as an RMI4 touchpad: negotiate the
 /// protocol version, walk the page-0 PDT, and read the F$01
 /// product info. Returns the negotiated version plus the probe
-/// on success, or `None` when nothing answers, the version is
-/// unrecognised, or the device is not a Synaptics part — the
-/// caller declines the address in all those cases.
+/// on success, or `None` when nothing answers or the version
+/// is unrecognised — the caller declines the address in both
+/// cases. Any manufacturer is accepted (Linux `rmi_f01_probe`
+/// logs unknown manufacturers and proceeds).
 pub fn probe_at<H: SmbusIo>(io: H, addr: u8) -> Option<(SmbusRmiVersion, Rmi4DeviceProbe)> {
     probe_at_with_state(io, addr).map(|(version, probe, _)| (version, probe))
 }
@@ -532,9 +432,8 @@ pub fn probe_at<H: SmbusIo>(io: H, addr: u8) -> Option<(SmbusRmiVersion, Rmi4Dev
 /// [`probe_at`] plus the post-probe session state, so the ATTN
 /// pump can rebuild the transport without re-negotiating the
 /// version or re-programming the v2 mapping table. The state
-/// captures the transport exactly as the probe left it (v1 page
-/// 0 selected; v2 mapping slots programmed by the PDT walk and
-/// query reads).
+/// captures the transport exactly as the probe left it (v2/v3
+/// mapping slots programmed by the PDT walk and query reads).
 pub fn probe_at_with_state<H: SmbusIo>(
     io: H,
     addr: u8,
@@ -542,9 +441,6 @@ pub fn probe_at_with_state<H: SmbusIo>(
     let mut transport = SmbusRmiTransport::new(io, addr);
     let version = transport.probe_version().ok()?;
     let probe = probe_device(&mut transport).ok()?;
-    if !probe.product.is_synaptics() {
-        return None;
-    }
     let state = transport.into_state();
     Some((version, probe, state))
 }
@@ -587,7 +483,7 @@ pub fn probe_smbus_rmi_with_state() -> Option<(Rmi4DeviceProbe, SmbusRmiSessionS
 /// the SMBus controller is up (the platform `smbus` probe runs
 /// at Stage::Subsys, so the controller is registered by now when
 /// present). `NotPresent` when there is no controller or no
-/// Synaptics touchpad answers at the default address.
+/// RMI4 touchpad answers at the default address.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Device, "smbus-rmi-probe", || {
