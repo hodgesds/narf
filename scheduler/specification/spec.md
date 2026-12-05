@@ -1224,6 +1224,13 @@ balancer with Linux's per-idle-type accounting.
 
 ### 3.4.1 CPU-time accounting (`cputime`)
 
+The pinned x86 dispatch identity also carries a generation-stamped L3 cache
+class. On an identity change, an enabled allocation policy resolves the
+generation and programs PQR_ASSOC when the class changes. This covers nested
+dispatch, migration, and direct handoff. With allocation inactive, switches
+perform a gate check with no PID lookup or MSR access. Real CPU resets and
+sleep invalidate active register ownership before resumed work uses it.
+
 Linux `kernel/sched/cputime.c` with `VIRT_CPU_ACCOUNTING_GEN` (time measured at
 every transition) and `IRQ_TIME_ACCOUNTING` (interrupt time removed from the
 interrupted context). Source of `/proc/stat`'s CPU lines and `ctxt`, and of

@@ -87,6 +87,8 @@ pub mod admission;
 pub mod affinity;
 mod blocking;
 pub mod budget;
+#[cfg(target_arch = "x86_64")]
+pub mod cache_allocation;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
 pub mod cpu_lifecycle;

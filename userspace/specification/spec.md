@@ -25,6 +25,37 @@ applications above NARF.
 
 ## 3. Public interface
 
+#### Shared L3 cache allocation
+
+A host `CAP_SYS_ADMIN` holder can mount one x86 `resctrl` instance and create
+allocation groups directly beneath its root. Mounting probes every CPU of a
+fully online machine. It requires compatible L3 CAT capabilities, an
+unowned association on each CPU, and unified cache allocation. Group creation
+allocates a free hardware class with neutral peer-resource profiles.
+
+Write e.g. `L3:0=0f;7=f0` to a group's `schemata` to select allowed cache
+ways by Linux cache ID. Partial domain updates preserve the other domains.
+An AMD LLC updates every logical CPU in that domain. Shared Intel registers
+use one representative. A failed transaction restores and verifies each
+touched programming target. A failed restoration reports I/O failure.
+Overlapping masks are allowed. CAT controls cache allocation and confers no
+confidentiality or speculation-control guarantee.
+
+Writing visible Linux TIDs to `tasks` moves those threads. A comma separates
+multiple TIDs and an error stops the write at that entry. Zero selects the
+caller. Children inherit their creator's committed class. Mask selection
+follows migration. Removing a group returns its members to the root class,
+and an old file descriptor cannot address a recycled group. Unmount restores
+the original masks. An actual CPU reset, S3, or S4 invalidates active
+allocation programming. The mount then reports I/O failure and task switches
+select the default class. Unmount to restore the saved profiles before
+creating a fresh policy. An unmounted system or an untouched mount makes no
+CAT register writes during normal scheduling or resume.
+
+This implementation provides task-based, unified L3 allocation. Additional
+mount options, monitoring groups, CPU-based groups, L2, bandwidth, and
+code/data partitions are outside this interface.
+
 `proc_thread_list` enumerates the maintained thread-group membership index,
 then validates each member against the task registry outside the index lock.
 It includes registered zombies until reap, rejects stale or moved members,
@@ -2945,10 +2976,13 @@ no sampling hook, hot counter or device operation is added.
 
 ### 3.6 Process I/O accounting
 
-`handlers::io_accounting_for_pid` resolves the visible process to its registered
-task and provides `procfs::ProcessIo`. Both syscall dispatch paths contribute
-completed read/write-family calls. Block submission retains the issuing thread
-group's storage counters across asynchronous completion and process exit.
+`handlers::io_accounting_for_pid` binds the outer process and optional thread
+number to a task instance. Thread I/O files sample only that task.
+The process file sums live and released threads and inherits a child's whole
+group totals when the child is reaped. Both views are mode 0400 and read
+with the caller's ptrace filesystem credentials. Both syscall dispatch paths
+account completed read/write-family calls. Block submission retains the
+issuing thread and group storage counters across asynchronous completion.
 
 Character and syscall counters (`rchar`, `wchar`, `syscr`, `syscw`) live on each
 refcounted `Task`, start at zero for a new task (including a thread clone), and

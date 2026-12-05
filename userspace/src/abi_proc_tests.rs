@@ -37,6 +37,10 @@ fn smoke_process_storage_io() -> TestResult {
     }
 
     with_setup(|| {
+        let leader = crate::task::task_get(FAKE_TASK).ok_or("missing reader task")?;
+        let group = &leader.io_group;
+        let tid = narf_scheduler::alloc_task_id().raw();
+        let writer = crate::task::Task::new_registered(tid, FAKE_TASK);
         let raw: Arc<dyn BlockDeviceSync> = Arc::new(Disk);
         narf_block::register_block_device("task-io-test", raw.clone());
         narf_block::disk_policy::__set_policy_for_test(Some(
@@ -50,7 +54,9 @@ fn smoke_process_storage_io() -> TestResult {
                     narf_block::unregister_block_device("task-io-test");
                 }
                 for backing in [raw.clone(), disk.clone()] {
-                    let before = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+                    let before = group.snapshot();
+                    let reader_before = leader.storage_io.bytes();
+                    let writer_before = writer.storage_io.bytes();
                     narf_block::register_partition_device(
                         "task-io-testp1",
                         "task-io-test",
@@ -63,12 +69,19 @@ fn smoke_process_storage_io() -> TestResult {
                         .ok_or("missing partition")?;
                     part.read(0, 2, &mut buf)
                         .map_err(|_| "storage read failed")?;
+                    set_task(tid);
                     part.write(0, 1, &buf[..4096])
                         .map_err(|_| "storage write failed")?;
                     if part.write(8, 1, &buf[..4096]).is_ok() {
                         return Err("partition overrun succeeded");
                     }
-                    let after = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+                    set_task(FAKE_TASK);
+                    let after = group.snapshot();
+                    if leader.storage_io.bytes() != (reader_before.0 + 8192, reader_before.1)
+                        || writer.storage_io.bytes() != (writer_before.0, writer_before.1 + 4096)
+                    {
+                        return Err("storage bytes charged to wrong submitting thread");
+                    }
                     if after.read_bytes != before.read_bytes + 8192
                         || after.write_bytes != before.write_bytes + 4096
                         || after.rchar != before.rchar
@@ -82,6 +95,8 @@ fn smoke_process_storage_io() -> TestResult {
             }
             Ok(())
         })();
+        set_task(FAKE_TASK);
+        crate::task::release_task(tid);
         narf_block::disk_policy::__set_policy_for_test(None);
         narf_block::unregister_block_device("task-io-testp1");
         narf_block::unregister_block_device("task-io-test");
@@ -175,7 +190,9 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
                 };
             // Cold read: the file's data block is not cached yet, so the
             // fill issues a block read charged to this task.
-            let before = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            let task = crate::task::task_get(FAKE_TASK).ok_or("missing fixture task")?;
+            let group = &task.io_group;
+            let before = group.snapshot();
             let mut buf = [0u8; 64];
             let n = match crate::handlers::poll_io_to_completion(file.read(0, &mut buf)) {
                 Some(Ok(n)) => n,
@@ -184,7 +201,7 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
             if n == 0 || &buf[..n] != b"narf-ext2-io\n" {
                 return Err("cold read content mismatch");
             }
-            let after_read = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            let after_read = group.snapshot();
             if after_read.read_bytes < before.read_bytes + n as u64 {
                 return Err("a cold file read did not charge read_bytes to the reader");
             }
@@ -198,7 +215,7 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
             if m != payload.len() {
                 return Err("short write");
             }
-            let after_write = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            let after_write = group.snapshot();
             if after_write.write_bytes < after_read.write_bytes + payload.len() as u64 {
                 return Err("a file write did not charge write_bytes to the writer");
             }
@@ -211,7 +228,7 @@ fn smoke_process_storage_io_through_ext2() -> TestResult {
             if m != payload.len() || &buf[..m] != payload {
                 return Err("read-back mismatch");
             }
-            let after_cached = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            let after_cached = group.snapshot();
             if after_cached.read_bytes != after_write.read_bytes {
                 return Err("a page-cache hit charged read_bytes");
             }

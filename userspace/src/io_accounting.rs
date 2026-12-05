@@ -8,16 +8,99 @@
 //! `/proc` readers without a data race; each field is sampled independently,
 //! just as Linux's task accounting is not a transaction across all counters.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use narf_block::stats::ProcessStorageIo;
+use narf_filesystem::procfs::ProcessIo;
+use narf_lib::sync::IrqSafeSpinLock;
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Character and syscall counts. Storage transfer counters are maintained
-/// separately on the owning thread group.
+/// separately by the block layer.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskIoAccounting {
     pub rchar: u64,
     pub wchar: u64,
     pub syscr: u64,
     pub syscw: u64,
+}
+
+impl TaskIoAccounting {
+    fn accumulate(&mut self, rhs: Self) {
+        self.rchar = self.rchar.saturating_add(rhs.rchar);
+        self.wchar = self.wchar.saturating_add(rhs.wchar);
+        self.syscr = self.syscr.saturating_add(rhs.syscr);
+        self.syscw = self.syscw.saturating_add(rhs.syscw);
+    }
+
+    pub(crate) fn with_storage(self, storage: &ProcessStorageIo) -> ProcessIo {
+        let (read_bytes, write_bytes) = storage.bytes();
+        ProcessIo {
+            rchar: self.rchar,
+            wchar: self.wchar,
+            syscr: self.syscr,
+            syscw: self.syscw,
+            read_bytes,
+            write_bytes,
+            cancelled_write_bytes: storage.cancelled_write_bytes(),
+        }
+    }
+}
+
+/// Linux fs/proc/base.c::do_io_accounting and kernel/exit.c::wait_task_zombie.
+/// As with NARF's userspace/src/proc_cpu_time.rs, group reads and thread
+/// release serialize so each member is counted once without a syscall-side lock.
+pub(crate) struct ProcessIoGroup {
+    pub(crate) storage: Arc<ProcessStorageIo>,
+    members: IrqSafeSpinLock<IoMembers>,
+}
+
+#[derive(Default)]
+struct IoMembers {
+    live: Vec<Arc<TaskIoCounters>>,
+    retired: TaskIoAccounting,
+    children: ProcessIo,
+}
+
+impl Default for ProcessIoGroup {
+    fn default() -> Self {
+        Self {
+            storage: Arc::default(),
+            members: IrqSafeSpinLock::new(IoMembers::default()),
+        }
+    }
+}
+
+impl ProcessIoGroup {
+    pub(crate) fn join(&self) -> Arc<TaskIoCounters> {
+        let thread = Arc::new(TaskIoCounters::default());
+        self.members.lock().live.push(thread.clone());
+        thread
+    }
+
+    pub(crate) fn leave(&self, thread: &Arc<TaskIoCounters>) {
+        let mut members = self.members.lock();
+        if let Some(index) = members.live.iter().position(|m| Arc::ptr_eq(m, thread)) {
+            let exited = members.live.swap_remove(index);
+            members.retired.accumulate(exited.snapshot());
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ProcessIo {
+        let members = self.members.lock();
+        let mut chars = members.retired;
+        for thread in &members.live {
+            chars.accumulate(thread.snapshot());
+        }
+        let mut total = chars.with_storage(&self.storage);
+        total.accumulate(members.children);
+        total
+    }
+
+    pub(crate) fn add_reaped_child(&self, child: ProcessIo) {
+        self.members.lock().children.accumulate(child);
+    }
 }
 
 /// One cache line per task: independent writers do not bounce a global lock

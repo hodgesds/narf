@@ -127,14 +127,17 @@ pub struct Task {
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
     pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    /// Last committed resctrl assignment, inherited by new children.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) resctrl_inherit: AtomicU64,
     /// The thread group's CPU time (`signal_struct`): live members, released
     /// threads and reaped children. Shared by every `CLONE_THREAD` sibling.
     pub(crate) process_cputime: Arc<crate::proc_cpu_time::ProcessCputime>,
     pub(crate) storage_io: Arc<narf_block::stats::ProcessStorageIo>,
-    /// This task's read/write bytes and syscall attempts. Unlike storage I/O,
-    /// these counters are not shared with CLONE_THREAD siblings. Current-task
+    pub(crate) io_group: Arc<crate::io_accounting::ProcessIoGroup>,
+    /// This task's read/write bytes and syscall attempts. Current-task
     /// updates borrow the published owner; remote procfs reads use atomics.
-    pub(crate) io_accounting: crate::io_accounting::TaskIoCounters,
+    pub(crate) io_accounting: Arc<crate::io_accounting::TaskIoCounters>,
     /// Slices that ended because the task PARKED (`nr_voluntary_switches`).
     voluntary_switches: AtomicU64,
     /// Slices that ended any other way — the trap returned and the task was
@@ -257,10 +260,10 @@ impl Task {
         // first image) starts a group.
         let cputime = narf_scheduler::user_task_cputime(narf_scheduler::TaskId(tid))
             .unwrap_or_else(|| Arc::new(narf_scheduler::TaskCputime::new()));
-        let (process_cputime, storage_io) = crate::handlers::pid_to_task_raw(pid)
+        let (process_cputime, io_group) = crate::handlers::pid_to_task_raw(pid)
             .filter(|&leader| leader != tid)
             .and_then(task_get)
-            .map(|leader| (leader.process_cputime.clone(), leader.storage_io.clone()))
+            .map(|leader| (leader.process_cputime.clone(), leader.io_group.clone()))
             .unwrap_or_default();
         process_cputime.join(&cputime);
         #[cfg(feature = "native-ring")]
@@ -286,9 +289,14 @@ impl Task {
             job_stop_signal: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             cputime,
+            #[cfg(target_arch = "x86_64")]
+            resctrl_inherit: AtomicU64::new(0),
             process_cputime,
-            storage_io,
-            io_accounting: crate::io_accounting::TaskIoCounters::default(),
+            storage_io: Arc::new(narf_block::stats::ProcessStorageIo::for_thread(
+                io_group.storage.clone(),
+            )),
+            io_accounting: io_group.join(),
+            io_group,
             voluntary_switches: AtomicU64::new(0),
             involuntary_switches: AtomicU64::new(0),
             parked_this_slice: AtomicU32::new(0),
@@ -305,6 +313,16 @@ impl Task {
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
         });
+        #[cfg(target_arch = "x86_64")]
+        if narf_scheduler::cache_allocation::active() {
+            if let Some(parent) = task_get(crate::handlers::current_task_id()) {
+                let inherited = parent.resctrl_inherit.load(Ordering::Acquire);
+                t.cputime
+                    .cache_allocation
+                    .store(inherited, Ordering::Release);
+                t.resctrl_inherit.store(inherited, Ordering::Release);
+            }
+        }
         // copy_process: the child inherits the creator's timer slack, and its
         // default (`PR_SET_TIMERSLACK(0)`) becomes the creator's current one.
         if let Some(parent) = crate::user_task::current_user_task() {
@@ -1891,6 +1909,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
     // `__exit_signal`: the released thread's times stay in its group's total.
     if removed.is_some() {
         owner.process_cputime.leave(&owner.cputime);
+        owner.io_group.leave(&owner.io_accounting);
     }
     // Every retained-target transaction takes this task's binding gate before
     // revalidating TASKS. Unregistration therefore needs no shared process

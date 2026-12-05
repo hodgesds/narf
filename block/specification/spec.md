@@ -234,8 +234,10 @@ in flight, and elapsed I/O time across synchronous and queued submissions.
 An undelivered queue completion contributes no successful transfer. A
 partition window identifies its live backing via `BlockDeviceSync::partition_backing_id()`,
 and each transfer contributes once to the corresponding whole disk.
-`stats::install_submitter` supplies a reference-counted process accumulator
-at submission. Completed data reads and writes charge once across registry
+`stats::install_submitter` supplies a reference-counted accumulator at
+submission. A thread accumulator created with `ProcessStorageIo::for_thread`
+also credits its process on completion, including after thread exit.
+Completed data reads and writes charge once across registry
 guards, including partition windows and authenticated encrypted roots.
 The accumulator also carries `cancelled_write_bytes`, charged by the page
 cache — not the block layer — when the truncating task drops a still-dirty

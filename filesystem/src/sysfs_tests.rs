@@ -2023,9 +2023,10 @@ fn smoke_sysfs_cpu_range_attrs() -> TestResult {
         }
     }
 
-    // kernel_max for 1 CPU → "0\n"
+    // The compiled CPU limit is independent of the number detected.
+    let kernel_max = alloc::format!("{}\n", narf_lib::percpu::MAX_CPUS - 1);
     match cpu_dir.attr_show("kernel_max") {
-        Some(ref s) if s == "0\n" => {}
+        Some(ref s) if s == &kernel_max => {}
         _ => return TestResult::Fail("kernel_max wrong for 1 cpu"),
     }
 
@@ -2056,8 +2057,16 @@ fn smoke_sysfs_cpu_range_attrs() -> TestResult {
     }
 
     match cpu_dir.attr_show("kernel_max") {
-        Some(ref s) if s == "3\n" => {}
+        Some(ref s) if s == &kernel_max => {}
         _ => return TestResult::Fail("kernel_max wrong for 4 cpus"),
+    }
+    if cpu_dir.attr_show("enabled").as_deref() != Some("0-3\n") {
+        return TestResult::Fail("firmware-admitted CPUs missing from enabled list");
+    }
+    for name in ["offline", "isolated", "housekeeping"] {
+        if cpu_dir.attr_show(name).as_deref() != Some("\n") {
+            return TestResult::Fail("empty CPU lists must contain a single newline");
+        }
     }
 
     TestResult::Pass

@@ -1661,18 +1661,46 @@ package-relative core ID, physical package ID and sibling masks in Linux
 hexadecimal and CPU-list formats. `thread_siblings` aliases `core_cpus`;
 `core_siblings` aliases `package_cpus`. Both include online members only.
 On x86 with extended CPUID topology and a complete MADT logical CPU map,
-socket and SMT membership follow the hardware APIC address layout. Other
+socket, die and SMT membership follow the hardware APIC address layout.
+`die_id` is the system-wide APIC die ID. `die_cpus` and `die_cpus_list`
+include online CPUs on that die, taking hardware node IDs into account on
+multi-node AMD packages. Other
 targets retain the single-package, one-logical-CPU-per-core fallback.
 
-On x86, Linux-compatible read-only files in
-`/sys/devices/system/cpu/vulnerabilities/` report `spectre_v2` and
-`spec_store_bypass`. Each read samples the online CPU mask and the controls
+`offline` lists possible CPUs currently offline. `enabled` lists the CPUs
+admitted for bring-up, including parked CPUs. `kernel_max` is the highest
+logical CPU index the build supports. `isolated` and `housekeeping` are
+empty while no system-wide isolation or housekeeping mask is configured. Where hardware topology
+is known, `smt/active` reports whether any core has multiple online threads.
+`smt/control` reports `notimplemented` and returns ENODEV on writes.
+
+On x86, each logical CPU with deterministic CPUID cache information has
+`/sys/devices/system/cpu/cpuN/cache/indexM/` for each hardware cache leaf
+in enumeration order. Read-only `level`, `type`, `id`, `size` (KiB with a
+`K` suffix), `coherency_line_size`, `physical_line_partition`,
+`ways_of_associativity` and `number_of_sets` describe that CPU's cache.
+`shared_cpu_map` and `shared_cpu_list` report the online logical CPUs that
+share it, using the same hexadecimal and CPU-list formats as CPU topology.
+A CPU's cache directory retains the discovered geometry while that CPU is
+physically offline. Its sharing masks are empty until it comes back online.
+The x86 topology files `cluster_id`, `cluster_cpus` and `cluster_cpus_list`
+use the L2 APIC base on processors with a Linux L2 topology ID. On processors
+without one, including AMD, they report the x86-64 unknown ID (65535) and
+the online SMT sibling set.
+
+On x86, `/sys/devices/system/cpu/vulnerabilities/` publishes the Linux
+read-only vulnerability attributes. For `spectre_v2` and
+`spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
 AutoIBRS configuration reports the mechanism, STIBP and IBPB policy. A common
 verified SSBD setting reports disabled speculative store bypass. Other outcomes
 describe the known state or report unknown, including mixed or unverified
-online CPUs. CPU vulnerability classification outside these controls is
-unassessed.
+online CPUs. The remaining attributes report `Not affected` only when
+the per-CPU telemetry snapshots establish hardware immunity across every
+online CPU. These checks use the x86 architecture, applicable vendor
+classifications and enumerated hardware immunity bits. The pinned worker
+samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
+unassessed vulnerabilities and unverified mitigations report `Unknown`.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -2325,6 +2353,13 @@ request cancellation removes the slot and its registration.
 
 ### 3.9 Linux synthetic filesystem projections
 
+On x86 CPUs advertising L3 CAT, `/sys/fs/resctrl` is the mount point for
+`mount -t resctrl resctrl /sys/fs/resctrl`. The filesystem magic is
+`0x7655821`. The root and its control groups expose `schemata` and `tasks`.
+The root also exposes `info/L3/{cbm_mask,min_cbm_bits,num_closids,shareable_bits,sparse_masks}`.
+The Linux ABI control operations and recovery behavior are specified in
+`userspace/specification/spec.md` §3.
+
 With `linux-compat`, sysfs exposes only interfaces backed by a NARF authority.
 The built-in thermal and hwmon providers create class directories only.
 Real sensor/thermal drivers own their device nodes and live attributes;
@@ -2347,7 +2382,12 @@ mount dependencies. Partition events with a discovered filesystem UUID carry
 both the existing `DEVLINKS=/dev/disk/by-uuid/<uuid>` path and the matching
 `SYSTEMD_ALIAS`; systemd device units are driven by the udev database rather
 than by probing whether the devfs symlink resolves.
-The task layer supplies `procfs::ProcessIo` for `/proc/<pid>/io`. Read and
+The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
+seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
+use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
+live and released threads plus reaped children. Both views require ptrace
+read access with filesystem credentials and bind to the task instance.
+The task layer supplies `procfs::ProcessIo`. Read and
 write syscall counts include completed errors. Storage bytes count successful
 block transfers issued on behalf of the process, including its threads.
 Cached reads and memory files do not issue disk transfers. Kernel-originated

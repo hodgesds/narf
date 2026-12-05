@@ -91,6 +91,8 @@ mod proc_cpu_time;
 mod proc_identity;
 pub mod process;
 pub mod ptrace;
+#[cfg(target_arch = "x86_64")]
+mod resctrl;
 mod rlimit;
 mod rps_files;
 pub mod seccomp;

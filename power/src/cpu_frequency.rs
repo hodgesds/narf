@@ -182,9 +182,8 @@ fn install_sysfs_reader(
     cpu: u32,
     measure: fn(u32) -> Option<u64>,
 ) {
-    use narf_filesystem::sysfs::{get_or_create_child, kobject_add_attr};
-    let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
-    let policy = get_or_create_child(&device, "cpufreq");
+    use narf_filesystem::sysfs::kobject_add_attr;
+    let policy = crate::sysfs_bridge::cpufreq_policy(cpu_dir, cpu);
     kobject_add_attr(&policy, "scaling_cur_freq", move || {
         measure(cpu).map_or_else(alloc::string::String::new, |khz| alloc::format!("{khz}\n"))
     });
@@ -227,9 +226,15 @@ mod tests {
         let root = narf_filesystem::sysfs::Kobject::new_root("cpu");
         for cpu in [0, 1] {
             install_sysfs_reader(&root, cpu, |id| (id == 1).then_some(2_345_678));
-            let value = root
+            let target = root
                 .get_child(&alloc::format!("cpu{cpu}"))
-                .and_then(|dev| dev.get_child("cpufreq"))
+                .and_then(|dev| dev.get_symlink("cpufreq"));
+            if target != Some(alloc::format!("../cpufreq/policy{cpu}")) {
+                return TestResult::Fail("cpuN/cpufreq must link to that CPU's policy");
+            }
+            let value = root
+                .get_child("cpufreq")
+                .and_then(|dir| dir.get_child(&alloc::format!("policy{cpu}")))
                 .and_then(|policy| policy.attr_show("scaling_cur_freq"));
             if value.as_deref() != Some(if cpu == 1 { "2345678\n" } else { "" }) {
                 return TestResult::Fail("scaling_cur_freq must use this CPU's fresh kHz sample");

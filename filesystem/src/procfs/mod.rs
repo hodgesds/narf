@@ -78,6 +78,8 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, 
 mod x86_cpuinfo;
 #[cfg(target_arch = "x86_64")]
 pub use x86_cpuinfo::record_current_cpu_info;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_cpuinfo::{vulnerability_facts, VulnerabilityFacts};
 
 pub mod aggregate;
 pub mod bus;
@@ -1144,28 +1146,34 @@ pub struct ProcessIo {
     pub cancelled_write_bytes: u64,
 }
 
-pub type IoAccountingFn = fn(u64) -> ProcessIo;
-
-static IO_ACCOUNTING_HOOK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Wire the `/proc/<pid>/io` accounting source.
-pub fn install_io_accounting_hook(hook: IoAccountingFn) {
-    IO_ACCOUNTING_HOOK.store(hook as usize, Ordering::Release);
+impl ProcessIo {
+    /// Fold a thread group or reaped child's counters into a process total.
+    pub fn accumulate(&mut self, other: Self) {
+        self.rchar = self.rchar.saturating_add(other.rchar);
+        self.wchar = self.wchar.saturating_add(other.wchar);
+        self.syscr = self.syscr.saturating_add(other.syscr);
+        self.syscw = self.syscw.saturating_add(other.syscw);
+        self.read_bytes = self.read_bytes.saturating_add(other.read_bytes);
+        self.write_bytes = self.write_bytes.saturating_add(other.write_bytes);
+        self.cancelled_write_bytes = self
+            .cancelled_write_bytes
+            .saturating_add(other.cancelled_write_bytes);
+    }
 }
 
-/// I/O counters for `pid`, or all zeros when no hook is
-/// installed — which is what an in-kernel test with no task table sees.
-pub(crate) fn io_accounting_for(pid: u64) -> ProcessIo {
-    let raw = IO_ACCOUNTING_HOOK.load(Ordering::Acquire);
-    if raw == 0 {
-        return ProcessIo::default();
-    }
-    // SAFETY: `raw` was stored by `install_io_accounting_hook` from an
-    // `IoAccountingFn`, the only writer of this slot, and function pointers
-    // are never unmapped.
-    let hook: IoAccountingFn = unsafe { core::mem::transmute(raw) };
-    hook(pid)
+/// A proc inode's task identity. Reads check the current reader's credentials.
+pub trait IoSource: Send + Sync + core::fmt::Debug {
+    fn snapshot(&self) -> Result<ProcessIo, FsError>;
+    fn owners(&self) -> (u32, u32);
+}
+
+/// The group and optional thread numbers are outer-namespace identifiers.
+pub type IoAccountingFn = fn(u64, Option<u64>) -> Option<Arc<dyn IoSource>>;
+static IO_ACCOUNTING_HOOK: narf_lib::sync::OnceLock<IoAccountingFn> =
+    narf_lib::sync::OnceLock::new();
+
+pub fn install_io_accounting_hook(hook: IoAccountingFn) {
+    let _ = IO_ACCOUNTING_HOOK.set(hook);
 }
 
 /// Wire just the mount-namespace renderer. Mount namespaces are available to
@@ -2225,6 +2233,14 @@ impl ProcPidDir {
                 pid: self.pid,
                 ino: pid_entry_ino(self.pid, name),
             });
+        }
+        if let ("io", Some(tid)) = (name, self.thread) {
+            let outer = pid_resolve(tid).ok_or(FsError::NotFound)?;
+            return try_proc_file_node(pid_ext::PidExtFile::thread_io(
+                self.pid,
+                outer,
+                pid_entry_ino(outer, name),
+            ));
         }
         // Core flat files.
         let field = match name {

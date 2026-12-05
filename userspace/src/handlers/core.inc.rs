@@ -604,6 +604,14 @@ pub fn __test_reset_task_id_lookup() {
     TASK_LOOKUP.store(0, Ordering::Release);
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_test_task_id<R>(lookup: fn() -> u64, f: impl FnOnce() -> R) -> R {
+    let previous = TASK_LOOKUP.swap(lookup as usize, Ordering::AcqRel);
+    let result = f();
+    TASK_LOOKUP.store(previous, Ordering::Release);
+    result
+}
+
 #[inline]
 pub fn current_task_id() -> u64 {
     let raw = TASK_LOOKUP.load(Ordering::Acquire);
@@ -10347,31 +10355,65 @@ pub fn io_accounting_of(task: u64) -> TaskIoAccounting {
         .unwrap_or_default()
 }
 
-/// `/proc/<pid>/io` source, in the shape procfs asks for.
-///
-/// The pid is a process id; NARF's accounting is keyed by task id, so this
-/// resolves through the same mapping the other per-pid procfs files use.
-pub fn io_accounting_for_pid(pid: u64) -> narf_filesystem::procfs::ProcessIo {
-    let task = pid_to_task_raw(pid).unwrap_or(pid);
-    let a = io_accounting_of(task);
-    let (read_bytes, write_bytes, cancelled_write_bytes) =
-        crate::task::with_task_local(task, |t| {
-            let (read_bytes, write_bytes) = t.storage_io.bytes();
-            (
-                read_bytes,
-                write_bytes,
-                t.storage_io.cancelled_write_bytes(),
-            )
+/// Bind the inode to a task instance. A retained inode cannot follow PID reuse.
+pub fn io_accounting_for_pid(
+    pid: u64,
+    thread: Option<u64>,
+) -> Option<Arc<dyn narf_filesystem::procfs::IoSource>> {
+    let _identity = PID_TASK_MUTATION.lock();
+    let tid = match thread {
+        Some(tid) => linux_tid_to_task_raw(tid).or_else(|| pid_to_task_raw(tid))?,
+        None => pid_to_task_raw(pid)?,
+    };
+    let task = crate::task::task_get(tid)?;
+    if task.pid.load(Ordering::Acquire) != pid {
+        return None;
+    }
+    Some(Arc::new(ProcIoTarget {
+        task: Arc::downgrade(&task),
+        group: thread.is_none(),
+    }))
+}
+
+#[derive(Debug)]
+struct ProcIoTarget {
+    task: alloc::sync::Weak<crate::task::Task>,
+    group: bool,
+}
+
+impl ProcIoTarget {
+    fn live_task(&self) -> Option<Arc<crate::task::Task>> {
+        let task = self.task.upgrade()?;
+        let registered = crate::task::task_get(task.tid)?;
+        Arc::ptr_eq(&task, &registered).then_some(task)
+    }
+}
+
+impl narf_filesystem::procfs::IoSource for ProcIoTarget {
+    fn snapshot(&self) -> Result<narf_filesystem::procfs::ProcessIo, narf_filesystem::FsError> {
+        use narf_filesystem::FsError;
+        let task = self.live_task().ok_or(FsError::NoSuchProcess)?;
+        if !ptrace_may_access_mode(current_task_id(), task.tid, PtraceCreds::Fs) {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(if self.group {
+            task.io_group.snapshot()
+        } else {
+            task.io_accounting.snapshot().with_storage(&task.storage_io)
         })
-        .unwrap_or_default();
-    narf_filesystem::procfs::ProcessIo {
-        rchar: a.rchar,
-        wchar: a.wchar,
-        syscr: a.syscr,
-        syscw: a.syscw,
-        read_bytes,
-        write_bytes,
-        cancelled_write_bytes,
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        let Some(task) = self.live_task() else { return (0, 0) };
+        if !read_prctl(task.tid).dumpable {
+            // fs/proc/base.c::task_dump_owner uses namespace root when mapped.
+            return (
+                uid_from_user(task.tid, 0).unwrap_or(0),
+                gid_from_user(task.tid, 0).unwrap_or(0),
+            );
+        }
+        let ids = read_uidgid(task.tid);
+        (ids.euid, ids.egid)
     }
 }
 

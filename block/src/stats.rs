@@ -12,6 +12,7 @@ use crate::{BlockOp, BoxedCompletion};
 /// Completed storage traffic submitted in a user process's context.
 #[derive(Debug, Default)]
 pub struct ProcessStorageIo {
+    group: Option<Arc<ProcessStorageIo>>,
     read_bytes: AtomicU64,
     write_bytes: AtomicU64,
     /// Dirty page-cache bytes this process caused to never reach disk, by
@@ -23,6 +24,21 @@ pub struct ProcessStorageIo {
 }
 
 impl ProcessStorageIo {
+    /// A thread owns its counters and retains the process total for late completions.
+    pub fn for_thread(group: Arc<Self>) -> Self {
+        Self {
+            group: Some(group),
+            ..Self::default()
+        }
+    }
+
+    fn each(&self, mut update: impl FnMut(&Self)) {
+        update(self);
+        if let Some(group) = &self.group {
+            update(group);
+        }
+    }
+
     /// Completed read and write bytes respectively.
     pub fn bytes(&self) -> (u64, u64) {
         (
@@ -39,11 +55,13 @@ impl ProcessStorageIo {
     /// Add `bytes` to the cancelled counter. Saturates like the
     /// task-layer character counters rather than wrapping.
     pub fn add_cancelled_write_bytes(&self, bytes: u64) {
-        let _ = self.cancelled_write_bytes.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |value| Some(value.saturating_add(bytes)),
-        );
+        self.each(|owner| {
+            let _ = owner.cancelled_write_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |value| Some(value.saturating_add(bytes)),
+            );
+        });
     }
 }
 
@@ -232,10 +250,14 @@ impl Drop for Transfer {
             let bytes = self.bytes;
             match self.op {
                 Operation::Read => {
-                    owner.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    owner.each(|c| {
+                        c.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    });
                 }
                 Operation::Write => {
-                    owner.write_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    owner.each(|c| {
+                        c.write_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    });
                 }
                 Operation::Flush | Operation::Discard => {}
             }
