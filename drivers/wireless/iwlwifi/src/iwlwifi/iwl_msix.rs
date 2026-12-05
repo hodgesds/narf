@@ -34,6 +34,15 @@ const FH_ENABLED: u32 = 1 | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 21);
 const HW_COMMON: u32 =
     0xf | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 26) | (1 << 27) | (1 << 29) | (1 << 30);
 
+/// MSI-X FH cause mask for the RX data queues (Q0..Q15).
+/// Linux `MSIX_FH_INT_CAUSES_DATA_QUEUE` (`iwl-csr.h:626`).
+pub const MSIX_FH_INT_CAUSES_DATA_QUEUE: u32 = 0xffff;
+/// MSI-X HW cause bit for the periodic interrupt. Linux
+/// `MSIX_HW_INT_CAUSES_REG_PERIODIC` (`iwl-csr.h:640`). Already
+/// unmasked via `HW_COMMON` bit 8 and routed to the non-RX vector
+/// by `configure`, like Linux's `causes_list_common`.
+pub const MSIX_HW_INT_CAUSES_REG_PERIODIC: u32 = 1 << 8;
+
 pub fn set_ivar(mmio: &mut impl IwlMmio, base: u32, index: u8, vector: u8) {
     let offset = base + u32::from(index & !3);
     let shift = u32::from(index & 3) * 8;
@@ -84,6 +93,16 @@ impl Causes {
             || self.hw == u32::MAX
             || self.fh & (1 << 21) != 0
             || self.hw & ((1 << 3) | (1 << 6) | (1 << 29) | (1 << if bz { 5 } else { 25 })) != 0
+    }
+    /// Any RX-queue FH cause: a real RX interrupt. The MSI-X
+    /// equivalent of Linux's `CSR_INT_BIT_FH_RX | CSR_INT_BIT_SW_RX`
+    /// in the legacy ISR (`pcie/rx.c:2066-2074`).
+    pub fn real_rx(self) -> bool {
+        self.fh & MSIX_FH_INT_CAUSES_DATA_QUEUE != 0
+    }
+    /// The periodic one-shot fired (`pcie/rx.c:2077-2080`).
+    pub fn periodic(self) -> bool {
+        self.hw & MSIX_HW_INT_CAUSES_REG_PERIODIC != 0
     }
 }
 

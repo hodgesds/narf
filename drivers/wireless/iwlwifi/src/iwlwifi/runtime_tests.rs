@@ -9,10 +9,11 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 #[derive(Default)]
 struct Mmio {
     writes: Vec<(u32, u32)>,
+    read: u32,
 }
 impl IwlMmio for Mmio {
     fn read(&mut self, _: u32) -> u32 {
-        0
+        self.read
     }
     fn write(&mut self, register: u32, value: u32) {
         self.writes.push((register, value));
@@ -228,4 +229,57 @@ fn smoke_tx_completion_bounds_and_wrap() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/runtime",
     smoke_tx_completion_bounds_and_wrap
+);
+
+fn smoke_periodic_irq_step_rearms_only_on_real_rx() -> TestResult {
+    use crate::iwlwifi::iwl_msix::{
+        Causes, MSIX_FH_INT_CAUSES_DATA_QUEUE, MSIX_HW_INT_CAUSES_REG_PERIODIC,
+    };
+    // Staged coalescing dword: byte 0 is the coalescing timeout
+    // programmed by `program_int_coalescing` at RX init (#3003) —
+    // the byte writes must preserve it.
+    let mut mmio = Mmio {
+        read: 0xAABB_CCDD,
+        ..Mmio::default()
+    };
+    // Real RX interrupt (RX queue 0 cause): disable, then re-enable.
+    super::Hardware::periodic_irq_step(
+        &mut mmio,
+        Causes {
+            fh: MSIX_FH_INT_CAUSES_DATA_QUEUE & 1,
+            hw: 0,
+        },
+    );
+    if mmio.writes.as_slice()
+        != [
+            (regs::CSR_INT_COALESCING, 0xAABB_00DD),
+            (regs::CSR_INT_COALESCING, 0xAABB_FFDD),
+        ]
+    {
+        return TestResult::Fail("real RX IRQ did not DIS then ENA the periodic timer");
+    }
+    // Bare periodic firing: disable only, no re-arm (one-shot).
+    mmio.writes.clear();
+    super::Hardware::periodic_irq_step(
+        &mut mmio,
+        Causes {
+            fh: 0,
+            hw: MSIX_HW_INT_CAUSES_REG_PERIODIC,
+        },
+    );
+    if mmio.writes.as_slice() != [(regs::CSR_INT_COALESCING, 0xAABB_00DD)] {
+        return TestResult::Fail("periodic firing re-armed the timer");
+    }
+    // Timer-only wake, no causes: nothing written, timer never
+    // re-armed by polling.
+    mmio.writes.clear();
+    super::Hardware::periodic_irq_step(&mut mmio, Causes::default());
+    if !mmio.writes.is_empty() {
+        return TestResult::Fail("causeless poll wrote the periodic register");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_periodic_irq_step_rearms_only_on_real_rx
 );

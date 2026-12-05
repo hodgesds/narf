@@ -1484,6 +1484,45 @@ impl Hardware {
         Err("Wi-Fi hardware has no valid MAC address")
     }
 
+    /// Mirror Linux's periodic one-shot lost-IRQ net
+    /// (`drivers/net/wireless/intel/iwlwifi/pcie/rx.c:2094-2106`,
+    /// `iwl-csr.h:40,191-192,640`).
+    ///
+    /// The driver can receive the RX interrupt before the device's
+    /// shared-data update lands, so a periodic interrupt detects
+    /// dangling RX activity. On any RX IRQ handling the timer is
+    /// disabled first — it is a one-shot — and re-enabled (~8 ms,
+    /// `CSR_INT_PERIODIC_ENA`) only if a real RX interrupt
+    /// (`FH_RX`/`SW_RX`, here any RX-queue FH cause) was seen. If the
+    /// firing was just the periodic interrupt itself, there was no
+    /// dangling RX activity and the one-shot stays off until the next
+    /// real RX interrupt re-arms it.
+    ///
+    /// NARF's `Activity` fallback timer (1 ms AP/P2P, 100 ms station
+    /// in the pump) stays as the fallback; this is the fast path for
+    /// a lost IRQ in station mode (~8 ms vs 100 ms). Timer-only wakes
+    /// with no causes write nothing, so the timer is never re-armed
+    /// by polling.
+    fn periodic_irq_step(mmio: &mut impl IwlMmio, causes: super::iwl_msix::Causes) {
+        let real_rx = causes.real_rx();
+        if !real_rx && !causes.periodic() {
+            return;
+        }
+        // Disable periodic interrupt; we use it as just a one-shot.
+        mmio.write8(
+            super::regs::CSR_INT_PERIODIC_REG,
+            super::regs::CSR_INT_PERIODIC_DIS,
+        );
+        if real_rx {
+            // Enable periodic interrupt in 8 msec only if we received a
+            // real RX interrupt, to catch any dangling Rx interrupt.
+            mmio.write8(
+                super::regs::CSR_INT_PERIODIC_REG,
+                super::regs::CSR_INT_PERIODIC_ENA,
+            );
+        }
+    }
+
     pub fn poll(&mut self) -> Result<(), &'static str> {
         let result = self
             .source_fence()
@@ -1522,6 +1561,11 @@ impl Hardware {
                     return Err("Wi-Fi hardware radio disabled");
                 }
             }
+            // Linux `pcie/rx.c:2094-2106`: the periodic interrupt is a
+            // one-shot lost-IRQ net, not a poll timer. A bare periodic
+            // firing only wakes this poll (the drain below still runs);
+            // the timer is re-armed only by a real RX interrupt.
+            Self::periodic_irq_step(&mut self.mmio, causes);
         }
         // Fixed original source/provider observations only. A closed probe
         // subscriber must drive a native filter-clear receipt while idle.

@@ -26,6 +26,17 @@ pub const CSR_HW_IF_CONFIG_REG: u32 = 0x000;
 /// plain 32-bit write of the timeout alone, so the upper bytes
 /// (including the `OPER_MODE` bit at bit 31) are preserved.
 pub const CSR_INT_COALESCING: u32 = 0x004;
+/// Periodic-interrupt control — the second byte of
+/// `CSR_INT_COALESCING`. Linux `CSR_INT_PERIODIC_REG`
+/// (`iwl-csr.h:40`): the one-shot lost-IRQ timer, programmed by
+/// `poll_inner` per Linux `pcie/rx.c:2094-2106`.
+pub const CSR_INT_PERIODIC_REG: u32 = 0x005;
+/// Disable the periodic interrupt. Linux `CSR_INT_PERIODIC_DIS`
+/// (`iwl-csr.h:191`).
+pub const CSR_INT_PERIODIC_DIS: u8 = 0x00;
+/// Enable the periodic interrupt: 255 * 32 usec ~ 8 msec.
+/// Linux `CSR_INT_PERIODIC_ENA` (`iwl-csr.h:192`).
+pub const CSR_INT_PERIODIC_ENA: u8 = 0xFF;
 /// Pending interrupt status. Read-and-clear by writing the bits
 /// back to it. Driver's MSI handler reads this first.
 pub const CSR_INT: u32 = 0x008;
@@ -123,6 +134,9 @@ pub mod csr_int {
 
 /// `CSR_INI_SET_MASK` — the mask the driver writes after
 /// `apm_init` to enable the structurally-essential interrupts.
+/// Linux `CSR_INI_SET_MASK` (`iwl-csr.h:208-221`) includes
+/// `RX_PERIODIC`: the periodic cause is unmasked so the one-shot
+/// lost-IRQ timer in `poll_inner` can fire.
 pub const CSR_INI_SET_MASK: u32 = csr_int::HW_ERR
     | csr_int::SW_ERR
     | csr_int::RF_KILL
@@ -130,6 +144,7 @@ pub const CSR_INI_SET_MASK: u32 = csr_int::HW_ERR
     | csr_int::SW_RX
     | csr_int::WAKEUP
     | csr_int::ALIVE
+    | csr_int::RX_PERIODIC
     | csr_int::FH_RX;
 
 /// `CSR_INT_COALESCING` values (Linux `iwl-csr.h`,
