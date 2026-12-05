@@ -662,6 +662,131 @@ fn e2e_refcount_blocks_unload() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_refcount_blocks_unload);
 
+// ── Resolve-time provider pinning ────────────────────────────────────
+//
+// Linux `strong_try_module_get` (`kernel/module/main.c:184`): the
+// relocator pins a provider the moment it resolves one of its symbols,
+// under the provider's state lock, and the pin becomes the consumer's
+// dependency reference. The old code only recorded the edge and took
+// the reference after the whole image had loaded, so a provider could
+// unload, sweep and unmap between resolve and pin. These two smokes
+// pin the behaviour from both sides: a loaded consumer holds its
+// provider busy, and a consumer whose load fails after relocation
+// drops the pin it took instead of leaking it.
+
+/// Export a provider module registers during init, for the pin smokes.
+const PIN_PROBE_NAME: &str = "e2e_pin_probe";
+const PIN_PROBE_CRC: u32 = 0x4343;
+
+/// Init function for the pin provider: registers "e2e_pin_probe" while
+/// the init-attribution context is set to this module's id.
+extern "C" fn smoke_init_pin_probe() -> i32 {
+    INIT_RAN.store(true, Ordering::Release);
+    crate::symbols::export(PIN_PROBE_NAME, smoke_alive as usize, PIN_PROBE_CRC);
+    0
+}
+
+fn e2e_resolve_time_pin_blocks_provider_unload() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    let provider_elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_pin_provider", abi, None),
+        init_addr: smoke_init_pin_probe as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
+    });
+    let provider = match sys_init_module(&provider_elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("provider load failed"),
+    };
+
+    // Consumer: one absolute relocation against the provider's export.
+    let consumer_elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_pin_consumer", abi, None),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        text: alloc::vec![0u8; 8],
+        undefs: alloc::vec![PIN_PROBE_NAME],
+        // symtab: 1 = init, 2 = exit, 3 = the undefined probe symbol.
+        relas: alloc::vec![(0, 3, ABS64_RELOC, 0)],
+        versions: alloc::vec![(PIN_PROBE_NAME, PIN_PROBE_CRC)],
+        ..Default::default()
+    });
+    if sys_init_module(&consumer_elf).is_err() {
+        return TestResult::Fail("consumer load failed");
+    }
+
+    // The resolve-time pin holds the provider busy: exactly one
+    // reference, the consumer's.
+    match sys_delete_module("e2e_pin_provider") {
+        Err(ModuleSyscallError::ExitFailed(crate::lifecycle::LifecycleError::Busy(1))) => {}
+        _ => return TestResult::Fail("delete of pinned provider should fail Busy(1)"),
+    }
+    if *provider.state.lock() != crate::lifecycle::ModuleState::Live {
+        return TestResult::Fail("provider dropped out of Live on failed delete");
+    }
+
+    if sys_delete_module("e2e_pin_consumer").is_err() {
+        return TestResult::Fail("consumer delete failed");
+    }
+    if sys_delete_module("e2e_pin_provider").is_err() {
+        return TestResult::Fail("provider delete failed after consumer went away");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_resolve_time_pin_blocks_provider_unload);
+
+fn e2e_failed_consumer_load_drops_provider_pin() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    let provider_elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_pin_provider", abi, None),
+        init_addr: smoke_init_pin_probe as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
+    });
+    let provider = match sys_init_module(&provider_elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("provider load failed"),
+    };
+
+    // Consumer: first relocation resolves the provider's export (pin
+    // taken), second names a symbol with no versions entry, so the
+    // load aborts after relocation has already pinned.
+    let consumer_elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_pin_consumer_bad", abi, None),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        text: alloc::vec![0u8; 8],
+        undefs: alloc::vec![PIN_PROBE_NAME, "e2e_no_such_symbol"],
+        // symtab: 1 = init, 2 = exit, 3 = probe, 4 = missing symbol.
+        relas: alloc::vec![(0, 3, ABS64_RELOC, 0), (0, 4, ABS64_RELOC, 0)],
+        versions: alloc::vec![(PIN_PROBE_NAME, PIN_PROBE_CRC)],
+        ..Default::default()
+    });
+    match sys_init_module(&consumer_elf) {
+        Err(ModuleSyscallError::Load(crate::loader::LoadError::Relocator(
+            crate::relocator::RelocatorError::MissingVersion(symbol),
+        ))) if symbol == "e2e_no_such_symbol" => {}
+        Err(_) => return TestResult::Fail("bad consumer load failed with the wrong error"),
+        Ok(_) => return TestResult::Fail("bad consumer load succeeded"),
+    }
+    if crate::registry::contains("e2e_pin_consumer_bad") {
+        return TestResult::Fail("bad consumer was registered");
+    }
+
+    // No leaked pin: the provider's refcount is back to zero and it
+    // unloads cleanly.
+    if provider.refcount.snapshot() != 0 {
+        return TestResult::Fail("failed consumer load leaked a provider pin");
+    }
+    if sys_delete_module("e2e_pin_provider").is_err() {
+        return TestResult::Fail("provider delete failed after failed consumer load");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_failed_consumer_load_drops_provider_pin);
+
 // ── Smoke 4: unload → /proc/modules + /sys/module + KSYMTAB cleanup ──
 //
 // Verifies the full unload sequence including the KSYMTAB sweep

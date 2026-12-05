@@ -221,6 +221,48 @@ fn module_pci_probe_call_gate(
     call_in_module_context(owner, || probe(dev_token, reserved))
 }
 
+/// Pin a provider module for a consumer that resolved one of its symbols:
+/// Linux `strong_try_module_get` (`kernel/module/main.c:184`) — the
+/// reference is taken only while the provider is Live, under the same
+/// state lock `invoke_exit` uses for the Live → Going transition, so a
+/// provider that has started unloading can never gain a new pin. The
+/// relocator calls this at resolve time, the moment the address is
+/// first used; the pin then becomes the consumer's dependency
+/// reference for as long as it stays loaded, and is dropped by
+/// `drop_dependency_refs` on unload or init failure. Returns false
+/// when the provider is absent or no longer Live.
+pub fn pin_module(id: crate::symbols::ModuleId) -> bool {
+    let Some(module) = registry::lookup_by_id(id) else {
+        return false;
+    };
+    let state = module.state.lock();
+    if *state != lifecycle::ModuleState::Live {
+        return false;
+    }
+    module.refcount.get();
+    true
+}
+
+/// Drop one reference [`pin_module`] took. A no-op when the provider
+/// has already left the registry, which cannot happen while a pin is
+/// held (leaving the registry requires a zero refcount) but keeps the
+/// helper total if it ever does.
+pub fn unpin_module(id: crate::symbols::ModuleId) {
+    if let Some(module) = registry::lookup_by_id(id) {
+        module.refcount.put();
+    }
+}
+
+/// Drop every provider pin in `deps`, emptying it so a second error
+/// path cannot drop the same pin twice (`RefCount::put` panics on
+/// underflow). The loader calls this when a load fails after
+/// relocation has already pinned providers.
+pub(crate) fn drop_provider_pins(deps: &mut alloc::vec::Vec<crate::symbols::ModuleId>) {
+    for id in deps.drain(..) {
+        unpin_module(id);
+    }
+}
+
 fn module_callback_call_gate(owner: u64, callback: narf_bus::ModuleCallbackFn, cookie: u64) -> i32 {
     call_in_module_context(owner, || callback(cookie))
 }

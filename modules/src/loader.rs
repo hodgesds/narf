@@ -161,8 +161,9 @@ pub struct Module {
     pub params: Vec<ParamSlot>,
     /// Modules this one resolved symbols from, deduplicated.
     ///
-    /// `sys_init_module` takes a reference on each after a successful load,
-    /// and `sys_delete_module` drops them, so a provider reports EBUSY while
+    /// The relocator takes a reference on each at resolve time
+    /// (`pin_module`, Linux `strong_try_module_get`), and
+    /// `sys_delete_module` drops them, so a provider reports EBUSY while
     /// any consumer is loaded. This is `try_module_get` done at link time
     /// rather than per call: NARF already resolves cap requirements when the
     /// pointer is wired in (DESIGN.md §1), and lifetime is the same kind of
@@ -671,11 +672,19 @@ fn build_image(
         deps: Vec::new(),
         versions: &versions,
     };
-    let _ = apply_all_relas(bytes, hdr, &symbols, &mut placements, &mut ctx)?;
+    if let Err(e) = apply_all_relas(bytes, hdr, &symbols, &mut placements, &mut ctx) {
+        // Relocation pinned providers as it resolved them; a failed
+        // load must drop those pins or the provider could never unload.
+        crate::drop_provider_pins(&mut ctx.deps);
+        return Err(e);
+    }
 
     // Resolved before sealing so that every step which can fail is on the
     // writable side of the seal.
-    let (init_addr, exit_addr) = find_lifecycle_symbols(&symbols, &placements)?;
+    let (init_addr, exit_addr) = find_lifecycle_symbols(&symbols, &placements).map_err(|e| {
+        crate::drop_provider_pins(&mut ctx.deps);
+        e
+    })?;
 
     let params = match find_section_by_name(bytes, hdr, SECT_NARF_KPARAMS) {
         Some(s) => params::parse_section(section_data(bytes, &s)),
@@ -685,9 +694,14 @@ fn build_image(
     // Seal. `protect` closes each region's writable linear-map alias before
     // publishing the new permissions, so a failure here leaves nothing
     // executable. Data + bss keep the `Rw` they were allocated with.
-    module_text::protect(mem, 0, layout.text_pages, Prot::Rx).map_err(LoadError::Image)?;
-    module_text::protect(mem, layout.text_pages, layout.rodata_pages, Prot::Ro)
-        .map_err(LoadError::Image)?;
+    module_text::protect(mem, 0, layout.text_pages, Prot::Rx).map_err(|e| {
+        crate::drop_provider_pins(&mut ctx.deps);
+        LoadError::Image(e)
+    })?;
+    module_text::protect(mem, layout.text_pages, layout.rodata_pages, Prot::Ro).map_err(|e| {
+        crate::drop_provider_pins(&mut ctx.deps);
+        LoadError::Image(e)
+    })?;
 
     Ok(BuiltImage {
         placements,

@@ -56,6 +56,10 @@ pub fn sys_init_module_with_params(
     // insert lets two concurrent loads of the same name both observe
     // "absent" and both register.
     if !registry::insert_unique(module.clone()) {
+        // The relocator already pinned every provider this image
+        // resolved a symbol from; drop those pins before the image
+        // goes away, or the provider could never unload.
+        drop_dependency_refs(&module);
         // SAFETY: the module never entered the registry and its init never
         // ran, so nothing can be referencing its image.
         unsafe { loader::release_image(&module) };
@@ -64,11 +68,12 @@ pub fn sys_init_module_with_params(
         )));
     }
 
-    // Take a reference on every module this one linked against, so a
-    // provider cannot be unloaded while this module holds relocated pointers
-    // into its text. Done before `invoke_init` because init is the first
-    // moment the module can call through one of those pointers.
-    take_dependency_refs(&module);
+    // The relocator took a reference on every provider this image
+    // resolved a symbol from, at resolve time (`pin_module`, Linux
+    // `strong_try_module_get`) — before `invoke_init`, because init
+    // is the first moment the module can call through one of those
+    // pointers. Nothing left to take here; the pins are dropped by
+    // `drop_dependency_refs` on init failure or unload.
 
     // Parameter values the module's init must already see: the kernel
     // command line's `<module>.<param>=value`, then this load's own
@@ -156,16 +161,8 @@ pub(crate) fn apply_param_overrides<'a>(
     }
 }
 
-/// Take a reference on each module `module` resolved a symbol from.
-fn take_dependency_refs(module: &Module) {
-    for dep in &module.deps {
-        if let Some(provider) = registry::lookup_by_id(*dep) {
-            provider.refcount.get();
-        }
-    }
-}
-
-/// Release the references [`take_dependency_refs`] took.
+/// Release the references the relocator took at resolve time
+/// (`pin_module`).
 ///
 /// A provider that has already been removed from the registry is skipped —
 /// it cannot happen while this module is loaded, precisely because the
@@ -261,7 +258,9 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     // a zero count under that lock. So once it succeeds no gate call is in
     // flight and none can start. (Linux's `try_stop_module` makes the same
     // refcount-zero-then-GOING transition.) A module calling another
-    // module's exports pins its provider through `take_dependency_refs`.
+    // module's exports pins its provider through the resolve-time pin
+    // (`pin_module`, taken by the relocator the moment the symbol was
+    // resolved).
     //
     // SAFETY: `invoke_exit` returned, the refcount was zero, the exports are
     // swept, and the registry no longer names this module.
@@ -337,6 +336,12 @@ impl ModuleSyscallError {
             ModuleSyscallError::Load(LoadError::DomainOverride(_)) => -22,
             ModuleSyscallError::Load(LoadError::NoSymbols) => -22,
             ModuleSyscallError::Load(LoadError::BadSection(_)) => -22,
+            // -EBUSY: the provider of an imported symbol started
+            // unloading mid-load; retry once it is gone. Same class as
+            // a busy delete_module.
+            ModuleSyscallError::Load(LoadError::Relocator(
+                crate::relocator::RelocatorError::ProviderGoing(_),
+            )) => -16,
             ModuleSyscallError::Load(LoadError::Relocator(_)) => -8,
             // -ENOEXEC: a recognised NARF module that cannot be
             // version-checked (missing or malformed `.narf_versions`)
