@@ -44,6 +44,12 @@ pub struct LaptopStateSnapshot {
     pub battery_info: Option<BatteryInfo>,
     /// Battery state (dynamic, from _BST).
     pub battery_state: Option<BatteryState>,
+    /// Batteries beyond the primary one in `battery_info` /
+    /// `battery_state` (a second SBS slot, for example), in slot
+    /// order. Empty on single-battery machines. Linux exposes one
+    /// `power_supply` per battery; the service folds the extras into
+    /// the critical-low check so a second battery cannot be missed.
+    pub extra_batteries: alloc::vec::Vec<(BatteryInfo, BatteryState)>,
 }
 
 impl LaptopStateSnapshot {
@@ -51,7 +57,8 @@ impl LaptopStateSnapshot {
     /// the power service to fire the critical-low warning.
     pub fn is_running_low_on_battery(&self) -> bool {
         let on_battery = matches!(self.ac_adapter, Some(AcAdapterState::Offline) | None);
-        let critical = self.battery_state.as_ref().is_some_and(|s| s.is_critical());
+        let critical = self.battery_state.as_ref().is_some_and(|s| s.is_critical())
+            || self.extra_batteries.iter().any(|(_, s)| s.is_critical());
         on_battery && critical
     }
 

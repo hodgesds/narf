@@ -172,9 +172,19 @@ fn diff_battery(old: &Option<LaptopStateSnapshot>, new: &LaptopStateSnapshot) ->
     let Some(old) = old else {
         return (false, false);
     };
+    let extra_infos_differ = old
+        .extra_batteries
+        .iter()
+        .map(|(info, _)| info)
+        .ne(new.extra_batteries.iter().map(|(info, _)| info));
+    let extra_states_differ = old
+        .extra_batteries
+        .iter()
+        .map(|(_, state)| state)
+        .ne(new.extra_batteries.iter().map(|(_, state)| state));
     (
-        old.battery_info != new.battery_info,
-        old.battery_state != new.battery_state,
+        old.battery_info != new.battery_info || extra_infos_differ,
+        old.battery_state != new.battery_state || extra_states_differ,
     )
 }
 

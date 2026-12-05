@@ -4630,6 +4630,51 @@ kernel_test_in!(
     smoke_power_service_transient_battery_failure_keeps_latch
 );
 
+fn smoke_power_service_reads_extra_batteries() -> TestResult {
+    use crate::bootstrap_power_authority;
+    use crate::service::{self, StateProviders};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_acpi::ac_adapter::AcAdapterState;
+
+    // A healthy primary battery plus a critical second one must be
+    // visible in the snapshot and fire the critical warning (#2760).
+    service::__reset_for_test();
+    let cap = bootstrap_power_authority();
+    let providers = StateProviders {
+        ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
+        battery: Some(Arc::new(|| Some(service_test_battery(false)))),
+        extra_batteries: Some(Arc::new(|| alloc::vec![service_test_battery(true)])),
+        ..Default::default()
+    };
+    if service::register_state_providers(&cap, providers).is_err() {
+        return TestResult::Fail("register_state_providers rejected the bootstrap cap");
+    }
+    let warnings = Arc::new(AtomicU64::new(0));
+    let w = warnings.clone();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        w.fetch_add(1, Ordering::AcqRel);
+    });
+    if service::install_warning_hook(&cap, hook).is_err() {
+        return TestResult::Fail("install_warning_hook rejected the bootstrap cap");
+    }
+    let snap = service::snapshot();
+    if snap.extra_batteries.len() != 1 {
+        return TestResult::Fail("snapshot did not carry the extra battery");
+    }
+    if snap.battery_state.is_none_or(|s| s.is_critical()) {
+        return TestResult::Fail("primary battery must be the healthy one");
+    }
+    if !snap.is_running_low_on_battery() {
+        return TestResult::Fail("a critical second battery must count as running low");
+    }
+    if warnings.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("critical second battery did not fire the warning hook");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/service", smoke_power_service_reads_extra_batteries);
+
 fn smoke_power_monitor_poll_feeds_lid_close_to_policy() -> TestResult {
     use crate::bootstrap_power_authority;
     use crate::monitor;
