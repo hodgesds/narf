@@ -231,7 +231,7 @@ them.
   `pci::load_firmware` retries within `FW_WAIT_MS` until trusted loader
   authority and the MHI AMSS image (`firmware-2.bin`'s AMSS IE or
   `amss.bin`) are present before MHI power-up begins — all
-  `ath11k_mhi_register` needs; `m3.bin` and the (signed) board data are
+  `ath11k_mhi_register` needs; `m3.bin` and the board data are
   requested by the QMI handshake when Linux requests them (FW_MEM_READY,
   BDF download).
 - `pci::NativeIo` retains the exact original BusDevice/PCI cap/BAR binding through
@@ -446,16 +446,29 @@ tables.
   to make bounded owned payload copies before parsing or download. `FwBlob` owns
   its copied bytes and original source cap; `AsRef` returns that owned storage
   only while the source epoch remains current, never a registry slice around an
-  invocation. Board/calibration/regulatory roles (`board.bin`, `board-2.bin`,
-  `regdb.bin`, `caldata.bin`, `cal-*.bin`) always require a verified signer even
-  in unsigned-executable developer builds. Executable/container/M3 policy remains
-  the existing firmware registry/build policy; board identity/search order is
-  unchanged. Actual real-registry tests cover those strict roles, epoch denial
-  and owned bytes; native tests share one real cap across actual MHI/CE/DP MMIO
+  invocation. Every firmware role, including board/calibration/device-regdb
+  data, uses central registry admission, matching Linux ath11k's
+  `ath11k_core_firmware_request`/`firmware_request_nowarn` approach. The driver
+  adds no role-specific signer requirement after registry admission. Without
+  `firmware-allow-unsigned`, the registry rejects unsigned NRFW sentinels and
+  raw vendor files; with that explicit developer build flag, already-admitted
+  unsigned assets can be copied by the driver. Invalid or unknown signatures
+  remain rejected by the registry in either profile. This does not change
+  board identity/search order, cap invocation or source-epoch checks.
+  Real-registry fixtures cover production rejection/developer admission,
+  epoch denial and owned bytes; native tests share one real cap across MHI/CE/DP MMIO
   adapters and refuse revoked accesses before invalid ECAM/BAR sizing.
   BDF selection captures one current owned slice, checks offset addition and
   range before download, and rejects a revoked/empty snapshot with BDF_FETCH.
   Caldata and M3 similarly reject empty current snapshots before target DMA/QMI.
+  API-2 load failures are logged with the path and admission errno before
+  the unchanged Linux search proceeds, so a later absent `board.bin` does not
+  conceal an earlier loading failure. Qualcomm device `regdb.bin` and REGDB
+  IEs are firmware inputs, distinct from the host's Linux `regulatory.db`.
+  The latter remains authenticated at build time against upstream public
+  certificates by `firmware/build.rs`; wireless policy consumes that immutable
+  kernel asset. Central admission, trusted roots, and that verification path
+  are unchanged, and no local signing key is needed for developer images.
   A real-cap fixture revokes between board offset parsing and transfer snapshot,
   proving bounded failure without a slice panic, target allocation or traffic.
 - `fw` — `firmware-N.bin` (Linux `fw.{c,h}`): `parse_api_n`

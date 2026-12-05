@@ -767,7 +767,8 @@ const FW_WAIT_MS: u64 = 60_000;
 const FW_RETRY_MS: u64 = 500;
 
 /// One `firmware_request_nowarn(ath11k/<fw_dir>/<file>)` (`Err` =
-/// positive errno). `signed` is the board-data rule: a verified signer.
+/// positive errno). Registry admission enforces the build's signature policy;
+/// `signed` optionally requires a verified signer for a stricter caller.
 fn request_file(
     loader: &crate::ath11k::platform::firmware::Loader,
     fw_dir: &str,
@@ -823,7 +824,7 @@ fn try_load_firmware_bundle(
     // Nothing else is needed before MHI starts: `m3.bin` is requested at
     // FW_MEM_READY (`ath11k_qmi_m3_load`, qmi.c:2512-2544) and the board
     // data at BDF download (`ath11k_core_fetch_bdf`, core.c:1829), where the
-    // WLFW handshake loads them (and enforces the board signer rule).
+    // WLFW handshake loads them under the same registry admission policy.
     Ok((img, api, from_api2))
 }
 

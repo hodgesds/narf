@@ -163,9 +163,10 @@ impl WlfwError {
     }
 }
 
-/// `-ENOENT`, `-ENOMEM`, `-ETIMEDOUT`, `-EINVAL`, `-EOPNOTSUPP`.
+/// `-ENOENT`, `-ENOMEM`, `-EACCES`, `-ETIMEDOUT`, `-EINVAL`, `-EOPNOTSUPP`.
 pub const ENOENT: i32 = 2;
 pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
 pub const EINVAL: i32 = 22;
 pub const ETIMEDOUT: i32 = 110;
 pub const EOPNOTSUPP: i32 = 95;
@@ -936,6 +937,11 @@ impl<P: QrtrPipe, F: FirmwareLoader, A: DmaAllocator> Wlfw<P, F, A> {
                     let blob = match self.fw.request(&path) {
                         Ok(b) => b,
                         Err(e) => {
+                            // A later absent board.bin is Linux's final errno;
+                            // preserve the earlier admission failure in the log.
+                            if e != ENOENT {
+                                self.log(format_args!("firmware {}: load refused (-{})", path, e));
+                            }
                             ret = e;
                             continue;
                         }
@@ -1520,15 +1526,6 @@ impl NarfFirmware {
     }
 }
 
-/// Board, regulatory and calibration data must carry a verified signer.
-fn requires_signer(path: &str) -> Result<bool, i32> {
-    let file = path.rsplit('/').next().ok_or(EINVAL)?;
-    Ok(matches!(
-        file,
-        "board.bin" | "board-2.bin" | "regdb.bin" | "caldata.bin"
-    ) || file.starts_with("cal-") && file.ends_with(".bin"))
-}
-
 /// A firmware file read whole into the module (module build).
 #[cfg(feature = "module")]
 #[derive(Debug)]
@@ -1542,7 +1539,7 @@ impl AsRef<[u8]> for FwBlob {
 }
 
 /// `firmware_request_nowarn` through `narf_firmware_*` (module build),
-/// under the same signer rule as the built-in loader.
+/// under the same registry admission policy as the built-in loader.
 #[cfg(feature = "module")]
 #[derive(Debug)]
 pub struct NarfFirmware {
@@ -1564,11 +1561,12 @@ impl FirmwareLoader for NarfFirmware {
     fn request(&mut self, path: &str) -> Result<FwBlob, i32> {
         use crate::ath11k::platform::firmware::FwError;
         self.loader
-            .load(path, 16 * 1024 * 1024, requires_signer(path)?)
+            .load(path, 16 * 1024 * 1024, false)
             .map(FwBlob)
             .map_err(|error| match error {
                 FwError::NotFound => ENOENT,
                 FwError::NoMemory => ENOMEM,
+                FwError::NoAuthority => EACCES,
                 _ => EINVAL,
             })
     }
@@ -1578,12 +1576,14 @@ impl FirmwareLoader for NarfFirmware {
 impl FirmwareLoader for NarfFirmware {
     type Blob = FwBlob;
     fn request(&mut self, path: &str) -> Result<FwBlob, i32> {
-        let board = requires_signer(path)?;
-        crate::firmware_asset::load(&self.auth, path, 16 * 1024 * 1024, board)
+        // Linux ath11k delegates asset admission to request_firmware. The
+        // registry enforces the build's signature policy before publication.
+        crate::firmware_asset::load(&self.auth, path, 16 * 1024 * 1024, false)
             .map(FwBlob)
             .map_err(|error| match error {
                 narf_firmware::FirmwareError::NotFound => ENOENT,
                 narf_firmware::FirmwareError::OutOfMemory => ENOMEM,
+                narf_firmware::FirmwareError::UnsignedRejected => EACCES,
                 _ => EINVAL,
             })
     }
@@ -1594,8 +1594,7 @@ mod asset_authority_tests {
     use super::*;
     use crate::firmware_asset::tests::install;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    fn smoke_ath11k_board_calibration_regdb_require_signer_and_owned_blob_honors_epoch(
-    ) -> TestResult {
+    fn smoke_ath11k_registry_admission_and_owned_blob_honors_epoch() -> TestResult {
         let (write, read) = narf_firmware::bootstrap_authority();
         let mut files = NarfFirmware { auth: read };
         for name in [
@@ -1607,10 +1606,20 @@ mod asset_authority_tests {
         ] {
             match install(&write, name, b"inert-board-policy", false) {
                 Ok(()) => {
-                    if files.request(name).is_ok() {
-                        return TestResult::Fail(
-                            "developer unsigned Qualcomm board/cal/regdb was admitted",
-                        );
+                    let blob = match files.request(name) {
+                        Ok(blob) => blob,
+                        Err(_) => {
+                            return TestResult::Fail(
+                                "ath11k refused board/cal/regdb admitted by registry policy",
+                            );
+                        }
+                    };
+                    if blob.as_ref() != b"inert-board-policy" {
+                        return TestResult::Fail("registry-admitted unsigned board bytes changed");
+                    }
+                    blob.0.cap.revoke();
+                    if !blob.as_ref().is_empty() {
+                        return TestResult::Fail("revoked unsigned board cap exposed active bytes");
                     }
                 }
                 Err(narf_firmware::FirmwareError::UnsignedRejected) => {}
@@ -1646,7 +1655,7 @@ mod asset_authority_tests {
     }
     kernel_test_in!(
         "drivers/wireless/ath11k/wlfw",
-        smoke_ath11k_board_calibration_regdb_require_signer_and_owned_blob_honors_epoch
+        smoke_ath11k_registry_admission_and_owned_blob_honors_epoch
     );
     // Revoke an actual installed blob cap precisely between board-offset
     // parsing and the operation's second snapshot. No borrowed registry view
