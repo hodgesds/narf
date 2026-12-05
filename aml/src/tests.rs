@@ -3804,7 +3804,14 @@ fn smoke_aml_sec1291_varpackage_count_capped() -> TestResult {
     }
 
     // In-budget lying count: the declared count is retained and
-    // the missing elements are Uninitialized, as in ACPICA.
+    // the missing elements are Uninitialized at the Object level,
+    // as in ACPICA (eval.rs resizes with Object::Uninitialized).
+    // The public boundary fails closed instead of coercing them
+    // to zero: Object::snapshot() returns UninitializedElement
+    // for a package holding uninitialized slots, so a method
+    // returning the padded package errors here. That error pins
+    // the padding: no padding would return Ok([1, 1]), and zero
+    // padding would return Ok([1, 1, 0, 0]).
     let padded_body: &[u8] = &[
         0xA4, // ReturnOp
         0x13, // VarPackageOp
@@ -3817,21 +3824,11 @@ fn smoke_aml_sec1291_varpackage_count_capped() -> TestResult {
         return TestResult::Fail("padded varpackage method parse failed");
     }
     match crate::eval::evaluate_method("\\VP3", &[]) {
-        Ok(crate::Value::Package(items)) => {
-            if items.len() != 4 {
-                return TestResult::Fail("padded varpackage held wrong element count");
-            }
-            if items[0].as_integer() != 1 || items[1].as_integer() != 1 {
-                return TestResult::Fail("padded varpackage elements wrong");
-            }
-            if !matches!(items[2], crate::Value::Uninitialized)
-                || !matches!(items[3], crate::Value::Uninitialized)
-            {
-                return TestResult::Fail("padded varpackage padding wrong");
-            }
+        Err(crate::AmlError::UninitializedElement) => {}
+        Ok(_) => {
+            return TestResult::Fail("padded varpackage must fail closed (UninitializedElement)");
         }
-        Ok(_) => return TestResult::Fail("padded varpackage decoded wrong"),
-        Err(_) => return TestResult::Fail("padded varpackage evaluation failed"),
+        Err(_) => return TestResult::Fail("padded varpackage failed with the wrong error"),
     }
 
     // Honest twin: NumElements = BytePrefix 2.
