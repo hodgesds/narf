@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Linux behavioral reference: sound/hda/core/device.c::snd_hdac_device_init
+//! and setup_fg_nodes at b90c984d615e8ce2af96f5b1411a962d83fed2ad
+//! (Linux codec core, GPL-2.0-only). Subsystem identity follows its root
+//! parameter then function-group verb fallback before codec quirk selection.
 use super::*;
 use crate::{
     hda_codec::Codec,
@@ -469,30 +473,13 @@ impl IntelHda {
             if vendor == 0 || vendor == u32::MAX {
                 continue;
             }
-            // #776 / #1496: read the codec subsystem ID (HDA
-            // §7.3.3.2, verb 0xF01 on the root node — the same word
-            // Linux matches its Realtek quirk tables on) and apply
-            // the verified per-chip init coef sequence and any
-            // verified pin quirk for that subsystem ID before the
-            // widget graph is built, so the graph is enumerated on
-            // the fixed-up codec. A failed or zero read fails open:
-            // unknown subsystem, generic behavior — the codec still
-            // enumerates. Only the re-derived `VERIFIED_QUIRK_TABLE`
-            // is consulted: none of the rescued `hda::quirks`
-            // entries verified as a codec subsystem ID (see
-            // `quirks.rs`).
-            // SAFETY: Read-only subsystem-ID parameter read on the root node of
-            // codec `cad` (present per the STATESTS mask above); this controller
-            // exclusively owns the command transport and the lease serializes it.
-            let subsystem_id = unsafe {
-                dev.send_verb(make_verb(
-                    cad,
-                    0,
-                    VERB_GET_PARAMETER | crate::hda_codec::param::SUBSYSTEM_ID,
-                ))
-            }
-            .ok()
-            .filter(|&v| v != 0);
+            // Linux reads AC_PAR_SUBSYSTEM_ID at the root, then falls back
+            // to AC_VERB_GET_SUBSYSTEM_ID on the AFG/MFG before quirk matching.
+            let subsystem_id = crate::hda_codec::read_subsystem_id(cad, |command| {
+                // SAFETY: This controller owns the live command rings and
+                // send_verb serializes every read through its command lease.
+                unsafe { dev.send_verb(command) }.ok()
+            });
             // #1496: verified codec fixups. The parse-time coef
             // updates (#776 remainders, Linux `patch_alc269`
             // dispatch) run first, once, before the widget graph

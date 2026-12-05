@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 
 //! BIOS pin defaults and connection-list routing. Linux references:
-//! sound/hda/codecs/generic.c (paths, amp inheritance, EAPD, automute).
+//! sound/hda/codecs/generic.c::{look_for_dac,try_assign_dacs,fill_and_eval_dacs}
+//! at b90c984d615e8ce2af96f5b1411a962d83fed2ad; generic parser Copyright
+//! (c) 2004 Takashi Iwai <tiwai@suse.de>, GPL-2.0-or-later. NARF routes
+//! through owned widget graphs and its own command transport.
 use super::*;
 use crate::hda_codec::{self, AudioPath, WidgetType};
 use alloc::vec::Vec;
@@ -44,25 +47,11 @@ impl IntelHda {
                 continue;
             }
             if self.stream_counts().1 != 0 {
-                for pin in &graph.widgets {
-                    if pin.ty() != WidgetType::PinComplex
-                        || pin.caps.digital()
-                        || pin.pin_caps.unwrap_or(0) & 0x10 == 0
-                    {
-                        continue;
-                    }
-                    let mut candidate = graph.clone();
-                    for widget in &mut candidate.widgets {
-                        if widget.nid != pin.nid && widget.ty() == WidgetType::PinComplex {
-                            widget.pin_config = None;
-                        }
-                    }
-                    if let Some(path) = hda_codec::find_output_path(&candidate) {
-                        self.outputs.push(Path {
-                            codec: index,
-                            nodes: path,
-                        });
-                    }
+                for nodes in hda_codec::find_analog_output_paths(graph) {
+                    self.outputs.push(Path {
+                        codec: index,
+                        nodes,
+                    });
                 }
             }
             if self.stream_counts().0 != 0 {

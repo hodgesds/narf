@@ -89,6 +89,15 @@ HDA registers one sound card per usable controller with at most one exclusive
 playback lease and one exclusive capture lease. Both directions support
 S16LE/S32LE stereo 48 kHz when codec capabilities allow it. Buffers contain
 2–256 periods, each a multiple of 128 bytes, with total size 4–256 KiB.
+Subsystem identity uses the codec root parameter first, then the audio
+function group's GET_SUBSYSTEM_ID verb when the parameter is zero or invalid
+(modem group only when no audio group exists), as Linux
+`sound/hda/core/device.c::snd_hdac_device_init`. It never substitutes a PCI ID.
+Analog routing honors verified preferred DACs, reserves hardwired paths, and
+selects unused reachable DACs before sharing, following Linux generic parser
+`look_for_dac`/`try_assign_dacs`; pin connection-list order cannot alone force
+speaker and headphone gain controls onto the same converter.
+
 The generic route enables BIOS-described speakers, line output and headphones;
 capture walks from an ADC through selectors/mixers to a microphone/line pin.
 Headphone presence disables speaker pins. Mixer controls expose master volume
