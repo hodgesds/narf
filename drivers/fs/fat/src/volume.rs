@@ -51,10 +51,10 @@ struct VolumeIo {
     /// NOT allocate a new object-table slot — see
     /// `capabilities::Cap::derive` for the contract).
     cap: Cap<DmaBuffer, Write>,
-    /// Logical block size — every transfer is exactly this many
-    /// bytes. Cached so the helpers don't have to re-query the
-    /// device on every op.
+    /// Device logical block size and usable whole-sector space in the DMA
+    /// buffer. Some devices accept only one sector per request.
     lbs: usize,
+    max_write_bytes: usize,
 }
 
 impl VolumeIo {
@@ -326,8 +326,13 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let lbs = device.logical_block_size() as usize;
         let buffer = alloc_coherent(lbs, domain)
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
+        let max_write_bytes = buffer.len() / lbs * lbs;
         let cap = register_with_cap(buffer);
-        let io = VolumeIo { cap, lbs };
+        let io = VolumeIo {
+            cap,
+            lbs,
+            max_write_bytes,
+        };
 
         // BPB — sector 0.
         let mut bpb_bytes = vec![0u8; lbs];
@@ -607,6 +612,38 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         self.chain_generation.load(Ordering::Acquire)
     }
 
+    /// Write a prefix of a cluster's aligned file data. The DMA allocator
+    /// rounds even a 512-byte buffer up to a page. Use that space without
+    /// increasing the mount's memory requirement.
+    pub(crate) async fn write_file_sectors(&self, lba: u64, src: &[u8]) -> Result<usize, FsError> {
+        let mut io = self.io.lock().await;
+        let lbs = io.lbs;
+        let bytes = src.len().min(io.max_write_bytes);
+        if lbs != self.bpb.bytes_per_sec as usize || bytes < lbs || !src.len().is_multiple_of(lbs) {
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        }
+        let end = lba.checked_add((bytes / lbs) as u64);
+        if lba < u64::from(self.first_data_sector())
+            || end.is_none_or(|end| end > u64::from(self.bpb.total_sectors()))
+        {
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        }
+        match self
+            .submit_write_locked(&io, lba, &src[..bytes], None)
+            .await
+        {
+            Err(FsError::Io(narf_block::BlockError::InvalidRange)) if bytes > lbs => {
+                // BlockDevice::submit may reject a transfer larger than its
+                // queue limit. Retain the single-sector path after it succeeds.
+                self.submit_write_locked(&io, lba, &src[..lbs], None)
+                    .await?;
+                io.max_write_bytes = lbs;
+                Ok(lbs)
+            }
+            result => result.map(|()| bytes),
+        }
+    }
+
     async fn submit_sector_write(
         &self,
         lba: u64,
@@ -614,10 +651,20 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         preserves_generation: Option<u64>,
     ) -> Result<(), FsError> {
         let io = self.io.lock().await;
-        let lbs = io.lbs;
-        if src.len() != lbs {
+        if src.len() != io.lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
+        self.submit_write_locked(&io, lba, src, preserves_generation)
+            .await
+    }
+
+    async fn submit_write_locked(
+        &self,
+        io: &VolumeIo,
+        lba: u64,
+        src: &[u8],
+        preserves_generation: Option<u64>,
+    ) -> Result<(), FsError> {
         // Stage data into the volume's registered buffer.
         let buf = io
             .buffer()
@@ -626,13 +673,14 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         // guarantees the buffer is alive; the mutex serialises
         // ops, so no concurrent user.
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), lbs) };
+        // Both callers bound src to whole sectors fitting this DMA buffer.
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), src.len()) };
         dst.copy_from_slice(src);
         let cap = io.cap;
         let req = BlockRequest {
             op: BlockOp::Write { fua: true },
             lba,
-            blocks: 1,
+            blocks: (src.len() / io.lbs) as u32,
             buffer: cap
                 .derive::<Read>()
                 .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,

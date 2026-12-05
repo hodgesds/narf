@@ -1661,6 +1661,8 @@ kernel_test_in!(
 struct DeferredDmaDevice {
     storage: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
     fat_sector_reads: core::sync::atomic::AtomicUsize,
+    writes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, bool)>>,
+    write_limit: narf_lib::sync::IrqSafeSpinLock<Option<(u32, narf_block::BlockError)>>,
     flushes: core::sync::atomic::AtomicUsize,
     fail_flush: core::sync::atomic::AtomicBool,
     logical_block_size: u32,
@@ -1677,6 +1679,8 @@ impl DeferredDmaDevice {
         alloc::sync::Arc::new(Self {
             storage: narf_lib::sync::IrqSafeSpinLock::new(image),
             fat_sector_reads: core::sync::atomic::AtomicUsize::new(0),
+            writes: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            write_limit: narf_lib::sync::IrqSafeSpinLock::new(None),
             flushes: core::sync::atomic::AtomicUsize::new(0),
             fail_flush: core::sync::atomic::AtomicBool::new(false),
             logical_block_size: lbs,
@@ -1730,7 +1734,13 @@ impl DeferredDmaDevice {
                 dst.copy_from_slice(src);
                 Ok(())
             }
-            BlockOp::Write { .. } => {
+            BlockOp::Write { fua } => {
+                self.writes.lock().push((req.lba, req.blocks, fua));
+                if let Some((limit, error)) = *self.write_limit.lock() {
+                    if req.blocks > limit {
+                        return Err(error);
+                    }
+                }
                 // SAFETY: same identity-map argument as the read arm.
                 // SAFETY: Valid MMIO bounds or trusted driver environment
                 let src = unsafe { core::slice::from_raw_parts(buffer.as_ptr(), span) };
@@ -1969,6 +1979,69 @@ fn fragmented_overwrite_reads(clusters: usize) -> Result<usize, &'static str> {
     }
     Ok(reads)
 }
+
+fn smoke_fat_batched_file_write() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::FsError;
+
+    // Two four-sector clusters (2 -> 4), with an untouched cluster between.
+    let mut image = build_fat12_image(128, b"x");
+    image[13] = 4;
+    fat12_root_slot(&mut image, 0)[28..32].copy_from_slice(&4096u32.to_le_bytes());
+    for fat_lba in [1, 2] {
+        let fat = &mut image[fat_lba * 512..(fat_lba + 1) * 512];
+        fat12_set(fat, 2, 4);
+        fat12_set(fat, 4, 0xFFF);
+    }
+    image[4 * 512..16 * 512].fill(0xA5);
+    let data: alloc::vec::Vec<u8> = (0..4090).map(|i| (i % 251) as u8).collect();
+    let mut expected = image.clone();
+    expected[4 * 512 + 3..8 * 512].copy_from_slice(&data[..2045]);
+    expected[12 * 512..16 * 512 - 3].copy_from_slice(&data[2045..]);
+    for refusal in [
+        None,
+        Some(BlockError::InvalidRange),
+        Some(BlockError::IOError),
+    ] {
+        let Some((device, _, file)) = mount_deferred_file_image(image.clone()) else {
+            return TestResult::Fail("could not mount multi-sector FAT fixture");
+        };
+        *device.write_limit.lock() = refusal.map(|error| (1, error));
+        let result = drive(file.write(3, &data));
+        let writes = device.writes.lock().clone();
+        if refusal == Some(BlockError::IOError) {
+            if !matches!(result, Some(Err(FsError::Io(BlockError::IOError))))
+                || writes.as_slice() != [(4, 1, true), (5, 3, true)]
+            {
+                return TestResult::Fail("grouped write hid or retried a media error");
+            }
+            continue;
+        }
+        if !matches!(result, Some(Ok(4090))) || device.snapshot() != expected {
+            return TestResult::Fail("grouped write damaged data, a partial edge or a gap");
+        }
+        let expected_writes: &[(u64, u32, bool)] = if refusal.is_some() {
+            &[
+                (4, 1, true),
+                (5, 3, true),
+                (5, 1, true),
+                (6, 1, true),
+                (7, 1, true),
+                (12, 1, true),
+                (13, 1, true),
+                (14, 1, true),
+                (15, 1, true),
+            ]
+        } else {
+            &[(4, 1, true), (5, 3, true), (12, 3, true), (15, 1, true)]
+        };
+        if writes.as_slice() != expected_writes {
+            return TestResult::Fail("incorrect FAT write grouping, FUA or fallback");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_batched_file_write);
 
 fn fragmented_read_fat_sectors(clusters: usize) -> Result<usize, &'static str> {
     use core::sync::atomic::Ordering;

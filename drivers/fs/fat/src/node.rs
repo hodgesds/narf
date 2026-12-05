@@ -1156,32 +1156,26 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 let mut sector_offset = (cluster_offset % lbs) as usize;
                 while sector_in_cluster < self.volume.bpb.sec_per_clus as u32 && remaining > 0 {
                     let lba = lba_start + sector_in_cluster as u64;
-                    let n = core::cmp::min(remaining, lbs_us - sector_offset);
-                    // Partial-sector write — read-modify-write so we
-                    // don't clobber the surrounding bytes. The whole
-                    // sequence is serialised by the per-volume RMW
-                    // mutex (#1996): two concurrent partial writes
-                    // to different offsets of one sector would
-                    // otherwise both read the pre-write sector and
-                    // the second write-back would clobber the
-                    // first's patch. The guard is taken only in
-                    // this branch, never on the whole-sector fast
-                    // path, and is released once the write submits.
-                    let _rmw = if n < lbs_us {
-                        Some(self.volume.rmw.lock().await)
+                    let n = if sector_offset == 0 && remaining >= lbs_us {
+                        let cluster_sectors =
+                            u32::from(self.volume.bpb.sec_per_clus) - sector_in_cluster;
+                        let sectors = (remaining / lbs_us).min(cluster_sectors as usize);
+                        let data = &buf[total_written..total_written + sectors * lbs_us];
+                        self.volume.write_file_sectors(lba, data).await?
                     } else {
-                        None
-                    };
-                    if n < lbs_us {
+                        // Serialize partial-sector read/modify/write with the
+                        // other metadata and data patches on this volume.
+                        let _rmw = self.volume.rmw.lock().await;
+                        let n = remaining.min(lbs_us - sector_offset);
                         self.volume.read_sector(lba, &mut sector).await?;
-                    }
-                    sector[sector_offset..sector_offset + n]
-                        .copy_from_slice(&buf[total_written..total_written + n]);
-                    self.volume.write_sector(lba, &sector).await?;
-                    drop(_rmw);
+                        sector[sector_offset..sector_offset + n]
+                            .copy_from_slice(&buf[total_written..total_written + n]);
+                        self.volume.write_sector(lba, &sector).await?;
+                        n
+                    };
                     total_written += n;
                     remaining -= n;
-                    sector_in_cluster += 1;
+                    sector_in_cluster += n.div_ceil(lbs_us) as u32;
                     sector_offset = 0;
                 }
                 if remaining > 0 {
