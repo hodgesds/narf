@@ -41,7 +41,13 @@ fn control_input(input: &[u8], maximum: usize) -> Result<&[u8], Error> {
     Ok(&input[..copied])
 }
 const POOL: usize = 8;
-const BUDGET: usize = 32;
+/// Per-pass completion budget for `service_rings`, in completions shared
+/// across the three D2H rings (at most `BUDGET / 3` per ring). 64 is Linux's
+/// NAPI poll weight (`NAPI_POLL_WEIGHT`, `include/linux/netdevice.h`) and the
+/// tree-wide per-pass standard; Linux errors on any weight above 64, so this
+/// is the ceiling. brcmfmac has no NAPI in Linux; the number is adopted as
+/// the uniform per-pass bound.
+pub(crate) const BUDGET: usize = 64;
 const EVENTS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
