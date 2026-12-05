@@ -1010,7 +1010,7 @@ impl PumpState {
         // node carry no relative-pointer feed for these absolute
         // sensors (Linux parity, issue #2771).
         let btn = btn_left.unwrap_or(self.last_button);
-        self.evdev.dispatch_frame(node, &updates, btn, false);
+        self.evdev.dispatch_frame(node, &updates, btn, false, false);
         self.last_button = btn;
         pushed
     }

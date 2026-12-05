@@ -145,7 +145,7 @@ use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_input::evdev::{bus, DeviceCaps, DeviceNode, InputId, ROUTER};
 use narf_input::rmi4::TouchpadReport;
 
-use crate::hid_rmi::{clickpad_btn_left, USB_VENDOR_ID_SYNAPTICS};
+use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
     apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
@@ -270,17 +270,21 @@ pub fn resolve_attn_gpio() -> Option<AttnGpio> {
 // ── ATTN service (sync, transport-neutral) ─────────────────────────
 
 /// Read the F$30 button bitmap when the F$30 source bit fired
-/// in this ATTN. Returns `Some(BTN_LEFT)` on a successful read
-/// and `None` when the button state is unknown this frame (no
-/// F$30 function, no F$30 source, or the register read failed)
-/// — the pump then holds the previous button state instead of
-/// synthesising a release. Sync mirror of the HID pump's
-/// `read_rmi_buttons`.
+/// in this ATTN and map it through the probe-time per-GPIO key
+/// map (issue #2782). Returns `Some((left, right, middle))` on
+/// a successful read and `None` when the button state is unknown
+/// this frame (no F$30 function, no F$30 source, or the register
+/// read failed) — the pump then holds the previous button state
+/// instead of synthesising a release. Sync mirror of the HID
+/// pump's `read_rmi_buttons`. Lines the key map leaves reserved
+/// (LED lines, non-button GPIOs) contribute nothing here — the
+/// old bit-0-only collapse could flip BTN_LEFT from a line that
+/// is not a button at all.
 fn read_smbus_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
     sources: u8,
-) -> Option<bool> {
+) -> Option<(bool, bool, bool)> {
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
         return None;
@@ -297,7 +301,7 @@ fn read_smbus_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(clickpad_btn_left(bitmap)),
+        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
         Err(_) => None,
     }
 }
@@ -324,7 +328,7 @@ fn read_smbus_rmi_buttons(
 /// Returns the number of `TouchEvent`s pushed to the global
 /// ring. F$12 takes precedence over F$11 (a device never
 /// exposes both as its touch sensor); a buttons-only ATTN
-/// still pumps with an empty contact list so BTN_LEFT updates.
+/// still pumps with an empty contact list so the mapped button state updates.
 pub fn service_attn(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
@@ -381,7 +385,7 @@ pub fn service_attn(
             }
         }
     }
-    let btn_left = read_smbus_rmi_buttons(transport, probe, sources);
+    let buttons = read_smbus_rmi_buttons(transport, probe, sources);
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
@@ -410,7 +414,7 @@ pub fn service_attn(
                         pressure: o.z as i32,
                     })
                     .collect();
-                return Ok(state.pump_contacts(node, &contacts, btn_left, probe.sensor_bounds()));
+                return Ok(state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds()));
             }
             let _ = writeln!(
                 narf_console::Writer,
@@ -454,7 +458,7 @@ pub fn service_attn(
                     return Ok(state.pump_contacts(
                         node,
                         &contacts,
-                        btn_left,
+                        buttons,
                         probe.sensor_bounds(),
                     ));
                 }
@@ -476,7 +480,7 @@ pub fn service_attn(
     // coincident button bit): pump the button state with no
     // contacts rather than dropping the frame.
     if sources & probe.source_mask_for(F30_GPIO_LED) != 0 {
-        return Ok(state.pump_contacts(node, &[], btn_left, probe.sensor_bounds()));
+        return Ok(state.pump_contacts(node, &[], buttons, probe.sensor_bounds()));
     }
     Ok(0)
 }

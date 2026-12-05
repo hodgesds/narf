@@ -37,6 +37,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use narf_input::{
     evdev::{DeviceNode, MtContactUpdate, MtEvdevState},
     push_global, InputEvent, TouchEvent, TouchState,
@@ -293,8 +294,25 @@ impl F30Query {
     pub fn has_led(&self) -> bool {
         (self.query_byte_0 & f30_query::HAS_LED) != 0
     }
+    pub fn has_extended_pattern(&self) -> bool {
+        (self.query_byte_0 & f30_query::EXTENDED_PATTERNS) != 0
+    }
+    pub fn has_mappable_buttons(&self) -> bool {
+        (self.query_byte_0 & f30_query::HAS_MAPPABLE_BUTTONS) != 0
+    }
+    pub fn has_haptic(&self) -> bool {
+        (self.query_byte_0 & f30_query::HAS_HAPTIC) != 0
+    }
+    pub fn has_gpio_driver_control(&self) -> bool {
+        (self.query_byte_0 & f30_query::HAS_GPIO_DRV_CTL) != 0
+    }
     pub fn has_mech_mouse_btns(&self) -> bool {
         (self.query_byte_0 & f30_query::HAS_MECH_MOUSE_BTNS) != 0
+    }
+
+    /// GPIO/LED data-register byte count: one bit per line.
+    pub fn register_count(&self) -> usize {
+        (self.gpio_led_count as usize).div_ceil(8)
     }
 }
 
@@ -302,10 +320,12 @@ impl F30Query {
 /// the active-low polarity inverted to "true = pressed".
 ///
 /// `gpio_count` is the GPIO/LED line count from `F30Query`
-/// (capped at 32). Returns a `u32` bitmap with bit i = button i
-/// pressed. Linux's `rmi_f30_report_button` (`rmi_f30.c:101`)
-/// keys each bit off its `gpioled_key_map[i]` entry; we leave
-/// that map to the consumer driver since it's per-device.
+/// (capped at 32). Returns a `u32` bitmap with bit i = GPIO line
+/// i pressed — *not* a button state: whether line i is a button
+/// at all is decided by the validity filter in
+/// [`f30_build_key_map`], which keys each line off its
+/// `gpioled_key_map[i]` entry the way Linux's `rmi_f30_report_button`
+/// (`rmi_f30.c:101`) does.
 pub fn decode_f30_buttons(data_regs: &[u8], gpio_count: u8) -> Result<u32, Rmi4Error> {
     let count = gpio_count.min(32) as usize;
     let bytes_needed = count.div_ceil(8);
@@ -327,11 +347,165 @@ pub fn decode_f30_buttons(data_regs: &[u8], gpio_count: u8) -> Result<u32, Rmi4E
     Ok(out)
 }
 
-/// Convenience: clickpad-style two-button layout. F$30 bit 0 →
-/// BTN_LEFT, bit 1 → BTN_RIGHT, bit 2 → BTN_MIDDLE. Returns
-/// `(left, right, middle)` booleans.
-pub fn classic_clickpad_buttons(bitmap: u32) -> (bool, bool, bool) {
-    ((bitmap & 1) != 0, (bitmap & 2) != 0, (bitmap & 4) != 0)
+// ── F$30 per-GPIO key map (issue #2782) ─────────────────────────
+//
+// Linux (`drivers/input/rmi4/rmi_f30.c`, v7.4-rc5 `fe6ff8d5`):
+//   * `rmi_f30_initialize` lays the control registers out from
+//     the query bits — ctrl0 (`register_count` bytes) only when
+//     the device has both GPIO and LED, then ctrl1 (1 byte),
+//     ctrl2 (`register_count`, GPIO direction) and ctrl3
+//     (`register_count`, GPIO data) only when it has GPIO, then
+//     the LED / driver-control / mappable-button / haptic /
+//     mech-mouse blocks in that order — and reads the whole block
+//     back in one read (`rmi_f30_read_control_parameters`).
+//   * `rmi_f30_is_valid_button` (`:210`): a line is a button
+//     only when its ctrl2 direction bit is 0 (input mode) AND
+//     its ctrl3 data bit is 1 (actual button). LED lines and
+//     non-button GPIOs fail one of the two and are skipped.
+//   * `rmi_f30_map_gpios` (`:223`): valid lines are mapped in
+//     order to BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, … — but only
+//     the first `TRACKSTICK_RANGE_END` (6) lines are ever
+//     considered, and lines 3..5 go to the F$03 trackstick
+//     device when platform data asks for trackstick buttons.
+//     `INPUT_PROP_BUTTONPAD` is set exactly when platform data
+//     says buttonpad OR exactly one button was mapped.
+//
+// NARF has no F$03 and no platform-data surface yet (#2780), so
+// the map covers the first three valid lines as BTN_LEFT /
+// BTN_RIGHT / BTN_MIDDLE — the buttons the shared pump can emit
+// — and leaves any further valid line unmapped (`KEY_RESERVED`).
+// A 4th+ valid line is what Linux maps to BTN_SIDE / BTN_EXTRA /
+// BTN_FORWARD (or to the F$03 trackstick device when trackstick
+// platform data exists); emitting those needs a generic key path
+// in `MtEvdevState::dispatch_frame` plus the F$03 / platform-data
+// work, and is a follow-up, not a silent mapping. The old
+// bit-0-only collapse (`clickpad_btn_left`) is wrong for every
+// multi-button part and for any part whose bit 0 is not a button
+// at all; it survives only for the USB RMI pump, which has its
+// own probe struct and is out of scope for #2782.
+
+/// `KEY_RESERVED` (`include/uapi/linux/input-event-codes.h`):
+/// the "no key" entry in a GPIO key map. Linux's
+/// `rmi_f30_attention` skips it, so an unmapped line can never
+/// flip a button.
+pub const F30_KEY_RESERVED: u16 = 0;
+
+/// Lines `rmi_f30_map_gpios` ever considers (Linux
+/// `TRACKSTICK_RANGE_END`, `rmi_f30.c:60`).
+pub const F30_MAX_MAPPED_LINES: usize = 6;
+
+/// Per-GPIO key map from the F$30 validity filter. `map[i]` is
+/// the evdev key code for GPIO line `i` (`F30_KEY_RESERVED` when
+/// the line is not a mapped button); `count` is the number of
+/// mapped buttons.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct F30ButtonMap {
+    pub map: [u16; F30_MAX_MAPPED_LINES],
+    pub count: u8,
+}
+
+impl F30ButtonMap {
+    /// Number of mapped buttons (0 when the device has no F$30
+    /// function, no GPIO, or no valid button line).
+    pub fn button_count(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Key code for GPIO line `i` (`F30_KEY_RESERVED` outside
+    /// the mapped lines).
+    pub fn key_for(&self, line: usize) -> u16 {
+        self.map.get(line).copied().unwrap_or(F30_KEY_RESERVED)
+    }
+
+    /// Map a decoded F$30 pressed-bitmap (see
+    /// [`decode_f30_buttons`]) through the key map to the
+    /// (left, right, middle) button states the shared pump
+    /// emits. Lines the map leaves reserved contribute nothing
+    /// — an LED line held low cannot flip BTN_LEFT.
+    pub fn buttons(&self, bitmap: u32) -> (bool, bool, bool) {
+        let mut out = (false, false, false);
+        for (i, key) in self.map.iter().enumerate() {
+            if bitmap & (1 << i) == 0 {
+                continue;
+            }
+            match *key {
+                BTN_LEFT => out.0 = true,
+                BTN_RIGHT => out.1 = true,
+                BTN_MIDDLE => out.2 = true,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Byte offsets of the F$30 ctrl2 (direction) and ctrl3 (data)
+/// blocks relative to the function's control base, from the
+/// query bits — the same layout Linux's `rmi_f30_initialize`
+/// (`rmi_f30.c:288`) walks when it carves `f30->ctrl[]` out of
+/// the control block. Returns `(ctrl2_offset, ctrl3_offset)`.
+/// Callers read `register_count` bytes at each offset; the
+/// offsets are only meaningful when the query says the device
+/// has GPIO (ctrl2/ctrl3 exist only then).
+pub fn f30_control_offsets(query: &F30Query) -> (u16, u16) {
+    let reg_count = query.register_count() as u16;
+    let mut off: u16 = 0;
+    if query.has_gpio() && query.has_led() {
+        off += reg_count; // ctrl0
+    }
+    off += 1; // ctrl1
+    let ctrl2 = off;
+    off += reg_count; // ctrl2
+    let ctrl3 = off;
+    (ctrl2, ctrl3)
+}
+
+/// Build the per-GPIO key map from the F$30 query and the
+/// ctrl2 (direction) / ctrl3 (data) register bytes — the pure
+/// half of Linux's `rmi_f30_map_gpios` (`rmi_f30.c:223`).
+///
+/// A line is a button only when its ctrl2 direction bit is 0
+/// (input mode) AND its ctrl3 data bit is 1 (actual button);
+/// anything else — LED lines, output GPIOs, unconnected lines —
+/// stays `F30_KEY_RESERVED`. Valid lines map in order to
+/// BTN_LEFT, BTN_RIGHT, BTN_MIDDLE; a 4th+ valid line stays
+/// reserved (see the module note above). With no GPIO the map
+/// is empty. Short ctrl slices fail closed: a line whose
+/// direction/data byte is missing is not a button.
+pub fn f30_build_key_map(query: &F30Query, ctrl2: &[u8], ctrl3: &[u8]) -> F30ButtonMap {
+    let mut out = F30ButtonMap::default();
+    if !query.has_gpio() {
+        return out;
+    }
+    const CODES: [u16; 3] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE];
+    let lines = (query.gpio_led_count as usize).min(F30_MAX_MAPPED_LINES);
+    for i in 0..lines {
+        let byte = i / 8;
+        let bit = i % 8;
+        let is_input = ctrl2
+            .get(byte)
+            .map(|b| b & (1 << bit) == 0)
+            .unwrap_or(false);
+        let is_button = ctrl3
+            .get(byte)
+            .map(|b| b & (1 << bit) != 0)
+            .unwrap_or(false);
+        if !is_input || !is_button {
+            continue;
+        }
+        let mapped = out.count as usize;
+        if mapped >= CODES.len() {
+            // 4th+ valid line: Linux maps it to BTN_SIDE /
+            // BTN_EXTRA / BTN_FORWARD (or to F$03 with
+            // trackstick platform data) — no NARF emission path
+            // yet, so it stays reserved rather than aliasing a
+            // button the pump cannot report.
+            continue;
+        }
+        out.map[i] = CODES[mapped];
+        out.count += 1;
+    }
+    out
 }
 
 // ── F$11 / F$12 sensor-maximum queries ─────────────────────────────
@@ -1098,6 +1272,14 @@ pub struct Rmi4DeviceProbe {
     /// has no F$30 function or the query read failed — the button
     /// reader then defaults to a 1-byte bitmap).
     pub f30_gpio_count: u8,
+    /// Per-GPIO key map from the F$30 validity filter (issue
+    /// #2782): ctrl2 direction + ctrl3 data decide which lines
+    /// are buttons, mapped in order to BTN_LEFT / BTN_RIGHT /
+    /// BTN_MIDDLE. Empty (all reserved) when the device has no
+    /// F$30 function, no GPIO, or the control-register read
+    /// failed — the pump then emits no buttons rather than
+    /// guessing from the raw bitmap.
+    pub f30_buttons: F30ButtonMap,
     /// Decoded F$11 sensor limits (`None` when the device has
     /// no F$11 function or the query/control reads failed —
     /// consumers use the fallback values then).
@@ -1165,6 +1347,13 @@ impl Rmi4DeviceProbe {
         } else {
             (RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F11_MAX)
         }
+    }
+
+    /// Number of mapped F$30 buttons (0 when the device has no
+    /// F$30 function, no GPIO, or no valid button line — see
+    /// [`F30ButtonMap`]).
+    pub fn f30_button_count(&self) -> usize {
+        self.f30_buttons.button_count()
     }
 
     /// Simultaneous-contact slots for the caps: the decoded
@@ -1238,8 +1427,16 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
     // F$30 GPIO/LED line count from its query registers (2 bytes
     // at the query base). Defaults to 8 (one button byte) when
     // the function exists but the query read fails, and 0 when
-    // there is no F$30 function at all.
+    // there is no F$30 function at all. The per-GPIO key map
+    // (issue #2782) is built from the same query plus the ctrl2
+    // (direction) / ctrl3 (data) control registers: only lines
+    // that are inputs AND actual buttons map to BTN_LEFT /
+    // BTN_RIGHT / BTN_MIDDLE. A failed control read falls back
+    // to an empty map — the pump emits no buttons rather than
+    // guessing from the raw bitmap — the same best-effort shape
+    // as the F$11/F$12 sensor fallbacks below.
     let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
+    let mut f30_buttons = F30ButtonMap::default();
     if let Some(f30e) = &f30 {
         let mut qbuf = [0u8; 2];
         if transport
@@ -1248,6 +1445,18 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         {
             if let Ok(q) = F30Query::decode(&qbuf) {
                 f30_gpio_count = q.gpio_led_count;
+                if q.has_gpio() && q.register_count() > 0 {
+                    let (off2, off3) = f30_control_offsets(&q);
+                    let reg_count = q.register_count();
+                    let mut ctrl2 = alloc::vec![0u8; reg_count];
+                    let mut ctrl3 = alloc::vec![0u8; reg_count];
+                    let ctrl_base = f30e.control_base as u16;
+                    if transport.read_block(ctrl_base + off2, &mut ctrl2).is_ok()
+                        && transport.read_block(ctrl_base + off3, &mut ctrl3).is_ok()
+                    {
+                        f30_buttons = f30_build_key_map(&q, &ctrl2, &ctrl3);
+                    }
+                }
             }
         }
     }
@@ -1306,6 +1515,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         f12,
         f30,
         f30_gpio_count,
+        f30_buttons,
         f11_sensor,
         f12_sensor,
         interrupt_map,
@@ -1315,7 +1525,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
 // ── Shared contact pump (HID + SMBus + Elan) ───────────────────────
 //
 // Every vendor transport ends the same way: a positional array of
-// contacts (slot = index) plus a clickpad button state, published
+// contacts (slot = index) plus the mapped F$30 button state, published
 // as `TouchEvent`s on the global ring and a slot-protocol-B frame
 // on the device's evdev node. One implementation keeps the three
 // transports' event streams identical.
@@ -1327,7 +1537,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
 // bytes), and F12 never reports its Data9 relative data at all
 // (`rmi_f12.c::rmi_f12_attention` processes Data1 only;
 // `rmi_f12_config` clears the rel IRQ). The pump therefore emits
-// no `PointerEvent`: absolute contacts plus the evdev BTN_LEFT
+// no `PointerEvent`: absolute contacts plus the evdev button
 // state are the whole stream, as on Linux; pointer motion for
 // these devices is a consumer-side derivation from the absolute
 // contacts (the way libinput does it), not a synthesised feed.
@@ -1368,7 +1578,7 @@ pub struct Rmi4PumpState {
     slots: [bool; RMI4_PUMP_MAX_SLOTS],
     last_pos: [(i32, i32); RMI4_PUMP_MAX_SLOTS],
     evdev: MtEvdevState,
-    last_button: bool,
+    last_buttons: (bool, bool, bool),
 }
 
 impl Rmi4PumpState {
@@ -1377,21 +1587,23 @@ impl Rmi4PumpState {
             slots: [false; RMI4_PUMP_MAX_SLOTS],
             last_pos: [(0, 0); RMI4_PUMP_MAX_SLOTS],
             evdev: MtEvdevState::new(RMI4_PUMP_MAX_SLOTS),
-            last_button: false,
+            last_buttons: (false, false, false),
         }
     }
 
     /// Pump one frame. `contacts` is positional (index = slot);
     /// entries past [`RMI4_PUMP_MAX_SLOTS`] are dropped.
-    /// `btn_left` is `None` when the button state is unknown this
-    /// frame (no F$30 source fired) — the pump then holds the
-    /// previous button state instead of synthesising a release.
-    /// Returns the number of `TouchEvent`s pushed to the global ring.
+    /// `buttons` is the (left, right, middle) state from the
+    /// probe-time F$30 key map (`None` when the button state is
+    /// unknown this frame — no F$30 source fired — the pump then
+    /// holds the previous button state instead of synthesising
+    /// a release). Returns the number of `TouchEvent`s pushed to
+    /// the global ring.
     pub fn pump_contacts(
         &mut self,
         node: Option<&DeviceNode>,
         contacts: &[Rmi4Contact],
-        btn_left: Option<bool>,
+        buttons: Option<(bool, bool, bool)>,
         bounds: Rmi4PumpBounds,
     ) -> usize {
         let mut pushed = 0usize;
@@ -1454,16 +1666,17 @@ impl Rmi4PumpState {
         // `dispatch_frame` below; the global ring carries no
         // relative-pointer feed for RMI4 absolute sensors (Linux
         // parity, issue #2771 — see the module docs).
-        let btn = btn_left.unwrap_or(self.last_button);
+        let btn = buttons.unwrap_or(self.last_buttons);
         if let Some(node) = node {
-            self.evdev.dispatch_frame(node, &updates, btn, false);
+            self.evdev
+                .dispatch_frame(node, &updates, btn.0, btn.1, btn.2);
         }
-        self.last_button = btn;
+        self.last_buttons = btn;
         pushed
     }
 
     /// Release every tracked contact and the button (issue
-    /// #2774): pump one empty frame with the button released,
+    /// #2774): pump one empty frame with all buttons released,
     /// so each active slot surfaces an `Up` on the global ring
     /// and the evdev node, then forget the slots. Used by the
     /// reset-recovery path — a reset device forgot every finger,
@@ -1477,7 +1690,7 @@ impl Rmi4PumpState {
         // covers, so `&[]` would leave every active slot
         // tracked (and silent) instead of releasing it.
         let absent = [Rmi4Contact::default(); RMI4_PUMP_MAX_SLOTS];
-        self.pump_contacts(node, &absent, Some(false), bounds)
+        self.pump_contacts(node, &absent, Some((false, false, false)), bounds)
     }
 }
 

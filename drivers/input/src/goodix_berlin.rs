@@ -738,7 +738,8 @@ impl BerlinSink for BerlinEvdevSink {
             }
         }
         self.prev = present;
-        self.mt.dispatch_frame(&self.node, &updates, false, false);
+        self.mt
+            .dispatch_frame(&self.node, &updates, false, false, false);
     }
 }
 
