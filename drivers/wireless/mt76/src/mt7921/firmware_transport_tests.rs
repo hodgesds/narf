@@ -3803,6 +3803,33 @@ kernel_test_in!(
     mt76_packet_step_advances_without_executor_and_bounds_stalled_dma
 );
 
+fn mt76_packet_step_drains_napi_poll_weight_frames_per_step() -> TestResult {
+    let budget = super::join::RX_POLL_BUDGET;
+    let mut session = secure_model();
+    // One budget plus a remainder, with distinct PNs so the per-key
+    // replay floor admits every frame: a single step must drain
+    // exactly the NAPI poll budget, the next step the remainder.
+    for pn in 1..=(budget + 6) as u64 {
+        session.backend.packets.push_back(ccmp_packet(pn, 0, false));
+    }
+    let first = session.step_network(None).unwrap();
+    if first.received.len() != budget {
+        return TestResult::Fail("packet step drained fewer than the NAPI poll budget");
+    }
+    let second = session.step_network(None).unwrap();
+    if second.received.len() != 6 {
+        return TestResult::Fail("packet step did not drain the remainder after one budget");
+    }
+    if !session.step_network(None).unwrap().received.is_empty() {
+        return TestResult::Fail("packet step reported frames after the queue drained");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/transport",
+    mt76_packet_step_drains_napi_poll_weight_frames_per_step
+);
+
 fn mt76_tx_policy_requires_full_channel_and_keeps_open_tx_unprotected() -> TestResult {
     use crate::mt7921::{association::TxPermission, packet_tx};
     let rule = narf_wireless::reg::RegRule {
