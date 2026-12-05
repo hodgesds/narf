@@ -1749,10 +1749,11 @@ pub fn encode_ap_beacon(
     Some(out)
 }
 
+/// Decoded AP beacon: `(seq, head, tail, probe)`.
+pub type ApBeaconParts = (u64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Decode [`encode_ap_beacon`]: `(seq, head, tail, probe)`.
-pub fn decode_ap_beacon(
-    b: &[u8],
-) -> Option<(u64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+pub fn decode_ap_beacon(b: &[u8]) -> Option<ApBeaconParts> {
     let mut at = 0usize;
     let seq = u64_at(b, take(b, &mut at, 8)?);
     let has_head = take_bool(b, &mut at)?;
@@ -1975,7 +1976,7 @@ pub fn decode_ap_station(b: &[u8]) -> Option<(u64, StationConfig)> {
             capability: cap_present.then_some(capability),
             he_6ghz_capability: he6_present.then_some(he_6ghz),
             authorized: auth_present.then_some(authorized),
-            station_tx_power: txp_present.then(|| match txp_kind {
+            station_tx_power: txp_present.then_some(match txp_kind {
                 0 => StationTxPower::Automatic,
                 1 => StationTxPower::Limited(txp_level),
                 _ => StationTxPower::Fixed,
