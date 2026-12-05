@@ -1864,6 +1864,7 @@ mod tests {
             max_out_hop: 0,
             total_credits: 0,
             secondary: false,
+            bonded: false,
             retimers: Vec::new(),
             retimer_fault: None,
         }

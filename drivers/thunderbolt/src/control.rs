@@ -747,6 +747,7 @@ mod tests {
             max_out_hop: max_out,
             total_credits: credits,
             secondary: false,
+            bonded: false,
             retimers: alloc::vec![],
             retimer_fault: None,
         }
