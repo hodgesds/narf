@@ -237,8 +237,10 @@ fn descriptor(mut f: impl FnMut(&mut AmdGpu)) -> AmdGpu {
     let mut gpu = base_gpu();
     gpu.chip = __test_chip_info_for_pci_id(0x1002, 0x744C).unwrap();
     // bank() bounds every bank against this: the NBIF bank needs
-    // 0x304b8 bytes (base 0xc000 dwords + the 0x12d remap dword).
-    gpu.regs.len = 0x40000;
+    // 0x304b8 bytes (base 0xc000 dwords + the 0x12d remap dword), and
+    // Layout::resolve requires the HDP remap hole at 0x7f000, so the
+    // BAR must cover 0x7f004. Same length as the shared gpu() helper.
+    gpu.regs.len = 0x80000;
     gpu.vram.size = 16 << 30;
     gpu.ip_blocks = alloc::vec![
         ip::IpBlock {
@@ -320,7 +322,9 @@ fn gmc_navi31_constructor_checks_exact_banks_and_pool_before_allocation() -> Tes
         ("MMHUB revision", |g| g.ip_blocks[1].revision = 2),
         ("NBIF bases", |g| g.ip_blocks[2].num_bases = 2),
         ("GC base too high", |g| {
-            g.ip_blocks[0].base_addrs[0] = 0xf000;
+            // The GC bank ends at base + (0x1752 + 1) dwords; 0x1f000
+            // puts that end past the 0x80000 BAR.
+            g.ip_blocks[0].base_addrs[0] = 0x1f000;
         }),
         ("OSSSYS version", |g| g.ip_blocks[3].major = 7),
     ];

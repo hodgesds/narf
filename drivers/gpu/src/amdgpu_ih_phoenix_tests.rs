@@ -301,9 +301,13 @@ fn ih_phoenix_ring0_overflow_resumes_after_wptr_like_linux_and_reports_loss() ->
     let cntl = e.io.regs[&(OSS + 0x80 * 4)];
     let batch = e.drain().unwrap();
     assert!(batch.lost && batch.pending);
-    // `ih_v6_0_get_wptr` pulses WPTR_OVERFLOW_CLEAR, set then cleared.
-    assert_eq!(e.io.writes[0], (OSS + 0x80 * 4, cntl | OVERFLOW_CLEAR));
-    assert_eq!(e.io.writes[1], (OSS + 0x80 * 4, cntl));
+    // `clear_overflow` pulses WPTR_OVERFLOW_CLEAR 0 -> 1 -> 0: the
+    // command bit is self-clearing, so the first and last writes carry
+    // it clear and only the middle write sets it.
+    let control = cntl & !CONTROL_COMMANDS;
+    assert_eq!(e.io.writes[0], (OSS + 0x80 * 4, control));
+    assert_eq!(e.io.writes[1], (OSS + 0x80 * 4, control | OVERFLOW_CLEAR));
+    assert_eq!(e.io.writes[2], (OSS + 0x80 * 4, control));
     assert_eq!(e.io.regs[&(OSS + 0x84 * 4)], 96);
     let events: Vec<_> = batch.events().collect();
     assert_eq!(events.len(), 17);
