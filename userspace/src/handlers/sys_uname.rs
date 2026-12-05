@@ -9,7 +9,7 @@ use super::*;
 /// is a faulting (or NULL) destination, `copy_to_user(...) → -EFAULT`.
 /// `uname -r`: also what `ETHTOOL_GDRVINFO` reports as a driver's version
 /// when the driver sets none (`ethtool_get_drvinfo` uses `init_uts_ns`).
-pub(crate) const UTS_RELEASE: &str = "6.1.0-narf";
+pub(crate) const UTS_RELEASE: &str = "7.0.0-narf";
 
 pub(crate) fn sys_uname(ctx: &mut dyn TrapContext) {
     let buf = ctx.args().arg0;
@@ -43,7 +43,7 @@ pub(crate) fn sys_uname(ctx: &mut dyn TrapContext) {
     off += UTSNAME_FIELD_LEN;
     // `release` must parse as a modern kernel version: software (systemd,
     // glibc, ...) gates features on `uname -r >= X.Y`. systemd warns and
-    // disables features below 5.4. Report a 6.x base with a narf suffix.
+    // disables features below 5.4. Report a 7.0.0 base with a narf suffix.
     pack_utsname_field(&mut kbuf[off..off + UTSNAME_FIELD_LEN], UTS_RELEASE);
     off += UTSNAME_FIELD_LEN;
     pack_utsname_field(&mut kbuf[off..off + UTSNAME_FIELD_LEN], "#1 SMP NARF");
