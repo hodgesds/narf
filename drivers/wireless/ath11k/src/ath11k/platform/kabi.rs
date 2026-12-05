@@ -355,6 +355,35 @@ pub mod dma {
         64 - mask.leading_zeros()
     }
 
+    /// Map one pool-refill chunk of at least `size` bytes.
+    ///
+    /// The low region may be too fragmented for the 1 MiB refill unit
+    /// even when single pages remain below the mask (step 172: the REO
+    /// qdesc alloc failed on a 1 MiB order-8 refill while order-0 pages
+    /// were free). Fall back through decreasing chunk sizes until one
+    /// maps; only a mapping that covers at least one block of `size`
+    /// counts. Linux serves this allocation as a single order-0 page
+    /// (`dma_alloc_noncoherent`, 639 B, GFP_ATOMIC); the fallback matches
+    /// that granularity while keeping the pool's amortization whenever
+    /// large runs ARE available.
+    fn map_refill_chunk<F>(
+        size: usize,
+        bits: u32,
+        mut try_map: F,
+    ) -> Result<(usize, u64, usize), NoMemory>
+    where
+        F: FnMut(usize, u32) -> Result<(u64, usize, u64, usize), NoMemory>,
+    {
+        let mut chunk = CHUNK;
+        loop {
+            match try_map(chunk, bits) {
+                Ok((_handle, cpu, bus, got)) if got >= size => return Ok((cpu, bus, got)),
+                Ok(_) | Err(NoMemory) if chunk > size => chunk /= 2,
+                Ok(_) | Err(NoMemory) => return Err(NoMemory),
+            }
+        }
+    }
+
     /// `narf_io::alloc_coherent_masked`: zeroed, wholly below `mask`.
     pub fn alloc_coherent_masked(
         len: usize,
@@ -386,7 +415,10 @@ pub mod dma {
                 // Carve a fresh chunk into blocks of this class. The chunk's
                 // handle is kept for the device's lifetime: device teardown
                 // releases it with every other module DMA allocation.
-                let (_handle, cpu, bus, got) = mapped(CHUNK, bits)?;
+                // Refill adaptively: a 1 MiB contiguous run below the mask
+                // may not exist in a fragmented low region even when single
+                // pages remain, so fall back to smaller chunks (step 172).
+                let (cpu, bus, got) = map_refill_chunk(size, bits, mapped)?;
                 let mut pools = POOLS.lock();
                 let free = &mut pools[pool][class];
                 for i in 1..got / size {
@@ -454,6 +486,104 @@ pub mod dma {
                     let _ = unsafe { ffi::narf_dma_free(device(), handle) };
                 }
             }
+        }
+    }
+
+    /// Refill-fallback tests. The mapper is a fake: it fails for chunks
+    /// above a threshold (fragmented low region) and succeeds below it,
+    /// so the tests run on the host without a device or the KABI.
+    #[cfg(test)]
+    mod tests {
+        use super::{map_refill_chunk, NoMemory, CHUNK, PAGE};
+        use alloc::vec::Vec;
+        use core::cell::RefCell;
+
+        /// Fake mapper: fails for `len > fail_above`, else maps `len`
+        /// bytes at a fixed address. Records every requested length.
+        struct Fake {
+            fail_above: usize,
+            calls: RefCell<Vec<usize>>,
+        }
+
+        impl Fake {
+            fn map(&self, len: usize, bits: u32) -> Result<(u64, usize, u64, usize), NoMemory> {
+                self.calls.borrow_mut().push(len);
+                if len > self.fail_above {
+                    return Err(NoMemory);
+                }
+                Ok((1, 0x1000, 0x1000, len))
+            }
+
+            fn calls(&self) -> Vec<usize> {
+                self.calls.borrow().clone()
+            }
+        }
+
+        #[test]
+        fn refill_prefers_the_full_chunk() {
+            let fake = Fake {
+                fail_above: CHUNK,
+                calls: RefCell::new(Vec::new()),
+            };
+            let got = map_refill_chunk(PAGE, 32, |len, bits| fake.map(len, bits));
+            assert_eq!(got, Ok((0x1000, 0x1000, CHUNK)));
+            assert_eq!(fake.calls(), [CHUNK]);
+        }
+
+        #[test]
+        fn refill_falls_back_to_a_single_page() {
+            // Step 172 on the P14s: no 1 MiB (or larger-than-page) run
+            // below 4 GiB, but single pages are free. The class-0
+            // refill must succeed via a 4 KiB chunk after every larger
+            // size fails.
+            let fake = Fake {
+                fail_above: PAGE,
+                calls: RefCell::new(Vec::new()),
+            };
+            let got = map_refill_chunk(PAGE, 32, |len, bits| fake.map(len, bits));
+            assert_eq!(got, Ok((0x1000, 0x1000, PAGE)));
+            assert_eq!(
+                fake.calls(),
+                [
+                    1 << 20,
+                    1 << 19,
+                    1 << 18,
+                    1 << 17,
+                    1 << 16,
+                    1 << 15,
+                    1 << 14,
+                    1 << 13,
+                    PAGE
+                ]
+            );
+        }
+
+        #[test]
+        fn refill_fails_when_even_a_page_fails() {
+            let fake = Fake {
+                fail_above: 0,
+                calls: RefCell::new(Vec::new()),
+            };
+            let got = map_refill_chunk(PAGE, 32, |len, bits| fake.map(len, bits));
+            assert_eq!(got, Err(NoMemory));
+            assert_eq!(fake.calls().len(), 9);
+        }
+
+        #[test]
+        fn refill_rejects_a_short_mapping() {
+            // A mapping that covers less than one block is not a refill:
+            // the mapper must be retried at the next smaller size.
+            let calls = RefCell::new(Vec::new());
+            let got = map_refill_chunk(PAGE, 32, |len, _bits| {
+                calls.borrow_mut().push(len);
+                if len == CHUNK {
+                    Ok((1, 0x1000, 0x1000, PAGE / 2))
+                } else {
+                    Ok((1, 0x2000, 0x2000, len))
+                }
+            });
+            assert_eq!(got, Ok((0x2000, 0x2000, CHUNK / 2)));
+            assert_eq!(calls.borrow().as_slice(), [CHUNK, CHUNK / 2]);
         }
     }
 }

@@ -28,6 +28,9 @@
 
 extern crate alloc;
 
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+
 use narf_driver_macros::narf_driver;
 
 // Shared firmware-asset helper lives in `narf-drivers-wireless-core`.
