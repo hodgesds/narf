@@ -604,7 +604,10 @@ pub fn __test_reset_task_id_lookup() {
     TASK_LOOKUP.store(0, Ordering::Release);
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+// Only caller is the resctrl kernel test, and `mod resctrl` is
+// `#[cfg(target_arch = "x86_64")]`; without the arch gate this helper
+// is dead code on aarch64 `kernel-test` builds.
+#[cfg(all(any(test, feature = "kernel-test"), target_arch = "x86_64"))]
 pub(crate) fn with_test_task_id<R>(lookup: fn() -> u64, f: impl FnOnce() -> R) -> R {
     let previous = TASK_LOOKUP.swap(lookup as usize, Ordering::AcqRel);
     let result = f();
