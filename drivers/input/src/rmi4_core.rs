@@ -231,6 +231,20 @@ pub fn decode_f12_data1(buf: &[u8], max_objects: usize) -> Result<Vec<F12Object>
     Ok(out)
 }
 
+/// Objects to decode from a packed HID ATTN payload (Linux
+/// `rmi_f12_process_objects`, `rmi_f12.c:205`:
+/// `objects = min(f12->data1->num_subpackets, size / F12_DATA1_BYTES_PER_OBJ)`).
+/// A HID ATTN report carries Data 1 *and* trailing Data 5 bytes
+/// (`rmi_f12.c:468-477`), so the payload length alone over-counts:
+/// the Data 5 tail would decode as phantom finger objects. The
+/// descriptor count (`max_objects`, the Data-1 `num_subpackets`
+/// decoded at probe time) is the bound; the payload length only
+/// caps it, so a short ATTN still decodes the whole objects it
+/// carries instead of dropping the frame.
+pub fn f12_packed_object_count(packed_len: usize, max_objects: usize) -> usize {
+    (packed_len / F12_OBJECT_SIZE).min(max_objects)
+}
+
 // ── F$30 GPIO/LED — button bitmap ──────────────────────────────────
 //
 // Linux: `drivers/input/rmi4/rmi_f30.c` lines 24-47, 101-120.

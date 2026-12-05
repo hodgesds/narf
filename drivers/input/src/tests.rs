@@ -4796,6 +4796,49 @@ mod i2c_hid_touch_smokes {
                 Some(_) => return TestResult::Fail("phase 4: expected Down at 0x7FFF/0x7FFF"),
                 None => return TestResult::Fail("phase 4: no TouchEvent in ring after reset"),
             }
+            // Phase 5 (issue #2793): single-source F$12 ATTN
+            // whose packed data is Data 1 (5 objects, the
+            // descriptor count) followed by 16 trailing Data 5
+            // bytes shaped as two extra FINGER records. The Data 5
+            // tail must not decode as phantom finger objects: the
+            // held contact reports a Move and nothing else lands
+            // on the ring.
+            let mut attn5 = [0u8; 58];
+            attn5[0] = 0x0C;
+            attn5[1] = 0x01; // F$12 bit 0 only
+            attn5[2] = 0x01; // FINGER, slot 0
+            attn5[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
+            attn5[5..7].copy_from_slice(&0x2000u16.to_le_bytes());
+            attn5[7] = 0x80;
+            // Slots 1-4 stay NONE (zero bytes). Trailing Data 5:
+            // two FINGER-shaped records at what would be slots
+            // 5-6 if the payload length set the object count.
+            attn5[42] = 0x01;
+            attn5[43..45].copy_from_slice(&0x0500u16.to_le_bytes());
+            attn5[45..47].copy_from_slice(&0x0600u16.to_le_bytes());
+            attn5[47] = 0x40;
+            attn5[48] = 3;
+            attn5[49] = 3;
+            attn5[50] = 0x01;
+            attn5[51..53].copy_from_slice(&0x0700u16.to_le_bytes());
+            attn5[53..55].copy_from_slice(&0x0800u16.to_le_bytes());
+            attn5[55] = 0x40;
+            attn5[56] = 3;
+            attn5[57] = 3;
+            let attn5 = match AttnReport::decode(&attn5) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 5)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn5, &mut state, &node)
+                .await;
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Move => {}
+                Some(_) => return TestResult::Fail("phase 5: expected Move on held contact"),
+                None => return TestResult::Fail("phase 5: no TouchEvent in ring"),
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 5: Data5 tail decoded as phantom fingers (#2793)");
+            }
             narf_input::evdev::ROUTER.unregister_device(evdev_id);
             TestResult::Pass
         })
@@ -5205,6 +5248,36 @@ fn smoke_rmi4_f12_object_decode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_object_decode);
+
+// Issue #2793: a packed HID ATTN carries Data 1 *and* trailing
+// Data 5 bytes, so the object count must be bounded by the
+// descriptor count (Linux `rmi_f12_process_objects`:
+// `min(num_subpackets, size / 8)`), not derived from the payload
+// length — the Data 5 tail would otherwise decode as phantom
+// finger objects.
+fn smoke_rmi4_f12_packed_object_count() -> TestResult {
+    use crate::rmi4_core::{f12_packed_object_count, F12_OBJECT_SIZE};
+    // Data 1 (5 objects) + 16 trailing Data 5 bytes: the payload
+    // holds 7 whole 8-byte records, but only 5 are objects.
+    if f12_packed_object_count(5 * F12_OBJECT_SIZE + 16, 5) != 5 {
+        return TestResult::Fail("Data5 tail must not add objects");
+    }
+    // Exact fit: no trailing bytes.
+    if f12_packed_object_count(5 * F12_OBJECT_SIZE, 5) != 5 {
+        return TestResult::Fail("exact-fit payload must decode all objects");
+    }
+    // Short payload: fewer whole objects than the descriptor
+    // allows — decode what arrived instead of dropping the frame.
+    if f12_packed_object_count(3 * F12_OBJECT_SIZE + 2, 5) != 3 {
+        return TestResult::Fail("short payload must decode whole objects only");
+    }
+    // Shorter than one object: nothing to decode.
+    if f12_packed_object_count(7, 5) != 0 {
+        return TestResult::Fail("sub-object payload must decode zero objects");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_packed_object_count);
 
 fn smoke_rmi4_f30_button_bitmap_to_btn_codes() -> TestResult {
     use crate::rmi4_core::{classic_clickpad_buttons, decode_f30_buttons};

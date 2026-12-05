@@ -1748,9 +1748,9 @@ pub(crate) async fn pump_rmi_attn(
     node: &narf_input::evdev::DeviceNode,
 ) {
     use crate::rmi4_core::{
-        decode_f12_data1, f01_device_control_byte, find_function, F01DeviceStatus, Rmi4Contact,
-        F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
-        F12_OBJECT_SIZE,
+        decode_f12_data1, f01_device_control_byte, f12_packed_object_count, find_function,
+        F01DeviceStatus, Rmi4Contact, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
+        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
     };
     use narf_input::rmi4::TouchpadReport;
 
@@ -1799,7 +1799,19 @@ pub(crate) async fn pump_rmi_attn(
     if f12_mask != 0 && sources & f12_mask != 0 {
         if let Some(f12) = &probe.f12 {
             let single_source = sources == f12_mask;
-            let nobj = attn.data.len() / F12_OBJECT_SIZE;
+            // Bound the packed decode by the descriptor object
+            // count (issue #2793): a HID ATTN carries Data 1
+            // *and* trailing Data 5 bytes (Linux `rmi_f12.c:468-477`),
+            // so counting objects from the payload length alone
+            // decodes the Data 5 tail as phantom finger objects.
+            // Data 1 starts at offset 0 in the HID ATTN — Linux's
+            // offset loop skips every register except Data 1/Data 5
+            // for HID, and Data 1 precedes Data 5 — so the clamp
+            // alone skips Data 5 (Linux `rmi_f12_process_objects`,
+            // `rmi_f12.c:205`: `min(num_subpackets, size / 8)`).
+            // `probe.f12_max_objects()` is that descriptor count
+            // (clamped to the pump's 10-slot table).
+            let nobj = f12_packed_object_count(attn.data.len(), probe.f12_max_objects());
             let decoded = if single_source && nobj > 0 {
                 decode_f12_data1(attn.data, nobj).ok()
             } else {
