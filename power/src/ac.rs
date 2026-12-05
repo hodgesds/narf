@@ -81,8 +81,9 @@ pub enum AcEvent {
 
 impl AcAdapter {
     /// Evaluate `<path>._PSR`. ACPI returns `Integer(0)` (off-line)
-    /// or `Integer(1)` (on-line). Non-zero is treated as "online"
-    /// to handle buggy firmware that ORs in extra bits.
+    /// or `Integer(1)` (on-line). Any non-zero value is on-line,
+    /// matching Linux (drivers/acpi/ac.c reports the raw integer as
+    /// `ONLINE`) and the other `_PSR` decoders in the tree.
     pub fn present(&self) -> Result<bool, AcError> {
         let mut method = self.path.clone();
         method.push_str("._PSR");
@@ -191,34 +192,43 @@ pub fn __reset_for_test() {
 /// If `_PSR` is unreadable for any reason, emits [`AcEvent::Unknown`]
 /// so subscribers know to resync, and leaves the cache untouched.
 pub fn notify() {
-    let new_present = present();
-    let event = {
-        let mut g = STATE.lock();
-        let event = match g.last_present {
-            Some(prev) if prev == new_present => {
-                // Same state — notify with a direction matching the
-                // new state, but most callers will dedup these. We
-                // could swallow it, but ACPI 6.5 §5.6.6.1 lets
-                // firmware re-issue 0x80 to mean "resync", so keep
-                // delivering.
-                if new_present {
-                    AcEvent::Plugged
-                } else {
-                    AcEvent::Unplugged
-                }
+    notify_from_read(read_present_from(&enumerate()));
+}
+
+/// Core of [`notify`], split out so tests can inject the `_PSR` read.
+///
+/// `None` (no adapters, or any `_PSR` failed to evaluate) fans out
+/// [`AcEvent::Unknown`] and leaves the cache untouched, as Linux's
+/// `acpi_ac_get_state` does (`ACPI_AC_STATUS_UNKNOWN` + `-ENODEV`,
+/// drivers/acpi/ac.c) — a transient EC timeout while plugged in must
+/// not be reported as an unplug. `Some(now)` always delivers the
+/// direction, even when unchanged: ACPI 6.5 §5.6.6.1 lets firmware
+/// re-issue 0x80 to mean "resync".
+fn notify_from_read(read: Option<bool>) -> AcEvent {
+    let event = match read {
+        None => AcEvent::Unknown,
+        Some(now) => {
+            STATE.lock().last_present = Some(now);
+            if now {
+                AcEvent::Plugged
+            } else {
+                AcEvent::Unplugged
             }
-            _ => {
-                if new_present {
-                    AcEvent::Plugged
-                } else {
-                    AcEvent::Unplugged
-                }
-            }
-        };
-        g.last_present = Some(new_present);
-        event
+        }
     };
     fanout(&event);
+    event
+}
+
+/// Read `_PSR` once and seed the cached state, silently. Linux reads
+/// the state at probe, before the notify handler is installed
+/// (drivers/acpi/ac.c `acpi_ac_probe`), so the first real Notify is a
+/// genuine edge rather than a spurious change. An unreadable `_PSR`
+/// leaves the cache unprimed.
+fn prime(adapters: &[AcAdapter]) {
+    if let Some(now) = read_present_from(adapters) {
+        STATE.lock().last_present = Some(now);
+    }
 }
 
 /// Test helper / IRQ-handler entry: explicitly drive a known event.
@@ -255,6 +265,9 @@ pub fn notify_with(event: AcEvent) {
 /// and all report off-line, `None` when there is nothing to read
 /// (no adapters) or any adapter's `_PSR` fails to evaluate.
 fn read_present_from(adapters: &[AcAdapter]) -> Option<bool> {
+    if adapters.is_empty() {
+        return None;
+    }
     let mut online = false;
     for adapter in adapters {
         match adapter.present() {
@@ -359,6 +372,7 @@ pub fn battery_notified() {
 /// once, after the namespace is loaded.
 pub fn install_notify_handlers() -> usize {
     let adapters = enumerate();
+    prime(&adapters);
     for adapter in &adapters {
         narf_aml::sync::register_notify_handler(&adapter.path, ac_notify);
     }
@@ -506,4 +520,37 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/ac", smoke_ac_resume_change_only_fanout);
+
+    fn smoke_ac_notify_unreadable_psr_is_unknown() -> TestResult {
+        // A failed `_PSR` read must fan out Unknown and leave the
+        // cache alone — never fabricate an unplug. (Refs #2739.)
+        __reset_for_test();
+        set_present_for_test(true);
+        let events: alloc::sync::Arc<IrqSafeSpinLock<Vec<AcEvent>>> =
+            alloc::sync::Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let ev = events.clone();
+        subscribe(move |e| {
+            ev.lock().push(*e);
+        });
+        if notify_from_read(None) != AcEvent::Unknown {
+            return TestResult::Fail("unreadable _PSR must fan out Unknown");
+        }
+        if STATE.lock().last_present != Some(true) {
+            return TestResult::Fail("unreadable _PSR must not touch the cache");
+        }
+        if notify_from_read(Some(false)) != AcEvent::Unplugged {
+            return TestResult::Fail("readable offline _PSR must fan out Unplugged");
+        }
+        if STATE.lock().last_present != Some(false) {
+            return TestResult::Fail("readable _PSR must update the cache");
+        }
+        if read_present_from(&[]).is_some() {
+            return TestResult::Fail("no adapters must read as None, not offline");
+        }
+        if events.lock().len() != 2 {
+            return TestResult::Fail("expected exactly two fanned-out events");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_notify_unreadable_psr_is_unknown);
 }
