@@ -3,6 +3,8 @@
 // Copyright(c) 2018-2019 Realtek Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtw88/rtw8822c_table.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw88/rtw8822c_table.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 // Frozen RTL8822C PCIe table selections from Linux phy.c/rtw8822c_table.c.

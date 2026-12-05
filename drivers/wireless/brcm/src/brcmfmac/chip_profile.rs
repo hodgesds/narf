@@ -2,7 +2,11 @@
 // Copyright (c) 2014 Broadcom Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c (ISC)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+//   Original authors: Broadcom Corporation
 // - drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c (ISC)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+//   Original authors: Broadcom Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

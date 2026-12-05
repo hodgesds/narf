@@ -4,8 +4,14 @@
 // Copyright (c) 2014 - 2016 Jes Sorensen <Jes.Sorensen@gmail.com>
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.h
+//   Original authors: Jes Sorensen
 // - drivers/net/wireless/realtek/rtl8xxxu/core.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtl8xxxu/core.c
+//   Original authors: Jes Sorensen, Realtek Corporation
 // - drivers/net/wireless/realtek/rtl8xxxu/8188e.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtl8xxxu/8188e.c
+//   Original authors: Jes Sorensen, Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Shared PHY/RF/MAC register-init table representation used by every

@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath11k/ahb.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/ahb.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/core.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/core.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hw.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hw.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/ce.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/ce.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/ce.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/ce.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hal.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hal.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/pcic.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/pcic.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! ath11k AHB glue smokes. Expected values are hand-derived from Linux
 //! `ath11k/{ahb.c,core.c,hw.c,ce.c,ce.h,hal.h,pcic.c}` and the

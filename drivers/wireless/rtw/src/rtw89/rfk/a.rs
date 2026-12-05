@@ -2,8 +2,14 @@
 // Copyright(c) 2019-2020 Realtek Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtw89/rtw8852a.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw89/rtw8852a.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtw89/rtw8852a_rfk.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw89/rtw8852a_rfk.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtw89/rtw8852a_rfk_table.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw89/rtw8852a_rfk_table.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

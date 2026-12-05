@@ -2,8 +2,14 @@
 // Copyright(c) 2018-2019 Realtek Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtw88/rtw8821c.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw88/rtw8821c.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtw88/rtw8822b.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw88/rtw8822b.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtw88/rtw8822c.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw88/rtw8822c.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! PCIe power commands ported from Linux rtw88 per-chip C arrays.

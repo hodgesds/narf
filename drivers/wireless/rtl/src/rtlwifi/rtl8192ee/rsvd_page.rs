@@ -3,6 +3,8 @@
 // Copyright(c) 2009-2014 Realtek Corporation.
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! `rtl8192ee/fw.c::reserved_page_packet` (`TOTAL_RESERVED_PKT_LEN` 1024:

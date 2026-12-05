@@ -16,6 +16,33 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath9k/ar9003_mci.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/ar9003_mci.c
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/ar9003_mci.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/ar9003_mci.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/reg_mci.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/reg_mci.h
+//   Original authors: Qualcomm Atheros Inc.
+// - drivers/net/wireless/ath/ath9k/btcoex.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/btcoex.c
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/btcoex.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/btcoex.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/hw.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/hw.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/reg.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/reg.h
+//   Original authors: Atheros Communications Inc.
+// - drivers/net/wireless/ath/ath9k/ar9003_phy.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/cbbddb6b08cc9900a87cccaa9b22bbe06aa4f50a/drivers/net/wireless/ath/ath9k/ar9003_phy.h
+//   Original authors: Atheros Communications, Inc.
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! AR9003 MCI (Message Coexistence Interface) Bluetooth coexistence:
 //! `ar9003_mci.c` plus the `btcoex.c` MCI glue, for the AR9462/AR9565
 //! parts that carry `ATH9K_HW_CAP_MCI` (`ar9003.rs::HW_CAP_MCI`).

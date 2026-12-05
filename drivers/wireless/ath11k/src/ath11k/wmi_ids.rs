@@ -3,6 +3,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // Linux sources for portions of this file:
 // - drivers/net/wireless/ath/ath11k/wmi.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/wmi.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

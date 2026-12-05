@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/realtek/rtw89/pci.h (GPL-2.0 OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw89/pci.h
+//   Original authors: Realtek Corporation
+// Modified for NARF. Attribution updated 2026-12-04.
 
 use super::dma::{BE_DMA_ADDR_SET, TXCH_NUM};
 use super::dma_8922a::*;
