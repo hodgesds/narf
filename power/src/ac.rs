@@ -338,6 +338,22 @@ fn ac_notify(_target: &str, _value: u64) {
     notify();
 }
 
+/// A battery status `Notify` (0x80) arrived: re-read the adapters and fan
+/// out only if the plug state genuinely changed. Adapted from Linux
+/// `acpi_ac_battery_notify` (drivers/acpi/ac.c, v7.4-rc5; Copyright
+/// Andy Grover, Paul Diefenbaugh) — recovers a lost AC notify, e.g. on
+/// the HP Pavilion dv6-6179er quirk described there. No adapters,
+/// or an unreadable `_PSR`, never fabricates a plug/unplug here.
+pub fn battery_notified() {
+    let adapters = enumerate();
+    if adapters.is_empty() {
+        return;
+    }
+    if let Some(now) = read_present_from(&adapters) {
+        let _ = resume_from_read(Some(now));
+    }
+}
+
 /// Route ACPI `Notify` on every `ACPI0003` adapter to [`notify`], as
 /// Linux's AC driver does. Returns how many adapters were wired. Call
 /// once, after the namespace is loaded.
