@@ -270,6 +270,18 @@ struct Wire {
 unsafe impl Send for Wire {}
 
 impl Wire {
+    /// Initial write index of an additional RFH queue: this fixture's
+    /// ring depth minus one, rounded down to eight. API89 fixtures run
+    /// the AX210 format (4096); every other fixture here runs Bz (8192).
+    fn rx_free_write(&self) -> u32 {
+        use super::super::rx_rfh::CompletionFormat;
+        let depth = if self.api89.is_some() {
+            CompletionFormat::Ax210.rx_depth()
+        } else {
+            CompletionFormat::Bz.rx_depth()
+        };
+        ((depth - 1) & !7) as u32
+    }
     fn service(&mut self) -> R<bool> {
         if let Some(error) = self.error {
             return Err(error);
@@ -630,7 +642,8 @@ impl Wire {
                 )?;
                 for (index, entry) in body[4..].chunks_exact(32).enumerate() {
                     require(
-                        entry[..4] == [index as u8 + 1, 0, 0, 0] && word(entry, 28) == 504,
+                        entry[..4] == [index as u8 + 1, 0, 0, 0]
+                            && word(entry, 28) == self.rx_free_write(),
                         "Sc additional RFH queue/enable/write index",
                     )?;
                 }
@@ -661,7 +674,7 @@ impl Wire {
                     let at = 4 + 32 * usize::from(queue - 1);
                     require(
                         view.queue == queue
-                            && view.free_write == 504
+                            && view.free_write == self.rx_free_write()
                             && view.dma.iter().enumerate().all(|(i, dma)| {
                                 configuration[at + 4 + i * 8..at + 12 + i * 8] == dma.to_le_bytes()
                             }),

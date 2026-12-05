@@ -113,6 +113,7 @@ impl Hardware {
                 free: queue.free.dma_addr().raw(),
                 used: queue.used.dma_addr().raw(),
                 free_write: queue.advertised as u32,
+                depth: queue.depth() as u16,
             })
             .collect();
         let configure = super::super::rx_multi::queue_configuration(&addresses)?;
