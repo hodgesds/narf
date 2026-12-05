@@ -214,7 +214,13 @@ them.
 - `register()` — registers the three Linux PCI ids.
 - `pci::probe` — identify, bring the function to D0 (`ath11k_pci_claim`'s
   `pci_enable_device`, via `narf_bus::pci::prepare_memory_probe`, before any
-  BAR access), power up, spawn the MHI bring-up task; it
+  BAR access), enable parent memory forwarding before reading the SoC
+  version, power up, spawn the MHI bring-up task; it
+  leaves endpoint and parent BME ungranted during memory-only identification
+  (existing parent BME is preserved), then enables mastering after accepted
+  silicon/reset/MSI setup. This also applies to `ath11k.ko` through
+  `narf_pci_enable`: a disabled firmware bridge must not turn the first direct
+  BAR0+`0x224` version read into an apparent link-down failure. It
   registers the `ath11k` reboot / power-off hook
   (`narf_power::system::register_shutdown_hook`), Linux's
   `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`: ASPM restore,

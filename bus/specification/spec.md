@@ -175,6 +175,21 @@ parent, no PCIe capability or an all-ones unavailable register; a revoked
 child capability fails before config access. This read-only relationship
 query grants no bridge capability and cannot change either end's ASPM policy.
 
+`pci::set_command(write_cap, device, bits)` enables registered upstream
+bridges before granting endpoint memory decoding or mastering, matching
+Linux `pci_enable_device_flags` / `pci_enable_bridge` ordering. `MEM_SPACE`
+setup enables only parent memory decoding; `BUS_MASTER` additionally enables
+parent mastering. Endpoint mastering stays clear until its driver grants it.
+The current endpoint `Cap::invoke` encloses hierarchy resolution and every
+Command access. The bus resolves the complete same-segment type-1 path,
+rejects ambiguous or cyclic parents, and updates Command words root first
+under its shared bridge lock. All-ones reads or failed Command readbacks
+return `PciError::NotReady` before the endpoint grant. Windows, ASPM and reset controls are unchanged;
+shared bridge enables survive a failed endpoint probe. The legacy
+`enable_upstream_bridges(device) -> usize` recovery helper still reports the
+number changed on success and zero on failure; `set_command` propagates the
+underlying failure.
+
 `pci::prepare_memory_probe(write_cap, device) -> Result<Option<PciPowerState>,
 PciError>` encloses initial command parking and D0 entry in one current
 invocation. It verifies BME and memory decode are clear with INTx disabled,

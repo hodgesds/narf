@@ -152,6 +152,9 @@ pub fn read_command(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Resul
 /// bit unchanged. Used to flip on `MEM_SPACE | BUS_MASTER` before a
 /// driver starts DMA, or to set `INTX_DISABLE` once MSI/MSI-X is up.
 ///
+/// Memory enables verified root-first parent decoding before the endpoint;
+/// a separate Bus Master grant also enables upstream mastering. Ambiguous
+/// or cyclic parent paths and unavailable/failed readbacks are refused.
 /// Cap-gated. The read-modify-write is *not* atomic against a parallel
 /// writer — the Stage-3 single-threaded contract holds (only one
 /// driver claims a given device).
@@ -160,26 +163,63 @@ pub fn set_command(
     device: &BusDevice,
     bits: u16,
 ) -> Result<u16, PciError> {
-    cap.check_live()?;
+    struct SetCommand<'a>(&'a BusDevice, u16);
+    impl CapOp<BusDeviceCap, Write> for SetCommand<'_> {
+        type Output = Result<u16, PciError>;
+        fn execute(self, _: &Cap<BusDeviceCap, Write>) -> Result<Self::Output, CapError> {
+            Ok(set_command_current(self.0, self.1))
+        }
+    }
+    cap.invoke(SetCommand(device, bits))
+        .map_err(PciError::from)?
+}
+
+fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
     let cfg = pcie_cfg_phys(device)?;
-    // SAFETY: same window.
+    // SAFETY: same window, inside the caller's current Write invocation.
     let old = unsafe { cfg_read16(cfg, COMMAND_OFFSET) };
+    if old == u16::MAX {
+        return Err(PciError::NotReady);
+    }
     let new = old | bits;
-    enable_bridges_for_command(device, bits);
-    // SAFETY: same window; caller owns the device exclusively.
+    // Initial register identification precedes the endpoint's DMA grant.
+    // Linux pci_enable_device_flags enables the parent hierarchy before
+    // decoding the endpoint. Waiting until BUS_MASTER leaves BAR reads
+    // blocked on firmware-disabled ports (WCN6855 on Phoenix GPP6).
+    let forwarding = if bits & cmd::BUS_MASTER != 0 {
+        cmd::MEM_SPACE | cmd::BUS_MASTER
+    } else {
+        bits & cmd::MEM_SPACE
+    };
+    if forwarding != 0 {
+        enable_upstream_bridges_for(device, forwarding)?;
+    }
+    // SAFETY: same window; caller owns the device exclusively. A word
+    // write preserves the adjacent RW1C Status register.
     unsafe {
         cfg_write16(cfg, COMMAND_OFFSET, new);
+        if cfg_read16(cfg, COMMAND_OFFSET) != new {
+            return Err(PciError::NotReady);
+        }
     }
     Ok(new)
 }
 
-// Linux pci_enable_device_flags enables the parent even for
-// pci_enable_device_mem. Drivers must be able to read BARs while BME is
-// still clear on the endpoint and its DMA rings are not yet owned.
-fn enable_bridges_for_command(device: &BusDevice, command: u16) {
-    if command != u16::MAX && command & (cmd::MEM_SPACE | cmd::BUS_MASTER) != 0 {
-        enable_upstream_bridges(device);
+// Preserve upstream's memory-only restore path without granting parent DMA.
+// The same checked root-first path is used before restoring endpoint Command.
+fn enable_bridges_for_command(device: &BusDevice, command: u16) -> Result<(), PciError> {
+    if command == u16::MAX {
+        return Ok(());
     }
+    let bits = if command & cmd::BUS_MASTER != 0 {
+        cmd::MEM_SPACE | cmd::BUS_MASTER
+    } else {
+        command & cmd::MEM_SPACE
+    };
+    if bits != 0 {
+        enable_upstream_bridges_for(device, bits)?;
+    }
+    Ok(())
 }
 
 /// The Command value a bridge needs to forward its secondary side's
@@ -227,27 +267,82 @@ pub fn upstream_bridge_commands(device: &BusDevice) -> alloc::vec::Vec<(crate::P
 /// requests. Firmware is not required to leave that enabled on ports it
 /// did not boot from. Returns how many bridges had to be changed.
 pub fn enable_upstream_bridges(device: &BusDevice) -> usize {
-    let mut changed = 0;
+    enable_upstream_bridges_for(device, cmd::MEM_SPACE | cmd::BUS_MASTER).unwrap_or(0)
+}
+
+/// Bus-owned hierarchy policy, never a bridge grant to the endpoint driver.
+/// Resolve the complete path before any mutation, then enable root first.
+/// Memory-only endpoint setup must not grant bridge or endpoint mastering.
+fn enable_upstream_bridges_for(device: &BusDevice, bits: u16) -> Result<usize, PciError> {
+    let registered = crate::registry::devices();
+    let mut path = alloc::vec::Vec::new();
     let mut current = *device;
-    // A segment has at most 256 buses, which bounds any acyclic chain.
-    for _ in 0..256 {
-        let Some(bridge) = upstream_bridge(&current) else {
+    loop {
+        let BusKind::Pcie { addr, .. } = current.kind else {
+            return Err(PciError::NotPcie);
+        };
+        let mut parent = None;
+        for candidate in &registered {
+            let BusKind::Pcie { addr: bridge, .. } = candidate.kind else {
+                continue;
+            };
+            if bridge.segment != addr.segment {
+                continue;
+            }
+            let Some((secondary, subordinate)) = bridge_bus_range(candidate) else {
+                continue;
+            };
+            // An unconfigured firmware port commonly has all bus numbers
+            // zero; it is not a parent of every root-bus function.
+            if secondary == bridge.bus || secondary != addr.bus {
+                continue;
+            }
+            if subordinate < secondary
+                || bridge == addr
+                || parent.is_some()
+                || candidate.addr == device.addr
+                || path
+                    .iter()
+                    .any(|entry: &BusDevice| entry.addr == candidate.addr)
+            {
+                return Err(PciError::NotReady);
+            }
+            parent = Some(*candidate);
+        }
+        let Some(parent) = parent else {
             break;
         };
-        if let Ok(cfg) = pcie_cfg_phys(&bridge) {
-            let _guard = BRIDGE_COMMAND.lock();
-            // SAFETY: the Command register is inside the bridge's registered
-            // config window; the lock excludes other bridge Command writers.
-            unsafe {
-                if let Some(command) = bridge_forwarding_command(cfg_read16(cfg, COMMAND_OFFSET)) {
-                    cfg_write16(cfg, COMMAND_OFFSET, command);
-                    changed += 1;
-                }
+        if path.len() >= 255 {
+            return Err(PciError::NotReady);
+        }
+        path.push(parent);
+        current = parent;
+    }
+
+    let mut changed = 0;
+    let _guard = BRIDGE_COMMAND.lock();
+    for bridge in path.iter().rev() {
+        let cfg = pcie_cfg_phys(bridge)?;
+        // SAFETY: each function is a registered type-1 parent in the
+        // validated same-segment path. The bus owns shared Command policy;
+        // its lock serializes these word-only updates without touching
+        // windows, Link Control, reset or adjacent RW1C Secondary Status.
+        unsafe {
+            let before = cfg_read16(cfg, COMMAND_OFFSET);
+            if before == u16::MAX {
+                return Err(PciError::NotReady);
+            }
+            let wanted = before | bits;
+            if wanted != before {
+                cfg_write16(cfg, COMMAND_OFFSET, wanted);
+                changed += 1;
+            }
+            if cfg_read16(cfg, COMMAND_OFFSET) != wanted {
+                return Err(PciError::NotReady);
             }
         }
-        current = bridge;
     }
-    changed
+    Ok(changed)
 }
 
 /// Mask `bits` out of the device's Command register, leaving every
@@ -714,7 +809,7 @@ pub fn restore_config(
         // skip writes to avoid spurious config aborts on devices
         // that aren't tolerant.
     }
-    enable_bridges_for_command(device, saved.command);
+    enable_bridges_for_command(device, saved.command)?;
     // SAFETY: same live configuration window and exclusive endpoint.
     unsafe {
         // Command register LAST — re-enables MEM / BUS_MASTER /
