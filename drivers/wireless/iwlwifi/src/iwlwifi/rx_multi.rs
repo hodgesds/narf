@@ -84,7 +84,8 @@ pub(super) fn rss_configuration(queues: u8, key: &[u8; 40]) -> Result<[u8; 176],
 /// (`Hardware::new`) and survives firmware restarts; Linux likewise fixes
 /// `num_rxqs` at probe and does not resize it on CPU hotplug.
 pub(super) const fn receive_queue_count_for(cpus: u32) -> u8 {
-    let scaled = cpus.saturating_add(1).min(16);
+    let added = cpus.saturating_add(1);
+    let scaled = if added < 16 { added } else { 16 };
     if scaled < 3 {
         3
     } else {
