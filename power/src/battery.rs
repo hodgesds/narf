@@ -1165,9 +1165,7 @@ mod tests {
     /// AML `Notify` codes map onto the battery fan-out the way Linux's
     /// `acpi_battery_notify_work` treats them: only 0x81 re-reads info (#2724).
     fn smoke_battery_aml_notify_codes_fan_out() -> TestResult {
-        use super::{
-            __reset_for_test, battery_notify, subscribe, BatteryTripEvent,
-        };
+        use super::{__reset_for_test, battery_notify, subscribe, BatteryTripEvent};
         use alloc::sync::Arc;
         use narf_lib::sync::IrqSafeSpinLock;
 

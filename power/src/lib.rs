@@ -424,7 +424,11 @@ pub fn register_initcalls() {
         // them to `battery::notify` so the sysfs bridge emits Change
         // uevents (and AC is re-read), as Linux's battery driver does.
         let n = battery::install_notify_handlers();
-        let _ = writeln!(narf_console::Writer, "  acpi-battery-notify: {} battery(ies)", n);
+        let _ = writeln!(
+            narf_console::Writer,
+            "  acpi-battery-notify: {} battery(ies)",
+            n
+        );
         if n == 0 {
             InitResult::NotPresent
         } else {
