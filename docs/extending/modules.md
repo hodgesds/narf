@@ -128,10 +128,14 @@ Userspace loads memory images through `init_module`, file-descriptor images
 through `finit_module`, and unloads through `delete_module`. These operations
 require module authority. Live modules appear in `/proc/modules` and
 `/sys/module/<name>/`; unload is refused while reference or dependency pins
-remain. There is no complete `modprobe`-style dependency/alias manager yet,
-and the current lack of a full SMP text-unmap grace period makes production
-unload experimental. See the design document's live limitations before
-depending on unload in an availability-sensitive system.
+remain. There is no complete `modprobe`-style dependency/alias manager yet.
+Unload needs no SMP text-unmap grace period: module text is entered only
+through the call gate (which holds a reference for the whole call), `init` /
+`exit`, and a provider's symbols are pinned at resolve time, so
+`delete_module` refuses with `-EBUSY` while any call or consumer holds the
+module and unmaps only after the last one leaves (DESIGN.md §6). See the
+design document's live limitations before depending on unload in an
+availability-sensitive system.
 
 Boot-time loading is available for drivers that must register a match before
 the ordinary device probe. Put ABI-stamped images in the initramfs and select

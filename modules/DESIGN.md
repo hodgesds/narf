@@ -649,6 +649,27 @@ asserts:
     `modules/e2e` covers unload during init, a concurrent second unload,
     unload from inside a call, and e1000.ko unloading, reloading and
     driving its NIC again.
+  * ~~**A provider can unload between resolve and pin.**~~ **Closed**
+    by pinning at resolve time: the relocator calls `pin_module`
+    (Linux `strong_try_module_get`, `kernel/module/main.c:184`) the
+    moment it resolves a non-kernel owner, under the provider's state
+    lock, and the pin becomes the consumer's dependency reference; a
+    load that fails after relocation drops the pins it took. This was
+    the one remaining hole in the "no grace period needed" argument:
+    the gate + state-lock invariant covers every *execution* entry
+    into module text, but `resolve` used to hand out a bare address
+    with no pin, so a concurrent unload could sweep and unmap it
+    before the post-load reference was taken. No
+    `synchronize_rcu` equivalent is needed: NARF has no RCU readers
+    of module text (the registry hands out `Arc`s under a spinlock,
+    `/proc/modules` reads metadata only, and every KSYMTAB lookup
+    holds the table lock), and every execution entry is now pinned
+    from first use. Linux's unload grace period is likewise not a
+    timer or a `stop_machine` — it is refcount drain to zero, the
+    GOING state blocking new `try_module_get`, `async_synchronize_full`
+    after `exit`, and `synchronize_rcu` before the text is freed
+    (`kernel/module/main.c:774`, `:881`, `:1465` at v7.4-rc5) — and
+    NARF now has the same shape, with the RCU step vacuous here.
   * **Livepatch.** Symbol ownership interacts with livepatch if a patched
     symbol is later unregistered; deferred until livepatch lands.
   * **`__reset_for_test` resets the MODULE_ID_ALLOC counter.** Tests that

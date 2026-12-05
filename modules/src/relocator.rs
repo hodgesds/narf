@@ -90,6 +90,12 @@ pub enum RelocatorError {
     MissingVersion(alloc::string::String),
     /// Cap requirement: the export wants a cap the module didn't declare.
     CapMissing(alloc::string::String),
+    /// The provider that owns an imported symbol has started unloading
+    /// (or is not Live): `pin_module` refused the reference, so the
+    /// load fails rather than linking against text that is about to be
+    /// unmapped. Linux `strong_try_module_get` fails the same way for a
+    /// module that is not live (`kernel/module/main.c:184`).
+    ProviderGoing(alloc::string::String),
     /// Section index referenced by a rela wasn't classified as a
     /// loadable section (no in-memory copy to patch).
     NoTargetSection,
@@ -206,6 +212,20 @@ pub fn apply_one_rela_section(
                     if res.owner != crate::symbols::KERNEL_MODULE_ID
                         && !ctx.deps.contains(&res.owner)
                     {
+                        // Pin the provider at resolve time, the moment
+                        // the address is first used — Linux
+                        // `strong_try_module_get`
+                        // (`kernel/module/main.c:184`). The old code
+                        // only recorded the edge here and took the
+                        // reference after the whole image had loaded,
+                        // so a provider could unload, sweep and unmap
+                        // between resolve and pin. A provider that has
+                        // started unloading refuses the pin, and the
+                        // load fails instead of linking against text
+                        // that is about to go away.
+                        if !crate::pin_module(res.owner) {
+                            return Err(RelocatorError::ProviderGoing(name.into()));
+                        }
                         ctx.deps.push(res.owner);
                     }
                     res.addr as u64
