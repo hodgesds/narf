@@ -1837,6 +1837,29 @@ or zero RF gain performs no PWSF write. The unused debug-only RF tracking
 index supplies no behavior, so this runtime path does not issue that analog
 read or broaden initial RFK's deliberate CMAC-TX-closed access gate.
 
+### Periodic RTL8922A thermal-stat / thermal-protect loop (thermal half of #1904)
+
+Linux `rtw89_phy_stat_track` (`phy.c:6269`) runs the thermal half in the 2 s
+`rtw89_track_work`: per-path `rtw89_phy_stat_thermal_update` (`phy.c:5831`,
+one-shot `rtw8922a_get_thermal` reads + `DECLARE_EWMA(thermal,4,4)` averages
++ raw `last_thermal_max`) and `rtw89_phy_thermal_protect` (`phy.c:5806`,
+level state machine against `hal->thermal_prot_th`, step up when
+`th_max > th`, step down when `th_max < th - 2`, clamp `0..=5`), whose only
+action is the firmware TX-duty H2C (`rtw89_fw_h2c_tx_duty`, `fw.c:5746`:
+`H2C_CAT_MAC` / `H2C_CL_MAC_FW_OFLD` / `H2C_FUNC_TX_DUTY` 0x18, w0
+pause/active intervals, w1 STOP at level 0). `thermal_be::ThermalStat`
+owns that state on the native 8922A radio (`native_radio_be::Radio`,
+threshold from the device's PCI thermal quirk: 0xb4 for the Dell 0xa891
+device, else 0 = protect off); `Radio::thermal_track` drives one 2 s
+period over the native radio port, sending the duty H2C only on a level
+change. Vcore protect is 8922D-only in Linux and is not built; no
+TX-power re-programming happens (Linux protect never does it). The TSSI
+half of #1904 stays open per #1944 (`rtw8922a_rfk_track` is an empty stub
+upstream, no periodic TSSI loop exists). Remainder: no periodic caller
+drives `thermal_track` yet — the BE station/track-work loop does not
+exist (station path not production) — and the loop is silicon-unvalidated
+(validation is Daniel's).
+
 Both path calculations and signed measured-window checks precede the first
 PWSF change. Computed values outside the window refuse rather than clamp.
 The native adapter permits only those exact logical BB reads and PWSF writes,

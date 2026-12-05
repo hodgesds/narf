@@ -222,6 +222,7 @@ mod station_8922a;
 mod station_composition_tests;
 pub(super) mod station_control;
 mod station_lifecycle;
+mod thermal_be;
 mod track;
 mod trx_8922a;
 mod tssi;
