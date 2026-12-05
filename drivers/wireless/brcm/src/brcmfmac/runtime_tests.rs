@@ -1175,9 +1175,14 @@ fn smoke_brcmf_control_pressure_cannot_starve_data_completion() -> TestResult {
         tx[10..12].copy_from_slice(&2u16.to_le_bytes());
         put(&mut st, D2HW + 4, &1u16.to_le_bytes());
     }
-    if owner.poll() != Ok(11)
+    // The control ring drains at most BUDGET / 3 completions per pass, so
+    // with 32 queued only BUDGET / 3 are consumed and the TX completion on
+    // ring 3 is still serviced in the same pass: BUDGET / 3 + 1 total.
+    // Ring 2's read pointer advances by the same count.
+    let expected = runtime::BUDGET / 3 + 1;
+    if owner.poll() != Ok(expected)
         || owner.pop_tx_receipt().is_none()
-        || word(&s.lock(), D2HR) & 0xffff != 11
+        || word(&s.lock(), D2HR) & 0xffff != expected as u32
     {
         return TestResult::Fail(
             "bounded control batch starved TX or exceeded per-ring work bound",
