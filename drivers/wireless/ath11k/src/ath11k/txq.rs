@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! mac80211-style transmit queues between the netdev and `ath11k_dp_tx`.
 //!
@@ -80,6 +85,15 @@ pub const fn ac_for_tid(tid: u8) -> u16 {
 }
 
 /// One queued frame: the Ethernet frame from the stack, its
+/// Private correlation attached to the real skb/MSDU lifetime. The module
+/// keeps the sole host frame handle; a duplicate/stale terminal tag cannot
+/// release it twice. A tag is not a requested over-the-air ACK-status ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostTxTag {
+    pub vdev_id: u32,
+    pub ticket: u64,
+}
+
 /// `CHECKSUM_PARTIAL` flag (`skb->ip_summed`) and, when the sender asked
 /// for the TX status, its ack id (`IEEE80211_TX_CTL_REQ_TX_STATUS` +
 /// `info->status_data` from `ieee80211_store_ack_skb`). `no_encrypt` is
@@ -92,6 +106,7 @@ pub struct Queued {
     pub csum_partial: bool,
     pub no_encrypt: bool,
     pub ack_id: Option<u32>,
+    pub host: Option<HostTxTag>,
 }
 
 /// Counters corresponding to the fq / CoDel state mac80211 maintains for

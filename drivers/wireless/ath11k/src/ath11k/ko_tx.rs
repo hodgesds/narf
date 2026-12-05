@@ -1,9 +1,19 @@
-//! Copy-mode module TX ownership: admission lasts through terminal device
-//! status, and out-of-order statuses retire through one FIFO frontier.
-use alloc::{collections::VecDeque, vec::Vec};
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 NARF contributors
+// Modified 2026-12-05: independent per-frame retirement follows Linux
+// drivers/net/wireless/ath/ath11k/dp_tx.c::ath11k_dp_tx_completion_handler
+// and net/mac80211/status.c::ieee80211_free_txskb, reference
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses the NARF frame/charge
+// ABI in modules/src/kabi_data.rs, https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
-/// One TCL ring leaves one descriptor empty to distinguish full from empty.
-/// The module currently binds only WCN6855, with one 512-entry TCL ring.
+//! The module's copied skbs and independent host frame/charge ownership.
+//! Completed frames leave immediately, without an admission-order frontier.
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
+
 pub const RING_LEN: u32 = super::dp::DP_TCL_DATA_RING_SIZE;
 pub const CAPACITY: usize = RING_LEN as usize - 1;
 pub const BATCH: usize = 64;
@@ -13,108 +23,64 @@ pub struct Queued {
     pub ticket: u64,
     pub frame: Vec<u8>,
 }
-#[derive(Debug)]
-enum Status {
-    Submitting,
-    Waiting(u32),
-    Done,
-}
-#[derive(Debug)]
-struct Pending {
-    ticket: u64,
-    len: usize,
-    status: Status,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Owned {
+    pub handle: u64,
+    pub len: u32,
 }
 #[derive(Debug)]
 pub struct CopyTx {
     queued: VecDeque<Queued>,
-    pending: VecDeque<Pending>,
+    pending: BTreeMap<u64, Owned>,
     next_ticket: u64,
-    cursor: usize,
 }
 impl CopyTx {
     pub fn new() -> Self {
         Self {
             queued: VecDeque::with_capacity(CAPACITY),
-            pending: VecDeque::with_capacity(CAPACITY),
+            pending: BTreeMap::new(),
             next_ticket: 0,
-            cursor: 0,
         }
     }
-    pub fn admit(&mut self, frame: &[u8]) -> bool {
-        if self.queued.len() + self.pending.len() >= CAPACITY {
+    /// The caller publishes TXQ sent accounting under the same admission
+    /// lock before a completion can remove this owner.
+    pub fn admit(&mut self, frame: &[u8], handle: u64) -> bool {
+        if self.pending.len() >= CAPACITY || self.next_ticket == u64::MAX {
             return false;
         }
         let ticket = self.next_ticket;
-        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket += 1;
+        self.pending.insert(
+            ticket,
+            Owned {
+                handle,
+                len: frame.len() as u32,
+            },
+        );
         self.queued.push_back(Queued {
             ticket,
             frame: frame.to_vec(),
         });
         true
     }
-    /// Reserve pending records before releasing the admission lock. A producer
-    /// cannot reclaim a slot while an async submission is in progress.
     pub fn take_batch(&mut self) -> Vec<Queued> {
         let mut batch = Vec::with_capacity(self.queued.len().min(BATCH));
         for _ in 0..BATCH {
             let Some(q) = self.queued.pop_front() else {
                 break;
             };
-            self.pending.push_back(Pending {
-                ticket: q.ticket,
-                len: q.frame.len(),
-                status: Status::Submitting,
-            });
             batch.push(q);
         }
         batch
     }
-    pub fn submitted(&mut self, ticket: u64, id: Result<u32, i32>) {
-        if let Some(p) = self.pending.iter_mut().find(|p| p.ticket == ticket) {
-            p.status = match id {
-                Ok(id) => Status::Waiting(id),
-                Err(_) => Status::Done,
-            };
-        }
+    /// Linux frees each reclaimed skb independently. The pending record is
+    /// removed before returning the sole handle, so duplicate/stale tags are
+    /// harmless and an earlier uncompleted frame cannot retain this charge.
+    pub fn complete(&mut self, ticket: u64) -> Option<Owned> {
+        self.pending.remove(&ticket)
     }
-    /// Rotate the bounded status scan: an incomplete head never hides later
-    /// completions, and statuses consumed out of order remain terminal locally.
-    pub fn poll_ids(&mut self) -> Vec<(u64, u32)> {
-        let n = self.pending.len();
-        let mut ids = Vec::new();
-        if n != 0 {
-            for _ in 0..n.min(BATCH) {
-                self.cursor %= n;
-                let p = &self.pending[self.cursor];
-                if let Status::Waiting(id) = p.status {
-                    ids.push((p.ticket, id));
-                }
-                self.cursor += 1;
-            }
-        }
-        ids
-    }
-    pub fn terminal(&mut self, ticket: u64) {
-        if let Some(p) = self.pending.iter_mut().find(|p| p.ticket == ticket) {
-            p.status = Status::Done;
-        }
-    }
-    pub fn retirable(&self) -> (u32, u64) {
-        self.pending
-            .iter()
-            .take_while(|p| matches!(p.status, Status::Done))
-            .fold((0, 0), |(packets, bytes), p| {
-                (packets + 1, bytes + p.len as u64)
-            })
-    }
-    /// Release before calling the host's matching completion: its wake may
-    /// synchronously enqueue another frame. A host error fails the whole queue.
-    pub fn retire(&mut self, packets: u32) {
-        for _ in 0..packets {
-            self.pending.pop_front();
-        }
-        self.cursor = self.cursor.saturating_sub(packets as usize);
+    pub fn free(&self) -> u32 {
+        (CAPACITY - self.pending.len()) as u32
     }
     pub fn has_queued(&self) -> bool {
         !self.queued.is_empty()
@@ -122,31 +88,37 @@ impl CopyTx {
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
-    pub fn cancel_ids(&self) -> Vec<u32> {
-        self.pending
-            .iter()
-            .filter_map(|p| match p.status {
-                Status::Waiting(id) => Some(id),
-                _ => None,
-            })
-            .collect()
-    }
-    /// Lifecycle callers hold the TX service gate, with host admission closed.
-    pub fn clear(&mut self) {
+    /// The lifecycle gate excludes submission; hardware DMA lives in DP and
+    /// is retained independently of these original host frames/charges.
+    pub fn cancel(&mut self) -> Vec<Owned> {
         self.queued.clear();
-        self.pending.clear();
-        self.cursor = 0;
+        core::mem::take(&mut self.pending).into_values().collect()
     }
 }
-
 impl Default for CopyTx {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Recheck under the TX gate: a newer association/lifecycle operation can
-/// complete after the loss observer released MAC to acquire this gate.
+/// An owned-frame record uses the existing NARF TXF64 ABI. Validate the
+/// window before the callback borrows bytes from its trusted kernel address.
+pub fn frame_window(record: &[u8]) -> Option<(u64, usize)> {
+    if record.len() < 64 {
+        return None;
+    }
+    let cpu = u64::from_le_bytes(record[0..8].try_into().ok()?);
+    let size = u32::from_le_bytes(record[16..20].try_into().ok()?) as u64;
+    let offset = u32::from_le_bytes(record[20..24].try_into().ok()?) as u64;
+    let len = u32::from_le_bytes(record[24..28].try_into().ok()?) as u64;
+    if cpu == 0 || offset.checked_add(len)? > size {
+        return None;
+    }
+    let start = cpu.checked_add(offset)?;
+    start.checked_add(len)?;
+    Some((start, usize::try_from(len).ok()?))
+}
+
 pub fn link_loss_cleanup_needed(link_up: bool, suspended: bool, dead: bool) -> bool {
     !link_up && !suspended && !dead
 }

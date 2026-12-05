@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: queued fixture frames explicitly omit host ownership;
+// Linux drivers/net/wireless/ath/ath11k/dp_tx.c per-skb completion, reference
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad; NARF txq::Queued integration,
+// https://github.com/hodgesds/narf at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! End-to-end ath11k tests: FW_READY → QMI firmware start → CE / HTC /
 //! WMI → DP rings + HTT → mac layer → `wlan%d`, then scan, a WPA2-PSK
@@ -100,6 +104,10 @@ mod admin_target;
 mod power_stats_tests;
 #[path = "recovery_channel_tests.rs"]
 mod recovery_channel_tests;
+#[path = "runtime_wait_tests.rs"]
+mod runtime_wait_tests;
+#[path = "integration_tx_owner_tests.rs"]
+mod tx_owner_tests;
 
 fn check(f: impl FnOnce() -> R) -> TestResult {
     match f() {
@@ -1896,18 +1904,11 @@ fn smoke_ath11k_int_dp_poll_fallback() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_poll_fallback);
 
-/// The NAPI contract of `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543):
-/// a poll that uses its whole budget leaves NAPI scheduled (no
-/// `napi_complete_done`, no `enable_irq`) and the group is polled again
-/// without a new interrupt; a poll under budget completes. With REO and
-/// refill rings deep enough (1024) for a backlog larger than one pass
-/// (`DP_MAX_ROUNDS` × `NAPI_BUDGET` = 512 MSDUs), the first pass ends at
-/// full budget and reschedules group 7 (REO2SW1); the second pass, with
-/// no device activity in between, drains the rest as a scheduled poll.
-/// A partial batch — fewer than a budget, or exactly one budget followed
-/// by an empty round — completes and reschedules nothing.
+/// Linux pcic.c::ath11k_pcic_ext_grp_napi_poll retains full-budget work
+/// without a second IRQ. NARF's shared owner applies one aggregate allowance;
+/// empty RXDMA error polls also consume work, so actual RX can be below64.
 fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
-    use super::runtime::{DP_MAX_ROUNDS, NAPI_BUDGET};
+    use super::runtime::NAPI_BUDGET;
     const RX_GRP: u32 = 1 << 7;
     check(|| {
         let deep = DpRingSizes {
@@ -1918,90 +1919,66 @@ fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
         let u = up_sizes(wpa2_cfg(), deep)?;
         connect(&u)?;
         pump(&u, 2);
-        let pass = (DP_MAX_ROUNDS * NAPI_BUDGET) as usize;
-        // The device fills the rings once (one model step: MSI on group 7),
-        // then stays silent: every later poll is the runtime's own.
-        let backlog = |u: &Up, n: usize| {
-            let mut st = u.dev.st.borrow_mut();
-            for i in 0..n {
-                st.rx_queue
-                    .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+        for n in [NAPI_BUDGET as usize + 40, 40, NAPI_BUDGET as usize] {
+            {
+                let mut st = u.dev.st.borrow_mut();
+                for i in 0..n {
+                    st.rx_queue
+                        .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+                }
             }
-            drop(st);
+            // One device step produces the entire backlog and one group IRQ.
+            // No further step/interrupt occurs during the software re-polls.
             u.dev.step();
-            let st = u.dev.st.borrow();
-            (st.rx_queue.is_empty(), st.dp_pending & RX_GRP != 0)
-        };
-        let one_pass = |u: &Up| {
-            let mut g = run!(u.shared.lock());
-            g.service();
-            for vdev in g.vdevs.iter_mut() {
-                vdev.link.data_rx.clear();
-            }
-            g.stats
-        };
-        let extra = 40usize;
-        ensure!(
-            backlog(&u, pass + extra) == (true, true),
-            "the whole backlog is on the REO ring, one interrupt raised"
-        );
-        let base = run!(u.shared.lock()).stats;
-        let s1 = one_pass(&u);
-        ensure!(
-            s1.rx_data == base.rx_data + pass as u32,
-            "first pass: DP_MAX_ROUNDS full budgets"
-        );
-        ensure!(
-            s1.dp_napi_resched == base.dp_napi_resched + 1
-                && u.dev.st.borrow().dp_pending & RX_GRP != 0,
-            "full budget to the end: group 7 stays scheduled (pending again)"
-        );
-        ensure!(
-            s1.dp_irqs[7] == base.dp_irqs[7] + 1,
-            "the first pass answered the interrupt"
-        );
-        let s2 = one_pass(&u);
-        ensure!(
-            s2.rx_data == s1.rx_data + extra as u32,
-            "the rest drained without a new interrupt"
-        );
-        // The re-poll is a scheduled NAPI poll, not a new interrupt on
-        // group 7: pass 1 left the group scheduled (see the ensures
-        // above) and pass 2's poll answered the reschedule, not a
-        // fresh MSI. This deliberately does NOT assert on
-        // `dp_polled_without_irq`: that counter is global, and it
-        // moves on every pass whether group 7 does anything or not.
-        // `process_rxdma_err_for` returns processed + 1 (Linux's
-        // `budget - quota`, `quota--` post-decrement; see the
-        // `smoke_ath11k_dp_rxdma_err_link_desc_return` unit test), so
-        // groups 0 and 1 report one unit of work_done on each pass
-        // here from their empty RXDMA error rings, and `service()`
-        // counts that as a fallback poll whenever their interrupt has
-        // not fired. The group-7 premise is covered by the
-        // `dp_irqs[7]` ensure below plus the `rx_data` and
-        // `dp_napi_resched` ensures.
-        ensure!(
-            s2.dp_irqs[7] == s1.dp_irqs[7],
-            "the re-poll took a new interrupt on group 7"
-        );
-        ensure!(
-            s2.dp_napi_resched == s1.dp_napi_resched && u.dev.st.borrow().dp_pending & RX_GRP == 0,
-            "under budget: NAPI completes, nothing rescheduled"
-        );
-        // Partial batches: fewer than one budget, and exactly one budget
-        // (its second round is empty).
-        for n in [extra, NAPI_BUDGET as usize] {
-            ensure!(backlog(&u, n) == (true, true), "batch on the ring");
-            let before = run!(u.shared.lock()).stats;
-            let after = one_pass(&u);
             ensure!(
-                after.rx_data == before.rx_data + n as u32,
-                "batch delivered in one pass"
+                u.dev.st.borrow().rx_queue.is_empty(),
+                "backlog did not fit the real REO ring"
+            );
+            let before = run!(u.shared.lock()).stats;
+            let mut previous = before;
+            for pass in 0..5 {
+                let mut g = run!(u.shared.lock());
+                g.service();
+                for vdev in &mut g.vdevs {
+                    vdev.link.data_rx.clear();
+                }
+                let after = g.stats;
+                ensure!(
+                    after.rx_data - previous.rx_data <= NAPI_BUDGET,
+                    "one service pass exceeded shared RX budget"
+                );
+                if pass == 0 && n > NAPI_BUDGET as usize {
+                    ensure!(
+                        after.rx_data > before.rx_data && after.rx_data < before.rx_data + n as u32,
+                        "large backlog did not stop at a service boundary"
+                    );
+                    ensure!(
+                        u.dev.st.borrow().dp_pending & RX_GRP != 0,
+                        "deferred REO group lost software repoll"
+                    );
+                }
+                previous = after;
+                if after.rx_data == before.rx_data + n as u32
+                    && u.dev.st.borrow().dp_pending & RX_GRP == 0
+                {
+                    break;
+                }
+            }
+            ensure!(
+                previous.rx_data == before.rx_data + n as u32,
+                "scheduled re-polls did not drain exact RX backlog"
             );
             ensure!(
-                after.dp_napi_resched == before.dp_napi_resched
-                    && u.dev.st.borrow().dp_pending & RX_GRP == 0,
-                "partial batch: NAPI completes, no reschedule"
+                previous.dp_irqs[7] == before.dp_irqs[7] + 1,
+                "software re-poll counted another hardware interrupt"
+            );
+            ensure!(
+                previous.rx_queue_full == before.rx_queue_full,
+                "bounded service overflowed its staging queue"
+            );
+            ensure!(
+                u.dev.st.borrow().dp_pending & RX_GRP == 0,
+                "under-budget REO completion remained scheduled"
             );
         }
         Ok(())
@@ -4084,6 +4061,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
         csum_partial: false,
         no_encrypt: false,
         ack_id: None,
+        host: None,
     };
     check(|| {
         ensure!(
@@ -4191,6 +4169,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
                 csum_partial: false,
                 no_encrypt: false,
                 ack_id: None,
+                host: None,
             }
         };
         let mut t = TxQueues::default();

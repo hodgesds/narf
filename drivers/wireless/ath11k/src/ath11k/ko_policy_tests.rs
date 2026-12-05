@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! `ath11k.ko` decisions ([`super::ko_policy`]) against Linux. Every
 //! expected value names its Linux origin; none is read back from the code
@@ -508,165 +513,135 @@ kernel_test_in!(
     smoke_ath11k_ko_external_sme_checks
 );
 
-/// The module copy-mode host charges remain outstanding during async
-/// submission and out-of-order device completion, not just FIFO admission.
-fn smoke_ath11k_ko_tx_ownership_frontier() -> TestResult {
-    use super::ko_tx::{CopyTx, BATCH, CAPACITY};
+/// A later reclaimed skb releases its own handle/slot even when the first
+/// packet remains outstanding; duplicate/reset-era terminals release nothing.
+fn smoke_ath11k_ko_tx_independent_owners() -> TestResult {
+    use super::ko_tx::{CopyTx, Owned, BATCH, CAPACITY};
     run_test(|| {
         let mut q = CopyTx::new();
-        for _ in 0..CAPACITY {
-            ensure!(q.admit(&[0; 60]), "admission capacity too small");
+        for i in 0..CAPACITY {
+            ensure!(q.admit(&[0; 60], i as u64 + 100), "admit full queue");
         }
-        ensure!(!q.admit(&[0; 60]), "full queue did not backpressure");
+        ensure!(!q.admit(&[0; 60], 9999), "full queue did not backpressure");
         let batch = q.take_batch();
         ensure!(
-            batch.len() == BATCH,
-            "submission exceeded its bounded batch"
+            batch.len() == BATCH && q.free() == 0,
+            "submission released ownership"
+        );
+        let first = batch[0].ticket;
+        let second = batch[1].ticket;
+        ensure!(
+            q.complete(second)
+                == Some(Owned {
+                    handle: 101,
+                    len: 60
+                }),
+            "later completion retained behind first frame"
         );
         ensure!(
-            !q.admit(&[0; 60]),
-            "async submission prematurely released host capacity"
-        );
-        let a = batch[0].ticket;
-        let b = batch[1].ticket;
-        q.submitted(a, Ok(11));
-        q.submitted(b, Ok(12));
-        q.terminal(b);
-        ensure!(
-            q.retirable() == (0, 0),
-            "out-of-order completion overtook FIFO head"
+            q.free() == 1 && q.has_pending(),
+            "later completion did not release exactly one slot"
         );
         ensure!(
-            !q.admit(&[0; 60]),
-            "later completion freed capacity before FIFO retirement"
+            q.complete(second).is_none(),
+            "duplicate terminal freed a handle twice"
         );
-        q.terminal(a);
         ensure!(
-            q.retirable() == (2, 120),
-            "ordered byte/packet frontier is wrong"
+            q.admit(&[0; 73], 9000) && q.free() == 0,
+            "freed slot was not reusable"
         );
-        q.retire(2);
+        let cancelled = q.cancel();
         ensure!(
-            q.admit(&[0; 70]) && q.admit(&[0; 80]),
-            "completion did not release exact slots"
+            cancelled.len() == CAPACITY
+                && cancelled.iter().any(|o| o.handle == 9000 && o.len == 73),
+            "cancel lost original length or ownership"
         );
-        ensure!(!q.admit(&[0; 60]), "completion released extra slots");
-        // Immediate runtime rejection is terminal, but cannot pass an older
-        // submitting frame. Purge/reset cancels waiting IDs and both FIFOs.
-        q.submitted(batch[2].ticket, Err(-107));
         ensure!(
-            q.retirable() == (1, 60),
-            "runtime rejection did not become terminal"
+            !q.has_pending() && !q.has_queued() && q.free() == CAPACITY as u32,
+            "cancel retained a source owner"
         );
-        q.submitted(batch[3].ticket, Ok(13));
-        ensure!(
-            q.cancel_ids() == alloc::vec![13],
-            "cancel missed or invented a live status ID"
-        );
-        let stale = batch[3].ticket;
-        q.clear();
-        ensure!(
-            !q.has_pending() && !q.has_queued(),
-            "reset retained source ownership"
-        );
-        ensure!(q.admit(&[0; 91]), "reset did not reopen capacity");
+        ensure!(q.admit(&[0; 91], 9001), "readmit after cancel");
         let new = q.take_batch().remove(0);
-        q.submitted(new.ticket, Ok(14));
-        q.terminal(stale);
         ensure!(
-            q.retirable() == (0, 0),
-            "old completion retired a frame after reset"
+            q.complete(first).is_none(),
+            "stale terminal crossed reset generation"
         );
-        q.terminal(new.ticket);
         ensure!(
-            q.retirable() == (1, 91),
-            "reset lost the original Ethernet length"
+            q.complete(new.ticket)
+                == Some(Owned {
+                    handle: 9001,
+                    len: 91
+                }),
+            "new owner changed"
         );
         Ok(())
     })
 }
 kernel_test_in!(
     "drivers/wireless/ath11k",
-    smoke_ath11k_ko_tx_ownership_frontier
+    smoke_ath11k_ko_tx_independent_owners
 );
 
-/// A bounded scan rotates past an unfinished head rather than permanently
-/// hiding later device completions behind its first64 entries.
-fn smoke_ath11k_ko_tx_status_scan_rotates() -> TestResult {
-    use super::ko_tx::{CopyTx, BATCH};
+fn smoke_ath11k_ko_tx_frame_record_bounds() -> TestResult {
+    use super::ko_tx::frame_window;
     run_test(|| {
-        let mut q = CopyTx::new();
-        for _ in 0..BATCH * 2 {
-            ensure!(q.admit(&[0; 60]), "admit");
-        }
-        let first = q.take_batch();
-        let second = q.take_batch();
-        for (i, frame) in first.iter().chain(&second).enumerate() {
-            q.submitted(frame.ticket, Ok(i as u32 + 1));
-        }
-        let first_ids = q.poll_ids();
-        let second_ids = q.poll_ids();
+        let mut rec = [0u8; 64];
+        rec[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+        rec[16..20].copy_from_slice(&128u32.to_le_bytes());
+        rec[20..24].copy_from_slice(&16u32.to_le_bytes());
+        rec[24..28].copy_from_slice(&60u32.to_le_bytes());
         ensure!(
-            first_ids.len() == BATCH && second_ids.len() == BATCH,
-            "scan budget changed"
+            frame_window(&rec) == Some((0x1010, 60)),
+            "owned frame payload offset/length changed"
         );
+        ensure!(frame_window(&rec[..63]).is_none(), "short record accepted");
+        rec[24..28].copy_from_slice(&120u32.to_le_bytes());
+        ensure!(frame_window(&rec).is_none(), "payload escaped frame buffer");
+        rec[24..28].copy_from_slice(&60u32.to_le_bytes());
+        rec[0..8].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
         ensure!(
-            first_ids[0].1 == 1 && second_ids[0].1 == 65,
-            "scan starved later statuses"
-        );
-        for (ticket, _) in second_ids {
-            q.terminal(ticket);
-        }
-        ensure!(
-            q.retirable() == (0, 0),
-            "scan changed FIFO completion order"
-        );
-        for (ticket, _) in first_ids {
-            q.terminal(ticket);
-        }
-        ensure!(
-            q.retirable() == (128, 7680),
-            "out-of-order statuses lost byte ownership"
+            frame_window(&rec).is_none(),
+            "host pointer overflow accepted"
         );
         Ok(())
     })
 }
 kernel_test_in!(
     "drivers/wireless/ath11k",
-    smoke_ath11k_ko_tx_status_scan_rotates
+    smoke_ath11k_ko_tx_frame_record_bounds
 );
 
-/// Stale loss cleanup must not drop a newer association's admitted frames or
-/// reopen a queue after system suspend won the TX gate.
 fn smoke_ath11k_ko_loss_cleanup_lifecycle_winner() -> TestResult {
     use super::ko_tx::{link_loss_cleanup_needed, CopyTx};
     run_test(|| {
         let mut q = CopyTx::new();
-        ensure!(q.admit(&[1; 60]), "old association admission");
-        // Loss publishes down/paused while holding MAC, then releases MAC to
-        // take TX gate. A new gated association wins, cancels old ownership,
-        // admits its own frames, and only then releases the gate.
-        q.clear();
-        ensure!(q.admit(&[2; 70]), "new association admission");
+        ensure!(q.admit(&[1; 60], 1), "old association");
+        let old = q.take_batch().remove(0).ticket;
+        ensure!(q.cancel().len() == 1, "old owner not cancelled");
+        ensure!(q.admit(&[2; 70], 2), "new association");
         if link_loss_cleanup_needed(true, false, false) {
-            q.clear();
+            q.cancel();
         }
         let new = q.take_batch();
         ensure!(
             new.len() == 1 && new[0].frame == [2; 70],
-            "stale loss erased the new association"
+            "stale loss erased new association"
+        );
+        ensure!(
+            q.complete(old).is_none(),
+            "old terminal consumed new association"
         );
         ensure!(
             !link_loss_cleanup_needed(false, true, false),
-            "loss would reopen suspended TX"
+            "loss would reopen suspend"
         );
         ensure!(
             !link_loss_cleanup_needed(false, false, true),
-            "loss would reopen failed/removed TX"
+            "loss would reopen removal"
         );
         ensure!(
             link_loss_cleanup_needed(false, false, false),
-            "active disconnected queue was not purged"
+            "active loss not cleaned"
         );
         Ok(())
     })
