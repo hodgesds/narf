@@ -67,6 +67,32 @@ pub(super) fn rss_configuration(queues: u8, key: &[u8; 40]) -> Result<[u8; 176],
     Ok(bytes)
 }
 
+/// Total RX queues (fallback queue 0 plus RSS data queues) for an online
+/// CPU count, following Linux's queue-count rule
+/// (`iwl_pcie_set_interrupt_capa`, `pcie/trans.c:1615-1664`,
+/// torvalds/linux `fe6ff8d5`, v7.4-rc5): `max_irqs =
+/// min(num_online_cpus() + 2, IWL_MAX_RX_HW_QUEUES)` (16,
+/// `iwl-trans.h:278`), and with the full vector allocation `num_rxqs =
+/// num_irqs - 1`, i.e. one queue per online CPU plus the fallback. Two
+/// NARF-side bounds differ from Linux's arithmetic. The floor is 3, not 2:
+/// the validated 3-queue configuration stays the minimum, so a 1-2 CPU
+/// machine keeps today's behaviour instead of dropping to Linux's 2. The
+/// cap is the hardware max 16, not Linux's 15: Linux's 15 is the
+/// `def_irq` vector reservation, and NARF routes every queue to the single
+/// retained RX vector (per-queue vectors are a separate issue), so no
+/// vector is reserved. The count is decided once at probe time
+/// (`Hardware::new`) and survives firmware restarts; Linux likewise fixes
+/// `num_rxqs` at probe and does not resize it on CPU hotplug.
+pub(super) const fn receive_queue_count_for(cpus: u32) -> u8 {
+    let added = cpus.saturating_add(1);
+    let scaled = if added < 16 { added } else { 16 };
+    if scaled < 3 {
+        3
+    } else {
+        scaled as u8
+    }
+}
+
 /// Correlated all-queue prefix proof. `queue` in observe comes from the
 /// retained RFH ring that copied the packet, never from firmware payload.
 /// A command ACK, an empty queue or one queue's marker cannot release DMA
@@ -229,8 +255,88 @@ mod tests {
         }
         TestResult::Pass
     }
+    fn smoke_receive_queue_count_scales_with_cpus_and_sixteen_queue_wire() -> TestResult {
+        // Linux's rule (`iwl_pcie_set_interrupt_capa`, torvalds/linux
+        // `fe6ff8d5`): one queue per online CPU plus the fallback, capped
+        // at the 16-queue hardware max, with NARF's 3-queue floor.
+        for (cpus, want) in [
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 4),
+            (7, 8),
+            (8, 9),
+            (14, 15),
+            (15, 16),
+            (16, 16),
+            (64, 16),
+        ] {
+            if receive_queue_count_for(cpus) != want {
+                return TestResult::Fail("RSS queue count does not scale with CPUs (cap 16)");
+            }
+        }
+        let key = core::array::from_fn(|i| i as u8 + 1);
+        let rss = rss_configuration(16, &key).unwrap();
+        if rss[..8] != [1, 0, 0, 0, 0x3f, 0, 0, 0]
+            || rss[8..48] != key
+            || rss[48..]
+                .iter()
+                .enumerate()
+                .any(|(i, q)| *q != 1 + (i % 15) as u8)
+            || rss_configuration(1, &key).is_ok()
+            || rss_configuration(17, &key).is_ok()
+        {
+            return TestResult::Fail("RSS 16-queue indirection or queue-count bound");
+        }
+        let mut queues = Vec::new();
+        for queue in 1..=15u8 {
+            queues.push(QueueDma {
+                queue,
+                status: 0x11000 + u64::from(queue) * 0x1000,
+                free: 0x12000 + u64::from(queue) * 0x1000,
+                used: 0x13000 + u64::from(queue) * 0x1000,
+                free_write: 504,
+                depth: 512,
+            });
+        }
+        let bytes = queue_configuration(&queues).unwrap();
+        if bytes.len() != 4 + 32 * 15
+            || bytes[0] != 15
+            || bytes[4 + 32 * 14] != 15
+            || queue_configuration(&{
+                let mut all = queues;
+                all.push(QueueDma {
+                    queue: 16,
+                    status: 0x21000,
+                    free: 0x22000,
+                    used: 0x23000,
+                    free_write: 504,
+                    depth: 512,
+                });
+                all
+            })
+            .is_ok()
+        {
+            return TestResult::Fail("RFH 16-queue configuration extent or bound");
+        }
+        let mut prefix = Prefix::new(16, 0x12345678, None).unwrap();
+        let marker = [8, 0, 0, 0, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12];
+        if prefix.mask() != 0xffff
+            || prefix.observe(0, &marker) != Ok(false)
+            || prefix.mask() != 0xfffe
+            || prefix.observe(0, &marker).is_ok()
+            || Prefix::new(17, 0x12345678, None).is_ok()
+        {
+            return TestResult::Fail("RFH 16-queue all-queue prefix mask or bound");
+        }
+        TestResult::Pass
+    }
     kernel_test_in!(
         "drivers/wireless/iwlwifi/rx_queues",
         smoke_rfh_rss_native_literals_and_exact_all_queue_prefix
+    );
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/rx_queues",
+        smoke_receive_queue_count_scales_with_cpus_and_sixteen_queue_wire
     );
 }

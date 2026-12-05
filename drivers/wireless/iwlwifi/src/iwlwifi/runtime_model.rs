@@ -387,6 +387,12 @@ pub(in crate::iwlwifi) fn create_for_format(
         // Real association immediately closes/reserves its own generation.
         rx_epoch: rx_epoch::State::model(),
         receive_queues: rx_multi::State::default(),
+        // Fixtures pin the 3-queue baseline: the RFH/RSS/IVAR actors assert
+        // exactly two additional rings, whatever the test guest's vCPU
+        // count. Production `Hardware::new` scales this with online CPUs
+        // (cap 16); the scaled wire layouts are covered by the
+        // `rx_multi` kernel tests.
+        receive_queue_target: 3,
         sources: None,
         rf_policy: None,
         scan_mcc_watch: false,

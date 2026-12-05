@@ -55,7 +55,11 @@ impl Prepared {
 }
 
 pub(super) fn receivers(queues: u8) -> Result<Vec<Queue>, &'static str> {
-    if !(1..=3).contains(&queues) {
+    // Total RX queues including fallback 0; the probe-time target scales
+    // with online CPUs up to the 16-queue hardware max (Linux `num_rxqs`
+    // rule), so the per-queue replay state must admit the same bound the
+    // RFH/RSS/IVAR wire contracts already accept.
+    if !(1..=16).contains(&queues) {
         return Err("MVM native RFH queue count outside retained profile");
     }
     let mut receivers = Vec::new();
