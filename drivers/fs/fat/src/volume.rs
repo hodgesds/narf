@@ -619,7 +619,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let mut io = self.io.lock().await;
         let lbs = io.lbs;
         let bytes = src.len().min(io.max_write_bytes);
-        if lbs != self.bpb.bytes_per_sec as usize || bytes < lbs || !src.len().is_multiple_of(lbs) {
+        if lbs != self.bpb.bytes_per_sec as usize || bytes < lbs || src.len() % lbs != 0 {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
         let end = lba.checked_add((bytes / lbs) as u64);
