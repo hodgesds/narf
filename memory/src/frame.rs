@@ -3227,6 +3227,22 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
             account_numa_allocation(preferred, node, 1u64 << order);
             return Ok(buddy::frame_from_no(no));
         }
+        // The slab hoards emptied frames per size class instead of freeing
+        // them to the buddy (see `slab::reclaim_empty_frames_to_buddy`), so
+        // a masked allocation can fail while free memory sits parked in the
+        // slab — the same trap `alloc_pages_on_ctx` and
+        // `alloc_frame_on_inner_ctx` already close with a direct-reclaim
+        // retry. Reclaimed frames land in the per-CPU caches (`free_frame`
+        // routes order-0 frees there), so drain them into the zone before
+        // retrying; without the drain the retry would look in the same
+        // empty zone and fail again.
+        if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
+            if let Some(no) = with_node_frame_caches_drained(node, |zone| try_alloc(zone)) {
+                account_allocated_frames(node, 1usize << order);
+                account_numa_allocation(preferred, node, 1u64 << order);
+                return Ok(buddy::frame_from_no(no));
+            }
+        }
     }
     Err(FrameAllocError::Exhausted)
 }
@@ -5669,6 +5685,108 @@ fn smoke_alloc_pages_below_honours_mask() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_below_honours_mask);
+
+/// `alloc_pages_below` must see frames the slab is parking, not only the
+/// buddy: a masked allocation whose buddy (and per-CPU caches) hold nothing
+/// in range must reclaim empty slab frames and retry before reporting
+/// `Exhausted` — the direct-reclaim retry `alloc_pages_on_ctx` and
+/// `alloc_frame_on_inner_ctx` already do. Proved with a one-frame domain:
+/// a probe frame is moved into the slab (a forced class growth pops it
+/// from this CPU's frame cache), the domain is narrowed to that frame
+/// alone so the buddy provably holds nothing in it, and the masked
+/// allocation must still return exactly the probe frame.
+fn smoke_alloc_pages_below_reclaims_slab_frames() -> narf_kernel_test::TestResult {
+    use core::alloc::Layout;
+    use core::ptr::NonNull;
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    const DMA32: u64 = 0xffff_ffff;
+    // Class 6: 1024-byte blocks, 4 per frame — the slab smoke's parking
+    // class. Enough blocks that the class must grow fresh frames no
+    // matter how many free blocks earlier tests left behind.
+    const BLOCKS: usize = 16384;
+    let layout = match Layout::from_size_align(1024, 16) {
+        Ok(l) => l,
+        Err(_) => return TestResult::Fail("bad layout"),
+    };
+    // Bookkeeping first: no heap allocation may run between freeing the
+    // probe and forcing the slab growth below.
+    let mut held: Vec<NonNull<u8>> = Vec::new();
+    if held.try_reserve_exact(BLOCKS).is_err() {
+        return TestResult::Skip("cannot reserve the probe holdings");
+    }
+    // 1. A probe frame below the mask.
+    let probe = match alloc_pages_below(0, DMA32) {
+        Ok(f) => f,
+        Err(_) => return TestResult::Skip("no DMA32 frame for the probe"),
+    };
+    let probe_phys = probe.start_address().raw();
+    let node = phys_to_node(probe_phys);
+    // 2. Drain the caches, then free the probe: it lands in this CPU's
+    // frame cache (or, on a trim, at the head of the zone's order-0
+    // list) — either way the next slab growth takes it first.
+    with_node_frame_caches_drained(node, |_| ());
+    free_pages(probe, 0);
+    // 3. Force slab growth. The first growth pops the probe from the
+    // cache (or zone) into the slab; the rest grow further frames. Every
+    // block is freed below, so each grown frame — the probe's included —
+    // ends up fully free and reclaimable. This runs with IRQs live:
+    // `slab::alloc` asserts a sleepable context in debug builds.
+    for _ in 0..BLOCKS {
+        match crate::slab::alloc(layout) {
+            Ok(p) => held.push(p),
+            Err(_) => {
+                for q in held.iter() {
+                    // SAFETY: allocated just above with `layout`.
+                    unsafe { crate::slab::dealloc(*q, layout) };
+                }
+                return TestResult::Skip("slab growth failed");
+            }
+        }
+    }
+    for q in held.iter() {
+        // SAFETY: allocated above with `layout`, held live since.
+        unsafe { crate::slab::dealloc(*q, layout) };
+    }
+    drop(held);
+    // 4 + 5. IRQs masked from here: nothing may move the probe between
+    // the dry-check and the call under test. Dry-check: the one-frame
+    // domain must be empty in the buddy and the caches, so the probe is
+    // provably slab-parked. The drain also moves any cached frame into
+    // the zone, where `alloc_below` would see it — a hit here means the
+    // growth never took the probe, and the test cannot prove anything.
+    narf_lib::sync::without_interrupts(|| {
+        let probe_frame = probe_phys >> PAGE_SHIFT;
+        let in_buddy =
+            with_node_frame_caches_drained(node, |zone| zone.alloc_below(0, probe_frame + 1));
+        if let Some(found) = in_buddy {
+            free_pages(buddy::frame_from_no(found), 0);
+            return TestResult::Skip("slab growth did not take the probe frame");
+        }
+        // The masked allocation over the one-frame domain must reclaim
+        // the slab and return exactly the probe frame.
+        let limit = probe_phys + PAGE_SIZE - 1;
+        match alloc_pages_below(0, limit) {
+            Ok(f) => {
+                let got = f.start_address().raw();
+                free_pages(f, 0);
+                if got != probe_phys {
+                    return TestResult::Fail(
+                        "masked allocation returned a frame outside its one-frame domain",
+                    );
+                }
+                TestResult::Pass
+            }
+            Err(_) => {
+                TestResult::Fail("masked allocation did not reclaim the slab-parked probe frame")
+            }
+        }
+    })
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_below_reclaims_slab_frames);
 
 /// The node the frame-cache tests allocate on: this CPU's node when it has
 /// memory, else the first node that does. A node can have none at all — in
