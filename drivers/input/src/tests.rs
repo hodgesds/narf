@@ -12092,7 +12092,7 @@ mod smbus_rmi_smokes {
         // read before it was written.
         if !writes[..mask_pos]
             .iter()
-            .any(|(op, c)| *op == OP_READ_BYTE && *c == 0x13)
+            .any(|(op, c, _)| *op == OP_READ_BYTE && *c == 0x13)
         {
             return TestResult::Fail("IRQ mask must be read before it is written");
         }
