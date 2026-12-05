@@ -254,14 +254,23 @@ fn account_freed_frames(node: usize, pages: usize) {
 struct BuddyZoneLock(IrqSafeSpinLock<BuddyZone>);
 
 impl BuddyZoneLock {
-    const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(BuddyZone::new()))
+    const fn new_in_zone(zone: buddy::Zone) -> Self {
+        Self(IrqSafeSpinLock::new(BuddyZone::new_in_zone(zone)))
     }
 }
 
-/// One independently locked buddy free-list per NUMA node. The alignment
-/// prevents the lock words for adjacent nodes from sharing a cache line.
-static ZONES: [BuddyZoneLock; MAX_NUMA_NODES] = [const { BuddyZoneLock::new() }; MAX_NUMA_NODES];
+/// One independently locked buddy free-list per NUMA node and address
+/// zone. The alignment prevents the lock words for adjacent nodes from
+/// sharing a cache line. Indexing is `[node][zone]`: the two zones of a
+/// node are independent locks, so a Dma32 allocation never contends with
+/// a Normal one on the same node, and a frame is filed by its address
+/// into exactly one of them (see [`buddy::Zone`]).
+static ZONES: [[BuddyZoneLock; buddy::NUM_ZONES]; MAX_NUMA_NODES] = [const {
+    [
+        const { BuddyZoneLock::new_in_zone(buddy::Zone::Dma32) },
+        const { BuddyZoneLock::new_in_zone(buddy::Zone::Normal) },
+    ]
+}; MAX_NUMA_NODES];
 static REBALANCE_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// One hold of a node's zone lock on an allocation or free path.
@@ -314,10 +323,10 @@ impl Drop for ZoneGuard {
     }
 }
 
-/// Take `node`'s zone lock for an allocation or free.
+/// Take (`node`, `zone`)'s zone lock for an allocation or free.
 #[inline]
-fn lock_zone(node: usize) -> ZoneGuard {
-    let zone = ZONES[node].0.lock();
+fn lock_zone(node: usize, zone: buddy::Zone) -> ZoneGuard {
+    let zone = ZONES[node][zone.index()].0.lock();
     ZoneGuard {
         #[cfg(feature = "kernel-test")]
         entry: zone.op_stats(),
@@ -493,19 +502,37 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
             "\nframe: node {node}: total {} free {} cached {} pairs {}",
             ALLOC.node_total_frames[node].load(Ordering::Relaxed),
             ALLOC.node_free_frames[node].load(Ordering::Relaxed),
-            FRAME_CACHE_FREE[node].load(Ordering::Relaxed),
-            PAIR_CACHE_FREE[node].load(Ordering::Relaxed),
+            node_cache_free(node),
+            node_pair_cache_free(node),
         )?;
-        let Some(zone) = ZONES[node].0.try_lock() else {
+        // Sum both address zones; the per-zone split is Lane C's
+        // observability work (`/proc/buddyinfo`).
+        let mut listed = 0usize;
+        let mut blocks = [[0usize; BUDDY_ORDER_COUNT]; buddy::NUM_MIGRATE_TYPES];
+        let mut busy = false;
+        for z in 0..buddy::NUM_ZONES {
+            let Some(zone) = ZONES[node][z].0.try_lock() else {
+                busy = true;
+                break;
+            };
+            listed += zone.free_frame_count();
+            for mt in 0..buddy::NUM_MIGRATE_TYPES {
+                for order in 0..=MAX_ORDER {
+                    blocks[mt][order as usize] +=
+                        zone.free_block_count_mt(order, buddy::MigrateType::from_index(mt));
+                }
+            }
+        }
+        if busy {
             write!(out, "; zone busy")?;
             continue;
-        };
-        write!(out, "; listed {}", zone.free_frame_count())?;
+        }
+        write!(out, "; listed {listed}")?;
         for mt in 0..buddy::NUM_MIGRATE_TYPES {
             let kind = buddy::MigrateType::from_index(mt);
             write!(out, "\nframe: node {node} {kind:?} blocks/order:")?;
             for order in 0..=MAX_ORDER {
-                write!(out, " {}", zone.free_block_count_mt(order, kind))?;
+                write!(out, " {}", blocks[mt][order as usize])?;
             }
         }
     }
@@ -651,7 +678,7 @@ pub fn split_block(frame: PhysFrame, order: u8) -> bool {
 // * a cache-lock hold on a free: one chunk linked (64 frames) plus one trim,
 //   which returns at most `free_count` frames — again `batch <<
 //   CACHE_BATCH_SCALE_MAX` plus a chunk — across several zone-lock holds;
-// * a coordinated drain (`with_node_frame_caches_drained`,
+// * a coordinated drain (`with_node_zone_caches_drained`,
 //   `with_node_cache_bypassed`): the drain lock is held from the first cache
 //   to the last, so its section covers whatever the node's caches still hold.
 //   `predrain_node_caches` empties them first in slices with every lock
@@ -899,13 +926,18 @@ fn cache_list_pop(head: &mut u64) -> Option<u64> {
 }
 
 struct CpuFrameCache {
-    nodes: [NodeFrameCache; MAX_NUMA_NODES],
+    /// Per-CPU free-frame cache, split by (node, zone): the two zones
+    /// of a node have separate lists, so a cache can never hand a
+    /// Normal caller a cached Dma32 frame (or vice versa). Splitting —
+    /// rather than tagging entries — makes the zone structural: there
+    /// is no tag to lose or misread on the pop path.
+    nodes: [[NodeFrameCache; buddy::NUM_ZONES]; MAX_NUMA_NODES],
 }
 
 impl CpuFrameCache {
     const fn new() -> Self {
         Self {
-            nodes: [NodeFrameCache::new(); MAX_NUMA_NODES],
+            nodes: [[NodeFrameCache::new(); buddy::NUM_ZONES]; MAX_NUMA_NODES],
         }
     }
 }
@@ -921,14 +953,28 @@ impl CpuFrameCacheLock {
 
 static FRAME_CACHES: [CpuFrameCacheLock; narf_lib::percpu::MAX_CPUS] =
     [const { CpuFrameCacheLock::new() }; narf_lib::percpu::MAX_CPUS];
-// Order-0 frames held in per-CPU caches, per node. The ordinary per-node
-// free-page totals already include them.
-static FRAME_CACHE_FREE: [AtomicUsize; MAX_NUMA_NODES] =
-    [const { AtomicUsize::new(0) }; MAX_NUMA_NODES];
-// Counts free order-1 blocks, not base pages. The ordinary per-node free-page
-// totals already include both frames in every cached pair.
-static PAIR_CACHE_FREE: [AtomicUsize; MAX_NUMA_NODES] =
-    [const { AtomicUsize::new(0) }; MAX_NUMA_NODES];
+// Order-0 frames held in per-CPU caches, per (node, zone). The ordinary
+// per-node free-page totals already include them.
+static FRAME_CACHE_FREE: [[AtomicUsize; buddy::NUM_ZONES]; MAX_NUMA_NODES] =
+    [const { [const { AtomicUsize::new(0) }; buddy::NUM_ZONES] }; MAX_NUMA_NODES];
+// Counts free order-1 blocks, not base pages, per (node, zone). The ordinary
+// per-node free-page totals already include both frames in every cached pair.
+static PAIR_CACHE_FREE: [[AtomicUsize; buddy::NUM_ZONES]; MAX_NUMA_NODES] =
+    [const { [const { AtomicUsize::new(0) }; buddy::NUM_ZONES] }; MAX_NUMA_NODES];
+
+/// Order-0 frames held in per-CPU caches for `node`, both zones.
+fn node_cache_free(node: usize) -> usize {
+    (0..buddy::NUM_ZONES)
+        .map(|z| FRAME_CACHE_FREE[node][z].load(Ordering::Relaxed))
+        .sum()
+}
+
+/// Cached order-1 blocks for `node`, both zones.
+fn node_pair_cache_free(node: usize) -> usize {
+    (0..buddy::NUM_ZONES)
+        .map(|z| PAIR_CACHE_FREE[node][z].load(Ordering::Relaxed))
+        .sum()
+}
 #[cfg(feature = "kernel-test")]
 static PAIR_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "kernel-test")]
@@ -972,7 +1018,7 @@ impl FrameCacheDrain {
     /// drain is never nested inside another drain of the same node: code
     /// running under one (the closure of `with_node_cache_bypassed`) sees the
     /// node's `bypass` set and must not start a second (see
-    /// `with_node_frame_caches_drained`).
+    /// `with_node_zone_caches_drained`).
     fn lock(&self) -> FrameCacheDrainGuard<'_> {
         assert!(
             !self.held_by_this_cpu(),
@@ -1214,7 +1260,14 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
 
     let mut total = 0usize;
     let mut reserved = 0usize;
-    let mut zone0 = ZONES[0].0.lock();
+    // Both zones of node 0, locked in zone order. Early boot is all
+    // below 4 GiB, so the Dma32 zone is populated at donation time and
+    // Normal starts empty until the direct map covers high RAM — but the
+    // split is a property of each frame's address from the start, not a
+    // later carve-out: every donated range is split at the 4 GiB
+    // boundary and each half goes to its own zone.
+    let mut zone0_dma = ZONES[0][buddy::Zone::Dma32.index()].0.lock();
+    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].0.lock();
     // First pass: count total + reserved frames for stats.
     for r in usable {
         let start = r.start.raw();
@@ -1240,27 +1293,38 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
         if region_start >= region_end {
             continue;
         }
-        donate_around_excludes(&mut zone0, region_start, region_end, exclude);
+        // Split at the zone boundary so no donated block straddles
+        // 4 GiB (a block never may — see `buddy::Zone`).
+        let split = region_start.max(buddy::Zone::DMA32_LIMIT_BYTES);
+        if region_start < split.min(region_end) {
+            donate_around_excludes(&mut zone0_dma, region_start, split.min(region_end), exclude);
+        }
+        if split < region_end {
+            donate_around_excludes(&mut zone0_normal, split, region_end, exclude);
+        }
     }
     for node in 0..MAX_NUMA_NODES {
         ALLOC.node_total_frames[node].store(0, Ordering::Relaxed);
         ALLOC.node_free_frames[node].store(0, Ordering::Relaxed);
     }
-    let free = zone0.free_frame_count();
+    let free = zone0_dma.free_frame_count() + zone0_normal.free_frame_count();
     ALLOC.node_total_frames[0].store(free, Ordering::Relaxed);
     ALLOC.node_free_frames[0].store(free, Ordering::Relaxed);
     ALLOC.total_frames.store(total, Ordering::Relaxed);
     ALLOC.reserved_frames.store(reserved, Ordering::Relaxed);
     ALLOC.numa_aware.store(false, Ordering::Relaxed);
-    drop(zone0);
+    drop(zone0_dma);
+    drop(zone0_normal);
     // Opt the LIVE allocator's zones into frame-alloc-audit (no-op unless
     // the feature is set). Standalone unit-test `BuddyZone`s never call
     // this, so their synthetic frame numbers stay out of the global audit
     // bitmap (which would otherwise false-positive on their fabricated
     // 0x100-style frames).
     #[cfg(feature = "frame-alloc-audit")]
-    for zone in &ZONES {
-        zone.0.lock().enable_audit();
+    for zones in &ZONES {
+        for zone in zones {
+            zone.0.lock().enable_audit();
+        }
     }
     // Publish only after every free list and accounting field is complete.
     ALLOC.initialised.store(true, Ordering::Release);
@@ -1314,12 +1378,15 @@ pub fn reserve_for_slab_promotion() {
     }
     let need: usize = ZONES
         .iter()
+        .flat_map(|zones| zones.iter())
         .map(|zone| zone.0.lock().reservation_bytes())
         .sum();
     ensure_bootstrap_headroom(need);
 
-    for zone in &ZONES {
-        zone.0.lock().reserve_growth_capacity();
+    for zones in &ZONES {
+        for zone in zones {
+            zone.0.lock().reserve_growth_capacity();
+        }
     }
     // Give every boot frame a state word, then have each zone mirror its free
     // lists into them: from here a buddy lookup is one load instead of a scan
@@ -1338,16 +1405,20 @@ pub fn reserve_for_slab_promotion() {
     // recorded: mark them all, then let each zone write its free blocks'
     // words (and clear their interiors) over that.
     FRAME_INDEX.fill(buddy::STATE_LEGACY);
-    for (node, zone) in ZONES.iter().enumerate() {
-        zone.0.lock().enable_index(&FRAME_INDEX, node);
+    for (node, zones) in ZONES.iter().enumerate() {
+        for zone in zones {
+            zone.0.lock().enable_index(&FRAME_INDEX, node);
+        }
     }
     // `frame-poison-check`: every free frame holds the poison from here on,
     // and is verified as it is handed out. Boot is single-threaded here, so
     // nothing is freed between a zone's poisoning and the switch.
     #[cfg(feature = "frame-poison-check")]
     {
-        for zone in &ZONES {
-            zone.0.lock().poison_free_blocks();
+        for zones in &ZONES {
+            for zone in zones {
+                zone.0.lock().poison_free_blocks();
+            }
         }
         FRAME_INDEX.enable_content_check();
     }
@@ -1412,8 +1483,13 @@ const _: () = assert!(STATE_SECTION_ORDER <= MAX_ORDER);
 /// One section's worth of zeroed state words, in frames taken from the buddy
 /// (preferring `node`), together with the block that backs them.
 fn alloc_state_section(node: usize) -> Option<(PhysFrame, &'static [AtomicU64])> {
-    let block =
-        alloc_pages_on_inner(node, STATE_SECTION_ORDER, buddy::MigrateType::Unmovable).ok()?;
+    let block = alloc_pages_on_inner_zoned(
+        node,
+        buddy::Zone::Normal,
+        STATE_SECTION_ORDER,
+        buddy::MigrateType::Unmovable,
+    )
+    .ok()?;
     let words = block.start_address().kernel_mut_ptr::<AtomicU64>();
     // SAFETY: `block` is `1 << STATE_SECTION_ORDER` contiguous frames the
     // buddy just handed out, so this code is their only owner; `words` is
@@ -1584,20 +1660,27 @@ pub fn rebalance_to_topology() {
     if ALLOC.numa_aware.load(Ordering::Acquire) || !ALLOC.initialised.load(Ordering::Acquire) {
         return;
     }
-    // Move blocks from zones[0] to their proper node zones.
-    // Always lock the lower node first. Rebalance is a boot-time,
-    // pre-SMP transition; publishing `numa_aware` after every move makes
-    // the completed topology visible atomically to later hot paths.
-    for (target, target_zone) in ZONES.iter().enumerate().skip(1) {
-        let mut src = ZONES[0].0.lock();
-        let mut dst = target_zone.0.lock();
-        src.drain_into(&mut dst, |frame_no| {
-            let phys = frame_no << PAGE_SHIFT;
-            phys_to_node(phys) == target
-        });
+    // Move blocks from zones[0] to their proper node zones, one address
+    // zone at a time — a block never changes zones in the move (see
+    // `BuddyZone::drain_into`). Always lock the lower node first.
+    // Rebalance is a boot-time, pre-SMP transition; publishing
+    // `numa_aware` after every move makes the completed topology visible
+    // atomically to later hot paths.
+    for z in 0..buddy::NUM_ZONES {
+        for (target, target_zones) in ZONES.iter().enumerate().skip(1) {
+            let mut src = ZONES[0][z].0.lock();
+            let mut dst = target_zones[z].0.lock();
+            src.drain_into(&mut dst, |frame_no| {
+                let phys = frame_no << PAGE_SHIFT;
+                phys_to_node(phys) == target
+            });
+        }
     }
-    for (node, zone) in ZONES.iter().enumerate() {
-        let total = zone.0.lock().free_frame_count();
+    for (node, zones) in ZONES.iter().enumerate() {
+        let total: usize = zones
+            .iter()
+            .map(|zone| zone.0.lock().free_frame_count())
+            .sum();
         ALLOC.node_total_frames[node].store(total, Ordering::Relaxed);
         ALLOC.node_free_frames[node].store(total, Ordering::Relaxed);
     }
@@ -1694,8 +1777,19 @@ pub unsafe fn online_memory_range(
         FRAME_CACHE_HOTPLUG_BYPASS[node].store(still_online, Ordering::Release);
         return Err(MemoryHotplugError::Uninitialised);
     }
-    let mut zone = ZONES[node].0.lock();
-    if !zone.can_donate_without_growth(first_frame, frame_count) {
+    // A hotplug range may straddle 4 GiB; split it at the boundary and
+    // donate each half to its own zone. Check both zones' growth
+    // capacity first so a refusal leaves nothing half-donated.
+    let end_frame = first_frame + frame_count;
+    let dma_end = end_frame.min(buddy::Zone::DMA32_LIMIT_FRAME);
+    let normal_start = first_frame.max(buddy::Zone::DMA32_LIMIT_FRAME);
+    let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].0.lock();
+    let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].0.lock();
+    let can_donate = (first_frame >= dma_end
+        || zone_dma.can_donate_without_growth(first_frame, dma_end - first_frame))
+        && (normal_start >= end_frame
+            || zone_normal.can_donate_without_growth(normal_start, end_frame - normal_start));
+    if !can_donate {
         if reused {
             if let Some(range) = ranges
                 .iter_mut()
@@ -1712,12 +1806,18 @@ pub unsafe fn online_memory_range(
         FRAME_CACHE_HOTPLUG_BYPASS[node].store(still_online, Ordering::Release);
         return Err(MemoryHotplugError::MetadataCapacity);
     }
-    zone.donate(first_frame, frame_count);
+    if first_frame < dma_end {
+        zone_dma.donate(first_frame, dma_end - first_frame);
+    }
+    if normal_start < end_frame {
+        zone_normal.donate(normal_start, end_frame - normal_start);
+    }
     if new_sections {
         // Nothing should already list a frame of a section that had no words
         // until now; if something does, bring it into the index rather than
         // leave it on the scanning path. O(free blocks), once per new section.
-        zone.sync_index();
+        zone_dma.sync_index();
+        zone_normal.sync_index();
     }
     account_freed_frames(node, frame_count as usize);
     ALLOC.node_total_frames[node].fetch_add(frame_count as usize, Ordering::Relaxed);
@@ -1725,7 +1825,8 @@ pub unsafe fn online_memory_range(
         .total_frames
         .fetch_add(frame_count as usize, Ordering::Relaxed);
     ONLINE_NODE_MASK.fetch_or(1u64 << node, Ordering::AcqRel);
-    drop(zone);
+    drop(zone_dma);
+    drop(zone_normal);
     drop(ranges);
     notify_memory_hotplug();
     Ok(())
@@ -1748,9 +1849,31 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     let range = ranges[index];
     let first_frame = start.raw() >> PAGE_SHIFT;
     let frame_count = len >> PAGE_SHIFT;
-    let mut zone = ZONES[range.node].0.lock();
-    if !zone.remove_free_range(first_frame, frame_count) {
-        return Err(MemoryHotplugError::Busy);
+    // The range may straddle 4 GiB (online split it across zones);
+    // remove each half from its own zone. If the second half cannot
+    // be removed, the first half is re-donated, so a Busy range is
+    // left exactly as it was (its frames re-seed Movable, as a fresh
+    // donation would).
+    let end_frame = first_frame + frame_count;
+    let dma_end = end_frame.min(buddy::Zone::DMA32_LIMIT_FRAME);
+    let normal_start = first_frame.max(buddy::Zone::DMA32_LIMIT_FRAME);
+    let mut removed_dma = false;
+    if first_frame < dma_end {
+        let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].0.lock();
+        if !zone.remove_free_range(first_frame, dma_end - first_frame) {
+            return Err(MemoryHotplugError::Busy);
+        }
+        removed_dma = true;
+    }
+    if normal_start < end_frame {
+        let mut zone = ZONES[range.node][buddy::Zone::Normal.index()].0.lock();
+        if !zone.remove_free_range(normal_start, end_frame - normal_start) {
+            if removed_dma {
+                let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].0.lock();
+                zone.donate(first_frame, dma_end - first_frame);
+            }
+            return Err(MemoryHotplugError::Busy);
+        }
     }
     account_allocated_frames(range.node, frame_count as usize);
     let remaining = ALLOC.node_total_frames[range.node]
@@ -1767,7 +1890,6 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     if remaining == 0 {
         ONLINE_NODE_MASK.fetch_and(!(1u64 << range.node), Ordering::AcqRel);
     }
-    drop(zone);
     drop(ranges);
     notify_memory_hotplug();
     Ok(range.node)
@@ -2147,10 +2269,10 @@ fn frame_cache_bypassed(node: usize) -> bool {
         || FRAME_CACHE_HOTPLUG_BYPASS[node].load(Ordering::Acquire)
 }
 
-/// Take one order-0 frame straight from `node`'s zone: the path while the
-/// caches are unpublished or bypassed for the node.
-fn alloc_order0_from_zone(node: usize) -> Option<PhysFrame> {
-    let frame = alloc_below_ceiling(&mut lock_zone(node))?;
+/// Take one order-0 frame straight from (`node`, `zone`)'s zone: the path
+/// while the caches are unpublished or bypassed for the node.
+fn alloc_order0_from_zone(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
+    let frame = alloc_below_ceiling(&mut lock_zone(node, zone))?;
     account_allocated_frames(node, 1);
     Some(frame)
 }
@@ -2199,13 +2321,14 @@ fn cache_refill_count(local: &mut NodeFrameCache, tuning: CacheTuning, node: usi
 }
 
 /// Order-0 allocator front-end. Once the frame-state index is live, each CPU
-/// keeps a list of free frames per node and refills it with a whole batch
-/// under one zone-lock acquisition. The per-CPU lock also masks local IRQs,
-/// preventing same-CPU re-entry from duplicating a frame.
-fn alloc_order0_on(node: usize) -> Option<PhysFrame> {
+/// keeps a list of free frames per (node, zone) and refills it with a whole
+/// batch under one zone-lock acquisition. The per-CPU lock also masks local
+/// IRQs, preventing same-CPU re-entry from duplicating a frame. The cache
+/// list is zone-split, so a refill draws only from `zone`'s buddy lists.
+fn alloc_order0_on(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let node = node.min(MAX_NUMA_NODES - 1);
     if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) || frame_cache_bypassed(node) {
-        return alloc_order0_from_zone(node);
+        return alloc_order0_from_zone(node, zone);
     }
 
     let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
@@ -2215,15 +2338,15 @@ fn alloc_order0_on(node: usize) -> Option<PhysFrame> {
     // newly cached frame.
     if frame_cache_bypassed(node) {
         drop(cache);
-        return alloc_order0_from_zone(node);
+        return alloc_order0_from_zone(node, zone);
     }
-    let local = &mut cache.nodes[node];
+    let local = &mut cache.nodes[node][zone.index()];
     // An allocation interrupts a streak of frees (Linux `rmqueue_pcplist`).
     local.free_count >>= 1;
     if let Some(frame) = cache_list_pop(&mut local.frames) {
         FRAME_INDEX.mark_allocated(frame, 0);
         local.count -= 1;
-        FRAME_CACHE_FREE[node].fetch_sub(1, Ordering::Relaxed);
+        FRAME_CACHE_FREE[node][zone.index()].fetch_sub(1, Ordering::Relaxed);
         account_allocated_frames(node, 1);
         #[cfg(feature = "kernel-test")]
         FRAME_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -2234,15 +2357,15 @@ fn alloc_order0_on(node: usize) -> Option<PhysFrame> {
     #[cfg(feature = "kernel-test")]
     FRAME_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     let want = cache_refill_count(local, cache_tuning(node), node);
-    let mut zone = lock_zone(node);
-    let Some(first) = alloc_below_ceiling(&mut zone) else {
-        drop(zone);
+    let mut buddy_zone = lock_zone(node, zone);
+    let Some(first) = alloc_below_ceiling(&mut buddy_zone) else {
+        drop(buddy_zone);
         drop(cache);
-        return alloc_order0_after_drain(node);
+        return alloc_order0_after_drain(node, zone);
     };
     let mut refilled = 0usize;
     for _ in 1..want {
-        let Some(extra) = alloc_below_ceiling(&mut zone) else {
+        let Some(extra) = alloc_below_ceiling(&mut buddy_zone) else {
             break;
         };
         let frame = buddy::frame_no(extra);
@@ -2255,38 +2378,38 @@ fn alloc_order0_on(node: usize) -> Option<PhysFrame> {
             // No state word to link it through (no index section covers the
             // frame), so it cannot be cached: hand it straight back and
             // settle for what the refill has.
-            zone.free(frame, 0);
+            buddy_zone.free(frame, 0);
             break;
         }
         buddy::audit_cached_free(frame);
         refilled += 1;
     }
-    drop(zone);
+    drop(buddy_zone);
     local.count += refilled;
-    FRAME_CACHE_FREE[node].fetch_add(refilled, Ordering::Relaxed);
+    FRAME_CACHE_FREE[node][zone.index()].fetch_add(refilled, Ordering::Relaxed);
     #[cfg(feature = "kernel-test")]
     FRAME_CACHE_REFILLS.fetch_add(1, Ordering::Relaxed);
     account_allocated_frames(node, 1);
     Some(first)
 }
 
-/// `node`'s zone has no order-0 frame. Before the node is reported exhausted,
-/// return to the zone whatever its per-CPU caches hold — every CPU's, an idle
-/// CPU's included — and try once more. Linux drains the per-CPU lists the same
-/// way before an allocation fails (`drain_all_pages` on the direct-reclaim
-/// retry). Without this, memory parked in other CPUs' caches would turn into
-/// allocation failures while still being counted free.
+/// (`node`, `zone`)'s zone has no order-0 frame. Before the zone is reported
+/// exhausted, return to the zone whatever its per-CPU caches hold — every
+/// CPU's, an idle CPU's included — and try once more. Linux drains the
+/// per-CPU lists the same way before an allocation fails (`drain_all_pages`
+/// on the direct-reclaim retry). Without this, memory parked in other CPUs'
+/// caches would turn into allocation failures while still being counted free.
 ///
 /// The caller holds no allocator lock. Skipped, with no lock taken, when the
-/// node's caches are empty.
+/// zone's caches are empty.
 #[cold]
-fn alloc_order0_after_drain(node: usize) -> Option<PhysFrame> {
-    if FRAME_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-        && PAIR_CACHE_FREE[node].load(Ordering::Relaxed) == 0
+fn alloc_order0_after_drain(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
+    if FRAME_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed) == 0
+        && PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed) == 0
     {
         return None;
     }
-    let frame = with_node_frame_caches_drained(node, alloc_below_ceiling)?;
+    let frame = with_node_zone_caches_drained(node, zone, alloc_below_ceiling)?;
     account_allocated_frames(node, 1);
     Some(frame)
 }
@@ -2354,21 +2477,33 @@ fn cache_high_mark(
 /// trim takes from the front. (Linux links first and trims from the back;
 /// either way the frames just freed are the ones that stay.)
 #[inline]
-fn cache_make_room(local: &mut NodeFrameCache, node: usize, incoming: usize, pairs_first: bool) {
+fn cache_make_room(
+    local: &mut NodeFrameCache,
+    node: usize,
+    zone: buddy::Zone,
+    incoming: usize,
+    pairs_first: bool,
+) {
     // A free interrupts a run of refills (Linux `free_frozen_page_commit`).
     local.alloc_factor >>= 1;
     if local.free_count < local.free_cap {
         local.free_count += incoming;
     }
     if local.count + incoming >= local.trim_at {
-        cache_trim(local, node, incoming, pairs_first);
+        cache_trim(local, node, zone, incoming, pairs_first);
     }
 }
 
 /// Slow half of [`cache_make_room`]: re-read the node's sizing and its memory
 /// pressure, and if the cache would be over its mark return a streak's worth
 /// of pages — between one batch and all but one batch (Linux `nr_pcp_free`).
-fn cache_trim(local: &mut NodeFrameCache, node: usize, incoming: usize, pairs_first: bool) {
+fn cache_trim(
+    local: &mut NodeFrameCache,
+    node: usize,
+    zone: buddy::Zone,
+    incoming: usize,
+    pairs_first: bool,
+) {
     let tuning = cache_tuning(node);
     local.free_cap = tuning.batch << CACHE_BATCH_SCALE_MAX;
     let held = local.count + incoming;
@@ -2383,12 +2518,12 @@ fn cache_trim(local: &mut NodeFrameCache, node: usize, incoming: usize, pairs_fi
             .free_count
             .clamp(tuning.batch, (high - tuning.batch).max(tuning.batch))
     };
-    cache_spill(local, node, pages, tuning.batch, pairs_first);
+    cache_spill(local, node, zone, pages, tuning.batch, pairs_first);
 }
 
-/// Return up to `pages` base pages from `local` to `node`'s zone, at most
-/// `batch` pages — and never more than `FRAME_RETURN_CHUNK` blocks — per
-/// zone-lock hold (Linux `free_pcppages_bulk`, called once per batch).
+/// Return up to `pages` base pages from `local` to (`node`, `zone`)'s zone,
+/// at most `batch` pages — and never more than `FRAME_RETURN_CHUNK` blocks —
+/// per zone-lock hold (Linux `free_pcppages_bulk`, called once per batch).
 /// `pairs_first` picks the list to start on; the other is used once it is
 /// empty.
 ///
@@ -2400,6 +2535,7 @@ fn cache_trim(local: &mut NodeFrameCache, node: usize, incoming: usize, pairs_fi
 fn cache_spill(
     local: &mut NodeFrameCache,
     node: usize,
+    zone: buddy::Zone,
     pages: usize,
     batch: usize,
     pairs_first: bool,
@@ -2407,7 +2543,7 @@ fn cache_spill(
     let per_hold = batch.clamp(1, FRAME_RETURN_CHUNK);
     let mut left = pages.min(local.count);
     while left != 0 {
-        let mut zone = lock_zone(node);
+        let mut buddy_zone = lock_zone(node, zone);
         let mut budget = per_hold.min(left);
         let mut frames = 0usize;
         let mut pairs = 0usize;
@@ -2418,7 +2554,7 @@ fn cache_spill(
                 };
                 local.pair_count -= 1;
                 local.count -= 2;
-                zone.free_cached(block, 1);
+                buddy_zone.free_cached(block, 1);
                 pairs += 1;
                 budget = budget.saturating_sub(2);
             } else {
@@ -2426,14 +2562,14 @@ fn cache_spill(
                     break;
                 };
                 local.count -= 1;
-                zone.free_cached(frame, 0);
+                buddy_zone.free_cached(frame, 0);
                 frames += 1;
                 budget -= 1;
             }
         }
-        drop(zone);
-        FRAME_CACHE_FREE[node].fetch_sub(frames, Ordering::Relaxed);
-        PAIR_CACHE_FREE[node].fetch_sub(pairs, Ordering::Relaxed);
+        drop(buddy_zone);
+        FRAME_CACHE_FREE[node][zone.index()].fetch_sub(frames, Ordering::Relaxed);
+        PAIR_CACHE_FREE[node][zone.index()].fetch_sub(pairs, Ordering::Relaxed);
         #[cfg(feature = "kernel-test")]
         FRAME_CACHE_SPILLS.fetch_add(1, Ordering::Relaxed);
         let moved = frames + 2 * pairs;
@@ -2482,17 +2618,19 @@ pub fn drain_all_frame_caches() {
         if node >= MAX_NUMA_NODES {
             break;
         }
-        if FRAME_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-            && PAIR_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-        {
+        if node_cache_free(node) == 0 && node_pair_cache_free(node) == 0 {
             continue;
         }
-        with_node_frame_caches_drained(node, |_| ());
+        // The zone is irrelevant here (`f` ignores it); the drain
+        // covers both zones under the node's bypass.
+        with_node_zone_caches_drained(node, buddy::Zone::Dma32, |_| ());
     }
 }
 
-/// Cache an order-0 free on the calling CPU.
-fn free_order0_to_cache(node: usize, frame: u64) -> CacheFree {
+/// Cache an order-0 free on the calling CPU, on (`node`, `zone`)'s list:
+/// the frame's zone is its address, so it can only ever land in its own
+/// zone's cache.
+fn free_order0_to_cache(node: usize, zone: buddy::Zone, frame: u64) -> CacheFree {
     let node = node.min(MAX_NUMA_NODES - 1);
     if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) || frame_cache_bypassed(node) {
         return CacheFree::Declined;
@@ -2505,7 +2643,7 @@ fn free_order0_to_cache(node: usize, frame: u64) -> CacheFree {
     if frame_cache_bypassed(node) {
         return CacheFree::Declined;
     }
-    let local = &mut cache.nodes[node];
+    let local = &mut cache.nodes[node][zone.index()];
     // The audit (when compiled in) names a double free at its source before
     // the refusal below can hide it.
     buddy::audit_cached_free(frame);
@@ -2515,17 +2653,18 @@ fn free_order0_to_cache(node: usize, frame: u64) -> CacheFree {
         note_refused_free(frame, 0, refusal);
         return CacheFree::AlreadyFree;
     }
-    cache_make_room(local, node, 1, false);
+    cache_make_room(local, node, zone, 1, false);
     let linked = cache_list_push(&mut local.frames, frame, word);
     debug_assert!(linked);
     local.count += 1;
-    FRAME_CACHE_FREE[node].fetch_add(1, Ordering::Relaxed);
+    FRAME_CACHE_FREE[node][zone.index()].fetch_add(1, Ordering::Relaxed);
     CacheFree::Cached
 }
 
-/// Claim a complete UNMOVABLE order-1 block. Misses retain the ordinary buddy
-/// path; this cache only holds blocks returned by their previous owners.
-fn alloc_cached_pair(node: usize) -> Option<PhysFrame> {
+/// Claim a complete UNMOVABLE order-1 block from (`node`, `zone`)'s cache.
+/// Misses retain the ordinary buddy path; this cache only holds blocks
+/// returned by their previous owners.
+fn alloc_cached_pair(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) || frame_cache_bypassed(node) {
         return None;
     }
@@ -2534,13 +2673,13 @@ fn alloc_cached_pair(node: usize) -> Option<PhysFrame> {
     if frame_cache_bypassed(node) {
         return None;
     }
-    let local = &mut cache.nodes[node];
+    let local = &mut cache.nodes[node][zone.index()];
     let frame = cache_list_pop(&mut local.pairs)?;
     FRAME_INDEX.mark_allocated(frame, 1);
     local.pair_count -= 1;
     local.count -= 2;
     local.free_count >>= 1;
-    PAIR_CACHE_FREE[node].fetch_sub(1, Ordering::Relaxed);
+    PAIR_CACHE_FREE[node][zone.index()].fetch_sub(1, Ordering::Relaxed);
     account_allocated_frames(node, 2);
     buddy::audit_cached_alloc(frame);
     buddy::audit_cached_alloc(frame + 1);
@@ -2549,11 +2688,11 @@ fn alloc_cached_pair(node: usize) -> Option<PhysFrame> {
     Some(buddy::frame_from_no(frame))
 }
 
-/// Return a complete UNMOVABLE order-1 block. The CPU cache stays locked
-/// until every pair a trim displaces is visible in the buddy, matching the
-/// base-page drain and hot-remove exclusion protocol. No allocation occurs
-/// after owner release.
-fn free_pair_to_cache(node: usize, frame: u64) -> CacheFree {
+/// Return a complete UNMOVABLE order-1 block to (`node`, `zone`)'s cache.
+/// The CPU cache stays locked until every pair a trim displaces is visible
+/// in the buddy, matching the base-page drain and hot-remove exclusion
+/// protocol. No allocation occurs after owner release.
+fn free_pair_to_cache(node: usize, zone: buddy::Zone, frame: u64) -> CacheFree {
     if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) || frame_cache_bypassed(node) {
         return CacheFree::Declined;
     }
@@ -2565,7 +2704,7 @@ fn free_pair_to_cache(node: usize, frame: u64) -> CacheFree {
     if frame_cache_bypassed(node) {
         return CacheFree::Declined;
     }
-    let local = &mut cache.nodes[node];
+    let local = &mut cache.nodes[node][zone.index()];
     buddy::audit_cached_free(frame);
     buddy::audit_cached_free(frame + 1);
     // The block must be a live order-1 block, freed by its head; claiming it
@@ -2574,41 +2713,58 @@ fn free_pair_to_cache(node: usize, frame: u64) -> CacheFree {
         note_refused_free(frame, 1, refusal);
         return CacheFree::AlreadyFree;
     }
-    cache_make_room(local, node, 2, true);
+    cache_make_room(local, node, zone, 2, true);
     let linked = cache_list_push(&mut local.pairs, frame, word);
     debug_assert!(linked);
     local.pair_count += 1;
     local.count += 2;
-    PAIR_CACHE_FREE[node].fetch_add(1, Ordering::Relaxed);
+    PAIR_CACHE_FREE[node][zone.index()].fetch_add(1, Ordering::Relaxed);
     CacheFree::Cached
 }
 
 /// Caller holds this CPU's cache lock, with the node's bypass already
-/// published. Both lists go back to the zone, cache -> zone as always, in
-/// zone-lock holds of at most `FRAME_RETURN_CHUNK` blocks.
-fn drain_cpu_node_cache(cache: &mut CpuFrameCache, node: usize) {
-    let local = &mut cache.nodes[node];
+/// published. Both lists of one zone go back to that zone, cache -> zone
+/// as always, in zone-lock holds of at most `FRAME_RETURN_CHUNK` blocks.
+fn drain_cpu_zone_cache(cache: &mut CpuFrameCache, node: usize, zone: buddy::Zone) {
+    let local = &mut cache.nodes[node][zone.index()];
     if local.count == 0 {
         return;
     }
-    cache_spill(local, node, usize::MAX, FRAME_RETURN_CHUNK, false);
+    cache_spill(local, node, zone, usize::MAX, FRAME_RETURN_CHUNK, false);
     local.free_count = 0;
     local.alloc_factor = 0;
 }
 
-/// One zone-lock hold returning up to `FRAME_RETURN_CHUNK` final-owner
-/// order-0 frames directly to `node`'s zone. Returns how many it took.
+/// Caller holds this CPU's cache lock, with the node's bypass already
+/// published. Both zones' lists go back to their zones, cache -> zone as
+/// always, in zone-lock holds of at most `FRAME_RETURN_CHUNK` blocks.
+fn drain_cpu_node_cache(cache: &mut CpuFrameCache, node: usize) {
+    for z in 0..buddy::NUM_ZONES {
+        drain_cpu_zone_cache(cache, node, buddy::Zone::from_index(z));
+    }
+}
+
+/// One zone-lock hold per zone returning up to `FRAME_RETURN_CHUNK`
+/// final-owner order-0 frames directly to their zones. A chunk may mix
+/// zones (an address-space teardown frees whatever it held); each frame
+/// goes to the zone its address names. Returns how many it took.
 fn free_order0_chunk_direct(node: usize, frames: &[u64]) -> usize {
     debug_assert!(frames.len() <= FRAME_RETURN_CHUNK);
     if frames.is_empty() {
         return 0;
     }
-    let mut zone = lock_zone(node);
     let mut freed = 0usize;
-    for &frame in frames {
-        match zone.try_free_checked(frame, 0, buddy::MigrateType::Unmovable) {
-            Ok(()) => freed += 1,
-            Err(refusal) => note_refused_free(frame, 0, refusal),
+    for z in 0..buddy::NUM_ZONES {
+        let zone = buddy::Zone::from_index(z);
+        let mut guard = lock_zone(node, zone);
+        for &frame in frames {
+            if buddy::Zone::of_frame(frame) != zone {
+                continue;
+            }
+            match guard.try_free_checked(frame, 0, buddy::MigrateType::Unmovable) {
+                Ok(()) => freed += 1,
+                Err(refusal) => note_refused_free(frame, 0, refusal),
+            }
         }
     }
     freed
@@ -2647,32 +2803,50 @@ fn free_order0_chunk_to_zone(node: usize, frames: &[u64]) -> usize {
         return free_order0_chunk_direct(node, frames);
     }
 
-    let local = &mut cache.nodes[node];
-    // Room for the whole chunk first (see `cache_make_room`); a chunk that
-    // turns out to hold uncacheable frames merely trimmed a little early.
-    cache_make_room(local, node, frames.len(), false);
-    // Frames no index section covers cannot be linked; they go to the zone.
+    // Split the chunk by zone: each zone's frames go onto that zone's
+    // cache list, so a cached frame never changes zones.
     let mut direct = [0u64; FRAME_RETURN_CHUNK];
     let mut direct_len = 0usize;
     let mut cached = 0usize;
-    for &frame in frames {
-        let Some(word) = FRAME_INDEX.slot(frame) else {
-            direct[direct_len] = frame;
-            direct_len += 1;
+    for z in 0..buddy::NUM_ZONES {
+        let zone = buddy::Zone::from_index(z);
+        let zone_count = frames
+            .iter()
+            .filter(|&&frame| buddy::Zone::of_frame(frame) == zone)
+            .count();
+        if zone_count == 0 {
             continue;
-        };
-        buddy::audit_cached_free(frame);
-        match FRAME_INDEX.claim_free(frame, 0) {
-            Ok(()) => {
-                let linked = cache_list_push(&mut local.frames, frame, word);
-                debug_assert!(linked);
-                cached += 1;
-            }
-            Err(refusal) => note_refused_free(frame, 0, refusal),
         }
+        let local = &mut cache.nodes[node][z];
+        // Room for this zone's frames first (see `cache_make_room`); a
+        // chunk that turns out to hold uncacheable frames merely trimmed
+        // a little early.
+        cache_make_room(local, node, zone, zone_count, false);
+        // Frames no index section covers cannot be linked; they go to the zone.
+        let mut cached_zone = 0usize;
+        for &frame in frames {
+            if buddy::Zone::of_frame(frame) != zone {
+                continue;
+            }
+            let Some(word) = FRAME_INDEX.slot(frame) else {
+                direct[direct_len] = frame;
+                direct_len += 1;
+                continue;
+            };
+            buddy::audit_cached_free(frame);
+            match FRAME_INDEX.claim_free(frame, 0) {
+                Ok(()) => {
+                    let linked = cache_list_push(&mut local.frames, frame, word);
+                    debug_assert!(linked);
+                    cached_zone += 1;
+                }
+                Err(refusal) => note_refused_free(frame, 0, refusal),
+            }
+        }
+        local.count += cached_zone;
+        FRAME_CACHE_FREE[node][z].fetch_add(cached_zone, Ordering::Relaxed);
+        cached += cached_zone;
     }
-    local.count += cached;
-    FRAME_CACHE_FREE[node].fetch_add(cached, Ordering::Relaxed);
     drop(cache);
     cached + free_order0_chunk_direct(node, &direct[..direct_len])
 }
@@ -2688,9 +2862,7 @@ fn free_order0_chunk_to_zone(node: usize, frames: &[u64]) -> usize {
 /// zone trim performed on each CPU's cache in turn, which any CPU may do.
 /// Frames freed concurrently simply stay for the coordinated pass.
 fn predrain_node_caches(node: usize) {
-    if FRAME_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-        && PAIR_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-    {
+    if node_cache_free(node) == 0 && node_pair_cache_free(node) == 0 {
         return;
     }
     let tuning = cache_tuning(node);
@@ -2701,18 +2873,35 @@ fn predrain_node_caches(node: usize) {
     for cpu_cache in &FRAME_CACHES {
         for _ in 0..passes {
             let mut cache = cpu_cache.0.lock();
-            let local = &mut cache.nodes[node];
-            if local.count == 0 {
+            let mut any = false;
+            for z in 0..buddy::NUM_ZONES {
+                let local = &mut cache.nodes[node][z];
+                if local.count == 0 {
+                    continue;
+                }
+                any = true;
+                cache_spill(
+                    local,
+                    node,
+                    buddy::Zone::from_index(z),
+                    slice,
+                    FRAME_RETURN_CHUNK,
+                    false,
+                );
+            }
+            if !any {
                 break;
             }
-            cache_spill(local, node, slice, FRAME_RETURN_CHUNK, false);
         }
     }
 }
 
-/// Drain every CPU's cache for one node and run `f` while new cache entries
-/// are bypassed. Lock order is drain -> per-CPU cache -> zone; ordinary paths
-/// take at most one per-CPU cache before the zone and never take a drain lock.
+/// Drain every CPU's cache for one node — both address zones — and run
+/// `f` on (`node`, `zone`)'s lock while new cache entries are bypassed.
+/// The bypass is node-wide, so the drain covers both zones even though
+/// `f` only needs one of them; frames return to their own zones.
+/// Lock order is drain -> per-CPU cache -> zone; ordinary paths take at
+/// most one per-CPU cache before the zone and never take a drain lock.
 ///
 /// When this CPU already holds the node's drain lock — inside the closure of
 /// [`with_node_cache_bypassed`], which keeps the lock while that closure
@@ -2721,12 +2910,16 @@ fn predrain_node_caches(node: usize) {
 /// Taking the drain lock again there would spin forever with interrupts off
 /// on a node whose zone cannot satisfy the allocation. A drain held by
 /// another CPU is waited for as before.
-fn with_node_frame_caches_drained<R>(node: usize, f: impl FnOnce(&mut BuddyZone) -> R) -> R {
+fn with_node_zone_caches_drained<R>(
+    node: usize,
+    zone: buddy::Zone,
+    f: impl FnOnce(&mut BuddyZone) -> R,
+) -> R {
     let node = node.min(MAX_NUMA_NODES - 1);
     let drain = &FRAME_CACHE_DRAIN[node];
     if drain.held_by_this_cpu() {
         debug_assert!(drain.bypass.load(Ordering::Acquire));
-        return f(&mut lock_zone(node));
+        return f(&mut lock_zone(node, zone));
     }
     predrain_node_caches(node);
     let _drain_guard = drain.lock();
@@ -2735,7 +2928,7 @@ fn with_node_frame_caches_drained<R>(node: usize, f: impl FnOnce(&mut BuddyZone)
         let mut cache = cpu_cache.0.lock();
         drain_cpu_node_cache(&mut cache, node);
     }
-    let result = f(&mut lock_zone(node));
+    let result = f(&mut lock_zone(node, zone));
     drain.bypass.store(false, Ordering::Release);
     result
 }
@@ -2855,7 +3048,7 @@ fn buddy_alloc_frame_on_strict(
     } else {
         return Err(FrameAllocError::Exhausted);
     };
-    let frame = alloc_order0_on(zone).ok_or(FrameAllocError::Exhausted)?;
+    let frame = alloc_order0_on(zone, buddy::Zone::Normal).ok_or(FrameAllocError::Exhausted)?;
     account_numa_allocation(preferred, zone, 1);
     Ok(frame)
 }
@@ -2943,13 +3136,13 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
 
     if !ALLOC.numa_aware.load(Ordering::Acquire) {
         // Pre-rebalance: everything's in zones[0].
-        let frame = alloc_order0_on(0).ok_or(FrameAllocError::Exhausted)?;
+        let frame = alloc_order0_on(0, buddy::Zone::Normal).ok_or(FrameAllocError::Exhausted)?;
         account_numa_allocation(node, 0, 1);
         return Ok(frame);
     }
 
     let preferred = node.min(MAX_NUMA_NODES - 1);
-    if let Some(f) = alloc_order0_on(preferred) {
+    if let Some(f) = alloc_order0_on(preferred, buddy::Zone::Normal) {
         account_numa_allocation(preferred, preferred, 1);
         return Ok(f);
     }
@@ -2961,7 +3154,7 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
     let mut order = [0usize; MAX_NUMA_NODES];
     let n = fallback_order(preferred, &mut order);
     for &i in &order[..n] {
-        if let Some(f) = alloc_order0_on(i) {
+        if let Some(f) = alloc_order0_on(i, buddy::Zone::Normal) {
             account_numa_allocation(preferred, i, 1);
             return Ok(f);
         }
@@ -2976,7 +3169,7 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
     }
     let preferred = current_cpu_node().min(MAX_NUMA_NODES - 1);
     for node in 0..MAX_NUMA_NODES {
-        if let Some(f) = alloc_order0_on(node) {
+        if let Some(f) = alloc_order0_on(node, buddy::Zone::Normal) {
             account_numa_allocation(preferred, node, 1);
             return Ok(f);
         }
@@ -2992,6 +3185,31 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
     alloc_pages_on_ctx(node, order, AllocContext::Kernel)
 }
 
+/// Allocate a contiguous `1 << order` block from the default (`Normal`)
+/// zone, on the current CPU's node with cross-node fallback.
+/// (`heap-migration.md` §3.4: `alloc_pages` defaults to `Normal`.)
+pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
+    alloc_pages_zoned(buddy::Zone::Normal, order)
+}
+
+/// Allocate a contiguous `1 << order` block from `zone`, on the current
+/// CPU's node with cross-node fallback. Devices that need 32-bit DMA
+/// addresses request [`buddy::Zone::Dma32`] explicitly; ordinary
+/// allocations use [`alloc_pages`] (`Normal`) and never take Dma32
+/// frames. Free with [`free_pages`].
+pub fn alloc_pages_zoned(zone: buddy::Zone, order: u8) -> Result<PhysFrame, FrameAllocError> {
+    alloc_pages_on_ctx_zoned(current_cpu_node(), zone, order, AllocContext::Kernel)
+}
+
+/// [`alloc_pages_on`] from `zone` instead of the default (`Normal`) zone.
+pub fn alloc_pages_on_zoned(
+    node: usize,
+    zone: buddy::Zone,
+    order: u8,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_pages_on_ctx_zoned(node, zone, order, AllocContext::Kernel)
+}
+
 /// Allocate a contiguous `1 << order` block, classified for
 /// anti-fragmentation grouping by `ctx` (Kernel → UNMOVABLE, User →
 /// MOVABLE). The multi-frame buddy path files the block — and any
@@ -2999,6 +3217,19 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
 /// unmovable and movable contiguous regions don't fragment each other.
 pub fn alloc_pages_on_ctx(
     node: usize,
+    order: u8,
+    ctx: AllocContext,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_pages_on_ctx_zoned(node, buddy::Zone::Normal, order, ctx)
+}
+
+/// [`alloc_pages_on_ctx`] from `zone` instead of the default (`Normal`)
+/// zone. The retry ladder (slab reclaim, cache drain, direct
+/// compaction) stays within `zone`: a Dma32 request fails rather than
+/// falling back to Normal, like Linux's `GFP_DMA32`.
+pub fn alloc_pages_on_ctx_zoned(
+    node: usize,
+    zone: buddy::Zone,
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
@@ -3016,7 +3247,7 @@ pub fn alloc_pages_on_ctx(
             return Err(error);
         }
     };
-    let r = alloc_pages_on_inner(node, order, ctx.migrate_type());
+    let r = alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type());
     // Return empty slab frames to the buddy before trying anything more
     // expensive: the slab hoards emptied frames per size-class rather than
     // freeing them to the buddy (see `slab::reclaim_empty_frames_to_buddy`), so
@@ -3027,7 +3258,7 @@ pub fn alloc_pages_on_ctx(
     let r = if r.is_err()
         && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
     {
-        alloc_pages_on_inner(node, order, ctx.migrate_type())
+        alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type())
     } else {
         r
     };
@@ -3042,11 +3273,11 @@ pub fn alloc_pages_on_ctx(
     // sit in another node's caches needs them back in the zones too.
     let r = if r.is_err() {
         drain_all_frame_caches();
-        alloc_pages_on_inner(node, order, ctx.migrate_type())
+        alloc_pages_on_inner_zoned(node, zone, order, ctx.migrate_type())
     } else {
         r
     };
-    let r = retry_after_direct_compaction(r, node, order, ctx.migrate_type());
+    let r = retry_after_direct_compaction(r, node, zone, order, ctx.migrate_type());
     if r.is_err() {
         note_block_failure(order, BLOCK_FAIL_BUDDY);
     }
@@ -3074,6 +3305,7 @@ fn note_block_failure(order: u8, reason: u64) {
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,
     node: usize,
+    zone: buddy::Zone,
     order: u8,
     mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
@@ -3081,7 +3313,7 @@ fn retry_after_direct_compaction(
         && order > 0
         && crate::migrate::direct_compact(node.min(MAX_NUMA_NODES - 1), order as usize) > 0
     {
-        return alloc_pages_on_inner(node, order, mt);
+        return alloc_pages_on_inner_zoned(node, zone, order, mt);
     }
     r
 }
@@ -3090,25 +3322,43 @@ fn retry_after_direct_compaction(
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,
     _node: usize,
+    _zone: buddy::Zone,
     _order: u8,
     _mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
     r
 }
 
-fn alloc_pages_on_inner(
+/// The zone an allocation from `zone` actually draws from right now.
+/// While the early-phys ceiling is in force the direct map covers only
+/// sub-4 GiB RAM, so a Normal request is served from Dma32 — the only
+/// mapped RAM — exactly as the pre-zone allocator served every request
+/// below the ceiling. Once the ceiling lifts (`release_early_ceiling`,
+/// after `init_mmu`), Normal serves from Normal and Dma32 is reserved
+/// for 32-bit DMA. Dma32 requests are unaffected either way.
+fn effective_zone(zone: buddy::Zone) -> buddy::Zone {
+    if zone == buddy::Zone::Normal && buddy::early_ceiling_frame() != u64::MAX {
+        buddy::Zone::Dma32
+    } else {
+        zone
+    }
+}
+
+fn alloc_pages_on_inner_zoned(
     node: usize,
+    zone: buddy::Zone,
     order: u8,
     mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return Err(FrameAllocError::Uninitialised);
     }
+    let zone = effective_zone(zone);
     let preferred = node.min(MAX_NUMA_NODES - 1);
     let numa_aware = ALLOC.numa_aware.load(Ordering::Acquire);
     let zone_idx = if numa_aware { preferred } else { 0 };
     if order == 0 {
-        if let Some(frame) = alloc_order0_on(zone_idx) {
+        if let Some(frame) = alloc_order0_on(zone_idx, zone) {
             account_numa_allocation(preferred, zone_idx, 1);
             return Ok(frame);
         }
@@ -3118,7 +3368,7 @@ fn alloc_pages_on_inner(
         let mut fallback_nodes = [0usize; MAX_NUMA_NODES];
         let n = fallback_order(preferred, &mut fallback_nodes);
         for &i in &fallback_nodes[..n] {
-            if let Some(frame) = alloc_order0_on(i) {
+            if let Some(frame) = alloc_order0_on(i, zone) {
                 account_numa_allocation(preferred, i, 1);
                 return Ok(frame);
             }
@@ -3134,17 +3384,17 @@ fn alloc_pages_on_inner(
         }
     };
     if order == 1 && mt == buddy::MigrateType::Unmovable {
-        if let Some(frame) = alloc_cached_pair(zone_idx) {
+        if let Some(frame) = alloc_cached_pair(zone_idx, zone) {
             account_numa_allocation(preferred, zone_idx, 2);
             return Ok(frame);
         }
     }
     let first_try = {
-        let mut zone = lock_zone(zone_idx);
-        try_alloc(&mut zone)
+        let mut buddy_zone = lock_zone(zone_idx, zone);
+        try_alloc(&mut buddy_zone)
     };
     if let Some(no) =
-        first_try.or_else(|| with_node_frame_caches_drained(zone_idx, |zone| try_alloc(zone)))
+        first_try.or_else(|| with_node_zone_caches_drained(zone_idx, zone, |z| try_alloc(z)))
     {
         account_allocated_frames(zone_idx, 1usize << order);
         account_numa_allocation(preferred, zone_idx, 1u64 << order);
@@ -3158,17 +3408,17 @@ fn alloc_pages_on_inner(
     let n = fallback_order(preferred, &mut fallback_nodes);
     for &i in &fallback_nodes[..n] {
         if order == 1 && mt == buddy::MigrateType::Unmovable {
-            if let Some(frame) = alloc_cached_pair(i) {
+            if let Some(frame) = alloc_cached_pair(i, zone) {
                 account_numa_allocation(preferred, i, 2);
                 return Ok(frame);
             }
         }
         let first_try = {
-            let mut zone = lock_zone(i);
-            try_alloc(&mut zone)
+            let mut buddy_zone = lock_zone(i, zone);
+            try_alloc(&mut buddy_zone)
         };
         if let Some(no) =
-            first_try.or_else(|| with_node_frame_caches_drained(i, |zone| try_alloc(zone)))
+            first_try.or_else(|| with_node_zone_caches_drained(i, zone, |z| try_alloc(z)))
         {
             account_allocated_frames(i, 1usize << order);
             account_numa_allocation(preferred, i, 1u64 << order);
@@ -3185,6 +3435,11 @@ fn alloc_pages_on_inner(
 /// `dma_set_coherent_mask` + `dma_alloc_coherent` contract for a
 /// device whose coherent DMA mask is `limit_phys` (e.g. 32-bit masks:
 /// `limit_phys = 0xffff_ffff`).
+///
+/// Serves from the Dma32 zone of each node; a limit that admits frames
+/// at or above 4 GiB also tries the Normal zone of each node. A 32-bit
+/// request therefore never dips into Normal, and never returns a frame
+/// above the limit.
 ///
 /// Returns `Exhausted` — never a frame above the limit — when no block
 /// fits, including when `limit_phys` lies below all managed RAM. The
@@ -3211,6 +3466,30 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     let preferred = current_cpu_node().min(MAX_NUMA_NODES - 1);
     let mt = AllocContext::Kernel.migrate_type();
     let try_alloc = |z: &mut BuddyZone| z.alloc_below_mt(order, ceil, mt);
+    // A Normal block's first frame is at or above the Dma32 limit, so
+    // the Normal zone can only serve when the ceiling admits such a
+    // frame. A 32-bit mask never reaches it.
+    let try_normal = ceil > buddy::Zone::DMA32_LIMIT_FRAME;
+    // Try Dma32 first, then Normal (when eligible), on one node, with a
+    // cache drain before giving up on the node.
+    let try_node = |node: usize, drain: bool| -> Option<u64> {
+        for z in 0..buddy::NUM_ZONES {
+            let zone = buddy::Zone::from_index(z);
+            if zone == buddy::Zone::Normal && !try_normal {
+                continue;
+            }
+            let first_try = try_alloc(&mut lock_zone(node, zone));
+            let hit = if drain {
+                first_try.or_else(|| with_node_zone_caches_drained(node, zone, |zb| try_alloc(zb)))
+            } else {
+                first_try
+            };
+            if let Some(no) = hit {
+                return Some(no);
+            }
+        }
+        None
+    };
     // Zone 0 holds everything until `rebalance_to_topology` runs.
     let mut nodes = online_node_mask() | 1;
     while nodes != 0 {
@@ -3219,10 +3498,7 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
         if node >= MAX_NUMA_NODES {
             break;
         }
-        let first_try = try_alloc(&mut lock_zone(node));
-        if let Some(no) =
-            first_try.or_else(|| with_node_frame_caches_drained(node, |zone| try_alloc(zone)))
-        {
+        if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
             account_allocated_frames(node, 1usize << order);
             account_numa_allocation(preferred, node, 1u64 << order);
             return Ok(buddy::frame_from_no(no));
@@ -3237,7 +3513,7 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
         // retrying; without the drain the retry would look in the same
         // empty zone and fail again.
         if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
-            if let Some(no) = with_node_frame_caches_drained(node, |zone| try_alloc(zone)) {
+            if let Some(no) = try_node(node, true) {
                 account_allocated_frames(node, 1usize << order);
                 account_numa_allocation(preferred, node, 1u64 << order);
                 return Ok(buddy::frame_from_no(no));
@@ -3295,19 +3571,24 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
         0
     };
     let frame_no = buddy::frame_no(frame);
+    // The zone is the frame's address: a Dma32 block returns to the
+    // Dma32 zone (and its cache), a Normal block to Normal.
+    let zone = buddy::Zone::of_frame(frame_no);
     let cached = match order {
-        0 => free_order0_to_cache(zone_idx, frame_no),
-        1 if mt == buddy::MigrateType::Unmovable => free_pair_to_cache(zone_idx, frame_no),
+        0 => free_order0_to_cache(zone_idx, zone, frame_no),
+        1 if mt == buddy::MigrateType::Unmovable => free_pair_to_cache(zone_idx, zone, frame_no),
         _ => CacheFree::Declined,
     };
     match cached {
         CacheFree::Cached => account_freed_frames(zone_idx, 1usize << order),
         // Dropped and counted by the cache.
         CacheFree::AlreadyFree => {}
-        CacheFree::Declined => match lock_zone(zone_idx).try_free_checked(frame_no, order, mt) {
-            Ok(()) => account_freed_frames(zone_idx, 1usize << order),
-            Err(refusal) => note_refused_free(frame_no, order, refusal),
-        },
+        CacheFree::Declined => {
+            match lock_zone(zone_idx, zone).try_free_checked(frame_no, order, mt) {
+                Ok(()) => account_freed_frames(zone_idx, 1usize << order),
+                Err(refusal) => note_refused_free(frame_no, order, refusal),
+            }
+        }
     }
 }
 
@@ -3340,7 +3621,15 @@ pub fn reserve_frame_range(base: PhysAddr, count: u64) -> bool {
     }
     let node = node_for_phys(base.raw());
     let first_frame = base.raw() >> 12;
-    let removed = lock_zone(node).remove_free_range(first_frame, count);
+    // A compaction range is one buddy block, which never straddles the
+    // 4 GiB boundary, so the whole range is in one zone.
+    debug_assert_eq!(
+        buddy::Zone::of_frame(first_frame),
+        buddy::Zone::of_frame(first_frame + count - 1),
+        "reserved range crosses the zone boundary"
+    );
+    let zone = buddy::Zone::of_frame(first_frame);
+    let removed = lock_zone(node, zone).remove_free_range(first_frame, count);
     if removed {
         // Handed out like allocations, one order-0 frame each: compaction
         // frees them that way (`free_movable_range`).
@@ -3378,18 +3667,26 @@ pub fn free_movable_range(base: PhysAddr, count: u64) {
     let end = first_frame + count;
     let mut freed = 0usize;
     let mut next = first_frame;
+    // A compaction run is one buddy block, which never straddles the
+    // 4 GiB boundary, so the whole run is in one zone.
+    debug_assert_eq!(
+        buddy::Zone::of_frame(first_frame),
+        buddy::Zone::of_frame(end - 1),
+        "movable range crosses the zone boundary"
+    );
+    let zone = buddy::Zone::of_frame(first_frame);
     // `FRAME_RETURN_CHUNK` frames per zone-lock hold, like every other free.
     // Compaction's own runs are a few frames and stay one hold, as before.
     while next < end {
         let stop = end.min(next + FRAME_RETURN_CHUNK as u64);
-        let mut zone = lock_zone(node);
+        let mut guard = lock_zone(node, zone);
         for frame in next..stop {
-            match zone.try_free_checked(frame, 0, buddy::MigrateType::Movable) {
+            match guard.try_free_checked(frame, 0, buddy::MigrateType::Movable) {
                 Ok(()) => freed += 1,
                 Err(refusal) => note_refused_free(frame, 0, refusal),
             }
         }
-        drop(zone);
+        drop(guard);
         next = stop;
     }
     account_freed_frames(node, freed);
@@ -3493,15 +3790,19 @@ fn buddy_free_frame(f: PhysFrame) {
 /// This is the common accounting/scrub/NUMA path for scalar and batched free.
 fn buddy_return_unreferenced_frame(f: PhysFrame) {
     buddy_prepare_unreferenced_frame(f.start_address());
-    let Some((zone_idx, frame_no)) = buddy_unreferenced_route(f) else {
+    let Some((zone_idx, zone, frame_no)) = buddy_unreferenced_route(f) else {
         return;
     };
-    match free_order0_to_cache(zone_idx, frame_no) {
+    match free_order0_to_cache(zone_idx, zone, frame_no) {
         CacheFree::Cached => account_freed_frames(zone_idx, 1),
         // Dropped and counted by the cache.
         CacheFree::AlreadyFree => {}
         CacheFree::Declined => {
-            match lock_zone(zone_idx).try_free_checked(frame_no, 0, buddy::MigrateType::Unmovable) {
+            match lock_zone(zone_idx, zone).try_free_checked(
+                frame_no,
+                0,
+                buddy::MigrateType::Unmovable,
+            ) {
                 Ok(()) => account_freed_frames(zone_idx, 1),
                 Err(refusal) => note_refused_free(frame_no, 0, refusal),
             }
@@ -3591,8 +3892,10 @@ fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
     scrub_freed_frame(phys);
 }
 
-/// Resolve the allocator destination after final-owner accounting/scrub.
-fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, u64)> {
+/// Resolve the allocator destination after final-owner accounting/scrub:
+/// the NUMA node, the address zone the frame's address names, and the
+/// frame number.
+fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return None;
     }
@@ -3601,7 +3904,8 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, u64)> {
     } else {
         0
     };
-    Some((zone_idx, buddy::frame_no(f)))
+    let frame_no = buddy::frame_no(f);
+    Some((zone_idx, buddy::Zone::of_frame(frame_no), frame_no))
 }
 
 /// Window size for the allocation-free batched free path. A whole
@@ -5583,17 +5887,21 @@ pub fn node_total(node: usize) -> usize {
 }
 
 /// Snapshot the number of free buddy blocks at every order for `node`.
+/// Sums both address zones (the per-zone split is Lane C's
+/// observability work); the shape is unchanged for `/proc/buddyinfo`.
 pub fn node_free_blocks(node: usize) -> [usize; BUDDY_ORDER_COUNT] {
     let mut counts = [0usize; BUDDY_ORDER_COUNT];
     if node >= MAX_NUMA_NODES {
         return counts;
     }
-    let zone = ZONES[node].0.lock();
-    for (order, count) in counts.iter_mut().enumerate() {
-        *count = zone.free_block_count(order as u8);
+    for zone in &ZONES[node] {
+        let zone = zone.0.lock();
+        for (order, count) in counts.iter_mut().enumerate() {
+            *count += zone.free_block_count(order as u8);
+        }
     }
-    counts[0] += FRAME_CACHE_FREE[node].load(Ordering::Relaxed);
-    counts[1] += PAIR_CACHE_FREE[node].load(Ordering::Relaxed);
+    counts[0] += node_cache_free(node);
+    counts[1] += node_pair_cache_free(node);
     counts
 }
 
@@ -5608,9 +5916,11 @@ pub fn is_numa_aware() -> bool {
 /// overlap found. Intended for smoke-test instrumentation, not hot
 /// paths — O(N log N) per zone in total free-block count.
 pub fn validate_no_overlap() -> Result<(), (usize, u64, u8, u8)> {
-    for (i, zone) in ZONES.iter().enumerate() {
-        if let Err((f, oa, ob)) = zone.0.lock().validate_no_overlap() {
-            return Err((i, f, oa, ob));
+    for (i, zones) in ZONES.iter().enumerate() {
+        for zone in zones {
+            if let Err((f, oa, ob)) = zone.0.lock().validate_no_overlap() {
+                return Err((i, f, oa, ob));
+            }
         }
     }
     Ok(())
@@ -5619,14 +5929,31 @@ pub fn validate_no_overlap() -> Result<(), (usize, u64, u8, u8)> {
 fn smoke_buddy_zone_locks_are_independent() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
-    let first = core::ptr::addr_of!(ZONES[0]) as usize;
-    let second = core::ptr::addr_of!(ZONES[1]) as usize;
-    if first & 63 != 0 || second.saturating_sub(first) < 64 {
-        return TestResult::Fail("buddy zone locks share a cache line");
+    // Every (node, zone) lock sits on its own cache line, and locking
+    // one never blocks another — including the two zones of the same
+    // node, which are independent locks by construction.
+    let addrs = [
+        core::ptr::addr_of!(ZONES[0][0]) as usize,
+        core::ptr::addr_of!(ZONES[0][1]) as usize,
+        core::ptr::addr_of!(ZONES[1][0]) as usize,
+        core::ptr::addr_of!(ZONES[1][1]) as usize,
+    ];
+    for (i, &a) in addrs.iter().enumerate() {
+        if a & 63 != 0 {
+            return TestResult::Fail("buddy zone lock is not cache-line aligned");
+        }
+        for &b in &addrs[i + 1..] {
+            if b.saturating_sub(a) < 64 {
+                return TestResult::Fail("buddy zone locks share a cache line");
+            }
+        }
     }
-    let _held = ZONES[0].0.lock();
-    if ZONES[1].0.try_lock().is_none() {
-        return TestResult::Fail("locking one buddy zone blocks another zone");
+    let _held = ZONES[0][0].0.lock();
+    if ZONES[0][1].0.try_lock().is_none() {
+        return TestResult::Fail("locking one zone blocks the other zone of the same node");
+    }
+    if ZONES[1][0].0.try_lock().is_none() {
+        return TestResult::Fail("locking one buddy zone blocks another node");
     }
     TestResult::Pass
 }
@@ -5686,6 +6013,135 @@ fn smoke_alloc_pages_below_honours_mask() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_below_honours_mask);
 
+/// Zone isolation (Phase 1 foundation): a Normal allocation under
+/// pressure, while Dma32 has room, must never hand out a Dma32 frame.
+/// The batch interleaves Dma32 cache fills with Normal allocations so
+/// the split per-CPU caches are exercised — a cache handing a Normal
+/// caller a cached Dma32 frame would fail here, not silently.
+///
+/// On a guest with no RAM above 4 GiB the pressure half cannot run:
+/// Normal allocations fail fast and the test skips once fewer than 128
+/// Normal order-0 frames were obtained. The Dma32 side is asserted
+/// unconditionally. The test therefore gates for real on the 8 GiB
+/// large-memory CI job and passes trivially (skip) on small guests.
+#[cfg(feature = "kernel-test")]
+fn smoke_zone_isolation() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    const DMA32: u64 = 0xffff_ffff;
+    const NORMAL_ORDER0: usize = 512;
+    const NORMAL_PAIRS: usize = 64;
+    const MIN_NORMAL_ORDER0: usize = 128;
+    // Cap the batch at a quarter of the free RAM so the suite keeps
+    // running room; the loops stop early on `Exhausted` either way.
+    let free_total: usize = (0..MAX_NUMA_NODES).map(node_free).sum();
+    let cap = free_total / 4;
+
+    let mut dma32_held: Vec<PhysFrame> = Vec::new();
+    let mut normal_held: Vec<PhysFrame> = Vec::new();
+    let mut normal_pairs: Vec<PhysFrame> = Vec::new();
+    if dma32_held.try_reserve_exact(64).is_err()
+        || normal_held.try_reserve_exact(NORMAL_ORDER0).is_err()
+        || normal_pairs.try_reserve_exact(NORMAL_PAIRS).is_err()
+    {
+        return TestResult::Skip("cannot reserve the probe holdings");
+    }
+    // Dma32 side: fill this CPU's cache with Dma32 frames first, so the
+    // Normal allocations below run while Dma32 cache entries exist.
+    for _ in 0..64 {
+        match alloc_pages_below(0, DMA32) {
+            Ok(f) => dma32_held.push(f),
+            Err(_) => break,
+        }
+    }
+    for f in dma32_held.drain(..32.min(dma32_held.len())) {
+        free_pages(f, 0);
+    }
+    // Normal side, order 0 then order-1 pairs, with a Dma32 cache
+    // refill interleaved halfway through each batch.
+    let mut normal_count = 0usize;
+    for i in 0..NORMAL_ORDER0.min(cap) {
+        if i == NORMAL_ORDER0 / 2 {
+            for _ in 0..32 {
+                match alloc_pages_below(0, DMA32) {
+                    Ok(f) => {
+                        free_pages(f, 0);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        match alloc_pages_zoned(buddy::Zone::Normal, 0) {
+            Ok(f) => {
+                if f.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
+                    for f in normal_held {
+                        free_pages(f, 0);
+                    }
+                    for f in dma32_held {
+                        free_pages(f, 0);
+                    }
+                    return TestResult::Fail(
+                        "Normal order-0 allocation returned a frame below 4 GiB",
+                    );
+                }
+                normal_held.push(f);
+                normal_count += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    for i in 0..NORMAL_PAIRS.min(cap / 2) {
+        if i == NORMAL_PAIRS / 2 {
+            for _ in 0..16 {
+                match alloc_pages_below(0, DMA32) {
+                    Ok(f) => {
+                        free_pages(f, 0);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        match alloc_pages_zoned(buddy::Zone::Normal, 1) {
+            Ok(f) => {
+                if f.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
+                    for f in normal_held {
+                        free_pages(f, 0);
+                    }
+                    for f in normal_pairs {
+                        free_pages(f, 1);
+                    }
+                    for f in dma32_held {
+                        free_pages(f, 0);
+                    }
+                    return TestResult::Fail(
+                        "Normal order-1 allocation returned a frame below 4 GiB",
+                    );
+                }
+                normal_pairs.push(f);
+            }
+            Err(_) => break,
+        }
+    }
+    for f in normal_held {
+        free_pages(f, 0);
+    }
+    for f in normal_pairs {
+        free_pages(f, 1);
+    }
+    for f in dma32_held {
+        free_pages(f, 0);
+    }
+    if normal_count < MIN_NORMAL_ORDER0 {
+        return TestResult::Skip("no RAM above 4 GiB in this guest");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_isolation);
+
 /// `alloc_pages_below` must see frames the slab is parking, not only the
 /// buddy: a masked allocation whose buddy (and per-CPU caches) hold nothing
 /// in range must reclaim empty slab frames and retry before reporting
@@ -5728,7 +6184,11 @@ fn smoke_alloc_pages_below_reclaims_slab_frames() -> narf_kernel_test::TestResul
     // 2. Drain the caches, then free the probe: it lands in this CPU's
     // frame cache (or, on a trim, at the head of the zone's order-0
     // list) — either way the next slab growth takes it first.
-    with_node_frame_caches_drained(node, |_| ());
+    with_node_zone_caches_drained(
+        node,
+        buddy::Zone::of_frame(probe_phys >> PAGE_SHIFT),
+        |_| (),
+    );
     free_pages(probe, 0);
     // 3. Force slab growth. The first growth pops the probe from the
     // cache (or zone) into the slab; the rest grow further frames. Every
@@ -5761,7 +6221,9 @@ fn smoke_alloc_pages_below_reclaims_slab_frames() -> narf_kernel_test::TestResul
     narf_lib::sync::without_interrupts(|| {
         let probe_frame = probe_phys >> PAGE_SHIFT;
         let in_buddy =
-            with_node_frame_caches_drained(node, |zone| zone.alloc_below(0, probe_frame + 1));
+            with_node_zone_caches_drained(node, buddy::Zone::of_frame(probe_frame), |zone| {
+                zone.alloc_below(0, probe_frame + 1)
+            });
         if let Some(found) = in_buddy {
             free_pages(buddy::frame_from_no(found), 0);
             return TestResult::Skip("slab growth did not take the probe frame");
@@ -5941,12 +6403,15 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
             return TestResult::Fail("cannot allocate enough pairs to exercise spill");
         }
         let cpu = current_cpu();
-        let cached_pages = FRAME_CACHES[cpu].0.lock().nodes[node].count;
+        let cached_pages: usize = FRAME_CACHES[cpu].0.lock().nodes[node]
+            .iter()
+            .map(|zone| zone.count)
+            .sum();
         let bounded = cached_pages <= tuning.high_max && cached_pages < 2 * wanted;
-        let cached_before = PAIR_CACHE_FREE[node].load(Ordering::Relaxed);
-        let drained = with_node_frame_caches_drained(node, |zone| {
-            PAIR_CACHE_FREE[node].load(Ordering::Relaxed) == 0
-                && FRAME_CACHE_FREE[node].load(Ordering::Relaxed) == 0
+        let cached_before = node_pair_cache_free(node);
+        let drained = with_node_zone_caches_drained(node, buddy::Zone::Normal, |zone| {
+            node_pair_cache_free(node) == 0
+                && node_cache_free(node) == 0
                 && zone.validate_no_overlap().is_ok()
         });
         let bypassed = with_node_cache_bypassed(node, || {
@@ -5955,7 +6420,7 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
                 Err(_) => return false,
             };
             free_pages(frame, 1);
-            PAIR_CACHE_FREE[node].load(Ordering::Relaxed) == 0
+            node_pair_cache_free(node) == 0
         });
         if !bounded || cached_before == 0 || !drained || !bypassed {
             return TestResult::Fail("pair spill/drain did not preserve the bypass protocol");
@@ -6280,11 +6745,20 @@ mod scale_tests {
     }
 
     fn drain(node: usize) {
-        with_node_frame_caches_drained(node, |_| ());
+        // The zone is irrelevant here (`f` ignores it); the drain
+        // covers both zones under the node's bypass.
+        with_node_zone_caches_drained(node, buddy::Zone::Dma32, |_| ());
     }
 
     fn op_stats(node: usize) -> buddy::ZoneOpStats {
-        ZONES[node].0.lock().op_stats()
+        let mut total = buddy::ZoneOpStats::default();
+        for zone in &ZONES[node] {
+            let stats = zone.0.lock().op_stats();
+            total.frees += stats.frees;
+            total.allocs += stats.allocs;
+            total.find_steps += stats.find_steps;
+        }
+        total
     }
 
     fn reset_holds(node: usize) {
@@ -6740,9 +7214,17 @@ mod scale_tests {
         let outcome = narf_lib::sync::without_interrupts(|| {
             release(&frames);
             let cpu = current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
-            let parked = FRAME_CACHES[cpu].0.lock().nodes[node].count;
-            let frame = alloc_order0_after_drain(node);
-            let left = FRAME_CACHES[cpu].0.lock().nodes[node].count;
+            let parked: usize = FRAME_CACHES[cpu].0.lock().nodes[node]
+                .iter()
+                .map(|zone| zone.count)
+                .sum();
+            // The frames were allocated from the Normal zone, so the
+            // drain-and-retry runs there.
+            let frame = alloc_order0_after_drain(node, buddy::Zone::Normal);
+            let left: usize = FRAME_CACHES[cpu].0.lock().nodes[node]
+                .iter()
+                .map(|zone| zone.count)
+                .sum();
             (parked, frame, left)
         });
         let (parked, frame, left) = outcome;
@@ -6799,14 +7281,20 @@ mod scale_tests {
         if !held {
             return TestResult::Skip("the freed frame did not stay in a per-CPU cache");
         }
-        // Offer it again, both ways a second free could arrive.
+        // Offer it again, both ways a second free could arrive. The frame
+        // came from the Normal zone (`alloc_pages_on`), so both offers
+        // run there.
         let refused = double_frees_refused();
-        if free_order0_to_cache(node, number) != CacheFree::AlreadyFree
+        if free_order0_to_cache(node, buddy::Zone::Normal, number) != CacheFree::AlreadyFree
             || double_frees_refused() != refused + 1
         {
             return TestResult::Fail("the per-CPU cache accepted a frame it already held");
         }
-        if lock_zone(node).try_free_mt(number, 0, buddy::MigrateType::Unmovable) {
+        if lock_zone(node, buddy::Zone::of_frame(number)).try_free_mt(
+            number,
+            0,
+            buddy::MigrateType::Unmovable,
+        ) {
             return TestResult::Fail("the zone accepted a frame a per-CPU cache holds");
         }
 
@@ -6828,11 +7316,9 @@ mod scale_tests {
         }
         let accepted_again = with_node_cache_bypassed(node, || {
             free_pages(pair, 0);
-            let accepted = lock_zone(node).try_free_mt(
-                buddy::frame_no(pair),
-                0,
-                buddy::MigrateType::Unmovable,
-            );
+            // The pair came from the Normal zone (`alloc_pages_on`).
+            let accepted = lock_zone(node, buddy::Zone::of_frame(buddy::frame_no(pair)))
+                .try_free_mt(buddy::frame_no(pair), 0, buddy::MigrateType::Unmovable);
             free_pages(second, 0);
             accepted
         });
