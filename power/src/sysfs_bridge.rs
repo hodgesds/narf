@@ -44,6 +44,8 @@
 //! - Voltage: µV (`voltage_now`)
 //! - Charge/current: µAh/µA for `power_unit == 1`, unsigned magnitudes.
 //! - Energy/power: µWh/µW for `power_unit == 0`.
+//! - Alarm: µWh (`alarm`, writable); the `_BTP` trip point in raw
+//!   capacity units, defaulting to `design_capacity_warning`.
 //! - Unknown ACPI values are device errors, never fabricated readings.
 //! - Temperature: milli-degrees C (`temp`, `trip_point_<i>_temp`)
 //! - Capacity: percentage 0..100 (`capacity`)
@@ -212,6 +214,10 @@ struct BatteryReading {
     info: Result<crate::battery::BatteryInfo, crate::battery::BatteryError>,
     status: Result<crate::battery::BatteryStatus, crate::battery::BatteryError>,
     system_supplied: bool,
+    /// Current `_BTP` trip point in raw capacity units (`None` =
+    /// no alarm armed). Supplied by the owning `BatterySupply`,
+    /// not by the firmware read.
+    alarm: Option<u64>,
 }
 
 fn battery_error(error: crate::battery::BatteryError) -> narf_filesystem::FsError {
@@ -242,7 +248,7 @@ fn battery_capacity(
 }
 
 impl BatteryReading {
-    fn read(bat: &BatteryDevice) -> Self {
+    fn read(bat: &BatteryDevice, alarm: Option<u64>) -> Self {
         let present = bat.present();
         let (info, status) = if matches!(present, Ok(true)) {
             (bat.info(), bat.status())
@@ -257,6 +263,7 @@ impl BatteryReading {
             info,
             status,
             system_supplied: crate::ac::present(),
+            alarm,
         }
     }
 
@@ -323,14 +330,28 @@ impl BatteryReading {
             }
             "capacity" => battery_capacity(info()?, status()?)?,
             "capacity_level" => {
-                let text = if status()?.state.contains(BatteryStateBits::CRITICAL) {
+                let state = status()?;
+                // Linux order (drivers/acpi/battery.c:316-327, pinned
+                // v7.4-rc5 fe6ff8d5): CRITICAL, then LOW when an alarm
+                // is present and capacity_now <= alarm, then FULL,
+                // then NORMAL.
+                let text = if state.state.contains(BatteryStateBits::CRITICAL) {
                     "Critical"
+                } else if self.alarm.is_some_and(|alarm| {
+                    known_battery_value(state.remaining_capacity).is_ok()
+                        && state.remaining_capacity <= alarm
+                }) {
+                    "Low"
                 } else if self.charged() {
                     "Full"
                 } else {
                     "Normal"
                 };
                 return Ok(format!("{text}\n"));
+            }
+            "alarm" => {
+                let alarm = self.alarm.ok_or(FsError::NoDevice)?;
+                return Ok(format!("{}\n", alarm * 1000));
             }
             "voltage_now" => known_battery_value(status()?.present_voltage)? * 1000,
             "voltage_min_design" => known_battery_value(info()?.design_voltage)? * 1000,
@@ -408,6 +429,20 @@ impl BatteryReading {
     }
 }
 
+/// No `_BTP` alarm armed (sentinel for the `AtomicU64` alarm state).
+const BATTERY_ALARM_NONE: u64 = u64::MAX;
+
+/// Parse an `alarm` store (`"123456\n"` µWh -> raw capacity units).
+/// Garbage, a negative, or an empty write is EINVAL — Linux's
+/// `alarm_store` (`drivers/acpi/battery.c:777-795`, pinned v7.4-rc5
+/// `fe6ff8d5`) runs `kstrtoul`, then `alarm = x / 1000`.
+fn parse_alarm_store(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
+    use narf_filesystem::FsError;
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    let microwatt_hours: u64 = text.trim().parse().map_err(|_| FsError::InvalidData)?;
+    Ok(microwatt_hours / 1000)
+}
+
 struct BatterySupply {
     bat: BatteryDevice,
     cache: SupplyCache<BatteryReading>,
@@ -415,11 +450,83 @@ struct BatterySupply {
     unit: core::sync::atomic::AtomicU8,
     unit_publishing: core::sync::atomic::AtomicBool,
     event_queued: core::sync::atomic::AtomicBool,
+    /// Current `_BTP` trip point in raw capacity units;
+    /// `BATTERY_ALARM_NONE` = no alarm (Linux: `battery->alarm`, 0
+    /// when unset — NARF keeps the unset state explicit so an
+    /// alarm of 0, which disables the trip point, stays distinct).
+    alarm: core::sync::atomic::AtomicU64,
+    /// The alarm value `_BTP` was last programmed with;
+    /// `BATTERY_ALARM_NONE` = never programmed. Re-programming
+    /// happens when this differs from `alarm`.
+    armed_alarm: core::sync::atomic::AtomicU64,
 }
 
 impl BatterySupply {
+    /// Current alarm in raw capacity units, if one is armed.
+    fn alarm_value(&self) -> Option<u64> {
+        let alarm = self.alarm.load(core::sync::atomic::Ordering::Acquire);
+        (alarm != BATTERY_ALARM_NONE).then_some(alarm)
+    }
+
+    /// Arm (or re-arm) the `_BTP` trip point from the current
+    /// reading. Linux's `acpi_battery_init_alarm`
+    /// (`drivers/acpi/battery.c:751-764`): the default alarm is
+    /// `design_capacity_warning`, programmed at battery add and
+    /// on every info re-read. The default applies only while no
+    /// alarm is set — a user-stored alarm is preserved across info
+    /// re-reads and only re-programmed. An unknown (`0xFFFFFFFF`)
+    /// or zero warning arms nothing: `_BTP(0)` disables the trip
+    /// point, which is the same observable state as not
+    /// programming it. A failed `_BTP` write leaves the alarm
+    /// remembered and the programming retried on the next fresh
+    /// reading (the firmware cannot gain a `_BTP` method, but a
+    /// swapped battery can carry a different warning).
+    fn try_arm(&self, reading: &BatteryReading) {
+        use core::sync::atomic::Ordering;
+        if self.alarm_value().is_none() {
+            if let Ok(info) = reading.info.as_ref() {
+                let warning = info.design_capacity_warning;
+                if known_battery_value(warning).is_ok() && warning != 0 {
+                    self.alarm.store(warning, Ordering::Release);
+                }
+            }
+        }
+        if let Some(alarm) = self.alarm_value() {
+            if self.armed_alarm.load(Ordering::Acquire) != alarm && self.bat.set_trip(alarm).is_ok()
+            {
+                self.armed_alarm.store(alarm, Ordering::Release);
+            }
+        }
+    }
+
+    /// Store a new alarm value (raw capacity units): remember it
+    /// and program `_BTP` now. Mirrors Linux's `alarm_store`: the
+    /// stored value is kept even if `_BTP` fails (the failure is
+    /// ignored there too); the next fresh reading retries the
+    /// programming.
+    fn set_alarm(&self, raw: u64) {
+        use core::sync::atomic::Ordering;
+        self.alarm.store(raw, Ordering::Release);
+        if self.bat.set_trip(raw).is_ok() {
+            self.armed_alarm.store(raw, Ordering::Release);
+        }
+    }
+
+    /// Forget what `_BTP` was programmed with, so the next fresh
+    /// reading re-programs it with the current alarm — Linux's
+    /// `init_alarm` on an info re-read (`battery.c:1325-1326`).
+    /// Called on an InfoChanged notify; the alarm value itself is
+    /// preserved, so a user-stored alarm survives.
+    fn invalidate_alarm_programming(&self) {
+        self.armed_alarm
+            .store(BATTERY_ALARM_NONE, core::sync::atomic::Ordering::Release);
+    }
+
     fn reading(self: &Arc<Self>) -> Arc<BatteryReading> {
-        let reading = self.cache.read(|| BatteryReading::read(&self.bat));
+        let reading = self
+            .cache
+            .read(|| BatteryReading::read(&self.bat, self.alarm_value()));
+        self.try_arm(&reading);
         if let Some(unit) = reading.unit() {
             use core::sync::atomic::Ordering;
             if self.unit.load(Ordering::Acquire) != unit
@@ -499,7 +606,7 @@ impl BatterySupply {
 pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
     let kobj = class_device_register(class_register("power_supply"), &format!("BAT{index}"));
     kobj.add_symlink("subsystem", "../../../class/power_supply");
-    let initial = BatteryReading::read(&bat);
+    let initial = BatteryReading::read(&bat, None);
     let supply = Arc::new(BatterySupply {
         bat,
         cache: SupplyCache::new(initial),
@@ -507,12 +614,38 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
         unit: core::sync::atomic::AtomicU8::new(0xff),
         unit_publishing: core::sync::atomic::AtomicBool::new(false),
         event_queued: core::sync::atomic::AtomicBool::new(false),
+        alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
+        armed_alarm: core::sync::atomic::AtomicU64::new(BATTERY_ALARM_NONE),
     });
     for &name in BATTERY_COMMON {
         let supply = supply.clone();
         narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, name, move || {
             supply.reading().property(name)
         });
+    }
+    // Writable `alarm` (0644 in Linux, `drivers/acpi/battery.c:766-800`):
+    // the `_BTP` trip point in µWh, µWh in / µWh÷1000 out. Registered
+    // for every battery, like Linux's static attr group; it reads 0
+    // until an alarm is armed. The store keeps the value even when
+    // `_BTP` fails (Linux ignores that failure too) and the next
+    // fresh reading retries the programming.
+    {
+        let show_supply = supply.clone();
+        let store_supply = supply.clone();
+        kobject_add_writable_attr(
+            &kobj,
+            "alarm",
+            move || {
+                show_supply
+                    .alarm_value()
+                    .map_or_else(|| "0\n".to_string(), |alarm| format!("{}\n", alarm * 1000))
+            },
+            move |data| {
+                let raw = parse_alarm_store(data)?;
+                store_supply.set_alarm(raw);
+                Ok(())
+            },
+        );
     }
     let _ = supply.reading();
     // Preserve the existing store, synthetic UUID handling and netlink path;
@@ -523,8 +656,11 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
         event_supply.reading().uevent(&format!("BAT{index}"))
     });
     let weak = Arc::downgrade(&supply);
-    crate::battery::subscribe(move |_| {
+    crate::battery::subscribe(move |event| {
         if let Some(supply) = weak.upgrade() {
+            if *event == crate::battery::BatteryTripEvent::InfoChanged {
+                supply.invalidate_alarm_programming();
+            }
             supply.changed();
         }
     });
@@ -1184,6 +1320,7 @@ mod tests {
                 present_voltage: 11_200,
             }),
             system_supplied: false,
+            alarm: None,
         }
     }
 
@@ -1205,6 +1342,24 @@ mod tests {
         if !matches!(reading.property("charge_now"), Err(FsError::NoDevice)) {
             return TestResult::Fail("energy battery exposed a charge property");
         }
+        // Alarm (Refs #2734): unset reads as NoDevice; a set alarm
+        // at or above remaining capacity reads Low, above it reads
+        // Normal — Linux's CAPACITY_LEVEL order.
+        if !matches!(reading.property("alarm"), Err(FsError::NoDevice)) {
+            return TestResult::Fail("unset alarm must read as NoDevice");
+        }
+        reading.alarm = Some(23_500);
+        if reading.property("alarm").ok().as_deref() != Some("23500000\n") {
+            return TestResult::Fail("alarm must show µWh (raw x 1000)");
+        }
+        if reading.property("capacity_level").ok().as_deref() != Some("Low\n") {
+            return TestResult::Fail("remaining at the alarm must read Low");
+        }
+        reading.alarm = Some(10_000);
+        if reading.property("capacity_level").ok().as_deref() != Some("Normal\n") {
+            return TestResult::Fail("remaining above the alarm must read Normal");
+        }
+        reading.alarm = None;
         let event = reading.uevent("BAT0");
         for name in BATTERY_COMMON.iter().chain(BATTERY_ENERGY) {
             if let Ok(value) = reading.property(name) {
@@ -1251,6 +1406,87 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_real_battery_units_unknown_and_events
+    );
+
+    fn smoke_alarm_store_parses_microwatt_hours() -> TestResult {
+        // Linux alarm_store: kstrtoul, then alarm = x / 1000.
+        if parse_alarm_store(b"5000000\n").ok() != Some(5000) {
+            return TestResult::Fail("alarm store must divide µWh by 1000");
+        }
+        if parse_alarm_store(b"500\n").ok() != Some(0) {
+            return TestResult::Fail("sub-milliunit alarm must truncate to 0");
+        }
+        if parse_alarm_store(b"abc\n").is_ok()
+            || parse_alarm_store(b"-5\n").is_ok()
+            || parse_alarm_store(b"").is_ok()
+        {
+            return TestResult::Fail("garbage alarm store must be InvalidData");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_alarm_store_parses_microwatt_hours
+    );
+
+    fn smoke_battery_alarm_default_store_and_rearm() -> TestResult {
+        // A supply over a synthetic kobject with a fake-path
+        // battery: set_trip evaluates AML and fails in the test
+        // env, which try_arm / set_alarm must tolerate (Linux
+        // ignores the _BTP failure in alarm_store; the value is
+        // kept and programming is retried). (Refs #2734.)
+        use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+        let class = class_register("power_supply");
+        let kobj = class_device_register(class, "BAT0-alarm-test");
+        let mut reading = battery_reading_fixture(0);
+        reading.info.as_mut().unwrap().design_capacity_warning = 5_000;
+        let supply = Arc::new(BatterySupply {
+            bat: crate::battery::BatteryDevice {
+                path: "\\_SB.BAT0".to_string(),
+            },
+            cache: SupplyCache::new(reading),
+            node: Arc::downgrade(&kobj),
+            // Unit 0 already matches the fixture, so reading()
+            // skips unit publishing (and its scheduler spawn).
+            unit: AtomicU8::new(0),
+            unit_publishing: AtomicBool::new(false),
+            event_queued: AtomicBool::new(false),
+            alarm: AtomicU64::new(BATTERY_ALARM_NONE),
+            armed_alarm: AtomicU64::new(BATTERY_ALARM_NONE),
+        });
+        if supply.alarm_value().is_some() {
+            return TestResult::Fail("fresh supply must have no alarm");
+        }
+        // First fresh reading defaults the alarm to the warning
+        // threshold; the failed _BTP write leaves programming
+        // pending, not lost.
+        let _ = supply.reading();
+        if supply.alarm_value() != Some(5_000) {
+            return TestResult::Fail("try_arm must default the alarm to design_capacity_warning");
+        }
+        if supply
+            .armed_alarm
+            .load(core::sync::atomic::Ordering::Acquire)
+            != BATTERY_ALARM_NONE
+        {
+            return TestResult::Fail("failed _BTP write must leave programming pending");
+        }
+        // A stored alarm survives a re-arm: the user value wins
+        // over the warning default.
+        supply.set_alarm(7_000);
+        if supply.alarm_value() != Some(7_000) {
+            return TestResult::Fail("set_alarm must store the new value despite _BTP failing");
+        }
+        supply.invalidate_alarm_programming();
+        let _ = supply.reading();
+        if supply.alarm_value() != Some(7_000) {
+            return TestResult::Fail("user alarm must survive an info re-read re-arm");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_battery_alarm_default_store_and_rearm
     );
 
     fn smoke_supply_cache_invalidation_and_contention() -> TestResult {
