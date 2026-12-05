@@ -4685,9 +4685,14 @@ mod i2c_hid_touch_smokes {
             // register read (4 PDT + F$01 query + F$30 query +
             // 8 F$12 sensor-maximum reads + 1 F$01 status read
             // at bring-up) plus one set-page output report.
+            // Non-quirk output reports go to the output register
+            // (issue #2792, Linux `rmi_write_report`,
+            // `hid-rmi.c:165`): [wOutputRegister 0x0004][length
+            // 2+1+31 = 34][report id][body...].
             let writes = bus.writes();
-            let is_out =
-                |w: &alloc::vec::Vec<u8>, id: u8| w.len() >= 9 && (w[2] >> 4) == 0x02 && w[8] == id;
+            let is_out = |w: &alloc::vec::Vec<u8>, id: u8| {
+                w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == id
+            };
             if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 15 {
                 return TestResult::Fail("probe must issue 15 read-addr output reports");
             }
@@ -6806,7 +6811,10 @@ fn smoke_hid_rmi_transport_write_register_via_output_report() -> TestResult {
     // (page 1, offset 0x42). 19-byte output report (typical
     // Synaptics touchpad reports 1 byte report id + 18 byte body).
     let payload = [0xDEu8, 0xAD, 0xBE];
-    let buf = encode_write_block(0x0142, &payload, 19);
+    let buf = match encode_write_block(0x0142, &payload, 19) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("3-byte write must fit a 19-byte report"),
+    };
     if buf.len() != 19 {
         return TestResult::Fail("output report not padded to declared size");
     }
@@ -6992,6 +7000,326 @@ fn smoke_hid_rmi_attn_report_decode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_attn_report_decode);
+
+fn smoke_hid_rmi_write_block_oversize_rejected() -> TestResult {
+    use crate::hid_rmi::encode_write_block;
+    use crate::rmi4_core::TransportError;
+    // 15 payload bytes + 4 header = 19 fits a 19-byte report.
+    if encode_write_block(0x0142, &[0u8; 15], 19).is_err() {
+        return TestResult::Fail("exact-fit write must succeed");
+    }
+    // 16 payload bytes + 4 header = 20 does not fit: Linux
+    // returns -EINVAL (`hid-rmi.c:275`); the encoder must fail
+    // instead of silently truncating the payload.
+    if encode_write_block(0x0142, &[0u8; 16], 19) != Err(TransportError::Protocol) {
+        return TestResult::Fail("oversize write must fail with Protocol, not truncate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_write_block_oversize_rejected
+);
+
+fn smoke_hid_rmi_sanitize_report_len() -> TestResult {
+    use crate::hid_rmi::sanitize_report_len;
+    if sanitize_report_len(&[0x0B, 0x02, 0xAA, 0xBB]) != 4 {
+        return TestResult::Fail("clean report must keep its length");
+    }
+    if sanitize_report_len(&[0x0B, 0x02, 0xAA, 0xFF, 0xFF]) != 3 {
+        return TestResult::Fail("trailing 0xFF sentinel bytes must be trimmed");
+    }
+    if sanitize_report_len(&[0xFF, 0xFF]) != 0 {
+        return TestResult::Fail("all-sentinel report must sanitize to 0");
+    }
+    if sanitize_report_len(&[]) != 0 {
+        return TestResult::Fail("empty report must sanitize to 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_sanitize_report_len);
+
+fn smoke_hid_rmi_session_read_retries_resend_request() -> TestResult {
+    use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+    use alloc::sync::Arc;
+    use narf_drivers_i2c::I2cBus;
+
+    // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+    // `body` bytes: [len][0x0B][count][body...].
+    fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut framed = alloc::vec![0u8; body.len() + 4];
+        framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+        framed[2] = 0x0B;
+        framed[3] = body.len() as u8;
+        framed[4..].copy_from_slice(body);
+        framed
+    }
+
+    let bus = Arc::new(MockBus::new());
+    let mut hid_desc = make_descriptor_bytes();
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    put16(&mut hid_desc, 10, 64); // wMaxInputLength
+    put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+    bus.stage_read(hid_desc);
+    // RESET sentinel.
+    bus.stage_read(alloc::vec![0u8; 2]);
+    // First read attempt sees nothing: 16 empty polls spend
+    // the attempt's budget (issue #2792 — the pre-fix loop
+    // burned the whole read here and returned Timeout without
+    // ever re-sending the request).
+    for _ in 0..16 {
+        bus.stage_read(alloc::vec![0u8; 2]);
+    }
+    // Second attempt: the device answers.
+    bus.stage_read(read_data_report(&[0xAA, 0xBB]));
+
+    let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+    let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+    run_async(async move {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+        };
+        if drv.bring_up(&policy).await.is_err() {
+            return TestResult::Fail("bring_up failed");
+        }
+        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let mut dst = [0u8; 2];
+        if session.read_block(0x0003, &mut dst).await.is_err() {
+            return TestResult::Fail("read_block must succeed on the re-sent request");
+        }
+        if dst != [0xAA, 0xBB] {
+            return TestResult::Fail("read data wrong after retry");
+        }
+        if session.read_request_pending() {
+            return TestResult::Fail("read_request_pending must clear on success");
+        }
+        // The request went out twice: once per attempt. Output
+        // reports go to the output register (non-quirk path):
+        // [wOutputRegister 0x0004][length][report id 0x0A].
+        let writes = bus.writes();
+        let read_addr = writes
+            .iter()
+            .filter(|w| w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == 0x0A)
+            .count();
+        if read_addr != 2 {
+            return TestResult::Fail("read-address report must be re-sent once (2 total)");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_session_read_retries_resend_request
+);
+
+fn smoke_hid_rmi_session_zero_length_reply_is_protocol_error() -> TestResult {
+    use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+    use crate::rmi4_core::TransportError;
+    use alloc::sync::Arc;
+    use narf_drivers_i2c::I2cBus;
+
+    // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+    // `body` bytes: [len][0x0B][count][body...]. An empty body
+    // is the zero-length reply Linux rejects with -EIO.
+    fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut framed = alloc::vec![0u8; body.len() + 4];
+        framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+        framed[2] = 0x0B;
+        framed[3] = body.len() as u8;
+        framed[4..].copy_from_slice(body);
+        framed
+    }
+
+    let bus = Arc::new(MockBus::new());
+    let mut hid_desc = make_descriptor_bytes();
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    put16(&mut hid_desc, 10, 64); // wMaxInputLength
+    put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+    bus.stage_read(hid_desc);
+    // RESET sentinel.
+    bus.stage_read(alloc::vec![0u8; 2]);
+    // One zero-length reply per attempt (5 attempts).
+    for _ in 0..5 {
+        bus.stage_read(read_data_report(&[]));
+    }
+
+    let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+    let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+    run_async(async move {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+        };
+        if drv.bring_up(&policy).await.is_err() {
+            return TestResult::Fail("bring_up failed");
+        }
+        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let mut dst = [0u8; 2];
+        match session.read_block(0x0003, &mut dst).await {
+            Err(TransportError::Protocol) => {}
+            Ok(()) => return TestResult::Fail("zero-length reply must not succeed"),
+            Err(_) => return TestResult::Fail("zero-length reply must fail with Protocol"),
+        }
+        if session.read_request_pending() {
+            return TestResult::Fail("read_request_pending must clear on failure");
+        }
+        // The request was re-sent on every attempt (5 total).
+        let writes = bus.writes();
+        let read_addr = writes
+            .iter()
+            .filter(|w| w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == 0x0A)
+            .count();
+        if read_addr != 5 {
+            return TestResult::Fail("read-address report must be re-sent on all 5 attempts");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_session_zero_length_reply_is_protocol_error
+);
+
+fn smoke_hid_rmi_session_oversize_write_rejected() -> TestResult {
+    use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+    use crate::rmi4_core::TransportError;
+    use alloc::sync::Arc;
+    use narf_drivers_i2c::I2cBus;
+
+    let bus = Arc::new(MockBus::new());
+    let mut hid_desc = make_descriptor_bytes();
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    put16(&mut hid_desc, 10, 64); // wMaxInputLength
+    put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+    bus.stage_read(hid_desc);
+    bus.stage_read(alloc::vec![0u8; 2]); // RESET sentinel
+
+    let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+    let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+    run_async(async move {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+        };
+        if drv.bring_up(&policy).await.is_err() {
+            return TestResult::Fail("bring_up failed");
+        }
+        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        // 29 payload bytes + 4 header = 33 > 32: must fail
+        // before any bus traffic (no set-page write either).
+        match session.write_block(0x0003, &[0u8; 29]).await {
+            Err(TransportError::Protocol) => {}
+            Ok(()) => return TestResult::Fail("oversize write must not succeed"),
+            Err(_) => return TestResult::Fail("oversize write must fail with Protocol"),
+        }
+        let writes = bus.writes();
+        let set_page = writes
+            .iter()
+            .filter(|w| w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == 0x09)
+            .count();
+        if set_page != 0 {
+            return TestResult::Fail("oversize write must not spend a page switch");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_session_oversize_write_rejected
+);
+
+fn smoke_hid_rmi_session_quirk_uses_set_report() -> TestResult {
+    use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+    use alloc::sync::Arc;
+    use narf_drivers_i2c::I2cBus;
+
+    // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+    // `body` bytes: [len][0x0B][count][body...].
+    fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut framed = alloc::vec![0u8; body.len() + 4];
+        framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+        framed[2] = 0x0B;
+        framed[3] = body.len() as u8;
+        framed[4..].copy_from_slice(body);
+        framed
+    }
+
+    let bus = Arc::new(MockBus::new());
+    let mut hid_desc = make_descriptor_bytes();
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    put16(&mut hid_desc, 10, 64); // wMaxInputLength
+    put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+    bus.stage_read(hid_desc);
+    bus.stage_read(alloc::vec![0u8; 2]); // RESET sentinel
+    bus.stage_read(read_data_report(&[0xAA, 0xBB]));
+
+    let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+    let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+    run_async(async move {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+        };
+        if drv.bring_up(&policy).await.is_err() {
+            return TestResult::Fail("bring_up failed");
+        }
+        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::OUTPUT_SET_REPORT);
+        let mut dst = [0u8; 2];
+        if session.read_block(0x0003, &mut dst).await.is_err() {
+            return TestResult::Fail("quirk-device read_block must succeed");
+        }
+        if dst != [0xAA, 0xBB] {
+            return TestResult::Fail("quirk-device read data wrong");
+        }
+        // The quirk device's output reports go through
+        // SET_REPORT on the command register: [wCommandRegister
+        // 0x0005][(type<<4)|id, opcode 0x03][wDataRegister
+        // 0x0006][length][report id][body...] — the read-addr
+        // report (0x0A) must appear in that framing, and never
+        // in the output-register framing.
+        let writes = bus.writes();
+        let via_set_report = writes
+            .iter()
+            .filter(|w| w.len() >= 9 && (w[2] >> 4) == 0x02 && w[8] == 0x0A)
+            .count();
+        if via_set_report == 0 {
+            return TestResult::Fail("quirk device must send read-addr via SET_REPORT");
+        }
+        let via_output_register = writes
+            .iter()
+            .filter(|w| w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == 0x0A)
+            .count();
+        if via_output_register != 0 {
+            return TestResult::Fail("quirk device must not use the output register");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-rmi",
+    smoke_hid_rmi_session_quirk_uses_set_report
+);
 
 // ─── hid-elan touchpad smoke tests ─────────────────────────────────
 

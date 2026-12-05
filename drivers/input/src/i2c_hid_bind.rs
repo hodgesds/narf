@@ -1421,9 +1421,27 @@ async fn pump_task_inner(
         if let (Some(session), Some(probe), Some(node)) = (&mut rmi_session, &rmi_probe, &rmi_node)
         {
             if payload.first() == Some(&crate::hid_rmi::RMI_ATTN_REPORT_ID) {
-                if let Some(attn) = crate::hid_rmi::AttnReport::decode(payload) {
-                    pump_rmi_attn(session, probe, &attn, &mut rmi_state, node).await;
+                // Sanity-trim trailing 0xFF (issue #2792, Linux
+                // `rmi_check_sanity`, `hid-rmi.c:379`) before
+                // decoding: a sentinel-filled tail would
+                // otherwise decode as extra finger objects.
+                let len = crate::hid_rmi::sanitize_report_len(payload);
+                if len >= 2 {
+                    if let Some(attn) = crate::hid_rmi::AttnReport::decode(&payload[..len]) {
+                        pump_rmi_attn(session, probe, &attn, &mut rmi_state, node).await;
+                    }
                 }
+                continue;
+            }
+            // A read-data report (0x0B) arriving at the pump loop
+            // is unsolicited: register reads run to completion
+            // inside `HidRmiSession::read_block` (which holds
+            // `RMI_READ_REQUEST_PENDING` for their duration), so
+            // no read is ever pending here. Linux drops it in
+            // `rmi_read_data_event` (`hid-rmi.c:363`); falling
+            // through to the PTP / touchscreen / pen branches
+            // would feed register bytes to the wrong decoder.
+            if payload.first() == Some(&crate::hid_rmi::RMI_READ_DATA_REPORT_ID) {
                 continue;
             }
         }
@@ -1539,6 +1557,31 @@ async fn pump_task_inner(
                         pen_node.as_deref(),
                     );
                 }
+            }
+        }
+        // Mouse-emulation fallback re-arm (issue #2792, Linux
+        // `rmi_event`, `hid-rmi.c:419`): a device that fell out
+        // of RMI mode sends report 0x01; re-enter ATTN mode.
+        // Placed after the PTP / touchscreen / pen branches so
+        // a 0x01 claimed by a real generic profile still routes
+        // there first — this only catches otherwise-unrouted
+        // 0x01 reports on an RMI-bound device (a session only
+        // exists once the RMI probe succeeded, so `rmi_probe`
+        // and `rmi_node` are `Some` here too). The mode switch
+        // invalidates the host's picture of touch state — the
+        // device stopped sending ATTN — so live contacts are
+        // released, mirroring the F$01-reset recovery above
+        // minus the control-byte rewrite (no reset was
+        // detected; the F$01 control byte is still programmed).
+        if let (Some(session), Some(probe), Some(node)) = (&mut rmi_session, &rmi_probe, &rmi_node)
+        {
+            if payload.first() == Some(&crate::hid_rmi::RMI_MOUSE_REPORT_ID) {
+                session.invalidate_page_cache();
+                let _ = session
+                    .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
+                    .await;
+                rmi_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                continue;
             }
         }
         // Sensor collections last: their report IDs are distinct
@@ -1818,12 +1861,22 @@ pub(crate) async fn pump_rmi_attn(
                 // Multi-source ATTN: read Data 1 back from the
                 // register — `probe.f12_max_objects()` objects,
                 // decoded at probe time from the F$12 Data-1
-                // descriptor (fallback 5).
+                // descriptor (fallback 5). A failed read-back
+                // is logged, not swallowed: Linux
+                // `rmi_f12_attention` (`rmi_f12.c:256`) logs the
+                // error and returns `IRQ_RETVAL(error)`.
                 let nobj = probe.f12_max_objects();
                 let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
                 match session.read_block(f12.data_base as u16, &mut buf).await {
                     Ok(()) => decode_f12_data1(&buf, nobj).ok(),
-                    Err(_) => None,
+                    Err(e) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  hid-rmi: multi-source F12 ATTN read-back failed ({:?}); frame dropped",
+                            e
+                        );
+                        None
+                    }
                 }
             };
             if let Some(objs) = decoded {
@@ -1862,7 +1915,14 @@ pub(crate) async fn pump_rmi_attn(
                 let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(max_fingers)];
                 match session.read_block(f11.data_base as u16, &mut buf).await {
                     Ok(()) => TouchpadReport::parse(&buf, max_fingers).ok(),
-                    Err(_) => None,
+                    Err(e) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  hid-rmi: multi-source F11 ATTN read-back failed ({:?}); frame dropped",
+                            e
+                        );
+                        None
+                    }
                 }
             };
             if let Some(rep) = decoded {

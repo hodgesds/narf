@@ -2581,6 +2581,92 @@ pub(crate) mod tests {
         smoke_rmi_probe_end_to_end_over_fake_hid
     );
 
+    fn smoke_rmi_transport_read_zero_length_reply_is_protocol_error() -> TestResult {
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        // A zero-length read stages a zero-length read-data reply
+        // ([0x0B, 0]) on every attempt: Linux rejects it with
+        // -EIO (`hid-rmi.c:188`); the transport must fail with
+        // Protocol after re-sending the request on all 5 attempts.
+        let mut dst = [0u8; 0];
+        match transport.read_block(0x0040, &mut dst) {
+            Err(TransportError::Protocol) => {}
+            Ok(()) => return TestResult::Fail("zero-length reply must not succeed"),
+            Err(_) => return TestResult::Fail("zero-length reply must fail with Protocol"),
+        }
+        if transport.read_request_pending() {
+            return TestResult::Fail("read_request_pending must clear on failure");
+        }
+        let fake = transport.into_inner();
+        let read_addr = fake
+            .out_reports
+            .iter()
+            .filter(|r| r.first() == Some(&rmi::RMI_READ_ADDR_REPORT_ID))
+            .count();
+        if read_addr != 5 {
+            return TestResult::Fail("read-address report must be re-sent on all 5 attempts");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_transport_read_zero_length_reply_is_protocol_error
+    );
+
+    fn smoke_rmi_transport_read_retries_resend_on_timeout() -> TestResult {
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        // Read 32 bytes at 0x00F0: the fake stages only the first
+        // 16 bytes (the page image ends at 0xFF), then the staged
+        // queue is empty and the poll times out — on every
+        // attempt. Linux re-sends the request on each of the 5
+        // retries (`hid-rmi.c:188`).
+        let mut dst = [0u8; 32];
+        match transport.read_block(0x00F0, &mut dst) {
+            Err(TransportError::Timeout) => {}
+            Ok(()) => return TestResult::Fail("short read must not succeed"),
+            Err(_) => return TestResult::Fail("short read must fail with Timeout"),
+        }
+        if transport.read_request_pending() {
+            return TestResult::Fail("read_request_pending must clear on failure");
+        }
+        let fake = transport.into_inner();
+        let read_addr = fake
+            .out_reports
+            .iter()
+            .filter(|r| r.first() == Some(&rmi::RMI_READ_ADDR_REPORT_ID))
+            .count();
+        if read_addr != 5 {
+            return TestResult::Fail("read-address report must be re-sent on all 5 attempts");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_transport_read_retries_resend_on_timeout
+    );
+
+    fn smoke_rmi_transport_write_oversize_rejected() -> TestResult {
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        // 16 payload bytes + 4 header = 20 > 19: must fail
+        // before any bus traffic (no set-page write either).
+        match transport.write_block(0x0040, &[0u8; 16]) {
+            Err(TransportError::Protocol) => {}
+            Ok(()) => return TestResult::Fail("oversize write must not succeed"),
+            Err(_) => return TestResult::Fail("oversize write must fail with Protocol"),
+        }
+        let fake = transport.into_inner();
+        if !fake.out_reports.is_empty() {
+            return TestResult::Fail("oversize write must not reach the bus");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_transport_write_oversize_rejected
+    );
+
     fn smoke_rmi_attn_pump_emits_touch_events() -> TestResult {
         let fake = FakeUsbHidIo::new(rmi_page_image());
         let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());

@@ -237,17 +237,28 @@ pub fn encode_set_rmi_mode(mode: u8) -> [u8; 2] {
 ///   [4..4+data.len()] payload
 ///   [..output_report_size] zero-padded by the transport
 /// ```
-pub fn encode_write_block(addr: u16, data: &[u8], output_report_size: usize) -> Vec<u8> {
+/// Returns `Err(TransportError::Protocol)` when the payload
+/// cannot fit the output report (`data.len() + 4 >
+/// output_report_size`) — Linux returns `-EINVAL` there
+/// (`hid-rmi.c:275`); the pre-#2792 encoder silently truncated
+/// the payload and reported success.
+pub fn encode_write_block(
+    addr: u16,
+    data: &[u8],
+    output_report_size: usize,
+) -> Result<Vec<u8>, TransportError> {
+    if data.len() + 4 > output_report_size {
+        return Err(TransportError::Protocol);
+    }
     let mut buf = alloc::vec![0u8; output_report_size];
     if buf.len() >= 4 {
         buf[0] = RMI_WRITE_REPORT_ID;
         buf[1] = data.len() as u8;
         buf[2] = (addr & 0xFF) as u8;
         buf[3] = (addr >> 8) as u8;
-        let copy_len = data.len().min(buf.len().saturating_sub(4));
-        buf[4..4 + copy_len].copy_from_slice(&data[..copy_len]);
+        buf[4..4 + data.len()].copy_from_slice(data);
     }
-    buf
+    Ok(buf)
 }
 
 /// Encode the output report for `RMI_READ_ADDR_REPORT_ID` —
@@ -305,6 +316,95 @@ pub const fn rmi_page(addr: u16) -> u8 {
     (addr >> 8) as u8
 }
 
+// ── Shared read state machine (issue #2792) ────────────────────────
+//
+// Linux `rmi_hid_read_block()` (`hid-rmi.c:188`) is one state
+// machine: hold `page_mutex` + `RMI_READ_REQUEST_PENDING` across
+// set-page + request + wait, re-send the read-address report on
+// each of 5 retries, treat a zero-length reply as `-EIO`, and
+// sanity-drop reports shorter than 2 bytes. The pre-#2792 NARF
+// code had two divergent copies of the drain loop (sync
+// `HidRmiTransport` returned `Short` on `n < 2`, the async
+// `HidRmiSession` yielded and continued) and neither re-sent the
+// request. Both transports now run the loop below through the
+// shared `consume_read_chunk` step function.
+
+/// Linux `rmi_hid_read_block` retry bound (`hid-rmi.c:188`,
+/// `retries = 5`): an attempt that times out or gets a
+/// zero-length reply re-sends the read-address report, up to this
+/// many attempts, before the transport gives up.
+pub const RMI_READ_RETRIES: usize = 5;
+
+/// Per-attempt poll bound for the read drain: an attempt that
+/// sees this many input reports without completing the read
+/// (empty polls, ATTN reports interleaved mid-read, sentinel
+/// reports) ends the attempt so the next retry re-sends the
+/// request instead of spinning. Preserves the pre-#2792 16-poll
+/// bound, now per attempt rather than per read.
+pub const RMI_READ_POLLS_PER_ATTEMPT: usize = 16;
+
+/// Linux `rmi_check_sanity` (`hid-rmi.c:379`): strip trailing
+/// `0xFF` bytes (Dell XPS 13 9333 bus quirk — the bus sometimes
+/// fills a report with the sentinel value) and report the valid
+/// length. A report that sanitizes below 2 bytes is dropped by
+/// the caller, exactly as Linux `rmi_raw_event` drops
+/// `size < 2`.
+pub fn sanitize_report_len(data: &[u8]) -> usize {
+    let mut valid = data.len();
+    while valid > 0 && data[valid - 1] == 0xFF {
+        valid -= 1;
+    }
+    valid
+}
+
+/// Outcome of feeding one polled input report to an in-flight
+/// RMI register read.
+enum ReadChunk {
+    /// Not read data (ATTN, mouse, sentinel-filled, or too
+    /// short to carry a header) — keep waiting within this
+    /// attempt. Linux never sees these in the read path:
+    /// `rmi_raw_event` routes them elsewhere or drops them
+    /// (`hid-rmi.c:395`, `:379`).
+    Ignored,
+    /// Read-data chunk consumed; the value is the total bytes
+    /// now in `dst`.
+    Advanced(usize),
+}
+
+/// Feed one polled input report to an in-flight read — the
+/// single read step both transports share.
+///
+/// `report` is the raw polled bytes. Returns `Advanced(total)`
+/// with the new fill level, `Ignored` for reports that are not
+/// this read's data, or `Err(TransportError::Protocol)` for a
+/// zero-length read-data reply — Linux `-EIO` (`hid-rmi.c:188`:
+/// "A zero length reply advances neither bytes_read nor
+/// bytes_needed ... would spin here indefinitely").
+fn consume_read_chunk(
+    report: &[u8],
+    dst: &mut [u8],
+    written: usize,
+) -> Result<ReadChunk, TransportError> {
+    let n = sanitize_report_len(report);
+    if n < 2 {
+        return Ok(ReadChunk::Ignored);
+    }
+    let report = &report[..n];
+    if report[0] != RMI_READ_DATA_REPORT_ID {
+        return Ok(ReadChunk::Ignored);
+    }
+    let chunk_len = report[1] as usize;
+    if chunk_len == 0 {
+        return Err(TransportError::Protocol);
+    }
+    let body_end = (2 + chunk_len).min(n);
+    let body = &report[2..body_end];
+    let want = dst.len() - written;
+    let take = body.len().min(want);
+    dst[written..written + take].copy_from_slice(&body[..take]);
+    Ok(ReadChunk::Advanced(written + take))
+}
+
 // ── HidIo callback the USB-HID layer wires up ──────────────────────
 //
 // The driver doesn't know how to talk to USB. The USB-HID transport
@@ -338,6 +438,16 @@ pub struct HidRmiTransport<H: HidIo> {
     /// succeeded. Lazy page-switch elides redundant writes when
     /// the caller reads two adjacent registers in the same page.
     current_page: Option<u8>,
+    /// Linux `RMI_READ_REQUEST_PENDING` (`hid-rmi.c:31`): set
+    /// while a `read_block` is in flight (set-page + request +
+    /// wait) and cleared on every exit, so a stray 0x0B report
+    /// can never be mistaken for this read's data. The page lock
+    /// itself is Rust's `&mut self`: the single-owner pump
+    /// wiring means no second caller can interleave a page
+    /// switch or steal a 0x0B while a read is in flight — the
+    /// flag is the observable half of that invariant, the
+    /// borrow is the enforcing half.
+    read_request_pending: bool,
     quirks: DeviceQuirks,
 }
 
@@ -350,12 +460,25 @@ impl<H: HidIo> HidRmiTransport<H> {
             io,
             output_report_size,
             current_page: None,
+            read_request_pending: false,
             quirks,
         }
     }
 
     pub fn quirks(&self) -> DeviceQuirks {
         self.quirks
+    }
+
+    /// Whether a `read_block` is currently in flight (Linux
+    /// `RMI_READ_REQUEST_PENDING`). Always false outside a read;
+    /// a 0x0B report seen while this is false is unsolicited.
+    pub fn read_request_pending(&self) -> bool {
+        self.read_request_pending
+    }
+
+    /// Reclaim the wrapped backend (e.g. for test inspection).
+    pub fn into_inner(self) -> H {
+        self.io
     }
 
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
@@ -385,51 +508,91 @@ impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
         let page = rmi_page(addr);
         self.set_page(page)?;
         let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
-        self.io.output_report(&req)?;
-        // Drain the input-report stream until we've collected the
-        // requested length. Synaptics silicon chunks reads at the
-        // input-report size; the body starts at byte 2 of each
-        // RMI_READ_DATA_REPORT (byte 0 = report id, byte 1 =
-        // chunk length). Mirrors the loop in
-        // `rmi_hid_read_block()` (`hid-rmi.c:226-245`).
-        let mut buf = [0u8; 64];
-        let mut written = 0usize;
-        for _retry in 0..16 {
-            let n = self.io.poll_input_report(&mut buf)?;
-            if n < 2 {
-                return Err(TransportError::Short);
-            }
-            if buf[0] != RMI_READ_DATA_REPORT_ID {
-                // Ignore — likely an ATTN report; the transport
-                // layer or caller will drive on_input_report.
-                continue;
-            }
-            let chunk_len = buf[1] as usize;
-            let body_end = (2 + chunk_len).min(n);
-            let body = &buf[2..body_end];
-            let want = dst.len() - written;
-            let take = body.len().min(want);
-            dst[written..written + take].copy_from_slice(&body[..take]);
-            written += take;
-            if written >= dst.len() {
-                return Ok(());
-            }
-        }
-        Err(TransportError::Timeout)
+        // One shared read state machine (issue #2792, Linux
+        // `rmi_hid_read_block`, `hid-rmi.c:188`): up to
+        // `RMI_READ_RETRIES` attempts; each attempt re-sends the
+        // read-address report, then drains input reports until
+        // the read completes or the attempt's poll budget (or the
+        // poll deadline) ends it. `read_request_pending` is held
+        // across set-page + request + wait and cleared on every
+        // exit. A poll `Timeout` ends the attempt (Linux: the
+        // `wait_event_timeout` expiry ends the attempt with
+        // `-EAGAIN` and the outer loop re-issues); any other poll
+        // error is a bus failure and propagates at once.
+        self.read_request_pending = true;
+        let result = self.read_block_attempts(&req, dst);
+        self.read_request_pending = false;
+        result
     }
 
     fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
+        // Oversize is rejected before any bus traffic (the
+        // encoder returns `Protocol` past `len + 4 >
+        // output_report_size`); Linux checks after set-page,
+        // but the contract is the rejection, and a doomed write
+        // must not spend a page switch.
+        let buf = encode_write_block(addr, src, self.output_report_size)?;
         let page = rmi_page(addr);
         self.set_page(page)?;
-        let buf = encode_write_block(addr, src, self.output_report_size);
         self.io.output_report(&buf)
     }
 
     fn reset_transport(&mut self) {
         // The device flushed its state on reset; the cached
         // page-select is stale (issue #2774 — same invalidation
-        // as the SMBus transport's mapping-table clear).
+        // as the SMBus transport's mapping-table clear). A reset
+        // also invalidates any read in flight.
         self.current_page = None;
+        self.read_request_pending = false;
+    }
+}
+
+impl<H: HidIo> HidRmiTransport<H> {
+    /// The attempt loop behind `read_block`: re-send the
+    /// read-address report per attempt (Linux `retries = 5`)
+    /// and drain input reports through the shared
+    /// `consume_read_chunk` step until the read completes.
+    /// Partial progress is discarded per attempt, exactly as
+    /// Linux resets `bytes_read` on each retry.
+    fn read_block_attempts(&mut self, req: &[u8], dst: &mut [u8]) -> Result<(), TransportError> {
+        let mut last_err = TransportError::Timeout;
+        for _attempt in 0..RMI_READ_RETRIES {
+            self.io.output_report(req)?;
+            let mut buf = [0u8; 64];
+            let mut written = 0usize;
+            let mut attempt_done = false;
+            for _poll in 0..RMI_READ_POLLS_PER_ATTEMPT {
+                match self.io.poll_input_report(&mut buf) {
+                    Ok(n) => match consume_read_chunk(&buf[..n], dst, written) {
+                        Ok(ReadChunk::Advanced(total)) => {
+                            written = total;
+                            if written >= dst.len() {
+                                return Ok(());
+                            }
+                        }
+                        Ok(ReadChunk::Ignored) => {}
+                        Err(e) => {
+                            last_err = e;
+                            attempt_done = true;
+                            break;
+                        }
+                    },
+                    Err(TransportError::Timeout) => {
+                        last_err = TransportError::Timeout;
+                        attempt_done = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !attempt_done {
+                // Poll budget spent without completing: the
+                // device never answered this attempt; the next
+                // retry re-sends the request.
+                last_err = TransportError::Timeout;
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -540,6 +703,9 @@ pub struct HidRmiSession<'d> {
     /// Last page we wrote — `Some(page)` only after `set_page`
     /// succeeded. Mirrors the [`HidRmiTransport`] cache.
     current_page: Option<u8>,
+    /// Linux `RMI_READ_REQUEST_PENDING` (`hid-rmi.c:31`) — see
+    /// [`HidRmiTransport::read_request_pending`].
+    read_request_pending: bool,
     quirks: DeviceQuirks,
 }
 
@@ -557,12 +723,38 @@ impl<'d> HidRmiSession<'d> {
                 output_report_size
             },
             current_page: None,
+            read_request_pending: false,
             quirks,
         }
     }
 
     pub fn quirks(&self) -> DeviceQuirks {
         self.quirks
+    }
+
+    /// Whether a `read_block` is currently in flight (Linux
+    /// `RMI_READ_REQUEST_PENDING`). Always false outside a read;
+    /// a 0x0B report seen while this is false is unsolicited.
+    pub fn read_request_pending(&self) -> bool {
+        self.read_request_pending
+    }
+
+    /// Send one fully-built output report, branching on the
+    /// `OUTPUT_SET_REPORT` quirk exactly like Linux
+    /// `rmi_write_report` (`hid-rmi.c:165`): SET_REPORT iff the
+    /// quirk is set, else a plain output report to the output
+    /// register. The pre-#2792 session always used SET_REPORT
+    /// (`I2cHidDriver::set_output_report` hardcodes
+    /// `do_set=true`), so non-quirk devices got SET_REPORT
+    /// where Linux uses the output register.
+    async fn send_output_report(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+        use narf_input::hid_device::ReportType;
+        let do_set = self.quirks.contains(DeviceQuirks::OUTPUT_SET_REPORT);
+        self.driver
+            .output_raw_report(ReportType::Output, buf, do_set)
+            .await
+            .map(|_| ())
+            .map_err(map_hid_error)
     }
 
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
@@ -581,10 +773,7 @@ impl<'d> HidRmiSession<'d> {
             return Ok(());
         }
         let buf = encode_set_page(page, self.output_report_size);
-        self.driver
-            .set_output_report(RMI_WRITE_REPORT_ID, &buf[1..])
-            .await
-            .map_err(map_hid_error)?;
+        self.send_output_report(&buf).await?;
         self.current_page = Some(page);
         Ok(())
     }
@@ -593,9 +782,11 @@ impl<'d> HidRmiSession<'d> {
     /// invalidates the page the host thinks is selected, so the
     /// next register access must re-issue the page write instead
     /// of trusting the cache. The async-session mirror of
-    /// `Rmi4Transport::reset_transport`.
+    /// `Rmi4Transport::reset_transport`. A reset also
+    /// invalidates any read in flight.
     pub fn invalidate_page_cache(&mut self) {
         self.current_page = None;
+        self.read_request_pending = false;
     }
 
     /// Read `dst.len()` bytes from RMI4 register `addr`.
@@ -605,57 +796,90 @@ impl<'d> HidRmiSession<'d> {
     /// reports, chunked at the input-report size (body starts at
     /// byte 2 of each report: byte 0 = report id, byte 1 = chunk
     /// length).
+    ///
+    /// Same state machine as the sync transport (issue #2792):
+    /// up to `RMI_READ_RETRIES` attempts, each re-sending the
+    /// read-address report; `read_request_pending` is held
+    /// across set-page + request + wait and cleared on every
+    /// exit. A bus timeout ends the attempt; any other bus
+    /// error propagates at once.
     pub async fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page).await?;
         let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
-        self.driver
-            .set_output_report(RMI_READ_ADDR_REPORT_ID, &req[1..])
-            .await
-            .map_err(map_hid_error)?;
+        self.read_request_pending = true;
+        let result = self.read_block_attempts(&req, dst).await;
+        self.read_request_pending = false;
+        result
+    }
+
+    /// The attempt loop behind `read_block` — the async mirror
+    /// of `HidRmiTransport::read_block_attempts`, polling the
+    /// input register instead of the sync `HidIo` backend. An
+    /// empty poll (`Ok(0)`) is an ignored poll, exactly as a
+    /// short report is: the session yields and keeps waiting
+    /// within the attempt.
+    async fn read_block_attempts(
+        &mut self,
+        req: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), TransportError> {
         let max_input = self.driver.max_input_length().max(2);
         let mut buf = alloc::vec![0u8; max_input];
-        let mut written = 0usize;
-        for _retry in 0..16 {
-            let n = self
-                .driver
-                .read_input_report(&mut buf)
-                .await
-                .map_err(map_hid_error)?;
-            if n == 0 {
-                narf_scheduler::yield_now().await;
-                continue;
+        let mut last_err = TransportError::Timeout;
+        for _attempt in 0..RMI_READ_RETRIES {
+            self.send_output_report(req).await?;
+            let mut written = 0usize;
+            let mut attempt_done = false;
+            for _poll in 0..RMI_READ_POLLS_PER_ATTEMPT {
+                let n = match self.driver.read_input_report(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let mapped = map_hid_error(e);
+                        if mapped == TransportError::Timeout {
+                            last_err = TransportError::Timeout;
+                            attempt_done = true;
+                            break;
+                        }
+                        return Err(mapped);
+                    }
+                };
+                match consume_read_chunk(&buf[..n], dst, written) {
+                    Ok(ReadChunk::Advanced(total)) => {
+                        written = total;
+                        if written >= dst.len() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(ReadChunk::Ignored) => {
+                        narf_scheduler::yield_now().await;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        attempt_done = true;
+                        break;
+                    }
+                }
             }
-            if n < 2 || buf[0] != RMI_READ_DATA_REPORT_ID {
-                // Not our read data — likely an ATTN report that
-                // arrived interleaved (see the drain note above).
-                narf_scheduler::yield_now().await;
-                continue;
-            }
-            let chunk_len = buf[1] as usize;
-            let body_end = (2 + chunk_len).min(n);
-            let body = &buf[2..body_end];
-            let want = dst.len() - written;
-            let take = body.len().min(want);
-            dst[written..written + take].copy_from_slice(&body[..take]);
-            written += take;
-            if written >= dst.len() {
-                return Ok(());
+            if !attempt_done {
+                // Poll budget spent without completing: the
+                // device never answered this attempt; the next
+                // retry re-sends the request.
+                last_err = TransportError::Timeout;
             }
         }
-        Err(TransportError::Timeout)
+        Err(last_err)
     }
 
     /// Write `src` bytes to RMI4 register `addr`. Mirrors
     /// `rmi_hid_write_block()` (`hid-rmi.c:259`).
     pub async fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
+        // Oversize is rejected before any bus traffic — see the
+        // sync `write_block`.
+        let buf = encode_write_block(addr, src, self.output_report_size)?;
         let page = rmi_page(addr);
         self.set_page(page).await?;
-        let buf = encode_write_block(addr, src, self.output_report_size);
-        self.driver
-            .set_output_report(RMI_WRITE_REPORT_ID, &buf[1..])
-            .await
-            .map_err(map_hid_error)
+        self.send_output_report(&buf).await
     }
 
     /// Decode the F$11 sensor limits over this session (see
