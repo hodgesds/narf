@@ -40,7 +40,7 @@ an installed machine.
 | Selected firmware | Required device loads the selected, policy-accepted firmware from the embedded archive. Record the device and driver evidence. |
 | Secure Boot on, enrolled signer | Firmware accepts the image and EFI entry reports `SecureBoot=Some(1) SetupMode=Some(0)`. |
 | Unsigned / modified image | Firmware refuses execution. Record its authentication error; a hang is not acceptance evidence. Test copies on removable media only. |
-| Serial LUKS unlock | Correct passphrase mounts the intended root at `/dev/cryptroot`; verify a known file from that filesystem. |
+| Serial LUKS unlock | Correct passphrase mounts the intended root from `/dev/mapper/luks-<uuid>` (`findmnt -no SOURCE /`); verify a known file from that filesystem. |
 | Wrong passphrase / cancel / timeout | Retry count is bounded; cancellation or exhaustion stops boot without a fallback login or secret in the log. |
 | `root-ro` | Root and unrelated disks retain their pre-boot filesystem state. A distro overlay is discarded at shutdown. |
 | `root-rw` on a disposable btrfs fixture | Existing btrfs write gate accepts the image; written data survives remount and host `btrfs check --readonly`. Whole-disk and unrelated partition writes remain refused. |

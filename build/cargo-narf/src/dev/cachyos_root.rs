@@ -24,6 +24,19 @@
 //! by a fresh copy. `NARF_CACHYOS_DECOY_IMAGE=<path>` moves the decoy disk the
 //! same way.
 //!
+//! `--luks` boots the other installed layout instead, the 21ME's: an ext4
+//! root inside a LUKS1 container (passphrase in slot 0, `/crypto_keyfile.bin`
+//! in slot 1), with that installer's crypttab and fstab (only the UUIDs
+//! changed), under the bare-metal `narf.disks=root-ro root=UUID=<container>
+//! rd.luks.uuid=<container> rd.luks.prompt=console` command line. The
+//! passphrase is typed on the emulated PS/2 keyboard at NARF's prompt. Then
+//! the installed system's own `systemd-cryptsetup@luks-<uuid>.service` must
+//! find the volume already active, udev must create `/dev/mapper/luks-<uuid>`
+//! and the `dev-mapper-luks…` device unit must become active, nothing may
+//! fail, and the image must come back unchanged. A oneshot unit the image
+//! carries (`verification/data/cachyos-root/luks_root_report.sh`) prints the
+//! facts to the serial console.
+//!
 //! `--disk <image>` boots an existing installed CachyOS disk instead (for
 //! example a desktop VM image with plymouth and plasmalogin). The image is
 //! only ever a read-only qcow2 backing file: the guest's NVMe is a fresh
@@ -34,6 +47,7 @@
 //! terminal.
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -70,6 +84,33 @@ fn decoy_image_path(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join(DECOY_IMAGE))
 }
 
+/// `--luks`: the LUKS1 + ext4 disk, its work tree, and the report hook.
+const LUKS_IMAGE: &str = "target/narf-cachyos-luks.img";
+const LUKS_WORK: &str = "target/cachyos-luks-work";
+const LUKS_REPORT: &str = "verification/data/cachyos-root/luks_root_report.sh";
+/// UUID of the `--luks` container (`root=`, `rd.luks.uuid=`, crypttab).
+pub const LUKS_UUID: &str = "c4c405ee-0000-4a11-9e57-000000002e1c";
+/// UUID of the ext4 inside it.
+pub const LUKS_EXT4_UUID: &str = "c4c405ee-0000-4a11-9e57-000000002e4f";
+/// The installer's name for it: `luks-<uuid>`, as in its crypttab.
+fn luks_name() -> String {
+    format!("luks-{LUKS_UUID}")
+}
+/// The `--luks` container's volume key (fixed, so the image is reproducible).
+fn luks_volume_key() -> [u8; 64] {
+    super::ext4_interop::pattern(0x4c55_4b31, 64)
+        .try_into()
+        .expect("64 bytes")
+}
+/// Printed by the report unit once it ran to the end.
+const LUKS_REPORT_DONE: &str = "NARF-LUKS-REPORT-DONE";
+/// The image script's fixed GPT identities (it builds the `--luks` ESP; the
+/// disk around it is assembled here).
+const DISK_GUID: &str = "c4c405ee-0000-4d15-8000-000000000001";
+const ESP_PARTUUID: &str = "c4c405ee-0000-4d15-8000-0000000000e5";
+const ROOT_PARTUUID: &str = "c4c405ee-0000-4d15-8000-0000000000b7";
+const ESP_MIB: u64 = 512;
+
 /// Copy-on-write overlay over a `--disk` image.
 const DISK_OVERLAY: &str = "target/narf-cachyos-disk-overlay.qcow2";
 const SCRIPT: &str = "verification/data/cachyos-root/REGEN_cachyos_root_image.sh";
@@ -89,6 +130,12 @@ pub struct Args {
     /// tmpfs overlay) on a fresh scratch copy of the image.
     #[arg(long)]
     pub rw: bool,
+
+    /// Boot the 21ME layout: an ext4 root in a LUKS1 container with its
+    /// installer's crypttab, fstab and `/crypto_keyfile.bin`, unlocked at
+    /// NARF's console prompt (root-ro only).
+    #[arg(long, conflicts_with_all = ["rw", "disk", "interactive"])]
+    pub luks: bool,
 
     /// Reinstall the image's userspace from scratch before booting.
     #[arg(long)]
@@ -178,6 +225,22 @@ const CHECK_COMMANDS: &[&str] = &[
     "journalctl -b --no-pager -o cat _PID=1 | grep -iE 'mountinfo|libmount|mount table|monitor' | tail -n 25 | sed 's/^/NARF-PID1 /'",
     "echo NARF-CACHYOS-ROOT-$((40+2))-DONE",
 ];
+
+/// Run first under `--luks`, after `stty -echo`: once the boot settled, the
+/// units that failed, one `NARF-FAILED <unit>` line each.
+const LUKS_CHECK_COMMANDS: &[&str] = &[
+    "echo NARF-SETTLED $(systemctl is-system-running --wait)",
+    "systemctl --no-pager --no-legend --plain --failed | sed 's/^/NARF-FAILED /'",
+];
+
+/// The commands the logged-in root shell runs.
+fn check_commands(luks: bool) -> Vec<&'static str> {
+    let mut commands = CHECK_COMMANDS.to_vec();
+    if luks {
+        commands.splice(1..1, LUKS_CHECK_COMMANDS.iter().copied());
+    }
+    commands
+}
 
 /// systemd's verdict when a mount helper succeeded but PID 1 never saw the
 /// mount appear in `/proc/self/mountinfo` (a lost libmount change edge).
@@ -324,7 +387,7 @@ fn strip_escapes(text: &str) -> String {
     out
 }
 
-fn print_report(report: &str) {
+fn print_report(report: &str, commands: &[&str]) {
     println!("\nxtask cachyos-root-smoke: ==== post-login report ====");
     let clean = strip_escapes(report);
     for line in clean.lines() {
@@ -332,7 +395,7 @@ fn print_report(report: &str) {
         if line.is_empty()
             || line.contains("$((40+2))")
             || line.starts_with("[root@")
-            || CHECK_COMMANDS.iter().any(|c| line.ends_with(c))
+            || commands.iter().any(|c| line.ends_with(c))
         {
             continue;
         }
@@ -407,8 +470,25 @@ fn boot_and_login(args: &Args) -> Result<()> {
         None => None,
     };
     let qemu = build.arch.qemu_bin();
+    let monitor = out_dir.join("cachyos-luks-monitor.sock");
+    let qemu_args = if args.luks {
+        // NARF's prompt polls the i8042, as on the 21ME: route keys there,
+        // not to a virtio or USB keyboard.
+        std::env::set_var("XTASK_QEMU_NO_VIRTIO_INPUT", "1");
+        let mut qemu_args = super::qemu_boot_args(&build, &kernel)?;
+        if let Some(at) = qemu_args.iter().position(|a| a == "usb-kbd,bus=xhci0.0") {
+            qemu_args.drain(at - 1..=at);
+        }
+        let _ = std::fs::remove_file(&monitor);
+        qemu_args.push("-monitor".into());
+        qemu_args.push(format!("unix:{},server=on,wait=off", monitor.display()));
+        qemu_args
+    } else {
+        super::qemu_boot_args(&build, &kernel)?
+    };
+    let commands = check_commands(args.luks);
     let mut child = Command::new(qemu)
-        .args(super::qemu_boot_args(&build, &kernel)?)
+        .args(&qemu_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -482,6 +562,17 @@ fn boot_and_login(args: &Args) -> Result<()> {
         format!("{IMAGE_HOSTNAME} login:")
     };
     let result = (|| -> Result<()> {
+        if args.luks {
+            wait_for(&["passphrase (no echo):"], 0, args.timeout, &mut serial)?;
+            println!("\nxtask cachyos-root-smoke: typing the passphrase on the PS/2 keyboard");
+            let mut mon = UnixStream::connect(&monitor).context("connect to the QEMU monitor")?;
+            for c in super::ext4_interop::PASSPHRASE.chars() {
+                writeln!(mon, "sendkey {} 50", super::ext4_interop::key_name(c)?)?;
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            writeln!(mon, "sendkey ret 50")?;
+            mon.flush()?;
+        }
         let emergency = match wait_for(
             &[&prompt, "You are in emergency mode"],
             0,
@@ -507,15 +598,21 @@ fn boot_and_login(args: &Args) -> Result<()> {
                 let mark = serial.len();
                 if wait_for(&["]# ", "# "], mark, 60, &mut serial).is_ok() {
                     let mark = serial.len();
-                    for line in CHECK_COMMANDS {
+                    for line in &commands {
                         type_slowly(&mut stdin, line)?;
                         std::thread::sleep(Duration::from_millis(500));
                     }
                     let _ = wait_for(&[DONE_MARKER], mark, 180, &mut serial);
-                    print_report(&serial[mark..]);
+                    print_report(&serial[mark..], &commands);
                 }
             }
             bail!("systemd fell back to emergency mode");
+        }
+        if args.luks {
+            wait_for(&[LUKS_REPORT_DONE], 0, 180, &mut serial)
+                .context("the LUKS report unit never finished")?;
+            // The marker is the report's last line: every fact precedes it.
+            judge_luks_report(&strip_escapes(&serial))?;
         }
         if args.no_login || args.disk.is_some() {
             return Ok(());
@@ -551,12 +648,27 @@ fn boot_and_login(args: &Args) -> Result<()> {
         }
         println!("\nxtask cachyos-root-smoke: logged in as root");
         let mark = serial.len();
-        for line in CHECK_COMMANDS {
+        for line in &commands {
             type_slowly(&mut stdin, line)?;
             std::thread::sleep(Duration::from_millis(500));
         }
         wait_for(&[DONE_MARKER], mark, 180, &mut serial)?;
-        print_report(&serial[mark..]);
+        print_report(&serial[mark..], &commands);
+        // Under --luks a failed unit fails the smoke, but only after the
+        // power-off: the shutdown of the mapped root is part of the proof.
+        let failed = if args.luks {
+            failed_units(&strip_escapes(&serial[mark..]))
+        } else {
+            Vec::new()
+        };
+        if args.luks {
+            let listed = if failed.is_empty() {
+                "no unit".to_string()
+            } else {
+                failed.join(", ")
+            };
+            println!("\nxtask cachyos-root-smoke: systemctl --failed lists {listed}");
+        }
         if let Some(line) = strip_escapes(&serial)
             .lines()
             .find(|l| l.contains(DEVICE_TIMEOUT_MARKER))
@@ -577,6 +689,9 @@ fn boot_and_login(args: &Args) -> Result<()> {
             bail!("/proc/1/maps read back empty from the login shell");
         }
         if args.no_poweroff {
+            if !failed.is_empty() {
+                bail!("systemctl --failed lists {}", failed.join(", "));
+            }
             return Ok(());
         }
         // A clean shutdown is part of the contract: systemd-shutdown remounts
@@ -640,6 +755,9 @@ fn boot_and_login(args: &Args) -> Result<()> {
         {
             bail!("systemd-shutdown never finalized the filesystems");
         }
+        if !failed.is_empty() {
+            bail!("systemctl --failed lists {}", failed.join(", "));
+        }
         Ok(())
     })();
     let _ = child.kill();
@@ -648,6 +766,241 @@ fn boot_and_login(args: &Args) -> Result<()> {
     let _ = reader.join();
     report_start_jobs(&serial);
     result.map_err(|e| anyhow::anyhow!("cargo narf smoke cachyos-root-smoke: {e}"))
+}
+
+/// `NARF-FAILED <unit> ...` lines: the units `systemctl --failed` listed.
+fn failed_units(report: &str) -> Vec<String> {
+    report
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("NARF-FAILED "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The `NARF-LUKS <key> <value>` lines the report unit printed.
+fn luks_facts(serial: &str) -> Vec<(&str, &str)> {
+    serial
+        .lines()
+        .filter_map(|l| {
+            let rest = &l[l.find("NARF-LUKS ")? + "NARF-LUKS ".len()..];
+            let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+            Some((key, value.trim_end()))
+        })
+        .collect()
+}
+
+/// The `--luks` verdict, from the report unit's facts: the installed
+/// system's cryptsetup found the root already active, udev named the
+/// mapping, its device unit is active, and the root is mounted from it.
+fn judge_luks_report(serial: &str) -> Result<()> {
+    let facts = luks_facts(serial);
+    println!("\nxtask cachyos-root-smoke: ==== LUKS root report ====");
+    for (key, value) in &facts {
+        println!("  {key} {value}");
+    }
+    let name = luks_name();
+    let one = |key: &str| {
+        facts
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or("")
+    };
+    let all = |key: &str| -> Vec<&str> {
+        facts
+            .iter()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .collect()
+    };
+    let mut problems = Vec::new();
+    if one("crypttab-name") != name {
+        problems.push(format!(
+            "crypttab names {:?}, not {name}",
+            one("crypttab-name")
+        ));
+    }
+    if one("service-state") != "active/exited/success" {
+        problems.push(format!(
+            "systemd-cryptsetup@{name}.service is {}",
+            one("service-state")
+        ));
+    }
+    let already = format!("Volume {name} already active.");
+    if !all("service-log").iter().any(|l| l.contains(&already)) {
+        problems.push(format!("its journal never says {already:?}"));
+    }
+    if one("device-state") != "active/plugged" {
+        problems.push(format!("{} is {}", one("device-unit"), one("device-state")));
+    }
+    let dm = one("mapper-resolves")
+        .strip_prefix("/dev/")
+        .filter(|d| d.starts_with("dm-"))
+        .unwrap_or("");
+    if dm.is_empty() {
+        problems.push(format!(
+            "/dev/mapper/{name} resolves to {:?}",
+            one("mapper-resolves")
+        ));
+    }
+    // udev's link is relative; NARF's synthesized one is absolute.
+    if one("mapper-link") != format!("../{dm}") {
+        problems.push(format!(
+            "/dev/mapper/{name} -> {:?} is not udev's link",
+            one("mapper-link")
+        ));
+    }
+    let dm_uuid = format!("CRYPT-LUKS1-{}-{name}", LUKS_UUID.replace('-', ""));
+    let sysfs = one("sysfs-dm");
+    if !sysfs.starts_with(&format!("{dm} name={name} uuid={dm_uuid} dev=253:"))
+        || !sysfs.contains("slaves=nvme")
+    {
+        problems.push(format!("sysfs dm identity {sysfs:?}"));
+    }
+    if one("root-source") != format!("/dev/mapper/{name}") {
+        problems.push(format!("/ is mounted from {:?}", one("root-source")));
+    }
+    let udev = all("udev");
+    for want in [
+        "DM_UDEV_PRIMARY_SOURCE_FLAG=1".to_string(),
+        format!("DM_NAME={name}"),
+        format!("DM_UUID={dm_uuid}"),
+        "ID_FS_TYPE=ext4".to_string(),
+        format!("ID_FS_UUID={LUKS_EXT4_UUID}"),
+    ] {
+        if !udev.contains(&want.as_str()) {
+            problems.push(format!("udev property {want} missing"));
+        }
+    }
+    if !udev
+        .iter()
+        .any(|l| l.starts_with("DEVLINKS=") && l.contains(&format!("/dev/mapper/{name}")))
+    {
+        problems.push("udev DEVLINKS lack the mapper link".into());
+    }
+    if udev.contains(&"SYSTEMD_READY=0") {
+        problems.push("udev marked the mapping SYSTEMD_READY=0".into());
+    }
+    let key_hex: String = luks_volume_key()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if all("dmsetup-table").iter().any(|l| l.contains(&key_hex))
+        || !all("dmsetup-table")
+            .iter()
+            .any(|l| l.contains("crypt aes-xts-plain64 ") && l.contains(&"0".repeat(128)))
+    {
+        problems.push("dmsetup table is not the redacted crypt target".into());
+    }
+    if !all("dmsetup-remove")
+        .iter()
+        .any(|l| l.contains("Device or resource busy"))
+        || one("dmsetup-remove-after") != name
+    {
+        problems.push("dmsetup remove of the mounted root was not refused EBUSY".into());
+    }
+    if !problems.is_empty() {
+        bail!("LUKS root report: {}", problems.join("; "));
+    }
+    println!("xtask cachyos-root-smoke: LUKS root report: PASS");
+    Ok(())
+}
+
+/// The `--luks` disk: the image script's ext4 root (with the report unit)
+/// and ESP, the ext4 wrapped in a 21ME-shaped LUKS1 container, assembled
+/// into a GPT disk like the image script's.
+fn ensure_luks_image(root: &Path, rebuild: bool) -> Result<PathBuf> {
+    let image = root.join(LUKS_IMAGE);
+    if image.exists() && !rebuild {
+        return Ok(image);
+    }
+    let work = root.join(LUKS_WORK);
+    std::fs::create_dir_all(&work)?;
+    println!(
+        "cargo narf smoke cachyos-root-smoke: building {}",
+        image.display()
+    );
+    // The installer's keyfile: 64 bytes, in slot 1 and at /crypto_keyfile.bin.
+    let keyfile = work.join("crypto_keyfile.bin");
+    std::fs::write(&keyfile, super::ext4_interop::pattern(0x4b46_494c, 64))?;
+    let status = Command::new("bash")
+        .arg(root.join(SCRIPT))
+        .env("CACHYOS_ROOT_LAYOUT", "luks-ext4")
+        .env("CACHYOS_ROOT_WORK", &work)
+        .env("CACHYOS_ROOT_LUKS_UUID", LUKS_UUID)
+        .env("CACHYOS_ROOT_EXT4_UUID", LUKS_EXT4_UUID)
+        .env("CACHYOS_ROOT_KEYFILE", &keyfile)
+        .env("CACHYOS_ROOT_HOOK", root.join(LUKS_REPORT))
+        .env("CACHYOS_ROOT_REBUILD", if rebuild { "1" } else { "0" })
+        .status()
+        .context("run the CachyOS image script")?;
+    if !status.success() {
+        bail!("cargo narf smoke cachyos-root-smoke: image build failed ({status})");
+    }
+    let key = luks_volume_key();
+    let luks = work.join("root.luks");
+    super::ext4_interop::build_luks1(
+        &work,
+        &work.join("root.ext4"),
+        &key,
+        LUKS_UUID,
+        &keyfile,
+        &luks,
+    )?;
+    let esp_start = 2048u64;
+    let esp_sectors = ESP_MIB * 2048;
+    let root_start = esp_start + esp_sectors;
+    let root_sectors = std::fs::metadata(&luks)?.len() >> 9;
+    let total = root_start + root_sectors + 2048;
+    let tmp = image.with_extension("img.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::File::create(&tmp)?.set_len(total << 9)?;
+    let table = format!(
+        "label: gpt\nlabel-id: {DISK_GUID}\n\
+         start={esp_start}, size={esp_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid={ESP_PARTUUID}, name=\"EFI system partition\"\n\
+         start={root_start}, size={root_sectors}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid={ROOT_PARTUUID}, name=\"root\"\n"
+    );
+    let mut sfdisk = Command::new("sfdisk")
+        .arg("-q")
+        .arg(&tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context("spawn sfdisk")?;
+    sfdisk
+        .stdin
+        .as_mut()
+        .context("sfdisk stdin")?
+        .write_all(table.as_bytes())?;
+    if !sfdisk.wait()?.success() {
+        bail!("cargo narf smoke cachyos-root-smoke: sfdisk failed");
+    }
+    for (part, start) in [
+        (work.join("esp.fat"), esp_start),
+        (luks.clone(), root_start),
+    ] {
+        let status = Command::new("dd")
+            .arg(format!("if={}", part.display()))
+            .arg(format!("of={}", tmp.display()))
+            .args(["bs=1M", "conv=notrunc,sparse", "status=none"])
+            .arg(format!("seek={}", start / 2048))
+            .status()
+            .context("run dd")?;
+        if !status.success() {
+            bail!(
+                "cargo narf smoke cachyos-root-smoke: dd {} failed",
+                part.display()
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&luks);
+    std::fs::rename(&tmp, &image)?;
+    println!(
+        "cargo narf smoke cachyos-root-smoke: wrote {} (LUKS1 UUID={LUKS_UUID}, ext4 UUID={LUKS_EXT4_UUID})",
+        image.display()
+    );
+    Ok(image)
 }
 
 /// Print the units systemd reported as slow start jobs: a unit that hangs
@@ -729,6 +1082,18 @@ fn report_completion(interactive: bool) {
 /// The bare-metal command line, for the smoke image's UUID.
 pub fn smoke_cmdline(uuid: &str, rw: bool, extra: &[String]) -> String {
     root_cmdline(uuid, Some("subvol=/@"), rw, extra)
+}
+
+/// The 21ME's command line for the `--luks` image: the container's UUID for
+/// both selectors, the console prompt, root-ro.
+pub fn luks_cmdline(extra: &[String]) -> String {
+    let mut tokens = vec![
+        format!("rd.luks.uuid={LUKS_UUID}"),
+        "rd.luks.prompt=console".to_string(),
+        "systemd.unit=multi-user.target".to_string(),
+    ];
+    tokens.extend(extra.iter().cloned());
+    root_cmdline(LUKS_UUID, None, false, &tokens)
 }
 
 /// The bare-metal command line for any root: `rootflags` only when the root
@@ -973,7 +1338,11 @@ pub fn run(args: &Args) -> Result<()> {
     if let Some(base) = &args.disk {
         return run_disk(args, &root, base);
     }
-    let image = ensure_image(&root, args.rebuild_image)?;
+    let image = if args.luks {
+        ensure_luks_image(&root, args.rebuild_image)?
+    } else {
+        ensure_image(&root, args.rebuild_image)?
+    };
     let disk = if args.rw {
         let copy = rw_image_path(&root);
         let prepared = std::env::var("NARF_CACHYOS_RW_PREPARED").as_deref() == Ok("1");
@@ -1009,7 +1378,11 @@ pub fn run(args: &Args) -> Result<()> {
     write_decoy(&decoy)?;
     let decoy_before = sha256_file(&decoy)?;
 
-    let cmdline = smoke_cmdline(IMAGE_BTRFS_UUID, args.rw, &args.cmdline);
+    let cmdline = if args.luks {
+        luks_cmdline(&args.cmdline)
+    } else {
+        smoke_cmdline(IMAGE_BTRFS_UUID, args.rw, &args.cmdline)
+    };
     println!(
         "cargo narf smoke cachyos-root-smoke: disk {} cmdline `{cmdline}`",
         disk.display()
@@ -1242,6 +1615,83 @@ mod tests {
         ]"#;
         assert_eq!(overlay_data_bytes(map).unwrap(), 4096);
         assert_eq!(overlay_data_bytes("[]").unwrap(), 0);
+    }
+
+    #[test]
+    fn luks_cmdline_is_the_21me_shape() {
+        assert_eq!(
+            luks_cmdline(&[]),
+            "root=UUID=c4c405ee-0000-4a11-9e57-000000002e1c init=/usr/lib/systemd/systemd \
+             narf.disks=root-ro systemd.zram=0 rd.luks.uuid=c4c405ee-0000-4a11-9e57-000000002e1c \
+             rd.luks.prompt=console systemd.unit=multi-user.target"
+        );
+        assert!(LUKS_UUID.starts_with("c4c405ee-0000-4a11-9e57-"));
+        assert!(LUKS_EXT4_UUID.starts_with("c4c405ee-0000-4a11-9e57-"));
+    }
+
+    #[test]
+    fn luks_checks_run_after_stty_and_before_the_marker() {
+        let commands = check_commands(true);
+        assert_eq!(commands[0], CHECK_COMMANDS[0]);
+        assert_eq!(&commands[1..3], LUKS_CHECK_COMMANDS);
+        assert_eq!(commands.last(), CHECK_COMMANDS.last());
+        assert_eq!(check_commands(false), CHECK_COMMANDS);
+    }
+
+    #[test]
+    fn failed_units_come_from_the_marked_lines() {
+        let report =
+            "  NARF-SETTLED degraded\n  NARF-FAILED foo.service loaded failed failed Foo\n\
+                      [root@x ~]# systemctl --failed | sed 's/^/NARF-FAILED /'\n";
+        assert_eq!(failed_units(report), vec!["foo.service".to_string()]);
+        assert!(failed_units("NARF-SETTLED running\n").is_empty());
+    }
+
+    #[test]
+    fn a_passing_luks_report_passes_and_each_fact_is_required() {
+        let name = luks_name();
+        let hex = LUKS_UUID.replace('-', "");
+        let good = format!(
+            "NARF-LUKS crypttab-name {name}\n\
+             NARF-LUKS device-unit dev-mapper-x.device\n\
+             NARF-LUKS service-state active/exited/success\n\
+             NARF-LUKS service-log Volume {name} already active.\n\
+             NARF-LUKS device-state active/plugged\n\
+             NARF-LUKS mapper-link ../dm-0\n\
+             NARF-LUKS mapper-resolves /dev/dm-0\n\
+             NARF-LUKS root-source /dev/mapper/{name}\n\
+             NARF-LUKS sysfs-dm dm-0 name={name} uuid=CRYPT-LUKS1-{hex}-{name} dev=253:0 slaves=nvme1n1p2,\n\
+             NARF-LUKS udev DEVLINKS=/dev/disk/by-id/dm-name-{name} /dev/mapper/{name}\n\
+             NARF-LUKS udev DM_NAME={name}\n\
+             NARF-LUKS udev DM_UUID=CRYPT-LUKS1-{hex}-{name}\n\
+             NARF-LUKS udev DM_UDEV_PRIMARY_SOURCE_FLAG=1\n\
+             NARF-LUKS udev ID_FS_TYPE=ext4\n\
+             NARF-LUKS udev ID_FS_UUID={LUKS_EXT4_UUID}\n\
+             NARF-LUKS dmsetup-table {name}: 0 8 crypt aes-xts-plain64 {} 0 259:3 4096\n\
+             NARF-LUKS dmsetup-remove device-mapper: remove ioctl on {name}  failed: Device or resource busy\n\
+             NARF-LUKS dmsetup-remove-after {name}\n",
+            "0".repeat(128)
+        );
+        assert!(judge_luks_report(&good).is_ok());
+        for drop in [
+            "already active",
+            "active/plugged",
+            "mapper-link",
+            "PRIMARY_SOURCE",
+            "resource busy",
+            "root-source",
+        ] {
+            let bad: String = good
+                .lines()
+                .filter(|l| !l.contains(drop))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert!(judge_luks_report(&bad).is_err(), "{drop}");
+        }
+        let synthesized = good.replace("mapper-link ../dm-0", "mapper-link /dev/dm-0");
+        assert!(judge_luks_report(&synthesized).is_err());
+        let not_ready = format!("{good}NARF-LUKS udev SYSTEMD_READY=0\n");
+        assert!(judge_luks_report(&not_ready).is_err());
     }
 
     #[test]

@@ -509,6 +509,20 @@ rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 systemd.unit
 `init=/usr/lib/systemd/systemd` on the command line selects the systemd PID 1 kernel build, as
 `--root-policy` does for `grub-image`.
 
+The unlocked root is what the CachyOS initrd would have left behind: the
+device-mapper mapping `luks-<LUKS_UUID>` (`/dev/dm-0`, DM UUID
+`CRYPT-LUKS1-…` or `CRYPT-LUKS2-…`), and `/` is mounted from
+`/dev/mapper/luks-<LUKS_UUID>`. `rd.luks.name=<LUKS_UUID>=<name>` gives it
+another name, as it does for a systemd initrd; the name must be the one the
+installed `/etc/crypttab` uses (the installer writes `luks-<LUKS_UUID>`). The
+installed system's `systemd-cryptsetup@luks-<LUKS_UUID>.service` then reports
+`Volume luks-<LUKS_UUID> already active.` and succeeds, udev creates
+`/dev/mapper/luks-<LUKS_UUID>`, and the `dev-mapper-luks…` device unit the
+fstab root entry names becomes active. NARF never removes the mapping while the
+root is mounted: `cryptsetup close`, `dmsetup remove` and `dmsetup suspend` on
+it fail with "Device or resource busy". The crypttab keyfile is not used: the
+volume is already open.
+
 #### An ext4 root, read-write
 
 `narf.disks=root-rw` takes an ext4 root as well as a btrfs one, the
@@ -595,7 +609,7 @@ bring-up target.
 | Storage | QEMU virtio-blk and NVMe | NVMe, AHCI, USB mass-storage, and other transports are in-tree, but machine-specific silicon coverage varies. Do not continue toward a root mount if the controller or disk did not bind cleanly. |
 | Wired networking | QEMU e1000; its live acceptance test covers TCP, UDP, and DNS, including the loadable-module path | e1000/e1000e, igc, Realtek, ixgbe, mlx5, and other drivers have different maturity levels. Match the exact PCI ID; use QEMU e1000 or a known supported wired adapter when the onboard NIC is not ready. |
 | Wi-Fi | Software and protocol tests; ath11k has a PCI/power-up smoke for QCNFA765/WCN6855 (`17cb:1103`) | iwlwifi's AX210+/Sc/BE211 path still needs silicon validation and real-supplicant acceptance. For QCNFA765, run the normal-boot ath11k scan pass below to qualify MHI, firmware, and the radio; do not depend on Wi-Fi for the first boot. |
-| Graphics | QEMU Bochs and virtio-gpu framebuffer/DRM paths | Native AMDGPU work targets specific Phoenix/HawkPoint and Navi22 hardware but has not completed the silicon gate. CachyOS NVIDIA modules are Linux modules and cannot be reused. Use serial or the boot framebuffer first. |
+| Graphics | QEMU Bochs, virtio-gpu and firmware-framebuffer simpledrm paths | Phoenix/HawkPoint native rendering is opt-in with `amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=1`. Its late native KMS removes the overlapping simpledrm card after inherited-mode admission. Native client submission and display are locally tested; silicon desktop acceptance remains pending. The QEMU simpledrm greeter uses llvmpipe and does not qualify native rendering. |
 | Input and USB | QEMU input plus xHCI USB HID paths | xHCI, USB keyboard/mouse, i8042, and I2C-HID foundations exist, but laptop touchpads and platform wiring still need machine-specific validation. Keep a USB keyboard and serial fallback. |
 | Audio, power, suspend, and thermal | QEMU or software tests for individual pieces | Not first-boot acceptance criteria. Avoid suspend/resume during initial hardware testing. |
 
@@ -634,6 +648,172 @@ policy and logs each unsigned handout. A distribution build must instead sign
 the wrapped payloads and embed the authorized public keys as described in the
 [firmware specification](../firmware/specification/spec.md). Never treat a
 blob's presence in CachyOS as proof that the matching NARF driver is complete.
+
+The mounted root's own firmware is also used. When a driver requests a blob
+that no earlier source supplied, the kernel looks it up in the root's
+`/lib/firmware` as Linux's `request_firmware` does: `<name>`, then
+`<name>.zst`, under `updates/` first, following CachyOS's `/lib -> usr/lib`
+link and linux-firmware's per-file aliases. It decompresses `.zst` files itself
+(bounded to 128 MiB; malformed, truncated or checksum-failing files are
+refused). `.xz` files are not supported. A file installed by linux-firmware is
+not signed for NARF, so it is used only by a build with the unsigned-firmware
+bring-up policy, and each hand-out is logged. A production (signed-only) build
+refuses it and falls back to the initramfs copy, if there is one.
+
+#### AMD Phoenix / HawkPoint firmware
+
+This is the iGPU of the ThinkPad P14s Gen 5 AMD (HawkPoint1, `1002:1900`) and
+other Phoenix machines (`1002:15bf`, `1002:15c8`): GC 11.0.1, DCN 3.1.4,
+PSP 13.0.4, SDMA 6.0.1, VCN 4.0.2.
+
+NARF's native display handoff for this family has not run on the silicon, so
+it is **off by default**. Without `amdgpu.phoenix_native_display` on the
+kernel command line, the handoff is refused before any firmware is opened,
+the boot framebuffer keeps the display, and the driver only attaches to the
+display firmware the platform already runs (for USB-C DisplayPort). Staging
+the firmware below does not change that. To opt in, add
+`amdgpu.phoenix_native_display=1` (or the bare flag) to the command line. With
+it on, the handoff uses the firmware from the initramfs if it is there.
+Otherwise it waits until the root filesystem is mounted and requests the
+PSP TOC, DMCUB and enabled graphics assets from it as above. Missing or
+invalid assets refuse startup before any graphics payload is uploaded.
+
+The Phoenix set is the 13 names the driver lists for this family
+(`PHOENIX_FW` in `drivers/gpu/src/amdgpu.rs`). They match Linux's
+`MODULE_FIRMWARE` entries for these IP versions (`psp_v13_0_4.c`,
+`gfx_v11_0.c`, `imu_v11_0.c`, `mes_v11_0.c`, `sdma_v6_0.c`, `amdgpu_vcn.c`,
+`amdgpu_dm.c`):
+
+| Blob | IP |
+| --- | --- |
+| `amdgpu/psp_13_0_4_toc.bin`, `amdgpu/psp_13_0_4_ta.bin` | PSP 13.0.4 (linux-firmware aliases of `psp_13_0_11_*`) |
+| `amdgpu/gc_11_0_1_pfp.bin`, `_me`, `_mec`, `_rlc` | GC 11.0.1 command processor and RLC |
+| `amdgpu/gc_11_0_1_imu.bin` | GC 11.0.1 IMU |
+| `amdgpu/gc_11_0_1_mes.bin`, `_mes_2`, `_mes1` | GC 11.0.1 MES |
+| `amdgpu/sdma_6_0_1.bin` | SDMA 6.0.1 |
+| `amdgpu/vcn_4_0_2.bin` | VCN 4.0.2 (linux-firmware alias of `vcn_4_0_0`) |
+| `amdgpu/dcn_3_1_4_dmcub.bin` | DCN 3.1.4 DMCUB |
+
+With acceleration enabled (the default), handoff prepares the complete set
+before uploading. `amdgpu.rdna2_accel=0` selects display-only startup with
+TOC/DMCUB. To stage the whole set in the initramfs of an EFI test image
+(the importer writes only under the ignored `target/firmware`):
+
+```sh
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor amdgpu
+cargo narf build efi-image \
+  --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
+  --initramfs-firmware 'amdgpu/gc_11_0_1_*' \
+  --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
+  --initramfs-firmware 'amdgpu/vcn_4_0_2.bin' \
+  --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin'
+```
+
+Against a current linux-firmware these five patterns select exactly those 13
+files. The same list is `INITRAMFS_GLOBS` in
+`drivers/gpu/src/amdgpu_phoenix_handoff.rs`, and a kernel test checks it
+against `PHOENIX_FW`. Each blob is wrapped with the importer's unsigned
+trailer, so it is used only by a build with the unsigned-firmware bring-up
+policy (the default for `efi-image`).
+
+The opt-in now prepares the complete GC11 F32 graphics set before PSP upload,
+including separate scheduler/KIQ MES images, and waits for Phoenix's RLC
+autoload proof before starting the kernel engine coordinator. With rootfs
+firmware, startup also waits for graphics assets when acceleration is enabled;
+TOC and DMCUB alone are insufficient. Scheduler MES tries `_mes_2.bin`, then
+the legacy `_mes.bin` only when missing. Partial or cancelled uploads retain
+their TMR and cannot restart through the normal path.
+
+The Phoenix native client path now transfers the tested GFX/compute queues,
+proves the common production submission frames and publishes accelerated
+DRM/INFO only after those proofs. A separate fixed-mode KMS owner can adopt
+the verified inherited panel and page-flip pinned GPU buffers directly.
+These paths still require Phoenix silicon validation.
+An AMDGPU desktop test must show the compositor using AMD/radeonsi and GPU
+jobs completing, then verify writes across reboot and clean shutdown. A
+software renderer (llvmpipe, softpipe or lavapipe) fails that test. The older
+RX 6750 XT/Navi22 passthrough evidence covers a different ASIC; it does not
+qualify HawkPoint. See [the GPU contract](../drivers/gpu/specification/spec.md#phoenix--hawkpoint-graphics-firmware).
+
+For a firmware/engine startup image without the Mesa payload, build a separate artifact
+with the opt-in embedded. This image enters NARF's console environment;
+it does not start a software-rendered desktop:
+
+```sh
+cargo narf build efi-image --arch=x86_64 \
+  --output target/narf-phoenix-startup-logged-x86_64.efi \
+  --cmdline 'console=tty0 narf.disks=boot-only amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=1 narf.bootlog=phx-20261203 log_buf_len=8M' \
+  --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
+  --initramfs-firmware 'amdgpu/gc_11_0_1_*' \
+  --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
+  --initramfs-firmware 'amdgpu/vcn_4_0_2.bin' \
+  --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin'
+```
+
+`console=tty0` selects the laptop's framebuffer/keyboard for the login
+console. With no `console=` option, `/dev/console` prefers serial `ttyS0`;
+kernel boot text can still appear on the screen while getty's prompt goes
+only to the UART.
+
+Persistent capture needs a connected FAT USB mass-storage volume with
+`NARFLOG.ID` in its root containing exactly `phx-20261203` (no newline).
+The logger writes `narf-boot-<n>.log` only to that matched USB volume.
+The internal ESP is not a logging target, and boot-only does not mount a
+writable installed root. Without the USB volume, these arguments do not
+provide persistent capture. The logger starts after the executor/USB
+supervisor; a stall before that point still needs the last visible screen
+or external serial capture.
+
+Capture the `amdgpu: phoenix` stage lines through `ReadTopology: complete`
+and its ready report. A failed stage or timeout must be resolved before
+Mesa client tests; fixture passes do not establish engine startup on silicon.
+New MES11 firmware (scheduler revision >=0x52) must also complete its second
+resource command. The owned cleaner-fence page stays quarantined on failure.
+HawkPoint's NBIO7.7 revision reader uses strap dword0x15, not the older
+7.x default0x11. This build does not install a boot entry or write a disk.
+
+#### Native Phoenix client rendering checkpoint
+
+The current local checkpoint is `target/narf-phoenix-render-x86_64.efi`.
+It contains the current native GPU kernel, the thirteen firmware entries
+and a self-contained Mesa26.2.4-arch3.1 rendering payload. The older
+`narf-phoenix-startup*.efi` files predate native client submission and are
+not the rendering checkpoint. This build does not install an EFI file,
+change BootNext or boot the laptop.
+
+After logging in with the public bring-up fixture `root` / `narf`, run:
+
+```sh
+busybox sh /gpu/launch.sh
+```
+
+This uses the existing static BusyBox to mount the payload's device/runtime
+views and execute its normal dynamic binaries. It requires AMD GBM/EGL
+contexts, correct rendered triangle readback and an AMD RADV device.
+`MESA-AMD-OK` / `PHOENIX-RENDER-EXIT=0` is the rendering gate; a missing GPU,
+software fallback, wrong pixels or probe failure yields `MESA-AMD-FAIL` and
+nonzero exit. Explicit software-renderer exercises and video workload
+probes are disabled. Detailed per-step logs remain in the payload's tmpfs
+at `/gpu/tmp/mesa-amd`. `busybox sh /gpu/launch-serial.sh` sends the same
+run to ttyS0 for a serial fixture.
+
+The checkpoint embeds `console=tty0`, `narf.disks=boot-only`, native
+Phoenix/acceleration opt-ins, `amdgpu.gpu_recovery=0`, the marked USB bootlog
+token above and `log_buf_len=8M`. Automatic recovery is disabled for the
+first hardware fault transcript. Internal disks are not a writable root.
+The kernel USB logger still needs its marked FAT volume and begins after
+the executor/USB supervisor; the tmpfs probe logs are not persistent.
+
+The cached CachyOS libraries contain AVX-512 instructions. The local VM
+payload check therefore uses KVM with host CPU features and PS/2 input,
+with host serial capture and no GPU passthrough. With no AMD device attached,
+that check requires the hardware gate to fail. A separate Linux-host run
+passes AMD GBM/EGL readback on the Radeon780M. Neither result proves
+NARF's Phoenix hardware path. The native GPU still needs that silicon
+rendering gate, followed by visible KWin output and the writable desktop.
+Payload/source hashes, reproduction scripts and validation transcripts are
+recorded in the amdgpu-fw resume report; generated libraries/firmware are
+not committed.
 
 #### Linux wireless regulatory database
 
@@ -957,6 +1137,7 @@ cargo narf smoke cachyos-gate --skip-build --cases linux   # reuse the staged bu
 cargo narf smoke cachyos-gate --real-root /mnt/sabrent/narf-gatec/cachyos-root-copy.img \
   --work-dir /mnt/sabrent/narf-gatec/work      # Gate C (see below)
 ```
+
 
 ### What it boots
 
@@ -1424,6 +1605,32 @@ second NVMe controller. The smoke then:
 5. checks the decoy disk (and, under root-ro, the root image) is
    byte-identical.
 
+```sh
+cargo narf smoke cachyos-root-smoke --luks   # the 21ME layout, root-ro
+```
+
+boots the other installed layout, the 21ME's, from
+`target/narf-cachyos-luks.img`: the same userspace on an ext4 root inside a
+LUKS1 container (aes-xts-plain64, sha256, the passphrase in slot 0 and
+`/crypto_keyfile.bin`, mode 000, in slot 1, with that laptop's iteration
+counts), and that installer's crypttab
+(`luks-<uuid> UUID=<uuid> /crypto_keyfile.bin luks`) and fstab
+(`/dev/mapper/luks-<uuid>` as `/`) with only the UUIDs changed. The image
+script builds the filesystems (`CACHYOS_ROOT_LAYOUT=luks-ext4`); cargo narf
+encrypts the ext4 itself after `cryptsetup luksFormat` wrote the header, so no
+device mapper is needed on the host. The command line is the bare-metal one,
+`narf.disks=root-ro root=UUID=<container> rd.luks.uuid=<container>
+rd.luks.prompt=console`, and the passphrase is typed on the emulated PS/2
+keyboard. A oneshot unit in the image
+(`verification/data/cachyos-root/luks_root_report.sh`) prints what systemd,
+udev and the device-mapper ABI say about the root to the console. The smoke
+passes only if `systemd-cryptsetup@luks-<uuid>.service` is active and its
+journal says the volume is already active, udev created
+`/dev/mapper/luks-<uuid>` (its relative link to the root's `dm-N`) and
+`dev-mapper-luks…device` is active, `/` is mounted from that name, the
+mounted mapping refuses `dmsetup remove` with EBUSY, `systemctl --failed`
+lists no unit, and the image is unchanged.
+
 ### QEMU soak under a desktop-like load
 
 ```sh
@@ -1461,6 +1668,67 @@ workers out of the mixed load.
 
 Nothing on the host is touched: the disks are files under `target/`, and
 every listener and port forward is on 127.0.0.1.
+
+### QEMU greeter over the firmware framebuffer
+
+```sh
+NARF_BUILD_LOCK=<lock file> verification/data/cachyos-greeter/run-greeter.sh
+```
+
+This rehearses the P14s Gen 5 AMD's graphical boot. That machine has no
+NARF display driver: amdgpu binds but publishes no DRM card. The only DRM
+card is `simpledrm` over the UEFI GOP framebuffer. The QEMU rehearsal displays the SDDM greeter with KWin's llvmpipe renderer
+and an enabled output. The report checks the compositor's live state, and
+the screen capture provides the displayed-pixel evidence; real-hardware
+graphical acceptance remains open.
+
+- **Display.** QEMU's ramfb (`-vga none -device ramfb`), which OVMF
+  drives as a GOP framebuffer. It is a plain framebuffer in guest RAM with
+  no PCI function, and NARF has no driver for it. Bochs and virtio-gpu
+  would be taken by their native NARF drivers.
+- **Boot chain.** The `cachyos-gate` chain, OVMF -> GRUB -> Limine -> NARF,
+  row `ro` (`--real-root`).
+- **Image.** A CachyOS KDE image built by `REGEN_cachyos_root_image.sh`
+  with `sddm plasma-desktop cachyos-kde-settings kwin mesa mesa-utils
+  qt6-wayland`, under `target/cachyos-greeter/`.
+  `verification/data/cachyos-greeter/image-hook.sh` then:
+  - sets `graphical.target` as the default;
+  - makes `sddm` the display manager, with CachyOS's own SDDM settings:
+    the breeze theme and the Wayland greeter under
+    `kwin_wayland --drm`;
+  - adds a uid 1000 user;
+  - stages `narf-greeter-report.service`.
+- **Report.** Once kwin_wayland and the greeter run,
+  `narf-greeter-report.service` (`greeter-report.sh`) writes
+  `/run/narf-greeter/report.txt`. It records:
+  - every `/sys/class/drm/*/device/uevent` and the device's real path;
+  - udev's seat tags;
+  - `loginctl seat-status seat0`;
+  - the tail of `journalctl -b -u sddm`;
+  - the DRM files kwin_wayland holds;
+  - KWin support information, including its actual renderer and enabled outputs;
+  - `eglinfo -B -p gbm` as an independent GBM diagnostic;
+  - a final `GREETER-VERDICT PASS` or `FAIL <why>`.
+- **Capture.** The gate's logged-in shell (`NARF_GATE_CMD`) prints the
+  report and holds the VM. Meanwhile `qmp-screendump.py` takes QMP
+  screendumps.
+
+The evidence lands in `target/cachyos-greeter/report/`, or in
+`$GREETER_REPORT`:
+
+- `greeter.png`, `greeter.ppm` and `greeter-later.png`;
+- `periodic/*.png`, the display every 30 s until then;
+- `report.txt`;
+- the boot's `serial.log` and the gate's `gate.log`.
+
+The automated checks require a successful gate, a `PASS` report (sddm
+active and not failed, kwin_wayland holding a DRM card, and at least one
+enabled output reported by KWin), and `greeter.png`. Inspect the screendump separately: it
+must show the greeter. Running processes and an existing image file alone
+do not prove that anything was displayed.
+
+`GREETER_SKIP_IMAGE=1` reuses the image, and `GREETER_GATE_ARGS=--skip-build`
+reuses the gate's staged bundles.
 
 ## Open implementation work
 

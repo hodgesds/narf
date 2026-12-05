@@ -46,7 +46,7 @@ pub const LUKS_UUID: &str = "c4c405ee-0000-4a11-9e57-00000000e4c5";
 /// UUID of the ext4 inside it.
 pub const FS_UUID: &str = "c4c405ee-0000-4a11-9e57-00000000e4f5";
 /// Typed at the prompt: only keys `sendkey` names plainly.
-const PASSPHRASE: &str = "narf-luks-test";
+pub(super) const PASSPHRASE: &str = "narf-luks-test";
 const ESP_MIB: u64 = 32;
 const EXT4_MIB: u64 = 192;
 /// LUKS1's payload offset for a 512-bit key (4096 sectors).
@@ -96,7 +96,7 @@ pub enum TypeOn {
 }
 
 /// `narf_drivers_fs_ext2::interop::pattern`.
-fn pattern(seed: u32, len: usize) -> Vec<u8> {
+pub(super) fn pattern(seed: u32, len: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
     (0..len)
         .map(|_| {
@@ -216,12 +216,42 @@ fn xts(key: &[u8; 64]) -> Xts128<Aes256> {
 /// volume key, then the ext4 encrypted with aes-xts-plain64 (the plain64
 /// tweak is the sector number from the start of the payload).
 fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()> {
+    // The second slot CachyOS's installer adds for GRUB's keyfile.
+    let keyfile = work.join("crypto_keyfile.bin");
+    std::fs::write(&keyfile, pattern(0x4b46_494c, 64))?;
+    build_luks1(work, ext4, key, LUKS_UUID, &keyfile, out)
+}
+
+/// A LUKS1 container shaped like the 21ME's root, around `payload`: aes-xts-
+/// plain64 with the 512-bit volume key `key`, sha256, UUID `uuid`, the
+/// passphrase [`PASSPHRASE`] in slot 0 and `keyfile` in slot 1 with the 21ME's
+/// iteration counts, the payload at sector [`PAYLOAD_SECTORS`]. `cryptsetup
+/// luksFormat` writes the header; the host encrypts `payload` itself (the
+/// plain64 tweak is the sector number from the start of the payload), so no
+/// device mapper is needed.
+pub(super) fn build_luks1(
+    work: &Path,
+    payload: &Path,
+    key: &[u8; 64],
+    uuid: &str,
+    keyfile: &Path,
+    out: &Path,
+) -> Result<()> {
     let key_file = work.join("volume.key");
     let pass_file = work.join("passphrase");
     std::fs::write(&key_file, key)?;
     std::fs::write(&pass_file, PASSPHRASE)?;
+    let payload_len = std::fs::metadata(payload)
+        .with_context(|| format!("stat {}", payload.display()))?
+        .len();
+    if payload_len % 512 != 0 {
+        bail!(
+            "LUKS1 container: {} is not whole sectors",
+            payload.display()
+        );
+    }
     let _ = std::fs::remove_file(out);
-    std::fs::File::create(out)?.set_len((PAYLOAD_SECTORS << 9) + (EXT4_MIB << 20))?;
+    std::fs::File::create(out)?.set_len((PAYLOAD_SECTORS << 9) + payload_len)?;
     run(
         Command::new("cryptsetup")
             .args(["luksFormat", "--type", "luks1", "--batch-mode"])
@@ -234,7 +264,7 @@ fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()
                 "sha256",
             ])
             .args(["--pbkdf-force-iterations", SLOT0_ITERATIONS])
-            .args(["--uuid", LUKS_UUID])
+            .args(["--uuid", uuid])
             .arg("--volume-key-file")
             .arg(&key_file)
             .arg("--key-file")
@@ -242,9 +272,6 @@ fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()
             .arg(out),
         "cryptsetup luksFormat",
     )?;
-    // The second slot CachyOS's installer adds for GRUB's keyfile.
-    let keyfile = work.join("crypto_keyfile.bin");
-    std::fs::write(&keyfile, pattern(0x4b46_494c, 64))?;
     run(
         Command::new("cryptsetup")
             .args(["luksAddKey", "--batch-mode"])
@@ -252,9 +279,10 @@ fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()
             .arg("--key-file")
             .arg(&pass_file)
             .arg(out)
-            .arg(&keyfile),
+            .arg(keyfile),
         "cryptsetup luksAddKey",
     )?;
+    let _ = std::fs::remove_file(&key_file);
     let dump = run(
         Command::new("cryptsetup").arg("luksDump").arg(out),
         "luksDump",
@@ -264,11 +292,12 @@ fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()
         .find_map(|l| l.strip_prefix("Payload offset:"))
         .and_then(|v| v.trim().parse::<u64>().ok());
     if offset != Some(PAYLOAD_SECTORS) {
-        bail!("ext4-rootrw-interop: LUKS payload offset {offset:?}, expected {PAYLOAD_SECTORS}");
+        bail!("LUKS1 container: payload offset {offset:?}, expected {PAYLOAD_SECTORS}");
     }
     let cipher = xts(key);
-    let mut input = std::fs::File::open(ext4)?;
+    let mut input = std::fs::File::open(payload)?;
     let mut output = std::fs::OpenOptions::new().write(true).open(out)?;
+    std::io::Seek::seek(&mut output, std::io::SeekFrom::Start(PAYLOAD_SECTORS << 9))?;
     let mut buf = vec![0u8; 1 << 20];
     let mut sector = 0u128;
     loop {
@@ -276,14 +305,16 @@ fn build_luks(work: &Path, ext4: &Path, key: &[u8; 64], out: &Path) -> Result<()
         if n == 0 {
             break;
         }
-        if n % 512 != 0 {
-            bail!("ext4-rootrw-interop: short read of the ext4 image");
+        // A short read can split a sector: complete it before encrypting.
+        let mut n = n;
+        while n % 512 != 0 {
+            let more = input.read(&mut buf[n..n.next_multiple_of(512)])?;
+            if more == 0 {
+                bail!("LUKS1 container: short read of {}", payload.display());
+            }
+            n += more;
         }
         cipher.encrypt_area(&mut buf[..n], 512, sector, get_tweak_default);
-        std::io::Seek::seek(
-            &mut output,
-            std::io::SeekFrom::Start((PAYLOAD_SECTORS << 9) + ((sector as u64) << 9)),
-        )?;
         output.write_all(&buf[..n])?;
         sector += (n / 512) as u128;
     }
@@ -363,7 +394,7 @@ fn decrypt_payload(disk: &Path, key: &[u8; 64], out: &Path) -> Result<()> {
 }
 
 /// A QEMU `sendkey` name for a passphrase character.
-fn key_name(c: char) -> Result<String> {
+pub(super) fn key_name(c: char) -> Result<String> {
     Ok(match c {
         'a'..='z' | '0'..='9' => c.to_string(),
         '-' => "minus".into(),

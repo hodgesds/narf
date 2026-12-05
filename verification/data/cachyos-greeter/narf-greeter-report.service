@@ -1,0 +1,13 @@
+[Unit]
+Description=NARF greeter evidence (DRM card, seat, sddm, kwin, Mesa)
+After=sddm.service systemd-logind.service systemd-udevd.service
+
+[Service]
+Type=exec
+ExecStart=/opt/narf-greeter/greeter-report.sh
+StandardOutput=journal
+StandardError=journal
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical.target
