@@ -396,6 +396,11 @@ kernel IPC. CI checks both native-ring feature configurations.
   verifies the output with `sbverify`; private keys never enter package staging.
   UEFI GRUB chainloads the payload; systemd-boot, rEFInd, and CachyOS Limine
   consume their native discovery/registration paths.
+- `packaging/install-next-boot.sh --esp FAT_MOUNT [--boot-directory DIR]
+  [--dry-run] IMAGE` stages a verified native x86_64 EFI image alongside EFI
+  GRUB on Btrfs. A dedicated GRUB environment block on the ESP selects one
+  boot; GRUB consumes the selection before loading the image. This installed-
+  root workflow runs on NARF and Linux with the stock GRUB custom.cfg hook.
 - `cargo install --path build/cargo-narf` installs the optional source-tree
   frontend. `cargo narf pkg package` drives reproducible native package generation;
   both package/install commands expose the architecture, loader, and optional

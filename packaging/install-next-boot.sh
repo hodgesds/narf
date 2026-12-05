@@ -8,12 +8,13 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 boot_dir=/boot
+split_esp=
 entry='NARF native EFI'
 efi_path=/EFI/NARF-NATIVE/narf.efi
 dry_run=false
 
 usage() {
-    echo "Usage: $0 [--dry-run] [--boot-directory DIR] [BOOTX64.EFI]"
+    echo "Usage: $0 [--dry-run] [--boot-directory DIR] [--esp FAT_MOUNT] [BOOTX64.EFI]"
 }
 die() { echo "$0: $*" >&2; exit 1; }
 
@@ -21,6 +22,7 @@ while (( $# )); do
     case $1 in
         --dry-run) dry_run=true; shift ;;
         --boot-directory) [[ $# -ge 2 ]] || die 'missing boot directory'; boot_dir=$2; shift 2 ;;
+        --esp) [[ $# -ge 2 ]] || die 'missing ESP mount'; split_esp=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
         -*) usage >&2; exit 2 ;;
@@ -32,6 +34,12 @@ image=${1:-"$script_dir/../target/native-uefi-x86_64/esp/EFI/BOOT/BOOTX64.EFI"}
 grub_cfg=$boot_dir/grub/grub.cfg
 grub_env=$boot_dir/grub/grubenv
 dest=$boot_dir$efi_path
+
+if [[ -n $split_esp ]]; then
+    args=(--boot-directory "$boot_dir" --esp "$split_esp")
+    if $dry_run; then args+=(--dry-run); fi
+    exec /usr/bin/python3 -I "$script_dir/install-grub-oneshot.py" "${args[@]}" -- "$image"
+fi
 
 # This layout keeps the GRUB environment and the chainloaded image on one ESP.
 [[ -f $grub_env && -f $grub_cfg ]] || die "missing GRUB environment or configuration in $boot_dir/grub"

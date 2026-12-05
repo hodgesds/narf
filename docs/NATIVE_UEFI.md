@@ -234,6 +234,24 @@ image, replaces `/boot/EFI/NARF-NATIVE/narf.efi`, and sets GRUB's
 its regular default on the following boot. To cancel before restarting,
 run `sudo grub-editenv /boot/grub/grubenv unset next_entry`.
 
+On an installed NARF or Linux system with EFI GRUB, a Btrfs `/boot/grub`
+and a separate FAT ESP, run:
+
+```sh
+sudo packaging/install-next-boot.sh --esp /boot/efi --dry-run target/narf-x86_64.efi
+sudo packaging/install-next-boot.sh --esp /boot/efi target/narf-x86_64.efi
+```
+
+GRUB must be the boot manager used on the next restart and its configuration
+must source `custom.cfg`. If you have your own `/boot/grub/custom.cfg`, add
+`source ${config_directory}/narf-oneshot.cfg` to it. The installer creates
+the include when the file is absent. It verifies the image, stages it at
+`/boot/grub/narf-next.efi`, then arms a 1 KiB GRUB environment on the ESP.
+GRUB clears and reads back that selection before chainloading the image.
+The following boot uses the usual default. Firmware variables are not needed.
+To cancel before restarting, set the selector back to zero with
+`sudo grub-editenv /boot/efi/EFI/NARF-ONCE/once.env set narf_once=0`.
+
 For systemd-boot, create an administrator-managed Type #1 entry on the ESP:
 
 ```ini
