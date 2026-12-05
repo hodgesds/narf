@@ -106,6 +106,10 @@ pub(crate) const FRESH_CONTEXT: ContextWord = CTX_SYSTEM;
 #[derive(Debug)]
 #[repr(align(8))]
 pub struct TaskCputime {
+    /// The task's resctrl group generation and class. Kept alongside the
+    /// dispatch identity so the switch path never looks up a task by PID.
+    #[cfg(target_arch = "x86_64")]
+    pub cache_allocation: AtomicU64,
     utime_ns: AtomicU64,
     stime_ns: AtomicU64,
     /// CPU whose cell last made this task current (`u32::MAX` before its
@@ -150,6 +154,8 @@ impl Default for TaskCputime {
 impl TaskCputime {
     pub const fn new() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            cache_allocation: AtomicU64::new(0),
             utime_ns: AtomicU64::new(0),
             stime_ns: AtomicU64::new(0),
             cpu: AtomicU32::new(u32::MAX),
@@ -504,6 +510,13 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
     }
     if new != old {
         cell.cur.store(new, Ordering::Relaxed);
+        #[cfg(target_arch = "x86_64")]
+        if task != task_of(old) && crate::cache_allocation::active() {
+            // SAFETY: transition pins the new identity on this CPU.
+            let token =
+                unsafe { task.as_ref() }.map_or(0, |t| t.cache_allocation.load(Ordering::Acquire));
+            crate::cache_allocation::switch(cpu, token);
+        }
         if !task.is_null() && task != task_of(old) {
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).cpu.store(cpu as u32, Ordering::Release) };
@@ -522,6 +535,20 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
     }
     cell.seq.store(seq.wrapping_add(2), Ordering::Release);
     old
+}
+
+/// Re-evaluate the running task after an administrator moved it. The local
+/// context pointer stays pinned until interrupts are restored.
+#[cfg(target_arch = "x86_64")]
+pub fn refresh_cache_allocation() -> bool {
+    masked(|| {
+        let cpu = this_cpu();
+        let task = task_of(CELLS[cpu].cur.load(Ordering::Relaxed));
+        // SAFETY: only this CPU changes its context, with interrupts masked.
+        let token =
+            unsafe { task.as_ref() }.map_or(0, |t| t.cache_allocation.load(Ordering::Acquire));
+        crate::cache_allocation::switch(cpu, token)
+    })
 }
 
 #[inline]

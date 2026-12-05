@@ -7,13 +7,112 @@
 //! Each read samples the current online set and published register readbacks.
 
 use super::{get_or_create_child, kobject_add_attr, Kobject};
+use crate::procfs::{vulnerability_facts, VulnerabilityFacts};
 use alloc::sync::Arc;
 use narf_arch::speculation::{x86_controls, X86Controls};
+use narf_arch::x86_64::ident::Vendor;
 
 #[derive(Clone, Copy)]
 enum Vulnerability {
     SpectreV2,
     StoreBypass,
+}
+
+// Linux drivers/base/cpu.c, arch/x86/kernel/cpu/common.c (cpu_set_bug_bits)
+// and arch/x86/include/asm/msr-index.h. Report only positive evidence.
+// Mitigation support bits (e.g. RFDS_CLEAR) do not prove an active defense.
+#[derive(Clone, Copy)]
+enum HardwareIssue {
+    Unassessed,
+    MeltdownOrL1tf,
+    Mds,
+    Taa,
+    ItlbMultihit,
+    Srbds,
+    MmioStaleData,
+    Retbleed,
+    Srso,
+    Gds,
+    Rfds,
+    Ghostwrite,
+    Its,
+    Tsa,
+}
+
+const HARDWARE_REPORTS: &[(&str, HardwareIssue)] = &[
+    ("meltdown", HardwareIssue::MeltdownOrL1tf),
+    ("spectre_v1", HardwareIssue::Unassessed),
+    ("l1tf", HardwareIssue::MeltdownOrL1tf),
+    ("mds", HardwareIssue::Mds),
+    ("tsx_async_abort", HardwareIssue::Taa),
+    ("itlb_multihit", HardwareIssue::ItlbMultihit),
+    ("srbds", HardwareIssue::Srbds),
+    ("mmio_stale_data", HardwareIssue::MmioStaleData),
+    ("retbleed", HardwareIssue::Retbleed),
+    ("spec_rstack_overflow", HardwareIssue::Srso),
+    ("gather_data_sampling", HardwareIssue::Gds),
+    ("reg_file_data_sampling", HardwareIssue::Rfds),
+    ("ghostwrite", HardwareIssue::Ghostwrite),
+    ("old_microcode", HardwareIssue::Unassessed),
+    ("indirect_target_selection", HardwareIssue::Its),
+    ("tsa", HardwareIssue::Tsa),
+    ("vmscape", HardwareIssue::Unassessed),
+];
+
+impl HardwareIssue {
+    fn immune(self, facts: VulnerabilityFacts) -> bool {
+        let amd = matches!(facts.vendor, Vendor::Amd | Vendor::Hygon);
+        let intel = facts.vendor == Vendor::Intel;
+        // Linux's generic AMD/Hygon whitelist covers only selected issues.
+        // For model-table exclusions, require a native family actually
+        // enumerated in cpu_vuln_blacklist. Future families stay unassessed.
+        let known_native_amd = !facts.hypervisor
+            && matches!(
+                (facts.vendor, facts.family),
+                (Vendor::Amd, 0x15 | 0x16 | 0x17 | 0x19 | 0x1a) | (Vendor::Hygon, 0x18)
+            );
+        let caps = facts.arch_caps.unwrap_or(0);
+        match self {
+            Self::Unassessed => false,
+            Self::MeltdownOrL1tf => amd || caps & 1 != 0, // RDCL_NO
+            Self::Mds => amd || caps & (1 << 5) != 0,     // MDS_NO
+            Self::Taa => {
+                caps & (1 << 8) != 0 // TAA_NO
+                || (known_native_amd && !facts.rtm && facts.arch_caps.is_some_and(|bits| bits & (1 << 7) == 0))
+            } // TSX_CTRL
+            Self::ItlbMultihit => amd || caps & (1 << 6) != 0, // PSCHANGE_MC_NO
+            Self::Srbds => known_native_amd,              // Intel model blacklist
+            Self::MmioStaleData => amd || caps & (7 << 13) == 7 << 13, // SBDR_SSDP_NO, FBSDP_NO, PSDP_NO
+            Self::Retbleed => facts.btc_no,
+            Self::Srso => intel || facts.srso_no,
+            Self::Gds => known_native_amd || caps & (1 << 26) != 0, // GDS_NO
+            Self::Rfds => {
+                caps & (1 << 27) != 0 // RFDS_NO
+                || (known_native_amd && facts.arch_caps.is_some_and(|bits| bits & (1 << 28) == 0))
+            } // RFDS_CLEAR can enumerate susceptibility
+            Self::Ghostwrite => true,                               // RISC-V-specific
+            Self::Its => amd || caps & (1 << 62) != 0,              // ITS_NO
+            Self::Tsa => intel || facts.tsa_no,
+        }
+    }
+
+    fn status(
+        self,
+        mut online: u64,
+        get: impl Fn(usize) -> Option<VulnerabilityFacts>,
+    ) -> &'static str {
+        if online == 0 {
+            return "Unknown: no online CPUs\n";
+        }
+        while online != 0 {
+            let cpu = online.trailing_zeros() as usize;
+            online &= online - 1;
+            if !get(cpu).is_some_and(|facts| self.immune(facts)) {
+                return "Unknown: CPU susceptibility or mitigation unverified\n";
+            }
+        }
+        "Not affected\n"
+    }
 }
 
 impl Vulnerability {
@@ -71,6 +170,11 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> u64) {
             issue.status(online_mask(), x86_controls).into()
         });
     }
+    for &(name, issue) in HARDWARE_REPORTS {
+        kobject_add_attr(&dir, name, move || {
+            issue.status(online_mask(), vulnerability_facts).into()
+        });
+    }
 }
 
 fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
@@ -115,6 +219,84 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
             return TestResult::Fail("missing Linux vulnerability status line");
         }
     }
+    for &(name, _) in HARDWARE_REPORTS {
+        if !dir.attr_show(name).is_some_and(|v| v.ends_with('\n')) || dir.attr_is_writable(name) {
+            return TestResult::Fail("missing or writable Linux CPU vulnerability attribute");
+        }
+    }
+    if dir.attr_names().len() != 19 {
+        return TestResult::Fail("Linux vulnerability attribute count changed");
+    }
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_vulnerability_reports);
+
+fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let amd = VulnerabilityFacts {
+        vendor: Vendor::Amd,
+        family: 0x19,
+        hypervisor: false,
+        rtm: false,
+        arch_caps: Some(0),
+        btc_no: false,
+        srso_no: false,
+        tsa_no: false,
+    };
+    let mut intel = VulnerabilityFacts {
+        vendor: Vendor::Intel,
+        ..amd
+    };
+    let get = |cpu| match cpu {
+        0 | 4 => Some(amd),
+        3 => Some(intel),
+        _ => None,
+    };
+    if HardwareIssue::MeltdownOrL1tf.status(0x11, get) != "Not affected\n" {
+        return TestResult::Fail("failed to use documented AMD hardware immunity");
+    }
+    for online in [0, 3, 9] {
+        if !HardwareIssue::Mds
+            .status(online, get)
+            .starts_with("Unknown")
+        {
+            return TestResult::Fail("reported immunity with missing or mixed CPU evidence");
+        }
+    }
+    let partial = (1 << 13) | (1 << 14) | (1 << 28);
+    intel.arch_caps = Some(partial);
+    if HardwareIssue::MmioStaleData.immune(intel)
+        || HardwareIssue::Rfds.immune(intel)
+        || HardwareIssue::Srso.immune(amd)
+        || HardwareIssue::Tsa.immune(amd)
+        || HardwareIssue::Unassessed.immune(amd)
+    {
+        return TestResult::Fail("incomplete evidence or mitigation support reported as immunity");
+    }
+    let faulted = VulnerabilityFacts {
+        arch_caps: None,
+        ..amd
+    };
+    if HardwareIssue::Rfds.immune(faulted)
+        || HardwareIssue::Taa.immune(faulted)
+        || HardwareIssue::Gds.immune(VulnerabilityFacts {
+            family: 0xff,
+            ..amd
+        })
+        || HardwareIssue::Srbds.immune(VulnerabilityFacts {
+            hypervisor: true,
+            ..amd
+        })
+    {
+        return TestResult::Fail("unverified MSR or family extrapolated to immunity");
+    }
+    intel.arch_caps = Some(partial | (1 << 15) | (1 << 27) | 1);
+    if !HardwareIssue::MmioStaleData.immune(intel)
+        || !HardwareIssue::Rfds.immune(intel)
+        || !HardwareIssue::MeltdownOrL1tf.immune(intel)
+    {
+        return TestResult::Fail("architectural immunity bits were ignored");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_vulnerability_evidence);

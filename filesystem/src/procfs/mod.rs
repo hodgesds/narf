@@ -78,6 +78,8 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, 
 mod x86_cpuinfo;
 #[cfg(target_arch = "x86_64")]
 pub use x86_cpuinfo::record_current_cpu_info;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_cpuinfo::{vulnerability_facts, VulnerabilityFacts};
 
 pub mod aggregate;
 pub mod bus;
@@ -2232,8 +2234,6 @@ impl ProcPidDir {
                 ino: pid_entry_ino(self.pid, name),
             });
         }
-        // Core flat files.
-        let field = match name {
         if let ("io", Some(tid)) = (name, self.thread) {
             let outer = pid_resolve(tid).ok_or(FsError::NotFound)?;
             return try_proc_file_node(pid_ext::PidExtFile::thread_io(
@@ -2242,6 +2242,8 @@ impl ProcPidDir {
                 pid_entry_ino(outer, name),
             ));
         }
+        // Core flat files.
+        let field = match name {
             "stat" => PidField::Stat,
             "status" => PidField::Status,
             "cmdline" => PidField::Cmdline,

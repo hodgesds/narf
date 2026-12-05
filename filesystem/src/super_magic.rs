@@ -70,6 +70,7 @@ pub const FUSE_CTL_SUPER_MAGIC: u64 = 0x6573_5543;
 pub fn for_fs_type(name: &str) -> u64 {
     match name {
         "btrfs" => BTRFS_SUPER_MAGIC,
+        "resctrl" => 0x0765_5821,
         "ext2" | "ext3" | "ext4" => EXT4_SUPER_MAGIC,
         "vfat" | "msdos" | "fat" | "fat12" | "fat16" | "fat32" => MSDOS_SUPER_MAGIC,
         "exfat" => EXFAT_SUPER_MAGIC,

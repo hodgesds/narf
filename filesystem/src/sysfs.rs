@@ -55,6 +55,8 @@
 extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
+mod cacheinfo;
+#[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
@@ -3953,16 +3955,33 @@ fn cpu_range_string(n: u32) -> String {
 struct CpuLocation {
     package: u32,
     core: u32,
+    die: Option<CpuDie>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuDie {
+    id: u32,
+    amd_node: Option<u32>,
 }
 
 impl CpuLocation {
     // Linux topo_set_ids(): a package-relative core number from the
     // system-wide APIC address layout. Gaps in APIC IDs are significant.
     #[cfg(target_arch = "x86_64")]
-    fn from_apic(apic: u32, smt_shift: u8, package_shift: u8) -> Self {
+    fn from_apic(
+        apic: u32,
+        smt_shift: u8,
+        die_shift: u8,
+        package_shift: u8,
+        amd_node: Option<u32>,
+    ) -> Self {
         Self {
             package: apic >> package_shift,
             core: (apic & ((1u32 << package_shift) - 1)) >> smt_shift,
+            die: Some(CpuDie {
+                id: apic >> die_shift,
+                amd_node,
+            }),
         }
     }
 }
@@ -3972,6 +3991,7 @@ fn cpu_locations(n: u32) -> Option<Vec<CpuLocation>> {
     use narf_arch::x86_64::topology::{discover, LevelKind};
     let layout = discover();
     let mut smt_shift = None;
+    let mut die_shift = 0;
     let mut package_shift = 0;
     let mut has_core = false;
     for level in layout.levels.iter().flatten() {
@@ -3979,9 +3999,17 @@ fn cpu_locations(n: u32) -> Option<Vec<CpuLocation>> {
             return None;
         }
         package_shift = level.apic_shift;
+        // topo_shift_apicid(DIE) removes all levels below the die.
+        if matches!(
+            level.kind,
+            LevelKind::Smt | LevelKind::Core | LevelKind::Module | LevelKind::Tile
+        ) {
+            die_shift = level.apic_shift;
+        }
         match level.kind {
             LevelKind::Smt => smt_shift = Some(level.apic_shift),
             LevelKind::Core => has_core = true,
+            LevelKind::Invalid => return None,
             _ => {}
         }
     }
@@ -3989,7 +4017,14 @@ fn cpu_locations(n: u32) -> Option<Vec<CpuLocation>> {
     (0..n)
         .map(|cpu| {
             let apic = narf_interrupts::apic_id_of_cpu(cpu as usize)?;
-            Some(CpuLocation::from_apic(apic, smt_shift, package_shift))
+            let amd_node = narf_arch::x86_64::cache_topology::cpu_amd_die_node(cpu as usize);
+            Some(CpuLocation::from_apic(
+                apic,
+                smt_shift,
+                die_shift,
+                package_shift,
+                amd_node,
+            ))
         })
         .collect()
 }
@@ -4004,13 +4039,25 @@ fn cpu_locations(_: u32) -> Option<Vec<CpuLocation>> {
 /// sockets and SMT siblings, including sparse APIC IDs on hybrid CPUs.
 pub fn populate_cpu_devices() {
     let n = smp::cpu_count().clamp(1, u64::BITS);
-    let locations = cpu_locations(n).unwrap_or_else(|| flat_cpu_locations(n));
-    populate_cpu_devices_with(&get_root(), &locations, smp::online_bitmap);
+    let root = get_root();
+    match cpu_locations(n) {
+        Some(locations) => {
+            let cpu = populate_cpu_devices_with(&root, &locations, smp::online_bitmap);
+            populate_smt(&cpu, &locations, smp::online_bitmap);
+        }
+        None => {
+            populate_cpu_devices_with(&root, &flat_cpu_locations(n), smp::online_bitmap);
+        }
+    }
 }
 
 fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
     (0..n)
-        .map(|core| CpuLocation { package: 0, core })
+        .map(|core| CpuLocation {
+            package: 0,
+            core,
+            die: None,
+        })
         .collect()
 }
 
@@ -4023,7 +4070,7 @@ fn populate_cpu_devices_with(
     root: &Arc<Kobject>,
     locations: &[CpuLocation],
     online_mask: fn() -> u64,
-) {
+) -> Arc<Kobject> {
     let devices = get_or_create_child(root, "devices");
     let system = get_or_create_child(&devices, "system");
     let cpu_dir = get_or_create_child(&system, "cpu");
@@ -4034,15 +4081,25 @@ fn populate_cpu_devices_with(
     kobject_add_attr(&cpu_dir, "online", move || {
         bitmap_list(online_mask(), n as usize)
     });
-    for name in ["possible", "present"] {
+    // NARF assigns contiguous logical IDs to the CPUs admitted for boot.
+    // Parking an AP changes online state while leaving it eligible for restart.
+    for name in ["possible", "present", "enabled"] {
         kobject_add_attr(&cpu_dir, name, move || cpu_range_string(n));
     }
 
-    // ── /sys/devices/system/cpu/kernel_max ───────────────────────────
-    // "Maximum index of a possible CPU (0-indexed)."
-    // Linux writes the max from CONFIG_NR_CPUS-1; we use n-1.
-    let kmax = format!("{}\n", n - 1);
-    kobject_add_attr(&cpu_dir, "kernel_max", move || kmax.clone());
+    // Linux drivers/base/cpu.c: offline is possible minus online; kernel_max
+    // is a build limit even on a uniprocessor boot.
+    kobject_add_attr(&cpu_dir, "offline", move || {
+        bitmap_list(!online_mask(), n as usize)
+    });
+    kobject_add_attr(&cpu_dir, "kernel_max", || {
+        format!("{}\n", narf_lib::percpu::MAX_CPUS - 1)
+    });
+    // There is no system-wide domain isolation or kernel-noise CPU mask.
+    // Affinity of individual kernel workers does not change either list.
+    for name in ["isolated", "housekeeping"] {
+        kobject_add_attr(&cpu_dir, name, || String::from("\n"));
+    }
 
     #[cfg(target_arch = "x86_64")]
     vulnerabilities::populate(&cpu_dir, online_mask);
@@ -4053,6 +4110,8 @@ fn populate_cpu_devices_with(
     for cpu in 0..n {
         let cpu_name = format!("cpu{}", cpu);
         let cpu_kobj = get_or_create_child(&cpu_dir, &cpu_name);
+        #[cfg(target_arch = "x86_64")]
+        cacheinfo::populate(&cpu_kobj, cpu, n, online_mask);
 
         if let Some(node) = sysfs_cpu_node(cpu) {
             // Match Linux's cpuN/nodeM backlink.  The node-side cpuN link is
@@ -4082,20 +4141,19 @@ fn populate_cpu_devices_with(
         });
         let mut core = 0u64;
         let mut package = 0u64;
+        let mut die = 0u64;
         for (peer, &other) in locations.iter().enumerate() {
             if other.package == location.package {
                 package |= 1u64 << peer;
+                if other.die == location.die {
+                    die |= 1u64 << peer;
+                }
                 if other.core == location.core {
                     core |= 1u64 << peer;
                 }
             }
         }
-        for (name, list, mask) in [
-            ("core_cpus", "core_cpus_list", core),
-            ("thread_siblings", "thread_siblings_list", core),
-            ("package_cpus", "package_cpus_list", package),
-            ("core_siblings", "core_siblings_list", package),
-        ] {
+        let register_mask = |name, list, mask: u64| {
             let online_peers = move || {
                 let online = online_mask();
                 if online & (1u64 << cpu) != 0 {
@@ -4108,15 +4166,61 @@ fn populate_cpu_devices_with(
                 format!("{}\n", cpumask_pb(online_peers().into(), n))
             });
             kobject_add_attr(&topo, list, move || bitmap_list(online_peers(), n as usize));
+        };
+        for (name, list, mask) in [
+            #[cfg(target_arch = "x86_64")]
+            (
+                "cluster_cpus",
+                "cluster_cpus_list",
+                cacheinfo::cluster(&topo, cpu, n, core),
+            ),
+            ("core_cpus", "core_cpus_list", core),
+            ("thread_siblings", "thread_siblings_list", core),
+            ("package_cpus", "package_cpus_list", package),
+            ("core_siblings", "core_siblings_list", package),
+        ] {
+            register_mask(name, list, mask);
+        }
+        if let Some(cpu_die) = location.die {
+            kobject_add_attr(&topo, "die_id", move || format!("{}\n", cpu_die.id));
+            register_mask("die_cpus", "die_cpus_list", die);
         }
     }
+    cpu_dir
+}
+
+fn populate_smt(cpu: &Arc<Kobject>, locations: &[CpuLocation], online: fn() -> u64) {
+    let mut cores: Vec<(CpuLocation, u64)> = Vec::new();
+    for (id, &location) in locations.iter().enumerate() {
+        if let Some((_, mask)) = cores.iter_mut().find(|(core, _)| *core == location) {
+            *mask |= 1u64 << id;
+        } else {
+            cores.push((location, 1u64 << id));
+        }
+    }
+    let smt = get_or_create_child(cpu, "smt");
+    kobject_add_attr(&smt, "active", move || {
+        let mask = online();
+        let active = cores
+            .iter()
+            .any(|(_, siblings)| (siblings & mask).count_ones() > 1);
+        format!("{}\n", u8::from(active))
+    });
+    // Match Linux's CPU_SMT_NOT_IMPLEMENTED for kernels without a system
+    // SMT hotplug controller (kernel/cpu.c).
+    kobject_add_writable_attr(
+        &smt,
+        "control",
+        || String::from("notimplemented\n"),
+        |_| Err(crate::FsError::NoDevice),
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_sysfs_lscpu_siblings() -> TestResult {
     // Two sockets, sparse APIC IDs, BSP-first logical ordering, an SMT pair
     // and a single-threaded core. Logical CPU 4 is offline.
-    let locations = [18, 0, 1, 16, 17].map(|id| CpuLocation::from_apic(id, 1, 4));
+    let locations = [18, 0, 1, 16, 17].map(|id| CpuLocation::from_apic(id, 1, 1, 4, None));
     let root = Kobject::new_root("sys");
     populate_cpu_devices_with(&root, &locations, || 0b01111);
     let cpu_dir = root
@@ -4126,6 +4230,22 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
         .unwrap()
         .get_child("cpu")
         .unwrap();
+    populate_smt(&cpu_dir, &locations, || 0b01111);
+    let smt = cpu_dir.get_child("smt").unwrap();
+    if smt.attr_show("active").as_deref() != Some("1\n")
+        || cpu_dir.attr_show("offline").as_deref() != Some("4\n")
+    {
+        return TestResult::Fail("incorrect SMT state or offline CPU list");
+    }
+    if smt.attr_show("control").as_deref() != Some("notimplemented\n")
+        || smt.attr_store("control", b"off") != Some(Err(crate::FsError::NoDevice))
+    {
+        return TestResult::Fail("SMT control must report the missing hotplug controller");
+    }
+    populate_smt(&cpu_dir, &locations, || 0b01011);
+    if smt.attr_show("active").as_deref() != Some("0\n") {
+        return TestResult::Fail("SMT must be inactive when only one thread per core is online");
+    }
     if cpu_dir.attr_show("online").as_deref() != Some("0-3\n") {
         return TestResult::Fail("lscpu online list includes an offline CPU");
     }
@@ -4155,6 +4275,29 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
                 return TestResult::Fail("lscpu core/package ID or online sibling mask is wrong");
             }
         }
+        let die_id = ["9\n", "0\n", "0\n", "8\n", "8\n"][cpu];
+        if topo.attr_show("die_id").as_deref() != Some(die_id)
+            || topo.attr_show("die_cpus").as_deref() != Some(threads)
+        {
+            return TestResult::Fail("incorrect die ID or online sibling mask");
+        }
+    }
+    let amd = Kobject::new_root("sys");
+    let locations = [
+        CpuLocation::from_apic(0, 1, 4, 4, Some(0)),
+        CpuLocation::from_apic(2, 1, 4, 4, Some(1)),
+    ];
+    let cpu_dir = populate_cpu_devices_with(&amd, &locations, || 3);
+    let topo = cpu_dir
+        .get_child("cpu1")
+        .unwrap()
+        .get_child("topology")
+        .unwrap();
+    if topo.attr_show("die_id").as_deref() != Some("0\n")
+        || topo.attr_show("die_cpus_list").as_deref() != Some("1\n")
+        || topo.attr_show("package_cpus_list").as_deref() != Some("0-1\n")
+    {
+        return TestResult::Fail("AMD sibling masks must distinguish nodes sharing an APIC die ID");
     }
     TestResult::Pass
 }
@@ -5469,6 +5612,10 @@ pub fn populate_all() {
     let fs_dir = get_or_create_child(&root, "fs");
     get_or_create_child(&fs_dir, "cgroup");
     get_or_create_child(&fs_dir, "pstore");
+    #[cfg(target_arch = "x86_64")]
+    if narf_arch::x86_64::rdt::caps().l3_cat {
+        get_or_create_child(&fs_dir, "resctrl");
+    }
     let fuse_dir = get_or_create_child(&fs_dir, "fuse");
     get_or_create_child(&fuse_dir, "connections");
 }

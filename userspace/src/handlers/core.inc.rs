@@ -604,6 +604,14 @@ pub fn __test_reset_task_id_lookup() {
     TASK_LOOKUP.store(0, Ordering::Release);
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_test_task_id<R>(lookup: fn() -> u64, f: impl FnOnce() -> R) -> R {
+    let previous = TASK_LOOKUP.swap(lookup as usize, Ordering::AcqRel);
+    let result = f();
+    TASK_LOOKUP.store(previous, Ordering::Release);
+    result
+}
+
 #[inline]
 pub fn current_task_id() -> u64 {
     let raw = TASK_LOOKUP.load(Ordering::Acquire);

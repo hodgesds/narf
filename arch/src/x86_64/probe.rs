@@ -92,6 +92,23 @@ pub fn disarm() -> Caught {
     disarm_for_cpu(crate::current_cpu_id().raw() as usize)
 }
 
+/// An interrupt may arrive after an outer probe armed its recovery, or after
+/// its exception was caught but before disarm consumed that result. Preserve
+/// both across a bounded register operation. The closure must stay on this CPU.
+pub(super) fn nested_register_access<T>(f: impl FnOnce() -> T) -> T {
+    narf_lib::sync::without_interrupts(|| {
+        let cell = this_probe();
+        let recovery = cell.recovery.swap(0, Ordering::AcqRel);
+        let caught = cell.caught.swap(0, Ordering::AcqRel);
+        let error = cell.error.swap(0, Ordering::AcqRel);
+        let result = f();
+        cell.caught.store(caught, Ordering::Relaxed);
+        cell.error.store(error, Ordering::Relaxed);
+        cell.recovery.store(recovery, Ordering::Release);
+        result
+    })
+}
+
 /// Disarm the probe cell for an already-pinned CPU.  See [`arm_for_cpu`].
 #[inline]
 pub(super) fn disarm_for_cpu(cpu: usize) -> Caught {

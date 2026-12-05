@@ -9,6 +9,20 @@ use core::fmt::Write;
 use narf_arch::x86_64::{cpuid::cpuid, ident, xsave::read_xcr0};
 use narf_lib::{percpu, sync::IrqSafeSpinLock};
 
+/// Hardware evidence used by Linux vulnerability reporting. A fault reading
+/// an advertised capability MSR remains distinct from a known zero value.
+#[derive(Clone, Copy)]
+pub(crate) struct VulnerabilityFacts {
+    pub vendor: ident::Vendor,
+    pub family: u16,
+    pub hypervisor: bool,
+    pub rtm: bool,
+    pub arch_caps: Option<u64>,
+    pub btc_no: bool,
+    pub srso_no: bool,
+    pub tsa_no: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CpuInfo {
     pub(super) id: ident::CpuId,
@@ -21,6 +35,10 @@ pub(super) struct CpuInfo {
     address_sizes: u32,
     clflush_bytes: u32,
     avx_usable: bool,
+    arch_caps: Option<u64>,
+    btc_no: bool,
+    srso_no: bool,
+    tsa_no: bool,
 }
 
 static INFO: [IrqSafeSpinLock<Option<CpuInfo>>; percpu::MAX_CPUS] =
@@ -48,25 +66,49 @@ pub fn record_current_cpu_info() {
             } else {
                 (0, 0, 0, 0)
             };
+            let id = ident::read();
+            let (_, leaf7_ebx, _, leaf7_edx) = if max_basic >= 7 {
+                cpuid(7, 0)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let (address_sizes, ext8_ebx, _, _) = if max_ext >= 0x8000_0008 {
+                cpuid(0x8000_0008, 0)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let amd = matches!(id.vendor, ident::Vendor::Amd | ident::Vendor::Hygon);
+            let (ext21_eax, _, ext21_ecx, _) = if amd && max_ext >= 0x8000_0021 {
+                cpuid(0x8000_0021, 0)
+            } else {
+                (0, 0, 0, 0)
+            };
             CpuInfo {
-                id: ident::read(),
+                id,
                 max_basic,
                 leaf1_edx: edx,
                 leaf1_ecx: ecx,
-                leaf7_ebx: if max_basic >= 7 { cpuid(7, 0).1 } else { 0 },
+                leaf7_ebx,
                 ext_edx,
                 ext_ecx,
-                address_sizes: if max_ext >= 0x8000_0008 {
-                    cpuid(0x8000_0008, 0).0
-                } else {
-                    0
-                },
+                address_sizes,
                 clflush_bytes: if edx & (1 << 19) != 0 {
                     ((ebx >> 8) & 255) * 8
                 } else {
                     0
                 },
                 avx_usable: ecx & (1 << 28) != 0 && ecx & (1 << 27) != 0 && read_xcr0() & 6 == 6,
+                // CPUID.7:EDX[29] enumerates IA32_ARCH_CAPABILITIES.
+                // As in Linux x86_read_arch_cap_msr(), sample it only on
+                // this CPU. A VMM may advertise the MSR and fault its read.
+                arch_caps: if leaf7_edx & (1 << 29) != 0 {
+                    narf_arch::x86_64::msr::rdmsr_or_gp(0x10a).ok()
+                } else {
+                    Some(0)
+                },
+                btc_no: amd && ext8_ebx & (1 << 29) != 0,
+                srso_no: ext21_eax & (1 << 29) != 0,
+                tsa_no: ext21_ecx & 0b110 == 0b110,
             }
         };
         *slot = Some(sample);
@@ -75,6 +117,21 @@ pub fn record_current_cpu_info() {
 
 pub(super) fn get(cpu: u32) -> Option<CpuInfo> {
     *INFO.get(cpu as usize)?.lock()
+}
+
+pub(crate) fn vulnerability_facts(cpu: usize) -> Option<VulnerabilityFacts> {
+    let info = INFO.get(cpu)?.lock();
+    let sample = info.as_ref()?;
+    Some(VulnerabilityFacts {
+        vendor: sample.id.vendor,
+        family: sample.id.family,
+        hypervisor: sample.leaf1_ecx & (1 << 31) != 0,
+        rtm: sample.leaf7_ebx & (1 << 11) != 0,
+        arch_caps: sample.arch_caps,
+        btc_no: sample.btc_no,
+        srso_no: sample.srso_no,
+        tsa_no: sample.tsa_no,
+    })
 }
 
 impl CpuInfo {
@@ -173,6 +230,10 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
         address_sizes: (48 << 8) | 39,
         clflush_bytes: 64,
         avx_usable: false,
+        arch_caps: Some(0),
+        btc_no: false,
+        srso_no: false,
+        tsa_no: false,
     };
     let mut out = String::new();
     sample.write_fields(&mut out);

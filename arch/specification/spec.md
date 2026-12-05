@@ -24,16 +24,36 @@ That lives in `frame/`, `memory/`, `interrupts/`.
 
 ## 3. Public interface
 
+On x86, `rdt::l3_allocation()` returns the unified L3 CAT mask width,
+shareable bits, sparse-mask capability, register scope and usable class count.
+The class count respects other resources selected by the same PQR_ASSOC.
+`allocation_mask` and `program_allocation_mask` use recoverable MSR accesses
+and verify programmed masks. `set_allocation_class` preserves the RMID and
+checks hardware readback. Local register probes preserve an interrupted
+probe's pending recovery address and fault result.
+
 `idle_halt_then_disable` requires and returns with IRQs masked. x86 uses
 `sti; hlt; cli`; aarch64 completes preceding stores with DSB and executes WFI
 while keeping DAIF.I set. A pending physical IRQ wakes WFI even when delivery
 is masked, preserving the caller's final wake check until it restores IRQs.
+
+`x86_64::topology::discover()` selects a valid extended topology leaf in
+the order 0x1F, 0x80000026, 0x0B. It decodes the AMD CCD and socket
+levels into the tile and die domains used by x86 topology consumers.
 
 `x86_64::cache_topology::current_llc_id() -> Option<u64>` returns an opaque
 CPUID-derived last-data-cache identity for cold per-CPU topology discovery.
 It uses extended APIC IDs and cache-sharing geometry (including early Zen's
 CCX rule). Unsupported or untrustworthy topology returns `None`; callers must
 not substitute a NUMA node and report it as an LLC.
+The BSP and each AP publish a snapshot on the owning CPU during startup.
+`cpu_caches(cpu) -> &'static [CpuCache]` returns its deterministic CPUID
+cache leaves in hardware order, or an empty slice when unavailable.
+Each leaf exposes its geometry and Linux cache ID. `CpuCache::shares_with`
+compares physical sharing across CPUs, including AMD cache-complex boundaries.
+`cpu_cluster_id(cpu)` returns the Linux x86 L2 topology ID when available.
+`cpu_amd_die_node(cpu)` returns the hardware node ID on AMD/Hygon packages
+with more than one node.
 
 `access_user_u64_guarded(address, write)` performs one aligned atomic user
 qword access: `None` loads with acquire ordering, `Some(value)` stores with

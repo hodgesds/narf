@@ -405,6 +405,11 @@ pub extern "C" fn _ap_start_rust(apic_id: u64) -> ! {
         }
     }
 
+    // Publish this AP's CPUID cache topology before other CPUs can observe
+    // it online. Later scheduler startup reuses the immutable snapshot.
+    let _ = narf_arch::x86_64::cache_topology::current_llc_id();
+    narf_scheduler::cache_allocation::cpu_state_lost();
+
     // 4. Mark online — the BSP's start_aps() spins on this.
     // SAFETY: per-CPU bookkeeping.
     unsafe {

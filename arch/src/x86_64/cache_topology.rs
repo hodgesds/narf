@@ -9,8 +9,13 @@
 #![cfg(target_arch = "x86_64")]
 #![allow(dead_code)]
 
+extern crate alloc;
+
+use self::alloc::vec::Vec;
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::ident::{self, Vendor};
+use narf_lib::percpu::{current_cpu, MAX_CPUS};
+use narf_lib::sync::{without_interrupts, OnceLock};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CacheKind {
@@ -46,8 +51,11 @@ fn decode(eax: u32, ebx: u32, ecx: u32) -> Option<CacheLevel> {
     let line = ((ebx & 0xFFF) + 1) as u16;
     let parts = (((ebx >> 12) & 0x3FF) + 1) as u16;
     let ways = (((ebx >> 22) & 0x3FF) + 1) as u16;
-    let sets = ecx + 1;
-    let size = (line as u32) * (parts as u32) * (ways as u32) * sets;
+    let sets = ecx.checked_add(1)?;
+    let size = u32::from(line)
+        .checked_mul(u32::from(parts))?
+        .checked_mul(u32::from(ways))?
+        .checked_mul(sets)?;
     Some(CacheLevel {
         level,
         kind,
@@ -113,62 +121,220 @@ pub fn levels<F: FnMut(CacheLevel)>(mut f: F) {
     }
 }
 
-/// Opaque identity of this CPU's last data/unified cache, for boot-time
-/// topology publication. Equal identities mean a shared cache; None means
-/// the platform does not describe one reliably. Never infer LLC from NUMA.
-pub fn current_llc_id() -> Option<u64> {
-    if !leaf_supported() {
-        return None;
-    }
-    let ident = ident::read();
-    if !matches!(ident.vendor, Vendor::Intel | Vendor::Amd)
-        || (ident.vendor == Vendor::Amd && ident.family < 0x17)
-    {
-        return None;
-    }
-    let mut last: Option<CacheLevel> = None;
-    levels(|cache| {
-        if cache.kind != CacheKind::Instruction
-            && last.is_none_or(|previous| cache.level > previous.level)
-        {
-            last = Some(cache);
+/// A deterministic cache leaf sampled on its owning logical CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuCache {
+    pub geometry: CacheLevel,
+    /// Linux cache ID within a level and type. IDs need not be contiguous.
+    pub id: u32,
+    sharing_width: u16,
+    sharing_group: u32,
+}
+
+impl CpuCache {
+    /// Linux x86 cacheinfo (arch/x86/kernel/cpu/cacheinfo.c)
+    /// separates the user-visible cache ID from AMD's actual sharing group.
+    fn new(
+        geometry: CacheLevel,
+        apic: u32,
+        vendor: Vendor,
+        ccx_l3: bool,
+        legacy_node: Option<u32>,
+    ) -> Self {
+        let sharing = geometry.apic_ids_sharing;
+        let id_width = sharing.next_power_of_two();
+        let sharing_width = if geometry.level == 3 && ccx_l3 {
+            8
+        } else if geometry.level != 3 && matches!(vendor, Vendor::Amd | Vendor::Hygon) {
+            sharing
+        } else {
+            id_width
+        };
+        Self {
+            geometry,
+            id: apic / u32::from(id_width),
+            sharing_width,
+            sharing_group: if geometry.level == 3 {
+                legacy_node.unwrap_or(apic / u32::from(sharing_width))
+            } else {
+                apic / u32::from(sharing_width)
+            },
         }
-    });
-    let last = last?;
+    }
+
+    pub fn shares_with(&self, other: &Self) -> bool {
+        self.geometry.level == other.geometry.level
+            && self.geometry.kind == other.geometry.kind
+            && self.sharing_width == other.sharing_width
+            && self.sharing_group == other.sharing_group
+    }
+
+    /// Linux calc_cache_topo_id() gives an Intel L2 cluster its APIC base.
+    /// Cache index IDs use the same high bits shifted down to bit zero.
+    fn cluster_id(&self, vendor: Vendor) -> Option<u32> {
+        (self.geometry.level == 2
+            && matches!(vendor, Vendor::Intel | Vendor::Centaur | Vendor::Zhaoxin))
+        .then(|| self.id * u32::from(self.geometry.apic_ids_sharing.next_power_of_two()))
+    }
+}
+
+#[derive(Default)]
+struct CpuCaches {
+    leaves: Vec<CpuCache>,
+    llc: Option<u64>,
+    cluster: Option<u32>,
+    amd_die_node: Option<u32>,
+}
+
+static CPU_CACHES: [OnceLock<CpuCaches>; MAX_CPUS] = [const { OnceLock::new() }; MAX_CPUS];
+
+fn apic_id(amd_apic: Option<u32>) -> u32 {
     // Prefer an extended APIC ID. Legacy leaf 1 is only an eight-bit fallback.
-    // SAFETY: CPUID leaf 0 and the maximum-extended-leaf query are unconditional.
-    let (max_basic, _, _, _) = unsafe { cpuid(0, 0) };
-    // SAFETY: the maximum-extended-leaf query is unconditional.
-    let (max_ext, _, _, _) = unsafe { cpuid(0x8000_0000, 0) };
-    let mut apic = None;
-    for leaf in [0x1f, 0x0b] {
-        if max_basic >= leaf {
-            // SAFETY: the maximum basic leaf covers this topology leaf.
-            let (_, logical, _, id) = unsafe { cpuid(leaf, 0) };
-            if logical != 0 {
-                apic = Some(id);
-                break;
-            }
-        }
+    if let Some(leaf) = super::topology::extended_topo_leaf() {
+        // SAFETY: the topology selector validated the leaf and subleaf zero.
+        return unsafe { cpuid(leaf, 0) }.3;
     }
-    if apic.is_none() && ident.vendor == Vendor::Amd && max_ext >= 0x8000_001e {
-        // SAFETY: AMD topology extensions were checked by leaf_supported.
-        apic = Some(unsafe { cpuid(0x8000_001e, 0) }.0);
-    }
-    let apic = apic.unwrap_or_else(|| {
+    amd_apic.unwrap_or_else(|| {
         // SAFETY: leaf 1 exists on supported Intel/AMD CPUs.
         unsafe { cpuid(1, 0) }.1 >> 24
-    });
-    // Linux cacheinfo uses ceil(log2(threads sharing)). Early Zen has the
-    // documented four-core CCX topology regardless of the generic sharing field.
-    let shift = if last.level == 3
-        && ident.vendor == Vendor::Amd
-        && ident.family == 0x17
-        && ident.model <= 0x1f
-    {
-        3
-    } else {
-        u16::BITS - last.apic_ids_sharing.saturating_sub(1).leading_zeros()
-    };
-    Some((u64::from(last.level) << 56) | (u64::from(shift) << 48) | u64::from(apic >> shift))
+    })
 }
+
+fn amd_die_node(ecx: u32) -> Option<u32> {
+    ((ecx >> 8) & 7 != 0).then_some(ecx & 0xff)
+}
+
+impl CpuCaches {
+    fn discover() -> Self {
+        let mut result = Self::default();
+        if !leaf_supported() {
+            return result;
+        }
+        let ident = ident::read();
+        let mut amd_apic = None;
+        let mut legacy_node = None;
+        if matches!(ident.vendor, Vendor::Amd | Vendor::Hygon) {
+            // SAFETY: the maximum extended leaf query is unconditional.
+            let (max, _, _, _) = unsafe { cpuid(0x8000_0000, 0) };
+            if max >= 0x8000_001e {
+                // SAFETY: leaf_supported checked TopologyExtensions for AMD/Hygon.
+                let (id, _, ecx, _) = unsafe { cpuid(0x8000_001e, 0) };
+                amd_apic = Some(id);
+                result.amd_die_node = amd_die_node(ecx);
+                if ident.vendor == Vendor::Amd && ident.family < 0x17 {
+                    legacy_node = Some(ecx & 0xff);
+                }
+            }
+        }
+        let apic = apic_id(amd_apic);
+        let ccx = ident.vendor == Vendor::Hygon
+            || (ident.vendor == Vendor::Amd && ident.family == 0x17 && ident.model <= 0x1f);
+        levels(|level| {
+            let cache = CpuCache::new(level, apic, ident.vendor, ccx, legacy_node);
+            if let Some(id) = cache.cluster_id(ident.vendor) {
+                result.cluster = Some(id);
+            }
+            result.leaves.push(cache);
+        });
+        // Preserve the scheduler's opaque identity and supported vendor/family set.
+        if ident.vendor == Vendor::Intel || (ident.vendor == Vendor::Amd && ident.family >= 0x17) {
+            if let Some(last) = result
+                .leaves
+                .iter()
+                .filter(|c| c.geometry.kind != CacheKind::Instruction)
+                .max_by_key(|c| c.geometry.level)
+            {
+                let shift = last.sharing_width.next_power_of_two().trailing_zeros();
+                result.llc = Some(
+                    (u64::from(last.geometry.level) << 56)
+                        | (u64::from(shift) << 48)
+                        | u64::from(apic >> shift),
+                );
+            }
+        }
+        result
+    }
+}
+
+/// Opaque identity of this CPU's last data/unified cache. BSP/AP startup
+/// calls here on each CPU, publishing the geometry and identities together.
+pub fn current_llc_id() -> Option<u64> {
+    without_interrupts(|| {
+        CPU_CACHES
+            .get(current_cpu())?
+            .get_or_init(CpuCaches::discover)
+            .llc
+    })
+}
+
+/// Read a single CPU's boot-time cache snapshot without executing remote CPUID.
+pub fn cpu_caches(cpu: usize) -> &'static [CpuCache] {
+    CPU_CACHES
+        .get(cpu)
+        .and_then(OnceLock::get)
+        .map_or(&[], |caches| caches.leaves.as_slice())
+}
+
+/// Linux x86 topology cluster ID when L2 discovery supplied one.
+pub fn cpu_cluster_id(cpu: usize) -> Option<u32> {
+    CPU_CACHES.get(cpu)?.get()?.cluster
+}
+
+/// AMD/Hygon node ID for CPUs reporting multiple nodes per package.
+pub fn cpu_amd_die_node(cpu: usize) -> Option<u32> {
+    CPU_CACHES.get(cpu)?.get()?.amd_die_node
+}
+
+fn smoke_cpu_cache_domains() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // A 32 MiB, 16-way cache with 64-byte lines, up to twelve APIC IDs.
+    let Some(l3) = decode(3 | (3 << 5) | (11 << 14), 63 | (15 << 22), 32767) else {
+        return TestResult::Fail("missing deterministic cache");
+    };
+    if l3.size_bytes != 32 * 1024 * 1024 || l3.sets != 32768 || l3.apic_ids_sharing != 12 {
+        return TestResult::Fail("cache geometry overflow or field decode");
+    }
+    let cpu = |apic, ccx| CpuCache::new(l3, apic, Vendor::Amd, ccx, None);
+    if cpu(32, false).id != 2
+        || !cpu(32, false).shares_with(&cpu(43, false))
+        || cpu(32, false).shares_with(&cpu(52, false))
+    {
+        return TestResult::Fail("cache ID or sharing across sparse APIC IDs");
+    }
+    if cpu(32, true).id != cpu(40, true).id || cpu(32, true).shares_with(&cpu(40, true)) {
+        return TestResult::Fail("early Zen CCX sharing conflated with cache ID");
+    }
+    let data = CacheLevel {
+        level: 1,
+        kind: CacheKind::Data,
+        apic_ids_sharing: 3,
+        ..l3
+    };
+    let instruction = CacheLevel {
+        kind: CacheKind::Instruction,
+        ..data
+    };
+    let cache = |leaf, apic| CpuCache::new(leaf, apic, Vendor::Amd, false, None);
+    let l2 = CacheLevel { level: 2, ..data };
+    let intel = CpuCache::new(l2, 37, Vendor::Intel, false, None);
+    if intel.id != 9
+        || intel.cluster_id(Vendor::Intel) != Some(36)
+        || intel.cluster_id(Vendor::Amd).is_some()
+        || amd_die_node(0x07).is_some()
+        || amd_die_node(0x107) != Some(7)
+    {
+        return TestResult::Fail("invalid L2 cluster or AMD multi-node die identity");
+    }
+    if cache(data, 0).shares_with(&cache(data, 3))
+        || !cache(data, 3).shares_with(&cache(data, 5))
+        || cache(data, 3).shares_with(&cache(instruction, 3))
+        || cache(data, 3).shares_with(&cpu(3, false))
+    {
+        return TestResult::Fail("distinct cache types, levels or AMD sharing intervals conflated");
+    }
+    if decode(1, u32::MAX, u32::MAX).is_some() || decode(1, u32::MAX, 1).is_some() {
+        return TestResult::Fail("malformed cache geometry accepted");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("arch/cache_topology", smoke_cpu_cache_domains);

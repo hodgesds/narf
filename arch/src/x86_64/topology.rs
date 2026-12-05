@@ -30,7 +30,16 @@ pub enum LevelKind {
 }
 
 impl LevelKind {
-    fn from_raw(b: u8) -> Self {
+    fn from_raw(leaf: u32, b: u8) -> Self {
+        // AMD leaf 80000026 describes the CCD and socket at types 3 and 4.
+        // Match the domains in Linux arch/x86/kernel/cpu/topology_ext.c.
+        if leaf == 0x8000_0026 && b >= 3 {
+            return match b {
+                3 => Self::Tile,
+                4 => Self::Die,
+                _ => Self::Invalid,
+            };
+        }
         match b {
             0 => Self::Invalid,
             1 => Self::Smt,
@@ -103,19 +112,27 @@ fn cpuid_max() -> u32 {
     unsafe { cpuid(0, 0).0 }
 }
 
-fn extended_topo_leaf() -> Option<u32> {
+pub(super) fn extended_topo_leaf() -> Option<u32> {
     let max = cpuid_max();
     if max >= 0x1F {
         // SAFETY: leaf 0x1F valid.
-        let (_, ebx, _, _) = unsafe { cpuid(0x1F, 0) };
-        if ebx != 0 {
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x1F, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
             return Some(0x1F);
+        }
+    }
+    // SAFETY: the maximum extended leaf can be queried on x86_64.
+    if unsafe { cpuid(0x8000_0000, 0) }.0 >= 0x8000_0026 {
+        // SAFETY: the extended topology leaf is present.
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x8000_0026, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
+            return Some(0x8000_0026);
         }
     }
     if max >= 0x0B {
         // SAFETY: leaf 0xB valid.
-        let (_, ebx, _, _) = unsafe { cpuid(0x0B, 0) };
-        if ebx != 0 {
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x0B, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
             return Some(0x0B);
         }
     }
@@ -153,33 +170,29 @@ pub fn discover() -> Topology {
             // SAFETY: leaf already validated as available.
             let (eax, ebx, ecx, _) = unsafe { cpuid(leaf, sub) };
             let kind_raw = ((ecx >> 8) & 0xFF) as u8;
-            if ebx == 0 && kind_raw == 0 {
+            if ebx & 0xffff == 0 || kind_raw == 0 {
                 break;
             }
             let info = LevelInfo {
-                kind: LevelKind::from_raw(kind_raw),
+                kind: LevelKind::from_raw(leaf, kind_raw),
                 apic_shift: (eax & 0x1F) as u8,
                 logical_at_this_level: ebx & 0xFFFF,
             };
             t.levels[sub as usize] = Some(info);
             t.n_levels = (sub as u8) + 1;
         }
-        // Derived counts: SMT level → threads-per-core; Core
-        // level → cores-per-package.
+        // On CPUs with tiles or multiple dies the Core subleaf is only a
+        // subset of the package. The last subleaf covers the whole package.
         let mut threads_per_core = 1u32;
-        let mut cores_per_pkg = 1u32;
+        let mut threads_per_package = 1u32;
         for l in t.levels.iter().flatten() {
-            match l.kind {
-                LevelKind::Smt => threads_per_core = l.logical_at_this_level.max(1),
-                LevelKind::Core => cores_per_pkg = l.logical_at_this_level.max(1),
-                _ => {}
+            if l.kind == LevelKind::Smt {
+                threads_per_core = l.logical_at_this_level;
             }
+            threads_per_package = l.logical_at_this_level;
         }
-        // The Core level's logical-processors is total threads
-        // across all cores in the package, so cores = that / threads.
-        let cores = (cores_per_pkg / threads_per_core).max(1);
-        t.thread_count = cores_per_pkg.max(threads_per_core);
-        t.core_count = cores;
+        t.thread_count = threads_per_package;
+        t.core_count = (threads_per_package / threads_per_core).max(1);
         t.package_count = 1; // Best-effort; needs APIC id walk.
     } else {
         // Legacy path: CPUID(1).EBX[23:16] is logical-processors.

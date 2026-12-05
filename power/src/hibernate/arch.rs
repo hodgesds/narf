@@ -179,6 +179,7 @@ pub unsafe fn fix_cpu_after_restore() {
     let tss = (narf_arch::x86_64::segments::GDT_ENTRY_TSS * 8) as u16;
     // SAFETY: the image's GDT is live and holds its TSS at that entry.
     unsafe { narf_arch::x86_64::s4_restore::reload_task_register(tss) };
+    narf_scheduler::cache_allocation::cpu_state_lost();
 }
 
 /// `swsusp_arch_suspend` on aarch64: [`narf_arch::aarch64::s4::s4_save`],

@@ -127,6 +127,9 @@ pub struct Task {
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
     pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    /// Last committed resctrl assignment, inherited by new children.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) resctrl_inherit: AtomicU64,
     /// The thread group's CPU time (`signal_struct`): live members, released
     /// threads and reaped children. Shared by every `CLONE_THREAD` sibling.
     pub(crate) process_cputime: Arc<crate::proc_cpu_time::ProcessCputime>,
@@ -286,6 +289,8 @@ impl Task {
             job_stop_signal: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             cputime,
+            #[cfg(target_arch = "x86_64")]
+            resctrl_inherit: AtomicU64::new(0),
             process_cputime,
             storage_io: Arc::new(narf_block::stats::ProcessStorageIo::for_thread(
                 io_group.storage.clone(),
@@ -308,6 +313,16 @@ impl Task {
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
         });
+        #[cfg(target_arch = "x86_64")]
+        if narf_scheduler::cache_allocation::active() {
+            if let Some(parent) = task_get(crate::handlers::current_task_id()) {
+                let inherited = parent.resctrl_inherit.load(Ordering::Acquire);
+                t.cputime
+                    .cache_allocation
+                    .store(inherited, Ordering::Release);
+                t.resctrl_inherit.store(inherited, Ordering::Release);
+            }
+        }
         // copy_process: the child inherits the creator's timer slack, and its
         // default (`PR_SET_TIMERSLACK(0)`) becomes the creator's current one.
         if let Some(parent) = crate::user_task::current_user_task() {
@@ -1894,6 +1909,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
     // `__exit_signal`: the released thread's times stay in its group's total.
     if removed.is_some() {
         owner.process_cputime.leave(&owner.cputime);
+        owner.io_group.leave(&owner.io_accounting);
     }
     // Every retained-target transaction takes this task's binding gate before
     // revalidating TASKS. Unregistration therefore needs no shared process
@@ -1907,7 +1923,6 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
 /// Snapshot every registered task's `(tid, pid)`. The OOM killer scans this
 /// to score candidates without holding the registry lock across address-space
 /// resolution (which locks the scheduler ready queues) — that nesting is the
-        owner.io_group.leave(&owner.io_accounting);
 /// kind of lock-order inversion the rest of the tree is careful to avoid.
 pub fn snapshot_identities() -> alloc::vec::Vec<(u64, u64)> {
     let mut identities: Vec<(u64, u64)> = task_registry_snapshot()

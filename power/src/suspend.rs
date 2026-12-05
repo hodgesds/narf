@@ -660,6 +660,7 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     // SAFETY: Valid memory or trusted environment
     let r = unsafe { narf_arch::x86_64::setjmp::setjmp(&mut jmp_snapshot as *mut _) };
     if r == narf_arch::x86_64::s3_resume::S3_RESUMED_SENTINEL {
+        narf_scheduler::cache_allocation::cpu_state_lost();
         // We came back via the wake trampoline (only possible past the
         // production / test gate below, which is the only way to sleep).
         // acpi_suspend_enter: acpi_leave_sleep_state_prep; then

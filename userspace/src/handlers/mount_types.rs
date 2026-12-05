@@ -20,6 +20,13 @@ pub(crate) fn register_mount_types() {
         narf_drivers_fs_minix::register_fstypes();
         narf_drivers_fs_iso9660::register_fstypes();
         narf_drivers_fs_udf::register_fstypes();
+        #[cfg(target_arch = "x86_64")]
+        if narf_arch::x86_64::rdt::caps().l3_cat {
+            narf_filesystem::register_fs_type(FileSystemType::new(
+                "resctrl",
+                crate::resctrl::mount,
+            ));
+        }
         narf_filesystem::register_fs_type(FileSystemType::new("overlay", build_overlay));
         narf_filesystem::register_fs_type(FileSystemType::new("overlayfs", build_overlay).alias());
         let mut fuse = FileSystemType::new("fuse", build_fuse);
