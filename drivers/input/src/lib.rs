@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod alps;
 pub mod amd_sfh;
 pub mod goodix;
+pub mod goodix_berlin;
 pub mod hid_elan;
 pub mod hid_goodix;
 pub mod hid_mt_features;
@@ -101,6 +102,14 @@ pub fn register_initcalls() {
     // logs the NSMU classification there, and the i2c-HID PM
     // hooks honour the 27c6:0d42 resume wakeup delay.
     hid_goodix::register_initcalls();
+
+    // goodix-berlin — banner + GT9916 I2C client probe. The Berlin
+    // core + I2C transport (issue #2811) probes `gt9916` clients,
+    // runs the full power-on / version / IC-info sequence and
+    // registers the evdev node; the IRQ pump is the follow-up (no
+    // Berlin IRQ routing exists in-tree yet), so probed devices are
+    // held in the module registry for it.
+    goodix_berlin::register_initcalls();
 
     // RMI4-over-SMBus transport probe (issue #765) — runs once
     // the platform SMBus controller is up (Stage::Subsys).

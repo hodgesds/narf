@@ -840,6 +840,7 @@ impl PumpState {
                     x: c.x,
                     y: c.y,
                     pressure: Some(c.pressure),
+                    touch_major: None,
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);
@@ -862,6 +863,7 @@ impl PumpState {
                     x: lx,
                     y: ly,
                     pressure: None,
+                    touch_major: None,
                 });
                 self.slots[i] = false;
                 pushed += 1;

@@ -892,6 +892,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         x,
         y,
         pressure: None,
+        touch_major: None,
     };
 
     // Frame 1: two contacts down — the frame the old I2C-HID path

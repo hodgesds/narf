@@ -1431,6 +1431,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             x: slots[0].x,
             y: slots[0].y,
             pressure: None,
+            touch_major: None,
         },
         MtContactUpdate {
             slot: 1,
@@ -1439,6 +1440,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             x: slots[1].x,
             y: slots[1].y,
             pressure: None,
+            touch_major: None,
         },
     ];
     mt.dispatch_frame(node_ref, &updates, hw.left, hw.right);
@@ -1545,6 +1547,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
         x: 0,
         y: 0,
         pressure: None,
+        touch_major: None,
     };
     let mut updates = [blank; 4];
     let mut n_updates = 0;
@@ -1567,6 +1570,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                             x: slots[i].x,
                             y: slots[i].y,
                             pressure: Some(pressures[i] as i32),
+                            touch_major: None,
                         };
                         n_updates += 1;
                         let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -1594,6 +1598,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     x: last_x,
                     y: last_y,
                     pressure: None,
+                    touch_major: None,
                 };
                 n_updates += 1;
                 updates[n_updates] = MtContactUpdate {
@@ -1603,6 +1608,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     x: slots[i].x,
                     y: slots[i].y,
                     pressure: Some(pressures[i] as i32),
+                    touch_major: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -1634,6 +1640,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     x: last_x,
                     y: last_y,
                     pressure: None,
+                    touch_major: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -1656,6 +1663,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                 x: slots[i].x,
                 y: slots[i].y,
                 pressure: Some(pressures[i] as i32),
+                touch_major: None,
             };
             n_updates += 1;
             let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -2126,6 +2134,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         x: 0,
         y: 0,
         pressure: None,
+        touch_major: None,
     }; 5];
     for (slot, s) in frame.slots.iter().enumerate() {
         updates[slot] = MtContactUpdate {
@@ -2139,6 +2148,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             } else {
                 None
             },
+            touch_major: None,
         };
     }
     mt.dispatch_frame(node_ref, &updates, frame.left, frame.right);
@@ -2637,6 +2647,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         x: 0,
         y: 0,
         pressure: None,
+        touch_major: None,
     }; 8];
     let mut n_updates = 0usize;
     for slot in 0..4 {
@@ -2666,6 +2677,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 x,
                 y,
                 pressure: Some(f.pressure),
+                touch_major: None,
             };
             n_updates += 1;
         } else if was_live {
@@ -2686,6 +2698,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 x: 0,
                 y: 0,
                 pressure: None,
+                touch_major: None,
             };
             n_updates += 1;
         }

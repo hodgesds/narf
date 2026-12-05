@@ -1554,6 +1554,11 @@ pub struct MtContactUpdate {
     pub y: i32,
     /// Contact pressure when the device reports it (`ABS_MT_PRESSURE`).
     pub pressure: Option<i32>,
+    /// Contact width / touch major when the device reports it
+    /// (`ABS_MT_TOUCH_MAJOR`, e.g. Goodix Berlin `w`). `None` when the
+    /// device does not report a major (the emitter then sends nothing
+    /// for the axis, as with pressure).
+    pub touch_major: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1562,6 +1567,7 @@ struct MtSlotState {
     x: i32,
     y: i32,
     pressure: Option<i32>,
+    touch_major: Option<i32>,
 }
 
 /// Stateful slot-protocol-B emitter shared by every multi-touch
@@ -1571,7 +1577,7 @@ struct MtSlotState {
 ///
 /// * per changed slot: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID` (the id on
 ///   down, `-1` on release), `ABS_MT_POSITION_X/Y`, optional
-///   `ABS_MT_PRESSURE` — unchanged values are not re-sent;
+///   `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` — unchanged values are not re-sent;
 /// * single-touch compatibility: `ABS_X`/`ABS_Y` follow the
 ///   lowest-numbered live slot and `BTN_TOUCH` tracks "any contact
 ///   down", exactly the shape libinput's touchpad/touchscreen paths
@@ -1650,7 +1656,8 @@ impl MtEvdevState {
                 let is_new = slot.tracking_id != Some(u.tracking_id);
                 let moved = is_new || slot.x != u.x || slot.y != u.y;
                 let pressure_changed = is_new || slot.pressure != u.pressure;
-                if !is_new && !moved && !pressure_changed {
+                let touch_major_changed = is_new || slot.touch_major != u.touch_major;
+                if !is_new && !moved && !pressure_changed && !touch_major_changed {
                     continue;
                 }
                 push(EventType::Abs, abs::ABS_MT_SLOT, u.slot as i32);
@@ -1666,11 +1673,17 @@ impl MtEvdevState {
                         push(EventType::Abs, abs::ABS_MT_PRESSURE, p);
                     }
                 }
+                if touch_major_changed {
+                    if let Some(m) = u.touch_major {
+                        push(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, m);
+                    }
+                }
                 *slot = MtSlotState {
                     tracking_id: Some(u.tracking_id),
                     x: u.x,
                     y: u.y,
                     pressure: u.pressure,
+                    touch_major: u.touch_major,
                 };
             } else if slot.tracking_id.is_some() {
                 push(EventType::Abs, abs::ABS_MT_SLOT, u.slot as i32);
