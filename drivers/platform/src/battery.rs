@@ -59,6 +59,10 @@ pub struct AcpiBattery {
     /// have either, so we just report 100% if charging / 50%
     /// otherwise; that fabrication is #2728's scope).
     full_capacity: IrqSafeSpinLock<u64>,
+    /// `DesignCapacity` from the same info path; the denominator
+    /// fallback when `LastFullChargeCapacity` is unknown (Linux
+    /// `acpi_battery_get_property`, drivers/acpi/battery.c).
+    design_capacity: IrqSafeSpinLock<u64>,
     /// Static name leaked once per battery so the `&'static str`
     /// PowerSource API is honoured. `BAT0`, `BAT1`, ... per device
     /// index — readable enough for the boot log without needing
@@ -71,6 +75,7 @@ impl AcpiBattery {
         Self {
             path,
             full_capacity: IrqSafeSpinLock::new(0),
+            design_capacity: IrqSafeSpinLock::new(0),
             name,
         }
     }
@@ -111,6 +116,10 @@ impl AcpiBattery {
             if full != 0 && full != 0xFFFF_FFFF {
                 *self.full_capacity.lock() = full;
             }
+            let design = info.design_capacity;
+            if design != 0 && design != 0xFFFF_FFFF {
+                *self.design_capacity.lock() = design;
+            }
         }
     }
 }
@@ -126,18 +135,20 @@ impl PowerSource for AcpiBattery {
             None => return 0,
         };
         let remaining = bst[2];
-        let full = *self.full_capacity.lock();
+        let mut full = *self.full_capacity.lock();
         if full == 0 {
-            // No info from either _BIX or _BIF; signal "present
-            // but unknown" with 100 when charging, 50 otherwise.
-            // Better than reporting 0% on a healthy battery just
-            // because firmware hid the info behind a region we
-            // don't decode. (The fabrication itself is #2728's
-            // scope; this path now only fires when neither method
-            // yields info at all.)
-            return if (bst[0] & 0x02) != 0 { 100 } else { 50 };
+            // Linux falls back to design capacity when the last-full
+            // capacity is unknown.
+            full = *self.design_capacity.lock();
         }
-        let pct = remaining.saturating_mul(100) / full;
+        if full == 0 || remaining == 0xFFFF_FFFF {
+            // No usable denominator or an unknown remaining value: report
+            // 0 ("unknown") instead of inventing 100%/50% (#2728). The
+            // sysfs `capacity` attribute returns an error in this case.
+            return 0;
+        }
+        // Round to nearest like Linux's DIV_ROUND_CLOSEST_ULL.
+        let pct = remaining.saturating_mul(100).saturating_add(full / 2) / full;
         pct.min(100) as u8
     }
 
