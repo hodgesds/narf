@@ -35,6 +35,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use narf_input::{
     evdev::{DeviceNode, MtContactUpdate, MtEvdevState},
@@ -399,9 +400,18 @@ pub const RMI_REG_DESC_STRUCT_MAX: usize = 512;
 /// `RMI_REG_DESC_SUBPACKET_BITS` = 37 bytes × 8).
 pub const RMI_REG_DESC_SUBPACKET_BITS: usize = 296;
 
-/// Fallback sensor values, used when the query/control reads
-/// fail: the placeholders the pumps used before this decode
-/// existed (5 objects/fingers; field-width axis ranges).
+/// Largest F$12 data packet Linux accepts (1 MiB, `SZ_1M` in
+/// `rmi_f12_probe`: `pkt_size > SZ_1M` → `-EINVAL`).
+pub const RMI_F12_DATA_PACKET_MAX: usize = 1 << 20;
+
+/// Fallback sensor values. Before issue #2778 these were what
+/// the pumps ran on when a sensor decode failed; the probes no
+/// longer bind a sensor on decode failure (the function is
+/// dropped, and the probe fails when no 2D sensor is left), so
+/// these survive only as the accessors' last-resort defaults
+/// for a probe field that is `None` — unreachable for a
+/// function the probe kept, kept so a partially-built probe
+/// still yields a usable value instead of panicking.
 pub const RMI4_FALLBACK_MAX_COUNT: usize = 5;
 pub const RMI4_FALLBACK_F11_MAX: u16 = 0x0FFF;
 pub const RMI4_FALLBACK_F12_MAX: u16 = 0xFFFF;
@@ -498,6 +508,14 @@ impl RmiRegDescriptor {
             offset += item.reg_size;
         }
         None
+    }
+
+    /// Total size in bytes of every register in this descriptor
+    /// (Linux `rmi_register_desc_calc_size`): the F$12 data
+    /// packet size. Linux fails F$12 probe when it exceeds 1 MiB
+    /// (`rmi_f12.c:800`, `pkt_size > SZ_1M` → `-EINVAL`).
+    pub fn total_size(&self) -> u64 {
+        self.items.iter().map(|i| i.reg_size as u64).sum()
     }
 }
 
@@ -667,117 +685,175 @@ pub fn decode_f12_sensor_tuning(item: &RmiRegDescItem, ctrl8: &[u8]) -> Option<(
     ))
 }
 
+/// Why an F$11/F$12 sensor decode failed (issue #2778).
+/// Linux `rmi_f12_probe` (`rmi_f12.c`) and `rmi_f11_initialize`
+/// (`rmi_f11.c`) fail the function probe for each of these;
+/// NARF drops the function from the probe instead and fails
+/// the whole probe only when no 2D sensor is left.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SensorDecodeError {
+    /// A query/control/descriptor read itself failed (bus error).
+    /// Linux: the read error propagates out of the probe.
+    ReadFailed,
+    /// F$12 Query 0 says the device has no register descriptors.
+    /// Linux: `-ENODEV` (`rmi_f12.c:746`).
+    NoDescriptors,
+    /// A register-descriptor read or parse failed. Linux reads
+    /// all three descriptors and fails the probe on any error
+    /// (`rmi_f12_read_register_descs`).
+    DescriptorInvalid,
+    /// F$12 Control 8 (sensor tuning) is missing or oversize
+    /// (> 15 bytes). Linux: `-ENODEV` (`rmi_f12.c:202`,`:218`).
+    TuningInvalid,
+    /// The Control-8 tuning bytes carry no sensor maxima
+    /// (subpacket 0 absent or fewer than 4 bytes). Linux leaves
+    /// the maxima at 0 and still binds; NARF drops the sensor
+    /// instead — a 0-range sensor cannot produce meaningful
+    /// absolute coordinates, and the placeholder must not
+    /// survive (see `f12_sensor_from_descriptors`).
+    TuningUndecodable,
+    /// The F$12 data packet exceeds 1 MiB. Linux: `-EINVAL`
+    /// (`rmi_f12.c:800`).
+    DataPacketTooLarge,
+    /// F$12 Data 1 is missing, empty, or declares more than 255
+    /// objects. Linux fails the probe only on > 255 (`-EINVAL`,
+    /// `rmi_f12.c:897`); a missing or empty Data 1 binds with
+    /// zero fingers there, while NARF drops the sensor — a
+    /// sensor that reports no objects cannot report touch, and
+    /// the 5-object placeholder must not survive.
+    Data1Invalid,
+}
+
+/// Validate parsed F$12 descriptors + Control-8 bytes against
+/// Linux `rmi_f12_probe` (`rmi_f12.c`, v7.4-rc5) and build the
+/// sensor info. Shared by the sync decode below and the HID
+/// async decode so both transports enforce the same rules. The
+/// caller reads the Control-8 bytes first (it needs the
+/// register size to size the read); this function re-checks
+/// the item so a direct caller cannot slip an unchecked
+/// descriptor past it.
+pub fn f12_sensor_from_descriptors(
+    ctrl_desc: &RmiRegDescriptor,
+    data_desc: &RmiRegDescriptor,
+    ctrl8: &[u8],
+) -> Result<F12SensorInfo, SensorDecodeError> {
+    // Data packet size is the data descriptor's total size
+    // (Linux `rmi_register_desc_calc_size`); over 1 MiB the
+    // device is lying about its registers.
+    if data_desc.total_size() > RMI_F12_DATA_PACKET_MAX as u64 {
+        return Err(SensorDecodeError::DataPacketTooLarge);
+    }
+    let item = ctrl_desc
+        .item(F12_CTRL_SENSOR_TUNING)
+        .ok_or(SensorDecodeError::TuningInvalid)?;
+    if item.reg_size > 15 {
+        return Err(SensorDecodeError::TuningInvalid);
+    }
+    let (max_x, max_y) =
+        decode_f12_sensor_tuning(item, ctrl8).ok_or(SensorDecodeError::TuningUndecodable)?;
+    let data1 = data_desc
+        .item(F12_DATA_OBJECT_DATA)
+        .ok_or(SensorDecodeError::Data1Invalid)?;
+    if data1.num_subpackets == 0 || data1.num_subpackets > 255 {
+        return Err(SensorDecodeError::Data1Invalid);
+    }
+    Ok(F12SensorInfo {
+        max_x,
+        max_y,
+        // Clamped to the pump's fixed slot table (Linux
+        // allocates `nbr_fingers` slots dynamically; our
+        // `Rmi4PumpState` holds `RMI4_PUMP_MAX_SLOTS`). The
+        // >10-object clamp is issue #2787's, not this one.
+        max_objects: (data1.num_subpackets as usize).min(RMI4_PUMP_MAX_SLOTS),
+    })
+}
+
 /// Decode the F$11 sensor limits over a synchronous transport:
 /// Query 1 (finger count) plus the control-register sensor
-/// maxima. Any failed read leaves that piece at its fallback
-/// value; a failed Query 1 read returns `None` (no finger
-/// count, no maxima — the caller keeps the placeholders).
+/// maxima. Any failed read fails the decode (issue #2778):
+/// Linux `rmi_f11_initialize` (`rmi_f11.c`) fails the
+/// function probe when the query, the control-register, or
+/// either sensor-maximum read fails, and the caller drops the
+/// F$11 function instead of running on placeholder maxima.
+/// The maxima are taken verbatim, as Linux takes
+/// `max_x_pos`/`max_y_pos` verbatim (`DEFAULT_XY_MAX` is
+/// defined but unused in `rmi_f11.c`).
 pub fn decode_f11_sensor(
     transport: &mut dyn Rmi4Transport,
     f11: &PdtEntry,
-) -> Option<F11SensorInfo> {
+) -> Result<F11SensorInfo, SensorDecodeError> {
     let mut query1 = [0u8; 1];
     transport
         .read_block(f11.query_base as u16 + 1, &mut query1)
-        .ok()?;
-    let mut info = F11SensorInfo {
-        max_x: RMI4_FALLBACK_F11_MAX,
-        max_y: RMI4_FALLBACK_F11_MAX,
-        max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
-    };
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
     // Control registers 6..9 hold the maxima (two LE u16s in
-    // one 4-byte read at control_base + 6).
+    // one 4-byte read at control_base + 6; Linux reads X and Y
+    // as two 2-byte reads and fails the probe when either
+    // fails — one 4-byte read failing is the same outcome).
     let mut ctrl = [0u8; 4];
-    if transport
+    transport
         .read_block(
             f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
             &mut ctrl,
         )
-        .is_ok()
-    {
-        let max_x = u16::from_le_bytes([ctrl[0], ctrl[1]]);
-        let max_y = u16::from_le_bytes([ctrl[2], ctrl[3]]);
-        if max_x > 0 {
-            info.max_x = max_x;
-        }
-        if max_y > 0 {
-            info.max_y = max_y;
-        }
-    }
-    Some(info)
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
+    Ok(F11SensorInfo {
+        max_x: u16::from_le_bytes([ctrl[0], ctrl[1]]),
+        max_y: u16::from_le_bytes([ctrl[2], ctrl[3]]),
+        max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
+    })
 }
 
 /// Decode the F$12 sensor limits over a synchronous transport:
 /// the Query-0 descriptor flag, the control + data register
 /// descriptors, the Control-8 sensor tuning (maxima) and the
-/// Data-1 object count. Any failed step leaves that piece at
-/// its fallback value; `None` only when no descriptor parsed
-/// at all (Linux would fail the probe here — see the section
-/// docs — we fall back to the placeholders instead).
+/// Data-1 object count. Any failed step fails the decode
+/// (issue #2778) — Linux would fail the function probe here
+/// (`rmi_f12_probe`: no-descriptor bit → `-ENODEV`,
+/// descriptor read failure → error, missing/oversize ctrl8 →
+/// `-ENODEV`, data packet > 1 MiB or Data 1 > 255 objects →
+/// `-EINVAL`), and the caller drops the F$12 function instead
+/// of running on placeholder maxima. The query descriptor
+/// itself is never consumed after parsing — Linux reads it, we
+/// skip it: its read outcome cannot change the sensor, and
+/// the control + data descriptor reads cover the same block.
 pub fn decode_f12_sensor(
     transport: &mut dyn Rmi4Transport,
     f12: &PdtEntry,
-) -> Option<F12SensorInfo> {
+) -> Result<F12SensorInfo, SensorDecodeError> {
     let mut query0 = [0u8; 1];
     transport
         .read_block(f12.query_base as u16, &mut query0)
-        .ok()?;
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
     if (query0[0] & F12_QUERY_HAS_DESCRIPTORS) == 0 {
-        return None;
+        return Err(SensorDecodeError::NoDescriptors);
     }
     // Descriptors live at query_base + 1 (query), + 4
     // (control), + 7 (data), three RMI addresses apart (Linux
     // `rmi_f12_probe`). The query descriptor itself is never
     // consumed after parsing — Linux reads it, we skip it.
-    let ctrl_desc = read_register_descriptor(transport, f12.query_base as u16 + 4).ok();
-    let data_desc = read_register_descriptor(transport, f12.query_base as u16 + 7).ok();
-    if ctrl_desc.is_none() && data_desc.is_none() {
-        return None;
+    let ctrl_desc = read_register_descriptor(transport, f12.query_base as u16 + 4)
+        .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
+    let data_desc = read_register_descriptor(transport, f12.query_base as u16 + 7)
+        .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
+    let item = ctrl_desc
+        .item(F12_CTRL_SENSOR_TUNING)
+        .ok_or(SensorDecodeError::TuningInvalid)?;
+    // Linux caps the tuning read at its 15-byte buffer.
+    if item.reg_size > 15 {
+        return Err(SensorDecodeError::TuningInvalid);
     }
-    let mut info = F12SensorInfo {
-        max_x: RMI4_FALLBACK_F12_MAX,
-        max_y: RMI4_FALLBACK_F12_MAX,
-        max_objects: RMI4_FALLBACK_MAX_COUNT,
-    };
-    if let Some(desc) = &ctrl_desc {
-        if let Some(item) = desc.item(F12_CTRL_SENSOR_TUNING) {
-            // Linux caps the tuning read at its 15-byte buffer.
-            if item.reg_size <= 15 {
-                if let Some(offset) = desc.reg_offset(F12_CTRL_SENSOR_TUNING) {
-                    let mut buf = [0u8; 15];
-                    if transport
-                        .read_block(
-                            f12.control_base as u16 + offset as u16,
-                            &mut buf[..item.reg_size],
-                        )
-                        .is_ok()
-                    {
-                        if let Some((max_x, max_y)) =
-                            decode_f12_sensor_tuning(item, &buf[..item.reg_size])
-                        {
-                            if max_x > 0 {
-                                info.max_x = max_x;
-                            }
-                            if max_y > 0 {
-                                info.max_y = max_y;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(desc) = &data_desc {
-        if let Some(data1) = desc.item(F12_DATA_OBJECT_DATA) {
-            if data1.num_subpackets > 0 {
-                // Clamped to the pump's fixed slot table (Linux
-                // allocates `nbr_fingers` slots dynamically; our
-                // `Rmi4PumpState` holds `RMI4_PUMP_MAX_SLOTS`).
-                info.max_objects = (data1.num_subpackets as usize).min(RMI4_PUMP_MAX_SLOTS);
-            }
-        }
-    }
-    Some(info)
+    let offset = ctrl_desc
+        .reg_offset(F12_CTRL_SENSOR_TUNING)
+        .ok_or(SensorDecodeError::TuningInvalid)?;
+    let mut buf = [0u8; 15];
+    transport
+        .read_block(
+            f12.control_base as u16 + offset as u16,
+            &mut buf[..item.reg_size],
+        )
+        .map_err(|_| SensorDecodeError::ReadFailed)?;
+    f12_sensor_from_descriptors(&ctrl_desc, &data_desc, &buf[..item.reg_size])
 }
 
 // ── Transport abstraction ──────────────────────────────────────────
@@ -1039,16 +1115,18 @@ impl Rmi4DeviceProbe {
             .map(|(f, _)| *f)
     }
 
-    /// Maximum F$11 fingers the sensor reports (fallback 5,
-    /// the placeholder the pumps used before the F$11 query
-    /// was decoded).
+    /// Maximum F$11 fingers the sensor reports. A function the
+    /// probe kept always decoded (issue #2778 drops a function
+    /// whose decode fails); the 5 is a last-resort default for
+    /// a `None` field, not a value any bound sensor runs on.
     pub fn f11_max_fingers(&self) -> usize {
         self.f11_sensor
             .map(|s| s.max_fingers)
             .unwrap_or(RMI4_FALLBACK_MAX_COUNT)
     }
 
-    /// Maximum F$12 objects the sensor reports (fallback 5).
+    /// Maximum F$12 objects the sensor reports (same
+    /// last-resort default as `f11_max_fingers`).
     pub fn f12_max_objects(&self) -> usize {
         self.f12_sensor
             .map(|s| s.max_objects)
@@ -1056,8 +1134,11 @@ impl Rmi4DeviceProbe {
     }
 
     /// Sensor-maximum X/Y: F$12 preferred (a device never
-    /// exposes both as its touch sensor); field-width fallbacks
-    /// when nothing decoded.
+    /// exposes both as its touch sensor). A function the probe
+    /// kept always decoded, so the field-width fallbacks below
+    /// only cover a probe field that is `None` — unreachable
+    /// for a kept function, kept so a partially-built probe
+    /// still yields a usable value.
     pub fn sensor_axis_maxima(&self) -> (u16, u16) {
         if let Some(f12) = self.f12_sensor {
             return (f12.max_x, f12.max_y);
@@ -1121,7 +1202,11 @@ pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u8)> {
 /// PDT, read the F$01 product-info query block, and resolve the
 /// 2D sensor + F$30 entries. Fails when the device has no F$01
 /// or no 2D sensor — the caller then falls back to generic HID
-/// routing (or, for SMBus, declines the device).
+/// routing (or, for SMBus, declines the device). A 2D sensor
+/// whose limits fail to decode is dropped from the probe
+/// (issue #2778; Linux fails that function probe instead of
+/// binding it on placeholder maxima), and the probe fails
+/// when no usable 2D sensor is left.
 pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe, TransportError> {
     let table = walk_pdt_page(transport, 0)?;
     let f01 = find_function(&table, F01_DEVICE_CONTROL)
@@ -1153,11 +1238,53 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
         }
     }
     let interrupt_map = build_interrupt_map(&table);
-    // F$11 / F$12 sensor maxima (best-effort — a failed read
-    // leaves the probe field `None` and the consumers fall
-    // back to the placeholders).
-    let f11_sensor = f11.as_ref().and_then(|f| decode_f11_sensor(transport, f));
-    let f12_sensor = f12.as_ref().and_then(|f| decode_f12_sensor(transport, f));
+    // F$11 / F$12 sensor maxima (issue #2778): a failed decode
+    // drops that function from the probe — Linux fails the
+    // function probe (`rmi_f12_probe` -ENODEV/-EINVAL,
+    // `rmi_f11_initialize` error) instead of binding it on
+    // placeholder maxima — and the drop is logged so the
+    // failure is visible instead of silent. Dropping the entry
+    // (not just the sensor info) keeps every consumer honest:
+    // the caps, the slot counts, and the ATTN dispatch all key
+    // off the entry, so a dropped sensor reports nothing and
+    // pumps nothing. The probe fails only when no 2D sensor is
+    // left; a device never exposes both sensors, so in practice
+    // this is the single-sensor probe failing.
+    let mut f11 = f11;
+    let mut f12 = f12;
+    let f11_sensor = match f11.as_ref() {
+        Some(f) => match decode_f11_sensor(transport, f) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  rmi4: dropping F$11 sensor: decode failed ({:?}); Linux refuses this function (rmi_f11_initialize error)",
+                    e
+                );
+                f11 = None;
+                None
+            }
+        },
+        None => None,
+    };
+    let f12_sensor = match f12.as_ref() {
+        Some(f) => match decode_f12_sensor(transport, f) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  rmi4: dropping F$12 sensor: decode failed ({:?}); Linux refuses this function (rmi_f12_probe error)",
+                    e
+                );
+                f12 = None;
+                None
+            }
+        },
+        None => None,
+    };
+    if f11.is_none() && f12.is_none() {
+        return Err(TransportError::Protocol);
+    }
     Ok(Rmi4DeviceProbe {
         table,
         product,

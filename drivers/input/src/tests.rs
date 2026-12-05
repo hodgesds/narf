@@ -4805,6 +4805,95 @@ mod i2c_hid_touch_smokes {
         smoke_fake_i2c_hid_rmi4_f12_end_to_end
     );
 
+    /// Issue #2778: the HID probe must fail when the only 2D
+    /// sensor cannot decode — this fixture has no F$11 and its
+    /// F$12 Query 0 says "no descriptors", so the probe has no
+    /// usable sensor left and must not bind on placeholders.
+    /// Stages the same bring-up + PDT + F$01/F$30 queries as
+    /// the F$12 end-to-end test, then Query 0 = `[0x00]`.
+    fn smoke_fake_i2c_hid_rmi4_probe_fails_no_usable_sensor() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_rmi::{classify_device, HidRmiSession};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+
+        fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
+            [query, cmd, ctrl, data, sources, func]
+        }
+        fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+            let mut framed = alloc::vec![0u8; body.len() + 4];
+            framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+            framed[2] = 0x0B;
+            framed[3] = body.len() as u8;
+            framed[4..].copy_from_slice(body);
+            framed
+        }
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 20, 0x06CB); // wVendorID (Synaptics)
+        put16(&mut hid_desc, 22, 0x0000); // wProductID
+                                          // (1) HID descriptor. (2) RESET sentinel.
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        // (3)-(6) Probe reads, in the session's order: three PDT
+        // entries, the terminator, the F$01 query, the F$30 query.
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x00, 0x01, 0x02, 0x03, 0x01, 0x12,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x20, 0x21, 0x22, 0x23, 0x01, 0x30,
+        )));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        // (7) F$12 Query 0: no descriptors — the sensor drops,
+        // and with no F$11 in this fixture the probe must fail.
+        bus.stage_read(read_data_report(&[0x00]));
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+                Some(q) => q,
+                None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
+            };
+            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            match session.probe().await {
+                Ok(_) => TestResult::Fail("probe must fail with no usable 2D sensor"),
+                Err(_) => TestResult::Pass,
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_rmi4_probe_fails_no_usable_sensor
+    );
+
     fn smoke_fake_i2c_hid_rmi4_f11_truncated_attn() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
         use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
@@ -5505,8 +5594,10 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
     if slot.map(|a| a.max) != Some(9) {
         return TestResult::Fail("caps must offer one slot per decoded object");
     }
-    // F$12 without descriptors falls back to the F$11 sensor:
-    // same image with Query 0 bit 0 clear.
+    // F$12 without descriptors is dropped and the F$11 sensor
+    // carries the probe (issue #2778): same image with Query 0
+    // bit 0 clear — the F$12 function leaves the probe, the
+    // F$11 sensor's maxima and finger count stand.
     let mut t = mem_transport_with_sensor_maxima();
     t.mem[0x30] = 0x00;
     let probe = match probe_device(&mut t) {
@@ -5524,6 +5615,203 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_probe_decodes_f11_f12_sensor_maxima
+);
+
+/// Issue #2778: the shared F$12 descriptor validator must
+/// accept a well-formed descriptor set and reject each Linux
+/// failure mode (`rmi_f12_probe`, `rmi_f12.c` v7.4-rc5) with
+/// the matching error — the probe drops the sensor on any of
+/// them instead of binding placeholder maxima.
+fn smoke_rmi4_f12_sensor_from_descriptors_rejects() -> TestResult {
+    use crate::rmi4_core::{
+        f12_sensor_from_descriptors, parse_register_descriptor, F12SensorInfo, SensorDecodeError,
+    };
+    let desc = |presence: &[u8], structure: &[u8]| {
+        parse_register_descriptor(presence, structure)
+            .map_err(|_| TestResult::Fail("fixture descriptor must parse"))
+    };
+    // Valid pair: control regs {0, 8} (reg 8 is the 15-byte
+    // tuning, subpackets 0–4), data reg 1 (80 bytes, 10
+    // subpackets → 10 objects).
+    let Ok(ctrl_ok) = desc(&[4, 0x01, 0x01], &[0x01, 0x01, 0x0F, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let Ok(data_ok) = desc(&[3, 0x02], &[0x50, 0xFF, 0x07]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let tuning = [0x34, 0x12, 0x45, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_ok, &tuning)
+        != Ok(F12SensorInfo {
+            max_x: 0x1234,
+            max_y: 0x2345,
+            max_objects: 10,
+        })
+    {
+        return TestResult::Fail("valid descriptors must validate");
+    }
+    // No Control 8 at all (Linux: -ENODEV).
+    let Ok(ctrl_no8) = desc(&[2, 0x01], &[0x01, 0x01]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_no8, &data_ok, &tuning)
+        != Err(SensorDecodeError::TuningInvalid)
+    {
+        return TestResult::Fail("missing Control 8 must be TuningInvalid");
+    }
+    // Control 8 oversize, 16 bytes (Linux: -ENODEV).
+    let Ok(ctrl_big8) = desc(&[4, 0x01, 0x01], &[0x01, 0x01, 0x10, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_big8, &data_ok, &tuning)
+        != Err(SensorDecodeError::TuningInvalid)
+    {
+        return TestResult::Fail("oversize Control 8 must be TuningInvalid");
+    }
+    // Tuning subpacket 0 absent (map 0x02: only subpacket 1).
+    let Ok(ctrl_no_sub0) = desc(&[4, 0x01, 0x01], &[0x01, 0x01, 0x0F, 0x02]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_no_sub0, &data_ok, &tuning)
+        != Err(SensorDecodeError::TuningUndecodable)
+    {
+        return TestResult::Fail("absent tuning subpacket 0 must be TuningUndecodable");
+    }
+    // Tuning block shorter than the 4 maxima bytes.
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_ok, &[0x34, 0x12])
+        != Err(SensorDecodeError::TuningUndecodable)
+    {
+        return TestResult::Fail("short tuning block must be TuningUndecodable");
+    }
+    // No Data 1 at all.
+    let Ok(data_no1) = desc(&[2, 0x01], &[0x03, 0x01]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_no1, &tuning)
+        != Err(SensorDecodeError::Data1Invalid)
+    {
+        return TestResult::Fail("missing Data 1 must be Data1Invalid");
+    }
+    // Data 1 with zero subpackets.
+    let Ok(data_zero) = desc(&[3, 0x02], &[0x50, 0x00]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_zero, &tuning)
+        != Err(SensorDecodeError::Data1Invalid)
+    {
+        return TestResult::Fail("zero-subpacket Data 1 must be Data1Invalid");
+    }
+    // Data 1 with 256 subpackets (Linux: -EINVAL over 255):
+    // 36 map bytes of 0xFF (7 bits each, continuing) + 0x0F
+    // (4 bits, terminating) = 256 set bits.
+    let mut struct_256 = alloc::vec![0x50u8];
+    for _ in 0..36 {
+        struct_256.push(0xFF);
+    }
+    struct_256.push(0x0F);
+    let Ok(data_256) = desc(&[38, 0x02], &struct_256) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_256, &tuning)
+        != Err(SensorDecodeError::Data1Invalid)
+    {
+        return TestResult::Fail("256-subpacket Data 1 must be Data1Invalid");
+    }
+    // Data packet over 1 MiB (Linux: -EINVAL): reg 1 size
+    // 0x100001, encoded as 0 + LE16 0x0000 + LE32.
+    let Ok(data_huge) = desc(
+        &[8, 0x02],
+        &[0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0x01],
+    ) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_huge, &tuning)
+        != Err(SensorDecodeError::DataPacketTooLarge)
+    {
+        return TestResult::Fail("over-1MiB data packet must be DataPacketTooLarge");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_f12_sensor_from_descriptors_rejects
+);
+
+/// Issue #2778: with the F$12 descriptors gone AND no F$11
+/// function at all, the probe has no usable 2D sensor left
+/// and must fail — it must not bind the device on placeholder
+/// maxima. (The F$11 PDT function byte is retargeted to
+/// 0x21, a function the walk passes over; 0x00 would end
+/// the table.)
+fn smoke_rmi4_probe_fails_with_no_usable_sensor() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_sensor_maxima();
+    t.mem[0x30] = 0x00;
+    t.mem[0xE8] = 0x21;
+    match probe_device(&mut t) {
+        Ok(_) => TestResult::Fail("probe must fail with no usable 2D sensor"),
+        Err(_) => TestResult::Pass,
+    }
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_probe_fails_with_no_usable_sensor
+);
+
+/// Transport wrapper that fails reads at one address (issue
+/// #2778: a failed sensor read must drop the sensor, not fall
+/// back to placeholders).
+struct FailAtTransport {
+    inner: MemTransport,
+    fail_addr: u16,
+}
+
+impl crate::rmi4_core::Rmi4Transport for FailAtTransport {
+    fn read_block(
+        &mut self,
+        addr: u16,
+        dst: &mut [u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        if addr == self.fail_addr {
+            return Err(crate::rmi4_core::TransportError::Timeout);
+        }
+        self.inner.read_block(addr, dst)
+    }
+
+    fn write_block(
+        &mut self,
+        addr: u16,
+        src: &[u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        self.inner.write_block(addr, src)
+    }
+}
+
+/// Issue #2778: the F$11 Query 1 read fails while F$12
+/// decodes fine — the probe succeeds on the F$12 sensor
+/// alone, with the F$11 function dropped from the probe
+/// (the ATTN pump keys off the entry, so a dropped sensor
+/// reports nothing).
+fn smoke_rmi4_probe_drops_f11_on_query_read_failure() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = FailAtTransport {
+        inner: mem_transport_with_sensor_maxima(),
+        fail_addr: 0x51,
+    };
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe must succeed on the F$12 sensor alone"),
+    };
+    if probe.f11.is_some() || probe.f11_sensor.is_some() {
+        return TestResult::Fail("failed F$11 decode must drop the F$11 entry");
+    }
+    if probe.f12_sensor.is_none() || probe.sensor_axis_maxima() != (0x1234, 0x2345) {
+        return TestResult::Fail("probe must carry the decoded F$12 sensor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_probe_drops_f11_on_query_read_failure
 );
 
 /// Issue #2771: the shared RMI4 pump must emit no synthetic
@@ -9975,7 +10263,7 @@ mod smbus_rmi_smokes {
     fn synaptics_page0() -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
-        mem[0xE9..0xEF].copy_from_slice(&[0x00, 0x01, 0x02, 0x03, 0x01, 0x12]);
+        mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x03, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
         mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
@@ -9984,6 +10272,27 @@ mod smbus_rmi_smokes {
         ]);
         mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
         mem[0x03..0x0B].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
+        // F$12 descriptors (issue #2778: the probe now decodes
+        // them for real — a query0 of 0x00 would decline the
+        // device). Query 0 at 0x30 (descriptors present); the
+        // query descriptor at 0x31 is filler (never read). The
+        // control descriptor at 0x34 (regs {0, 8, 9}; reg 8 is
+        // the 15-byte sensor tuning at control offset 1) and
+        // the data descriptor at 0x37 (regs {0, 1, 8}; Data 1
+        // is 40 bytes with 5 subpackets → 5 objects, packet
+        // 51 bytes) overlap in flat memory; every shared byte
+        // agrees on all its roles.
+        mem[0x30] = 0x01;
+        mem[0x31] = 1;
+        mem[0x32] = 1;
+        mem[0x34] = 3;
+        mem[0x35..0x38].copy_from_slice(&[4, 0x01, 0x03]);
+        mem[0x36..0x3A].copy_from_slice(&[0x01, 0x03, 15, 0x03]);
+        mem[0x38..0x3B].copy_from_slice(&[15, 0x03, 0x01]);
+        mem[0x39..0x3F].copy_from_slice(&[0x03, 0x01, 40, 0x1F, 8, 0x01]);
+        // Control-8 sensor tuning at 0x69 (control base 0x68
+        // + offset 1): maxima (0xFFFF, 0xFFFF).
+        mem[0x69..0x6D].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         mem
     }
 
@@ -9998,11 +10307,17 @@ mod smbus_rmi_smokes {
     /// (device status 0x13, interrupt status 0x14), F$12 Data 1
     /// (5 objects) at 0x40, F$30 data at 0x70. `status` is the
     /// F$01 interrupt-status byte; `f30_data` the F$30 button
-    /// bitmap (active-low).
+    /// bitmap (active-low). The F$12 query/descriptor block at
+    /// 0x30..0x3F and the Control-8 tuning at 0x69 carry real
+    /// descriptors (issue #2778 — the probe decodes them now),
+    /// maxima (0xFFFF, 0xFFFF), 5 objects; the descriptor
+    /// structure read runs 0x39..0x48 but the parser consumes
+    /// only its first 6 bytes, so the finger bytes at 0x40 are
+    /// never parsed as structure.
     fn attn_page0(status: u8, f30_data: u8) -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
-        mem[0xE9..0xEF].copy_from_slice(&[0x00, 0x01, 0x02, 0x40, 0x01, 0x12]);
+        mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x40, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
         mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x70, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
@@ -10015,6 +10330,23 @@ mod smbus_rmi_smokes {
         mem[0x40..0x48].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
         mem[0x14] = status;
         mem[0x70] = f30_data;
+        // F$12 descriptors — same layout as
+        // [`synaptics_page0`]: query0 0x01, control descriptor
+        // at 0x34 (regs {0, 8, 9}), data descriptor at 0x37
+        // (regs {0, 1, 8}, Data 1 40 bytes / 5 subpackets),
+        // Control-8 tuning at 0x69 (maxima 0xFFFF/0xFFFF).
+        // The 0x70 byte is F$30 data, read as part of the
+        // 15-byte tuning block but ignored (tuning uses only
+        // the first 4 bytes).
+        mem[0x30] = 0x01;
+        mem[0x31] = 1;
+        mem[0x32] = 1;
+        mem[0x34] = 3;
+        mem[0x35..0x38].copy_from_slice(&[4, 0x01, 0x03]);
+        mem[0x36..0x3A].copy_from_slice(&[0x01, 0x03, 15, 0x03]);
+        mem[0x38..0x3B].copy_from_slice(&[15, 0x03, 0x01]);
+        mem[0x39..0x3F].copy_from_slice(&[0x03, 0x01, 40, 0x1F, 8, 0x01]);
+        mem[0x69..0x6D].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         mem
     }
 
@@ -10139,7 +10471,7 @@ mod smbus_rmi_smokes {
         if t.read_block(0xE9, &mut buf).is_err() {
             return TestResult::Fail("v2 repeat read failed");
         }
-        if buf != [0x00, 0x01, 0x02, 0x03, 0x01, 0x12] {
+        if buf != [0x30, 0x31, 0x68, 0x03, 0x01, 0x12] {
             return TestResult::Fail("v2 repeat read returned the wrong PDT entry");
         }
         let writes = fake.writes.lock();

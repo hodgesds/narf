@@ -636,8 +636,9 @@ pub struct RmiProbe {
     pub f30: Option<PdtEntry>,
     pub f30_gpio_count: u8,
     /// Decoded F$12 sensor limits (`None` when the device has
-    /// no F$12 function or the query/descriptor reads failed —
-    /// the pump falls back to the 5-object placeholder then).
+    /// no F$12 function). A decode failure fails the probe
+    /// (issue #2778) — the pump never runs on placeholder
+    /// maxima — so a `Some` here is always a real decode.
     pub f12_sensor: Option<F12SensorInfo>,
     pub interrupt_map: Vec<(u8, u8)>,
 }
@@ -645,10 +646,15 @@ pub struct RmiProbe {
 impl RmiProbe {
     /// Walk the PDT and verify the silicon is a usable RMI4
     /// touchpad. Fails with `TransportError::Protocol` when F$01
-    /// is missing or no 2D sensor exists; bus errors from the
-    /// transport propagate unchanged (the caller treats any error
-    /// as "fall back to generic HID").
+    /// is missing, no 2D sensor exists, or an F$12 sensor
+    /// decode fails (issue #2778 — Linux fails the F$12
+    /// function probe instead of binding it on placeholder
+    /// maxima, and this probe never decodes F$11, so a dropped
+    /// F$12 leaves no usable sensor); bus errors from the
+    /// transport propagate unchanged (the caller treats any
+    /// error as "fall back to generic HID").
     pub fn probe(transport: &mut dyn Rmi4Transport) -> Result<Self, TransportError> {
+        use core::fmt::Write as _;
         let table = walk_pdt_page(transport, 0)?;
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
@@ -679,10 +685,27 @@ impl RmiProbe {
             }
         }
         let interrupt_map = build_interrupt_map(&table);
-        // F$12 object count from its query registers
-        // (best-effort — a failed read leaves the probe field
-        // `None` and the pump falls back to the placeholders).
-        let f12_sensor = f12.as_ref().and_then(|f| decode_f12_sensor(transport, f));
+        // F$12 sensor limits (issue #2778): a failed decode
+        // fails the probe — Linux fails the F$12 function probe
+        // instead of binding it on placeholder maxima, and
+        // this probe never decodes F$11, so a dropped F$12
+        // leaves no usable sensor. (The USB pump's F$11 path
+        // runs on hardcoded 0x0FFF ranges; adding USB F$11
+        // decode is not #2778.)
+        let f12_sensor = match f12.as_ref() {
+            Some(f) => match decode_f12_sensor(transport, f) {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  usb-rmi: dropping F$12 sensor: decode failed ({:?}); Linux refuses this function (rmi_f12_probe error)",
+                        e
+                    );
+                    return Err(TransportError::Protocol);
+                }
+            },
+            None => None,
+        };
         Ok(Self {
             table,
             product,
@@ -696,9 +719,11 @@ impl RmiProbe {
         })
     }
 
-    /// Maximum F$12 objects the sensor reports (fallback 5,
-    /// the placeholder the pump used before the F$12 query
-    /// was decoded).
+    /// Maximum F$12 objects the sensor reports. A probe that
+    /// kept its F$12 function always decoded it (issue #2778
+    /// fails the probe on decode failure); the 5 is a
+    /// last-resort default for a `None` field, not a value any
+    /// bound sensor runs on.
     pub fn f12_max_objects(&self) -> usize {
         self.f12_sensor
             .map(|s| s.max_objects)
