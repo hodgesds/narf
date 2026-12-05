@@ -52,6 +52,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
+/// A `sched/` knob's write handler: takes the written bytes and reports
+/// its own errors (`policy` rejects an unknown name with `EINVAL`).
+type SchedKnobWrite = fn(&[u8]) -> Result<(), FsError>;
+
 /// One observable/tunable exposed under `sched/`. `read` renders the current
 /// value (freshly, from live kernel state); `write` is `None` for read-only
 /// knobs (the file is then mode 0444 and writes fail EPERM). A writable
@@ -62,7 +66,7 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 struct SchedKnob {
     name: &'static str,
     read: fn() -> String,
-    write: Option<fn(&[u8]) -> Result<(), FsError>>,
+    write: Option<SchedKnobWrite>,
 }
 
 /// Render a choice reflector, Linux block-scheduler style: the current
