@@ -24,6 +24,7 @@ sudo cargo narf disk disk-write --device=/dev/sdX
 #    HawkPoint (AMD Phoenix/HawkPoint-class iGPU, LUKS root — replace
 #    <LUKS_UUID> with the container's UUID):
 cargo narf firmware import-firmware --source /usr/lib/firmware --vendor amdgpu
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor ath11k
 cargo narf build efi-image --arch=x86_64 \
   --output target/narf-desktop.efi \
   --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
@@ -31,6 +32,7 @@ cargo narf build efi-image --arch=x86_64 \
   --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
   --initramfs-firmware 'amdgpu/vcn_4_0_2.bin' \
   --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin' \
+  --initramfs-firmware 'ath11k/WCN6855/hw2.1/*' \
   --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
 rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
 amdgpu.rdna2_accel=1 systemd.unit=graphical.target"
@@ -824,6 +826,7 @@ display firmware the platform already runs.
 
 ```sh
 cargo narf firmware import-firmware --source /usr/lib/firmware --vendor amdgpu
+cargo narf firmware import-firmware --source /usr/lib/firmware --vendor ath11k
 cargo narf build efi-image --arch=x86_64 \
   --output target/narf-desktop.efi \
   --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
@@ -831,13 +834,17 @@ cargo narf build efi-image --arch=x86_64 \
   --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
   --initramfs-firmware 'amdgpu/vcn_4_0_2.bin' \
   --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin' \
+  --initramfs-firmware 'ath11k/WCN6855/hw2.1/*' \
   --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
 rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
 amdgpu.rdna2_accel=1 systemd.unit=graphical.target"
 ```
 
 The five firmware patterns select the 13 files the driver lists for
-this family (`PHOENIX_FW` in `drivers/gpu/src/amdgpu.rs`). With
+this family (`PHOENIX_FW` in `drivers/gpu/src/amdgpu.rs`). The ath11k
+pattern adds the four WCN6855 blobs; without it the card probes but
+`amss.bin` is never ready, MHI bring-up fails, and no wifi interface
+appears. With
 acceleration enabled (the default), the handoff prepares the complete
 set before uploading; `amdgpu.rdna2_accel=0` selects display-only
 startup with TOC/DMCUB. A software renderer
