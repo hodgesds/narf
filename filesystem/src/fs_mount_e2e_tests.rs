@@ -2,6 +2,13 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! File-bind/clone regression reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! fs/namespace.c::clone_mnt/__do_loopback. Synthetic NARF filesystems
+//! exercise retained file-root identity; no Linux C or hardware is used.
+//! Coherent lookup fixtures also follow include/linux/path.h::path and
+//! fs/namei.c::path_get at that HEAD: a retained inode and mount identity
+//! remain paired when a later attachment covers the same pathname.
+//!
 //! End-to-end filesystem mount → traverse → read → unmount smokes.
 //!
 //! ## Scope
@@ -477,6 +484,90 @@ fn smoke_registry_overmount_stacks() -> TestResult {
 }
 kernel_test_in!("filesystem/e2e/mount", smoke_registry_overmount_stacks);
 
+/// A pathname lookup must not re-read mount identity after running the caller:
+/// an overmount during that callback can change the visible attachment. Both
+/// registry and namespace APIs must retain the original FS/root/identity tuple.
+fn smoke_mount_lookup_identity_survives_callback_overmount() -> TestResult {
+    const BASE: &str = "/fme-lookup-identity";
+    const FILE: &str = "/fme-lookup-identity/image";
+    let auth = bootstrap_mount_authority();
+    let fs = MemFs::with_seeds("identity-bottom", &[("image", b"old-image")]);
+    let old_file = match fs.root().lookup("image") {
+        Some(file) => file,
+        None => return TestResult::Fail("seeded image missing"),
+    };
+    let bottom = match registry().mount(&auth, BASE, fs) {
+        Ok(handle) => handle,
+        Err(_) => return TestResult::Fail("identity bottom mount failed"),
+    };
+    let result = (|| {
+        let ns = crate::MountNamespace::snapshot_global();
+        let old_id = registry()
+            .mount_id_at(BASE)
+            .ok_or("bottom mount has no identity")?;
+        let ns_old_id = ns
+            .mount_id_at(BASE)
+            .ok_or("namespace bottom mount has no identity")?;
+        let mut top = None;
+        let selected =
+            registry().resolve_absolute_with_root_identity(FILE, |fs, root, rel, identity| {
+                top = registry()
+                    .mount(&auth, BASE, MemFs::new("identity-registry-top"))
+                    .ok();
+                let inode = crate::resolve_dentry(root, rel).ok();
+                fs.name() == "identity-bottom"
+                    && rel == "image"
+                    && identity == (old_id, false)
+                    && inode.is_some_and(|file| file.ino() == old_file.ino())
+            });
+        let registry_replaced =
+            registry().resolve_absolute_with_root_identity(BASE, |fs, _, rel, identity| {
+                fs.name() == "identity-registry-top"
+                    && rel.is_empty()
+                    && identity.0 != old_id
+                    && identity.1
+            }) == Some(true);
+        let registry_unmounted = top
+            .as_ref()
+            .is_some_and(|handle| registry().unmount(handle, BASE).is_ok());
+        if selected != Some(true) || !registry_replaced || !registry_unmounted {
+            return Err("registry inode and mount identity changed during callback");
+        }
+        let selected = ns.resolve_absolute_with_root_identity(FILE, |fs, root, rel, identity| {
+            let mounted = ns
+                .mount_arc(&auth, BASE, Arc::new(MemFs::new("identity-namespace-top")))
+                .is_ok();
+            let inode = crate::resolve_dentry(root, rel).ok();
+            mounted
+                && fs.name() == "identity-bottom"
+                && rel == "image"
+                && identity == (ns_old_id, false)
+                && inode.is_some_and(|file| file.ino() == old_file.ino())
+        });
+        let namespace_replaced =
+            ns.resolve_absolute_with_root_identity(BASE, |fs, _, rel, identity| {
+                fs.name() == "identity-namespace-top"
+                    && rel.is_empty()
+                    && identity.0 != ns_old_id
+                    && identity.1
+            }) == Some(true);
+        if selected != Some(true) || !namespace_replaced {
+            return Err("namespace inode and mount identity changed during callback");
+        }
+        Ok(())
+    })();
+    let unmounted = registry().unmount(&bottom, BASE).is_ok();
+    match result {
+        Ok(()) if unmounted => TestResult::Pass,
+        Ok(()) => TestResult::Fail("identity bottom cleanup failed"),
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "filesystem/e2e/mount",
+    smoke_mount_lookup_identity_survives_callback_overmount
+);
+
 /// A deep (3-layer) stack pops strictly LIFO: each unmount reveals exactly the
 /// layer beneath, in reverse mount order.
 fn smoke_registry_overmount_deep_lifo() -> TestResult {
@@ -771,6 +862,110 @@ fn smoke_registry_file_bind_resolves_to_file() -> TestResult {
 kernel_test_in!(
     "filesystem/e2e/mount",
     smoke_registry_file_bind_resolves_to_file
+);
+
+/// systemd may bind an API file over itself more than once while assembling
+/// and remounting a private service tree. Cloning the first FileMount must
+/// retain its inode; FileMount::root() is only an empty compatibility directory.
+fn smoke_file_mount_rebind_and_detached_clone_keep_inode() -> TestResult {
+    const BASE: &str = "/file-mount-rebind-source";
+    const FILE: &str = "/file-mount-rebind-source/memory.pressure";
+    const CLONE: &str = "/file-mount-rebind-clone";
+    let auth = bootstrap_mount_authority();
+    let source = match registry().mount(
+        &auth,
+        BASE,
+        MemFs::with_seeds(
+            "file-mount-rebind",
+            &[("memory.pressure", b"some total=7\n")],
+        ),
+    ) {
+        Ok(handle) => handle,
+        Err(_) => return TestResult::Fail("source mount failed"),
+    };
+    let result = (|| {
+        let ns = crate::MountNamespace::snapshot_global();
+        let original = ns
+            .resolve_absolute(FILE, |fs, rel| {
+                resolve(fs.root(), rel)
+                    .ok()
+                    .map(|file| (fs.backing_identity(), file))
+            })
+            .flatten()
+            .ok_or("source file did not resolve")?;
+        let dotted = ns
+            .clone_tree_at("/file-mount-rebind-source/.")
+            .ok_or("directory dot-component clone regressed")?;
+        if dotted.root().ino() != registry().fs_arc_at(BASE).unwrap().root().ino() {
+            return Err("directory clone changed cached inode identity");
+        }
+        for _ in 0..3 {
+            ns.bind_mount_on_top(&auth, FILE, FILE)
+                .map_err(|_| "repeated file self-bind failed")?;
+            let bound = ns
+                .resolve_absolute(FILE, |fs, rel| {
+                    if !rel.is_empty() {
+                        return None;
+                    }
+                    fs.root_file().map(|file| (fs.backing_identity(), file))
+                })
+                .flatten()
+                .ok_or("file self-bind became a directory")?;
+            if bound.0 != original.0 || bound.1.ino() != original.1.ino() {
+                return Err("file self-bind changed backing inode");
+            }
+        }
+        if ns
+            .clone_tree_at("/file-mount-rebind-source/memory.pressure/.")
+            .is_some()
+        {
+            return Err("file mount was traversed as a directory");
+        }
+        {
+            let cloned = ns.clone_tree_at(FILE).ok_or("detached file clone failed")?;
+            if cloned.backing_identity() != original.0
+                || cloned.show_root() != "/memory.pressure"
+                || cloned
+                    .root_file()
+                    .is_none_or(|file| file.ino() != original.1.ino())
+            {
+                return Err("detached file clone lost inode or root path");
+            }
+            ns.mount_arc(&auth, CLONE, cloned)
+                .map_err(|_| "detached clone attach failed")?;
+            let read_ok = ns.resolve_absolute(CLONE, |fs, rel| {
+                if !rel.is_empty() { return false; }
+                let Some(file) = fs.root_file() else { return false; };
+                let mut buf = [0u8; 32];
+                matches!(poll_once(file.read(0, &mut buf)), Some(Ok(n)) if &buf[..n] == b"some total=7\n")
+            }) == Some(true);
+            ns.unmount(CLONE)
+                .map_err(|_| "detached clone detach failed")?;
+            if !read_ok {
+                return Err("detached file clone was not readable");
+            }
+        }
+        // Also exercise cloning an ordinary file that has no file bind yet.
+        let ordinary = registry()
+            .clone_tree_at(FILE)
+            .ok_or("ordinary file clone failed")?;
+        if ordinary
+            .root_file()
+            .is_none_or(|file| file.ino() != original.1.ino())
+        {
+            return Err("ordinary file clone lost its inode");
+        }
+        Ok(())
+    })();
+    let _ = registry().unmount(&source, BASE);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "filesystem/e2e/mount",
+    smoke_file_mount_rebind_and_detached_clone_keep_inode
 );
 
 /// Bind mounts and detached `clone_tree_at` roots are alternate paths into

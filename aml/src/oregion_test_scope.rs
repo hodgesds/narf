@@ -2,10 +2,16 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/dsobject.c::acpi_ds_init_object_from_op is the
+//! deferred-region semantic reference. This scoped test-state save/restore
+//! helper is NARF-specific test infrastructure, not Linux-derived code.
+
 #[derive(Debug)]
 pub(crate) struct TestRegions {
     regions: alloc::vec::Vec<super::OpRegionInfo>,
     fields: alloc::vec::Vec<super::FieldInfo>,
+    deferred: alloc::vec::Vec<super::RegionArgs>,
 }
 
 impl TestRegions {
@@ -13,6 +19,7 @@ impl TestRegions {
         Self {
             regions: core::mem::take(&mut *super::REGIONS.lock()),
             fields: core::mem::take(&mut *super::FIELDS.lock()),
+            deferred: core::mem::take(&mut *super::DEFERRED_REGIONS.lock()),
         }
     }
 }
@@ -21,5 +28,6 @@ impl Drop for TestRegions {
     fn drop(&mut self) {
         core::mem::swap(&mut *super::REGIONS.lock(), &mut self.regions);
         core::mem::swap(&mut *super::FIELDS.lock(), &mut self.fields);
+        core::mem::swap(&mut *super::DEFERRED_REGIONS.lock(), &mut self.deferred);
     }
 }

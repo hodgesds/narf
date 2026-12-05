@@ -19,10 +19,17 @@ struct Fake {
     overflow_on_copy: bool,
     copies: usize,
     sticky: bool,
+    hardware_status: bool,
 }
 impl Io for Fake {
     fn read(&mut self, at: u64) -> u32 {
-        *self.regs.get(&at).unwrap_or(&0)
+        let value = *self.regs.get(&at).unwrap_or(&0);
+        if self.hardware_status && [OSS + WPTR[0] * 4, OSS + WPTR[1] * 4].contains(&at) {
+            // Empty/overflow hints do not belong to the writable OFFSET.
+            value | 0xc0000
+        } else {
+            value
+        }
     }
     fn write(&mut self, at: u64, value: u32) {
         self.writes.push((at, value));
@@ -43,6 +50,12 @@ impl Io for Fake {
             0x80..=0x87 | 0x8c..=0x93 | 0xc1 | 0xda | 0xd5 | 0xf1 | 0x185 | 0x186 => {}
             _ => panic!("wrong native IH6 register {at:x}"),
         }
+        let value = if self.hardware_status && [OSS + CNTL[0] * 4, OSS + CNTL[1] * 4].contains(&at)
+        {
+            value & !CONTROL_COMMANDS
+        } else {
+            value
+        };
         self.regs.insert(at, value);
     }
     fn memory_read(&mut self, _: MmioRegion, at: u64) -> u32 {
@@ -84,14 +97,13 @@ fn fixture() -> (Pool, Engine<Fake>) {
             overflow_on_copy: false,
             copies: 0,
             sticky: false,
+            hardware_status: false,
         },
         authority: Cap::bootstrap(),
         layout: Layout {
+            ring_count: 2,
             oss: OSS,
-            gc: GC,
             nbio: NBIO,
-            fb_base: 0x1678,
-            fb_top: 0x1679,
         },
         memory: pool.reserve(BYTES).unwrap(),
         state: State::Prepared,
@@ -142,7 +154,7 @@ fn ih_phoenix_decodes_native_fields_and_initializes_two_owned_rings() -> TestRes
         }
     );
     let (pool, mut e) = fixture();
-    let report = e.initialize().unwrap();
+    let report = e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     assert_eq!(report.ring_addresses, [ADDRESS, ADDRESS + 256 * 1024]);
     assert_eq!(report.ring_bytes, [256 * 1024, 16 * 1024]);
     assert!(!report.host_interrupts);
@@ -175,7 +187,7 @@ fn ih_phoenix_decodes_native_fields_and_initializes_two_owned_rings() -> TestRes
     assert!(e.io.data.iter().all(|w| *w == 0));
     assert!(e.drain().unwrap().is_empty());
     let writes = e.io.writes.len();
-    assert_eq!(e.initialize(), Err(Error::Busy));
+    assert_eq!(e.initialize(0x8_0000_0000..0xc_0000_0000), Err(Error::Busy));
     assert_eq!(e.io.writes.len(), writes);
     drop(e);
     assert_eq!(pool.available(), 0, "published IH backing freed");
@@ -188,7 +200,7 @@ kernel_test_in!(
 
 fn ih_phoenix_drains_both_rings_fairly_with_wrap_and_complete_vectors() -> TestResult {
     let (_pool, mut e) = fixture();
-    e.initialize().unwrap();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     for ring in 0..2 {
         e.rptr[ring] = SIZES[ring] - 32;
         e.io.regs.insert(OSS + [0x83, 0x8f][ring] * 4, e.rptr[ring]);
@@ -224,7 +236,7 @@ kernel_test_in!(
 fn ih_phoenix_overflow_invalid_pointer_and_lost_ownership_fail_closed() -> TestResult {
     for case in 0..6 {
         let (_pool, mut e) = fixture();
-        e.initialize().unwrap();
+        e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
         push(&mut e, 0, 1);
         let error = match case {
             0 => {
@@ -275,7 +287,7 @@ kernel_test_in!(
 
 fn ih_phoenix_ring0_overflow_resumes_after_wptr_like_linux_and_reports_loss() -> TestResult {
     let (_pool, mut e) = fixture();
-    e.initialize().unwrap();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     // The writer wrapped past the reader: WPTR is at 96 with RB_OVERFLOW,
     // and the oldest surviving vector is the one after it.
     for seq in 0..3 {
@@ -314,7 +326,7 @@ kernel_test_in!(
 
 fn ih_phoenix_overflow_racing_the_copy_discards_the_batch_then_storms_fail_closed() -> TestResult {
     let (_pool, mut e) = fixture();
-    e.initialize().unwrap();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     push(&mut e, 0, 1);
     push(&mut e, 1, 2);
     e.io.overflow_on_copy = true;
@@ -341,7 +353,7 @@ fn ih_phoenix_refuses_inherited_hardware_before_any_write() -> TestResult {
     for (at, value) in [(0x80, 1), (0x80, 0x20000), (0x8c, 1)] {
         let (pool, mut e) = fixture();
         e.io.regs.insert(OSS + at * 4, value);
-        assert_eq!(e.initialize(), Err(Error::Busy));
+        assert_eq!(e.initialize(0x8_0000_0000..0xc_0000_0000), Err(Error::Busy));
         assert!(e.io.writes.is_empty());
         assert!(e.io.data.iter().all(|w| *w == u32::MAX));
         drop(e);
@@ -357,11 +369,13 @@ kernel_test_in!(
 fn ih_phoenix_publication_and_revocation_retain_backing_without_unauthorized_io() -> TestResult {
     let (pool, mut e) = fixture();
     e.io.refuse = Some(OSS + 0x81 * 4);
-    assert_eq!(e.initialize(), Err(Error::Readback));
+    assert!(matches!(e.initialize(0x8_0000_0000..0xc_0000_0000),
+        Err(Error::Readback { address, mask: u32::MAX, observed: 0, .. })
+            if address == OSS + BASE[0] * 4));
     drop(e);
     assert_eq!(pool.available(), 0);
     let (pool, mut e) = fixture();
-    e.initialize().unwrap();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     push(&mut e, 1, 2);
     e.authority.revoke();
     let writes = e.io.writes.len();
@@ -383,7 +397,7 @@ kernel_test_in!(
 /// while armed drains normally.
 fn ih_phoenix_self_interrupt_arms_and_disarms() -> TestResult {
     let (_pool, mut e) = fixture();
-    e.initialize().unwrap();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     if set_self_interrupt(&mut e.io, e.layout, true).is_err() {
         return TestResult::Fail("self-interrupt arm failed");
     }
@@ -439,9 +453,22 @@ fn ih_phoenix_layout_resolves_only_phoenix() -> TestResult {
         Ok(layout) => layout,
         Err(_) => return TestResult::Fail("Phoenix IH layout refused"),
     };
-    if layout.oss != 0x14000 * 4 || layout.gc != 0x4000 * 4 {
+    if layout.oss != 0x14000 * 4 {
         return TestResult::Fail("Phoenix IH banks");
     }
+    // Captured HawkPoint discovery: OSSSYS 6.0.1 retains the same ring
+    // layout and base index; unsupported revisions remain refused.
+    for revision in [0, 1] {
+        let mut gpu = gpu();
+        gpu.ip_blocks[0].revision = revision;
+        assert_eq!(Layout::resolve(&gpu).unwrap().oss, 0x14000 * 4);
+    }
+    let mut oss602 = gpu();
+    oss602.ip_blocks[0].revision = 2;
+    assert!(Layout::resolve(&oss602).is_err());
+    let mut oss61 = gpu();
+    oss61.ip_blocks[0].minor = 1;
+    assert!(Layout::resolve(&oss61).is_err());
     let mut oss7 = gpu();
     oss7.ip_blocks[0].major = 7;
     let mut gc110 = gpu();
@@ -496,11 +523,8 @@ fn ih_phoenix_layout_resolves_strix() -> TestResult {
         Ok(layout) => layout,
         Err(_) => return TestResult::Fail("Strix IH layout refused"),
     };
-    if layout.oss != 0x14000 * 4 || layout.gc != 0x4000 * 4 {
-        return TestResult::Fail("Strix IH banks");
-    }
-    if layout.fb_base != 0x167c || layout.fb_top != 0x167d {
-        return TestResult::Fail("Strix IH FB registers");
+    if layout.oss != 0x14000 * 4 || layout.ring_count != 1 {
+        return TestResult::Fail("Strix IH banks or APU ring selection");
     }
     let mut gc110 = gpu();
     (gc110.ip_blocks[1].minor, gc110.ip_blocks[1].revision) = (0, 1);
@@ -510,3 +534,60 @@ fn ih_phoenix_layout_resolves_strix() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/ih-phoenix", ih_phoenix_layout_resolves_strix);
+
+fn phoenix_apu_uses_only_ring_zero() -> TestResult {
+    let (_pool, mut e) = fixture();
+    e.layout.ring_count = 1;
+    if e.initialize(0x8_0000_0000..0xc_0000_0000).is_err()
+        || e.report().ring_bytes[1] != 0
+        || e.io.regs[&(OSS + CNTL[1] * 4)] & CNTL_RB_ENABLE != 0
+        || e.io.writes.iter().any(|(at, _)| {
+            *at == OSS + RING1_CLIENT_CFG_INDEX * 4 || *at == OSS + RING1_CLIENT_CFG_DATA * 4
+        })
+    {
+        return TestResult::Fail("APU routed interrupts to an unused second ring");
+    }
+    // A stale ring1 WPTR must never be read, validated or consumed on the APU.
+    e.io.regs.insert(OSS + WPTR[1] * 4, u32::MAX);
+    push(&mut e, 0, 7);
+    let batch = e.drain().unwrap();
+    if batch.events().count() != 1 || batch.pending || batch.lost || e.consumed != [1, 0] {
+        return TestResult::Fail("APU drain depended on disabled ring1");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/ih-phoenix", phoenix_apu_uses_only_ring_zero);
+
+fn ih_phoenix_accepts_live_wptr_status_and_self_clearing_commands() -> TestResult {
+    let (_pool, mut e) = fixture();
+    e.layout.ring_count = 1;
+    e.io.hardware_status = true;
+    if e.initialize(0x8_0000_0000..0xc_0000_0000).is_err() {
+        return TestResult::Fail(
+            "IH treated hardware status or command pulse as stored configuration",
+        );
+    }
+    if e.io.read(OSS + WPTR[0] * 4) != 0xc0000 || !e.drain().unwrap().is_empty() {
+        return TestResult::Fail("empty ring status interpreted as a pointer");
+    }
+    push(&mut e, 0, 7);
+    if e.drain().unwrap().events().count() != 1 {
+        return TestResult::Fail("status flags prevented native IV consumption");
+    }
+    // Real pointer/configuration failures remain actionable, with the address.
+    let (_pool, mut e) = fixture();
+    e.io.hardware_status = true;
+    e.io.refuse = Some(OSS + WPTR[0] * 4);
+    e.io.regs.insert(OSS + WPTR[0] * 4, 32);
+    if !matches!(e.initialize(0x8_0000_0000..0xc_0000_0000),
+        Err(Error::Readback { address, mask: POINTER_OFFSET, observed: 0xc0020, .. })
+            if address == OSS + WPTR[0] * 4)
+    {
+        return TestResult::Fail("nonzero pointer accepted or readback detail lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-phoenix",
+    ih_phoenix_accepts_live_wptr_status_and_self_clearing_commands
+);

@@ -116,6 +116,29 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         }
         return;
     }
+    // Linux sock_read_iter returns tcp_recvmsg's errno unchanged. The
+    // generic FileOps error enum cannot represent ECONNRESET and the other
+    // TCP errors; using it here turned a failed vector read into EINVAL.
+    if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
+        if let Some(tcb) = sock.kernel_tcb_id() {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+            let mut staging = alloc::vec![0u8; count.min(1 << 20)];
+            match narf_net::tcp_stack::recv_errno(tcb, &mut staging) {
+                Ok(n) => match scatter_to_iovecs(&iovecs, 0, &staging[..n]) {
+                    Ok(()) => ctx.set_return(SyscallReturn::ok(n as u64)),
+                    Err(errno) => ctx.set_return(errno_ret(errno as i64)),
+                },
+                Err(errno) if errno == EAGAIN as i32 => {
+                    handler_sys_socket_recv::socket_recv_would_block(
+                        ctx, nonblock, sock.as_ref(), resumed,
+                    );
+                }
+                Err(errno) => ctx.set_return(errno_ret(errno as i64)),
+            }
+            return;
+        }
+    }
     if let Some(pipe) = crate::pipe::Endpoint::from_file(endpoint.ops.as_ref()) {
         read_pipe_user(
             ctx,

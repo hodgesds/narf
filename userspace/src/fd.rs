@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Retained mount-root metadata reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! include/linux/fs.h::file::f_path and fs/stat.c::vfs_statx_fd. NARF pins
+//! operations and open-description metadata together; this repair copies no C.
+//!
 //! Per-task file-descriptor table.
 //!
 //! Stage-4 needed by real `Read` / `Write` / `Close` syscall
@@ -1125,7 +1129,13 @@ fn fresh_table() -> FdTable {
         );
         // `console_on_rootfs`: init's stdio is an open of `/dev/console`.
         if let Some(description) = t.description(fd) {
-            names::bind(&description, String::from("/dev/console"), None, false);
+            names::bind(
+                &description,
+                String::from("/dev/console"),
+                None,
+                false,
+                false,
+            );
         }
     }
     t

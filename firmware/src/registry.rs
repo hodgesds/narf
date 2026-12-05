@@ -182,9 +182,21 @@ pub(crate) fn open_blob(name: &str) -> Result<Cap<FirmwareBlob, Read>, FirmwareE
     // alive in the BINDINGS vec until the cap is revoked.
     let cap: Cap<FirmwareBlob, Read> = Cap::bootstrap();
     binding.cap_index = cap.slot().index;
-    let mut g = BINDINGS.lock();
-    g.retain(|b| b.cap_index != binding.cap_index);
-    g.push(binding);
+    let (name, unsigned) = (binding.name, binding.signer.is_none());
+    {
+        let mut g = BINDINGS.lock();
+        g.retain(|b| b.cap_index != binding.cap_index);
+        g.push(binding);
+    }
+    if unsigned {
+        // Spec §6: every hand-out of an unsigned blob says so. Only a
+        // `firmware-allow-unsigned` build can hold one.
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  firmware: WARNING: handing out unsigned blob '{name}' (firmware-allow-unsigned)"
+        );
+    }
     Ok(cap)
 }
 
@@ -235,10 +247,21 @@ pub(crate) fn install_blob(
     bytes: &[u8],
     source: BlobSource,
 ) -> Result<(), FirmwareError> {
+    install_blob_with(name, bytes, source, signature::ALLOW_UNSIGNED)
+}
+
+/// [`install_blob`] under an explicit unsigned rule (see
+/// `signature::verify_with`).
+pub(crate) fn install_blob_with(
+    name: impl Into<Cow<'static, str>>,
+    bytes: &[u8],
+    source: BlobSource,
+    allow_unsigned: bool,
+) -> Result<(), FirmwareError> {
     let name = name.into();
     // 1. Decode + verify the trailer.
     let validated = signature::decode(bytes).and_then(|trailer| {
-        signature::verify(&trailer)?;
+        signature::verify_with(&trailer, allow_unsigned)?;
         Ok(trailer)
     });
     let trailer = match validated {
@@ -248,10 +271,42 @@ pub(crate) fn install_blob(
             return Err(error);
         }
     };
+    let signer = if trailer.is_unsigned() {
+        None
+    } else {
+        Some(trailer.signer)
+    };
+    publish(
+        name,
+        trailer.payload,
+        signer,
+        trailer.version.clone(),
+        source,
+    )
+}
 
+/// Install a raw vendor file — a distro's `/lib/firmware` entry with no
+/// NRFW trailer — as an unsigned blob. The caller has already applied the
+/// unsigned rule (`narf_firmware_lookup::admission::admit`).
+pub(crate) fn install_raw_unsigned(
+    name: impl Into<Cow<'static, str>>,
+    payload: &[u8],
+    source: BlobSource,
+) -> Result<(), FirmwareError> {
+    publish(name.into(), payload, None, None, source)
+}
+
+/// Copy a verified payload into owned backing and register it.
+fn publish(
+    name: Cow<'static, str>,
+    payload: &[u8],
+    signer: Option<[u8; 32]>,
+    version: Option<String>,
+    source: BlobSource,
+) -> Result<(), FirmwareError> {
     // 2. Prefer the existing coherent backing; fall back to individual pages
     //    mapped contiguously in kernel VA, without a high-order requirement.
-    let payload_len = trailer.payload.len();
+    let payload_len = payload.len();
     let backing = Backing::new(payload_len)?;
 
     // 3. Copy payload in.
@@ -260,15 +315,10 @@ pub(crate) fn install_blob(
     // Every payload byte is initialized before the backing is published.
     // A physical address is not a CPU pointer after user page-table swaps.
     unsafe {
-        core::ptr::copy_nonoverlapping(trailer.payload.as_ptr(), dst, payload_len);
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload_len);
     }
 
     // 4. Build the entry.
-    let signer = if trailer.is_unsigned() {
-        None
-    } else {
-        Some(trailer.signer)
-    };
     // Only successfully staged rootfs entries need a permanent canonical name.
     let name: &'static str = match name {
         Cow::Borrowed(name) => name,
@@ -276,9 +326,9 @@ pub(crate) fn install_blob(
     };
     let entry = Entry {
         name,
-        sha256: signature::sha256(trailer.payload),
+        sha256: signature::sha256(payload),
         signer,
-        version: trailer.version.clone(),
+        version,
         source,
         seq: crate::__seq_next(),
         backing: alloc::sync::Arc::new(backing),

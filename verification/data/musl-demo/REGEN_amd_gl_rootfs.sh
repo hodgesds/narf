@@ -101,100 +101,7 @@ for f in usr/lib/libEGL.so.1 usr/lib/libgbm.so.1 usr/lib/libGLESv2.so.2 \
     [ -e "$RD/$f" ] || { echo "staged image is missing /$f" >&2; exit 1; }
 done
 
-cat > "$RD/mesa-amd-smoke.sh" <<'SMOKE'
-#!/bin/busybox sh
-# Mesa AMD smoke (milestone 9). Each step's stdout+stderr goes to the
-# console; IOCTL lines are the LD_PRELOAD recorder (narf_ioctl_trace.so).
-# Verdict lines: MESA-AMD-OK / MESA-AMD-FAIL, plus MESA-AMD-HW=<class> when
-# an amdgpu node exists (amd = radeonsi rendered; anything else = fallback).
-echo "MESA-AMD-SMOKE-START $(cat /etc/narf-mesa-amd.buildinfo 2>/dev/null | head -1)"
-[ -e /proc/self ] || mount -t proc proc /proc 2>/dev/null
-[ -d /sys/class ] || mount -t sysfs sysfs /sys 2>/dev/null
-mkdir -p /tmp/mesa-amd && cd /tmp/mesa-amd
-export HOME=/tmp/mesa-amd XDG_RUNTIME_DIR=/tmp/mesa-amd XDG_CACHE_HOME=/tmp/mesa-amd/cache
-export EGL_LOG_LEVEL=info LIBGL_DEBUG=verbose MESA_LOG_LEVEL=info
-TRACE=/usr/lib/narf/narf_ioctl_trace.so
-ls -l /dev/dri 2>&1
-FAIL=0
-
-# step <name> <must-succeed:1|0> cmd...  — a signal (rc 129..192, the
-# shell's 128 + signo) always fails; ffmpeg's negative AVERROR exits
-# (251..255) are ordinary errors.
-step() {
-    name=$1; must=$2; shift 2
-    echo "MESA-AMD-STEP $name begin"
-    "$@" > "$name.log" 2>&1
-    rc=$?
-    cat "$name.log"
-    if [ "$rc" -gt 128 ] && [ "$rc" -le 192 ]; then
-        echo "MESA-AMD-STEP $name CRASH rc=$rc"; FAIL=1
-    elif [ "$must" = 1 ] && [ "$rc" != 0 ]; then
-        echo "MESA-AMD-STEP $name FAIL rc=$rc"; FAIL=1
-    else
-        echo "MESA-AMD-STEP $name done rc=$rc"
-    fi
-}
-
-step libs 1 /usr/bin/mesa_amd_probe libs
-step drm 1 env LD_PRELOAD=$TRACE /usr/bin/mesa_amd_probe drm
-AMD=$(sed -n 's/.*drm result amdgpu_nodes=\([0-9]*\).*/\1/p' drm.log)
-[ -n "$AMD" ] || { echo "MESA-AMD-STEP drm no-result"; FAIL=1; AMD=0; }
-
-step vk-radv 1 env LD_PRELOAD=$TRACE RADV_DEBUG=startup \
-    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json /usr/bin/mesa_amd_probe vk
-RADV=$(sed -n 's/.*vk result=ok devices=\([0-9]*\).*/\1/p' vk-radv.log)
-# RADV opens render nodes only, so it can see at most the amdgpu nodes
-# libdrm_amdgpu accepted (card + render node of one GPU count twice there).
-if [ -z "$RADV" ] || { [ "$AMD" = 0 ] && [ "$RADV" != 0 ]; }; then
-    echo "MESA-AMD-STEP vk-radv unexpected devices=$RADV amdgpu_nodes=$AMD"; FAIL=1
-fi
-
-step vk-lavapipe 1 env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/bin/mesa_amd_probe vk
-grep -q 'vk result=ok devices=[1-9]' vk-lavapipe.log || { echo "MESA-AMD-STEP vk-lavapipe no-device"; FAIL=1; }
-
-# The compositor's view: GBM/EGL on every node with the loader's own choice.
-step egl-default 1 env LD_PRELOAD=$TRACE /usr/bin/mesa_amd_probe egl
-# radeonsi forced onto every node: on a non-amdgpu node the amdgpu winsys
-# must refuse and EGL must fall back (or fail init) without crashing.
-step egl-radeonsi 1 env LD_PRELOAD=$TRACE MESA_LOADER_DRIVER_OVERRIDE=radeonsi /usr/bin/mesa_amd_probe egl
-if [ "$AMD" = 0 ] && grep -q 'class=amd' egl-radeonsi.log; then
-    echo "MESA-AMD-STEP egl-radeonsi claims AMD rendering without an amdgpu node"; FAIL=1
-fi
-# The software fallback the desktop images use today. GBM decides its
-# driver before EGL sees LIBGL_ALWAYS_SOFTWARE, so a compositor that must
-# stay on the CPU renderer sets GBM_ALWAYS_SOFTWARE too.
-step egl-swrast 1 env LIBGL_ALWAYS_SOFTWARE=1 GBM_ALWAYS_SOFTWARE=1 /usr/bin/mesa_amd_probe egl
-if ! grep -q 'class=llvmpipe' egl-swrast.log ||
-   grep 'class=' egl-swrast.log | grep -qv 'class=llvmpipe'; then
-    echo "MESA-AMD-STEP egl-swrast not all llvmpipe"; FAIL=1
-fi
-
-# Video: the radeonsi VA-API driver on every render node. Without an amdgpu
-# node vaInitialize must fail with a VA status (no VA display claims AMD),
-# vainfo and ffmpeg's VA hwaccel must exit with an error, never a signal.
-step va 1 env LD_PRELOAD=$TRACE LIBVA_DRIVER_NAME=radeonsi /usr/bin/mesa_amd_probe va
-AMD_VA=$(sed -n 's/.*va result=ok amd_va=\([0-9]*\).*/\1/p' va.log)
-if [ -z "$AMD_VA" ] || { [ "$AMD" = 0 ] && [ "$AMD_VA" != 0 ]; }; then
-    echo "MESA-AMD-STEP va unexpected amd_va=$AMD_VA amdgpu_nodes=$AMD"; FAIL=1
-fi
-NODE=$(ls /dev/dri/renderD* 2>/dev/null | head -1)
-if [ -n "$NODE" ]; then
-    step vainfo 0 env LIBVA_DRIVER_NAME=radeonsi /usr/bin/vainfo --display drm --device "$NODE"
-    step ffmpeg-vaapi 0 env LIBVA_DRIVER_NAME=radeonsi /usr/bin/ffmpeg -v error -nostdin \
-        -hwaccel vaapi -hwaccel_device "$NODE" -hwaccel_output_format vaapi \
-        -i /video/h264.mkv -vf hwdownload,format=nv12 -f md5 -
-fi
-
-if [ "$AMD" != 0 ]; then
-    if grep -q 'class=amd' egl-default.log && grep -q 'driver=RADV' vk-radv.log; then
-        echo "MESA-AMD-HW=amd radeonsi+RADV active"
-    else
-        echo "MESA-AMD-HW=fallback amdgpu node present but Mesa did not use it"
-    fi
-fi
-echo "MESA-AMD-SUMMARY amdgpu_nodes=$AMD radv_devices=$RADV amd_va=$AMD_VA ioctls=$(cat *.log | grep -c '^IOCTL ')"
-if [ "$FAIL" = 0 ]; then echo "MESA-AMD-OK"; else echo "MESA-AMD-FAIL"; fi
-SMOKE
+cp "$ROOT/verification/data/musl-demo/mesa-amd-smoke.sh" "$RD/mesa-amd-smoke.sh"
 chmod +x "$RD/mesa-amd-smoke.sh"
 # chroot_run's default payload.
 ln -sf /mesa-amd-smoke.sh "$RD/probe.sh"
@@ -286,12 +193,17 @@ if [ "${MESA_AMD_HOST_CHECK:-0}" = 1 ]; then
     echo "running /mesa-amd-smoke.sh on this host (user-namespace chroot)"
     unshare --user --map-root-user --mount --fork /bin/sh -c '
         RD="$1"
+        REQUIRE_HW="$2"
         mkdir -p "$RD/dev" "$RD/proc" "$RD/sys" "$RD/tmp"
         mount --rbind /dev "$RD/dev"; mount --rbind /proc "$RD/proc"
         mount --rbind /sys "$RD/sys"; mount -t tmpfs tmpfs "$RD/tmp"
         exec chroot "$RD" /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            /bin/busybox sh /mesa-amd-smoke.sh
-    ' -- "$RD" > "$PKG/host-check.log" 2>&1 || true
+            MESA_AMD_REQUIRE_HW="$REQUIRE_HW" /bin/busybox sh /mesa-amd-smoke.sh
+    ' -- "$RD" "${MESA_AMD_REQUIRE_HW:-0}" > "$PKG/host-check.log" 2>&1 && host_rc=0 || host_rc=$?
+    if [ "${MESA_AMD_REQUIRE_HW:-0}" = 1 ] && [ "$host_rc" -ne 0 ]; then
+        cat "$PKG/host-check.log"
+        exit "$host_rc"
+    fi
     grep -E '^MESA-AMD-(OK|FAIL|HW|SUMMARY)' "$PKG/host-check.log" || true
     echo "host check log: $PKG/host-check.log"
 fi

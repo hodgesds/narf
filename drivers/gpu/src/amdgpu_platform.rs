@@ -623,6 +623,94 @@ fn inventory(gpu: &AmdGpu, cap: &Cap<BusDeviceCap, Write>) -> Result<Vec<Range<u
     }))
     .map_err(|_| Error::Revoked)?
 }
+pub(crate) fn boot_framebuffer() -> Option<narf_graphics_driver::generic::GenericFb> {
+    *BOOT_FB.lock()
+}
+pub(crate) fn inherited_pipe(
+    gpu: &AmdGpu,
+    cap: Cap<BusDeviceCap, Write>,
+    fb: narf_graphics_driver::generic::GenericFb,
+    fb_base: u64,
+) -> Result<(u8, u64), Error> {
+    use crate::amdgpu_discovery as ip;
+    if gpu.chip.family != crate::amdgpu::Family::Phoenix
+        || fb.bpp != 32
+        || fb.width == 0
+        || fb.height == 0
+        || fb.width > u16::MAX as u32
+        || fb.height > u16::MAX as u32
+        || fb.width.checked_mul(4).is_none_or(|row| row > fb.pitch)
+        || fb.pitch % 4 != 0
+    {
+        return Err(Error::Unsupported);
+    }
+    let offset = fb
+        .addr
+        .checked_sub(gpu.fb_bar.phys.raw())
+        .ok_or(Error::Invalid)?;
+    let bytes = u64::from(fb.pitch) * u64::from(fb.height);
+    if offset
+        .checked_add(bytes)
+        .is_none_or(|end| end > gpu.fb_bar.len.min(gpu.vram.visible_size))
+    {
+        return Err(Error::Invalid);
+    }
+    let mc = fb_base.checked_add(offset).ok_or(Error::Invalid)?;
+    let window = DCN_3_1_4;
+    let base = crate::amdgpu_psp_ring::bank(gpu, ip::HW_ID_DCN, &[(3, 1, 4)], 2, window.last_reg())
+        .map_err(Error::Psp)?;
+    cap.invoke(Op(|| {
+        let read = |reg: u32| -> Result<u32, Error> {
+            // SAFETY: the exact window and every instance bounded above;
+            // capability invocation and caller own this GPU's inherited pipe.
+            let v = unsafe { gpu.regs.read32(base + u64::from(reg) * 4) };
+            if v == u32::MAX {
+                Err(Error::Invalid)
+            } else {
+                Ok(v)
+            }
+        };
+        let mut found = None;
+        for pipe in 0..4u32 {
+            let delta = pipe * window.pipe_stride;
+            if read(window.otg_control + pipe * window.otg_stride)?
+                & crate::amdgpu_dcn::OTG_MASTER_EN
+                == 0
+            {
+                continue;
+            }
+            let control = read(window.hubp_cntl + delta)?;
+            if control & crate::amdgpu_dcn::HUBP_BLANK_FORCE != 0 {
+                continue;
+            }
+            let address = |reg| -> Result<u64, Error> {
+                Ok(u64::from(read(reg + delta)?) | u64::from(read(reg + 1 + delta)?) << 32)
+            };
+            if address(window.primary_address)? != mc
+                || address(window.surface_earliest_inuse)? != mc
+            {
+                continue;
+            }
+            if (control >> 4) & 15 != pipe
+                || read(window.surface_config + delta)? & SURFACE_PIXEL_FORMAT != 8
+                || read(window.tiling_config + delta)? & window.sw_mode_mask != 0
+                || read(window.surface_control + delta)? & SURFACE_PROTECTED_OR_COMPRESSED != 0
+                || read(window.vmid_settings + delta)? & VMID != 0
+                || read(window.cursor_control + delta)? & CURSOR_ENABLE != 0
+                || read(window.viewport_start + delta)? != 0
+                || read(window.viewport_dimension + delta)? != (fb.width | (fb.height << 16))
+                || (read(window.surface_pitch + delta)? & window.pitch_mask) + 1 != fb.pitch / 4
+            {
+                return Err(Error::Unsupported);
+            }
+            if found.replace((pipe as u8, mc)).is_some() {
+                return Err(Error::Invalid);
+            }
+        }
+        found.ok_or(Error::Unsupported)
+    }))
+    .map_err(|_| Error::Revoked)?
+}
 pub(crate) fn boot_clients(
     gpu: &AmdGpu,
     cap: &Cap<BusDeviceCap, Write>,
@@ -875,12 +963,56 @@ fn stage_failed<T>(stage: &str, result: Result<T, Error>) -> Result<T, Error> {
     result
 }
 
+/// The PSP image the handoff opens, named for the PSP's own version
+/// (`psp_init_toc_microcode`), and whether it is a TOC. PSP 12.0 (Renoir MP0
+/// 11.0.3, Cezanne MP0 12.0.1) has no TOC: its PSP image is the ASD container
+/// (`psp_v12_0_init_microcode` loads ASD + TA only).
+pub(crate) fn psp_image_name(gpu: &AmdGpu) -> Option<(&'static str, bool)> {
+    let mp0 =
+        crate::amdgpu_discovery::find_ip(&gpu.ip_blocks, crate::amdgpu_discovery::HW_ID_MP0, 0)?;
+    match (mp0.major, mp0.minor, mp0.revision) {
+        (13, 0, 4) => Some(("amdgpu/psp_13_0_4_toc.bin", true)),
+        (13, 0, 5) => Some(("amdgpu/psp_13_0_5_toc.bin", true)),
+        (11, 0, 3) => Some(("amdgpu/renoir_asd.bin", false)),
+        (12, 0, 1) => Some(("amdgpu/green_sardine_asd.bin", false)),
+        // Rembrandt: MP0 13.0.1 and 13.0.3 both decode to the `yellow_carp`
+        // legacy name (`amdgpu_ucode_legacy_naming`), so both load the
+        // same TOC (`psp_v13_0.c`).
+        (13, 0, 1) | (13, 0, 3) => Some(("amdgpu/yellow_carp_toc.bin", true)),
+        // MP0 14.0.0 / 14.0.1 (Strix) take the `psp_v13_0` TOC branch
+        // (`psp_v13_0.c`: `case IP_VERSION(14, 0, 1)`). Both
+        // revisions ship on Strix-family silicon — a public
+        // Framework 13 (AMD AI 300) boot log loads the 14.0.0 TOC.
+        (14, 0, 0) => Some(("amdgpu/psp_14_0_0_toc.bin", true)),
+        (14, 0, 1) => Some(("amdgpu/psp_14_0_1_toc.bin", true)),
+        _ => None,
+    }
+}
+
 /// The boot handoff: the VRAM plan, the pool and the PSP/DMUB loader.
 /// Out of line: inlined, its firmware, plan, pool and loader temporaries
 /// join [`start`]'s frame beside the display task's future and pass the
 /// 8 KiB kernel frame budget (`build/frame-budget.txt`).
 #[inline(never)]
 pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
+    prepare_boxed().map(|prepared| *prepared)
+}
+// Loader is large. Keep Option/Result and construction temporaries boxed
+// across the controller-lock bridge rather than multiplying boot-stack copies.
+#[inline(never)]
+fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
+    // Phoenix / HawkPoint: the native handoff is opt-in
+    // (`amdgpu.phoenix_native_display`) until it has run on silicon.
+    // Refused here, before any firmware is opened, the machine takes exactly
+    // the path it takes when the firmware is absent: the caller attaches to
+    // the running DAL firmware and the boot framebuffer stays in charge.
+    if let Some(family) = crate::amdgpu::with_controller(|gpu| gpu.chip.family) {
+        let enabled = crate::amdgpu_phoenix_handoff::enabled(narf_boot::args().raw());
+        stage_failed(
+            "phoenix-native-display-gate",
+            crate::amdgpu_phoenix_handoff::gate(family, enabled),
+        )?;
+    }
     let boot_range = if let Some(boot) = *BOOT_FB.lock() {
         let size = (boot.pitch as u64)
             .checked_mul(boot.height as u64)
@@ -908,35 +1040,7 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
             .ok_or(Error::Revoked)
             .and_then(|a| a.derive().map_err(|_| Error::Revoked)),
     )?;
-    // psp_init_toc_microcode: the TOC is named for the PSP's own version.
-    // PSP 12.0 (Renoir MP0 11.0.3, Cezanne MP0 12.0.1) has no TOC: its
-    // PSP image is the ASD container (`psp_v12_0_init_microcode` loads
-    // ASD + TA only).
-    let psp_image = crate::amdgpu::with_controller(|gpu| {
-        let mp0 = crate::amdgpu_discovery::find_ip(
-            &gpu.ip_blocks,
-            crate::amdgpu_discovery::HW_ID_MP0,
-            0,
-        )?;
-        match (mp0.major, mp0.minor, mp0.revision) {
-            (13, 0, 4) => Some(("amdgpu/psp_13_0_4_toc.bin", true)),
-            (13, 0, 5) => Some(("amdgpu/psp_13_0_5_toc.bin", true)),
-            (11, 0, 3) => Some(("amdgpu/renoir_asd.bin", false)),
-            (12, 0, 1) => Some(("amdgpu/green_sardine_asd.bin", false)),
-            // Rembrandt: MP0 13.0.1 and 13.0.3 both decode to the `yellow_carp`
-            // legacy name (`amdgpu_ucode_legacy_naming`), so both load the
-            // same TOC (`psp_v13_0.c`).
-            (13, 0, 1) | (13, 0, 3) => Some(("amdgpu/yellow_carp_toc.bin", true)),
-            // MP0 14.0.0 / 14.0.1 (Strix) take the `psp_v13_0` TOC branch
-            // (`psp_v13_0.c`: `case IP_VERSION(14, 0, 1)`). Both
-            // revisions ship on Strix-family silicon — a public
-            // Framework 13 (AMD AI 300) boot log loads the 14.0.0 TOC.
-            (14, 0, 0) => Some(("amdgpu/psp_14_0_0_toc.bin", true)),
-            (14, 0, 1) => Some(("amdgpu/psp_14_0_1_toc.bin", true)),
-            _ => None,
-        }
-    })
-    .flatten();
+    let psp_image = crate::amdgpu::with_controller(psp_image_name).flatten();
     let (psp_name, is_toc) = stage_failed("psp-version", psp_image.ok_or(Error::Unsupported))?;
     let psp_image = if is_toc {
         PspImage::Toc(stage_failed(
@@ -958,7 +1062,46 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
             "firmware-open",
             Firmware::open(gpu, &fw_cap).map_err(Error::Firmware),
         )?;
+        let phoenix_set = if matches!(
+            gpu.chip.did,
+            crate::amdgpu::PHOENIX_HAWKPOINT1 | crate::amdgpu::PHOENIX1 | crate::amdgpu::PHOENIX2
+        ) && crate::amdgpu_rdna2::options::BootOptions::parse(
+            narf_boot::args().raw(),
+        )
+        .accel
+        {
+            let set = crate::amdgpu_phoenix_firmware::Firmware::open(gpu, &fw_cap)
+                .map_err(|_| Error::Unsupported)?;
+            set.validate().map_err(|_| Error::Unsupported)?;
+            firmware.prepare_from_gpu(gpu).map_err(Error::Firmware)?;
+            if let PspImage::Toc(toc) = &psp_image {
+                crate::amdgpu_psp_ring::toc_payload(toc).map_err(|_| Error::Unsupported)?;
+            } else {
+                return Err(Error::Unsupported);
+            }
+            Some(set)
+        } else {
+            None
+        };
+        if phoenix_set.is_some() && !crate::amdgpu::boot_clock_ready() {
+            return stage_failed("boot-clock", Err(Error::Unsupported));
+        }
         let clients = stage_failed("display-inventory", inventory(gpu, &cap))?;
+        let retired = if phoenix_set.is_some() {
+            // SAFETY: sole boot owner, complete firmware preflight above. The
+            // controller lock requires the IRQ-safe, self-waking bridge.
+            let retired = stage_failed(
+                "inherited-dmub-stop",
+                narf_scheduler::block_on_spin(unsafe {
+                    crate::amdgpu_dmub_boot::retire_inherited_phoenix(gpu, cap)
+                }),
+            )?;
+            stage_failed("inherited-dmub-windows", retired.clear_stale_windows(gpu))?;
+            Some(retired)
+        } else {
+            None
+        };
+
         // SAFETY: sole PSP/DMCUB boot owner. VM clients are rejected and all
         // live supported scanouts/cursors inventoried. Only the secure loader
         // can release reset after replacing a foreign Raphael firmware stack.
@@ -976,12 +1119,25 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
         // exclusive PSP/DMUB ownership are retained by the loader and pool.
         let mut loader = stage_failed("psp-loader", unsafe {
             match &psp_image {
-                PspImage::Toc(toc) => Loader::new_psp(gpu, cap, &pool, &firmware, toc),
+                PspImage::Toc(toc) => match retired {
+                    Some(retired) => {
+                        Loader::new_psp_retired(gpu, cap, &pool, &firmware, toc, retired)
+                    }
+                    None => Loader::new_psp(gpu, cap, &pool, &firmware, toc),
+                },
                 PspImage::Asd(asd) => Loader::new_psp12(gpu, cap, &pool, &firmware, asd),
             }
         })?;
-        graphics(gpu, &fw_cap, &mut loader);
-        Ok((loader, pool))
+        if let Some(set) = phoenix_set {
+            stage_failed("graphics-preflight", loader.set_graphics_phoenix(set))?;
+            // SAFETY: same exclusive GPU and inventory pool as the loader.
+            stage_failed("early-hardware", unsafe {
+                loader.prepare_phoenix_hardware(gpu, cap, &pool)
+            })?;
+        } else {
+            graphics(gpu, &fw_cap, &mut loader);
+        }
+        Ok(alloc::boxed::Box::new((loader, pool)))
     })
     .ok_or(Error::Unsupported)
     .inspect_err(|_| {
@@ -1102,6 +1258,7 @@ async unsafe fn run_graphics(
 fn build_phoenix_boot(
     pool: &Pool,
     mes_start: [u64; 2],
+    hardware: crate::amdgpu_phoenix_boot::EarlyHardware,
 ) -> Option<alloc::boxed::Box<crate::amdgpu_phoenix_boot::PhoenixColdBoot>> {
     use core::fmt::Write as _;
     let authority = crate::amdgpu::pci_authority()?;
@@ -1110,7 +1267,12 @@ fn build_phoenix_boot(
         // SAFETY: as documented on this function.
         unsafe {
             crate::amdgpu_phoenix_boot::PhoenixColdBoot::new(
-                gpu, authority, pool, &device, mes_start,
+                gpu,
+                authority,
+                pool,
+                &device,
+                mes_start,
+                Some(hardware),
             )
         }
     })?;
@@ -1134,6 +1296,7 @@ fn build_phoenix_boot(
 async fn graphics_boot_phoenix(
     pool: &Pool,
     mes_start: [u64; 2],
+    hardware: crate::amdgpu_phoenix_boot::EarlyHardware,
 ) -> Option<alloc::boxed::Box<crate::amdgpu_phoenix_boot::PhoenixColdBoot>> {
     // Boxed: the owner is 2464 bytes and this future holds it across the
     // `run_graphics_phoenix` await; inline, the future carried the owner,
@@ -1142,7 +1305,7 @@ async fn graphics_boot_phoenix(
     // 8192 budget (run 45447920311). Built in `build_phoenix_boot`, the
     // future holds only the box (~1.5 KiB) and the frame is independent
     // of the owner's size.
-    let mut boot = build_phoenix_boot(pool, mes_start)?;
+    let mut boot = build_phoenix_boot(pool, mes_start, hardware)?;
     // SAFETY: the owner is new, this display owner holds the whole GPU,
     // and the RLC autoload has completed.
     unsafe { run_graphics_phoenix(&mut boot) }.await;
@@ -1516,8 +1679,8 @@ async fn rebuild_graphics(
 /// [`recover`] but rebuild-only: the Phoenix coordinator has no `rearm`
 /// (the rings' host write pointers live in contexts with no reset API), so
 /// the spent coordinator is always retired, quarantined, and a new one built.
-/// No client path exists yet (no submitter), so there is nothing to
-/// withdraw or re-register beyond the IH disable and fence abandonment.
+/// Closes the IH service, KMS, INFO and client admission before resetting.
+/// Rebuild retains the spent owner and publishes a fresh queue epoch.
 /// Unlike Raphael's reset, the Phoenix PMFW message needs no device.
 async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     use core::fmt::Write as _;
@@ -1529,6 +1692,17 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
         return Err(RecoveryError::Busy);
     }
     let _ = writeln!(narf_console::Writer, "amdgpu: phoenix MODE2 reset");
+    crate::amdgpu_phoenix_client::stop_service();
+    crate::amdgpu_phoenix_kms::quiesce().await;
+    if let Some(old) = display.graphics_phoenix.as_ref() {
+        old.withdraw_clients();
+    }
+    if let Some(card) = crate::amdgpu_phoenix_client::drm_card() {
+        crate::amdgpu_info_phoenix::withdraw(card);
+        crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
+        crate::amdgpu_gem::unregister_vram_heap(card);
+        crate::amdgpu_vm::unregister_table_heap(card);
+    }
     // 1. Quiesce.
     crate::amdgpu_navi22_tdr::stop();
     let Display {
@@ -1544,7 +1718,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     if let Err(error) = old.ungate_gfx().await {
         let _ = writeln!(narf_console::Writer, "amdgpu: phoenix GFX ungate {error:?}");
     }
-    // SAFETY: no client path exists yet; `old` is retired below.
+    // Admission, display and client doorbells are closed; `old` is retained below.
     old.quiesce_for_reset()
         .await
         .map_err(RecoveryError::QuiescePhoenix)?;
@@ -1562,9 +1736,9 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     unsafe { loader.stop_for_reset() }
         .await
         .map_err(RecoveryError::Psp)?;
-    // SAFETY: quiesced above, TMR released; everything is rebuilt below.
-    // The scratch3 save/restore + memsize wrapper is a flagged remainder
-    // (needs the Phoenix NBIO 7.4 banks).
+    // SAFETY: quiesced above, TMR quarantined; everything is rebuilt below.
+    // soc21's Phoenix mode-2 path uses PMFW directly; the Navi/Raphael
+    // PCI-config/scratch3 wrapper does not apply to this APU.
     old.mode2_reset()
         .await
         .map_err(RecoveryError::ResetPhoenix)?;
@@ -1620,14 +1794,17 @@ async fn rebuild_graphics_phoenix(
     if let Some(old) = graphics.take() {
         retired.push(*old);
     }
-    *graphics = alloc::boxed::Box::pin(graphics_boot_phoenix(pool, mes_start)).await;
+    let hardware = loader
+        .take_phoenix_hardware()
+        .ok_or(RecoveryError::NoGraphics)?;
+    *graphics = alloc::boxed::Box::pin(graphics_boot_phoenix(pool, mes_start, hardware)).await;
     let new = graphics
         .as_mut()
         .filter(|g| g.queues_verified())
         .ok_or(RecoveryError::Graphics)?;
     alloc::boxed::Box::pin(media_boot_phoenix(new)).await;
     RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    serve_clients_phoenix(new);
+    serve_clients_phoenix(new, loader.phoenix_versions()).await;
     gate_graphics_phoenix(new).await;
     let _ = writeln!(
         narf_console::Writer,
@@ -2141,7 +2318,9 @@ async fn gate_graphics(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
 /// Failure is reported; graphics stays up with GFX powered.
 async fn gate_graphics_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
     use core::fmt::Write as _;
-    if !graphics.queues_verified() {
+    if !graphics.queues_verified() || graphics.has_clients() {
+        // Client frames require powered GC. Keep boot's GFXOFF exclusion
+        // until a per-job power reference and idle owner are implemented.
         return;
     }
     if let Err(error) = graphics.gate_gfx().await {
@@ -2199,20 +2378,73 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
         alloc::sync::Arc::new(GraphicsSystemPm),
     );
 }
-/// Publish a completed Phoenix graphics boot to clients: there is no client
-/// submitter yet (the RDNA3 submitter lane owns it), so nothing is
-/// registered and `ACCEL` is not set — the rings stay unadvertised until a
-/// submitter registers. No `GraphicsSystemPm` is registered either: no S3 /
-/// s0ix path exists for Phoenix yet.
-fn serve_clients_phoenix(graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot) {
+/// Publish the native Phoenix submitter after fresh preamble/frame proofs.
+/// S3/s0ix remain unavailable; client queue lifetime retains GFXOFF exclusion.
+async fn serve_clients_phoenix(
+    graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot,
+    versions: Option<(crate::amdgpu_info_navi22::Firmware, u32)>,
+) {
     use core::fmt::Write as _;
     if !graphics.queues_verified() {
         return;
     }
-    let _ = writeln!(
-        narf_console::Writer,
-        "amdgpu: phoenix graphics up but no client submitter yet; ACCEL not set"
-    );
+    let Some((firmware, imu)) = versions else {
+        return;
+    };
+    let mut info = match graphics.client_info(0, firmware, imu) {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix client identity unavailable: {error:?}"
+            );
+            return;
+        }
+    };
+    let prepared = graphics.prepare_display().await;
+    match crate::amdgpu_phoenix_client::register(graphics).await {
+        Ok(card) => {
+            info.card = card;
+            crate::amdgpu_info_phoenix::publish(info);
+            match prepared {
+                Ok(prepared) => {
+                    if let Err(error) = crate::amdgpu_phoenix_kms::publish(prepared, card).await {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: phoenix KMS publish failed: {error:?}"
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: phoenix render ready, inherited KMS unavailable: {error:?}"
+                    );
+                }
+            }
+            if !crate::drm_sysfs_bridge::publish_registered_card(card) {
+                crate::amdgpu_info_phoenix::withdraw(card);
+                crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
+                crate::amdgpu_phoenix_client::stop_service();
+                crate::amdgpu_phoenix_kms::quiesce().await;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix DRM PCI/sysfs publication failed; queues withdrawn"
+                );
+                return;
+            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix client GFX/compute queues ready on card{card}"
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix client queues unavailable: {error:?}"
+            );
+        }
+    }
 }
 /// Publish a completed Strix graphics boot to clients: there is no client
 /// submitter yet, so nothing is registered and `ACCEL` is not set — the
@@ -2274,6 +2506,8 @@ pub(crate) fn schedule_gfx_off_strix(allow: crate::amdgpu_raphael_gfxoff::Allow)
 /// alone; the ColdBoot then brings the engines up. `amdgpu.rdna2_accel=0` keeps
 /// the display-only load. A set that cannot be opened or does not match the
 /// DMCUB the loader validated leaves the display path as it was, and says why.
+// Keep firmware parsing temporaries out of prepare's boot-stack frame.
+#[inline(never)]
 fn graphics(
     gpu: &AmdGpu,
     fw_cap: &Cap<narf_firmware::FirmwareRegistry, Read>,
@@ -2293,14 +2527,19 @@ fn graphics(
         return;
     }
     if is_phoenix {
-        // No Phoenix firmware-set opener exists yet (`Firmware::open_phoenix`
-        // + the Phoenix `Loader::set_graphics` arm are the firmware lane's),
-        // so the Phoenix graphics path is wired but unreachable: the display
-        // stays display-only until that lane lands.
-        let _ = writeln!(
-            narf_console::Writer,
-            "amdgpu: phoenix graphics firmware not loaded (no Firmware::open_phoenix yet); display only"
-        );
+        let result = crate::amdgpu_phoenix_firmware::Firmware::open(gpu, fw_cap)
+            .map_err(|e| alloc::format!("{e:?}"))
+            .and_then(|set| {
+                loader
+                    .set_graphics_phoenix(set)
+                    .map_err(|e| alloc::format!("{e:?}"))
+            });
+        if let Err(why) = result {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix graphics firmware not loaded ({why}); display only"
+            );
+        }
         return;
     }
     let result = match crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did) {
@@ -2793,9 +3032,8 @@ struct Display {
     /// Boxed: the owner is 2464 bytes and the boot future holds it across
     /// an await (see `graphics_boot_phoenix`); the box keeps that future
     /// and the start task's poll frame independent of the owner's size.
-    /// Unreachable until the firmware lane lands `Firmware::open_phoenix`
-    /// and the Phoenix `set_graphics` arm: no Phoenix set can be loaded
-    /// today, so `start()` never fills this in.
+    /// Filled only after this loader's complete Phoenix firmware upload and
+    /// RLC autoload proof; client submission has its own readiness gate.
     graphics_phoenix: Option<alloc::boxed::Box<crate::amdgpu_phoenix_boot::PhoenixColdBoot>>,
     /// Phoenix owners a mode 2 recovery replaced; same quarantine policy.
     retired_phoenix: Vec<crate::amdgpu_phoenix_boot::PhoenixColdBoot>,
@@ -3032,8 +3270,16 @@ pub(crate) fn start() -> bool {
                 } else if is_phoenix {
                     match display.loader.mes_start_addrs() {
                         Some(mes_start) => {
+                            let Some(hardware) = display.loader.take_phoenix_hardware() else {
+                                use core::fmt::Write as _;
+                                let _ = writeln!(
+                                    narf_console::Writer,
+                                    "amdgpu: phoenix missing early hardware receipt"
+                                );
+                                return;
+                            };
                             display.graphics_phoenix = alloc::boxed::Box::pin(
-                                graphics_boot_phoenix(&display.pool, mes_start),
+                                graphics_boot_phoenix(&display.pool, mes_start, hardware),
                             )
                             .await;
                             if let Some(graphics) = display.graphics_phoenix.as_mut() {
@@ -3043,7 +3289,8 @@ pub(crate) fn start() -> bool {
                                 {
                                     display.gb_addr_config = Some(report.topology.gb_addr_config);
                                 }
-                                serve_clients_phoenix(graphics);
+                                serve_clients_phoenix(graphics, display.loader.phoenix_versions())
+                                    .await;
                                 gate_graphics_phoenix(graphics).await;
                             }
                         }
@@ -3112,6 +3359,15 @@ pub(crate) fn suspend() -> bool {
     let Some(display) = guard.as_mut() else {
         return true;
     };
+    // Phoenix has no S3/s0ix queue/scanout resume owner. Refuse before
+    // touching its stream, firmware or client admission.
+    if display
+        .graphics_phoenix
+        .as_ref()
+        .is_some_and(|g| g.has_clients())
+    {
+        return false;
+    }
     if narf_scheduler::current_task_id().raw() != 0 {
         return false;
     }

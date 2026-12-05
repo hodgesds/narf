@@ -28,13 +28,6 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 /// Generation-independent DMCUB field values (`dcn_2_1_0_sh_mask.h` and
 /// `dcn_3_1_4_sh_mask.h` agree on all of these). The register offsets
 /// live in [`Regs`].
-/// `regMMHUBBUB_SOFT_RESET` — 0x342 on DCN 3.1.4 / 3.2, 0x341 on DCN 3.5
-/// (`dcn_3_5_0_offset.h` vs `dcn_3_1_4_offset.h`). The `DMUIF_SOFT_RESET`
-/// bit is 1 << 8 in both (`*_sh_mask.h`). The version-resolved register
-/// is carried in `Engine::hub_reset`; neither constant is used directly
-/// outside the version selection in `Loader::new`.
-const HUB_RESET: u32 = 0x342;
-const HUB_RESET_DCN35: u32 = 0x341;
 /// `regDMU_CLK_CNTL` — same offset (0xcb) on 3.1.4 and 3.5. Linux's
 /// `dmub_dcn35_reset_release` disables the three LONO clock gates here;
 /// the 3.1.4 / 3.2 releases never touch the register, so the write is
@@ -67,12 +60,19 @@ pub enum Error {
     Revoked,
     StopTimeout,
     UploadFailed,
-    ConfigurationFailed,
+    /// DCN bank-relative DWORD register, with the exact stable-field failure.
+    ConfigurationFailed {
+        register: u32,
+        mask: u32,
+        expected: u32,
+        observed: u32,
+    },
     BootTimeout,
     Transport(amdgpu_dmub::Error),
     Memory(crate::amdgpu_vram_boot::Error),
     Firmware(amdgpu_dmub::FirmwareError),
     Psp(crate::amdgpu_psp_ring::Error),
+    PhoenixBoot(crate::amdgpu_phoenix_boot::Error),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -179,6 +179,43 @@ fn update(io: &mut impl Io, reg: u32, mask: u32, bits: u32) {
     let old = io.read(reg);
     io.write(reg, (old & !mask) | bits);
 }
+fn verify_configuration(
+    io: &mut impl Io,
+    register: u32,
+    mask: u32,
+    expected: u32,
+) -> Result<(), Error> {
+    let observed = io.read(register);
+    if observed == u32::MAX || observed & mask != expected & mask {
+        return Err(Error::ConfigurationFailed {
+            register,
+            mask,
+            expected,
+            observed,
+        });
+    }
+    Ok(())
+}
+fn write_configuration(
+    io: &mut impl Io,
+    register: u32,
+    value: u32,
+    mask: u32,
+) -> Result<(), Error> {
+    io.write(register, value);
+    verify_configuration(io, register, mask, value)
+}
+/// Program the complete descriptor in Linux order, with TOP last, before
+/// verifying any field. A partially programmed window is never an attachment.
+fn write_window_fields(io: &mut impl Io, fields: &[(u32, u32, u32)]) -> Result<(), Error> {
+    for &(register, value, _) in fields {
+        io.write(register, value);
+    }
+    for &(register, value, mask) in fields {
+        verify_configuration(io, register, mask, value)?;
+    }
+    Ok(())
+}
 fn reset_confirmed(regs: Regs, io: &mut impl Io) -> bool {
     let cntl = io.read(regs.cntl);
     let hub = io.read(regs.hub_reset);
@@ -254,7 +291,7 @@ fn verify_tmr_windows(
             use core::fmt::Write as _;
             let _ = writeln!(narf_console::Writer,
                 "amdgpu: PSP replacement CW{index} rejected, base={base:#x} top={top:#x} offset={high:#x}:{low:08x} MC TMR={tmr:#x?}");
-            return Err(Error::ConfigurationFailed);
+            return Err(Error::Invalid);
         }
         previous = window;
     }
@@ -406,7 +443,32 @@ impl<I: Io> Engine<I> {
         } else {
             State::Failed
         };
+        if let Err(error) = result {
+            self.diagnose_failure(error);
+        }
         result
+    }
+    /// Failure-only diagnostics: no console output or extra reads on success.
+    fn diagnose_failure(&mut self, error: Error) {
+        use core::fmt::Write;
+        let regs = self.regs;
+        let secure = self.secure;
+        let _ = self.access(|io| {
+            let _ = writeln!(narf_console::Writer, "amdgpu: DMCUB boot failed: {error:?}; PSP method={secure}");
+            for register in [regs.cntl, regs.cntl2.unwrap_or(regs.cntl), regs.hub_reset,
+                regs.sec_cntl, regs.status, regs.options, regs.inbox1_base,
+                regs.inbox1_size, regs.outbox1_base, regs.outbox1_size] {
+                let value = io.read(register);
+                let _ = writeln!(narf_console::Writer, "amdgpu: DMCUB reg {register:#x}={value:#010x}");
+            }
+            for index in 0..regs.cw_count {
+                let base = io.read(regs.cw_base + index);
+                let top = io.read(regs.cw_top + index);
+                let lo = io.read(regs.cw_offset + index * 2);
+                let hi = io.read(regs.cw_offset_high + index * 2);
+                let _ = writeln!(narf_console::Writer, "amdgpu: DMCUB CW{index} base={base:#010x} top={top:#010x} offset={hi:#010x}:{lo:#010x}");
+            }
+        });
     }
     async fn boot_inner(&mut self, options: BootOptions) -> Result<(), Error> {
         self.quiesce(false).await?;
@@ -546,14 +608,12 @@ fn configure(
     };
     let inst = translate(Window::Instructions)?;
     let stack = translate(Window::Stack)?;
-    if secure {
-        for reg in [regs.cw_top, regs.cw_top + 1] {
-            let value = io.read(reg);
-            if value == u32::MAX || value & WINDOW_ENABLE == 0 {
-                return Err(Error::ConfigurationFailed);
-            }
-        }
-    } else {
+    // Linux dmub_srv_hw_init skips backdoor_load after a PSP load.
+    // PSP owns CW0/1 and may hide their host readback. Loader::boot only
+    // reaches this path after this retained PSP session accepted the image;
+    // resume requires a previously running owner with that session intact.
+    // Do not infer PSP load failure from protected register visibility.
+    if !secure {
         update(io, regs.sec_cntl, 1 << 16, 1 << 16);
         for (window, address) in [(Window::Instructions, inst), (Window::Stack, stack)] {
             write_window(regs, io, window, address, layout.region(window).size, true)?;
@@ -603,14 +663,25 @@ fn configure(
         write_region6(io, place.address(Window::SharedState), shared.size)?;
     }
     let trace = place.address(Window::Trace);
-    io.write(regs.region5_offset, trace as u32);
-    io.write(regs.region5_offset_high, (trace >> 32) as u32);
-    io.write(
-        regs.region5_top,
-        WINDOW_ENABLE | (layout.region(Window::Trace).size - 1),
-    );
-    io.write(regs.outbox0_base, 0xa000_0010);
-    io.write(regs.outbox0_size, layout.region(Window::Trace).size - 16);
+    write_window_fields(
+        io,
+        &[
+            (regs.region5_offset, trace as u32, 0xffff_ff00),
+            (regs.region5_offset_high, (trace >> 32) as u32, 0xffff),
+            (
+                regs.region5_top,
+                WINDOW_ENABLE | (layout.region(Window::Trace).size - 1),
+                WINDOW_ENABLE | ADDRESS_MASK,
+            ),
+        ],
+    )?;
+    write_configuration(io, regs.outbox0_base, 0xa000_0010, u32::MAX)?;
+    write_configuration(
+        io,
+        regs.outbox0_size,
+        layout.region(Window::Trace).size - 16,
+        u32::MAX,
+    )?;
     // The inbox/outbox rings: the cached CW4 window base 0x64000000, or
     // the uncached REGION4 base 0x80000000.
     let mailbox_base = if cached_inbox {
@@ -622,17 +693,12 @@ fn configure(
         (regs.inbox1_base, mailbox_base),
         (regs.outbox1_base, mailbox_base + RING_SIZE),
     ] {
-        io.write(base, address);
-        io.write(base + 1, RING_SIZE);
-        if io.read(base) != address || io.read(base + 1) != RING_SIZE {
-            return Err(Error::ConfigurationFailed);
-        }
+        write_configuration(io, base, address, u32::MAX)?;
+        write_configuration(io, base + 1, RING_SIZE, u32::MAX)?;
     }
-    io.write(regs.options, options.bits());
-    if (!secure && io.read(regs.sec_cntl) & ((1 << 16) | 0x3f00) != 0x2000)
-        || io.read(regs.options) != options.bits()
-    {
-        return Err(Error::ConfigurationFailed);
+    write_configuration(io, regs.options, options.bits(), u32::MAX)?;
+    if !secure {
+        verify_configuration(io, regs.sec_cntl, (1 << 16) | 0x3f00, 0x2000)?;
     }
     update(io, hub_reset, HUB_RESET_BIT, 0);
     io.write(regs.psp_version, options.psp_version & 0x0011_00ff);
@@ -646,6 +712,9 @@ fn configure(
     fence(Ordering::SeqCst);
     if let Some(cntl2) = regs.cntl2 {
         update(io, cntl2, 1, 0);
+    } else {
+        // dmub_dcn20_reset_release (also DCN2.1): reset is in CNTL.
+        update(io, regs.cntl, SOFT_RESET, 0);
     }
     Ok(())
 }
@@ -657,23 +726,28 @@ fn write_window(
     size: u32,
     inclusive: bool,
 ) -> Result<(), Error> {
+    if address & 0xff != 0 || address >= 1 << 48 || size == 0 {
+        return Err(Error::Invalid);
+    }
     let index = window as u32;
     let base = 0x6000_0000 + (index << 24);
-    io.write(regs.cw_offset + index * 2, address as u32);
-    io.write(regs.cw_offset_high + index * 2, (address >> 32) as u32);
-    io.write(regs.cw_base + index, base);
-    io.write(
-        regs.cw_top + index,
-        WINDOW_ENABLE | ((base + size - u32::from(inclusive)) & ADDRESS_MASK),
-    );
-    if io.read(regs.cw_offset + index * 2) & 0xffff_ff00 != address as u32
-        || io.read(regs.cw_offset_high + index * 2) & 0xffff != (address >> 32) as u32
-        || io.read(regs.cw_base + index) & ADDRESS_MASK != base & ADDRESS_MASK
-        || io.read(regs.cw_top + index) & (WINDOW_ENABLE | ADDRESS_MASK)
-            != WINDOW_ENABLE | ((base + size - u32::from(inclusive)) & ADDRESS_MASK)
-    {
-        return Err(Error::ConfigurationFailed);
-    }
+    write_window_fields(
+        io,
+        &[
+            (regs.cw_offset + index * 2, address as u32, 0xffff_ff00),
+            (
+                regs.cw_offset_high + index * 2,
+                (address >> 32) as u32,
+                0xffff,
+            ),
+            (regs.cw_base + index, base, ADDRESS_MASK),
+            (
+                regs.cw_top + index,
+                WINDOW_ENABLE | ((base + size - u32::from(inclusive)) & ADDRESS_MASK),
+                WINDOW_ENABLE | ADDRESS_MASK,
+            ),
+        ],
+    )?;
     Ok(())
 }
 
@@ -684,17 +758,142 @@ fn write_window(
 /// a non-empty region; `size` is the aligned region size, so `size - 1`
 /// cannot underflow.
 fn write_region6(io: &mut impl Io, address: u64, size: u32) -> Result<(), Error> {
-    io.write(REGION6_OFFSET, address as u32);
-    io.write(REGION6_OFFSET_HIGH, (address >> 32) as u32);
-    io.write(REGION6_TOP, WINDOW_ENABLE | ((size - 1) & ADDRESS_MASK));
-    if io.read(REGION6_OFFSET) & 0xffff_ff00 != address as u32
-        || io.read(REGION6_OFFSET_HIGH) & 0xffff != (address >> 32) as u32
-        || io.read(REGION6_TOP) & (WINDOW_ENABLE | ADDRESS_MASK)
-            != WINDOW_ENABLE | ((size - 1) & ADDRESS_MASK)
-    {
-        return Err(Error::ConfigurationFailed);
+    if address & 0xff != 0 || address >= 1 << 48 || size == 0 {
+        return Err(Error::Invalid);
     }
+    write_window_fields(
+        io,
+        &[
+            (REGION6_OFFSET, address as u32, 0xffff_ff00),
+            (REGION6_OFFSET_HIGH, (address >> 32) as u32, 0xffff),
+            (
+                REGION6_TOP,
+                WINDOW_ENABLE | ((size - 1) & ADDRESS_MASK),
+                WINDOW_ENABLE | ADDRESS_MASK,
+            ),
+        ],
+    )?;
     Ok(())
+}
+
+/// Capability-bound proof that inherited Phoenix DMCUB windows are no longer
+/// reachable. Dropping an unfinished handoff keeps mailbox ownership blocked.
+#[derive(Debug)]
+pub(crate) struct RetiredDmub {
+    map: MmioRegion,
+    base: u64,
+    authority: Cap<BusDeviceCap, Write>,
+    ownership: Option<LoaderOwnership>,
+}
+static INHERITED_RETIRED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn inherited_retired() -> bool {
+    INHERITED_RETIRED.load(Ordering::Acquire)
+}
+impl RetiredDmub {
+    fn access<T>(&self, f: impl FnOnce(&mut Mmio) -> T) -> Result<T, Error> {
+        let mut io = Mmio {
+            regs: self.map,
+            base: self.base,
+            vram: self.map,
+        };
+        self.authority
+            .invoke(IoOp(|| f(&mut io)))
+            .map_err(|_| Error::Revoked)
+    }
+    fn verify(&self, gpu: &AmdGpu) -> Result<(), Error> {
+        if self.map.virt != gpu.regs.virt
+            || self.map.phys != gpu.regs.phys
+            || self.map.len != gpu.regs.len
+        {
+            return Err(Error::Invalid);
+        }
+        if !self.access(|io| reset_confirmed(Regs::DCN314, io))? {
+            return Err(Error::StopTimeout);
+        }
+        Ok(())
+    }
+    pub(crate) fn clear_stale_windows(&self, gpu: &AmdGpu) -> Result<(), Error> {
+        self.verify(gpu)?;
+        self.access(clear_retired_phoenix_windows)?
+    }
+}
+fn clear_retired_phoenix_windows(io: &mut impl Io) -> Result<(), Error> {
+    if !reset_confirmed(Regs::DCN314, io) {
+        return Err(Error::StopTimeout);
+    }
+    for reg in (0x19e..=0x1a4).chain(0x1af..=0x1b4) {
+        write_configuration(io, reg, 0, u32::MAX)?;
+    }
+    clear_mailboxes(Regs::DCN314, io, true);
+    Ok(())
+}
+impl Drop for RetiredDmub {
+    fn drop(&mut self) {
+        if let Some(owner) = self.ownership.take() {
+            core::mem::forget(owner);
+        }
+    }
+}
+/// # Safety
+/// Exclusive ownership of this Phoenix GPU, its power state and permanent BAR.
+/// All replacement firmware must have passed preflight before this call.
+pub(crate) async unsafe fn retire_inherited_phoenix(
+    gpu: &AmdGpu,
+    authority: Cap<BusDeviceCap, Write>,
+) -> Result<RetiredDmub, Error> {
+    let block = amdgpu_dmub::dmub_ip(gpu).map_err(|_| Error::Unsupported)?;
+    if (block.major, block.minor, block.revision) != (3, 1, 4) {
+        return Err(Error::Unsupported);
+    }
+    let base = crate::amdgpu_psp_ring::bank(
+        gpu,
+        crate::amdgpu_discovery::HW_ID_DCN,
+        &[(3, 1, 4)],
+        2,
+        Regs::DCN314.bound,
+    )
+    .map_err(|_| Error::Invalid)?;
+    let retired = RetiredDmub {
+        map: gpu.regs,
+        base,
+        authority,
+        ownership: Some(claim_loader().ok_or(Error::Busy)?),
+    };
+    // From the first mutation onward firmware attach is no longer valid,
+    // including timeout, capability revocation and future cancellation.
+    INHERITED_RETIRED.store(true, Ordering::Release);
+    let regs = Regs::DCN314;
+    let enabled = retired.access(|io| io.read(regs.cntl))?;
+    if enabled == u32::MAX {
+        return Err(Error::Unsupported);
+    }
+    if enabled & ENABLE != 0 {
+        retired.access(|io| io.write(regs.gpint, STOP))?;
+        let deadline = narf_time::Deadline::after_ms(100);
+        loop {
+            if retired.access(|io| {
+                io.read(regs.gpint) == 2 << 16
+                    && io.read(regs.stop_reply) == 0xdeaddead
+                    && io.read(regs.cntl) & (1 << 20) != 0
+            })? || deadline.expired()
+            {
+                break;
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+    let deadline = narf_time::Deadline::after_ms(100);
+    loop {
+        if retired.access(|io| force_reset(regs, io))? {
+            retired.verify(gpu)?;
+            return Ok(retired);
+        }
+        if deadline.expired() {
+            return Err(Error::StopTimeout);
+        }
+        narf_scheduler::yield_now().await;
+    }
 }
 
 /// Owns DMCUB, its reservation, and mailbox until a verified stop. System
@@ -715,8 +914,10 @@ pub struct Loader {
     dpias: u8,
     /// Raphael's graphics set, loaded through the PSP in place of DMCUB alone.
     graphics: Option<crate::amdgpu_gfx_navi22::Firmware>,
+    graphics_phoenix: Option<crate::amdgpu_phoenix_firmware::Firmware>,
     /// The graphics set was accepted and the RLC autoload completed.
     graphics_booted: bool,
+    phoenix_boot: Option<alloc::boxed::Box<crate::amdgpu_phoenix_boot::EarlyBoot>>,
 }
 impl Loader {
     /// Provision firmware storage using VBIOS reservations, current DMUB
@@ -762,16 +963,32 @@ impl Loader {
         pool: &Pool,
         prepared: &Prepared<'_>,
     ) -> Result<Self, Error> {
+        // SAFETY: ownership and permanent mappings are forwarded.
+        unsafe { Self::new_owned(gpu, authority, pool, prepared, None) }
+    }
+    unsafe fn new_owned(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        prepared: &Prepared<'_>,
+        mut retired: Option<&mut RetiredDmub>,
+    ) -> Result<Self, Error> {
+        // Keep the retirement guard alive on all constructor errors.
+        let normal_owner = if retired.is_none() {
+            Some(claim_loader().ok_or(Error::Busy)?)
+        } else {
+            None
+        };
         let ip = amdgpu_dmub::dmub_ip(gpu).map_err(|_| Error::Unsupported)?;
         if ip.num_bases < 3 {
             return Err(Error::Unsupported);
         }
         let regs = amdgpu_dmub::Regs::for_version((ip.major, ip.minor, ip.revision))
             .ok_or(Error::Unsupported)?;
-        // DCN 3.5.0 only: `MMHUBBUB_SOFT_RESET` moved 0x342 → 0x341
-        // (`dcn_3_5_0_offset.h` vs `dcn_3_1_4_offset.h`).
+        // Resolve reset from the same table as force_reset: DCN2.1 is
+        // 0x343, DCN3.1.4/3.2 is 0x342, and DCN3.5 is 0x341.
         let dcn35 = (ip.major, ip.minor, ip.revision) == (3, 5, 0);
-        let hub_reset = if dcn35 { HUB_RESET_DCN35 } else { HUB_RESET };
+        let hub_reset = regs.hub_reset;
         let base = ip.base_addrs[2] as u64 * 4;
         if base
             .checked_add(regs.bound as u64 * 4)
@@ -779,25 +996,31 @@ impl Loader {
         {
             return Err(Error::Invalid);
         }
-        let ownership = claim_loader().ok_or(Error::Busy)?;
         let mut io = Mmio {
             regs: gpu.regs,
             base,
             vram: pool.mapping(),
         };
-        let (fb_base, fb_end, fb_offset, supported) = authority
+        let (base_field, offset_field, supported) = authority
             .invoke(IoOp(|| {
                 (
-                    ((io.read(regs.fb_base) & 0xff_ffff) as u64) << 24,
-                    (((io.read(regs.fb_top) & 0xff_ffff) as u64) + 1) << 24,
-                    ((io.read(regs.fb_offset) & 0xff_ffff) as u64) << 24,
+                    io.read(regs.fb_base),
+                    io.read(regs.fb_offset),
                     io.read(regs.supported),
                 )
             }))
             .map_err(|_| Error::Revoked)?;
-        if supported == u32::MAX || supported & ENABLE == 0 {
+        if [base_field, offset_field, supported].contains(&u32::MAX) || supported & ENABLE == 0 {
             return Err(Error::Unsupported);
         }
+        // MEMSIZE is the size authority, as in amdgpu_gmc_vram_location.
+        // DCN supplies only the MC base/physical offset, never FB_TOP.
+        let fb_base = u64::from(base_field & 0xff_ffff) << 24;
+        let fb_offset = u64::from(offset_field & 0xff_ffff) << 24;
+        let fb_end = fb_base
+            .checked_add(gpu.vram.size)
+            .filter(|end| *end <= 1 << 48)
+            .ok_or(Error::Invalid)?;
         let offset = pool.address().checked_sub(fb_base).ok_or(Error::Invalid)?;
         let map = pool.mapping();
         if fb_base >= fb_end
@@ -857,11 +1080,16 @@ impl Loader {
             },
             fb: gpu.fb_bar,
             transport: None,
-            ownership: Some(ownership),
+            ownership: retired
+                .as_mut()
+                .and_then(|r| r.ownership.take())
+                .or(normal_owner),
             psp: None,
             dpias: amdgpu_dmub::dpia_count(ip),
             graphics: None,
+            graphics_phoenix: None,
             graphics_booted: false,
+            phoenix_boot: None,
             signed_instructions: Vec::new(),
             toc: Vec::new(),
             asd: Vec::new(),
@@ -881,11 +1109,36 @@ impl Loader {
         firmware: &amdgpu_dmub::Firmware,
         toc: &[u8],
     ) -> Result<Self, Error> {
+        // SAFETY: inherited ownership contract.
+        unsafe { Self::new_psp_owned(gpu, authority, pool, firmware, toc, None) }
+    }
+    /// # Safety
+    /// Same as new_psp; retirement must belong to this exact device.
+    pub(crate) unsafe fn new_psp_retired(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        firmware: &amdgpu_dmub::Firmware,
+        toc: &[u8],
+        mut retired: RetiredDmub,
+    ) -> Result<Self, Error> {
+        retired.verify(gpu)?;
+        // SAFETY: verified retirement transfers the existing exclusive claim.
+        unsafe { Self::new_psp_owned(gpu, authority, pool, firmware, toc, Some(&mut retired)) }
+    }
+    unsafe fn new_psp_owned(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        firmware: &amdgpu_dmub::Firmware,
+        toc: &[u8],
+        retired: Option<&mut RetiredDmub>,
+    ) -> Result<Self, Error> {
         let prepared = firmware.prepare_from_gpu(gpu).map_err(Error::Firmware)?;
         crate::amdgpu_psp_ring::toc_payload(toc).map_err(Error::Psp)?;
         // SAFETY: caller owns both engines and the shared pool; construction
         // performs no resets/uploads. Loader's claim excludes other owners.
-        let mut loader = unsafe { Self::new(gpu, authority, pool, &prepared) }?;
+        let mut loader = unsafe { Self::new_owned(gpu, authority, pool, &prepared, retired) }?;
         let image = firmware.image().map_err(Error::Firmware)?;
         loader
             .signed_instructions
@@ -963,7 +1216,11 @@ impl Loader {
         graphics: crate::amdgpu_gfx_navi22::Firmware,
     ) -> Result<(), Error> {
         use crate::amdgpu_gfx_firmware::Source;
-        if self.psp.is_none() || self.engine.state != State::Prepared || self.graphics.is_some() {
+        if self.psp.is_none()
+            || self.engine.state != State::Prepared
+            || self.graphics.is_some()
+            || self.graphics_phoenix.is_some()
+        {
             return Err(Error::Busy);
         }
         if graphics.profile() != &crate::amdgpu_rdna2::RAPHAEL {
@@ -981,6 +1238,65 @@ impl Loader {
         }
         self.graphics = Some(graphics);
         Ok(())
+    }
+    /// Prepare Phoenix's graphics replacement in this exact PSP session.
+    /// Its DMCUB instructions must match the display loader's signed copy.
+    pub fn set_graphics_phoenix(
+        &mut self,
+        graphics: crate::amdgpu_phoenix_firmware::Firmware,
+    ) -> Result<(), Error> {
+        if self.engine.state != State::Prepared
+            || self.graphics.is_some()
+            || self.graphics_phoenix.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        if !self
+            .psp
+            .as_ref()
+            .is_some_and(crate::amdgpu_psp_ring::Psp::is_phoenix)
+        {
+            return Err(Error::Unsupported);
+        }
+        graphics.validate().map_err(|_| Error::Invalid)?;
+        let image = graphics
+            .image(crate::amdgpu_phoenix_firmware::Source::Dmcub)
+            .map_err(|_| Error::Invalid)?;
+        let payload = image.payloads().next().ok_or(Error::Invalid)?;
+        if payload.bytes() != self.signed_instructions.as_slice() {
+            return Err(Error::Invalid);
+        }
+        self.graphics_phoenix = Some(graphics);
+        Ok(())
+    }
+    /// # Safety
+    /// Whole-device ownership, permanent GPU mappings and the same pool as
+    /// this loader. These owners stay retained through every firmware failure.
+    pub(crate) unsafe fn prepare_phoenix_hardware(
+        &mut self,
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+    ) -> Result<(), Error> {
+        if self.engine.state != State::Prepared
+            || self.phoenix_boot.is_some()
+            || self.graphics_phoenix.is_none()
+        {
+            return Err(Error::Busy);
+        }
+        // SAFETY: forwarded exact-device, exclusive ownership contract.
+        let boot = unsafe { crate::amdgpu_phoenix_boot::EarlyBoot::new(gpu, authority, pool) }
+            .map_err(Error::PhoenixBoot)?;
+        self.phoenix_boot = Some(alloc::boxed::Box::new(boot));
+        Ok(())
+    }
+    pub(crate) fn take_phoenix_hardware(
+        &mut self,
+    ) -> Option<crate::amdgpu_phoenix_boot::EarlyHardware> {
+        if !self.graphics_booted {
+            return None;
+        }
+        self.phoenix_boot.as_mut()?.take()
     }
     /// `AMDGPU_INFO_FW_VERSION`'s view of the graphics set this loader holds:
     /// its CP, RLC, SDMA, VCN and DMCUB headers, and the TOC its PSP session
@@ -1004,6 +1320,20 @@ impl Loader {
         })
         .ok()
     }
+    pub(crate) fn phoenix_versions(&self) -> Option<(crate::amdgpu_info_navi22::Firmware, u32)> {
+        if !self.graphics_booted {
+            return None;
+        }
+        let (mut fw, imu) = self.graphics_phoenix.as_ref()?.versions().ok()?;
+        // PSP TOC uses the common version (+16) and feature (+32).
+        if self.toc.len() >= 36 {
+            fw.toc = crate::amdgpu_info_navi22::Version {
+                ver: u32::from_le_bytes(self.toc[16..20].try_into().ok()?),
+                feature: u32::from_le_bytes(self.toc[32..36].try_into().ok()?),
+            };
+        }
+        Some((fw, imu))
+    }
     /// The PSP session that loaded VCN, for its later power transitions (DPG
     /// register lists after an idle gate). Only after a graphics boot.
     pub(crate) fn media_psp(&mut self) -> Option<&mut crate::amdgpu_psp_ring::Psp> {
@@ -1016,15 +1346,13 @@ impl Loader {
     pub fn graphics_booted(&self) -> bool {
         self.graphics_booted
     }
-    /// The MES program-counter entry points (`uc_start_addr`, sched + KIQ)
-    /// for a loaded Phoenix graphics set, for the Phoenix cold boot's
-    /// `mes_start`. `None` until the firmware lane lands
-    /// `Firmware::open_phoenix` + the Phoenix `set_graphics` arm: no Phoenix
-    /// set can be loaded today, so there are no entry points to report.
-    /// That lane parses them from the MES image header (see
-    /// `amdgpu_phoenix_boot::parse_mes_start_addrs`) once the set exists.
+    /// Instruction PCs from the sched and KIQ images this PSP loaded.
+    /// A prepared/failed set cannot authorize MES startup.
     pub(crate) fn mes_start_addrs(&self) -> Option<[u64; 2]> {
-        None
+        if !self.graphics_booted {
+            return None;
+        }
+        self.graphics_phoenix.as_ref()?.mes_start_addrs().ok()
     }
     /// After a graphics boot, what VCN's start needs from the PSP session
     /// that loaded it: the session itself (for the DPG register lists it
@@ -1053,19 +1381,52 @@ impl Loader {
             self.engine.state = State::Starting;
             self.engine.quiesce(false).await?;
             let psp = self.psp.as_mut().unwrap();
-            psp.start().await.map_err(Error::Psp)?;
+            if self.graphics_phoenix.is_some() {
+                let early = self.phoenix_boot.as_mut().ok_or(Error::Invalid)?;
+                early
+                    .before_psp(psp.fb_location())
+                    .await
+                    .inspect_err(|error| {
+                        crate::amdgpu_phoenix_boot::boot_phase("common/mmhub/ih", Err(*error))
+                    })
+                    .map_err(Error::PhoenixBoot)?;
+            }
+            psp.start()
+                .await
+                .inspect_err(|error| psp_phase("ring-start", *error))
+                .map_err(Error::Psp)?;
             if self.asd.is_empty() {
-                psp.setup_tmr(&self.toc).await.map_err(Error::Psp)?;
-                match self.graphics.as_ref() {
-                    Some(graphics) => {
-                        psp.load_gfx_rdna2(graphics).await.map_err(Error::Psp)?;
-                        psp.wait_gfx_boot_rdna2().await.map_err(Error::Psp)?;
-                        self.graphics_booted = true;
-                    }
-                    None => psp
-                        .load_dmub(&self.signed_instructions)
+                psp.setup_tmr(&self.toc)
+                    .await
+                    .inspect_err(|error| psp_phase("toc/tmr", *error))
+                    .map_err(Error::Psp)?;
+                if let Some(graphics) = self.graphics_phoenix.as_ref() {
+                    psp.load_gfx_phoenix(graphics)
                         .await
-                        .map_err(Error::Psp)?,
+                        .inspect_err(|error| psp_phase("firmware-load", *error))
+                        .map_err(Error::Psp)?;
+                    // Linux phase 2: SMU hw_init, then display hw_init.
+                    self.phoenix_boot
+                        .as_mut()
+                        .ok_or(Error::Invalid)?
+                        .after_psp()
+                        .await
+                        .inspect_err(|error| {
+                            crate::amdgpu_phoenix_boot::boot_phase("smu", Err(*error))
+                        })
+                        .map_err(Error::PhoenixBoot)?;
+                } else {
+                    match self.graphics.as_ref() {
+                        Some(graphics) => {
+                            psp.load_gfx_rdna2(graphics).await.map_err(Error::Psp)?;
+                            psp.wait_gfx_boot_rdna2().await.map_err(Error::Psp)?;
+                            self.graphics_booted = true;
+                        }
+                        None => psp
+                            .load_dmub(&self.signed_instructions)
+                            .await
+                            .map_err(Error::Psp)?,
+                    }
                 }
             } else {
                 // PSP 12.0 order (`psp_hw_start`): TOC-less TMR, then the
@@ -1080,7 +1441,20 @@ impl Loader {
             self.engine.state = State::Stopped;
         }
         self.engine.boot(options).await?;
-        self.attach_transport()
+        self.attach_transport()?;
+        if self.graphics_phoenix.is_some() {
+            // amdgpu_device_ip_hw_init_phase2: SMU -> display -> GFX.
+            // gfx_v11_0_hw_init waits for RLC here, before GFXHUB enable.
+            self.psp
+                .as_mut()
+                .ok_or(Error::Invalid)?
+                .wait_gfx_boot_phoenix()
+                .await
+                .inspect_err(|error| psp_phase("rlc-autoload", *error))
+                .map_err(Error::Psp)?;
+            self.graphics_booted = true;
+        }
+        Ok(())
     }
     /// `dm_dmub_hw_resume` for an s0ix resume. The PSP kept the TMR, so DMCUB
     /// alone is checked. Still initialized, it is given its auto-load wait.
@@ -1104,13 +1478,27 @@ impl Loader {
         let io = &self.engine.io;
         let regs = self.engine.regs;
         let cached_inbox = self.engine.cached_inbox;
+        let mailbox = amdgpu_dmub::OwnedMailbox {
+            fb_base: self.engine.fb_base,
+            range: self.engine.placement.inbox()
+                ..self.engine.placement.inbox()
+                    + u64::from(self.engine.layout.region(Window::Mailbox).size),
+        };
         let transport = self
             .engine
             .authority
             .invoke(IoOp(|| {
                 // SAFETY: this loader owns the verified running DMCUB and all mappings.
                 unsafe {
-                    Dmub::attach_regions(io.regs, self.fb, io.base, self.dpias, regs, cached_inbox)
+                    Dmub::attach_owned_regions(
+                        io.regs,
+                        self.fb,
+                        io.base,
+                        self.dpias,
+                        regs,
+                        cached_inbox,
+                        mailbox,
+                    )
                 }
             }))
             .map_err(|_| Error::Revoked)
@@ -1122,6 +1510,7 @@ impl Loader {
             }
             Err(error) => {
                 self.engine.state = State::Failed;
+                self.engine.diagnose_failure(error);
                 Err(error)
             }
         }
@@ -1131,7 +1520,14 @@ impl Loader {
         // graphics boot the RLC and CP do, and nothing here resets them, so
         // the loader stays up (and a suspend is refused) rather than pull the
         // TMR from under them.
-        if self.graphics_booted {
+        if self.graphics_booted
+            || self.graphics_phoenix.is_some()
+                && self.psp.as_ref().is_some_and(|psp| {
+                    psp.gfx_load_state() != crate::amdgpu_psp_ring::GfxLoadState::Absent
+                })
+        {
+            // A partial/cancelled upload may already have started RLC, even
+            // if its completion proof never arrived. Keep that TMR owned.
             return Err(Error::Busy);
         }
         self.transport = None;
@@ -1143,7 +1539,7 @@ impl Loader {
         Ok(())
     }
     /// `psp_suspend` ahead of a mode 2 reset: DMUB stopped, then the TMR
-    /// released and the PSP ring stopped while the RLC and CP still run from
+    /// quarantined and the PSP ring stopped while the RLC and CP may still run from
     /// the TMR, as Linux's suspend before the reset does. A later `boot`
     /// loads the graphics set again.
     ///
@@ -1152,12 +1548,16 @@ impl Loader {
     /// anything else runs, and boots this loader again before the display or
     /// graphics are used.
     pub(crate) async unsafe fn stop_for_reset(&mut self) -> Result<(), Error> {
+        if let Some(early) = self.phoenix_boot.as_mut() {
+            // SAFETY: this method requires the caller's all-engine reset next.
+            unsafe { early.allow_reset() }.map_err(Error::PhoenixBoot)?;
+        }
         self.graphics_booted = false;
         self.transport = None;
         self.engine.stop().await?;
         if let Some(psp) = self.psp.as_mut() {
             // SAFETY: DMCUB is reset above; the caller resets the rest.
-            unsafe { psp.stop().await }.map_err(Error::Psp)?;
+            unsafe { psp.stop_for_reset().await }.map_err(Error::Psp)?;
         }
         Ok(())
     }
@@ -1232,3 +1632,8 @@ impl Drop for Loader {
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_dmub_boot_tests.rs"]
 mod tests;
+
+fn psp_phase(phase: &str, error: crate::amdgpu_psp_ring::Error) {
+    use core::fmt::Write as _;
+    let _ = writeln!(narf_console::Writer, "amdgpu: PSP phase {phase}: {error:?}");
+}

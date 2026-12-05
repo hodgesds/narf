@@ -3,12 +3,12 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Phoenix (GC 11.0.1) cold boot: the sixteen-stage graphics bring-up in
-//! Linux order, mirroring [`crate::amdgpu_raphael_boot`] but with the Phoenix
+//! coordinator order, following [`crate::amdgpu_raphael_boot`] but with the Phoenix
 //! owners and MES-KIQ (`gfx_v11_0.c::gfx_v11_0_hw_init` +
 //! `mes_v11_0.c::mes_v11_0_hw_init`).
 //!
-//! Stages: Smu → MemoryHubs → Gart → Interrupts → GoldenSettings → SdmaTest
-//! → InterruptTest → Doorbells → GfxSetup → Kiq → ComputeQueues → GfxRing →
+//! Stages: Smu → MemoryHubs → Gart → Doorbells → Interrupts → GoldenSettings
+//! → SdmaTest → InterruptTest → GfxSetup → Kiq → ComputeQueues → GfxRing →
 //! SdmaQueues → IbTests → FenceInterrupts → ReadTopology. Media (VCN 4.0.2)
 //! is NOT one of the sixteen: there is no VCN 4.0 owner yet, so the media
 //! stage is a flagged remainder and `media` is always `None`.
@@ -19,7 +19,7 @@
 //!     82 / 90 on MP1 window 1; NOT Raphael's 13.0.5 SMN path, NOT Navi31's
 //!     13.0.0 message space).
 //!   * GMC — [`crate::amdgpu_gmc_navi31`]'s `Gfx11Die::Phoenix` arm (GC
-//!     11.0.1 bank 0, MMHUB 3.0.1 bank 1, OSSSYS 6.0.0; the same HubRegs as
+//!     11.0.1 bank 0, MMHUB 3.0.1 bank 1, OSSSYS 6.0.0/6.0.1; the same HubRegs as
 //!     Navi31).
 //!   * IH6 — [`crate::amdgpu_ih_phoenix`] (drain-based; no subscribe API).
 //!   * SDMA 6.0.1 queue 0 — [`crate::amdgpu_sdma::build_sdma6_ring_init`]
@@ -41,14 +41,16 @@
 //! Register access in this module follows the owners: Cap-invoked direct
 //! byte-offset MMIO (`Mmio(gpu.regs)` + `access`), never
 //! [`crate::amdgpu::AmdGpu::apply_gfx11_sequence`] (indexed MM_INDEX port,
-//! returns `()` and silently no-ops unless the generation is Gfx11). The one
-//! exception is [`crate::amdgpu::AmdGpu::read_mes_fw_versions`], which
-//! brackets its own GRBM selection and restores it.
+//! returns `()` and silently no-ops unless the generation is Gfx11).
+//! MES version reads also use the bounded direct GC bank, bracketing each
+//! pipe's GRBM selection and restoring it even on a failed read.
 //!
-//! Fixture-validated end to end; silicon untested. The platform wiring
-//! (`graphics_boot_phoenix` in `amdgpu_platform`) is unreachable until a
-//! Phoenix firmware-set opener (`Firmware::open_phoenix` +
-//! `Loader::set_graphics` Phoenix arm) lands — there is none in tree.
+//! Individual fixtures cover encoders and owners; the complete physical
+//! state machine is not validated. The source audit records unresolved
+//! prerequisites in the desktop-rw GPU audit report. The platform wiring
+//! (`graphics_boot_phoenix` in `amdgpu_platform`) follows the validated
+//! Phoenix firmware upload and RLC autoload proof. Client submission and
+//! DRM publication remain separate gates.
 
 use crate::amdgpu::AmdGpu;
 use crate::amdgpu_cp_navi22::{self as cp22, Doorbells};
@@ -58,24 +60,29 @@ use crate::amdgpu_gfx::{
 use crate::amdgpu_gfx11_topology::{self as topo11, Topology};
 use crate::amdgpu_gmc_navi31::{self as gmc31, Gmc};
 use crate::amdgpu_ih_phoenix::{self as ih, Rings};
+use crate::amdgpu_kernel_memory::{Allocator, Memory};
 use crate::amdgpu_mes::{self as mes, MesQueue};
 use crate::amdgpu_mes_hw::{self as meshw, PHOENIX_TOPOLOGY};
 use crate::amdgpu_navi22_gating as gating;
 use crate::amdgpu_raphael_gfxoff::{self as gfxoff, PowerGating};
 use crate::amdgpu_rdna2::options::BootOptions;
 use crate::amdgpu_smu_phoenix::{self as smu, Smu};
-use crate::amdgpu_vram::Pool;
+use crate::amdgpu_vram::{Pool, Reservation};
 use crate::{amdgpu_discovery as ip, amdgpu_psp_ring::bank};
 use alloc::boxed::Box;
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
 
+/// SOC21 GC CP bad-opcode, privileged-register and privileged-instruction
+/// faults (irqsrcs_gfx_11_0_0.h). EOP 181 is only a wake hint, never a fault.
+fn cp_fault(v: &ih::Vector) -> bool {
+    v.client == 0x0a && matches!(v.source, 183..=185)
+}
 /// SDMA engine 0's doorbell assignment index
 /// (`AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0`, via `soc21_init_doorbell_index`);
 /// the dword-space index is twice it (`sdma_v6_0.c`: `ring->doorbell_index =
-/// sdma_engine[i] << 1`). The header itself is not in this ref checkout, so
-/// the numeric value rests on the APU audit's earlier read of it.
+/// sdma_engine[i] << 1`); amdgpu_doorbell.h defines it as0x100 and
+/// soc21_init_doorbell_index selects the same assignment.
 const SDMA0_DOORBELL_INDEX: u16 = 0x100;
 /// MES doorbell dword indices (`AMDGPU_NAVI10_DOORBELL_MES_RING0/1` 0x00B /
 /// 0x00C, `amdgpu_doorbell.h`, shifted to dword space).
@@ -97,12 +104,6 @@ const CP_INT_GENERIC0: u32 = 1 << 31;
 /// (`sdma_v6_0.c:1588`).
 const SDMA0_CNTL_REL: u32 = 0x1c * 4;
 const SDMA_TRAP_ENABLE: u32 = 1;
-/// `regRCC_DOORBELL_APER_EN` (NBIF BASE_IDX 2, `nbio_7_0_offset.h:4248`).
-const NBIO_DOORBELL_APER_EN_REL: u32 = 0x00c0 * 4;
-/// NBIO self-ring registers are NOT written: Linux's
-/// `nbio_v7_0_enable_doorbell_selfring_aperture` is an empty no-op, Phoenix
-/// NBIO is 7.4.x (`amdgpu_discovery.c:3818`), and `nbio_v7_4.c` is not in the
-/// ref checkout — the self-ring is a flagged remainder.
 /// `regRLC_SAFE_MODE` (GC BASE_IDX 1, `gc_11_0_0_offset.h`) and
 /// `regRLC_PG_DELAY_3` (GC BASE_IDX 1): no NARF const exists for either yet;
 /// the values are from the Linux headers via the APU audit grounding.
@@ -112,9 +113,8 @@ const RLC_PG_DELAY_3: u32 = 0x4c78;
 const RLC_PG_DELAY_3_DEFAULT_11_0_1: u32 = 0x1388;
 const IB_DEADLINE_MS: u64 = 100;
 const INTERRUPT_TEST_DEADLINE_MS: u64 = 100;
-/// `MES_SCH_API_SET_HW_RSRC_1` opcode 19, gated on sched version ≥ 0x52
-/// (`mes_v11_0.c:2145`). NARF has the opcode but no builder, so the stage
-/// records `hw_rsrc_1_skipped` instead of failing the boot.
+/// `mes_v11_0_hw_init` requires the secondary resource command starting
+/// with scheduler revision 0x52 (the running firmware's low twelve bits).
 const SET_HW_RSRC_1_MIN_VERSION: u32 = 0x52;
 
 /// One golden-register entry: (GC window, dword register, mask, value),
@@ -199,17 +199,20 @@ struct Banks {
     gc1: u32,
     sdma0: u32,
     nbio: u32,
+    nbio_pcie: u32,
+    rsmu: u32,
+    sdma_range: u32,
+    nbio_common: u32,
 }
 
 /// Parse one MES firmware image's header for its program-counter entry
 /// points (`mes_firmware_header_v1_0`, `amdgpu_ucode.h`: common header is 32
 /// bytes; `mes_uc_start_addr_lo` at offset 56, `_hi` at 60). Returns
-/// (uc_start_addr, data_start_addr). The caller (a future firmware-load
-/// lane) supplies both GPU addresses — the sched and KIQ pipes run the same
-/// image at the two entry points the loader programs — so this helper parses
-/// one image; `new()` takes `mes_start: [u64; 2]` (sched, KIQ) as a
-/// parameter. The ref checkout lacks `amdgpu_mes.c`, so how Linux fills
-/// `uc_start_addr[pipe]` from the header could not be verified there.
+/// (uc_start_addr, data_start_addr) for ONE pipe. Linux's
+/// `amdgpu_mes_init_microcode` reads a separate image for each pipe. The
+/// firmware loader validates those containers and supplies their two
+/// instruction PCs to `new()` as `[sched, KIQ]`; the data PC is not a KIQ PC.
+/// This helper reads only the header fields, not container validity.
 pub fn parse_mes_start_addrs(image: &[u8]) -> Option<(u64, u64)> {
     let lo = |off: usize| -> Option<u32> {
         image
@@ -230,16 +233,18 @@ pub fn parse_mes_start_addrs(image: &[u8]) -> Option<(u64, u64)> {
 struct SdmaRing {
     ring: crate::amdgpu_ring::Ring,
     /// One 4 KiB writeback page: rptr +0, wptr poll +8, fence +16 (u32 each).
-    wb: DmaBuffer,
+    wb: Memory,
     fence_seq: u32,
 }
 impl SdmaRing {
-    fn new() -> Result<Self, crate::amdgpu_ring::RingError> {
-        let ring = crate::amdgpu_ring::Ring::new(
+    fn new(allocator: &Allocator) -> Result<Self, crate::amdgpu_ring::RingError> {
+        let ring = crate::amdgpu_ring::Ring::new_with_allocator(
             SDMA0_DOORBELL_INDEX,
             crate::amdgpu_ring::DoorbellKind::Sdma,
+            allocator,
         )?;
-        let wb = alloc_coherent(4096, DomainId::DRIVER_0)
+        let wb = allocator
+            .allocate(4096)
             .map_err(|_| crate::amdgpu_ring::RingError::NoMemory)?;
         // SAFETY: identity-mapped, exclusive owner, bounded by the page.
         unsafe {
@@ -254,13 +259,13 @@ impl SdmaRing {
         })
     }
     fn rptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw()
+        self.wb.gpu_address()
     }
     fn wptr_poll_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + 8
+        self.wb.gpu_address() + 8
     }
     fn fence_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + 16
+        self.wb.gpu_address() + 16
     }
     fn fence_observed(&self) -> u32 {
         // SAFETY: identity-mapped DMA backing, exclusive owner.
@@ -268,7 +273,7 @@ impl SdmaRing {
     }
     fn rptr_observed(&self) -> u64 {
         // SAFETY: identity-mapped DMA backing, exclusive owner.
-        u64::from(unsafe { core::ptr::read_volatile(self.wb.cpu_ptr_at::<u32>(0)) })
+        u64::from(unsafe { core::ptr::read_volatile(self.wb.cpu_ptr_at::<u32>(0)) }) >> 2
     }
 }
 
@@ -363,16 +368,56 @@ impl PowerGating for GcPower<'_> {
 /// call — the owners' pattern.
 #[derive(Debug)]
 struct Mmio(MmioRegion);
+trait RegisterIo {
+    fn read(&mut self, at: u64) -> Result<u32, Error>;
+    fn write(&mut self, at: u64, value: u32) -> Result<(), Error>;
+}
 impl Mmio {
-    fn read(&mut self, at: u64) -> u32 {
-        // SAFETY: bounded exact discovery banks, exclusive owner, live invocation.
-        unsafe { self.0.read32(at) }
-    }
-    fn write(&mut self, at: u64, value: u32) {
-        // SAFETY: same permanent register mapping, ownership and authority.
-        unsafe { self.0.write32(at, value) };
+    fn contains(&self, at: u64) -> bool {
+        at % 4 == 0 && at.checked_add(4).is_some_and(|end| end <= self.0.len)
     }
 }
+impl RegisterIo for Mmio {
+    fn read(&mut self, at: u64) -> Result<u32, Error> {
+        if !self.contains(at) {
+            return Err(Error::Invalid);
+        }
+        // SAFETY: aligned complete dword checked against the permanent BAR;
+        // the caller owns this GPU under a current capability invocation.
+        match unsafe { self.0.read32(at) } {
+            u32::MAX => Err(Error::DeviceGone),
+            value => Ok(value),
+        }
+    }
+    fn write(&mut self, at: u64, value: u32) -> Result<(), Error> {
+        if !self.contains(at) {
+            return Err(Error::Invalid);
+        }
+        // SAFETY: same bounds, ownership and authority as read above.
+        unsafe { self.0.write32(at, value) };
+        Ok(())
+    }
+}
+struct NbioIo(MmioRegion);
+impl crate::amdgpu_nbio77_boot::Io for NbioIo {
+    fn len(&self) -> u64 {
+        self.0.len
+    }
+    fn read(&mut self, bytes: u32) -> Result<u32, ()> {
+        if !Mmio(self.0).contains(u64::from(bytes)) {
+            return Err(());
+        }
+        // SAFETY: complete aligned BAR DWORD checked above, exclusive GPU
+        // ownership and current capability bracket the whole transaction.
+        Ok(unsafe { self.0.read32(u64::from(bytes)) })
+    }
+    fn write(&mut self, bytes: u32, value: u32) -> Result<(), ()> {
+        // Raw BAR write only. The NBIO transport performs its own posting
+        // reads, masked readback and selector restoration under the PCIe latch.
+        Mmio(self.0).write(u64::from(bytes), value).map_err(|_| ())
+    }
+}
+
 struct Op<F>(F);
 impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
     type Output = T;
@@ -381,25 +426,57 @@ impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
     }
 }
 fn read(io: &mut Mmio, at: u64) -> Result<u32, Error> {
-    match io.read(at) {
-        u32::MAX => Err(Error::DeviceGone),
-        value => Ok(value),
-    }
+    io.read(at)
 }
+/// SOC21 selection is a posted write, not an equality proof. The read
+/// completes the transaction and rejects device removal; it need not echo
+/// the selected ME/pipe. Linux soc21_grbm_select does not compare it.
+fn post_write(io: &mut impl RegisterIo, at: u64, value: u32) -> Result<(), Error> {
+    io.write(at, value)?;
+    io.read(at)?;
+    Ok(())
+}
+
+/// Non-awaiting selection scope under the caller's live capability.
+/// Restore neutral selection even after failed selection/operand reads.
+fn with_grbm_selection<I: RegisterIo, T>(
+    io: &mut I,
+    gc1: u32,
+    selection: u32,
+    f: impl FnOnce(&mut I) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let selector = u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4);
+    let result = post_write(io, selector, selection).and_then(|()| f(io));
+    let restore = post_write(io, selector, 0);
+    let value = result?;
+    restore?;
+    Ok(value)
+}
+
 fn write(io: &mut Mmio, at: u64, value: u32) -> Result<(), Error> {
-    io.write(at, value);
-    if read(io, at)? != value {
+    io.write(at, value)?;
+    let observed = read(io, at)?;
+    if observed != value {
+        readback_failure(at, u32::MAX, value, observed);
         return Err(Error::Readback);
     }
     Ok(())
 }
 fn update(io: &mut Mmio, at: u64, mask: u32, value: u32) -> Result<(), Error> {
     let old = read(io, at)?;
-    io.write(at, (old & !mask) | (value & mask));
-    if read(io, at)? & mask != value & mask {
+    io.write(at, (old & !mask) | (value & mask))?;
+    let observed = read(io, at)?;
+    if observed & mask != value & mask {
+        readback_failure(at, mask, value, observed);
         return Err(Error::Readback);
     }
     Ok(())
+}
+
+fn readback_failure(at: u64, mask: u32, expected: u32, observed: u32) {
+    use core::fmt::Write as _;
+    let _ = writeln!(narf_console::Writer,
+        "amdgpu: Phoenix readback addr={at:#x} mask={mask:#x} expected={expected:#x} observed={observed:#x}");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +488,15 @@ pub enum Error {
     Revoked,
     DeviceGone,
     Readback,
+    /// KIQ failed to execute the scheduler MAP_QUEUES plus scratch proof.
+    KiqRing {
+        observed: u32,
+    },
+    /// Graphics startup did not execute its scratch-register proof.
+    GfxRing {
+        observed: u32,
+    },
+    Nbio(crate::amdgpu_nbio77_boot::Error),
     Smu(smu::Error),
     MemoryHubs(gmc31::Error),
     Interrupts(ih::Error),
@@ -422,11 +508,16 @@ pub enum Error {
     Mqd(gfx::MqdError),
     Doorbells(cp22::Error),
     Mes(mes::MesError),
+    ClientFault {
+        source: u8,
+        vmid: u8,
+        pasid: u16,
+    },
     Topology(topo11::Error),
     GfxOff(gfxoff::Error),
 }
 
-/// The sixteen stages, in Linux bring-up order.
+/// The sixteen stages in prerequisite order; NBIO routing precedes IH/SDMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Smu,
@@ -452,13 +543,13 @@ const STAGES: [Stage; 16] = [
     Stage::Gart,
     Stage::Interrupts,
     Stage::GoldenSettings,
-    Stage::SdmaTest,
-    Stage::InterruptTest,
     Stage::Doorbells,
     Stage::GfxSetup,
     Stage::Kiq,
     Stage::ComputeQueues,
     Stage::GfxRing,
+    Stage::SdmaTest,
+    Stage::InterruptTest,
     Stage::SdmaQueues,
     Stage::IbTests,
     Stage::FenceInterrupts,
@@ -481,13 +572,13 @@ pub struct QueueProof {
     pub sdma_fence: u32,
 }
 /// What the MES-KIQ stage proved: both pipes running, the legacy queue map
-/// decision, and whether SET_HW_RSRC_1 was skipped (no NARF builder).
+/// decision, and successful SET_HW_RSRC_1 when required by the firmware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MesProof {
     pub sched_version: u32,
     pub kiq_version: u32,
     pub legacy_queue_map: bool,
-    pub hw_rsrc_1_skipped: bool,
+    pub hw_rsrc_1_completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,10 +629,15 @@ pub struct PhoenixColdBoot {
     ih: Box<Rings>,
     sdma: SdmaRing,
     doorbells: Doorbells,
-    gfx: GfxContext,
-    compute: ComputeContext,
+    gfx: Option<GfxContext>,
+    compute: Option<ComputeContext>,
+    client: Option<alloc::sync::Arc<crate::amdgpu_phoenix_client::Backend>>,
+    client_heap: Option<(Reservation, crate::amdgpu_gem::VramHeap)>,
     mes_sched: MesQueue,
     mes_kiq: MesQueue,
+    /// MES11's secondary-resource cleaner-shader fence. Allocated before
+    /// startup and quarantined before its address is handed to firmware.
+    mes_resource1: Reservation,
     /// Per-pipe MES program-counter entry points (`uc_start_addr`), from the
     /// firmware-load lane; see [`parse_mes_start_addrs`].
     mes_start: [u64; 2],
@@ -549,7 +645,9 @@ pub struct PhoenixColdBoot {
     banks: Banks,
     /// The ring-test IB buffer, shared by the GFX and compute IB tests
     /// (sequential use).
-    ib_buf: DmaBuffer,
+    ib_buf: Memory,
+    csib: Memory,
+    csib_dwords: u32,
     versions: Option<smu::Versions>,
     aperture: Option<gmc31::Aperture>,
     gart_ready: bool,
@@ -596,27 +694,8 @@ fn is_phoenix_did(vid: u16, did: u16) -> bool {
     )
 }
 
-/// Resolve the NBIF bank without gating on an NBIO version (see the GMC
-/// owner): BASE_IDX 2, dword 0x00c0, bounded by the BAR. Only the doorbell
-/// aperture enable goes through it; the self-ring is a remainder.
-fn nbio_bank(gpu: &AmdGpu) -> Result<u32, Error> {
-    let ip = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0).ok_or(Error::Unsupported)?;
-    if ip.num_bases < 3 {
-        return Err(Error::Unsupported);
-    }
-    let base = ip.base_addrs[2] as u64 * 4;
-    if base
-        .checked_add((0x00c0_u64 + 1) * 4)
-        .is_none_or(|end| end > gpu.regs.len)
-    {
-        return Err(Error::Invalid);
-    }
-    u32::try_from(base).map_err(|_| Error::Invalid)
-}
-
-/// The blocks whose Phoenix versions this port infers rather than knows:
-/// no Phoenix discovery table has been read. Each is accepted at every
-/// version Linux drives with the same functions.
+/// Discovered supporting-IP versions, included in failure diagnostics. The
+/// running Linux metadata independently confirms the HawkPoint profile.
 const INFERRED: [(&str, u16); 6] = [
     ("NBIF", ip::HW_ID_NBIF),
     ("MMHUB", ip::HW_ID_MMHUB),
@@ -660,6 +739,193 @@ fn snapshot(gpu: &AmdGpu) -> Result<AmdGpu, Error> {
     })
 }
 
+/// The common/GMC/IH owners established before PSP, and the SMU owner
+/// established before display. This receipt is consumed once by GC startup.
+pub(crate) struct EarlyHardware {
+    gmc: Box<Gmc>,
+    ih: Box<Rings>,
+    smu: Smu,
+    versions: Option<smu::Versions>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyState {
+    Prepared,
+    Starting,
+    MemoryReady,
+    Ready,
+    HandedOff,
+    Resetting,
+}
+/// Retains the hardware on failure/cancellation; after a verified mode-2
+/// reset the same factory creates fresh owners, never replays a spent one.
+pub(crate) struct EarlyBoot {
+    gpu: AmdGpu,
+    authority: Cap<BusDeviceCap, Write>,
+    pool: Pool,
+    common: crate::amdgpu_nbio77_boot::Layout,
+    hardware: Option<EarlyHardware>,
+    state: EarlyState,
+    after_reset: bool,
+}
+impl core::fmt::Debug for EarlyBoot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EarlyBoot")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+impl EarlyBoot {
+    /// # Safety
+    /// The caller owns the whole GPU and pool through firmware and GC init.
+    pub(crate) unsafe fn new(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+    ) -> Result<Self, Error> {
+        if !is_phoenix_did(gpu.chip.vid, gpu.chip.did) {
+            return Err(Error::Unsupported);
+        }
+        let nbif = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0)
+            .filter(|b| (b.major, b.minor, b.revision) == (7, 7, 0) && b.num_bases >= 6)
+            .ok_or(Error::Unsupported)?;
+        let common = crate::amdgpu_nbio77_boot::Layout {
+            pcie: u32::try_from(
+                bank(gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 0, 0x0f).map_err(|_| Error::Unsupported)?,
+            )
+            .map_err(|_| Error::Invalid)?,
+            aperture: u32::try_from(
+                bank(gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 2, 0x12e)
+                    .map_err(|_| Error::Unsupported)?,
+            )
+            .map_err(|_| Error::Invalid)?,
+            port: u32::try_from(
+                bank(gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 1, 1).map_err(|_| Error::Unsupported)?,
+            )
+            .map_err(|_| Error::Invalid)?,
+            sdma: nbif.base_addrs[3]
+                .checked_add(0x4f0afb)
+                .ok_or(Error::Invalid)?,
+            common_base: nbif.base_addrs[5],
+        };
+        let mut boot = Self {
+            gpu: snapshot(gpu)?,
+            authority,
+            pool: pool.clone(),
+            common,
+            hardware: None,
+            state: EarlyState::Prepared,
+            after_reset: false,
+        };
+        // SAFETY: forwarded whole-device ownership; constructors do not publish.
+        boot.hardware = Some(unsafe { boot.prepare_hardware()? });
+        Ok(boot)
+    }
+    unsafe fn prepare_hardware(&self) -> Result<EarlyHardware, Error> {
+        // SAFETY: initial exclusive handoff, or caller's all-engine reset.
+        unsafe {
+            Ok(EarlyHardware {
+                gmc: Box::new(
+                    Gmc::new(&self.gpu, self.authority, &self.pool).map_err(Error::MemoryHubs)?,
+                ),
+                ih: Box::new(
+                    Rings::new(&self.gpu, self.authority, &self.pool).map_err(Error::Interrupts)?,
+                ),
+                smu: Smu::new(&self.gpu, self.authority).map_err(Error::Smu)?,
+                versions: None,
+            })
+        }
+    }
+    pub(crate) async fn before_psp(&mut self, firmware_fb: (u64, u64)) -> Result<(), Error> {
+        if !matches!(self.state, EarlyState::Prepared | EarlyState::Resetting) {
+            return Err(Error::Busy);
+        }
+        let reset = self.state == EarlyState::Resetting;
+        self.after_reset = reset;
+        // Mark spent before any MMIO or await, including on cancellation.
+        self.state = EarlyState::Starting;
+        if reset {
+            // SAFETY: allow_reset's caller resets all engines before boot.
+            self.hardware = Some(unsafe { self.prepare_hardware()? });
+        }
+        self.authority
+            .invoke(Op(|| {
+                crate::amdgpu_nbio77_boot::initialize_common(
+                    &mut NbioIo(self.gpu.regs),
+                    self.common,
+                )
+            }))
+            .map_err(|_| Error::Revoked)?
+            .map_err(Error::Nbio)?;
+        let hw = self.hardware.as_mut().ok_or(Error::Invalid)?;
+        // SAFETY: BIOS-trained VRAM, exclusive MMHUB, no firmware submissions.
+        unsafe { hw.gmc.initialize_mmhub().await }.map_err(Error::MemoryHubs)?;
+        if hw.gmc.framebuffer() != Some(firmware_fb) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: Phoenix memory handoff disagrees: MMHUB={:?} PSP/DCN={firmware_fb:?}",
+                hw.gmc.framebuffer()
+            );
+            return Err(Error::Invalid);
+        }
+        self.authority
+            .invoke(Op(|| {
+                crate::amdgpu_nbio77_boot::prepare_ih(&mut NbioIo(self.gpu.regs), self.common)
+            }))
+            .map_err(|_| Error::Revoked)?
+            .map_err(Error::Nbio)?;
+        // SAFETY: MMHUB VMID0 is ready, before PSP as on Linux's physical PF.
+        unsafe { hw.ih.initialize(&hw.gmc) }.map_err(Error::Interrupts)?;
+        self.state = EarlyState::MemoryReady;
+        boot_phase("common/mmhub/ih", Ok(()));
+        Ok(())
+    }
+    pub(crate) async fn after_psp(&mut self) -> Result<(), Error> {
+        if self.state != EarlyState::MemoryReady {
+            return Err(Error::Busy);
+        }
+        self.state = EarlyState::Starting;
+        let hw = self.hardware.as_mut().ok_or(Error::Invalid)?;
+        let versions = hw.smu.start().await.map_err(Error::Smu)?;
+        // smu_set_gfx_imu_enable skips reset/s0ix, but is required at cold boot.
+        if !self.after_reset {
+            hw.smu.enable_gfx_imu().await.map_err(Error::Smu)?;
+        }
+        // smu_hw_init precedes display and GC; retain the same mailbox owner.
+        hw.smu.set_vcn_power(true).await.map_err(Error::Smu)?;
+        hw.smu.set_jpeg_power(true).await.map_err(Error::Smu)?;
+        hw.smu.set_gfxoff(false).await.map_err(Error::Smu)?;
+        hw.versions = Some(versions);
+        self.state = EarlyState::Ready;
+        boot_phase("smu", Ok(()));
+        Ok(())
+    }
+    pub(crate) fn take(&mut self) -> Option<EarlyHardware> {
+        if self.state != EarlyState::Ready {
+            return None;
+        }
+        self.state = EarlyState::HandedOff;
+        self.hardware.take()
+    }
+    /// # Safety
+    /// All engine owners quiesce before this, and perform a verified mode-2
+    /// reset before the loader may call before_psp again. Old owners stay retained.
+    pub(crate) unsafe fn allow_reset(&mut self) -> Result<(), Error> {
+        if self.state != EarlyState::HandedOff {
+            return Err(Error::Busy);
+        }
+        self.state = EarlyState::Resetting;
+        Ok(())
+    }
+}
+pub(crate) fn boot_phase(phase: &str, result: Result<(), Error>) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: phoenix boot {phase}: {result:?}"
+    );
+}
+
 impl PhoenixColdBoot {
     /// # Safety
     /// Own this physical GPU, permanent mappings, the inventory-derived free
@@ -677,6 +943,7 @@ impl PhoenixColdBoot {
         pool: &Pool,
         device: &BusDevice,
         mes_start: [u64; 2],
+        hardware: Option<EarlyHardware>,
     ) -> Result<Self, Error> {
         if !is_phoenix_did(gpu.chip.vid, gpu.chip.did) {
             return Err(Error::Unsupported);
@@ -689,26 +956,44 @@ impl PhoenixColdBoot {
         // SAFETY: forwarded exclusive ownership; every constructor below only
         // validates layouts, reserves memory or maps BAR2.
         unsafe {
-            let smu = Smu::new(&gpu, authority).map_err(Error::Smu)?;
-            let gmc = Gmc::new(&gpu, authority, pool).map_err(Error::MemoryHubs)?;
-            let ih = Rings::new(&gpu, authority, pool).map_err(Error::Interrupts)?;
-            let sdma = SdmaRing::new().map_err(|e| Error::Queues(e.into()))?;
+            let EarlyHardware {
+                smu,
+                gmc,
+                ih,
+                versions,
+            } = hardware.ok_or(Error::Busy)?;
+            if gmc.die() != gmc31::Gfx11Die::Phoenix
+                || gmc.state() != gmc31::State::MmReady
+                || ih.state() != ih::State::Ready
+                || versions.is_none()
+            {
+                return Err(Error::Invalid);
+            }
+            let allocator = Allocator::vram(pool, gmc.hdp_flusher());
+            let sdma = SdmaRing::new(&allocator).map_err(|e| Error::Queues(e.into()))?;
             let doorbells = Doorbells::map_phoenix(device).map_err(Error::Doorbells)?;
-            let gfx = GfxContext::new(crate::amdgpu_ring::doorbell_assignment::GFX_RING0)
-                .map_err(|e| Error::Queues(e.into()))?;
-            let compute = ComputeContext::new(0, 0, 0, 0).map_err(Error::Compute)?;
-            let mes_sched = MesQueue::new(MES_FRAMES, MES_SCHED_DOORBELL_DW).map_err(Error::Mes)?;
-            let mes_kiq = MesQueue::new(MES_FRAMES, MES_KIQ_DOORBELL_DW).map_err(Error::Mes)?;
-            let ib_buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
+            let gfx = GfxContext::new_gc11(
+                crate::amdgpu_ring::doorbell_assignment::GFX_RING0,
+                &allocator,
+            )
+            .map_err(|e| Error::Queues(e.into()))?;
+            let compute =
+                ComputeContext::new_gc11(0, 0, 0, 0, &allocator).map_err(Error::Compute)?;
+            let mes_sched =
+                MesQueue::new_with_allocator(MES_FRAMES, MES_SCHED_DOORBELL_DW, &allocator)
+                    .map_err(Error::Mes)?;
+            let mes_kiq = MesQueue::new_with_allocator(MES_FRAMES, MES_KIQ_DOORBELL_DW, &allocator)
+                .map_err(Error::Mes)?;
+            let mes_resource1 = pool.reserve(4096).map_err(|_| Error::Allocation)?;
+            let ib_buf = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
             // The four byte bases this coordinator writes through directly.
-            // GC idx 0's highest dword touched is CP_HQD_PQ_DOORBELL_CONTROL
-            // (0x1fb8, queue-init); GC idx 1's is the topology's
-            // CGTS_USER_TCC_DISABLE (0x5b96); SDMA0's is its doorbell
-            // (0x92); NBIF idx 2 is version-ungated, bounded by the doorbell
-            // aperture enable (0x00c0).
+            // GC idx 0 reaches user GDS/OA state at0x20df; GC idx1 reaches
+            // CGTS_USER_TCC_DISABLE (0x5b96); SDMA0 reaches
+            // MINOR_PTR_UPDATE (0xb5). NBIF7.7 idx2 includes self-ring0xf5;
+            // its high indexed-register segments remain DWORD metadata.
             let banks = Banks {
                 gc0: u32::try_from(
-                    bank(&gpu, ip::HW_ID_GC, &[(11, 0, 1)], 0, 0x1fb8)
+                    bank(&gpu, ip::HW_ID_GC, &[(11, 0, 1)], 0, 0x20df)
                         .map_err(|_| Error::Unsupported)?,
                 )
                 .map_err(|_| Error::Unsupported)?,
@@ -718,12 +1003,43 @@ impl PhoenixColdBoot {
                 )
                 .map_err(|_| Error::Unsupported)?,
                 sdma0: u32::try_from(
-                    bank(&gpu, ip::HW_ID_SDMA0, &[(6, 0, 1)], 0, 0x92)
+                    bank(&gpu, ip::HW_ID_SDMA0, &[(6, 0, 1)], 0, 0xb5)
                         .map_err(|_| Error::Unsupported)?,
                 )
                 .map_err(|_| Error::Unsupported)?,
-                nbio: nbio_bank(&gpu)?,
+                nbio: u32::try_from(
+                    bank(&gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 2, 0xf5)
+                        .map_err(|_| Error::Unsupported)?,
+                )
+                .map_err(|_| Error::Invalid)?,
+                nbio_pcie: u32::try_from(
+                    bank(&gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 0, 0x0f)
+                        .map_err(|_| Error::Unsupported)?,
+                )
+                .map_err(|_| Error::Invalid)?,
+                rsmu: u32::try_from(
+                    bank(&gpu, ip::HW_ID_NBIF, &[(7, 7, 0)], 1, 1)
+                        .map_err(|_| Error::Unsupported)?,
+                )
+                .map_err(|_| Error::Invalid)?,
+                sdma_range: ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0)
+                    .filter(|b| b.num_bases >= 6)
+                    .and_then(|b| b.base_addrs[3].checked_add(0x4f0afb))
+                    .ok_or(Error::Unsupported)?,
+                nbio_common: ip::find_ip(&gpu.ip_blocks, ip::HW_ID_NBIF, 0)
+                    .filter(|b| b.num_bases >= 6)
+                    .map(|b| b.base_addrs[5])
+                    .ok_or(Error::Unsupported)?,
             };
+            let csib_words =
+                crate::amdgpu_clearstate::build_preamble(banks.gc1 / 4, 0).ok_or(Error::Invalid)?;
+            let csib_dwords = u32::try_from(csib_words.len()).map_err(|_| Error::Invalid)?;
+            let csib = allocator
+                .allocate(csib_words.len() * 4)
+                .map_err(|_| Error::Allocation)?;
+            for (index, word) in csib_words.iter().enumerate() {
+                core::ptr::write_volatile(csib.cpu_mut_ptr_at::<u32>(index as u64 * 4), *word);
+            }
             let options = BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::PHOENIX_PG & options.pg_mask;
             // Reserved: no clock-gating owner consumes the CG mask yet.
@@ -733,18 +1049,23 @@ impl PhoenixColdBoot {
                 authority,
                 pool: pool.clone(),
                 smu,
-                gmc: Box::new(gmc),
-                ih: Box::new(ih),
+                gmc,
+                ih,
                 sdma,
                 doorbells,
-                gfx,
-                compute,
+                gfx: Some(gfx),
+                compute: Some(compute),
+                client: None,
+                client_heap: None,
                 mes_sched,
                 mes_kiq,
+                mes_resource1,
                 mes_start,
                 banks,
                 ib_buf,
-                versions: None,
+                csib,
+                csib_dwords,
+                versions,
                 aperture: None,
                 gart_ready: false,
                 sdma_proof: None,
@@ -776,6 +1097,158 @@ impl PhoenixColdBoot {
         }
         self.client_vmids_lent = true;
         Ok(ClientVmids { first: 1, count: 7 })
+    }
+    /// Transfer the original verified queues exactly once. Failure after
+    /// transfer retains their Arc and heap in this coordinator for reset.
+    pub(crate) fn prepare_clients(
+        &mut self,
+    ) -> Result<
+        (
+            alloc::sync::Arc<crate::amdgpu_phoenix_client::Backend>,
+            crate::amdgpu_gfx11_submit::SubmitterConfig,
+            crate::amdgpu_gem::VramHeap,
+        ),
+        Error,
+    > {
+        if !self.queues_verified()
+            || self.client.is_some()
+            || self.gfx.is_none()
+            || self.compute.is_none()
+        {
+            return Err(Error::Busy);
+        }
+        let config =
+            crate::amdgpu_phoenix_client::config(&self.gpu).map_err(|_| Error::Unsupported)?;
+        let allocator = Allocator::vram(&self.pool, self.gmc.hdp_flusher());
+        let writeback = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
+        self.authority
+            .invoke(Op(|| {
+                for offset in (0..4096).step_by(8) {
+                    // SAFETY: fresh exclusive coherent page, bounded stores.
+                    unsafe {
+                        core::ptr::write_volatile(writeback.cpu_mut_ptr_at::<u64>(offset), 0);
+                    }
+                }
+                Ok(())
+            }))
+            .map_err(|_| Error::Revoked)??;
+        if self.client_heap.is_none() {
+            self.client_heap = Some(self.reserve_client_vram()?);
+        }
+        self.reserve_client_vmids()?;
+        let gfx = self.gfx.take().ok_or(Error::Busy)?;
+        let compute = self.compute.take().ok_or(Error::Busy)?;
+        // SAFETY: original verified queues; this owner retains the Arc and
+        // leaves boot's GFXOFF exclusion in place through withdrawal/reset.
+        let backend = unsafe {
+            crate::amdgpu_phoenix_client::Backend::new(
+                gfx,
+                compute,
+                writeback,
+                self.doorbells.region(),
+                self.authority,
+            )
+        };
+        self.client = Some(backend.clone());
+        Ok((
+            backend,
+            config,
+            self.client_heap.as_ref().ok_or(Error::Busy)?.1.clone(),
+        ))
+    }
+    pub(crate) fn enable_client_faults(&mut self) -> Result<(), Error> {
+        if !self.has_clients() || self.ih.state() != ih::State::Ready {
+            return Err(Error::Busy);
+        }
+        self.gmc.enable_phoenix_faults().map_err(Error::MemoryHubs)
+    }
+    /// Consume a bounded IH batch. Fences still require their own writeback
+    /// proof. PASIDs are reusable only after two subsequent empty-ring passes.
+    pub(crate) fn pump_clients(&mut self) -> Result<bool, Error> {
+        let batch = self.ih.drain().map_err(Error::Interrupts)?;
+        let mut fault = None;
+        for event in batch.events() {
+            let v = event.vector;
+            if cp_fault(&v) {
+                fault = Some(Error::ClientFault {
+                    source: v.source,
+                    vmid: v.vmid,
+                    pasid: v.pasid,
+                });
+            }
+            if let Some(info) = self
+                .gmc
+                .phoenix_fault(&event.vector)
+                .map_err(Error::MemoryHubs)?
+            {
+                crate::amdgpu_vmid::record_fault(event.vector.pasid, info);
+                if info.status != 0 {
+                    fault = Some(Error::ClientFault {
+                        source: v.source,
+                        vmid: v.vmid,
+                        pasid: v.pasid,
+                    });
+                }
+            }
+        }
+        if !batch.pending {
+            crate::amdgpu_vmid::ih_drained();
+        }
+        // Lost IVs do not fabricate job completion; the submitter resamples
+        // all real fence slots on every service pass, including overflow.
+        match fault {
+            Some(error) => Err(error),
+            None => Ok(batch.pending),
+        }
+    }
+    pub(crate) async fn prepare_display(
+        &mut self,
+    ) -> Result<crate::amdgpu_phoenix_kms::Prepared, narf_filesystem::FsError> {
+        if !self.queues_verified() {
+            return Err(narf_filesystem::FsError::NoDevice);
+        }
+        let fb =
+            crate::amdgpu_platform::boot_framebuffer().ok_or(narf_filesystem::FsError::NoDevice)?;
+        let (base, _) = self
+            .gmc
+            .framebuffer()
+            .ok_or(narf_filesystem::FsError::NoDevice)?;
+        // SAFETY: the coordinator is the sole GPU owner, its inherited
+        // scanout remains excluded by the original VRAM plan. No native
+        // writer for this live pipe exists until this transfer succeeds.
+        unsafe { crate::amdgpu_phoenix_kms::prepare(&self.gpu, self.authority, fb, base) }.await
+    }
+    pub(crate) fn client_info(
+        &self,
+        card: u32,
+        firmware: crate::amdgpu_info_navi22::Firmware,
+        imu: u32,
+    ) -> Result<crate::amdgpu_info_phoenix::Published, Error> {
+        let State::Ready(report) = self.state else {
+            return Err(Error::Busy);
+        };
+        let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&self.gpu, self.authority)
+            .map_err(|_| Error::Unsupported)?;
+        Ok(crate::amdgpu_info_phoenix::Published {
+            card,
+            did: self.gpu.chip.did as u32,
+            pci_rev: self.gpu.chip.revision as u32,
+            mall_size: self.gpu.chip.mall_size,
+            topology: report.topology,
+            firmware,
+            imu,
+            smc: report.smu.smu,
+            mes: [report.mes.sched_version, report.mes.kiq_version],
+            clock,
+        })
+    }
+    pub(crate) fn has_clients(&self) -> bool {
+        self.client.is_some()
+    }
+    pub(crate) fn withdraw_clients(&self) {
+        if let Some(client) = &self.client {
+            client.stop();
+        }
     }
     /// Half of the carve-out the display left, as a client heap: Navi22's
     /// policy. Everything an APU's pool holds is CPU-mapped.
@@ -812,6 +1285,66 @@ impl PhoenixColdBoot {
     }
 }
 
+/// Banks stores CPU byte offsets; CP packet register helpers take discovery
+/// dword bases. Both sides must name the same resolved SCRATCH_REG0.
+fn boot_ib_test_packet(gc1_bytes: u32) -> Result<(u64, [u32; 3]), Error> {
+    if gc1_bytes % 4 != 0 {
+        return Err(Error::Invalid);
+    }
+    let gc1_dwords = gc1_bytes / 4;
+    let scratch = gfx::ring_test_scratch_dword(gc1_dwords).ok_or(Error::Invalid)?;
+    let packet = gfx::build_ring_test_packet(gc1_dwords).ok_or(Error::Invalid)?;
+    Ok((u64::from(scratch) * 4, packet))
+}
+
+/// Validate the firmware policy before initializing or mapping MES queues.
+fn check_mes_versions(sched: meshw::MesVersion, kiq: meshw::MesVersion) -> Result<(), Error> {
+    if sched.raw == u32::MAX || kiq.raw == u32::MAX {
+        return Err(Error::DeviceGone);
+    }
+    if !sched.is_running() || !kiq.is_running() {
+        return Err(Error::Invalid);
+    }
+    // This coordinator implements only MES ADD_QUEUE's legacy-kernel-queue
+    // path. Linux uses the separate KIQ fallback below scheduler revision 0x47.
+    if !sched.enable_legacy_queue_map() {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+/// `AMDGPU_MES_VERSION_MASK`: feature bits in the upper word do not
+/// make an old scheduler implement a new command.
+fn requires_mes_resource1(sched_version: u32) -> bool {
+    sched_version & 0xfff >= SET_HW_RSRC_1_MIN_VERSION
+}
+
+/// Prepare the native MES11 resource page. Its address is a GPU framebuffer
+/// (MC) address, as `amdgpu_bo_gpu_offset` supplies in Linux, rather than the
+/// translated physical VRAM address used in page-table entries.
+fn prepare_mes_resource1(
+    memory: &mut Reservation,
+    authority: Cap<BusDeviceCap, Write>,
+) -> Result<alloc::vec::Vec<u32>, Error> {
+    if memory.size() != 4096 {
+        return Err(Error::Invalid);
+    }
+    let packet = mes::build_set_hw_resources_1(memory.address()).ok_or(Error::Invalid)?;
+    let mapping = memory.mapping();
+    authority
+        .invoke(Op(|| {
+            for offset in (0..4096).step_by(4) {
+                // SAFETY: this unpublished page belongs exclusively to the
+                // coordinator and the fixed loop stays within its mapping.
+                unsafe { mapping.write32(offset, 0) };
+            }
+            Ok(())
+        }))
+        .map_err(|_| Error::Revoked)??;
+    memory.publish();
+    Ok(packet)
+}
+
 /// Boot-only checkpoints, never a poll-loop trace.
 fn progress(stage: Stage, result: Option<Result<(), Error>>) {
     use core::fmt::Write as _;
@@ -830,12 +1363,23 @@ fn progress(stage: Stage, result: Option<Result<(), Error>>) {
 /// exactly what Linux passes, not a failure.
 fn hw_segments(gpu: &AmdGpu, id: u16, versions: &[(u8, u8, u8)]) -> [u32; 5] {
     let mut out = [0u32; 5];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = bank(gpu, id, versions, i, 0)
-            .ok()
-            .and_then(|b| u32::try_from(b).ok())
-            .unwrap_or(0);
+    let mut blocks = gpu
+        .ip_blocks
+        .iter()
+        .filter(|b| b.hw_id == id && b.instance == 0);
+    let Some(block) = blocks.next() else {
+        return out;
+    };
+    if blocks.next().is_some() || !versions.contains(&(block.major, block.minor, block.revision)) {
+        return out;
     }
+    // mes_v11_0_set_hw_resources copies reg_offset directly: these are
+    // discovery dwords, not CPU byte addresses. Firmware also needs high
+    // segments outside the CPU MMIO aperture, so bank() is inappropriate.
+    let count = usize::from(block.num_bases)
+        .min(out.len())
+        .min(block.base_addrs.len());
+    out[..count].copy_from_slice(&block.base_addrs[..count]);
     out
 }
 
@@ -847,20 +1391,92 @@ impl PhoenixColdBoot {
             .invoke(Op(|| f(&mut io)))
             .map_err(|_| Error::Revoked)?
     }
-    /// Apply a `Gfx11Sequence` through direct MMIO: writes go through the
-    /// checked `write` helper, delays through `amdgpu::delay_us`. The
+    /// Apply a `Gfx11Sequence` through bounded, posted direct MMIO;
+    /// delays go through `amdgpu::delay_us`. The
     /// sequence's addresses are already byte addresses
     /// (`gc_base + (dword_reg << 2)`).
     fn apply_sequence(&mut self, seq: &Gfx11Sequence) -> Result<(), Error> {
         self.access(|io| {
             for step in &seq.steps {
                 match step {
-                    GfxStep::Write { addr, value } => write(io, u64::from(*addr), *value)?,
+                    // Generic sequences include reset pulses and hardware-owned
+                    // HQD state. Linux posts writes without assuming the whole
+                    // register remains equal. Stage-specific live proofs follow.
+                    GfxStep::Write { addr, value } => {
+                        post_write(io, u64::from(*addr), *value)?;
+                    }
                     GfxStep::Delay { us } => crate::amdgpu::delay_us(*us),
                 }
             }
             Ok(())
         })
+    }
+    /// Failure-only evidence; never add diagnostics to a successful poll.
+    fn failure_snapshot(&mut self, stage: Stage) {
+        let _ = self.authority.invoke(Op(|| {
+            if let Some(queue) = &self.gfx {
+                queue.diagnose();
+            }
+            if let Some(queue) = &self.compute {
+                queue.diagnose();
+            }
+        }));
+        let b = self.banks;
+        let _ = self.access(|io| {
+            use core::fmt::Write as _;
+            for (name, base, reg) in [
+                ("GRBM_STATUS", b.gc0, 0xda4),
+                ("CP_STAT", b.gc0, 0xf40),
+                ("CP_ME_CNTL", b.gc1, 0x803),
+                ("CP_MEC_CNTL", b.gc1, 0x802),
+                ("CP_MES_CNTL", b.gc1, 0x2807),
+                ("RB_DB_LO", b.gc0, 0x1dfa),
+                ("RB_DB_HI", b.gc0, 0x1dfb),
+                ("MEC_DB_LO", b.gc0, 0x1dfc),
+                ("MEC_DB_HI", b.gc0, 0x1dfd),
+                ("SDMA_F32", b.gc1, 0x589a),
+                ("SDMA_RB", b.sdma0, 0x80),
+                ("SDMA_RPTR", b.sdma0, 0x83),
+                ("SDMA_WPTR", b.sdma0, 0x85),
+            ] {
+                let at = u64::from(base + reg * 4);
+                let value = io.read(at);
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: Phoenix {stage:?} {name} addr={at:#x} value={value:?}"
+                );
+            }
+            with_grbm_selection(io, b.gc1, 0, |io| {
+                for (name, reg) in [
+                    ("GFX_MQD_LO", 0x1e7e), ("GFX_MQD_HI", 0x1e7f),
+                    ("GFX_ACTIVE", 0x1e80), ("GFX_BASE", 0x1e86),
+                    ("GFX_BASE_HI", 0x1e87), ("GFX_RPTR", 0x1e88),
+                    ("GFX_DB", 0x1e8d), ("GFX_CNTL", 0x1e8f),
+                    ("GFX_WPTR", 0x1e91), ("GFX_WPTR_HI", 0x1e92),
+                    ("GFX_MAPPED", 0x1e94),
+                ] {
+                    let at = u64::from(b.gc0 + reg * 4);
+                    let value = io.read(at);
+                    let _ = writeln!(narf_console::Writer,
+                        "amdgpu: Phoenix {stage:?} {name} addr={at:#x} value={value:?}");
+                }
+                Ok(())
+            })?;
+            for pipe in [meshw::MES_SCHED_PIPE, meshw::MES_KIQ_PIPE] {
+                let values = with_grbm_selection(io, b.gc1,
+                    meshw::grbm_select(meshw::MES_ME_ID, pipe, 0, 0), |io| {
+                    Ok((
+                        read(io, u64::from(b.gc1 + meshw::CP_MES_GP3_LO * 4))?,
+                        read(io, u64::from(b.gc1 + meshw::CP_MES_PRGRM_CNTR_START * 4))?,
+                        read(io, u64::from(b.gc0 + meshw::CP_HQD_ACTIVE * 4))?,
+                        read(io, u64::from(b.gc0 + meshw::CP_HQD_PQ_BASE * 4))?,
+                    ))
+                });
+                let _ = writeln!(narf_console::Writer,
+                    "amdgpu: Phoenix {stage:?} MES pipe={pipe} (version,pc,hqd_active,pq_base)={values:?}");
+            }
+            Ok(())
+        });
     }
     fn gc_power(
         smu: &mut Smu,
@@ -889,6 +1505,7 @@ impl PhoenixColdBoot {
             let result = self.step(stage).await;
             progress(stage, Some(result));
             if let Err(error) = result {
+                self.failure_snapshot(stage);
                 self.state = State::Failed { stage, error };
                 return Err(error);
             }
@@ -931,22 +1548,8 @@ impl PhoenixColdBoot {
     }
 
     async fn step_smu(&mut self) -> Result<(), Error> {
-        let versions = self.smu.start().await.map_err(Error::Smu)?;
-        if !versions.driver_if_matches() {
-            // Raphael precedent: log the mismatch, continue, expose
-            // `driver_if_matches()` in the Report — rather than fail closed,
-            // despite `amdgpu_smu` stating Linux rejects on mismatch.
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: phoenix SMU driver-if {:#x}, expected {:#x}; continuing",
-                versions.driver_if,
-                crate::amdgpu_smu::SMU_13_0_4_DRIVER_IF_VERSION
-            );
-        }
-        self.smu.set_gfxoff(false).await.map_err(Error::Smu)?;
-        self.versions = Some(versions);
-        Ok(())
+        // Firmware/display init already established this exact SMU owner.
+        self.versions.ok_or(Error::Busy).map(|_| ())
     }
 
     async fn step_memory_hubs(&mut self) -> Result<(), Error> {
@@ -958,20 +1561,35 @@ impl PhoenixColdBoot {
     }
 
     async fn step_gart(&mut self) -> Result<(), Error> {
-        // The Navi31 GMC has no separate `enable_gart`: GART is ready once
-        // client contexts are prepared (VMIDs 1..15 at empty root).
+        // Client GPUVM contexts and direct VRAM kernel addressing are distinct
+        // prerequisites; this path never treats host DMA as an implicit GART.
         // SAFETY: same ownership as `initialize`.
         unsafe { self.gmc.prepare_client_contexts().await }.map_err(Error::MemoryHubs)?;
         if !self.gmc.state().vmid0_ready() {
             return Err(Error::Invalid);
         }
+        if !self.gfx.as_ref().is_some_and(GfxContext::uses_vram)
+            || !self.compute.as_ref().is_some_and(ComputeContext::uses_vram)
+            || !self.mes_sched.uses_vram()
+            || !self.mes_kiq.uses_vram()
+            || !self.sdma.ring.is_vram()
+            || !self.sdma.wb.is_vram()
+            || !self.csib.is_vram()
+            || !self.ib_buf.is_vram()
+        {
+            return Err(Error::Invalid);
+        }
+        // All kernel storage is directly addressed within owned framebuffer
+        // VRAM. No host DMA address is used as an implicit GPU translation.
         self.gart_ready = true;
         Ok(())
     }
 
     async fn step_interrupts(&mut self) -> Result<(), Error> {
-        // SAFETY: authenticated firmware, trained VRAM, ready GMC/MMHUB0.
-        unsafe { self.ih.initialize(&self.gmc) }.map_err(Error::Interrupts)?;
+        // Linux's phase-1 IH owner is transferred, never initialized twice.
+        if self.ih.state() != ih::State::Ready {
+            return Err(Error::Busy);
+        }
         Ok(())
     }
 
@@ -996,6 +1614,7 @@ impl PhoenixColdBoot {
     }
 
     fn step_sdma_test(&mut self) -> Result<(), Error> {
+        self.sdma.wb.flush().map_err(|_| Error::Revoked)?;
         let seq = crate::amdgpu_sdma::build_sdma6_ring_init(
             self.banks.sdma0,
             self.banks.gc1,
@@ -1006,13 +1625,38 @@ impl PhoenixColdBoot {
             self.sdma.wptr_poll_phys(),
         )
         .map_err(Error::Sdma)?;
+        let sdma0 = self.banks.sdma0;
+        let gc1 = self.banks.gc1;
         self.access(|io| {
+            use crate::amdgpu_sdma as s;
+            let at = |reg: u32| u64::from(sdma0 + reg * 4);
+            let f32 = u64::from(gc1 + s::SDMA6_F32_CNTL_REL);
+            // sdma_v6_0_start: unhalt the resident firmware without erasing
+            // its other control bits, then enable context-empty interrupts.
+            update(io, f32, s::SDMA_F32_HALT, 0)?;
+            update(io, at(0x1c), 1 << 28, 1 << 28)?;
+            write(io, at(0x22), 0)?; // SEM_WAIT_FAIL_TIMER_CNTL
+                                     // sdma_v6_0_gfx_resume_instance: watchdog and translation policy
+                                     // are prerequisites of enabling this queue, not reset defaults.
+            update(io, at(0x2e), 0xff, 1)?; // 100 ms QUEUE_HANG_COUNT
+            update(io, at(0x3c), 0x61f, (3 << 9) | 9)?; // RESP_MODE / REDO_DELAY
+            update(io, at(0x3f), !0xff0fff, (2 << 12) | (3 << 14) | (1 << 24))?;
             for w in seq.iter() {
-                write(io, u64::from(w.addr), w.value)?;
+                if w.addr == gc1 + s::SDMA6_F32_CNTL_REL {
+                    continue; // Never overwrite the full live F32 control.
+                }
+                if w.addr == sdma0 + s::SDMA6_QUEUE0_RB_CNTL_REL && w.value & s::SDMA_RB_ENABLE != 0
+                {
+                    // Linux releases TH1 before RB_ENABLE / IB_ENABLE.
+                    update(io, f32, s::SDMA_F32_HALT | s::SDMA_F32_TH1_RESET, 0)?;
+                }
+                // Pointer registers and DOORBELL.CAPTURED can change as soon
+                // as the engine runs. Post writes, then prove execution below.
+                io.write(u64::from(w.addr), w.value)?;
+                read(io, u64::from(w.addr))?;
             }
             Ok(())
         })?;
-        let sdma0 = self.banks.sdma0;
         let rb_cntl = self.access(|io| {
             read(
                 io,
@@ -1028,52 +1672,108 @@ impl PhoenixColdBoot {
     }
 
     async fn step_interrupt_test(&mut self) -> Result<(), Error> {
-        // Arm the self-interrupt mechanism per `ih_v6_0_irq_init`
-        // (IH_CNTL2 SELF_IV_FORCE_WPTR_UPDATE_TIMEOUT=8 + ENABLE, ring1
-        // RB_USED_INT_THRESHOLD=0), drain, and verify a self-interrupt
-        // entry arrives within a bounded budget. The exact self-IV vector
-        // payload is NOT established — the stage checks for a ring1 entry
-        // arriving, not a specific payload. No SDMA trap round-trip: that
-        // needs an SDMA packet submitter.
-        self.ih
-            .set_self_interrupt(true)
-            .map_err(Error::Interrupts)?;
+        // Drain every old IV before creating this test's work. Timer updates
+        // cannot generate an SDMA trap; require the real source and fence.
         let deadline = narf_time::Deadline::after_ms(INTERRUPT_TEST_DEADLINE_MS);
-        let mut seen = false;
-        let mut result = Ok(());
         loop {
-            match self.ih.drain() {
-                Ok(batch) => {
-                    if batch.events().any(|e| e.ih_ring == 1) {
-                        seen = true;
-                        break;
-                    }
-                }
-                Err(e) => {
-                    result = Err(Error::Interrupts(e));
-                    break;
-                }
+            let batch = self.ih.drain().map_err(Error::Interrupts)?;
+            if batch.lost {
+                return Err(Error::Invalid);
+            }
+            if !batch.pending {
+                break;
             }
             if deadline.expired() {
-                break;
+                return Err(Error::Invalid);
             }
             narf_scheduler::yield_now().await;
         }
-        // Always disarm, even on failure.
-        let disarm = self.ih.set_self_interrupt(false);
-        result?;
-        disarm.map_err(Error::Interrupts)?;
-        if !seen {
-            return Err(Error::Invalid);
+        let sdma0 = self.banks.sdma0;
+        self.access(|io| {
+            update(
+                io,
+                u64::from(sdma0 + SDMA0_CNTL_REL),
+                SDMA_TRAP_ENABLE,
+                SDMA_TRAP_ENABLE,
+            )
+        })?;
+        self.sdma.fence_seq += 1;
+        let seq = self.sdma.fence_seq;
+        let mut packet = [0; 8];
+        {
+            let mut builder = crate::amdgpu_sdma::SdmaBuilder::new(
+                &mut packet,
+                crate::amdgpu_sdma::SdmaGeneration::V6,
+            );
+            builder
+                .fence(self.sdma.fence_phys(), seq)
+                .map_err(Error::SdmaPkt)?;
+            builder.trap(seq).map_err(Error::SdmaPkt)?;
+            builder.nop().map_err(Error::SdmaPkt)?;
+            builder.nop().map_err(Error::SdmaPkt)?;
         }
-        Ok(())
+        let rptr = self.sdma.rptr_observed();
+        let bar2 = self.doorbells.region();
+        self.authority
+            .invoke(Op(|| {
+                // SAFETY: owned, initialized SDMA0 queue and BAR2; no overlap.
+                unsafe {
+                    self.sdma
+                        .ring
+                        .submit(&packet, rptr)
+                        .map_err(|e| Error::Queues(e.into()))?;
+                    self.sdma.ring.ring_doorbell(&bar2);
+                }
+                Ok(())
+            }))
+            .map_err(|_| Error::Revoked)??;
+        let deadline = narf_time::Deadline::after_ms(INTERRUPT_TEST_DEADLINE_MS);
+        let mut trap = false;
+        loop {
+            let batch = self.ih.drain().map_err(Error::Interrupts)?;
+            if batch.lost {
+                return Err(Error::Invalid);
+            }
+            for event in batch.events() {
+                if cp_fault(&event.vector) {
+                    return Err(Error::Invalid);
+                }
+                trap |= event.ih_ring == 0
+                    && event.vector.client == 0x0a
+                    && event.vector.source == 49
+                    && event.vector.ring == 0
+                    && event.vector.vmid == 0
+                    && event.vector.pasid == 0;
+            }
+            let done = self
+                .authority
+                .invoke(Op(|| self.sdma.fence_observed() == seq))
+                .map_err(|_| Error::Revoked)?;
+            if trap && done {
+                return Ok(());
+            }
+            if deadline.expired() {
+                return Err(Error::Invalid);
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
     fn step_doorbells(&mut self) -> Result<(), Error> {
-        // NBIO doorbell aperture enable. The self-ring registers are NOT
-        // written (NBIO 7.4 remainder — see the const doc above).
-        let nbio = self.banks.nbio;
-        self.access(|io| update(io, u64::from(nbio + NBIO_DOORBELL_APER_EN_REL), 0x1, 0x1))?;
+        let layout = crate::amdgpu_nbio77_boot::Layout {
+            aperture: self.banks.nbio,
+            pcie: self.banks.nbio_pcie,
+            port: self.banks.rsmu,
+            sdma: self.banks.sdma_range,
+            common_base: self.banks.nbio_common,
+        };
+        let bus = self.doorbells.bus_address();
+        self.authority
+            .invoke(Op(|| {
+                crate::amdgpu_nbio77_boot::initialize(&mut NbioIo(self.gpu.regs), layout, bus)
+            }))
+            .map_err(|_| Error::Revoked)?
+            .map_err(Error::Nbio)?;
         // CP doorbell range (`gfx_v11_0_cp_set_doorbell_range`).
         let seq = gfx::build_cp_set_doorbell_range(self.banks.gc0);
         self.apply_sequence(&seq)
@@ -1082,96 +1782,145 @@ impl PhoenixColdBoot {
     async fn step_gfx_setup(&mut self) -> Result<(), Error> {
         let gc0 = self.banks.gc0;
         let gc1 = self.banks.gc1;
-        // RLC start: `build_rlc_start` needs the live RLC_PG_CNTL and
-        // RLC_CNTL (RLC_PG_CNTL SMU-handshake-disable bit 23 if !gfxoff;
-        // RLC_CNTL | RLC_ENABLE_F32; 50 µs delay). RLC autoload already
-        // completed before `run()` (per `new`'s contract).
-        let (live_pg, live_cntl) = self.access(|io| {
-            let pg = read(io, u64::from(gc1 + crate::amdgpu_cp_rdna3::RLC_PG_CNTL * 4))?;
-            let cntl = read(io, u64::from(gc1 + crate::amdgpu_cp_rdna3::RLC_CNTL * 4))?;
-            Ok((pg, cntl))
+        self.access(|io| update(io, u64::from(gc0 + 0xda0 * 4), 0xff, 0xff))?;
+        self.apply_sequence(&crate::amdgpu_gc11_boot::constants(gc0, gc1))?;
+        self.csib.flush().map_err(|_| Error::Revoked)?;
+        self.apply_sequence(
+            &crate::amdgpu_gc11_boot::csib(gc1, self.csib.gpu_address(), self.csib_dwords)
+                .ok_or(Error::Invalid)?,
+        )?;
+        // CP range setup precedes MES and every kernel queue map, including
+        // the compute/MES doorbells (not just the GFX ring's window).
+        self.apply_sequence(&gfx::build_cp_set_doorbell_range(gc0))?;
+        // PSP autoload already started RLC. Install CSIB/SRM without restarting it.
+        self.access(|io| {
+            update(io, u64::from(gc1 + 0x4c80 * 4), 3, 3)?;
+            update(io, u64::from(gc1 + 0x803 * 4), (1 << 28) | (1 << 26), 0)?;
+            let live = read(io, u64::from(gc1 + 0x802 * 4))?;
+            write(
+                io,
+                u64::from(gc1 + 0x802 * 4),
+                gfx::cp_compute_enable_value(live, false, true, true),
+            )
         })?;
-        let rlc_seq =
-            crate::amdgpu_cp_rdna3::build_rlc_start(gc1, live_pg, live_cntl, self.gfxoff_enabled);
-        self.apply_sequence(&rlc_seq)?;
-        // GFX ring 0: `build_gfx11_ring_init` (selects pipe 0 via live
-        // GRBM_GFX_CNTL; `mdelay(1)` before the second CP_RB0_CNTL write).
-        let grbm = self.access(|io| read(io, u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4)))?;
-        let doorbell_dw = u32::from(crate::amdgpu_ring::doorbell_assignment::GFX_RING0) << 1;
-        let ring_seq = gfx::build_gfx11_ring_init(
-            gc0,
-            gc1,
-            grbm,
-            self.gfx.ring_phys(),
-            (crate::amdgpu_ring::RING_SIZE_DW as u64) * 4,
-            doorbell_dw,
-            true,
-            self.gfx.rptr_phys(),
-            self.gfx.wptr_phys(),
-        )
-        .map_err(Error::Gfx)?;
-        self.apply_sequence(&ring_seq)?;
-        self.gfx.write_mqd().map_err(Error::Mqd)?;
+        let mut settle = Gfx11Sequence::default();
+        settle.delay(50);
+        self.apply_sequence(&settle)?;
+        let deadline = narf_time::Deadline::after_ms(100);
+        while self.access(|io| read(io, u64::from(gc0 + 0xf40 * 4)))? != 0 {
+            if deadline.expired() {
+                return Err(Error::Invalid);
+            }
+            narf_scheduler::yield_now().await;
+        }
+        // Linux's asynchronous graphics path maps the MQD through MES.
+        // Do not also activate the legacy CP_RB0 ring against that storage.
+        self.gfx
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .write_mqd()
+            .map_err(Error::Mqd)?;
         Ok(())
     }
 
     async fn step_kiq(&mut self) -> Result<(), Error> {
         let gc0 = self.banks.gc0;
         let gc1 = self.banks.gc1;
-        // MES enable (both pipes, `kiq_pipe=true`): select me 3 / pipe 0,
-        // read live CP_MES_CNTL, then the enable sequence (first CNTL write
-        // is RMW asserting resets; second composed from zero setting
-        // ACTIVE; 500 µs delay). `build_mes_enable` does not select before
-        // its first CNTL write, so the coordinator selects first.
+        // mes_v11_0_enable writes global CNTL with neutral selection,
+        // then selects pipes only for their entry-point writes.
         let live_cntl = self.access(|io| {
-            write(
-                io,
-                u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4),
-                meshw::grbm_select(meshw::MES_ME_ID, 0, 0, 0),
-            )?;
+            post_write(io, u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4), 0)?;
             read(io, u64::from(gc1 + meshw::CP_MES_CNTL * 4))
         })?;
         let enable = meshw::build_mes_enable(gc1, live_cntl, self.mes_start, true, None)
             .ok_or(Error::Invalid)?;
-        self.apply_sequence(&enable)?;
-        // Firmware versions, per pipe (0 = not running). The reader handles
-        // its own GRBM selection and restores it.
-        // SAFETY: ColdBoot holds the GPU exclusively (&mut self) during
-        // bring-up; the reader selects GRBM itself and restores it.
-        let (sched, kiq) = unsafe { self.gpu.read_mes_fw_versions() }.ok_or(Error::Invalid)?;
-        if !sched.is_running() || !kiq.is_running() {
-            return Err(Error::Invalid);
-        }
-        // `gfx_v11_0_kiq_setting`: RLC_CP_SCHEDULERS low byte = (me<<5) |
-        // (pipe<<3) | queue, | 0x80.
+        let enabled = self.apply_sequence(&enable);
+        let restored =
+            self.access(|io| post_write(io, u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4), 0));
+        enabled?;
+        restored?;
+        let (sched, kiq) = self.access(|io| {
+            let version = u64::from(gc1 + meshw::CP_MES_GP3_LO * 4);
+            let sched = with_grbm_selection(
+                io,
+                gc1,
+                meshw::fw_version_select(meshw::MES_SCHED_PIPE),
+                |io| read(io, version),
+            )?;
+            let kiq = with_grbm_selection(
+                io,
+                gc1,
+                meshw::fw_version_select(meshw::MES_KIQ_PIPE),
+                |io| read(io, version),
+            )?;
+            Ok((
+                meshw::MesVersion::decode(sched),
+                meshw::MesVersion::decode(kiq),
+            ))
+        })?;
+        check_mes_versions(sched, kiq)?;
         let live_sched =
             self.access(|io| read(io, u64::from(gc1 + meshw::RLC_CP_SCHEDULERS * 4)))?;
         let want = crate::amdgpu_cp_rdna3::kiq_rlc_schedulers_value(live_sched);
-        self.access(|io| write(io, u64::from(gc1 + meshw::RLC_CP_SCHEDULERS * 4), want))?;
-        // Descriptors first, then the HQD registers for each pipe
-        // (`mes_v11_0_queue_init_register`: live CP_HQD_VMID /
-        // CP_HQD_PQ_DOORBELL_CONTROL read after the pipe's selection).
+        self.access(|io| post_write(io, u64::from(gc1 + meshw::RLC_CP_SCHEDULERS * 4), want))?;
         self.mes_kiq.write_mqd().map_err(Error::Mes)?;
+        // Host-program only KIQ. Linux maps the scheduler's descriptor
+        // through KIQ MAP_QUEUES rather than directly activating its HQD.
+        let kiq_queue = &self.mes_kiq;
+        let mut io = Mmio(self.gpu.regs);
+        self.authority
+            .invoke(Op(|| {
+                with_grbm_selection(
+                    &mut io,
+                    gc1,
+                    meshw::grbm_select(meshw::MES_ME_ID, meshw::MES_KIQ_PIPE, 0, 0),
+                    |io| {
+                        let vmid = read(io, u64::from(gc0 + meshw::CP_HQD_VMID * 4))?;
+                        let doorbell =
+                            read(io, u64::from(gc0 + meshw::CP_HQD_PQ_DOORBELL_CONTROL * 4))?;
+                        let seq = kiq_queue.queue_init_sequence(
+                            gc0,
+                            gc1,
+                            meshw::MES_KIQ_PIPE,
+                            vmid,
+                            doorbell,
+                        );
+                        for step in &seq.steps {
+                            if let GfxStep::Write { addr, value } = step {
+                                post_write(io, u64::from(*addr), *value)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+            }))
+            .map_err(|_| Error::Revoked)??;
         self.mes_sched.write_mqd().map_err(Error::Mes)?;
-        for pipe in [meshw::MES_KIQ_PIPE, meshw::MES_SCHED_PIPE] {
-            let (live_vmid, live_doorbell) = self.access(|io| {
-                write(
-                    io,
-                    u64::from(gc1 + meshw::GRBM_GFX_CNTL * 4),
-                    meshw::grbm_select(meshw::MES_ME_ID, pipe, 0, 0),
-                )?;
-                let vmid = read(io, u64::from(gc0 + meshw::CP_HQD_VMID * 4))?;
-                let doorbell = read(io, u64::from(gc0 + meshw::CP_HQD_PQ_DOORBELL_CONTROL * 4))?;
-                Ok((vmid, doorbell))
-            })?;
-            let seq = if pipe == meshw::MES_KIQ_PIPE {
-                self.mes_kiq
-                    .queue_init_sequence(gc0, gc1, pipe, live_vmid, live_doorbell)
-            } else {
-                self.mes_sched
-                    .queue_init_sequence(gc0, gc1, pipe, live_vmid, live_doorbell)
-            };
-            self.apply_sequence(&seq)?;
+        let scratch_dw = gfx::ring_test_scratch_dword(gc1 / 4).ok_or(Error::Invalid)?;
+        let scratch = u64::from(scratch_dw) * 4;
+        self.access(|io| write(io, scratch, gfx::RING_TEST_SEED))?;
+        let bar2 = self.doorbells.region();
+        // SAFETY: this owner retains both queues, descriptors and BAR2.
+        // Only KIQ is active; scheduler mapping precedes every MES API.
+        unsafe {
+            self.mes_kiq.publish_scheduler_map_owned(
+                &self.mes_sched,
+                scratch_dw,
+                &bar2,
+                self.authority,
+            )
+        }
+        .map_err(Error::Mes)?;
+        let deadline = narf_time::Deadline::after_ms(100);
+        loop {
+            let observed = self.access(|io| read(io, scratch))?;
+            if observed == gfx::RING_TEST_EXPECT {
+                break;
+            }
+            if observed != gfx::RING_TEST_SEED || deadline.expired() {
+                return Err(Error::KiqRing { observed });
+            }
+            narf_scheduler::yield_now().await;
         }
         // SET_HW_RSRC via the sched pipe. `MesQueue::submit` pairs the
         // packet with a status query automatically; the API-status dword is
@@ -1180,28 +1929,44 @@ impl PhoenixColdBoot {
         let mut res = self.mes_sched.hw_resources(&PHOENIX_TOPOLOGY);
         res.gc_base = hw_segments(&self.gpu, ip::HW_ID_GC, &[(11, 0, 1)]);
         res.mmhub_base = hw_segments(&self.gpu, ip::HW_ID_MMHUB, &[(3, 0, 1)]);
-        res.osssys_base = hw_segments(&self.gpu, ip::HW_ID_OSSSYS, &[(6, 0, 0)]);
+        res.osssys_base = hw_segments(
+            &self.gpu,
+            ip::HW_ID_OSSSYS,
+            crate::amdgpu_ih_phoenix::PHOENIX_OSSSYS_VERSIONS,
+        );
         let mut packet = mes::build_set_hw_resources(&res);
         let bar2 = self.doorbells.region();
         // SAFETY: the doorbell region is this GPU's BAR2; the sched queue
         // is the coordinator's own.
-        unsafe { self.mes_sched.submit(&mut packet, 50, &bar2) }.map_err(Error::Mes)?;
-        // SET_HW_RSRC_1 (opcode 19) has no NARF builder: record the skip
-        // rather than failing the boot for any firmware ≥ 0x52.
-        let hw_rsrc_1_skipped = sched.version >= SET_HW_RSRC_1_MIN_VERSION;
-        if hw_rsrc_1_skipped {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: phoenix MES sched version {:#x} ≥ {:#x}; SET_HW_RSRC_1 skipped (no builder)",
-                sched.version, SET_HW_RSRC_1_MIN_VERSION
-            );
+        unsafe {
+            self.mes_sched
+                .submit_owned(&mut packet, 50, &bar2, self.authority)
+                .await
+        }
+        .map_err(Error::Mes)?;
+        let hw_rsrc_1_completed = requires_mes_resource1(sched.version);
+        if hw_rsrc_1_completed {
+            let mut packet = prepare_mes_resource1(&mut self.mes_resource1, self.authority)?;
+            // The reservation is already published, so rejection, timeout or
+            // capability revocation cannot return its page to the allocator.
+            // SAFETY: owned queue, pinned resource and permanent doorbells.
+            unsafe {
+                self.mes_sched
+                    .submit_owned(
+                        &mut packet,
+                        mes::SET_HW_RESOURCES_1_API_STATUS,
+                        &bar2,
+                        self.authority,
+                    )
+                    .await
+            }
+            .map_err(Error::Mes)?;
         }
         self.mes_proof = Some(MesProof {
             sched_version: sched.version,
             kiq_version: kiq.version,
             legacy_queue_map: sched.enable_legacy_queue_map(),
-            hw_rsrc_1_skipped,
+            hw_rsrc_1_completed,
         });
         Ok(())
     }
@@ -1211,21 +1976,63 @@ impl PhoenixColdBoot {
         // `map_legacy_queue` (ADD_QUEUE + `map_legacy_kq = 1`). NOT the
         // legacy `KiqScheduler` MAP_QUEUES packet, and NOT MES `add_queue`
         // (needs KFD process/gang contexts).
-        let args = self.compute.map_legacy_args();
+        self.compute
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .write_mqd()
+            .map_err(Error::Compute)?;
+        let args = self.compute.as_ref().ok_or(Error::Busy)?.map_legacy_args();
         let bar2 = self.doorbells.region();
         // SAFETY: the doorbell region is this GPU's BAR2; the sched queue
         // is the coordinator's own.
-        unsafe { self.mes_sched.map_legacy_queue(&args, &bar2) }.map_err(Error::Mes)?;
+        unsafe {
+            self.mes_sched
+                .map_legacy_owned(&args, &bar2, self.authority)
+                .await
+        }
+        .map_err(Error::Mes)?;
         Ok(())
     }
 
     async fn step_gfx_ring(&mut self) -> Result<(), Error> {
         // The GFX ring, same path as the compute ring.
-        let args = self.gfx.map_legacy_args(0, 0);
+        let args = self.gfx.as_ref().ok_or(Error::Busy)?.map_legacy_args(0, 0);
         let bar2 = self.doorbells.region();
         // SAFETY: the doorbell region is this GPU's BAR2; the sched queue
         // is the coordinator's own.
-        unsafe { self.mes_sched.map_legacy_queue(&args, &bar2) }.map_err(Error::Mes)?;
+        unsafe {
+            self.mes_sched
+                .map_legacy_owned(&args, &bar2, self.authority)
+                .await
+        }
+        .map_err(Error::Mes)?;
+        let csb = crate::amdgpu_clearstate::build_preamble(self.banks.gc1 / 4, 0)
+            .ok_or(Error::Invalid)?;
+        let (scratch, packet) = boot_ib_test_packet(self.banks.gc1)?;
+        self.access(|io| write(io, scratch, gfx::RING_TEST_SEED))?;
+        self.authority
+            .invoke(Op(|| {
+                // SAFETY: MES mapped the owned GFX queue; current device authority.
+                unsafe {
+                    self.gfx
+                        .as_mut()
+                        .ok_or(Error::Busy)?
+                        .start_gc11(&csb, &packet, &bar2)
+                        .map_err(Error::Queues)
+                }
+            }))
+            .map_err(|_| Error::Revoked)??;
+        let deadline = narf_time::Deadline::after_ms(100);
+        loop {
+            let observed = self.access(|io| read(io, scratch))?;
+            if observed == gfx::RING_TEST_EXPECT {
+                break;
+            }
+            if observed != gfx::RING_TEST_SEED || deadline.expired() {
+                return Err(Error::GfxRing { observed });
+            }
+            narf_scheduler::yield_now().await;
+        }
         Ok(())
     }
 
@@ -1247,10 +2054,7 @@ impl PhoenixColdBoot {
     }
 
     async fn step_ib_tests(&mut self) -> Result<(), Error> {
-        let gc1 = self.banks.gc1;
-        let scratch_dword = gfx::ring_test_scratch_dword(gc1).ok_or(Error::Invalid)?;
-        let scratch_byte = u64::from(scratch_dword) * 4;
-        let packet = gfx::build_ring_test_packet(gc1).ok_or(Error::Invalid)?;
+        let (scratch_byte, packet) = boot_ib_test_packet(self.banks.gc1)?;
         // SAFETY: the IB buffer is this coordinator's, 4 KiB,
         // identity-mapped; the packet is 3 dwords.
         unsafe {
@@ -1258,25 +2062,38 @@ impl PhoenixColdBoot {
                 core::ptr::write_volatile(self.ib_buf.cpu_mut_ptr_at::<u32>((i * 4) as u64), *dw);
             }
         }
+        self.ib_buf.flush().map_err(|_| Error::Revoked)?;
+        let bar2 = self.doorbells.region();
         // GFX ring test via IB.
         self.access(|io| write(io, scratch_byte, gfx::RING_TEST_SEED))?;
         // SAFETY: the GFX ring is the coordinator's own, bound in
-        // step_gfx_setup and mapped in step_gfx_ring; this is its first
-        // submission, so none overlaps.
-        let fence = unsafe {
-            self.gfx
-                .submit_ib(self.ib_buf.dma_addr().raw(), packet.len() as u32)
-        }
-        .map_err(Error::Queues)?;
-        let bar2 = self.doorbells.region();
-        // SAFETY: the doorbell region is this GPU's BAR2; the GFX ring is
-        // the coordinator's own.
-        unsafe { self.gfx.commit(&bar2) };
+        // step_gfx_setup and mapped in step_gfx_ring; the startup proof
+        // completed before this first IB submission.
+        let authority = self.authority;
+        let fence = authority
+            .invoke(Op(|| {
+                // SAFETY: exclusive mapped queue, owned IB and live invocation.
+                unsafe {
+                    self.gfx.as_mut().ok_or(Error::Busy)?.submit_gc11_probe(
+                        self.ib_buf.gpu_address(),
+                        packet.len() as u32,
+                        &bar2,
+                    )
+                }
+                .map_err(Error::Queues)
+            }))
+            .map_err(|_| Error::Revoked)??;
+
         // The fence must complete AND the scratch register must hold
         // `RING_TEST_EXPECT`.
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
         loop {
-            if self.gfx.fence_completed(&fence) {
+            if authority
+                .invoke(Op(|| {
+                    self.gfx.as_ref().is_some_and(|g| g.fence_completed(&fence))
+                }))
+                .map_err(|_| Error::Revoked)?
+            {
                 let v = self.access(|io| read(io, scratch_byte))?;
                 if v == gfx::RING_TEST_EXPECT {
                     break;
@@ -1294,17 +2111,30 @@ impl PhoenixColdBoot {
         // SAFETY: the compute ring is the coordinator's own, mapped
         // through MES in step_compute_queues; the GFX fence completed
         // above, so no submission overlaps.
-        let cfence = unsafe {
-            self.compute
-                .submit_ib(self.ib_buf.dma_addr().raw(), packet.len() as u32)
-        }
-        .map_err(Error::Queues)?;
-        // SAFETY: the doorbell region is this GPU's BAR2; the compute ring
-        // is the coordinator's own.
-        unsafe { self.compute.commit(&bar2) };
+        let cfence = authority
+            .invoke(Op(|| {
+                // SAFETY: exclusive mapped queue, owned IB and live invocation.
+                unsafe {
+                    self.compute.as_mut().ok_or(Error::Busy)?.submit_gc11_probe(
+                        self.ib_buf.gpu_address(),
+                        packet.len() as u32,
+                        &bar2,
+                    )
+                }
+                .map_err(Error::Queues)
+            }))
+            .map_err(|_| Error::Revoked)??;
+
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
         loop {
-            if self.compute.fence_completed(&cfence) {
+            if authority
+                .invoke(Op(|| {
+                    self.compute
+                        .as_ref()
+                        .is_some_and(|g| g.fence_completed(&cfence))
+                }))
+                .map_err(|_| Error::Revoked)?
+            {
                 let v = self.access(|io| read(io, scratch_byte))?;
                 if v == gfx::RING_TEST_EXPECT {
                     break;
@@ -1327,18 +2157,31 @@ impl PhoenixColdBoot {
                 crate::amdgpu_sdma::SdmaGeneration::V6,
             );
             b.fence(dst, seq).map_err(Error::SdmaPkt)?;
+            for _ in 0..4 {
+                b.nop().map_err(Error::SdmaPkt)?;
+            }
             b.bytes_written() / 4
         };
         let rptr = self.sdma.rptr_observed();
-        // SAFETY: the ring is the coordinator's own queue 0; `rptr` is the
-        // live writeback value.
-        unsafe { self.sdma.ring.submit(&staging[..nwords], rptr) }
-            .map_err(|e| Error::Queues(e.into()))?;
-        // SAFETY: the doorbell region is this GPU's BAR2.
-        unsafe { self.sdma.ring.ring_doorbell(&bar2) };
+        authority
+            .invoke(Op(|| {
+                // SAFETY: exclusive SDMA0 and BAR2, initialized ring and current cap.
+                unsafe {
+                    self.sdma
+                        .ring
+                        .submit(&staging[..nwords], rptr)
+                        .map_err(|e| Error::Queues(e.into()))?;
+                    self.sdma.ring.ring_doorbell(&bar2);
+                }
+                Ok(())
+            }))
+            .map_err(|_| Error::Revoked)??;
         let deadline = narf_time::Deadline::after_ms(IB_DEADLINE_MS);
         loop {
-            if self.sdma.fence_observed() >= seq {
+            if authority
+                .invoke(Op(|| self.sdma.fence_observed() == seq))
+                .map_err(|_| Error::Revoked)?
+            {
                 break;
             }
             if deadline.expired() {
@@ -1434,12 +2277,12 @@ impl PhoenixColdBoot {
     /// retire it (rebuild-only recovery — there is no `rearm`, because the
     /// rings' host write pointers live in contexts with no reset API).
     pub(crate) async fn quiesce_for_reset(&mut self) -> Result<(), Error> {
+        self.withdraw_clients();
         self.ih.disable().map_err(Error::Interrupts)
     }
-    /// PMFW mode-2 reset via the SMU (`GfxDeviceDriverReset`, MODE2). The
-    /// scratch3 save/restore + memsize wrapper Raphael's `mode2` performs is
-    /// a flagged remainder: it needs the Phoenix NBIO 7.4 banks, and NARF
-    /// has no NBIO 7.4 owner.
+    /// soc21_asic_reset -> smu_v13_0_4_mode2_reset: a synchronous
+    /// GfxDeviceDriverReset(MODE2) exchange. Linux's Phoenix path does not
+    /// use the Navi/Raphael PCI-config/scratch3 reset wrapper.
     pub(crate) async fn mode2_reset(&mut self) -> Result<(), Error> {
         // SAFETY: exclusive ownership; the GPU is quiesced.
         unsafe { self.smu.mode2_reset().await }.map_err(Error::Smu)

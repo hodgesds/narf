@@ -7,6 +7,10 @@
 //! Migrated from `narf-verification`'s mega-lib. Tests register
 //! under the `aml` subsystem so the runner groups output
 //! appropriately.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/{dspkginit.c,exoparg1.c}: error reporting retains
+//! AE_AML_UNINITIALIZED_ELEMENT distinctly from a valid integer zero.
 
 extern crate alloc;
 
@@ -99,6 +103,8 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::MethodNotFound => "method not found",
                 crate::AmlError::RecursionDepthExceeded => "recursion depth exceeded",
                 crate::AmlError::OperandValue => "stall operand too large",
+                crate::AmlError::UninitializedElement => "uninitialized package element",
+                crate::AmlError::ExecutionLimit => "execution resource limit",
                 crate::AmlError::UnsupportedOpcode => "unsupported opcode",
                 crate::AmlError::NoReturnValue => "no return value",
                 crate::AmlError::FieldAccess => "field access failed",
@@ -921,15 +927,9 @@ fn smoke_aml_resource_gpio_int_decode() -> TestResult {
     // GpioInt for a touchpad attention line: edge-triggered, active
     // low, single pin 130, parented to "\\_SB.GPIO".
     //
-    // Header (19 payload bytes from offset 3..22 in spec, i.e.
-    // payload[0..19]):
-    //   rev=1, conn_type=0 (Interrupt), gen_flags=2 bytes,
-    //   intr_io_flags=0x000A (edge|active-low: bit0=0, bits1-2=01,
-    //   actually we want polarity=1 for active-low → bits1-2=01 → 0x02;
-    //   bit3=shared=0, bit4=wake=0; bit0=0 means edge), so 0x0002.
-    //   pin_config=1 (pull-up), drive_strength=0, debounce=0,
-    //   pin_table_offset (from descriptor start) = 22 (just past header),
-    //   res_src_idx=0, res_src_name_offset = 22 + 2 (one pin) = 24.
+    // ACPI GPIO flags: bit0=1 is edge, bits1..2=1 is active-low.
+    // Descriptor offsets include the three-byte large-resource header.
+    // The fixed payload header is twenty bytes.
     //
     // Pins: 1 pin = 2 bytes, then resource source string + NUL.
     let res_src = b"\\_SB.GPIO\0";
@@ -948,7 +948,7 @@ fn smoke_aml_resource_gpio_int_decode() -> TestResult {
     buf.push(0x01); // rev
     buf.push(0x00); // conn_type=0 (Interrupt)
     buf.extend_from_slice(&0x0001u16.to_le_bytes()); // general flags (consumer)
-    buf.extend_from_slice(&0x0002u16.to_le_bytes()); // intr_io_flags: edge, active-low
+    buf.extend_from_slice(&0x0003u16.to_le_bytes()); // intr_io_flags: edge, active-low
     buf.push(0x01); // pin_config = pull-up
     buf.extend_from_slice(&0u16.to_le_bytes()); // drive strength
     buf.extend_from_slice(&50u16.to_le_bytes()); // debounce_timeout 500us

@@ -26,7 +26,15 @@ Two controller backends are provided. The AMD FCH driver covers the
 GPIO block on Zen-generation AMD laptops, where each pin is a single
 32-bit register carrying its status, enable, level, and polarity bits
 and the whole block shares one interrupt line that the ISR demultiplexes
-by scanning pin status. The Intel PCH driver targets the GPIO
+by scanning pin status. Its platform probe retains an `ioremap(Device)`
+mapping of the full `_CRS` window, shared by pin operations and the ISR;
+physical addresses are never dereferenced after identity-map teardown.
+The shared ExtendedIrq route decodes edge/level from bit1 and polarity from
+bit2. Pin configuration follows the AMD register layout, waits boundedly for
+debounce settling while masked, and dispatches the summary before clearing
+RW1C status and issuing the GPIO master EOI. Reserved register slots are
+rejected. Only the matched controller's scalar Name data is prepared before
+its `_STA` and `_CRS`; platform-wide AML initialization is not performed. The Intel PCH driver targets the GPIO
 communities on Tiger Lake through Meteor Lake; it currently performs
 discovery and registration — decoding the per-community MMIO regions
 from `_CRS` and publishing the controller so i2c-hid can resolve its

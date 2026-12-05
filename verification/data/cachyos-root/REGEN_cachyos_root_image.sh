@@ -44,6 +44,17 @@
 #   CACHYOS_ROOT_HOOK=<script>   run as the image's root with the rootfs path
 #                                as $1, after the configuration and before
 #                                the subvolume split (users, units, files)
+#
+# CACHYOS_ROOT_LAYOUT=luks-ext4 builds the other installed layout NARF boots
+# on bare metal (the 21ME's): an ext4 root inside a LUKS1 container, with
+# the installer's crypttab and fstab and its /crypto_keyfile.bin. This script
+# then stops at the filesystems: it writes the ext4 root and the ESP to
+# $CACHYOS_ROOT_WORK/root.ext4 and esp.fat, and cargo narf wraps the ext4 in
+# LUKS1 and assembles the GPT disk (no device mapper on the host). Required:
+#   CACHYOS_ROOT_LUKS_UUID=<uuid>   the container's UUID (crypttab, fstab)
+#   CACHYOS_ROOT_EXT4_UUID=<uuid>   the ext4 filesystem's UUID
+#   CACHYOS_ROOT_KEYFILE=<file>     installed as /crypto_keyfile.bin, mode 000
+# Optional: CACHYOS_ROOT_EXT4_MIB=<n> (default: the rootfs size plus 50%).
 set -euo pipefail
 
 ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -51,6 +62,16 @@ OUT="${CACHYOS_ROOT_IMG:-$ROOT/target/narf-cachyos-root.img}"
 WORK="${CACHYOS_ROOT_WORK:-$ROOT/target/cachyos-root-work}"
 STAGE="$WORK/stage"
 R="$STAGE/@"
+LAYOUT="${CACHYOS_ROOT_LAYOUT:-btrfs}"
+case "$LAYOUT" in
+  btrfs) ;;
+  luks-ext4)
+    : "${CACHYOS_ROOT_LUKS_UUID:?luks-ext4 needs CACHYOS_ROOT_LUKS_UUID}"
+    : "${CACHYOS_ROOT_EXT4_UUID:?luks-ext4 needs CACHYOS_ROOT_EXT4_UUID}"
+    : "${CACHYOS_ROOT_KEYFILE:?luks-ext4 needs CACHYOS_ROOT_KEYFILE}"
+    ;;
+  *) echo "cachyos-root: unknown CACHYOS_ROOT_LAYOUT=$LAYOUT" >&2; exit 2 ;;
+esac
 
 # Fixed identities, so the smoke's cmdline is static. Keep in sync with
 # build/cargo-narf/src/cachyos_root.rs.
@@ -155,7 +176,27 @@ fi
 echo "cachyos-root: configuring the image"
 in_ns /bin/bash -c '
   set -euo pipefail
-  R="$1"; STAGE="$2"; BTRFS_UUID="$3"; ESP_UUID="$4"
+  R="$1"; STAGE="$2"; BTRFS_UUID="$3"; ESP_UUID="$4"; LAYOUT="$6"
+  LUKS_UUID="$7"; KEYFILE="$8"
+  if [ "$LAYOUT" = luks-ext4 ]; then
+    # The 21ME installer'"'"'s fstab and crypttab, with this image'"'"'s UUIDs.
+    cat > "$R/etc/fstab" <<EOF
+# /etc/fstab: static file system information.
+#
+# <file system>             <mount point>  <type>  <options>  <dump>  <pass>
+UUID=$ESP_UUID                            /boot/efi      vfat    defaults,umask=0077 0 2
+/dev/mapper/luks-$LUKS_UUID /              ext4    defaults,noatime,commit=60 0 1
+tmpfs                                     /tmp           tmpfs   defaults,noatime,mode=1777 0 0
+EOF
+    cat > "$R/etc/crypttab" <<EOF
+# Configuration for encrypted block devices.
+# See crypttab(5) for details.
+
+# <name>               <device>                         <password>    <options>
+luks-$LUKS_UUID UUID=$LUKS_UUID /crypto_keyfile.bin luks
+EOF
+    install -m 000 "$KEYFILE" "$R/crypto_keyfile.bin"
+  else
   # The host fstab, with this image'"'"'s UUIDs.
   cat > "$R/etc/fstab" <<EOF
 # /etc/fstab: static file system information.
@@ -172,6 +213,7 @@ UUID=$BTRFS_UUID /var/tmp       btrfs   subvol=/@tmp,defaults,noatime,compress=z
 UUID=$BTRFS_UUID /var/log       btrfs   subvol=/@log,defaults,noatime,compress=zstd:1 0 0
 tmpfs                                     /tmp           tmpfs   defaults,noatime,mode=1777 0 0
 EOF
+  fi
   echo cachyos-narf > "$R/etc/hostname"
   # A fixed machine-id: an empty one makes systemd treat the boot as a
   # first boot and systemd-firstboot would prompt on the console.
@@ -201,6 +243,11 @@ EOF
   if [ -n "$5" ]; then
     /bin/bash "$5" "$R"
   fi
+  if [ "$LAYOUT" = luks-ext4 ]; then
+    # One filesystem: no subvolumes to split out.
+    mkdir -p "$R/boot/efi"
+    exit 0
+  fi
   # CachyOS subvolumes: the mount points stay as empty directories in @,
   # their contents move into the matching subvolume.
   for pair in home:@home root:@root srv:@srv var/cache:@cache var/tmp:@tmp var/log:@log; do
@@ -223,15 +270,36 @@ EOF
   mkdir -p "$R/boot/efi"
   # The pacman package cache is a separate directory, never inside @cache.
   rm -rf "$STAGE/@cache/pacman/pkg"/* 2>/dev/null || true
-' -- "$R" "$STAGE" "$BTRFS_UUID" "$ESP_UUID" "${CACHYOS_ROOT_HOOK:-}"
+' -- "$R" "$STAGE" "$BTRFS_UUID" "$ESP_UUID" "${CACHYOS_ROOT_HOOK:-}" "$LAYOUT" \
+  "${CACHYOS_ROOT_LUKS_UUID:-}" "${CACHYOS_ROOT_KEYFILE:-}"
 
 # --------------------------------------------------------------- disks ---
 echo "cachyos-root: building filesystems"
+make_esp() {
+  rm -f "$WORK/esp.fat"
+  truncate -s "${ESP_MIB}M" "$WORK/esp.fat"
+  mkfs.fat -F 32 -i "$ESP_VOLID" -n EFI "$WORK/esp.fat" >/dev/null
+  mmd -i "$WORK/esp.fat" ::/EFI ::/EFI/BOOT
+  printf 'NARF cachyos-root-smoke ESP\n' > "$WORK/esp-readme.txt"
+  mcopy -i "$WORK/esp.fat" "$WORK/esp-readme.txt" ::/EFI/BOOT/README.TXT
+}
+if [ "$LAYOUT" = luks-ext4 ]; then
+  # mkfs.ext4 with the host's defaults (the installer's), populated from the
+  # rootfs as uid 0 of the namespace so ownership is the image's own.
+  used=$(in_ns du -sm "$R" | cut -f1)
+  EXT4_MIB="${CACHYOS_ROOT_EXT4_MIB:-$(( used + used / 2 + 256 ))}"
+  rm -f "$WORK/root.ext4"
+  truncate -s "${EXT4_MIB}M" "$WORK/root.ext4"
+  in_ns mkfs.ext4 -q -F -U "$CACHYOS_ROOT_EXT4_UUID" -d "$R" "$WORK/root.ext4"
+  make_esp
+  echo "cachyos-root: wrote $WORK/root.ext4 (ext4 UUID=$CACHYOS_ROOT_EXT4_UUID, ${EXT4_MIB} MiB) and $WORK/esp.fat"
+  exit 0
+fi
 FEATURES="free-space-tree,no-holes"
 if [ "$BGT" = 1 ]; then
   FEATURES="block-group-tree,$FEATURES"
 fi
-rm -f "$WORK/root.btrfs" "$WORK/esp.fat"
+rm -f "$WORK/root.btrfs"
 truncate -s "${BTRFS_MIB}M" "$WORK/root.btrfs"
 in_ns mkfs.btrfs -q -f -U "$BTRFS_UUID" -L cachyos -n 16384 -s 4096 \
   -O "$FEATURES" --compress "$COMPRESS" --rootdir "$STAGE" \
@@ -239,11 +307,7 @@ in_ns mkfs.btrfs -q -f -U "$BTRFS_UUID" -L cachyos -n 16384 -s 4096 \
   --subvol rw:@cache --subvol rw:@tmp --subvol rw:@log \
   "$WORK/root.btrfs"
 
-truncate -s "${ESP_MIB}M" "$WORK/esp.fat"
-mkfs.fat -F 32 -i "$ESP_VOLID" -n EFI "$WORK/esp.fat" >/dev/null
-mmd -i "$WORK/esp.fat" ::/EFI ::/EFI/BOOT
-printf 'NARF cachyos-root-smoke ESP\n' > "$WORK/esp-readme.txt"
-mcopy -i "$WORK/esp.fat" "$WORK/esp-readme.txt" ::/EFI/BOOT/README.TXT
+make_esp
 
 ESP_START=2048
 ESP_SECTORS=$((ESP_MIB * 2048))

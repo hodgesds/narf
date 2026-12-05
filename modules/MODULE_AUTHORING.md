@@ -377,6 +377,12 @@ So the surface is small and grows deliberately. Today:
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
 | `narf_led_audio_mic_muted` | `() -> u8` | current audio mic-mute state (0/1) from the LED core; no cap |
 
+The `more` TX metadata bit is an optional batching hint. PCI and USB
+plain-frame callbacks may enqueue or ring each frame immediately; a burst
+hint alone does not require an offload callback. Checksum, TSO and VLAN
+insertion requests still require explicit support and remain rejected by
+plain-frame adapters and the default `Nic::transmit_meta` implementation.
+
 Declare them as you would any foreign function:
 
 ```rust

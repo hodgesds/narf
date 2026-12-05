@@ -64,7 +64,7 @@ impl ModuleTxQueue {
             .map(|iface| iface.tx_callback)
             .ok_or(TxRefusal::Dropped)?;
         let metadata = callback.supports_metadata();
-        if (!metadata && meta != narf_net::TxMeta::plain())
+        if !callback.accepts_metadata(meta)
             || !(14..=if metadata { 16384 } else { 1514 }).contains(&frame.len())
             || self.cap.invoke(DeviceOp(|| ())).is_err()
         {

@@ -57,7 +57,8 @@ All code is derived strictly from the references below.
   takes a `DeviceCaps` carrying the device's userspace-visible
   identity — `name`, `phys`, `uniq`, `InputId` (`bustype` / `vendor`
   / `product` / `version`, Linux `struct input_id`) — plus an
-  `INPUT_PROP_*` property bitmap (`propbit`), alongside the existing
+  `INPUT_PROP_*` property bitmap (`propbit`), including `POINTING_STICK`
+  for a detected relative pointing stick, alongside the existing
   key/rel/abs capability bitmaps and per-axis `AxisInfo` ranges.
   Producers fill the identity from their discovering transport;
   `DeviceCaps::default()` keeps the historical synthetic identity
@@ -97,7 +98,10 @@ All code is derived strictly from the references below.
   `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE`, single-touch
   `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the primary
   slot, integrated-button edges, and exactly one `SYN_REPORT` per
-  non-empty frame.
+  non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
+  `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
+  and clears them on final release. Nodes without those capabilities, including
+  touchscreens, receive no finger-tool events.
 - `goodix`: clean-room GT911 codec. I²C address constants,
   status-byte decoder (buffer-ready / large-detect / have-key /
   4-bit touch count), TouchPoint parser (track-id + LE 16-bit

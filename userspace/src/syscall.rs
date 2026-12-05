@@ -26,6 +26,13 @@
 //!
 //! Unregistered numbers surface `NarfStatus::InvalidOp` (value =
 //! 1 on the wire — `InvalidOp` discriminant in `abi::NarfStatus`).
+//!
+//! Namespace diagnostic reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! fs/namespace.c::do_loopback, fs/stat.c::vfs_statx and fs/namei.c::path_openat
+//! distinguish the failing pathname operation; systemd 4fb9fbd68af678936a737e45827cf9a336c01709,
+//! src/core/{exec-invoke.c,namespace.c} stage pressure-path mounts separately
+//! from the earlier chmod/chown. The selected cold trace below is NARF-specific
+//! diagnostics, not copied Linux code or a change to those syscall semantics.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -4095,6 +4102,126 @@ fn is_reportable_syscall_error(value: u64) -> bool {
         && v != -10 /* ECHILD */
 }
 
+// ENOENT is normally a benign probe, but can terminate namespace setup.
+// Admission runs only for a selected task's actual ENOENT in errors-only mode.
+#[cfg(feature = "syscall-trace")]
+fn namespace_enoent_stage(name: &str, path: Option<&str>) -> Option<&'static str> {
+    match name {
+        "mount" | "umount2" | "move_mount" | "mount_setattr" | "open_tree" | "open_tree_attr"
+        | "fspick" | "pivot_root" | "chroot" => Some("namespace-mount"),
+        "openat" | "openat2" | "open" | "statx" | "newfstatat" | "stat" | "lstat"
+            if path.and_then(|path| path.rsplit('/').next()) == Some("memory.pressure") =>
+        {
+            Some(if matches!(name, "open" | "openat" | "openat2") {
+                "pressure-open"
+            } else {
+                "pressure-stat"
+            })
+        }
+        _ => None,
+    }
+}
+
+// Only pathname arguments are decoded: no argv, environment, mount options,
+// fsconfig values, file contents or unrelated syscall buffers.
+#[cfg(feature = "syscall-trace")]
+fn namespace_trace_path_arg(name: &str, args: &SyscallArgs) -> Option<(i64, u64)> {
+    match name {
+        "openat" | "openat2" | "statx" | "newfstatat" | "open_tree" | "open_tree_attr"
+        | "fspick" | "mount_setattr" | "move_mount" => {
+            Some((i64::from(args.arg0 as i32), args.arg1))
+        }
+        "open" | "stat" | "lstat" | "umount2" | "chroot" | "pivot_root" => Some((-100, args.arg0)),
+        "mount" => Some((-100, args.arg1)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "syscall-trace")]
+fn selected_namespace_enoent(name: &str, args: &SyscallArgs) -> Option<&'static str> {
+    if let Some(stage) = namespace_enoent_stage(name, None) {
+        return Some(stage);
+    }
+    let (dirfd, pointer) = namespace_trace_path_arg(name, args)?;
+    let path = if pointer == 0 && name == "statx" && args.arg2 & 0x1000 != 0 {
+        alloc::string::String::new()
+    } else {
+        crate::handlers::copy_user_cstr(pointer, 4096)?
+    };
+    // AT_EMPTY_PATH stat probes name an already opened inode. Include its
+    // actual retained name when the raw pathname is empty.
+    let empty_fd_path = (path.is_empty() && dirfd >= 0)
+        .then(|| {
+            crate::handlers::fd_path_for_task(crate::handlers::current_task_id(), dirfd as u32)
+        })
+        .flatten();
+    namespace_enoent_stage(
+        name,
+        if path.is_empty() {
+            empty_fd_path.as_deref()
+        } else {
+            Some(&path)
+        },
+    )
+}
+
+#[cfg(feature = "syscall-trace")]
+fn trace_namespace_enoent_paths(name: &str, args: &SyscallArgs, stage: &str) {
+    use core::fmt::Write as _;
+    let task = crate::handlers::current_task_id();
+    let path = |role: &str, dirfd: i64, pointer: u64| {
+        let raw = if pointer == 0 && name == "statx" && args.arg2 & 0x1000 != 0 {
+            Some(alloc::string::String::new())
+        } else {
+            crate::handlers::copy_user_cstr(pointer, 4096)
+        };
+        let base = (dirfd >= 0)
+            .then(|| crate::handlers::fd_path_for_task(task, dirfd as u32))
+            .flatten();
+        let effective = raw.as_ref().map(|raw| {
+            if raw.is_empty() && dirfd >= 0 {
+                base.clone().ok_or(-9)
+            } else {
+                crate::handlers::resolve_at_path(task, dirfd, raw)
+            }
+        });
+        let host = if raw.as_deref() == Some("") && dirfd >= 0 {
+            crate::mqueue::fd_path(task, dirfd as u32)
+        } else {
+            effective
+                .as_ref()
+                .and_then(|effective| effective.as_ref().ok())
+                .map(|effective| crate::handlers::resolve_cwd_path(task, effective))
+        };
+        // mount_nofollow uses a proc-fd target. Report that extra anchor
+        // explicitly rather than claiming the procfs pathname is its inode.
+        let magic = raw.as_deref().and_then(|raw| {
+            raw.strip_prefix("/proc/self/fd/")
+                .or_else(|| raw.strip_prefix("/proc/thread-self/fd/"))
+                .and_then(|number| number.parse::<u32>().ok())
+                .and_then(|fd| crate::handlers::fd_path_for_task(task, fd))
+        });
+        let _ = writeln!(narf_console::ConsoleOnlyWriter,
+            "NSENOENT t={task} stage={stage} op={name} role={role} dfd={dirfd} base={base:?} raw={raw:?} effective={effective:?} host={host:?} procfd={magic:?}");
+    };
+    if let Some((dirfd, pointer)) = namespace_trace_path_arg(name, args) {
+        path(
+            if name == "move_mount" {
+                "source"
+            } else {
+                "path"
+            },
+            dirfd,
+            pointer,
+        );
+    }
+    if name == "move_mount" {
+        path("target", i64::from(args.arg2 as i32), args.arg3);
+    } else if name == "pivot_root" {
+        path("put_old", -100, args.arg1);
+    }
+}
+
 /// Sandbox/exec setup syscalls. In errors-only mode these are ALSO logged at
 /// ENTRY (with decoded paths) even when they succeed, so the trace shows a
 /// service's mount/namespace/exec SEQUENCE and exactly where it stops — the
@@ -4254,7 +4381,6 @@ pub(crate) enum SyscallTraceParkEvent {
     Deadline,
     IoLatch,
     PollRecheck,
-    TimerFull,
     NoContext,
     NoHook,
 }
@@ -4269,7 +4395,6 @@ impl SyscallTraceParkEvent {
             Self::Deadline => TRACE_RATE_PARK_DEADLINE,
             Self::IoLatch => TRACE_RATE_PARK_IO_LATCH,
             Self::PollRecheck => TRACE_RATE_PARK_POLL_RECHECK,
-            Self::TimerFull => TRACE_RATE_PARK_TIMER_FULL,
             Self::NoContext => TRACE_RATE_PARK_NO_CONTEXT,
             Self::NoHook => TRACE_RATE_PARK_NO_HOOK,
         }
@@ -4761,7 +4886,12 @@ pub fn kernel_syscall_entry_plain_with_state(
         if syscall_trace_relevant(n) && !(parked_now && trace_was_parked) {
             use core::fmt::Write as _;
             let errors_only = trace_errors_only();
-            if !errors_only || is_reportable_syscall_error(r.value) {
+            let namespace_enoent = if errors_only && r.value as i64 == -2 {
+                selected_namespace_enoent(table.name_of(n).unwrap_or("?"), args)
+            } else {
+                None
+            };
+            if !errors_only || is_reportable_syscall_error(r.value) || namespace_enoent.is_some() {
                 let _ = writeln!(
                     narf_console::ConsoleOnlyWriter,
                     "SYSR t={} {} = {} ({:#x}) st={:?} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ms={}",
@@ -4780,6 +4910,9 @@ pub fn kernel_syscall_entry_plain_with_state(
                 // path args HERE to show which file/mount the failing op targeted.
                 if errors_only {
                     trace_syscall_paths(table.name_of(n).unwrap_or("?"), args);
+                    if let Some(stage) = namespace_enoent {
+                        trace_namespace_enoent_paths(table.name_of(n).unwrap_or("?"), args, stage);
+                    }
                 }
             }
         }
@@ -5796,6 +5929,68 @@ mod from_raw_tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/syscall", smoke_syscall_from_raw_matches_tables);
+
+    #[cfg(feature = "syscall-trace")]
+    fn smoke_namespace_enoent_trace_admits_only_selected_paths() -> TestResult {
+        for operation in [
+            "mount",
+            "move_mount",
+            "mount_setattr",
+            "open_tree",
+            "pivot_root",
+        ] {
+            if super::namespace_enoent_stage(operation, None) != Some("namespace-mount") {
+                return TestResult::Fail("fatal namespace ENOENT would be hidden");
+            }
+        }
+        for operation in ["openat", "openat2", "statx", "newfstatat"] {
+            if super::namespace_enoent_stage(operation, Some("memory.pressure")).is_none()
+                || super::namespace_enoent_stage(
+                    operation,
+                    Some("/sys/fs/cgroup/system.slice/polkit.service/memory.pressure"),
+                )
+                .is_none()
+            {
+                return TestResult::Fail("pressure open/stat failure would be hidden");
+            }
+            for unrelated in [
+                "",
+                "/etc/shadow",
+                "notmemory.pressure",
+                "memory.pressure.old",
+                "memory.pressure/child",
+            ] {
+                if super::namespace_enoent_stage(operation, Some(unrelated)).is_some() {
+                    return TestResult::Fail("ENOENT trace admits unrelated pathname probes");
+                }
+            }
+        }
+        if super::namespace_enoent_stage("execve", Some("memory.pressure")).is_some()
+            || super::namespace_enoent_stage("write", Some("memory.pressure")).is_some()
+            || super::is_reportable_syscall_error((-2i64) as u64)
+        {
+            return TestResult::Fail("ENOENT admission escaped the scoped diagnostic");
+        }
+        let args = super::SyscallArgs {
+            arg0: u32::MAX as u64 - 99,
+            arg1: 7,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+            arg5: 0,
+        };
+        if super::namespace_trace_path_arg("statx", &args) != Some((-100, 7))
+            || super::namespace_trace_path_arg("fsconfig", &args).is_some()
+        {
+            return TestResult::Fail("diagnostic dirfd width or argument selection");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "syscall-trace")]
+    kernel_test_in!(
+        "userspace/syscall",
+        smoke_namespace_enoent_trace_admits_only_selected_paths
+    );
 
     fn smoke_restart_pending_requires_exact_rewind() -> TestResult {
         const ENTRY: u64 = 0x0042_05a4;

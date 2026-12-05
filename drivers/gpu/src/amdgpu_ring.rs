@@ -63,7 +63,8 @@
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId, MmioRegion};
+use crate::amdgpu_kernel_memory::{Allocator, Memory};
+use narf_driver_runtime::MmioRegion;
 
 /// Doorbell BAR (BAR2 on Vega/Navi). Each per-queue doorbell is a quadword, so
 /// slot N lives at byte offset `N * 8`.
@@ -147,14 +148,17 @@ pub enum DoorbellKind {
 /// host has to wait on the GPU; small enough that one 4-KiB DMA
 /// page covers the full ring.
 pub const RING_SIZE_DW: usize = 1024;
-const RING_BYTES: usize = RING_SIZE_DW * 4;
+/// Linux GC11: max_dw=1024 with two hardware submissions in flight.
+pub(crate) const GC11_RING_SIZE_DW: usize = 2 * 1024;
 
 /// One GFX, compute, SDMA or VCN submission ring. Backed by a DMA-coherent
 /// page; the GPU reads from `phys_addr()` directly.
 #[derive(Debug)]
 pub struct Ring {
     /// DMA-coherent backing of the ring buffer.
-    backing: DmaBuffer,
+    backing: Memory,
+    /// Logical capacity; MQDs, wrapping and free-space checks share it.
+    capacity_dw: usize,
     /// Host-side write pointer, in dwords ever written. Free-running: masked
     /// only when indexing. See the module header.
     wptr_dw: u64,
@@ -211,8 +215,30 @@ impl Ring {
     /// QWORD index space; see [`DOORBELL_STRIDE_BYTES`]. `kind` selects the
     /// doorbell payload, which differs per engine; see [`DoorbellKind`].
     pub fn new(queue_idx: u16, kind: DoorbellKind) -> Result<Self, RingError> {
-        let backing =
-            alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| RingError::NoMemory)?;
+        Self::new_with_allocator(queue_idx, kind, &Allocator::Coherent)
+    }
+    pub(crate) fn new_with_allocator(
+        queue_idx: u16,
+        kind: DoorbellKind,
+        allocator: &Allocator,
+    ) -> Result<Self, RingError> {
+        Self::new_sized(queue_idx, kind, allocator, RING_SIZE_DW)
+    }
+    pub(crate) fn new_sized(
+        queue_idx: u16,
+        kind: DoorbellKind,
+        allocator: &Allocator,
+        capacity_dw: usize,
+    ) -> Result<Self, RingError> {
+        let bytes = capacity_dw
+            .checked_mul(4)
+            .filter(|_| {
+                capacity_dw >= 2
+                    && capacity_dw.is_power_of_two()
+                    && capacity_dw <= u32::MAX as usize
+            })
+            .ok_or(RingError::TooLarge)?;
+        let backing = allocator.allocate(bytes).map_err(|_| RingError::NoMemory)?;
         // Fill with the NOP PACKET. This used to write zeros, described as
         // "PM4 TYPE0 with count 0 = a benign 1-dword no-op" — it is not one.
         // A zero dword IS a TYPE0 header, naming register 0 with a count of 0,
@@ -221,12 +247,20 @@ impl Ring {
         // would walk the rest of the ring writing zeros into register 0.
         // SAFETY: identity-mapped DMA-coherent page; we own it.
         unsafe {
-            for i in 0..RING_SIZE_DW {
-                core::ptr::write_volatile(backing.cpu_mut_ptr_at::<u32>((i * 4) as u64), NOP_DW);
+            for i in 0..capacity_dw {
+                core::ptr::write_volatile(
+                    backing.cpu_mut_ptr_at::<u32>((i * 4) as u64),
+                    if kind == DoorbellKind::Sdma {
+                        0
+                    } else {
+                        NOP_DW
+                    },
+                );
             }
         }
         Ok(Self {
             backing,
+            capacity_dw,
             wptr_dw: 0,
             doorbell_off: queue_idx as u64 * DOORBELL_STRIDE_BYTES,
             kind,
@@ -237,8 +271,16 @@ impl Ring {
     /// Phys address of the ring's first dword. Programmed into
     /// the GPU's CP_RB_BASE / SDMA_GFX_RB_BASE registers at GFX
     /// bring-up.
+    pub(crate) fn is_vram(&self) -> bool {
+        self.backing.is_vram()
+    }
+
+    pub(crate) fn capacity_dw(&self) -> usize {
+        self.capacity_dw
+    }
+
     pub fn phys_addr(&self) -> u64 {
-        self.backing.dma_addr().raw()
+        self.backing.gpu_address()
     }
 
     /// Host write-pointer, in dwords ever written.
@@ -253,7 +295,7 @@ impl Ring {
 
     /// Dwords that may be written without overwriting unconsumed commands.
     pub fn free_dw(&self, rptr_dw: u64) -> u64 {
-        (RING_SIZE_DW as u64).saturating_sub(self.used_dw(rptr_dw))
+        (self.capacity_dw as u64).saturating_sub(self.used_dw(rptr_dw))
     }
 
     /// One dword at the masked index, for tests and for dumping a hung ring.
@@ -261,7 +303,7 @@ impl Ring {
     /// # Safety
     /// The ring's backing must still be mapped.
     pub unsafe fn peek(&self, index_dw: u64) -> u32 {
-        let off = (index_dw & (RING_SIZE_DW as u64 - 1)) * 4;
+        let off = (index_dw & (self.capacity_dw as u64 - 1)) * 4;
         // SAFETY: the index is masked into the ring, and the caller holds the
         // backing alive.
         unsafe { core::ptr::read_volatile(self.backing.cpu_ptr_at::<u32>(off)) }
@@ -272,7 +314,7 @@ impl Ring {
     /// # Safety
     /// The caller has already checked there is room.
     unsafe fn put(&mut self, value: u32) {
-        let off = (self.wptr_dw & (RING_SIZE_DW as u64 - 1)) * 4;
+        let off = (self.wptr_dw & (self.capacity_dw as u64 - 1)) * 4;
         // SAFETY: the offset is masked into the ring's own page.
         unsafe {
             core::ptr::write_volatile(self.backing.cpu_mut_ptr_at::<u32>(off), value);
@@ -342,7 +384,7 @@ impl Ring {
     /// engine additionally requires the GFX firmware to be
     /// loaded; otherwise the ring sits idle.
     pub unsafe fn submit(&mut self, packet: &[u32], rptr_dw: u64) -> Result<u64, RingError> {
-        if packet.len() > RING_SIZE_DW {
+        if packet.len() > self.capacity_dw {
             return Err(RingError::TooLarge);
         }
         // The check is against what the GPU has CONSUMED, not against the end
@@ -393,6 +435,9 @@ impl Ring {
     /// caller owns the doorbell range exclusively while this queue is alive.
     pub unsafe fn ring_doorbell(&self, bar2: &MmioRegion) {
         let payload = self.doorbell_payload();
+        if self.backing.flush().is_err() {
+            return;
+        }
         // SAFETY: caller-asserted ownership; the offset is a multiple of
         // DOORBELL_STRIDE_BYTES and so quadword-aligned.
         unsafe {

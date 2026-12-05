@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: definitive vif detach discards staged RX as Linux
+// net/mac80211/iface.c::ieee80211_do_stop and rx.c's running-vif gate do,
+// reference b90c984d615e8ce2af96f5b1411a962d83fed2ad. Bounded worker turns
+// follow drivers/net/wireless/ath/ath11k/pcic.c::ath11k_pcic_ext_grp_napi_poll.
+// Adapts NARF's runtime
+// handoff queues, drivers/wireless/ath11k/src/ath11k/runtime.rs,
+// https://github.com/hodgesds/narf at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! The `wlan%d` network interface: `narf_net::Interface` (frame rings,
 //! MAC, MTU, carrier) + `narf_wireless::WirelessNetIface` (scan /
@@ -1135,6 +1142,10 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             let mut m = self.mac.lock().await;
             if m.vif().is_some() {
                 self.do_stop(&mut m).await;
+            } else {
+                // A previously closed vif still needs definitive RX discard
+                // before its worker exits and the slot can be reused.
+                self.shared.lock().await.detach_vdev(self.vdev_id);
             }
         }
         self.shared.release_scan(self.vdev_id);
@@ -1267,17 +1278,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             let mut g = self.shared.lock().await;
             // ath11k_mac_vif_txmgmt_idr_remove; the ath11k_vif (and its
             // ath11k_dp_vdev_tx_attach state) goes with this vif only.
-            g.drop_vdev_mgmt(self.vdev_id);
-            // ieee80211_do_stop frees what is still waiting for a status.
-            if let Some(vdev) = g.vdev_mut(self.vdev_id) {
-                vdev.link.vif = None;
-                let pending: Vec<u32> = vdev.ack_frames.ids().collect();
-                for id in pending {
-                    vdev.ack_frames.remove(id);
-                    vdev.ack_status
-                        .push_back((id, super::txq::TxStatus::DROPPED));
-                }
-            }
+            g.detach_vdev(self.vdev_id);
         }
         if self.shared.release_radio_mac() {
             m.stop().await;
@@ -2195,6 +2196,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             if self.deleted.load(Ordering::Acquire) || self.shared.is_dead() {
                 return;
             }
+            // An already-pending shared IRQ must not consume another whole
+            // service turn inside this executor poll.
+            narf_scheduler::yield_now().await;
             self.shared.irq.wait(self.shared.slice_ms).await;
         }
     }

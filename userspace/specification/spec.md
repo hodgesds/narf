@@ -438,7 +438,18 @@ descriptor's file. `f_fsid` is the filesystem's own where it derives one
 (ext2 and btrfs from their UUIDs, FUSE none), otherwise the encoded device
 `st_dev` reports (`simple_statfs`, the block filesystems).
 `open_tree(OPEN_TREE_CLONE)` clones the selected mount. Adding `AT_RECURSIVE`
-includes its child mounts. A plain bind of the installed root therefore exposes
+includes its child mounts. A relative lookup from a detached mount fd clones
+the selected inode, reroots its directory/file adapter, and retains only
+recursive descendants below it with paths rebased to the new root. Detached
+lookup follows ordinary symlinks with the 40-link limit, honors final nofollow,
+clamps dot-dot at the detached root, and rejects traversal through a file.
+An absolute symlink restarts at the caller's filesystem root, retaining the
+same symlink-hop budget; a detached dirfd does not create a chroot.
+The descriptor reports the selected file type, inode and owner; an empty
+AT_EMPTY_PATH lookup can retain a file root. This follows Linux
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`, `fs/namespace.c::vfs_open_tree`,
+`copy_tree` and `clone_mnt`. It does not establish the cause of the captured
+Polkit namespace failure. A plain bind of the installed root therefore exposes
 the on-disk directory beneath a mounted `/run`.
 
 The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
@@ -470,13 +481,20 @@ deny. The id-map proc files retain host-absolute namespace-owner inode IDs,
 matching Linux `task_dump_owner()` and allowing the creator to open them
 before the first map is installed.
 
+`statx(fd, NULL/"", AT_EMPTY_PATH, ...)` returns the mount-root attribute
+retained by that open description, including O_PATH file and directory roots.
+Dup, fork and descriptor transfer share it; a later overmount or detach does
+not reclassify an older descriptor by its pathname. Anonymous/O_TMPFILE
+inodes are not mount roots.
+
 Linux `statx(2)` returns a stable `STATX_MNT_ID` whenever the resolved path
 has a covering NARF mount, even when the request mask names only basic fields.
 This is a deliberately useful Linux-permitted superset: service managers use
 the mount ID together with type and inode to decide whether inherited API
 filesystems are already mounted. `STATX_ATTR_MOUNT_ROOT` is advertised on
-every response and set exactly when the resolved path is the visible mount
-root, which is the modern systemd API-filesystem mount probe.
+every response. Pathname queries set it when the resolved path is the visible
+mount root; descriptor queries use the retained open-description identity.
+These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
 rounds a non-page-multiple length upward. It removes only the overlapping
@@ -955,6 +973,13 @@ preserve exact filesystem errors before progress, return an accepted prefix
 after progress, and distinguish blocking, `O_NONBLOCK`/`EAGAIN`, interrupting
 signals/`EINTR`, and broken-pipe `SIGPIPE`/`EPIPE`. A writev no larger than
 `PIPE_BUF` reaches a pipe as one write transaction across iovec boundaries.
+Kernel-TCP `readv` and `writev`, and nonblocking scalar `write`, preserve
+the protocol errno directly, matching Linux `sock_read_iter` and
+`sock_write_iter`: connection reset, timeout and unreachable errors remain
+distinct from `EINVAL`. Vectors use bounded staging across iovec boundaries;
+blocking TCP writes retain their accepted prefix across readiness waits,
+signals and `SO_SNDTIMEO`, while nonblocking writes return a short count or
+`EAGAIN` and an `EPIPE` write raises `SIGPIPE`.
 Scalar and vector reads, including positioned reads, invoke
 `FileOps::read_with_options` with current retained-description `O_NONBLOCK`
 status immediately before each call. Aliased `dup`/`F_SETFL` changes after
@@ -980,7 +1005,8 @@ observe changes made through any alias.
 
 The description also carries what the file names (`fd::names::FileName`, Linux
 `file->f_path`): the host-absolute, symlink-free path the open resolved, the
-mount it was opened through, and whether that name has since been removed.
+mount it was opened through, whether its opened dentry was that mount's root,
+and whether that name has since been removed.
 Every descriptor of the file — a `dup`, another `CLONE_FILES` thread, a forked
 child, an `SCM_RIGHTS` or `pidfd_getfd` receiver — therefore reads one name,
 whichever task asks, and closing the last one retires it; no per-task or
@@ -1379,6 +1405,23 @@ The resolved inode's mount supplies the read-only check.
 `openat2` with `RESOLVE_IN_ROOT` walks from the dirfd as its root — a leading
 `/` and a `..` at the top both stay at the dirfd — whatever the caller's own
 (chroot or pivoted) root.
+The optional `pressure_ns_diag` boot token admits at most 32 cold kernel-log
+records per boot for an already-failed `ENOENT` whose final pathname component
+is exactly `memory.pressure`. Open/scoped-open, statx/component lookup, mount
+target, bind and remount failure sites identify their stage, existing flags,
+normalized path and already-decoded related anchor; the record also marks the
+default `/run/systemd/mount-rootfs/` staging prefix. Paths are capped at 384
+bytes on a UTF-8 boundary. The helper performs no additional filesystem walk,
+changes no errno or namespace, and decodes no arguments, environment, mount
+options or file contents. Successes and syscall dispatch have no diagnostic
+hook; without the token no record is emitted. Normal console `Writer` stores
+records in kmsg for the existing persistent host/journal capture. This is
+failure evidence, not a claimed repair for the unresolved Polkit namespace
+failure. Linux semantic references: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+`fs/namei.c::path_openat`, `fs/stat.c::vfs_statx`, and
+`fs/namespace.c::{do_mount,path_mount,__do_loopback,do_reconfigure_mnt}`;
+NARF implements the bounded diagnostic itself, without copying Linux code.
+
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that
@@ -1419,7 +1462,14 @@ the ABI record. Credential and rlimit validation retains Linux error ordering:
 buffers, and `EPERM` for denied ownership, `CAP_SYS_NICE`, `RLIMIT_RTPRIO` or
 `RLIMIT_NICE` checks. `RLIMIT_RTPRIO` defaults to `{0, 0}`. FIFO and RR use
 priorities 1..99; RR reports and enforces a 100 ms CPU quantum. Normal, batch
-and idle policies and nice changes also affect dispatch. The scheduler core
+and idle policies and nice changes also affect dispatch. Linux `SCHED_BATCH`
+and `SCHED_NORMAL` project to the same normal fair scheduling class, as Linux's
+`__setscheduler_class` selects `fair_sched_class` for both. The stored Linux
+policy remains distinct for getters and inheritance, and nice is retained.
+Linux batch workers do not enter NARF's native strictly lower `Batch` class.
+Desktop builds select the existing `sched_policy=eevdf` backend so fair work is
+ordered by CPU service rather than the legacy Class backend's strict nice
+priority. The scheduler core
 owns queue position, safe preemption and shared bounded RT runtime; boot
 explicitly delegates existing CPU-budget capabilities to this service.
 Fork/clone inherit actual policy, authority and explicit affinity requests
@@ -1769,9 +1819,32 @@ jumped by every path syscall: `resolve_cwd_path` and friends rewrite
 through the link reach the directory `N` names. A descriptor with no name
 (a pipe, a socket, a removed directory) is left as written and the walk's
 errno is Linux's (ENOTDIR for a non-directory, ENOENT under a dead one).
-`/proc/{self,thread-self,<pid>}/{root,cwd,exe}` are magic links whose target
-is an ordinary pathname. Following one — through `open(2)` or a path `stat`
-— restarts the walk at that pathname, so `open("/proc/<pid>/root",
+Executable magic-link stat follows Linux's retained `mm->exe_file` object
+(`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
+`proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`). Exec publishes the opened
+executable object together with its display name only at image commit. The
+selected mount ID and mount-root fact are captured in the same namespace lookup
+as the normal executable inode; a pathless fd image pins its FileOps and shared
+open-description metadata in the same fd-table lookup before copying bytes.
+Closing or reusing that fd cannot change the retained image. Fork
+shares that reference, replacement retires it outside the identity lock, and
+exit releases it. A followed stat through an actual procfs `exe` inode
+therefore retains the executable's identity after rename, unlink, or a later
+chroot, including lookup relative to a proc directory fd opened before chroot.
+Ordinary pathname lookup still obeys the current root; a proc-shaped fake
+symlink cannot acquire this behavior. Ptrace filesystem-credential access
+checks apply to the target, and `AT_SYMLINK_NOFOLLOW` still describes the
+procfs symlink itself. `statx` uses the retained executable's mount facts
+alongside its inode, including when the proc node is bound at another filename;
+unknown retained facts stay unknown instead of being filled from the proc
+pathname. These are retained metadata snapshots, not a complete live Linux
+`struct path`: mount topology and readlink rendering do not become live object
+references. Display-path rendering and executable-object lifetime are separate: this does not implement rename/deletion updates to readlink text.
+
+The remaining `/proc/{self,thread-self,<pid>}/{root,cwd,exe}` fallback uses
+its rendered target pathname. Following one through `open(2)`, or through a
+path `stat` without a retained executable object, restarts the walk at that pathname, so `open("/proc/<pid>/root",
 O_DIRECTORY)` yields the task's root directory and `stat("/proc/self/cwd")`
 describes a directory. The filesystem-local resolver cannot do this on its
 own: it restarts an absolute symlink target at the owning filesystem's mount
@@ -2853,6 +2926,22 @@ clocks (`CPUCLOCK_VIRT` = utime, `CPUCLOCK_PROF`/`CPUCLOCK_SCHED` = utime +
 stime), CPU itimers, RLIMIT_CPU (thread-group total) and the perf task clock
 all read these. Off-CPU time of a parked or preempted task, interrupt time and
 idle are never charged.
+
+`handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
+reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
+process scheduler files, using the thread's own TaskId. The cold
+`/proc/<pid>/task/<tid>/stack` renderer can therefore name a running non-leader
+syscall instead of reporting the group leader's wait. It reads existing
+park/yield sites and in-syscall tracking; an operation already in flight before
+on-demand tracking was armed may remain unnamed until the next syscall.
+
+`handlers::narf_tasks_report` uses `scheduler::task_diagnostics` for all
+queued/parked kernel tasks, including tasks without a userspace `Task`
+registration. The read-only report aggregates existing utime/stime, outer
+polls and stackful dispatches by origin/state, and prints home CPU/runnable
+metadata for at most 64 tasks. Up to 40 groups and the task rows are ordered
+by accumulated CPU time. Snapshot races may omit a currently running task;
+no sampling hook, hot counter or device operation is added.
 
 ### 3.6 Process I/O accounting
 

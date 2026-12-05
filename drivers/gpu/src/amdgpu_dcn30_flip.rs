@@ -96,15 +96,38 @@ pub(crate) trait Io: Send {
 struct Mmio {
     regs: MmioRegion,
     base: u64,
+    phoenix: bool,
+}
+// dcn_3_1_4_offset.h: GLOBAL_SYNC_STATUS 0x1b89,
+// MASTER_UPDATE_LOCK 0x1b8a and DRR_CONTROL 0x1b9a. Position/blank,
+// HUBPREQ registers and pipe strides retain their DCN30 offsets.
+fn phoenix_reg(reg: u64) -> u64 {
+    for pipe in 0..4 {
+        if [0x1b8a, 0x1b8b, 0x1b9b]
+            .into_iter()
+            .any(|r| reg == r + pipe * OTG_STRIDE)
+        {
+            return reg - 1;
+        }
+    }
+    reg
 }
 impl Io for Mmio {
     fn read(&mut self, reg: u64) -> u32 {
         // SAFETY: the constructor bounded the DCN bank for every pipe.
-        unsafe { self.regs.read32(self.base + reg * 4) }
+        unsafe {
+            self.regs
+                .read32(self.base + (if self.phoenix { phoenix_reg(reg) } else { reg }) * 4)
+        }
     }
     fn write(&mut self, reg: u64, value: u32) {
         // SAFETY: same bounded bank; the pipe's owner serializes writers.
-        unsafe { self.regs.write32(self.base + reg * 4, value) };
+        unsafe {
+            self.regs.write32(
+                self.base + (if self.phoenix { phoenix_reg(reg) } else { reg }) * 4,
+                value,
+            )
+        };
     }
 }
 struct Op<F>(F);
@@ -460,6 +483,34 @@ impl<I: Io> Engine<I> {
 pub struct Flip(Engine<Mmio>);
 impl Flip {
     /// # Safety
+    /// Exclusive ownership of this verified inherited GC11.0.1/DCN3.1.4
+    /// HUBP/OTG, permanent mappings and current matching PCI authority.
+    pub(crate) unsafe fn new_phoenix(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pipe: u8,
+    ) -> Result<Self, Error> {
+        let profile = Profile::resolve(gpu)?;
+        if profile != Profile::Dcn314 || pipe >= 4 {
+            return Err(Error::Unsupported);
+        }
+        let base = profile.bank(gpu, 2, 0x1b9a + 3 * OTG_STRIDE as u32)?;
+        Ok(Self(Engine {
+            io: Mmio {
+                regs: gpu.regs,
+                base,
+                phoenix: true,
+            },
+            authority,
+            pipe,
+            odm: None,
+            overlay: None,
+            requested: None,
+            overlay_requested: None,
+        }))
+    }
+
+    /// # Safety
     /// The caller owns `pipe`'s HUBP and OTG (the pipeline that programmed
     /// them) and serializes every access with that owner; permanent mapping
     /// and matching PCI authority.
@@ -478,6 +529,7 @@ impl Flip {
             io: Mmio {
                 regs: gpu.regs,
                 base,
+                phoenix: false,
             },
             authority,
             pipe,

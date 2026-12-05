@@ -236,3 +236,144 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     disjoint_map_keeps_running_jobs_and_snapshots_before_admission
 );
+
+fn input_request(handle: u32, va: u64, inputs: &[u32]) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    bytes[..40].copy_from_slice(&request(
+        uapi::AMDGPU_VA_OP_MAP,
+        handle,
+        uapi::AMDGPU_VM_PAGE_READABLE,
+        va,
+    ));
+    bytes[52..56].copy_from_slice(&(inputs.len() as u32).to_le_bytes());
+    bytes[56..64].copy_from_slice(&(inputs.as_ptr() as u64).to_le_bytes());
+    bytes
+}
+const INPUT_CMD: u32 = 0xc040_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA);
+
+fn va_input_wait_allows_producer_admission_and_retains_snapshots() -> TestResult {
+    use crate::drm::syncobj::{BinaryFence, DmaFence, SyncObjTable};
+    const CARD: u32 = 0xfeed_0463;
+    let _registered = Registered(CARD);
+    crate::amdgpu_cs::register_submitter(CARD, Arc::new(Engine::default()));
+    let (vm, gem, handle) = mapped(CARD);
+    let before = vm.leaf_entry(strip_hole(VA));
+    let other_va = VA + 0x20_0000;
+    let fence = BinaryFence::new();
+    let mut table = SyncObjTable::new();
+    let id = table.create_with_fence(fence.clone()).unwrap();
+    let table = IrqSafeSpinLock::new(table);
+    let mut inputs = [id];
+    let mut req = input_request(handle, other_va, &inputs);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        dispatch(INPUT_CMD, req.as_ptr() as usize, &vm, &gem, Some(&table)),
+        Err(FsError::Busy)
+    );
+    let mut future = Box::pin(dispatch_async(
+        INPUT_CMD,
+        req.as_ptr() as usize,
+        &vm,
+        &gem,
+        Some(&table),
+    ));
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    // A producer must acquire the same card gate while this fence is pending.
+    let producer = crate::amdgpu_gem::try_placement(CARD).unwrap();
+    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+    assert!(vm.lookup(strip_hole(other_va)).is_none());
+    // A replacement payload must not replace the admitted dependency.
+    table
+        .lock()
+        .get(id)
+        .unwrap()
+        .core()
+        .replace_fence(Some(BinaryFence::new()));
+    inputs[0] = u32::MAX;
+    req[..40].copy_from_slice(&request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA));
+    core::hint::black_box((&inputs, &req));
+    fence.signal();
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    drop(producer);
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
+    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+    assert!(vm.lookup(strip_hole(other_va)).is_some());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_input_wait_allows_producer_admission_and_retains_snapshots
+);
+
+fn va_input_wait_cancellation_and_card_loss_preserve_translations() -> TestResult {
+    use crate::drm::syncobj::{BinaryFence, SyncObjTable};
+    const CARD: u32 = 0xfeed_0464;
+    let _registered = Registered(CARD);
+    let (vm, gem, handle) = mapped(CARD);
+    let before = vm.leaf_entry(strip_hole(VA));
+    let mut table = SyncObjTable::new();
+    let id = table.create_with_fence(BinaryFence::new()).unwrap();
+    let table = IrqSafeSpinLock::new(table);
+    let inputs = [id];
+    let req = input_request(handle, VA + 0x20_0000, &inputs);
+    let mut cx = Context::from_waker(Waker::noop());
+    for lost in [false, true] {
+        let mut future = Box::pin(dispatch_async(
+            INPUT_CMD,
+            req.as_ptr() as usize,
+            &vm,
+            &gem,
+            Some(&table),
+        ));
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+        if lost {
+            crate::amdgpu_gem::mark_placement_lost(CARD);
+            crate::amdgpu_fence_navi22::notify_all();
+            assert_eq!(
+                future.as_mut().poll(&mut cx),
+                Poll::Ready(Some(Err(FsError::NoDevice)))
+            );
+        }
+        drop(future);
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        assert_eq!(vm.mapping_count(), 1);
+        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_input_wait_cancellation_and_card_loss_preserve_translations
+);
+
+fn va_input_fence_validation_rejects_missing_dependencies() -> TestResult {
+    use crate::drm::syncobj::SyncObjTable;
+    let mut table = SyncObjTable::new();
+    let empty = table.create(0).unwrap();
+    let table = IrqSafeSpinLock::new(table);
+    for (handle, expected) in [
+        (0, FsError::InvalidData),
+        (empty, FsError::InvalidData),
+        (u32::MAX, FsError::NotFound),
+    ] {
+        let inputs = [handle];
+        let req = input_request(1, VA, &inputs);
+        assert_eq!(
+            snapshot_input_fences(&req, Some(&table)).unwrap_err(),
+            expected
+        );
+    }
+    let mut req = [0; 64];
+    req[52..56].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        snapshot_input_fences(&req, Some(&table)).unwrap_err(),
+        FsError::BadAddress
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_input_fence_validation_rejects_missing_dependencies
+);

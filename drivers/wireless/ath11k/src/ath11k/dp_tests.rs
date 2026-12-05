@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! Data-path ring runtime tests.
 //!
@@ -2295,14 +2300,17 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
         wbm_htt(ids[2], 0, 0x22, Some(3)),               // HTT OK
         wbm_htt(ids[3], 1, 0, None),                     // HTT DROP
         wbm_htt(ids[4], 2, 0, Some(9)),                  // HTT TTL
-        wbm_htt(ids[5], 3, 0, None),                     // HTT REINJ: freed silently
+        wbm_htt(ids[5], 3, 0, None),                     // HTT REINJ: terminal drop
         wbm_tqm(0x8_0000 | (40 << 2), 0, 0, 1, 0, 0, 0), // unknown msdu
     ];
     for e in ents {
         check!(comp.produce(&r.io, &e), "completion");
     }
     let c = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
-    check!(c.len() == 5, "two TQM + three HTT completions reported");
+    check!(
+        c.len() == 6,
+        "every released buffer reports terminal ownership"
+    );
     check!(
         c[0].acked
             && c[0].status == 0
@@ -2333,6 +2341,10 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
         !c[4].acked && c[4].status == 2 && c[4].peer_id == 9,
         "HTT TTL"
     );
+    check!(
+        !c[5].acked && c[5].status == 3 && c[5].peer_id == 0xffff && c[5].len == 64,
+        "HTT REINJ releases a terminal dropped frame"
+    );
     // A FIFO of 8 (head 0, tail 7) takes 6 per pass; the 7th waits.
     check!(
         r.dp.stats.tx_unknown_msdu == 0 && r.dp.stats.tx_status_fifo_full == 1,
@@ -2356,6 +2368,215 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_tx_completion_decode
+);
+
+/// TX completion is independent of both RX allowance and earlier outstanding
+/// descriptors. Logical cancellation detaches the host owner without freeing
+/// a coherent buffer hardware may still reference.
+fn smoke_ath11k_dp_host_terminal_zero_rx_budget_and_detach() -> TestResult {
+    use super::txq::HostTxTag;
+    let mut r = rig(SMALL);
+    let vif = VifTx::attach(0, 0, false);
+    let frame = eth_frame(0x0800, &[0; 50]);
+    let mut ids = Vec::new();
+    for ticket in 40..42 {
+        ids.push(
+            r.dp.tx_with_owner(
+                &mut r.hal,
+                &r.io,
+                &vif,
+                &eth_meta(),
+                &frame,
+                0,
+                Some(HostTxTag { vdev_id: 0, ticket }),
+            )
+            .unwrap()
+            .desc_id,
+        );
+    }
+    let mut tcl = umac_src(&r.io, TCL1_R0, TCL1_HP);
+    while tcl.consume(&r.io).is_some() {}
+    let mut comp = umac_dst(&r.io, WBM2SW0_R0, WBM2SW0_TP);
+    check!(
+        comp.produce(&r.io, &wbm_tqm(ids[1], 0, 0, 1, 0, 3, 0)),
+        "later TX completion"
+    );
+    let wbm = r.dp.cfg.hal_params.tcl2wbm_rbm_map[0].wbm_ring_num;
+    let group =
+        r.dp.cfg
+            .hw
+            .ring_mask
+            .tx
+            .iter()
+            .position(|mask| mask & (1 << wbm) != 0)
+            .unwrap();
+    let output = r.dp.service_srng(&mut r.hal, &r.io, group, 0);
+    check!(
+        output.work_done == 0 && output.rx.is_empty(),
+        "zero RX allowance consumed receive work"
+    );
+    check!(
+        output.tx_done.len() == 1
+            && output.tx_done[0].host
+                == Some(HostTxTag {
+                    vdev_id: 0,
+                    ticket: 41
+                }),
+        "later owner retained behind earlier TX/RX allowance"
+    );
+    check!(
+        r.dp.tx_ring[0].txbuf.len() == 1,
+        "older hardware buffer freed early"
+    );
+    r.dp.detach_host_tx(0);
+    check!(
+        r.dp.tx_ring[0].txbuf.len() == 1 && r.dp.pdev.as_ref().unwrap().num_tx_pending == 1,
+        "logical cancel freed live DMA"
+    );
+    check!(
+        comp.produce(&r.io, &wbm_tqm(ids[0], 0, 0, 1, 0, 3, 0)),
+        "old hardware completion"
+    );
+    let output = r.dp.service_srng(&mut r.hal, &r.io, group, 0);
+    check!(
+        output.tx_done.len() == 1 && output.tx_done[0].host.is_none(),
+        "old generation returned cancelled host owner"
+    );
+    check!(
+        r.dp.tx_ring[0].txbuf.is_empty() && r.dp.pdev.as_ref().unwrap().num_tx_pending == 0,
+        "hardware completion failed to release DMA"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_host_terminal_zero_rx_budget_and_detach
+);
+
+/// Linux chooses the skb from the completion ring's own IDR. The wire
+/// cookie's pool is an AC: two rings can legitimately carry the same cookie
+/// and MSDU ID. Reversed completion order must report only the matching
+/// requested owner, including when the first skb remains outstanding.
+fn smoke_ath11k_dp_requested_status_qualifies_actual_ring() -> TestResult {
+    use super::runtime::VdevRuntime;
+    use super::txq::TxStatus;
+    let mut r = rig_for_rev(SMALL, HwRev::Qcn9074Hw10);
+    let vif = VifTx::attach(0, 0, false);
+    let frame = eth_frame(0x0800, &[0; 50]);
+    let first =
+        r.dp.tx_with_owner(
+            &mut r.hal,
+            &r.io,
+            &vif,
+            &TxMeta {
+                ring_selector: 0,
+                ..eth_meta()
+            },
+            &frame,
+            0,
+            None,
+        )
+        .unwrap();
+    // The first TCL ring holds seven entries in SMALL. Fill its remaining
+    // six slots; the next selector-0 request must retry on the next ring.
+    for _ in 0..6 {
+        check!(
+            r.dp.tx(&mut r.hal, &r.io, &vif, &eth_meta(), &frame, 0)
+                .is_ok(),
+            "first ring fill"
+        );
+    }
+    let second =
+        r.dp.tx_with_owner(
+            &mut r.hal,
+            &r.io,
+            &vif,
+            &TxMeta {
+                ring_selector: 0,
+                ..eth_meta()
+            },
+            &frame,
+            0,
+            None,
+        )
+        .unwrap();
+    check!(
+        first.identity.ring == 0 && second.identity.ring == 1,
+        "successful submission lost actual selected ring"
+    );
+    check!(
+        first.identity.msdu_id == second.identity.msdu_id && first.desc_id == second.desc_id,
+        "fixture did not create same-MSDU/same-cookie ring collision"
+    );
+    let mut requested = VdevRuntime::default();
+    let a = requested
+        .ack_frames
+        .alloc(Some(first.identity), 1, 8192)
+        .unwrap();
+    let b = requested
+        .ack_frames
+        .alloc(Some(second.identity), 1, 8192)
+        .unwrap();
+    let status = TxStatus {
+        acked: true,
+        dropped: false,
+        ack_signal: Some(-55),
+    };
+    for submitted in [second, first] {
+        let ring = submitted.identity.ring as usize;
+        let comp_id = r.dp.tx_ring[ring].tcl_comp_ring.ring_id;
+        let srng = r.hal.srng(comp_id).unwrap();
+        let entry = wbm_tqm(submitted.desc_id, 0, 0, 1, 40, 3, 0);
+        // Device side of the actual, empty WBM completion ring: descriptor
+        // bytes and remote HP are coherent DMA allocated by the production HAL.
+        for (index, word) in entry.into_iter().enumerate() {
+            phys_wr32(srng.ring_base_paddr + index as u64 * 4, word);
+        }
+        phys_wr32(
+            r.hal.rdp.paddr() + u64::from(srng.hw_ptr_idx) * 4,
+            srng.entry_size,
+        );
+        let completed = r.dp.tx_completion_handler(&mut r.hal, &r.io, ring);
+        check!(
+            completed.len() == 1 && completed[0].identity() == submitted.identity,
+            "real WBM release lost ring/MAC/MSDU identity"
+        );
+        let mut wrong_mac = completed[0].identity();
+        wrong_mac.mac_id = wrong_mac.mac_id.wrapping_add(1);
+        check!(
+            !requested.finish_ack_tx(wrong_mac, status),
+            "foreign MAC consumed requested owner"
+        );
+        check!(
+            requested.finish_ack_tx(completed[0].identity(), status),
+            "actual requested owner not found"
+        );
+        if ring == 1 {
+            check!(
+                requested.take_ack_status(a).is_none()
+                    && requested.take_ack_status(b) == Some(status),
+                "later-ring terminal stole first ring requested status"
+            );
+            check!(
+                r.dp.tx_ring[0].txbuf.find(first.identity.msdu_id).is_some(),
+                "first ring DMA released by later ring completion"
+            );
+        } else {
+            check!(
+                requested.take_ack_status(a) == Some(status),
+                "first ring response lost"
+            );
+        }
+    }
+    check!(
+        requested.ack_frames.is_empty(),
+        "requested ring-qualified owners leaked"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_requested_status_qualifies_actual_ring
 );
 
 fn smoke_ath11k_dp_tx_status_fifo_full() -> TestResult {

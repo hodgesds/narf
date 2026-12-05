@@ -37,3 +37,10 @@ layers, `narf-drivers-i2c` and `narf-drivers-gpio` for the i2c-HID
 transport, `narf-interrupts`/`narf-arch` for IRQ routing,
 `narf-acpi`/`narf-aml` for device enumeration, and
 `narf-init`/`narf-scheduler` for registration and async bind flows.
+
+The I2C-HID IRQ-wait and cancellation contract is in
+[specification/spec.md](specification/spec.md). It follows the scheduling
+semantics of Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+`drivers/hid/i2c-hid/i2c-hid-core.c::{i2c_hid_init_irq,i2c_hid_irq,
+i2c_hid_core_remove}` and `kernel/irq/manage.c::irq_wait_for_interrupt`;
+NARF uses its existing Rust WaitQueue.

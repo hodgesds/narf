@@ -15,26 +15,12 @@
 //!   level/polarity bits this driver consumes from `_CRS`.
 //!   <https://uefi.org/specs/ACPI/6.5/>
 //!
-//! Per-pin register layout (PinControl[N], offset = N * 4):
-//! - bit 11: Interrupt Status (RW1C — write 1 to clear)
-//! - bit 12: Wake Status (RW1C)
-//! - bit 16: PinSts — current pin level (read-only mirror of input)
-//! - bit 21: Output Value — driven onto the pin when bit 22 = 1
-//! - bit 22: Output Enable — 1 = drive, 0 = high-Z input
-//! - bit 23: Pin Sw Cntrl In (debounce path enable)
-//! - bit 28: Interrupt Enable — 1 = unmasked
-//! - bit 29: Interrupt Delivery Enable — 1 = route to controller IRQ
-//! - bits 9-10: Trigger / Active-level select for interrupts
-//!     - bit 9 = TriggerType (0=edge, 1=level)
-//!     - bit 10 = ActiveLevel (0=low, 1=high)
-//!     - both set + bit 8 = both edges
-//! - bits 17-19: Pull control (PullUpEnable / PullDownEnable / select)
-//!
-//! The block is a single MMIO window (typically 0xFED81500..0xFED81800,
-//! 0x300 bytes = 192 pins, but laptops often expose 256 or more).
-//! All pins share one GSI; the ISR scans pin-status registers in
-//! 64-pin chunks (one cache line of 16 dwords) to find which
-//! pin(s) fired.
+//! PinControl uses level select bit 8, polarity bits 9..10, enable
+//! bit 11 and unmask bit 12. Interrupt/wake status are RW1C bits 28/29.
+//! Pull-up/down are bits 20/21; output value/enable are bits 22/23.
+//! Register facts checked against Linux drivers/pinctrl/pinctrl-amd.h.
+//! The summary at 0x2f8/0x2fc covers 46 groups of four pins; the
+//! master register at 0xfc receives EOI bit 29 after dispatch.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -50,19 +36,24 @@ use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
 const AMD_FCH_GPIO_HID: &str = "AMDI0030";
 
 // ── Per-pin register bits ──────────────────────────────────────────
-const BIT_TRIGGER_LEVEL: u32 = 1 << 9;
-const BIT_ACTIVE_HIGH: u32 = 1 << 10;
-const BIT_INTR_STATUS: u32 = 1 << 11;
+const BIT_TRIGGER_LEVEL: u32 = 1 << 8;
+const ACTIVE_MASK: u32 = 3 << 9;
+const BIT_INTR_ENABLE: u32 = 1 << 11;
+const BIT_INTR_DELIVERY: u32 = 1 << 12;
 const BIT_PIN_STS: u32 = 1 << 16;
-const BIT_PULL_UP: u32 = 1 << 19;
-const BIT_PULL_DOWN: u32 = 1 << 20;
+const BIT_PULL_UP: u32 = 1 << 20;
+const BIT_PULL_DOWN: u32 = 1 << 21;
 const BIT_OUTPUT_VALUE: u32 = 1 << 22;
 const BIT_OUTPUT_ENABLE: u32 = 1 << 23;
-const BIT_INTR_ENABLE: u32 = 1 << 28;
-const BIT_INTR_DELIVERY: u32 = 1 << 29;
-
+const BIT_INTR_STATUS: u32 = 1 << 28;
+const BIT_WAKE_STATUS: u32 = 1 << 29;
+const STATUS_MASK: u32 = BIT_INTR_STATUS | BIT_WAKE_STATUS;
+const MASTER: u64 = 0xfc;
+const SUMMARY_LOW: u64 = 0x2f8;
+const SUMMARY_HIGH: u64 = 0x2fc;
+const MASTER_EOI: u32 = 1 << 29;
 const PULL_MASK: u32 = BIT_PULL_UP | BIT_PULL_DOWN;
-const TRIGGER_MASK: u32 = BIT_TRIGGER_LEVEL | BIT_ACTIVE_HIGH;
+const TRIGGER_MASK: u32 = BIT_TRIGGER_LEVEL | ACTIVE_MASK;
 const INTR_CFG_MASK: u32 = BIT_INTR_ENABLE | BIT_INTR_DELIVERY | TRIGGER_MASK;
 
 /// Maximum pins this driver supports. The AMD FCH block on Zen2
@@ -75,6 +66,8 @@ const MAX_PINS: usize = 256;
 pub struct AmdFchGpio {
     name: String,
     mmio_base: PhysAddr,
+    /// Persistent device mapping used by production probes.
+    mapping: Option<narf_memory::ioremap::IoMapping>,
     mmio_len: u64,
     pin_count: u16,
     /// Allocated IDT vector + GSI. `None` when routing failed; in
@@ -104,6 +97,7 @@ impl AmdFchGpio {
         Self {
             name,
             mmio_base,
+            mapping: None,
             mmio_len,
             pin_count,
             irq_vector,
@@ -111,8 +105,14 @@ impl AmdFchGpio {
         }
     }
 
+    fn register_base(&self) -> u64 {
+        self.mapping
+            .as_ref()
+            .map_or(self.mmio_base.raw(), |mapping| mapping.va())
+    }
+
     fn pin_offset(&self, pin: u16) -> Option<u64> {
-        if pin >= self.pin_count {
+        if pin >= self.pin_count || matches!(pin, 63 | 190 | 191) {
             None
         } else {
             Some(pin as u64 * 4)
@@ -123,14 +123,14 @@ impl AmdFchGpio {
     unsafe fn read_reg(&self, off: u64) -> u32 {
         debug_assert!(off + 4 <= self.mmio_len);
         // SAFETY: caller asserts pin index in range.
-        unsafe { narf_arch::mmio::read32(self.mmio_base.raw() + off) }
+        unsafe { narf_arch::mmio::read32(self.register_base() + off) }
     }
 
     #[inline]
     unsafe fn write_reg(&self, off: u64, val: u32) {
         debug_assert!(off + 4 <= self.mmio_len);
         // SAFETY: same.
-        unsafe { narf_arch::mmio::write32(self.mmio_base.raw() + off, val) }
+        unsafe { narf_arch::mmio::write32(self.register_base() + off, val) }
     }
 }
 
@@ -152,8 +152,10 @@ impl GpioController for AmdFchGpio {
 
     fn set_pin(&self, pin: u16, value: bool) -> Result<(), GpioError> {
         let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
+        let _guard = self.handlers.lock();
+        // Preserve RW1C status during output configuration.
         // SAFETY: offset bounded.
-        let mut v = unsafe { self.read_reg(off) };
+        let mut v = unsafe { self.read_reg(off) } & !STATUS_MASK;
         if v & BIT_OUTPUT_ENABLE == 0 {
             return Err(GpioError::WrongDirection);
         }
@@ -176,32 +178,27 @@ impl GpioController for AmdFchGpio {
     ) -> Result<(), GpioError> {
         let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
 
-        // Slot bookkeeping first — refuse a different handler if one
-        // is already installed; same handler is idempotent.
+        if (self.mapping.is_some() && self.irq_vector.is_none())
+            || irq.polarity > 2
+            || (irq.level_triggered && irq.polarity == 2)
         {
-            let mut tab = self.handlers.lock();
-            match tab[pin as usize] {
-                Some(existing) if existing as usize == handler as usize => {}
-                Some(_) => return Err(GpioError::AlreadyRegistered),
-                None => {}
-            }
-            tab[pin as usize] = Some(handler);
+            return Err(GpioError::BadHardware);
         }
-
-        // Track this controller as the dispatch target for shared
-        // ISR fan-out; idempotent across pins on the same controller.
-        // SAFETY: we just stored ourselves; the address is stable
-        // for the lifetime of the registry entry (Arc-pinned).
-        register_for_dispatch(self as *const _);
-
-        // Program pin: clear pull bits + trigger bits, then set
-        // requested ones; ensure output disable; arm interrupt.
-        // SAFETY: offset bounded.
+        // Serialize configuration, including debounce settling, against ISR
+        // register access. No handler runs while this lock is held.
+        let mut tab = self.handlers.lock();
+        if tab[pin as usize].is_some_and(|h| h as usize != handler as usize) {
+            return Err(GpioError::AlreadyRegistered);
+        }
+        // SAFETY: offset is bounded; status is cleared only explicitly below.
         let mut v = unsafe { self.read_reg(off) };
-        v &= !PULL_MASK;
-        v &= !INTR_CFG_MASK;
-        v &= !BIT_OUTPUT_ENABLE; // force input
-
+        if v == u32::MAX {
+            return Err(GpioError::BadHardware);
+        }
+        v &= !(INTR_CFG_MASK | BIT_OUTPUT_ENABLE | STATUS_MASK);
+        if pull != GpioPull::Default {
+            v &= !PULL_MASK;
+        }
         match pull {
             GpioPull::Up => v |= BIT_PULL_UP,
             GpioPull::Down => v |= BIT_PULL_DOWN,
@@ -210,25 +207,45 @@ impl GpioController for AmdFchGpio {
         if irq.level_triggered {
             v |= BIT_TRIGGER_LEVEL;
         }
-        // polarity: 0=ActiveHigh, 1=ActiveLow, 2=ActiveBoth
-        match irq.polarity {
-            0 => v |= BIT_ACTIVE_HIGH,
-            1 => {}
-            2 => {
-                // Active-both: set both trigger and active-high; AMD's
-                // bit 8 distinguishes "either edge" but the basic
-                // edge-active-high config is the closest single-mode
-                // approximation when bit 8 isn't available.
-                v |= BIT_ACTIVE_HIGH;
-            }
-            _ => {}
+        v |= u32::from(irq.polarity) << 9;
+        // Keep delivery masked until the global debounce suppression interval
+        // has ended. Hardware reads enable as zero during that interval.
+        // SAFETY: offset is within the retained mapping.
+        unsafe { self.write_reg(off, v | BIT_INTR_ENABLE | STATUS_MASK) };
+        let settled = narf_scheduler::responsive_spin_until(
+            || {
+                // SAFETY: the checked pin mapping remains owned during polling.
+                let value = unsafe { self.read_reg(off) };
+                value & BIT_INTR_ENABLE != 0
+            },
+            narf_time::Deadline::after_ms(100),
+        );
+        if !settled {
+            // SAFETY: leave this pin disabled and masked on timeout.
+            unsafe { self.write_reg(off, v | STATUS_MASK) };
+            tab[pin as usize] = None;
+            return Err(GpioError::BadHardware);
         }
-        v |= BIT_INTR_ENABLE | BIT_INTR_DELIVERY;
-        // Clear any latched status before unmasking so we don't
-        // dispatch a stale fire.
-        v |= BIT_INTR_STATUS;
-        // SAFETY: same.
-        unsafe { self.write_reg(off, v) };
+        tab[pin as usize] = Some(handler);
+        // The global registry retains this controller for the boot lifetime.
+        register_for_dispatch(self as *const _);
+        // SAFETY: handler is published before unmasking this input.
+        unsafe { self.write_reg(off, v | BIT_INTR_ENABLE | BIT_INTR_DELIVERY | STATUS_MASK) };
+        Ok(())
+    }
+
+    fn rearm_irq(&self, pin: u16) -> Result<(), GpioError> {
+        let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
+        let tab = self.handlers.lock();
+        if tab[pin as usize].is_none() {
+            return Err(GpioError::BadHardware);
+        }
+        // Preserve pending RW1C status: a still-asserted level must retrigger
+        // after the consumer drains one packet, including queued packets.
+        // SAFETY: pin_offset bounds the retained register mapping.
+        let value = unsafe { self.read_reg(off) } & !STATUS_MASK;
+        // SAFETY: same checked register; registration owns its configuration.
+        unsafe { self.write_reg(off, value | BIT_INTR_ENABLE | BIT_INTR_DELIVERY) };
         Ok(())
     }
 
@@ -237,15 +254,15 @@ impl GpioController for AmdFchGpio {
             Some(o) => o,
             None => return,
         };
+        let mut tab = self.handlers.lock();
         // SAFETY: offset bounded.
         let mut v = unsafe { self.read_reg(off) };
         v &= !INTR_CFG_MASK;
         // Write-1-to-clear any latched interrupt + wake status so
         // the next register_irq starts from a clean slate.
-        v |= BIT_INTR_STATUS;
+        v |= STATUS_MASK;
         // SAFETY: same.
         unsafe { self.write_reg(off, v) };
-        let mut tab = self.handlers.lock();
         tab[pin as usize] = None;
     }
 }
@@ -299,27 +316,56 @@ fn shared_isr() {
 }
 
 impl AmdFchGpio {
-    /// Walk every pin, dispatch handler if InterruptStatus is set,
-    /// and clear (write-1-to-clear) the latched status.
+    /// Demultiplex the controller summary, then clear RW1C status after
+    /// handlers and signal the controller EOI (in addition to the APIC EOI).
     fn dispatch_irqs(&self) {
-        // Snapshot handler table inside the lock so the dispatch
-        // body doesn't hold the spinlock across the user handler.
-        let snapshot: [Option<GpioIrqHandler>; MAX_PINS] = *self.handlers.lock();
-        for pin in 0..self.pin_count {
-            let off = pin as u64 * 4;
-            // SAFETY: pin < pin_count guarantees off + 4 <= mmio_len.
-            let v = unsafe { self.read_reg(off) };
-            if v & BIT_INTR_STATUS == 0 {
-                continue;
-            }
-            // Clear status (RW1C) before invoking the handler so a
-            // re-fire during the handler doesn't get lost.
-            // SAFETY: same.
-            unsafe { self.write_reg(off, v | BIT_INTR_STATUS) };
-            if let Some(h) = snapshot[pin as usize] {
-                h(pin);
+        if self.mmio_len < SUMMARY_HIGH + 4 {
+            return;
+        }
+        // SAFETY: both summary registers are within the retained mapping.
+        let mut pending = unsafe {
+            u64::from(self.read_reg(SUMMARY_LOW)) | (u64::from(self.read_reg(SUMMARY_HIGH)) << 32)
+        } & ((1u64 << 46) - 1);
+        while pending != 0 {
+            let first = pending.trailing_zeros() as u16 * 4;
+            pending &= pending - 1;
+            for pin in first..first + 4 {
+                let Some(off) = self.pin_offset(pin) else {
+                    continue;
+                };
+                let handler = {
+                    let tab = self.handlers.lock();
+                    // SAFETY: pin_offset bounds this register.
+                    let value = unsafe { self.read_reg(off) };
+                    if value & STATUS_MASK == 0 || value & BIT_INTR_DELIVERY == 0 {
+                        continue;
+                    }
+                    if value & BIT_TRIGGER_LEVEL != 0 {
+                        // Linux's threaded HID IRQ uses ONESHOT. Mask a level
+                        // source until the async consumer reads its packet.
+                        // SAFETY: pin_offset bounded this register.
+                        unsafe { self.write_reg(off, (value & !STATUS_MASK) & !BIT_INTR_DELIVERY) };
+                    }
+                    tab[pin as usize]
+                };
+                if let Some(handler) = handler {
+                    handler(pin);
+                }
+                let tab = self.handlers.lock();
+                // Re-read: a handler may have changed pin configuration.
+                // Disable unclaimed lines to prevent an interrupt storm.
+                // SAFETY: offset is bounded by pin_offset.
+                let mut value = unsafe { self.read_reg(off) };
+                if tab[pin as usize].is_none() {
+                    value &= !BIT_INTR_DELIVERY;
+                }
+                // SAFETY: the same checked pin offset is still mapped.
+                unsafe { self.write_reg(off, value | STATUS_MASK) };
             }
         }
+        let _guard = self.handlers.lock();
+        // SAFETY: the master register is inside the checked controller window.
+        unsafe { self.write_reg(MASTER, self.read_reg(MASTER) | MASTER_EOI) };
     }
 }
 
@@ -399,12 +445,12 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
         return None;
     }
     let v = narf_interrupts::vector::alloc().ok()?;
-    let pol = if acpi_flags & (1 << 1) != 0 {
+    let pol = if acpi_flags & (1 << 2) != 0 {
         narf_acpi::ioapic::POLARITY_LOW
     } else {
         narf_acpi::ioapic::POLARITY_HIGH
     };
-    let trig = if acpi_flags & (1 << 2) != 0 {
+    let trig = if acpi_flags & (1 << 1) == 0 {
         narf_acpi::ioapic::TRIGGER_LEVEL
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
@@ -440,16 +486,58 @@ pub fn probe_all() -> usize {
 fn probe_one(path: &str) -> Option<()> {
     use core::fmt::Write;
 
+    // Select only this driver-owned ACPI device. Copy its own scalar Name
+    // assignments before _CRS, then admit only present/enabled hardware.
+    if let Err(error) = narf_aml::prepare_device_names(path) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  platform: {path} Name preparation failed: {error:?}"
+        );
+        return None;
+    }
+    match narf_aml::device_status(path) {
+        Ok(status) if status & 3 == 3 => {}
+        Ok(_) => return None,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  platform: {path} _STA failed: {error:?}"
+            );
+            return None;
+        }
+    }
     let res = decode_ctrl_crs(path)?;
+    if res.mmio_base % 4 != 0 || res.mmio_len < SUMMARY_HIGH + 4 {
+        return None;
+    }
+    // SAFETY: the serialized platform probe owns this firmware CRS window.
+    // Device mappings survive identity-map teardown and persist in the cache.
+    let mapping = match unsafe {
+        narf_memory::ioremap::ioremap(
+            res.mmio_base,
+            res.mmio_len,
+            narf_memory::ioremap::MmioAttrs::Device,
+        )
+    } {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  amd-fch-gpio: {path} MMIO mapping failed: {error:?}"
+            );
+            return None;
+        }
+    };
     let irq_vec = res.gsi.and_then(|g| route_shared_gsi(g, res.irq_flags));
 
-    let driver = Arc::new(AmdFchGpio::new(
+    let mut driver = AmdFchGpio::new(
         path.to_string(),
         PhysAddr::new(res.mmio_base),
         res.mmio_len,
         irq_vec,
-    ));
-    let _ = crate::registry::register_unique(driver);
+    );
+    driver.mapping = Some(mapping);
+    let _ = crate::registry::register_unique(Arc::new(driver));
 
     let _ = writeln!(
         narf_console::Writer,

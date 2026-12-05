@@ -313,8 +313,25 @@ pub(crate) fn start() -> narf_init::InitResult {
     if !super::amdgpu::is_probed() || super::amdgpu::is_navi22() {
         return narf_init::InitResult::NotPresent;
     }
+    // An opted-in Phoenix handoff whose firmware is not in the initramfs
+    // waits for the root filesystem (`amdgpu-phoenix-display`). Neither the
+    // native start nor the DAL attach below may run first: the attach keeps
+    // the mailbox for the rest of boot.
+    if crate::amdgpu_phoenix_handoff::defer_until_rootfs() {
+        return narf_init::InitResult::Ok;
+    }
+    bring_up()
+}
+
+/// The native display handoff, or else the attach to the running DAL
+/// firmware. Run once, from [`start`] or from the deferred Phoenix initcall.
+pub(crate) fn bring_up() -> narf_init::InitResult {
     if crate::amdgpu_platform::start() {
         return narf_init::InitResult::Ok;
+    }
+    if crate::amdgpu_dmub_boot::inherited_retired() {
+        let _ = writeln!(narf_console::Writer, "amdgpu-usbc: native replacement failed after inherited DMUB retirement; firmware attach unavailable");
+        return narf_init::InitResult::NotPresent;
     }
     let Some(ownership) = claim_loader() else {
         return narf_init::InitResult::NotPresent;

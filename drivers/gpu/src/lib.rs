@@ -415,6 +415,8 @@ pub use amdgpu_rdna2_ih as amdgpu_ih_navi22;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_info;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_info_phoenix;
+#[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_info_stats;
 #[path = "amdgpu_info_navi22.rs"]
 #[cfg(feature = "amdgpu")]
@@ -615,6 +617,8 @@ pub mod amdgpu_pageflip;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pcie_recovery;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_phoenix_handoff;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_platform;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pm4;
@@ -663,10 +667,13 @@ pub(crate) mod suspend_transition;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_reset as amdgpu_reset_navi22;
+pub(crate) mod amdgpu_gc11_boot;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_kernel_memory;
+pub(crate) mod amdgpu_nbio77_boot;
 #[path = "amdgpu_sdma_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_sdma;
-#[cfg(feature = "amdgpu")]
 pub mod amdgpu_ring;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_ring_watch;
@@ -713,6 +720,12 @@ pub mod amdgpu_dp_bridge;
 pub mod amdgpu_nbio_v7_2;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_boot;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_phoenix_client;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_phoenix_firmware;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_phoenix_kms;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_raphael_boot;
 #[cfg(feature = "amdgpu")]
@@ -1121,6 +1134,7 @@ pub mod intel_hdcp_msg;
 pub mod intel_hdcp_shim;
 pub mod qxl;
 pub mod scanout_access;
+pub mod sysfb;
 pub mod vmware_svga;
 
 mod tests;
@@ -1330,6 +1344,9 @@ pub fn register_initcalls() {
         }
         InitResult::Ok
     });
+    // Firmware-framebuffer KMS (Linux sysfb + simpledrm), after every native
+    // display card above: a native driver for the boot display always wins.
+    narf_init::register(Stage::Late, "simpledrm", sysfb::register);
     // DRM devfs bridge: install /dev/dri/ delegate.
     // Linux ref: drm_dev_register (drivers/gpu/drm/drm_drv.c).
     narf_init::register(Stage::Late, "drm-devfs-bridge", || {
@@ -1346,4 +1363,15 @@ pub fn register_initcalls() {
         drm_sysfs_bridge::populate_drm_class();
         InitResult::Ok
     });
+}
+
+/// Stage::Late initcalls that need the root filesystem's firmware: the
+/// deferred, opt-in Phoenix display handoff
+/// ([`amdgpu_phoenix_handoff::INITCALL`]). Kept out of
+/// [`register_initcalls`], which runs before the root filesystem is
+/// mounted; `bare_main` calls this after
+/// `narf_firmware::register_rootfs_scan_initcall()`.
+pub fn register_rootfs_firmware_initcalls() {
+    #[cfg(feature = "amdgpu")]
+    amdgpu_phoenix_handoff::register_initcalls();
 }

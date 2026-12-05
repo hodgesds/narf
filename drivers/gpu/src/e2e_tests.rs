@@ -2645,3 +2645,46 @@ kernel_test_in!(
     "drivers/gpu/e2e",
     smoke_drm_laptop_display_audio_resume_rebuild
 );
+
+fn phoenix_late_drm_publication_adds_pci_minors_and_udev_events() -> TestResult {
+    use narf_filesystem::{sysfs, uevent};
+    sysfs::__reset_for_test();
+    uevent::__reset_for_test();
+    crate::drm_sysfs_bridge::populate_drm_class();
+    let names = DrmFixtureNames::next();
+    let index = crate::drm_registry::register_drm_card(alloc::sync::Arc::new(FakeDrmCard {
+        name_str: names.primary.clone(),
+        driver_str: "amdgpu",
+        vid: 0x1002,
+        did: 0x1900,
+    }));
+    assert!(!drm_class_symlink_ok(&names.primary));
+    assert!(!crate::drm_sysfs_bridge::publish_registered_card(u32::MAX));
+    assert!(crate::drm_sysfs_bridge::publish_registered_card(index));
+    for name in [&names.primary, &names.render] {
+        assert!(drm_class_symlink_ok(name));
+        let node = drm_device_node(name).unwrap();
+        assert!(node.path().contains("/devices/pci") && node.path().contains("/drm/"));
+        assert!(node.attr_show("uevent").unwrap().contains("DRIVER=amdgpu"));
+    }
+    let events = uevent::boot_udevd_replay_reader().drain(uevent::UEVENT_RING_N);
+    for name in [&names.primary, &names.render] {
+        assert!(events
+            .iter()
+            .any(|event| event.devpath.ends_with(&alloc::format!("/{name}"))));
+    }
+    assert!(crate::drm_registry::unplug(index));
+    sysfs::__reset_for_test();
+    uevent::__reset_for_test();
+    assert!(!crate::drm_sysfs_bridge::publish_registered_card(index));
+    assert!(!drm_class_symlink_ok(&names.primary));
+    assert!(!drm_class_symlink_ok(&names.render));
+    assert!(uevent::boot_udevd_replay_reader()
+        .drain(uevent::UEVENT_RING_N)
+        .is_empty());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_late_drm_publication_adds_pci_minors_and_udev_events
+);

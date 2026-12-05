@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: queued fixture frames explicitly omit host ownership;
+// Linux drivers/net/wireless/ath/ath11k/dp_tx.c per-skb completion, reference
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad; NARF txq::Queued integration,
+// https://github.com/hodgesds/narf at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! End-to-end ath11k tests: FW_READY → QMI firmware start → CE / HTC /
 //! WMI → DP rings + HTT → mac layer → `wlan%d`, then scan, a WPA2-PSK
@@ -100,6 +104,10 @@ mod admin_target;
 mod power_stats_tests;
 #[path = "recovery_channel_tests.rs"]
 mod recovery_channel_tests;
+#[path = "runtime_wait_tests.rs"]
+mod runtime_wait_tests;
+#[path = "integration_tx_owner_tests.rs"]
+mod tx_owner_tests;
 
 fn check(f: impl FnOnce() -> R) -> TestResult {
     match f() {
@@ -1896,18 +1904,11 @@ fn smoke_ath11k_int_dp_poll_fallback() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_poll_fallback);
 
-/// The NAPI contract of `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543):
-/// a poll that uses its whole budget leaves NAPI scheduled (no
-/// `napi_complete_done`, no `enable_irq`) and the group is polled again
-/// without a new interrupt; a poll under budget completes. With REO and
-/// refill rings deep enough (1024) for a backlog larger than one pass
-/// (`DP_MAX_ROUNDS` × `NAPI_BUDGET` = 512 MSDUs), the first pass ends at
-/// full budget and reschedules group 7 (REO2SW1); the second pass, with
-/// no device activity in between, drains the rest as a scheduled poll.
-/// A partial batch — fewer than a budget, or exactly one budget followed
-/// by an empty round — completes and reschedules nothing.
+/// Linux pcic.c::ath11k_pcic_ext_grp_napi_poll retains full-budget work
+/// without a second IRQ. NARF's shared owner applies one aggregate allowance;
+/// empty RXDMA error polls also consume work, so actual RX can be below64.
 fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
-    use super::runtime::{DP_MAX_ROUNDS, NAPI_BUDGET};
+    use super::runtime::NAPI_BUDGET;
     const RX_GRP: u32 = 1 << 7;
     check(|| {
         let deep = DpRingSizes {
@@ -1918,90 +1919,66 @@ fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
         let u = up_sizes(wpa2_cfg(), deep)?;
         connect(&u)?;
         pump(&u, 2);
-        let pass = (DP_MAX_ROUNDS * NAPI_BUDGET) as usize;
-        // The device fills the rings once (one model step: MSI on group 7),
-        // then stays silent: every later poll is the runtime's own.
-        let backlog = |u: &Up, n: usize| {
-            let mut st = u.dev.st.borrow_mut();
-            for i in 0..n {
-                st.rx_queue
-                    .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+        for n in [NAPI_BUDGET as usize + 40, 40, NAPI_BUDGET as usize] {
+            {
+                let mut st = u.dev.st.borrow_mut();
+                for i in 0..n {
+                    st.rx_queue
+                        .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+                }
             }
-            drop(st);
+            // One device step produces the entire backlog and one group IRQ.
+            // No further step/interrupt occurs during the software re-polls.
             u.dev.step();
-            let st = u.dev.st.borrow();
-            (st.rx_queue.is_empty(), st.dp_pending & RX_GRP != 0)
-        };
-        let one_pass = |u: &Up| {
-            let mut g = run!(u.shared.lock());
-            g.service();
-            for vdev in g.vdevs.iter_mut() {
-                vdev.link.data_rx.clear();
-            }
-            g.stats
-        };
-        let extra = 40usize;
-        ensure!(
-            backlog(&u, pass + extra) == (true, true),
-            "the whole backlog is on the REO ring, one interrupt raised"
-        );
-        let base = run!(u.shared.lock()).stats;
-        let s1 = one_pass(&u);
-        ensure!(
-            s1.rx_data == base.rx_data + pass as u32,
-            "first pass: DP_MAX_ROUNDS full budgets"
-        );
-        ensure!(
-            s1.dp_napi_resched == base.dp_napi_resched + 1
-                && u.dev.st.borrow().dp_pending & RX_GRP != 0,
-            "full budget to the end: group 7 stays scheduled (pending again)"
-        );
-        ensure!(
-            s1.dp_irqs[7] == base.dp_irqs[7] + 1,
-            "the first pass answered the interrupt"
-        );
-        let s2 = one_pass(&u);
-        ensure!(
-            s2.rx_data == s1.rx_data + extra as u32,
-            "the rest drained without a new interrupt"
-        );
-        // The re-poll is a scheduled NAPI poll, not a new interrupt on
-        // group 7: pass 1 left the group scheduled (see the ensures
-        // above) and pass 2's poll answered the reschedule, not a
-        // fresh MSI. This deliberately does NOT assert on
-        // `dp_polled_without_irq`: that counter is global, and it
-        // moves on every pass whether group 7 does anything or not.
-        // `process_rxdma_err_for` returns processed + 1 (Linux's
-        // `budget - quota`, `quota--` post-decrement; see the
-        // `smoke_ath11k_dp_rxdma_err_link_desc_return` unit test), so
-        // groups 0 and 1 report one unit of work_done on each pass
-        // here from their empty RXDMA error rings, and `service()`
-        // counts that as a fallback poll whenever their interrupt has
-        // not fired. The group-7 premise is covered by the
-        // `dp_irqs[7]` ensure below plus the `rx_data` and
-        // `dp_napi_resched` ensures.
-        ensure!(
-            s2.dp_irqs[7] == s1.dp_irqs[7],
-            "the re-poll took a new interrupt on group 7"
-        );
-        ensure!(
-            s2.dp_napi_resched == s1.dp_napi_resched && u.dev.st.borrow().dp_pending & RX_GRP == 0,
-            "under budget: NAPI completes, nothing rescheduled"
-        );
-        // Partial batches: fewer than one budget, and exactly one budget
-        // (its second round is empty).
-        for n in [extra, NAPI_BUDGET as usize] {
-            ensure!(backlog(&u, n) == (true, true), "batch on the ring");
-            let before = run!(u.shared.lock()).stats;
-            let after = one_pass(&u);
             ensure!(
-                after.rx_data == before.rx_data + n as u32,
-                "batch delivered in one pass"
+                u.dev.st.borrow().rx_queue.is_empty(),
+                "backlog did not fit the real REO ring"
+            );
+            let before = run!(u.shared.lock()).stats;
+            let mut previous = before;
+            for pass in 0..5 {
+                let mut g = run!(u.shared.lock());
+                g.service();
+                for vdev in &mut g.vdevs {
+                    vdev.link.data_rx.clear();
+                }
+                let after = g.stats;
+                ensure!(
+                    after.rx_data - previous.rx_data <= NAPI_BUDGET,
+                    "one service pass exceeded shared RX budget"
+                );
+                if pass == 0 && n > NAPI_BUDGET as usize {
+                    ensure!(
+                        after.rx_data > before.rx_data && after.rx_data < before.rx_data + n as u32,
+                        "large backlog did not stop at a service boundary"
+                    );
+                    ensure!(
+                        u.dev.st.borrow().dp_pending & RX_GRP != 0,
+                        "deferred REO group lost software repoll"
+                    );
+                }
+                previous = after;
+                if after.rx_data == before.rx_data + n as u32
+                    && u.dev.st.borrow().dp_pending & RX_GRP == 0
+                {
+                    break;
+                }
+            }
+            ensure!(
+                previous.rx_data == before.rx_data + n as u32,
+                "scheduled re-polls did not drain exact RX backlog"
             );
             ensure!(
-                after.dp_napi_resched == before.dp_napi_resched
-                    && u.dev.st.borrow().dp_pending & RX_GRP == 0,
-                "partial batch: NAPI completes, no reschedule"
+                previous.dp_irqs[7] == before.dp_irqs[7] + 1,
+                "software re-poll counted another hardware interrupt"
+            );
+            ensure!(
+                previous.rx_queue_full == before.rx_queue_full,
+                "bounded service overflowed its staging queue"
+            );
+            ensure!(
+                u.dev.st.borrow().dp_pending & RX_GRP == 0,
+                "under-budget REO completion remained scheduled"
             );
         }
         Ok(())
@@ -4084,6 +4061,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
         csum_partial: false,
         no_encrypt: false,
         ack_id: None,
+        host: None,
     };
     check(|| {
         ensure!(
@@ -4191,6 +4169,7 @@ fn smoke_ath11k_txq_queues() -> TestResult {
                 csum_partial: false,
                 no_encrypt: false,
                 ack_id: None,
+                host: None,
             }
         };
         let mut t = TxQueues::default();
@@ -4509,8 +4488,8 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_tx_status_rules);
 /// the WBM release the device writes — TQM FRAME_ACKED (ACK, -55 dBm),
 /// TQM REMOVE_TX (no ACK), firmware HTT_TX_COMP OK / DROP / TTL (the
 /// EAPOL / null-data path), an invalid or unknown peer id (dropped), a
-/// REINJECT release (no status at all, as Linux: the wait times out and
-/// the ack id is freed); a purged or interface-down frame reports
+/// REINJECT/INSPECT releases (the discarded frame reports terminal dropped
+/// ownership); a purged or interface-down frame reports
 /// dropped; frames without a request only feed the counters.
 fn smoke_ath11k_int_tx_status() -> TestResult {
     use super::dp_ring::{htt_comp, tqm};
@@ -4531,7 +4510,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         };
         let peer = AP_PEER_ID as u32;
         let before_status = run!(u.shared.lock()).stats;
-        let cases: [(&str, TxRel, Result<TxStatus, i32>); 8] = [
+        let cases: [(&str, TxRel, Result<TxStatus, i32>); 9] = [
             (
                 "TQM acked",
                 TxRel::Tqm {
@@ -4602,7 +4581,16 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
                     rssi: 0,
                     peer: Some(peer),
                 },
-                Err(runtime::ETIMEDOUT),
+                Ok(TxStatus::DROPPED),
+            ),
+            (
+                "HTT INSPECT",
+                TxRel::Htt {
+                    status: htt_comp::INSPECT,
+                    rssi: 0,
+                    peer: Some(peer),
+                },
+                Ok(TxStatus::DROPPED),
             ),
         ];
         for (what, rel, want) in cases {
@@ -4627,7 +4615,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
             ensure!(
                 g.stats.tx_status_acked == before_status.tx_status_acked + 2
                     && g.stats.tx_status_noack == before_status.tx_status_noack + 3
-                    && g.stats.tx_status_dropped == before_status.tx_status_dropped + 2
+                    && g.stats.tx_status_dropped == before_status.tx_status_dropped + 4
                     && g.stats.tx_retries == before_status.tx_retries + 3,
                 "station completions count ACKs, failures and valid-peer retries"
             );
@@ -4657,7 +4645,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         };
         let purged_status = {
             let mut g = run!(u.shared.lock());
-            g.vdev_mut(0).unwrap().ack_status.pop_front()
+            g.vdev_mut(0).unwrap().take_ack_status(id).map(|s| (id, s))
         };
         ensure!(
             purged_status.is_some_and(|(i, s)| i == id && s == TxStatus::DROPPED),
@@ -4675,16 +4663,16 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         ensure!(
             g.vdev_mut(0)
                 .unwrap()
-                .ack_status
-                .pop_front()
-                .is_some_and(|(i, s)| i == id && s == TxStatus::DROPPED)
+                .take_ack_status(id)
+                .is_some_and(|s| s == TxStatus::DROPPED)
                 && g.vdev(0).unwrap().ack_frames.is_empty(),
             "interface down: dropped"
         );
         ensure!(
             g.tx_enqueue_status(eth.clone()) == Err(runtime::ENOTCONN)
-                && g.vdev(0).unwrap().ack_frames.is_empty(),
-            "no station: refused, ack id freed"
+                && g.vdev(0).unwrap().ack_frames.is_empty()
+                && g.vdev(0).unwrap().ack_status.is_empty(),
+            "no station: synchronous refusal leaves no asynchronous status owner"
         );
         Ok(())
     })
@@ -6773,4 +6761,149 @@ fn smoke_ath11k_native_sa_query_entropy_failure_sends_no_request() -> TestResult
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_native_sa_query_entropy_failure_sends_no_request
+);
+
+/// The module's batch API uses actual runtime TXQs/WBM status and collects
+/// only its own requested IDs; another control-port owner keeps its status.
+fn smoke_ath11k_int_copy_tx_status_batch_ownership() -> TestResult {
+    use super::txq::{reason, TxQueues};
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let eth = ipv4_frame(&GW, &OWN, 0, &[1]);
+        run!(u.shared.lock()).stop_queues(TxQueues::vif_queues(), reason::DRIVER);
+        let ids = run!(u.shared.enqueue_eth_tx_status_batch_for(
+            0,
+            alloc::vec![eth.clone(), eth.clone(), eth.clone()]
+        ));
+        let ids: Vec<u32> = ids
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(|_| "batch enqueue")?;
+        ensure!(ids.len() == 3, "batch omitted a frame status ID");
+        let control = run!(u.shared.enqueue_eth_tx_status_for(0, eth, false))
+            .map_err(|_| "control enqueue")?;
+        run!(u.shared.lock()).wake_queues(TxQueues::vif_queues(), reason::DRIVER);
+        pump(&u, 3);
+        let requested = [ids[1], ids[0]];
+        let late =
+            run!(u
+                .shared
+                .enqueue_eth_tx_status_for(0, ipv4_frame(&GW, &OWN, 0, &[2]), false))
+            .map_err(|_| "late control enqueue")?;
+        ensure!(
+            !ids.contains(&late) && late != control,
+            "completed but uncollected status ID was reused by another owner"
+        );
+        pump(&u, 3);
+        let selected = run!(u.shared.take_eth_tx_status_batch_for(0, &requested));
+        ensure!(
+            selected.len() == 2
+                && selected
+                    .iter()
+                    .all(|(id, _)| *id == ids[0] || *id == ids[1]),
+            "batch consumed another owner's status"
+        );
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, control)).is_some(),
+            "control status was stolen"
+        );
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, late)).is_some(),
+            "late control status was stolen"
+        );
+        let cancelled = [ids[2]];
+        run!(u.shared.cancel_eth_tx_status_for(0, &cancelled));
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, ids[2])).is_none(),
+            "cancel retained completed status"
+        );
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.vdev(0).unwrap().ack_frames.is_empty() && g.vdev(0).unwrap().ack_status.is_empty(),
+            "batch leaked status ownership"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_copy_tx_status_batch_ownership
+);
+
+/// Terminal status remains owned until collection. A timed-out caller may
+/// abandon its response while a queued frame still carries that same ID.
+fn smoke_ath11k_int_status_id_lifetime() -> TestResult {
+    use super::runtime::VdevRuntime;
+    use super::txq::TxStatus;
+    check(|| {
+        let mut v = VdevRuntime::default();
+        let first = v.ack_frames.alloc(None, 1, 3).map_err(|_| "first ID")?;
+        v.finish_ack_status(first, TxStatus::DROPPED);
+        let second = v.ack_frames.alloc(None, 1, 3).map_err(|_| "second ID")?;
+        ensure!(first != second, "uncollected terminal ID was recycled");
+        ensure!(
+            v.take_ack_status(first) == Some(TxStatus::DROPPED),
+            "owner could not collect terminal ID"
+        );
+        v.abandon_ack_status(second);
+        let new = v.ack_frames.alloc(None, 1, 3).map_err(|_| "recycled ID")?;
+        ensure!(
+            new != second,
+            "timeout recycled an ID still referenced by a frame"
+        );
+        v.finish_ack_status(second, TxStatus::DROPPED);
+        ensure!(
+            v.ack_frames.find(second).is_none() && v.take_ack_status(second).is_none(),
+            "abandoned terminal status retained ownership"
+        );
+        ensure!(
+            v.ack_frames.find(new).is_some(),
+            "late terminal status stole a new owner"
+        );
+        v.finish_ack_status(new, TxStatus::DROPPED);
+        v.fail_ack_statuses();
+        ensure!(
+            v.ack_status.len() == 1,
+            "purge duplicated a completed status"
+        );
+        ensure!(
+            v.take_ack_status(new).is_some() && v.ack_frames.is_empty(),
+            "final owner leaked"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_status_id_lifetime
+);
+
+/// Four-address Null is best effort with no status collector. Its requested
+/// ID must nevertheless remain reserved until its real WBM terminal event.
+fn smoke_ath11k_int_fire_and_forget_status_releases() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let before = run!(u.shared.lock()).stats.tx_nullfunc;
+        u.shared.push_op(runtime::SyncOp::StaFourAddr {
+            vdev_id: 0,
+            enabled: true,
+        });
+        pump(&u, 3);
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.stats.tx_nullfunc == before + 1,
+            "four-address Null was not submitted"
+        );
+        ensure!(
+            g.vdev(0).unwrap().ack_frames.is_empty() && g.vdev(0).unwrap().ack_status.is_empty(),
+            "fire-and-forget Null retained an uncollectable status ID"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_fire_and_forget_status_releases
 );

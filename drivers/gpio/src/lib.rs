@@ -85,8 +85,8 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
     /// Identifier — typically the ACPI path (`\_SB.GPIO`).
     fn name(&self) -> &str;
 
-    /// Number of pins this controller exposes. Pin indices `0..pin_count()`
-    /// are valid arguments to all other methods.
+    /// Upper bound on this controller's pin indices. Reserved register slots
+    /// within `0..pin_count()` can still return `InvalidPin`.
     fn pin_count(&self) -> u16;
 
     /// Read the current logical state of `pin` (works in both input
@@ -110,6 +110,14 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
         irq: GpioIrqConfig,
         handler: GpioIrqHandler,
     ) -> Result<(), GpioError>;
+
+    /// Rearm a registered interrupt after its consumer has drained the source.
+    /// Level interrupts stay masked after dispatch until this call, preventing
+    /// repeated IRQ entry while an async device read is pending. Controllers
+    /// that keep delivery enabled need no explicit rearm operation.
+    fn rearm_irq(&self, _pin: u16) -> Result<(), GpioError> {
+        Ok(())
+    }
 
     /// Mask the pin's interrupt + drop its handler. Idempotent.
     fn unregister_irq(&self, pin: u16);

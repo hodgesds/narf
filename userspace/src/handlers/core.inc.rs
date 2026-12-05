@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Cold pressure diagnostics preserve fs/namei.c::path_openat lookup errors,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad; no Linux C copied.
 
 // ── Signal wakers ───────────────────────────────────────────────────
 
@@ -2017,6 +2019,7 @@ fn open_impl_reserved(
         ) {
             Ok(resolved) => resolved,
             Err(errno) if current_resolve_scope().is_some() => {
+                pressure_ns_diag::report("open-scope", errno, &path_owned, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
@@ -2646,7 +2649,9 @@ fn open_impl_reserved(
             // as a fatal EPERM. A non-directory prefix component is
             // -ENOTDIR (`open("/etc/passwd/x")`), as for stat — see
             // `path_lookup_errno`.
-            ctx.set_return(errno_ret(path_lookup_errno(path, None)));
+            let errno = path_lookup_errno(path, None);
+            pressure_ns_diag::report("open-lookup", errno, path, flags, None);
+            ctx.set_return(errno_ret(errno));
             return;
         }
     };

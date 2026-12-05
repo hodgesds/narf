@@ -439,25 +439,33 @@ pub fn register_partition_device(
     let _ = register_entry(name, Some(parent_name), dev, partition, None, None);
 }
 
-/// Register a decrypted boot-root view without broadening the backing guard's
-/// authority. The concrete authenticated adapter must wrap this exact live
-/// registration. Existing names are never replaced by this operation.
+/// Register `view`, the decrypted boot-root view of `parent_name`, without
+/// broadening the backing guard's authority: the entry keeps exactly the
+/// backing registration's write authority (`write_parent`).
+///
+/// `crypt` is the authenticated LUKS adapter `view` routes every request
+/// through for as long as `view` is registered: the adapter itself, or a
+/// device-mapper projection whose table is that adapter and can never be
+/// replaced while registered (`narf_filesystem::device_mapper`). `crypt`
+/// must wrap this exact live registration of `parent_name`. Existing names
+/// are never replaced by this operation.
 pub fn register_encrypted_root(
     name: &'static str,
     parent_name: &str,
-    dev: crate::encrypted::EncryptedBlockDevice,
+    crypt: &crate::encrypted::EncryptedBlockDevice,
+    view: Arc<dyn BlockDeviceSync>,
 ) -> Result<(), BlockIoError> {
     let parent = block_devices()
         .into_iter()
         .find(|e| e.name == parent_name)
         .ok_or(BlockIoError::DeviceRemoved)?;
-    if !dev.wraps(&parent.dev) || find_block_device(name).is_some() {
+    if !crypt.wraps(&parent.dev) || find_block_device(name).is_some() {
         return Err(BlockIoError::DriverError);
     }
     register_entry(
         name,
         Some(parent_name),
-        Arc::new(dev),
+        view,
         None,
         None,
         Some(parent.dev_id),

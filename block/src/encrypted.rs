@@ -457,6 +457,27 @@ impl EncryptedBlockDevice {
         self.authenticated_luks && Arc::ptr_eq(&self.inner, device)
     }
 
+    /// The public geometry of this adapter as a Linux `crypt` target
+    /// (`dm-crypt.c` `crypt_ctr` arguments), in 512-byte sectors: what a
+    /// device-mapper table status reports for it. Contains no key material.
+    pub fn dm_crypt_params(&self) -> DmCryptParams {
+        let inner_block = u64::from(self.inner.lba_size());
+        DmCryptParams {
+            data_offset_sectors: self.data_offset_lbas.saturating_mul(inner_block) / 512,
+            length_sectors: self.capacity().saturating_mul(u64::from(self.lba_size())) / 512,
+            iv_offset_sectors: self.iv_tweak,
+            sector_size: self.crypto_sector_size as u32,
+            iv_large_sectors: self.iv_large_sectors,
+        }
+    }
+
+    /// Volume-key length in bytes (32 for AES-128-XTS, 64 for AES-256-XTS).
+    /// The length is public: a crypt table status prints that many redacted
+    /// key bytes. The bytes themselves never leave [`VkBytes`].
+    pub fn key_len(&self) -> usize {
+        usize::from(self.vk_bytes.len)
+    }
+
     /// Attempts to "mount" an encrypted volume by unsealed its key.
     /// This is marked `async` because it may involve TPM interaction.
     ///

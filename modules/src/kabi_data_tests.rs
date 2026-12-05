@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-05: independent charge retirement fixture follows Linux
+// net/mac80211/status.c::ieee80211_free_txskb and net/ipv4/tcp_output.c::tcp_wfree,
+// reference b90c984d615e8ce2af96f5b1411a962d83fed2ad. Exercises existing NARF
+// modules/src/kabi_data.rs frame/charge ABI, https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! In-kernel smokes for the module netdev datapath (`kabi_data*.rs`), group
 //! `modules/kabi`.
@@ -765,6 +770,96 @@ fn smoke_kabi_data_try_xmit_copy_charge_crosses() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);
+
+/// A later completed skb releases only its own socket charge, even while
+/// another socket's older skb remains outstanding. Reuse cannot let a stale
+/// completion free a newly admitted owner in the same slab slot.
+fn smoke_kabi_data_copy_charges_retire_independently() -> TestResult {
+    const TOKEN: u64 = 0xffff_ff38;
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+        OWNER,
+        TOKEN,
+        [2, 0, 0, 0, 0x38, 1],
+    ) else {
+        return TestResult::Fail("netif fixture unavailable");
+    };
+    let txq = txq_create(OWNER, 512, 1);
+    TXQ_H.store(txq, SeqCst);
+    let mut checks = vec![
+        set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit_copy_module, DomainId::DRIVER_0) == 0,
+        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, BP_XMIT_COPY) == 0,
+    ];
+    let bp = narf_net::iface::lookup(&name).and_then(|s| s.tx_backpressure().cloned());
+    let queue = owner_txq(OWNER, txq);
+    let (Some(bp), Some(queue)) = (bp, queue) else {
+        narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+        retire_token(OWNER, TOKEN);
+        let _ = owner_release(OWNER, txq);
+        return TestResult::Fail("copy queue fixture unavailable");
+    };
+    let a = narf_net::txq::TxAccount::new(380, queue.clone());
+    let b = narf_net::txq::TxAccount::new(381, queue);
+    checks.push(
+        bp.try_xmit_copy(
+            0,
+            &[0x11; 80],
+            narf_net::TxMeta::plain(),
+            Some(a.charge(80)),
+        )
+        .is_ok(),
+    );
+    let old = LAST_FRAME.load(SeqCst);
+    checks.push(
+        bp.try_xmit_copy(
+            0,
+            &[0x22; 90],
+            narf_net::TxMeta::plain(),
+            Some(b.charge(90)),
+        )
+        .is_ok(),
+    );
+    let later = LAST_FRAME.load(SeqCst);
+    checks.extend([
+        old != 0 && later != 0 && old != later,
+        a.queued() == 80 && b.queued() == 90,
+        frame_free(OWNER, TOKEN, later) == 0,
+        a.queued() == 80 && b.queued() == 0,
+        frame_free(OWNER, TOKEN, later) == EINVAL,
+    ]);
+    checks.push(
+        bp.try_xmit_copy(
+            0,
+            &[0x33; 70],
+            narf_net::TxMeta::plain(),
+            Some(b.charge(70)),
+        )
+        .is_ok(),
+    );
+    let replacement = LAST_FRAME.load(SeqCst);
+    checks.extend([
+        replacement != 0 && replacement != later,
+        frame_free(OWNER, TOKEN, later) == EINVAL,
+        a.queued() == 80 && b.queued() == 70,
+        frame_free(OWNER + 1, TOKEN, replacement) == EINVAL,
+        frame_free(OWNER, TOKEN + 1, replacement) == EINVAL,
+        frame_free(OWNER, TOKEN, old) == 0,
+        a.queued() == 0 && b.queued() == 70,
+        frame_free(OWNER, TOKEN, replacement) == 0,
+        a.queued() == 0 && b.queued() == 0,
+        held_count(OWNER, TOKEN) == 0,
+    ]);
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    retire_token(OWNER, TOKEN);
+    let _ = owner_release(OWNER, txq);
+    if fail_at("independent-copy", &checks).is_some() {
+        return TestResult::Fail("out-of-order completion corrupted per-socket ownership");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi",
+    smoke_kabi_data_copy_charges_retire_independently
+);
 
 /// The single-copy ring consumer copy (`narf_netif_ring_rx_dma`): the
 /// module's coherent buffer becomes the consumer's frame in place (same CPU

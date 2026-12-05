@@ -1,6 +1,6 @@
 [package]
 name         = "narf-firmware"
-description  = "Firmware blob registry. Cap-gated `Cap<FirmwareBlob, Read>` surface drivers use to fetch device firmware images at probe time. Three sources (in-tree → initramfs → hot install), Ed25519-signed by default. Spec: firmware/specification/spec.md."
+description  = "Firmware blob registry. Cap-gated `Cap<FirmwareBlob, Read>` surface drivers use to fetch device firmware images at probe time. Four sources (in-tree → initramfs → rootfs → hot install; rootfs `/lib/firmware` looked up lazily with `.zst` support), Ed25519-signed by default. Spec: firmware/specification/spec.md."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -31,6 +31,9 @@ narf-filesystem   = { path = "../filesystem" }
 narf-initramfs    = { path = "../initramfs" }
 narf-scheduler    = { path = "../scheduler" }
 narf-console      = { path = "../console" }
+# Distro `/lib/firmware` lookup order, bounded zstd decompression and the
+# raw-file admission rule (host-tested; see lookup/Cargo.toml for ruzstd).
+narf-firmware-lookup = { path = "lookup" }
 
 [lints]
 workspace = true

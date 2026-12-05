@@ -862,6 +862,7 @@ name = "narf-aml"
 version = "0.0.0"
 dependencies = [
  "narf-acpi",
+ "narf-arch",
  "narf-capabilities",
  "narf-console",
  "narf-event-bus",
@@ -1418,7 +1419,7 @@ dependencies = [
  "narf-memory",
  "narf-scheduler",
  "narf-time",
- "ruzstd",
+ "ruzstd 0.8.3",
  "sha2",
 ]
 
@@ -1587,6 +1588,8 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
@@ -3290,6 +3293,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-filesystem",
+ "narf-firmware-lookup",
  "narf-init",
  "narf-initramfs",
  "narf-io",
@@ -3316,6 +3320,13 @@ dependencies = [
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
+]
+
+[[package]]
+name = "narf-firmware-lookup"
+version = "0.0.0"
+dependencies = [
+ "ruzstd 0.9.1",
 ]
 
 [[package]]
@@ -4425,6 +4436,12 @@ name = "ruzstd"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "semver"

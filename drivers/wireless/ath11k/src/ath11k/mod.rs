@@ -77,6 +77,7 @@ pub mod iface;
 pub mod iface_module;
 pub mod ipq8074;
 pub mod ko_policy;
+pub mod ko_tx;
 pub mod mac;
 pub mod mac_frame;
 pub mod mac_peer;

@@ -465,6 +465,9 @@ impl I2cHidDriver {
         // `set_power` cannot short-circuit on a stale state.
         self.power_state.store(POWER_UNKNOWN, Ordering::Release);
         let desc = self.descriptor.ok_or(I2cHidError::NotInitialised)?;
+        // Linux i2c_hid_start_hwreset powers the device before RESET. A
+        // sleeping touchpad cannot reliably accept the reset command.
+        self.set_power(POWER_ON).await?;
         write_command(
             &*self.bus,
             self.addr,
@@ -473,18 +476,23 @@ impl I2cHidDriver {
             0,
         )
         .await?;
-        // After RESET the device should send a 0-length report on
-        // the Input register. Poll up to 32 times — at ~µs per poll
-        // this is well within the 5 ms RESET budget.
-        for _ in 0..32 {
-            let mut len_buf = [0u8; 2];
-            let reg = desc.w_input_register.to_le_bytes();
-            let mut ops = [I2cOp::Write(&reg), I2cOp::Read(&mut len_buf)];
+        // Input is a receive-only transaction, including reset completion.
+        // Consume a complete input packet so a nonzero report is not left
+        // half-read. Only a zero length acknowledges RESET; length two is
+        // an empty normal report. Poll cooperatively for at most one second.
+        let mut report =
+            alloc::vec![0u8; usize::from(desc.w_max_input_length).max(2).min(self.bufsize)];
+        let deadline = narf_time::Deadline::after_ms(1000);
+        loop {
+            let mut ops = [I2cOp::Read(&mut report)];
             self.bus.transfer(self.addr, &mut ops).await?;
-            let l = u16::from_le_bytes(len_buf);
-            if l == 0 || l == 2 {
+            if u16::from_le_bytes([report[0], report[1]]) == 0 {
                 return Ok(());
             }
+            if deadline.expired() {
+                break;
+            }
+            narf_time::sleep_ms(10).await;
         }
         // Reset took too long — surface as a bus timeout. Caller
         // typically retries once before giving up on the device.
@@ -609,9 +617,10 @@ impl I2cHidDriver {
         // First 2 bytes are length. Read into a small local buffer
         // bounded by w_max_input_length to avoid surprising the
         // controller's max-burst limit.
-        let mut total = alloc::vec![0; max_len.max(2)];
-        let reg = desc.w_input_register.to_le_bytes();
-        let mut ops = [I2cOp::Write(&reg), I2cOp::Read(&mut total)];
+        let mut total = alloc::vec![0; max_len.max(2).min(self.bufsize)];
+        // HID input is i2c_master_recv: writing wInputRegister here would
+        // start an unrelated host write before consuming the pending report.
+        let mut ops = [I2cOp::Read(&mut total)];
         self.xfer(&mut ops).await?;
         let len = u16::from_le_bytes([total[0], total[1]]) as usize;
         if len == 0 {

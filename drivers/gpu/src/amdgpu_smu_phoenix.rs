@@ -2,46 +2,31 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Phoenix SMU 13.0.4 graphics mailbox: the `smu_v13_0_4_ppsmc.h` messages a
-//! GFX bring-up needs, sent over the `C2PMSG_66` (argument) / `82` (message)
-//! / `90` (response) MMIO mailbox through the shared `amdgpu_smu`
-//! `smu_msg_v1` protocol.
-//!
-//! PMFW is BIOS-resident on an APU: nothing is loaded, and `start` only proves
-//! it runs and reads its versions. The mailbox lives in MP1 window **1**
-//! (`regMP0_SMN_C2PMSG_66`, BASE_IDX 1): callers that pass window 0 land in
-//! the wrong window (see the LINUX-GAP note in `amdgpu_smu`). This is not
-//! Raphael's SMN/NBIO mailbox (`amdgpu_smu_raphael`, 13.0.5) and not the
-//! 13.0.0 Navi31 message space (`amdgpu_smu_v13_0`, where e.g. AllowGfxOff
-//! is 0x28/0x29). No `FIRMWARE_FLAGS` check: Linux skips it for 13.0.4 and
-//! 13.0.11 (`smu_v13_0_check_fw_status`).
+//! Phoenix SMU 13.0.4 mailbox, following smu_v13_0_4_init_msg_ctl:
+//! C2PMSG_66 is the message register, C2PMSG_82 the argument/result and
+//! C2PMSG_90 the response, all in MP1 BASE_IDX 1. The generic carried
+//! amdgpu_smu offsets have the first two reversed and are not used here.
+//! BIOS-resident PMFW needs version discovery and EnableGfxImu before GC
+//! autoload completion is checked; no firmware upload or FIRMWARE_FLAGS
+//! liveness test is needed for MP1 13.0.4/13.0.11.
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_discovery as discovery,
     amdgpu_psp_ring::bank,
-    amdgpu_smu::{
-        send_message_get, send_message_void, SmuError, SmuMmio, MP1_C2PMSG_RESP_REL,
-        SMU_13_0_4_DRIVER_IF_VERSION,
-    },
+    amdgpu_smu::{SmuError, SmuMmio},
     amdgpu_smu_v13 as v13,
 };
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 
-/// `SMU_13_0_4_DRIVER_IF_VERSION` as Linux 7.4-rc2 reports it
-/// (`smu13_driver_if_v13_0_4.h:30` puts 13.0.4 at 8). NARF still carries
-/// 0x07 (see `SMU_13_0_4_DRIVER_IF_VERSION`); a firmware reporting 8 is
-/// accepted and recorded, not refused — the bump needs its own lane + CI
-/// verdict, and refusing here would brick Phoenix bring-up on newer PMFW.
-pub const DRIVER_IF_VERSION_7_4_RC2: u32 = 8;
-/// Driver-IF schema versions `start` accepts: NARF's carried 0x07 and the
-/// 7.4-rc2 value 8. Anything else fails closed.
-pub const ACCEPTED_DRIVER_IF_VERSIONS: [u32; 2] =
-    [SMU_13_0_4_DRIVER_IF_VERSION, DRIVER_IF_VERSION_7_4_RC2];
-
-const MODE2_RESET: u32 = 2; // linux: MODE2_RESET
-/// `amdgpu_smu::bring_up`'s sentinel, echoed back by `TestMessage`.
-const TEST_SENTINEL: u32 = 0xDEAD_BEEF;
+// smu_v13_0_4_ppt.c: BASE_IDX 1, DWORD offsets 0x282/0x292/0x29a.
+const MP1_C2PMSG_MSG_REL: u32 = 0x282 * 4;
+const MP1_C2PMSG_ARG_REL: u32 = 0x292 * 4;
+const MP1_C2PMSG_RESP_REL: u32 = 0x29a * 4;
+const ENABLE_GFX_IMU: u32 = 0x16; // PPSMC_MSG_EnableGfxImu
+const ENABLE_IMU_GFXOFF: u32 = 1; // ENABLE_IMU_ARG_GFXOFF_ENABLE
+const DRIVER_IF_VERSION: u32 = 8; // SMU13_0_4_DRIVER_IF_VERSION
+const MODE2_RESET: u32 = 2; // MODE2_RESET
 
 // Kept: the test suite scripts this as the success response; production
 // matches only failure codes in `Engine::decode`.
@@ -68,14 +53,6 @@ pub enum Error {
     Hung,
     /// `start` has not completed.
     NotStarted,
-    /// `TestMessage` did not echo the sentinel.
-    EchoMismatch {
-        sent: u32,
-        got: u32,
-    },
-    /// `GetDriverIfVersion` returned a schema version outside
-    /// `ACCEPTED_DRIVER_IF_VERSIONS`, with the reported value.
-    DriverIfMismatch(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,12 +63,10 @@ pub struct Versions {
     pub driver_if: u32,
 }
 impl Versions {
-    /// True when the firmware reports the driver-IF schema NARF was
-    /// compiled against (0x07). A firmware reporting 8 is accepted by
-    /// `start` but does not match; callers that depend on the 0x07
-    /// message layout must check this.
+    /// Matches the Linux Phoenix schema. As in smu_v13_0_check_fw_version,
+    /// a mismatch is reported but does not reject backward-compatible PMFW.
     pub fn driver_if_matches(&self) -> bool {
-        self.driver_if == SMU_13_0_4_DRIVER_IF_VERSION
+        self.driver_if == DRIVER_IF_VERSION
     }
 }
 
@@ -131,17 +106,6 @@ impl<I: SmuMmio> Engine<I> {
             .invoke(Op(|| f(io)))
             .map_err(|_| Error::Revoked)
     }
-    /// A vanished device reads back all ones; the shared mailbox poll would
-    /// mistake that for a response, so liveness is checked before every
-    /// send, mirroring Raphael's poll-site check.
-    fn check_alive(&mut self) -> Result<(), Error> {
-        let mp1_base = self.mp1_base;
-        let resp = self.access(|io| io.read(mp1_base + MP1_C2PMSG_RESP_REL))?;
-        if resp == u32::MAX {
-            return Err(Error::DeviceGone);
-        }
-        Ok(())
-    }
     /// `smu_msg_v1_decode_response` for a completed message.
     fn decode(&mut self, error: SmuError) -> Error {
         match error {
@@ -156,43 +120,58 @@ impl<I: SmuMmio> Engine<I> {
             },
         }
     }
-    /// One message through the shared mailbox, with the liveness check and
-    /// response decoding on top. The mailbox I/O itself is a bounded sync
-    /// spin (`SMU_POLL_BUDGET`); this stays `async` so call sites match
-    /// Raphael's and the coordinator's.
+    async fn wait_response(&mut self) -> Result<u32, Error> {
+        let deadline = narf_time::Deadline::after_ms(2000);
+        let base = self.mp1_base;
+        loop {
+            let response = self.access(|io| io.read(base + MP1_C2PMSG_RESP_REL))?;
+            if response == u32::MAX {
+                return Err(Error::DeviceGone);
+            }
+            if response != 0 {
+                return Ok(response);
+            }
+            if deadline.expired() {
+                return Err(Error::Timeout);
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+    /// Real deadline and current capability on every poll. Mark the mailbox
+    /// spent before the command write, so cancellation cannot alias a reply.
     async fn send(&mut self, message: u32, argument: u32) -> Result<u32, Error> {
         if self.hung {
             return Err(Error::Hung);
         }
-        self.check_alive()?;
+        self.wait_response().await?;
         let base = self.mp1_base;
-        let result = self.access(|io| send_message_get(io, base, message, argument))?;
-        result.map_err(|e| self.decode(e))
+        self.hung = true;
+        self.access(|io| {
+            io.write(base + MP1_C2PMSG_RESP_REL, 0);
+            io.write(base + MP1_C2PMSG_ARG_REL, argument);
+            io.write(base + MP1_C2PMSG_MSG_REL, message);
+        })?;
+        let response = self.wait_response().await?;
+        self.hung = false;
+        if response != RESP_OK {
+            return Err(self.decode(SmuError::Rejected(response)));
+        }
+        self.access(|io| io.read(base + MP1_C2PMSG_ARG_REL))
     }
     async fn send_void(&mut self, message: u32, argument: u32) -> Result<(), Error> {
-        if self.hung {
-            return Err(Error::Hung);
-        }
-        self.check_alive()?;
-        let base = self.mp1_base;
-        let result = self.access(|io| send_message_void(io, base, message, argument))?;
-        result.map_err(|e| self.decode(e))
+        self.send(message, argument).await.map(|_| ())
     }
     async fn start(&mut self) -> Result<Versions, Error> {
-        // `amdgpu_smu::bring_up`'s three steps, with the driver-IF check
-        // widened to ACCEPTED_DRIVER_IF_VERSIONS instead of one value.
-        // No FIRMWARE_FLAGS check: Linux skips it for 13.0.4/13.0.11.
-        let echoed = self.send(v13::V13_MSG_TEST, TEST_SENTINEL).await?;
-        if echoed != TEST_SENTINEL {
-            return Err(Error::EchoMismatch {
-                sent: TEST_SENTINEL,
-                got: echoed,
-            });
-        }
-        let smu = self.send(v13::V13_MSG_GET_PMFW_VERSION, 0).await?;
+        // smu_cmn_get_smc_version: interface first, PMFW version second.
+        // Linux does not issue TestMessage or require a sentinel echo here.
         let driver_if = self.send(v13::V13_MSG_GET_DRIVER_IF, 0).await?;
-        if !ACCEPTED_DRIVER_IF_VERSIONS.contains(&driver_if) {
-            return Err(Error::DriverIfMismatch(driver_if));
+        let smu = self.send(v13::V13_MSG_GET_PMFW_VERSION, 0).await?;
+        if driver_if != DRIVER_IF_VERSION {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: SMU driver IF {driver_if}, expected {DRIVER_IF_VERSION}; PMFW={smu:#x}"
+            );
         }
         let versions = Versions { smu, driver_if };
         self.versions = Some(versions);
@@ -235,6 +214,11 @@ impl Smu {
     }
     pub fn versions(&self) -> Option<Versions> {
         self.0.versions
+    }
+    /// smu_set_gfx_imu_enable -> smu_v13_0_set_gfx_power_up_by_imu.
+    /// Cold PSP boot only; Linux skips this on reset and s0ix resume.
+    pub(crate) async fn enable_gfx_imu(&mut self) -> Result<(), Error> {
+        self.0.started_with(ENABLE_GFX_IMU, ENABLE_IMU_GFXOFF).await
     }
     /// `smu_v13_0_4_gfx_off_control` on MP1 13.0.4.
     pub async fn set_gfxoff(&mut self, allow: bool) -> Result<(), Error> {

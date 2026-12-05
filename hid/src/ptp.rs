@@ -9,7 +9,7 @@
 //! - **HID Usage Tables 1.4 §16** — Digitizer page (0x0D). Defines
 //!   the usages this profile keys on: Touch Pad (0x05), Finger
 //!   (0x22), Tip Switch (0x42), Contact ID (0x51), Contact Count
-//!   (0x54), Scan Time (0x56), Device Mode (0x60).
+//!   (0x54), Scan Time (0x56), Device Mode (0x52).
 //!   <https://usb.org/document-library/hid-usage-tables-14>
 //! - **"Windows Precision Touchpad Implementation Guide"** —
 //!   Microsoft public technical documentation. Defines the
@@ -22,7 +22,8 @@
 //!   [`crate::descriptor`]). Boot mouse / boot keyboard fixtures
 //!   are not consulted here.
 //!
-//! No GPL / Linux source consulted.
+//! Codec logic uses the public specifications above; Linux usage constants
+//! were cross-checked without copying driver implementations.
 //!
 //! ## What this module is
 //!
@@ -56,7 +57,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-use crate::descriptor::{Field, FieldKind, ReportDescriptor};
+use crate::descriptor::{Field, FieldFlags, FieldKind, ReportDescriptor};
 use crate::report::{extract, ReportError};
 use crate::usage::{button, digitizer, generic_desktop};
 
@@ -103,9 +104,12 @@ pub struct PtpProfile {
     /// Configuration TLC report id (Feature) — present iff the
     /// descriptor exposes a Device Mode Feature item.
     pub config_report_id: Option<u8>,
-    /// Device Mode (Digitizer page, usage 0x60). [`build_mode_feature_report`]
+    /// Device Mode (Digitizer page, usage 0x52). [`build_mode_feature_report`]
     /// uses this to compose the byte payload.
     pub device_mode_feature: Option<Field>,
+    /// Full Feature report body size, including padding/other fields sharing
+    /// the selected mode report ID; excludes the report-ID prefix.
+    pub device_mode_report_bytes: usize,
     /// Maximum simultaneous contacts the device claims to support.
     /// Sourced from the per-contact list length. Microsoft requires
     /// PTPs to support at least 3; modern devices do 5.
@@ -125,104 +129,63 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         return None;
     }
 
-    // The Touch Pad input report is the report that carries the
-    // first Tip Switch field. We bind to that report id.
-    let tip_switch_field = d.fields.iter().find(|f| {
-        f.kind == FieldKind::Input
-            && f.usage_page == digitizer::PAGE
-            && f.usages.iter().any(|u| u.1 == digitizer::TIP_SWITCH)
+    // Select a Tip Switch belonging to the Touch Pad application, including
+    // one packed after another usage in a Variable Main item.
+    let tip_switch_field = d.fields.iter().find_map(|f| {
+        (f.kind == FieldKind::Input && in_touchpad(f))
+            .then(|| usage_field(f, digitizer::PAGE, digitizer::TIP_SWITCH))
+            .flatten()
     })?;
     let input_report_id = tip_switch_field.report_id;
-
-    // Walk the input fields in declaration order, grouping per
-    // contact at every Tip Switch boundary.
-    let mut contacts: Vec<ContactFields> = Vec::new();
-    let mut current: Option<ContactFields> = None;
-    let mut contact_count: Option<Field> = None;
-    let mut scan_time: Option<Field> = None;
-    let mut button1: Option<Field> = None;
-
+    let mut contacts = Vec::new();
+    let mut current: [Option<Field>; 7] = core::array::from_fn(|_| None);
+    let mut contact_count = None;
+    let mut scan_time = None;
+    let mut button1 = None;
     for f in d
         .fields
         .iter()
-        .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id)
+        .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
-        if let Some(usage_id) = first_usage_on_page(f, digitizer::PAGE) {
-            match usage_id {
-                u if u == digitizer::TIP_SWITCH => {
-                    if let Some(c) = current.take() {
-                        contacts.push(c);
-                    }
-                    current = Some(ContactFields {
-                        tip_switch: f.clone(),
-                        contact_id: None,
-                        x: None,
-                        y: None,
-                        pressure: None,
-                        in_range: None,
-                        confidence: None,
-                    });
-                    continue;
-                }
-                u if u == digitizer::CONTACT_ID => {
-                    if let Some(c) = current.as_mut() {
-                        c.contact_id = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::TIP_PRESSURE => {
-                    if let Some(c) = current.as_mut() {
-                        c.pressure = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::IN_RANGE => {
-                    if let Some(c) = current.as_mut() {
-                        c.in_range = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::TOUCH_VALID => {
-                    if let Some(c) = current.as_mut() {
-                        c.confidence = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::CONTACT_COUNT => {
-                    contact_count = Some(f.clone());
-                    continue;
-                }
-                u if u == digitizer::SCAN_TIME => {
-                    scan_time = Some(f.clone());
-                    continue;
-                }
-                _ => {}
+        let members = [
+            (digitizer::PAGE, digitizer::TIP_SWITCH),
+            (digitizer::PAGE, digitizer::CONTACT_ID),
+            (generic_desktop::PAGE, generic_desktop::X),
+            (generic_desktop::PAGE, generic_desktop::Y),
+            (digitizer::PAGE, digitizer::TIP_PRESSURE),
+            (digitizer::PAGE, digitizer::IN_RANGE),
+            (digitizer::PAGE, digitizer::CONFIDENCE),
+        ]
+        .map(|(page, usage)| usage_field(f, page, usage));
+        // Sibling Finger collections share a usage path in the parser. A
+        // repeated contact member starts the next slot, even when Confidence
+        // precedes Tip Switch or both occupy the same packed Main item.
+        if members
+            .iter()
+            .zip(&current)
+            .any(|(new, old)| new.is_some() && old.is_some())
+        {
+            if let Some(contact) = finish_contact(&mut current) {
+                contacts.push(contact);
             }
         }
-        if let Some(usage_id) = first_usage_on_page(f, generic_desktop::PAGE) {
-            match usage_id {
-                u if u == generic_desktop::X => {
-                    if let Some(c) = current.as_mut() {
-                        c.x = Some(f.clone());
-                    }
-                }
-                u if u == generic_desktop::Y => {
-                    if let Some(c) = current.as_mut() {
-                        c.y = Some(f.clone());
-                    }
-                }
-                _ => {}
+        for (slot, member) in current.iter_mut().zip(members) {
+            if member.is_some() {
+                *slot = member;
             }
-            continue;
         }
-        if let Some(usage_id) = first_usage_on_page(f, button::PAGE) {
-            if usage_id == button::PRIMARY {
-                button1 = Some(f.clone());
-            }
+        if let Some(field) = usage_field(f, digitizer::PAGE, digitizer::CONTACT_COUNT) {
+            contact_count = Some(field);
+        }
+        if let Some(field) = usage_field(f, digitizer::PAGE, digitizer::SCAN_TIME) {
+            scan_time = Some(field);
+        }
+        if let Some(field) = usage_field(f, button::PAGE, button::PRIMARY) {
+            button1 = Some(field);
         }
     }
-    if let Some(c) = current.take() {
-        contacts.push(c);
+    if let Some(contact) = finish_contact(&mut current) {
+        contacts.push(contact);
     }
     if contacts.is_empty() {
         return None;
@@ -230,17 +193,19 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     contact_count.as_ref()?;
 
     // Configuration TLC: locate Device Mode Feature (Digitizer page,
-    // usage 0x60). Distinct report id from the input report — that's
+    // usage 0x52). Distinct report id from the input report — that's
     // how Configuration TLCs are spec'd.
-    let mut config_report_id: Option<u8> = None;
-    let mut device_mode_feature: Option<Field> = None;
-    for f in d.fields.iter().filter(|f| f.kind == FieldKind::Feature) {
-        if first_usage_on_page(f, digitizer::PAGE) == Some(digitizer::DEVICE_MODE) {
-            config_report_id = Some(f.report_id);
-            device_mode_feature = Some(f.clone());
-            break;
-        }
-    }
+    let device_mode_feature = d.fields.iter().find_map(|f| {
+        (f.kind == FieldKind::Feature
+            && f.collection_path
+                .contains(&(digitizer::PAGE, digitizer::CONFIGURATION)))
+        .then(|| usage_field(f, digitizer::PAGE, digitizer::DEVICE_MODE))
+        .flatten()
+    });
+    let config_report_id = device_mode_feature.as_ref().map(|f| f.report_id);
+    let device_mode_report_bytes = config_report_id
+        .map(|id| (d.report_body_bits(id, FieldKind::Feature) as usize).div_ceil(8))
+        .unwrap_or(0);
 
     let contacts_max = contacts.len();
     Some(PtpProfile {
@@ -251,6 +216,7 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         button1,
         config_report_id,
         device_mode_feature,
+        device_mode_report_bytes,
         contacts_max,
     })
 }
@@ -370,56 +336,67 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
 pub fn build_mode_feature_report(p: &PtpProfile, mode: u8) -> Option<Vec<u8>> {
     let f = p.device_mode_feature.as_ref()?;
     let report_id = f.report_id;
-    // Total body bits for *every* Feature field on this report id.
-    let body_bits = body_bits_for(p, report_id, FieldKind::Feature);
-    let body_bytes = (body_bits as usize).div_ceil(8);
-    let mut buf = alloc::vec![0u8; 1 + body_bytes];
+    if i32::from(mode) < f.logical_min || i32::from(mode) > f.logical_max {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; 1 + p.device_mode_report_bytes];
     buf[0] = report_id;
-    let _ = crate::report::pack(f, &mut buf[1..], &[mode as i32]);
+    crate::report::pack(f, &mut buf[1..], &[i32::from(mode)]).ok()?;
     Some(buf)
 }
 
-/// Body length in bits for a (report_id, kind) pair. Same shape as
-/// `ReportDescriptor::report_body_bits`; duplicated here so the
-/// PTP profile doesn't depend on which report-id the caller
-/// explicitly passed. Kept private — public API takes the kind
-/// implicitly from the field-set.
-fn body_bits_for(p: &PtpProfile, report_id: u8, _kind: FieldKind) -> u32 {
-    // We only call this for Feature reports during build_mode_feature.
-    let mut max_end = 0u32;
-    for f in p
-        .device_mode_feature
-        .iter()
-        .filter(|f| f.report_id == report_id)
-    {
-        let end = f
-            .bit_offset
-            .saturating_add(f.report_size.saturating_mul(f.report_count));
-        if end > max_end {
-            max_end = end;
-        }
+fn in_touchpad(f: &Field) -> bool {
+    f.collection_path.first() == Some(&(digitizer::PAGE, digitizer::TOUCH_PAD))
+}
+
+/// Resolve a Variable field's usage to one scalar at its actual bit offset.
+/// Constant padding and arrays never become PTP data. No per-report work is
+/// added: scalar views are built once when the device is bound.
+fn usage_field(f: &Field, page: u16, usage: u16) -> Option<Field> {
+    if f.flags.contains(FieldFlags::CONSTANT) || !f.flags.contains(FieldFlags::VARIABLE) {
+        return None;
     }
-    max_end
+    let index = if let Some(index) = f.usages.iter().position(|&u| u == (page, usage)) {
+        u32::try_from(index).ok()?
+    } else {
+        let (min_page, min) = f.usage_min?;
+        let (max_page, max) = f.usage_max?;
+        if min_page != page || max_page != page || !(min..=max).contains(&usage) {
+            return None;
+        }
+        u32::from(usage - min)
+    };
+    if index >= f.report_count {
+        return None;
+    }
+    let mut scalar = f.clone();
+    scalar.bit_offset = f
+        .bit_offset
+        .checked_add(index.checked_mul(f.report_size)?)?;
+    scalar.report_count = 1;
+    scalar.usage_page = page;
+    scalar.usages = alloc::vec![(page, usage)];
+    scalar.usage_min = None;
+    scalar.usage_max = None;
+    Some(scalar)
+}
+
+fn finish_contact(fields: &mut [Option<Field>; 7]) -> Option<ContactFields> {
+    let [tip_switch, contact_id, x, y, pressure, in_range, confidence] =
+        core::mem::replace(fields, core::array::from_fn(|_| None));
+    Some(ContactFields {
+        tip_switch: tip_switch?,
+        contact_id,
+        x,
+        y,
+        pressure,
+        in_range,
+        confidence,
+    })
 }
 
 fn first_value(field: &Field, body: &[u8]) -> Result<i32, ReportError> {
     extract(field, body).map(|v| v.first().copied().unwrap_or(0))
-}
-
-fn first_usage_on_page(f: &Field, page: u16) -> Option<u16> {
-    if f.usage_page == page {
-        if let Some((p, id)) = f.usages.first() {
-            if *p == page {
-                return Some(*id);
-            }
-        }
-        if let Some((p, id)) = f.usage_min {
-            if p == page {
-                return Some(id);
-            }
-        }
-    }
-    None
 }
 
 /// Test-only: a spec-shaped synthetic PTP Report Descriptor blob
@@ -490,7 +467,7 @@ static PTP_DESCRIPTOR_BLOB: &[u8] = &[
     0x85, 0x03, //   Report ID (3)
     0x09, 0x22, //   Usage (Finger)
     0xA1, 0x02, //   Collection (Logical)
-    0x09, 0x60, //     Usage (Device Mode)
+    0x09, 0x52, //     Usage (Device Mode)
     0x15, 0x00, 0x25, 0x0A, //     Logical Max (10)
     0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, //     Feature
     0xC0, //   End Collection

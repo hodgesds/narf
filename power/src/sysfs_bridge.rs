@@ -24,9 +24,9 @@
 //!
 //! # Scope
 //!
-//! - Reads call into the existing ACPI device APIs at the moment of the
-//!   `read()` syscall — no per-bridge cache, matching Linux's lazy
-//!   generation in `power_supply_show_property`.
+//! - Battery/AC reads share a one-second firmware snapshot, invalidated by
+//!   notifications. No lock spans AML evaluation. Attribute and uevent
+//!   rendering uses the same snapshot and omits unavailable properties.
 //! - For cooling devices the current level is stored in an
 //!   `IrqSafeSpinLock<u64>` inside `CoolingDeviceNode`; its
 //!   `cur_state_store`-equivalent is still modelled in the test
@@ -42,10 +42,18 @@
 //!
 //! - Energy: µWh (`energy_full`, `energy_full_design`, `energy_now`)
 //! - Voltage: µV (`voltage_now`)
-//! - Current: µA (`current_now`; negative when discharging per the
-//!   `_BST` `present_rate` sign convention emitted here)
+//! - Charge/current: µAh/µA for `power_unit == 1`, unsigned magnitudes.
+//! - Energy/power: µWh/µW for `power_unit == 0`.
+//! - Unknown ACPI values are device errors, never fabricated readings.
 //! - Temperature: milli-degrees C (`temp`, `trip_point_<i>_temp`)
 //! - Capacity: percentage 0..100 (`capacity`)
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/battery.c::acpi_battery_get_property and
+//! drivers/power/supply/power_supply_sysfs.c::{power_supply_format_property,
+//! power_supply_uevent} for units, unknown properties and uevent content;
+//! power_supply_core.c::power_supply_changed_work for deferred events.
+//! The one-second shared snapshot/cache is independently implemented NARF policy.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -98,229 +106,466 @@ impl CoolingDeviceNode {
 
 // ── power_supply class ────────────────────────────────────────────────
 
-/// Register `/sys/class/power_supply/BAT<n>/` for `bat`.
-///
-/// All attributes read live from `bat.info()` / `bat.status()` at the
-/// moment of the sysfs `read()` — no separate cache.
-///
-/// Linux ref: `power_supply_sysfs_add_attrs` in
-/// `drivers/power/supply/power_supply_sysfs.c:521`; each registered
-/// property maps to `power_supply_show_property` at line 413.
-pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
-    let class = class_register("power_supply");
-    let name = format!("BAT{}", index);
-    let kobj = class_device_register(class, &name);
+const BATTERY_UNKNOWN: u64 = 0xffff_ffff;
+const SUPPLY_CACHE_NS: u64 = 1_000_000_000;
+const BATTERY_COMMON: &[&str] = &[
+    "type",
+    "present",
+    "status",
+    "capacity",
+    "capacity_level",
+    "voltage_now",
+    "voltage_min_design",
+    "cycle_count",
+    "model_name",
+    "manufacturer",
+    "serial_number",
+    "technology",
+];
+const BATTERY_ENERGY: &[&str] = &[
+    "energy_full",
+    "energy_full_design",
+    "energy_now",
+    "power_now",
+];
+const BATTERY_CHARGE: &[&str] = &[
+    "charge_full",
+    "charge_full_design",
+    "charge_now",
+    "current_now",
+];
 
-    // "type" → "Battery\n"
-    // Linux ref: POWER_SUPPLY_TYPE_TEXT[BATTERY] = "Battery"
-    //   power_supply_sysfs.c:49.
-    kobject_add_attr(&kobj, "type", || "Battery\n".to_string());
+/// Like Linux's battery state cache: one firmware transaction sequence is
+/// shared by the attribute fan-out. No lock spans AML, EC I/O or allocation.
+struct SupplyCache<T> {
+    value: IrqSafeSpinLock<(u64, u64, Arc<T>)>,
+    generation: core::sync::atomic::AtomicU64,
+    refreshing: core::sync::atomic::AtomicBool,
+}
 
-    // "present" → "1\n"
-    // Linux ref: POWER_SUPPLY_PROP_PRESENT show path; for a battery
-    //   that has been enumerated we always report present=1.
-    kobject_add_attr(&kobj, "present", || "1\n".to_string());
+impl<T> SupplyCache<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: IrqSafeSpinLock::new((narf_time::monotonic_ns(), 0, Arc::new(value))),
+            generation: core::sync::atomic::AtomicU64::new(0),
+            refreshing: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
 
-    // "status" → "Charging" / "Discharging" / "Full" / "Not charging" / "Unknown"
-    // Linux ref: POWER_SUPPLY_STATUS_TEXT[] at power_supply_sysfs.c:77
-    //   mapped via power_supply_get_property → POWER_SUPPLY_PROP_STATUS.
-    //   Bit semantics: ACPI 6.5 §10.2.2.6 _BST field 0.
-    let bat_status = bat.clone();
-    kobject_add_attr(&kobj, "status", move || {
-        let text = bat_status
-            .status()
-            .map(|bst| {
-                let s = bst.state;
-                if s.contains(BatteryStateBits::CHARGING) {
-                    "Charging"
-                } else if s.contains(BatteryStateBits::DISCHARGING) {
-                    "Discharging"
-                } else {
-                    // Neither charging nor discharging. Check if full by
-                    // comparing remaining with design capacity from _BIF;
-                    // fall back to "Not charging" (covers balanced AC+DC).
-                    match bat_status.info() {
-                        Ok(info)
-                            if info.last_full_charge > 0
-                                && bst.remaining_capacity >= info.last_full_charge =>
-                        {
-                            "Full"
-                        }
-                        _ => "Not charging",
-                    }
-                }
-            })
-            .unwrap_or("Unknown");
-        format!("{}\n", text)
-    });
+    fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
 
-    // "capacity" → 0..100 percent
-    // Linux ref: POWER_SUPPLY_PROP_CAPACITY; computed inline from
-    //   _BST.remaining / _BIX.last_full_charge * 100.
-    //   power_supply_sysfs.c power_supply_show_property case
-    //   POWER_SUPPLY_PROP_CAPACITY.
-    let bat_cap = bat.clone();
-    kobject_add_attr(&kobj, "capacity", move || {
-        let pct = bat_cap
-            .info()
+    fn read(&self, refresh: impl FnOnce() -> T) -> Arc<T> {
+        use core::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Acquire);
+        {
+            let cached = self.value.lock();
+            if cached.1 == generation
+                && narf_time::monotonic_ns().saturating_sub(cached.0) < SUPPLY_CACHE_NS
+            {
+                return cached.2.clone();
+            }
+        }
+        if self
+            .refreshing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            // Another reader owns the bounded refresh. Never spin behind EC I/O.
+            return self.value.lock().2.clone();
+        }
+        struct Refresh<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for Refresh<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _refresh = Refresh(&self.refreshing);
+        // A reader may have refreshed between our first lookup and CAS.
+        // Recheck after claiming ownership, as Linux does under its mutex.
+        {
+            let cached = self.value.lock();
+            if cached.1 == generation
+                && narf_time::monotonic_ns().saturating_sub(cached.0) < SUPPLY_CACHE_NS
+            {
+                return cached.2.clone();
+            }
+        }
+        let value = Arc::new(refresh());
+        let displaced = {
+            let mut cached = self.value.lock();
+            core::mem::replace(
+                &mut *cached,
+                (narf_time::monotonic_ns(), generation, value.clone()),
+            )
+        };
+        drop(displaced);
+        value
+    }
+}
+
+#[derive(Clone)]
+struct BatteryReading {
+    present: Result<bool, crate::battery::BatteryError>,
+    info: Result<crate::battery::BatteryInfo, crate::battery::BatteryError>,
+    status: Result<crate::battery::BatteryStatus, crate::battery::BatteryError>,
+    system_supplied: bool,
+}
+
+fn battery_error(error: crate::battery::BatteryError) -> narf_filesystem::FsError {
+    match error {
+        crate::battery::BatteryError::MethodMissing => narf_filesystem::FsError::NoDevice,
+        _ => narf_filesystem::FsError::Io(narf_block::BlockError::IOError),
+    }
+}
+
+fn known_battery_value(value: u64) -> Result<u64, narf_filesystem::FsError> {
+    if value == BATTERY_UNKNOWN || value > u32::MAX as u64 {
+        Err(narf_filesystem::FsError::NoDevice)
+    } else {
+        Ok(value)
+    }
+}
+
+fn battery_capacity(
+    info: &crate::battery::BatteryInfo,
+    status: &crate::battery::BatteryStatus,
+) -> Result<u64, narf_filesystem::FsError> {
+    let full = [info.last_full_charge, info.design_capacity]
+        .into_iter()
+        .find(|value| *value != 0 && known_battery_value(*value).is_ok())
+        .ok_or(narf_filesystem::FsError::NoDevice)?;
+    let remaining = known_battery_value(status.remaining_capacity)?;
+    Ok(((remaining * 100 + full / 2) / full).min(100))
+}
+
+impl BatteryReading {
+    fn read(bat: &BatteryDevice) -> Self {
+        let present = bat.present();
+        let (info, status) = if matches!(present, Ok(true)) {
+            (bat.info(), bat.status())
+        } else {
+            (
+                Err(crate::battery::BatteryError::MethodMissing),
+                Err(crate::battery::BatteryError::MethodMissing),
+            )
+        };
+        Self {
+            present,
+            info,
+            status,
+            system_supplied: crate::ac::present(),
+        }
+    }
+
+    fn unit(&self) -> Option<u8> {
+        self.info
+            .as_ref()
             .ok()
-            .zip(bat_cap.status().ok())
-            .map(|(info, bst)| {
-                if info.last_full_charge == 0 {
-                    return 0u64;
-                }
-                (bst.remaining_capacity * 100) / info.last_full_charge
-            })
-            .unwrap_or(0);
-        // Clamp 0..100.
-        let pct = pct.min(100);
-        format!("{}\n", pct)
-    });
+            .and_then(|info| u8::try_from(info.power_unit).ok())
+            .filter(|unit| *unit <= 1)
+    }
 
-    // "energy_full" → µWh  (last_full_charge when power_unit == 0,
-    //   i.e. mWh; × 1000 to get µWh per Linux convention)
-    // Linux ref: POWER_SUPPLY_PROP_ENERGY_FULL, power_supply_sysfs.c:196.
-    //   acpi-battery.c converts mWh → µWh by ×1000 for ENERGY_FULL.
-    let bat_ef = bat.clone();
-    kobject_add_attr(&kobj, "energy_full", move || {
-        let uwh = bat_ef
-            .info()
-            .map(|i| i.last_full_charge * 1000)
-            .unwrap_or(0);
-        format!("{}\n", uwh)
-    });
+    fn charged(&self) -> bool {
+        let (Ok(info), Ok(status)) = (&self.info, &self.status) else {
+            return false;
+        };
+        if known_battery_value(status.remaining_capacity).is_err() || status.remaining_capacity == 0
+        {
+            return false;
+        }
+        (known_battery_value(info.last_full_charge).is_ok()
+            && info.last_full_charge == status.remaining_capacity)
+            || (known_battery_value(info.design_capacity).is_ok()
+                && info.design_capacity != 0
+                && info.design_capacity <= status.remaining_capacity)
+    }
 
-    // "energy_full_design" → µWh
-    // Linux ref: POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
-    //   power_supply_sysfs.c:194.
-    let bat_efd = bat.clone();
-    kobject_add_attr(&kobj, "energy_full_design", move || {
-        let uwh = bat_efd
-            .info()
-            .map(|i| i.design_capacity * 1000)
-            .unwrap_or(0);
-        format!("{}\n", uwh)
-    });
-
-    // "energy_now" → µWh  (remaining_capacity × 1000 when power_unit==0)
-    // Linux ref: POWER_SUPPLY_PROP_ENERGY_NOW, power_supply_sysfs.c:198.
-    let bat_en = bat.clone();
-    kobject_add_attr(&kobj, "energy_now", move || {
-        let uwh = bat_en
-            .status()
-            .map(|b| b.remaining_capacity * 1000)
-            .unwrap_or(0);
-        format!("{}\n", uwh)
-    });
-
-    // "voltage_now" → µV  (present_voltage is in mV from _BST; × 1000)
-    // Linux ref: POWER_SUPPLY_PROP_VOLTAGE_NOW, power_supply_sysfs.c:163.
-    //   acpi-battery.c multiplies mV → µV.
-    let bat_vn = bat.clone();
-    kobject_add_attr(&kobj, "voltage_now", move || {
-        let uv = bat_vn
-            .status()
-            .map(|b| b.present_voltage * 1000)
-            .unwrap_or(0);
-        format!("{}\n", uv)
-    });
-
-    // "current_now" → µA  (signed: negative while discharging)
-    // Linux ref: POWER_SUPPLY_PROP_CURRENT_NOW, power_supply_sysfs.c:168.
-    //   When power_unit == 1 (mA), present_rate is in mA; × 1000 → µA.
-    //   Sign: DISCHARGING ⇒ negative (rate flowing out of battery).
-    let bat_cn = bat.clone();
-    kobject_add_attr(&kobj, "current_now", move || {
-        let raw = bat_cn
-            .status()
-            .map(|b| {
-                if b.present_rate == 0xFFFF_FFFF {
-                    return 0i64;
-                }
-                let ua = (b.present_rate * 1000) as i64;
-                if b.state.contains(BatteryStateBits::DISCHARGING) {
-                    -ua
+    fn property(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
+        use narf_filesystem::FsError;
+        if name == "type" {
+            return Ok("Battery\n".to_string());
+        }
+        let present = self.present.map_err(battery_error)?;
+        if name == "present" {
+            return Ok(format!("{}\n", u8::from(present)));
+        }
+        if !present {
+            return Err(FsError::NoDevice);
+        }
+        let info = || self.info.as_ref().map_err(|error| battery_error(*error));
+        let status = || self.status.as_ref().map_err(|error| battery_error(*error));
+        let value = match name {
+            "status" => {
+                let state = status()?;
+                let text = if state.state.contains(BatteryStateBits::DISCHARGING) {
+                    if self.system_supplied && state.present_rate == 0 {
+                        "Not charging"
+                    } else {
+                        "Discharging"
+                    }
+                } else if state.state.contains(BatteryStateBits::CHARGING) {
+                    if state.present_rate == 0 {
+                        "Not charging"
+                    } else {
+                        "Charging"
+                    }
+                } else if state.state.contains(BatteryStateBits::CHARGE_LIMITING) {
+                    "Not charging"
+                } else if self.charged() {
+                    "Full"
                 } else {
-                    ua
-                }
-            })
-            .unwrap_or(0i64);
-        format!("{}\n", raw)
-    });
-
-    // "cycle_count"
-    // Linux ref: POWER_SUPPLY_PROP_CYCLE_COUNT, power_supply_sysfs.c:158.
-    //   0xFFFF_FFFF = unknown; report 0 in that case.
-    let bat_cc = bat.clone();
-    kobject_add_attr(&kobj, "cycle_count", move || {
-        let cc = bat_cc
-            .info()
-            .map(|i| {
-                if i.cycle_count == 0xFFFF_FFFF {
-                    0
+                    "Not charging"
+                };
+                return Ok(format!("{text}\n"));
+            }
+            "capacity" => battery_capacity(info()?, status()?)?,
+            "capacity_level" => {
+                let text = if status()?.state.contains(BatteryStateBits::CRITICAL) {
+                    "Critical"
+                } else if self.charged() {
+                    "Full"
                 } else {
-                    i.cycle_count
+                    "Normal"
+                };
+                return Ok(format!("{text}\n"));
+            }
+            "voltage_now" => known_battery_value(status()?.present_voltage)? * 1000,
+            "voltage_min_design" => known_battery_value(info()?.design_voltage)? * 1000,
+            "cycle_count" => known_battery_value(info()?.cycle_count)?,
+            "model_name" => return Ok(format!("{}\n", info()?.model_number)),
+            "manufacturer" => return Ok(format!("{}\n", info()?.oem_info)),
+            "serial_number" => return Ok(format!("{}\n", info()?.serial_number)),
+            "technology" => {
+                let chemistry = info()?.battery_type.to_ascii_lowercase();
+                let technology = match chemistry.as_str() {
+                    "lion" | "li-ion" => "Li-ion",
+                    "lip" | "li-poly" => "Li-poly",
+                    "nimh" => "NiMH",
+                    "nicd" => "NiCd",
+                    "lif" | "life" => "LiFe",
+                    "limn" => "LiMn",
+                    _ => "Unknown",
+                };
+                return Ok(format!("{technology}\n"));
+            }
+            _ => {
+                let unit = info()?.power_unit;
+                let group = if unit == 0 {
+                    BATTERY_ENERGY
+                } else if unit == 1 {
+                    BATTERY_CHARGE
+                } else {
+                    return Err(FsError::NoDevice);
+                };
+                if !group.contains(&name) {
+                    return Err(FsError::NoDevice);
                 }
-            })
-            .unwrap_or(0);
-        format!("{}\n", cc)
-    });
+                let raw = match name {
+                    "energy_full" | "charge_full" => info()?.last_full_charge,
+                    "energy_full_design" | "charge_full_design" => info()?.design_capacity,
+                    "energy_now" | "charge_now" => status()?.remaining_capacity,
+                    "power_now" | "current_now" => status()?.present_rate,
+                    _ => return Err(FsError::NoDevice),
+                };
+                if matches!(
+                    name,
+                    "energy_full" | "charge_full" | "energy_full_design" | "charge_full_design"
+                ) && raw == 0
+                {
+                    return Err(FsError::NoDevice);
+                }
+                // Both current_now and power_now are unsigned magnitudes in Linux.
+                known_battery_value(raw)? * 1000
+            }
+        };
+        Ok(format!("{value}\n"))
+    }
 
-    // "model_name"
-    // Linux ref: POWER_SUPPLY_PROP_MODEL_NAME, power_supply_sysfs.c:182.
-    //   _BIX field 16.
-    let bat_mn = bat.clone();
-    kobject_add_attr(&kobj, "model_name", move || {
-        bat_mn
-            .info()
-            .map(|i| format!("{}\n", i.model_number))
-            .unwrap_or_else(|_| "\n".to_string())
-    });
+    fn uevent(&self, name: &str) -> String {
+        let mut event = format!("POWER_SUPPLY_NAME={name}\n");
+        let unit = match self.unit() {
+            Some(0) => BATTERY_ENERGY,
+            Some(1) => BATTERY_CHARGE,
+            _ => &[],
+        };
+        for property in BATTERY_COMMON.iter().chain(unit) {
+            if let Ok(value) = self.property(property) {
+                let value: String = value
+                    .trim_end_matches('\n')
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                event.push_str(&format!(
+                    "POWER_SUPPLY_{}={value}\n",
+                    property.to_ascii_uppercase()
+                ));
+            }
+        }
+        event
+    }
+}
 
-    // "manufacturer"
-    // Linux ref: POWER_SUPPLY_PROP_MANUFACTURER, power_supply_sysfs.c:183.
-    //   _BIX field 19 (oem_info).  Linux's acpi-battery maps
-    //   OEM_INFO → MANUFACTURER.
-    let bat_mfr = bat.clone();
-    kobject_add_attr(&kobj, "manufacturer", move || {
-        bat_mfr
-            .info()
-            .map(|i| format!("{}\n", i.oem_info))
-            .unwrap_or_else(|_| "\n".to_string())
-    });
+struct BatterySupply {
+    bat: BatteryDevice,
+    cache: SupplyCache<BatteryReading>,
+    node: alloc::sync::Weak<narf_filesystem::sysfs::Kobject>,
+    unit: core::sync::atomic::AtomicU8,
+    unit_publishing: core::sync::atomic::AtomicBool,
+    event_queued: core::sync::atomic::AtomicBool,
+}
 
-    // "technology"
-    // Linux ref: POWER_SUPPLY_PROP_TECHNOLOGY, power_supply_sysfs.c:112.
-    //   _BIX field 18 (battery_type string, e.g. "LIon", "NiMH").
-    //   Linux's acpi-battery.c maps the string directly to the
-    //   TECHNOLOGY text — we do the same.
-    kobject_add_attr(&kobj, "technology", move || {
-        bat.info()
-            .map(|i| format!("{}\n", i.battery_type))
-            .unwrap_or_else(|_| "Unknown\n".to_string())
+impl BatterySupply {
+    fn reading(self: &Arc<Self>) -> Arc<BatteryReading> {
+        let reading = self.cache.read(|| BatteryReading::read(&self.bat));
+        if let Some(unit) = reading.unit() {
+            use core::sync::atomic::Ordering;
+            if self.unit.load(Ordering::Acquire) != unit
+                && self
+                    .unit_publishing
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                if let Some(node) = self.node.upgrade() {
+                    let (wanted, old) = if unit == 0 {
+                        (BATTERY_ENERGY, BATTERY_CHARGE)
+                    } else {
+                        (BATTERY_CHARGE, BATTERY_ENERGY)
+                    };
+                    for name in old {
+                        narf_filesystem::sysfs::kobject_remove_attr(&node, name);
+                    }
+                    for &name in wanted {
+                        let supply = self.clone();
+                        narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || {
+                            supply.reading().property(name)
+                        });
+                    }
+                    self.unit.store(unit, Ordering::Release);
+                }
+                self.unit_publishing.store(false, Ordering::Release);
+                // A previous failed probe may have had no unit-specific
+                // files. Tell userspace to rediscover after publishing them.
+                self.queue_change();
+            }
+        }
+        reading
+    }
+
+    fn changed(self: &Arc<Self>) {
+        self.cache.invalidate();
+        self.queue_change();
+    }
+
+    fn queue_change(self: &Arc<Self>) {
+        if self
+            .event_queued
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let supply = self.clone();
+        narf_scheduler::spawn(async move {
+            let generation = supply
+                .cache
+                .generation
+                .load(core::sync::atomic::Ordering::Acquire);
+            if let Some(node) = supply.node.upgrade() {
+                narf_filesystem::sysfs::kobject_emit_uevent(
+                    &node,
+                    narf_filesystem::uevent::UeventAction::Change,
+                );
+            }
+            supply
+                .event_queued
+                .store(false, core::sync::atomic::Ordering::Release);
+            if supply
+                .cache
+                .generation
+                .load(core::sync::atomic::Ordering::Acquire)
+                != generation
+            {
+                supply.queue_change();
+            }
+        });
+    }
+}
+
+/// Publish only an enumerated battery, in the units its real info reports.
+/// Failed initial info is retried by the bounded lazy cache and notifications;
+/// unit-specific files appear when a successful read identifies their units.
+pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
+    let kobj = class_device_register(class_register("power_supply"), &format!("BAT{index}"));
+    kobj.add_symlink("subsystem", "../../../class/power_supply");
+    let initial = BatteryReading::read(&bat);
+    let supply = Arc::new(BatterySupply {
+        bat,
+        cache: SupplyCache::new(initial),
+        node: Arc::downgrade(&kobj),
+        unit: core::sync::atomic::AtomicU8::new(0xff),
+        unit_publishing: core::sync::atomic::AtomicBool::new(false),
+        event_queued: core::sync::atomic::AtomicBool::new(false),
+    });
+    for &name in BATTERY_COMMON {
+        let supply = supply.clone();
+        narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, name, move || {
+            supply.reading().property(name)
+        });
+    }
+    let _ = supply.reading();
+    // Preserve the existing store, synthetic UUID handling and netlink path;
+    // replace its static show callback with the same live snapshot as attrs.
+    narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
+    let event_supply = supply.clone();
+    kobject_add_attr(&kobj, "uevent", move || {
+        event_supply.reading().uevent(&format!("BAT{index}"))
+    });
+    let weak = Arc::downgrade(&supply);
+    crate::battery::subscribe(move |_| {
+        if let Some(supply) = weak.upgrade() {
+            supply.changed();
+        }
     });
 }
 
-/// Register `/sys/class/power_supply/AC/` for `adapter`.
-///
-/// Linux ref: `drivers/acpi/ac.c` + `power_supply_sysfs.c`.
-/// `online` reads `_PSR` live on every access.
+/// Enumerated mains adapter with a real cached `_PSR` value. Firmware errors
+/// remain errors in sysfs and are omitted from its self-consistent uevent.
 pub fn register_ac_sysfs(adapter: AcAdapter) {
-    let class = class_register("power_supply");
-    let kobj = class_device_register(class, "AC");
-
-    // "type" → "Mains\n"
-    // Linux ref: POWER_SUPPLY_TYPE_TEXT[MAINS] = "Mains",
-    //   power_supply_sysfs.c:51.
+    let kobj = class_device_register(class_register("power_supply"), "AC");
+    kobj.add_symlink("subsystem", "../../../class/power_supply");
     kobject_add_attr(&kobj, "type", || "Mains\n".to_string());
-
-    // "online" → "1\n" or "0\n" from _PSR
-    // Linux ref: POWER_SUPPLY_PROP_ONLINE, power_supply_sysfs.c:155.
-    //   acpi/ac.c: `get_property` case POWER_SUPPLY_PROP_ONLINE evaluates
-    //   _PSR and returns Integer(0/1).
-    kobject_add_attr(&kobj, "online", move || {
-        let present = adapter.present().unwrap_or(false);
-        if present { "1\n" } else { "0\n" }.to_string()
+    let initial = adapter.present();
+    let cache = Arc::new(SupplyCache::new(initial));
+    let read_adapter = adapter.clone();
+    let read_cache = cache.clone();
+    narf_filesystem::sysfs::kobject_add_fallible_attr(&kobj, "online", move || {
+        (*read_cache.read(|| read_adapter.present()))
+            .map(|online| format!("{}\n", u8::from(online)))
+            .map_err(|_| narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
+    });
+    narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
+    let event_cache = cache.clone();
+    kobject_add_attr(&kobj, "uevent", move || {
+        let mut event = "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\n".to_string();
+        if let Ok(online) = *event_cache.read(|| adapter.present()) {
+            event.push_str(&format!("POWER_SUPPLY_ONLINE={}\n", u8::from(online)));
+        }
+        event
+    });
+    let weak = Arc::downgrade(&kobj);
+    crate::ac::subscribe(move |_| {
+        cache.invalidate();
+        let weak = weak.clone();
+        narf_scheduler::spawn(async move {
+            if let Some(node) = weak.upgrade() {
+                narf_filesystem::sysfs::kobject_emit_uevent(
+                    &node,
+                    narf_filesystem::uevent::UeventAction::Change,
+                );
+            }
+        });
     });
 }
 
@@ -888,6 +1133,124 @@ mod tests {
         kobj.attr_show(attr)
             .map(|s| s.trim_end_matches('\n').to_string())
     }
+
+    fn battery_reading_fixture(unit: u64) -> BatteryReading {
+        use narf_aml::Value;
+        let mut fields = alloc::vec![Value::Integer(0); 20];
+        for (index, value) in [
+            (1, unit),
+            (2, 50_000),
+            (3, 47_000),
+            (4, 1),
+            (5, 12_000),
+            (8, 42),
+        ] {
+            fields[index] = Value::Integer(value);
+        }
+        fields[16] = Value::String("Laptop battery".into());
+        fields[18] = Value::Buffer(b"LION\0".to_vec());
+        BatteryReading {
+            present: Ok(true),
+            info: decode_bix(&Value::Package(fields)),
+            status: Ok(crate::battery::BatteryStatus {
+                state: BatteryStateBits::DISCHARGING,
+                present_rate: 1200,
+                remaining_capacity: 23_500,
+                present_voltage: 11_200,
+            }),
+            system_supplied: false,
+        }
+    }
+
+    /// Uses the production property/uevent renderer, not copied show closures.
+    fn smoke_real_battery_units_unknown_and_events() -> TestResult {
+        use narf_filesystem::FsError;
+        let mut reading = battery_reading_fixture(0);
+        for (name, expected) in [
+            ("capacity", "50\n"),
+            ("energy_now", "23500000\n"),
+            ("power_now", "1200000\n"),
+            ("status", "Discharging\n"),
+            ("technology", "Li-ion\n"),
+        ] {
+            if reading.property(name).ok().as_deref() != Some(expected) {
+                return TestResult::Fail("production energy battery property conversion failed");
+            }
+        }
+        if !matches!(reading.property("charge_now"), Err(FsError::NoDevice)) {
+            return TestResult::Fail("energy battery exposed a charge property");
+        }
+        let event = reading.uevent("BAT0");
+        for name in BATTERY_COMMON.iter().chain(BATTERY_ENERGY) {
+            if let Ok(value) = reading.property(name) {
+                if !event.contains(&format!(
+                    "POWER_SUPPLY_{}={}",
+                    name.to_ascii_uppercase(),
+                    value
+                )) {
+                    return TestResult::Fail(
+                        "battery event disagreed with its production attribute",
+                    );
+                }
+            }
+        }
+        reading.info.as_mut().unwrap().power_unit = 1;
+        if reading.property("charge_now").ok().as_deref() != Some("23500000\n")
+            || reading.property("current_now").ok().as_deref() != Some("1200000\n")
+            || !matches!(reading.property("energy_now"), Err(FsError::NoDevice))
+        {
+            return TestResult::Fail("charge battery units/sign differ from Linux");
+        }
+        reading.info.as_mut().unwrap().last_full_charge = BATTERY_UNKNOWN;
+        if reading.property("capacity").ok().as_deref() != Some("47\n") {
+            return TestResult::Fail("unknown full charge did not use valid design capacity");
+        }
+        reading.info.as_mut().unwrap().design_capacity = BATTERY_UNKNOWN;
+        reading.status.as_mut().unwrap().remaining_capacity = BATTERY_UNKNOWN;
+        if !matches!(reading.property("capacity"), Err(FsError::NoDevice))
+            || !matches!(reading.property("charge_full"), Err(FsError::NoDevice))
+            || !matches!(reading.property("charge_now"), Err(FsError::NoDevice))
+            || reading.uevent("BAT0").contains("POWER_SUPPLY_CAPACITY=")
+        {
+            return TestResult::Fail("unknown battery values became real readings");
+        }
+        reading.present = Ok(false);
+        if reading.property("present").ok().as_deref() != Some("0\n")
+            || !matches!(reading.property("status"), Err(FsError::NoDevice))
+            || reading.uevent("BAT0").contains("POWER_SUPPLY_STATUS=")
+        {
+            return TestResult::Fail("absent battery fabricated a status");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_real_battery_units_unknown_and_events
+    );
+
+    fn smoke_supply_cache_invalidation_and_contention() -> TestResult {
+        use core::sync::atomic::Ordering;
+        let cache = SupplyCache::new(7u8);
+        let old = cache.read(|| 9);
+        if *old != 7 {
+            return TestResult::Fail("fresh supply cache called firmware twice");
+        }
+        cache.invalidate();
+        cache.refreshing.store(true, Ordering::Release);
+        if *cache.read(|| 9) != 7 {
+            return TestResult::Fail("contended cache did not return its snapshot");
+        }
+        cache.refreshing.store(false, Ordering::Release);
+        let refreshed = cache.read(|| 9);
+        if *refreshed != 9 || *old != 7 {
+            return TestResult::Fail("refresh corrupted a reader's owned snapshot");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_supply_cache_invalidation_and_contention
+    );
 
     // ── Smoke 1: BAT0 capacity returns 0..100 + trailing newline ─────
 

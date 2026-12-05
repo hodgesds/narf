@@ -5,6 +5,7 @@
 //! Native-display entry points for the DRM bridges: the amdgpu card's KMS
 //! state belongs to whichever native display owner published it. Navi22's
 //! (`amdgpu_navi22_kms`) once it has published its card, else Navi48's.
+use crate::amdgpu_phoenix_kms as phoenix;
 use crate::drm::ioctl::DrmModeModeInfo;
 
 fn navi22() -> bool {
@@ -18,6 +19,9 @@ pub(crate) fn linear_gem_card(card: &crate::drm::card::Card) -> bool {
 }
 
 pub fn crtc_display(crtc_id: u32) -> Option<u8> {
+    if phoenix::registered() {
+        return phoenix::crtc_display(crtc_id);
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::crtc_display(crtc_id)
     } else {
@@ -25,6 +29,10 @@ pub fn crtc_display(crtc_id: u32) -> Option<u8> {
     }
 }
 pub fn request_display_active(display: u8, active: bool) {
+    if phoenix::registered() {
+        phoenix::request_active(display, active);
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_display_active(display, active)
     } else {
@@ -32,6 +40,9 @@ pub fn request_display_active(display: u8, active: bool) {
     }
 }
 pub fn request_display_route(display: u8, connector: Option<u32>) -> bool {
+    if phoenix::registered() {
+        return phoenix::route(display, connector);
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_display_route(display, connector)
     } else {
@@ -39,6 +50,9 @@ pub fn request_display_route(display: u8, connector: Option<u32>) -> bool {
     }
 }
 pub fn request_connector_crtc(connector: u32, display: Option<u8>) -> bool {
+    if phoenix::registered() {
+        return phoenix::connector_crtc(connector, display);
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_connector_crtc(connector, display)
     } else {
@@ -46,6 +60,9 @@ pub fn request_connector_crtc(connector: u32, display: Option<u8>) -> bool {
     }
 }
 pub fn display_offers(display: u8, connector: Option<u32>, mode: &DrmModeModeInfo) -> bool {
+    if phoenix::registered() {
+        return phoenix::offers(display, connector, mode);
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::display_offers(display, connector, mode)
     } else {
@@ -53,6 +70,9 @@ pub fn display_offers(display: u8, connector: Option<u32>, mode: &DrmModeModeInf
     }
 }
 pub fn request_display_mode(display: u8, mode: Option<&DrmModeModeInfo>) -> bool {
+    if phoenix::registered() {
+        return phoenix::request_mode(display, mode);
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_display_mode(display, mode)
     } else {
@@ -61,6 +81,9 @@ pub fn request_display_mode(display: u8, mode: Option<&DrmModeModeInfo>) -> bool
 }
 /// CRTC "VRR_ENABLED" on native AMD display owners.
 pub fn request_vrr_enabled(display: u8, enabled: bool) {
+    if phoenix::registered() {
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_vrr_enabled(display, enabled)
     } else {
@@ -70,9 +93,16 @@ pub fn request_vrr_enabled(display: u8, enabled: bool) {
 /// "Broadcast RGB" applies to the next modeset on either generation (both
 /// select the AVI quantization through the same setting).
 pub fn request_broadcast_rgb(value: u8) {
+    if phoenix::registered() {
+        return;
+    }
     crate::amdgpu_navi48_platform::request_broadcast_rgb(value);
 }
 pub fn restore_displays() {
+    if phoenix::registered() {
+        phoenix::restore();
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_platform::release_client_scanout_async();
         crate::amdgpu_navi22_kms::restore_displays()
@@ -81,6 +111,9 @@ pub fn restore_displays() {
     }
 }
 pub fn native_present_ready(display: u8) -> bool {
+    if phoenix::registered() {
+        return display == 0 && phoenix::active();
+    }
     if navi22() {
         crate::amdgpu_navi22_platform::native_present_ready(display)
     } else {
@@ -92,6 +125,9 @@ pub fn native_present_ready(display: u8) -> bool {
 /// differs; Navi22's planes take only 32-bit 8888 frames, which its
 /// presentation copies, and keep their scanout.
 pub fn request_display_format(display: u8, format: u32) -> bool {
+    if phoenix::registered() {
+        return phoenix::format(display, format);
+    }
     if navi22() {
         true
     } else {
@@ -108,6 +144,11 @@ pub fn display_admits_format(
     mode: Option<&DrmModeModeInfo>,
     format: u32,
 ) -> bool {
+    if phoenix::registered() {
+        return phoenix::route(display, connector)
+            && phoenix::request_mode(display, mode)
+            && phoenix::format(display, format);
+    }
     navi22()
         || crate::amdgpu_navi48_platform::display_admits_format(display, connector, mode, format)
 }
@@ -121,6 +162,13 @@ pub fn present_frame(
     ticket: Option<u64>,
     format: u32,
 ) -> bool {
+    if phoenix::registered() {
+        return phoenix::present(
+            display,
+            crate::drm::card::PlaneFrame::linear(phys, pitch, width, height, format),
+            ticket,
+        );
+    }
     if navi22() {
         crate::amdgpu_navi22_platform::present_frame(display, phys, pitch, width, height, ticket)
     } else {
@@ -137,6 +185,9 @@ pub fn present_damaged(
     frame: crate::amdgpu_navi48_platform::PlaneFrame,
     damage: core::ops::Range<u32>,
 ) -> bool {
+    if phoenix::registered() {
+        return phoenix::present(display, frame, None);
+    }
     if navi22() {
         crate::amdgpu_navi22_platform::present_damaged(display, Some(frame), None, Some(damage))
     } else {
@@ -154,6 +205,11 @@ pub fn present_damaged(
 /// placement with its frame, so there is nothing to stage and the request
 /// is accepted as it is.
 pub fn request_display_planes(display: u8, setup: crate::amdgpu_navi48_boot::PlaneSetup) -> bool {
+    if phoenix::registered() {
+        return display == 0
+            && setup.primary.is_none()
+            && setup.overlays.iter().all(Option::is_none);
+    }
     navi22() || crate::amdgpu_navi48_platform::request_display_planes(display, setup)
 }
 /// The refusal text for a plane configuration Navi48's DML refuses.
@@ -178,6 +234,9 @@ pub fn display_admits_planes(
     active: Option<(u32, u32)>,
     planes: &crate::drm_native_planes::DisplayPlanes,
 ) -> Result<(), &'static str> {
+    if phoenix::registered() {
+        return phoenix::planes(display, connector, mode, active, planes);
+    }
     if navi22() {
         return crate::amdgpu_navi22_platform::planes_admitted(display, active, planes);
     }
@@ -197,6 +256,9 @@ pub fn display_admits_planes(
 /// budgets their pipes, while the exact joint plan stays in
 /// [`display_admits_planes`], which the atomic check always runs.
 pub fn output_search_admits_planes() -> bool {
+    if phoenix::registered() {
+        return false;
+    }
     !navi22()
 }
 /// DC's validation of a positioned or scaled primary of an `fb` (pitch in
@@ -208,6 +270,9 @@ pub fn primary_placement_admitted(
     src: (u32, u32, u32, u32),
     dst: (i32, i32, u32, u32),
 ) -> bool {
+    if phoenix::registered() {
+        return phoenix::placement(fb, mode, src, dst);
+    }
     !navi22() || crate::amdgpu_navi22_platform::placement_admitted(fb, mode, src, dst)
 }
 /// Present an atomic commit's planes on display `display`. Navi22 shows
@@ -221,6 +286,10 @@ pub fn present_planes(
         crate::amdgpu_dcn401_otg::MAX_OVERLAYS],
     ticket: Option<u64>,
 ) -> bool {
+    if phoenix::registered() {
+        return overlays.iter().all(Option::is_none)
+            && primary.is_some_and(|f| phoenix::present(display, f, ticket));
+    }
     if navi22() {
         // One overlay rides the slave pipe beside the primary; more than
         // one is refused at the check — this is defense in depth (the
@@ -237,6 +306,9 @@ pub fn present_planes(
 }
 /// The display the console runs on.
 pub fn console_pipe() -> u8 {
+    if phoenix::registered() {
+        return 0;
+    }
     if navi22() {
         0
     } else {
@@ -264,6 +336,9 @@ pub struct ConnectorColorRequest {
 /// CRTC CTM / GAMMA_LUT / DEGAMMA_LUT: Navi48 attaches CTM and GAMMA_LUT,
 /// Navi22 all three.
 pub fn request_crtc_color(display: u8, request: CrtcColorRequest) {
+    if phoenix::registered() {
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_crtc_color(display, request)
     } else {
@@ -272,6 +347,9 @@ pub fn request_crtc_color(display: u8, request: CrtcColorRequest) {
 }
 /// Connector Colorspace / HDR_OUTPUT_METADATA on native HDMI outputs.
 pub fn request_connector_color(request: ConnectorColorRequest) {
+    if phoenix::registered() {
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_connector_color(request)
     } else {
@@ -280,6 +358,9 @@ pub fn request_connector_color(request: ConnectorColorRequest) {
 }
 /// Connector "max bpc" (max_requested_bpc).
 pub fn request_connector_max_bpc(connector: u32, bpc: u8) {
+    if phoenix::registered() {
+        return;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::request_connector_max_bpc(connector, bpc)
     } else {
@@ -289,6 +370,9 @@ pub fn request_connector_max_bpc(connector: u32, bpc: u8) {
 /// Whether connector `connector`'s stream can signal `colorspace` and, with
 /// `hdr`, HDR metadata (including Navi22's native HDMI connectors).
 pub fn connector_color_supported(connector: u32, colorspace: u32, hdr: bool) -> bool {
+    if phoenix::registered() {
+        return connector == 3 && colorspace == 0 && !hdr;
+    }
     if navi22() {
         crate::amdgpu_navi22_kms::connector_color_supported(connector, colorspace, hdr)
     } else {
@@ -317,6 +401,13 @@ pub struct OutputRoute {
     pub planes: Option<(u32, crate::amdgpu_navi48_boot::PlaneSetup)>,
 }
 pub fn output_formats_supported(requests: &[OutputFormatRequest], routes: &[OutputRoute]) -> bool {
+    if phoenix::registered() {
+        return requests.is_empty()
+            && routes.iter().all(|r| {
+                phoenix::route(r.display, Some(r.connector))
+                    && phoenix::request_mode(r.display, r.mode.as_ref())
+            });
+    }
     if requests.is_empty() {
         return true;
     }
@@ -338,6 +429,9 @@ pub fn request_display_cursor(
     image: Option<crate::amdgpu_navi48_platform::CursorContent>,
     position: (i32, i32),
 ) -> bool {
+    if phoenix::registered() {
+        return false;
+    }
     if navi22() {
         crate::amdgpu_navi22_platform::request_display_cursor(display, image, position)
     } else {

@@ -638,6 +638,14 @@ fn dev_info_topology(
     clocks: Option<[u32; 4]>,
     identity: Option<Rdna4Identity>,
 ) -> Result<Vec<u8>, FsError> {
+    device_info_topology(snap, topology, clocks, identity).map(|info| as_bytes(&info))
+}
+pub(crate) fn device_info_topology(
+    snap: &Snapshot,
+    topology: Option<crate::amdgpu_gfx12_topology::Topology>,
+    clocks: Option<[u32; 4]>,
+    identity: Option<Rdna4Identity>,
+) -> Result<uapi::DrmAmdgpuInfoDevice, FsError> {
     let die = rdna4(snap);
     let navi48 = die.is_some();
     let topology = topology.filter(|_| navi48);
@@ -736,7 +744,7 @@ fn dev_info_topology(
         mall_size: identity.filter(|_| navi48).map_or(0, |i| i.mall_size),
         ..Default::default()
     };
-    Ok(as_bytes(&info))
+    Ok(info)
 }
 
 /// `AMDGPU_INFO_MEMORY` → `struct drm_amdgpu_memory_info`.
@@ -906,6 +914,9 @@ fn card_heap(vm: &crate::amdgpu_vm::VmState) -> Option<crate::amdgpu_gem::HeapUs
 
 /// [`query`] against an explicit device description.
 pub fn query_against(snap: &Snapshot, query: u32, payload: [u32; 4]) -> Result<Vec<u8>, FsError> {
+    if let Some(reply) = crate::amdgpu_info_phoenix::query(snap, query, payload) {
+        return reply;
+    }
     // Navi 22 answers its own identity, topology and firmware queries.
     if answers_navi22(snap) {
         if let Some(reply) = crate::amdgpu_info_navi22::query(snap, query, payload) {
@@ -1070,6 +1081,8 @@ fn dispatch_query(
                 crate::amdgpu_navi22_recovery::recoveries()
             } else if rdna4(&snap).is_some() {
                 crate::amdgpu_navi48_platform::recoveries()
+            } else if crate::amdgpu_info_phoenix::is_phoenix(&snap) {
+                crate::amdgpu_platform::recoveries()
             } else {
                 return Err(FsError::InvalidData);
             };

@@ -395,6 +395,26 @@ pub trait CeIrq {
     fn hif_stop(&self, _io: &impl ChipIo, _crash_flush: bool) {}
 }
 
+/// Wait between bounded service/retry steps, relinquishing this executor
+/// poll even when an unrelated IRQ or NAPI reschedule is already pending.
+/// Callers release every shared-runtime guard before entering this helper.
+///
+/// Linux reference b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+/// `ath11k/pcic.c::ath11k_pcic_ext_grp_napi_poll` bounds NAPI work separately
+/// from `ath11k/wmi.c::ath11k_wmi_cmd_send`'s `wait_event_timeout`, and
+/// `kernel/sched/completion.c::do_wait_for_common` schedules a completion
+/// waiter. NARF's shared IRQ source can be ready for a different predicate;
+/// its existing cooperative yield preserves that scheduling boundary without
+/// delaying hardware progress or changing the caller's absolute deadline.
+/// This is a semantic adaptation, not copied Linux implementation code.
+pub(crate) async fn wait_for_service_turn(irq: &impl CeIrq, ms: u32) {
+    irq.wait(ms).await;
+    #[cfg(feature = "builtin")]
+    narf_scheduler::yield_now().await;
+    #[cfg(feature = "module")]
+    narf_module_rt::time::yield_now().await;
+}
+
 /// The real CE interrupts (MSI handlers above).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MsiCeIrq;
@@ -1338,7 +1358,7 @@ impl Ce {
 
     /// Wait up to `ms` for a CE interrupt, then [`Self::service`].
     pub async fn wait_and_service(&mut self, io: &impl ChipIo, irq: &impl CeIrq, ms: u32) -> u32 {
-        irq.wait(ms).await;
+        wait_for_service_turn(irq, ms).await;
         let pending = irq.take_pending();
         self.service(io, pending)
     }

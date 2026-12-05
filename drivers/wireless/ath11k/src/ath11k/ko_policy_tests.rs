@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! `ath11k.ko` decisions ([`super::ko_policy`]) against Linux. Every
 //! expected value names its Linux origin; none is read back from the code
@@ -506,4 +511,142 @@ fn smoke_ath11k_ko_external_sme_checks() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_ko_external_sme_checks
+);
+
+/// A later reclaimed skb releases its own handle/slot even when the first
+/// packet remains outstanding; duplicate/reset-era terminals release nothing.
+fn smoke_ath11k_ko_tx_independent_owners() -> TestResult {
+    use super::ko_tx::{CopyTx, Owned, BATCH, CAPACITY};
+    run_test(|| {
+        let mut q = CopyTx::new();
+        for i in 0..CAPACITY {
+            ensure!(q.admit(&[0; 60], i as u64 + 100), "admit full queue");
+        }
+        ensure!(!q.admit(&[0; 60], 9999), "full queue did not backpressure");
+        let batch = q.take_batch();
+        ensure!(
+            batch.len() == BATCH && q.free() == 0,
+            "submission released ownership"
+        );
+        let first = batch[0].ticket;
+        let second = batch[1].ticket;
+        ensure!(
+            q.complete(second)
+                == Some(Owned {
+                    handle: 101,
+                    len: 60
+                }),
+            "later completion retained behind first frame"
+        );
+        ensure!(
+            q.free() == 1 && q.has_pending(),
+            "later completion did not release exactly one slot"
+        );
+        ensure!(
+            q.complete(second).is_none(),
+            "duplicate terminal freed a handle twice"
+        );
+        ensure!(
+            q.admit(&[0; 73], 9000) && q.free() == 0,
+            "freed slot was not reusable"
+        );
+        let cancelled = q.cancel();
+        ensure!(
+            cancelled.len() == CAPACITY
+                && cancelled.iter().any(|o| o.handle == 9000 && o.len == 73),
+            "cancel lost original length or ownership"
+        );
+        ensure!(
+            !q.has_pending() && !q.has_queued() && q.free() == CAPACITY as u32,
+            "cancel retained a source owner"
+        );
+        ensure!(q.admit(&[0; 91], 9001), "readmit after cancel");
+        let new = q.take_batch().remove(0);
+        ensure!(
+            q.complete(first).is_none(),
+            "stale terminal crossed reset generation"
+        );
+        ensure!(
+            q.complete(new.ticket)
+                == Some(Owned {
+                    handle: 9001,
+                    len: 91
+                }),
+            "new owner changed"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_tx_independent_owners
+);
+
+fn smoke_ath11k_ko_tx_frame_record_bounds() -> TestResult {
+    use super::ko_tx::frame_window;
+    run_test(|| {
+        let mut rec = [0u8; 64];
+        rec[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+        rec[16..20].copy_from_slice(&128u32.to_le_bytes());
+        rec[20..24].copy_from_slice(&16u32.to_le_bytes());
+        rec[24..28].copy_from_slice(&60u32.to_le_bytes());
+        ensure!(
+            frame_window(&rec) == Some((0x1010, 60)),
+            "owned frame payload offset/length changed"
+        );
+        ensure!(frame_window(&rec[..63]).is_none(), "short record accepted");
+        rec[24..28].copy_from_slice(&120u32.to_le_bytes());
+        ensure!(frame_window(&rec).is_none(), "payload escaped frame buffer");
+        rec[24..28].copy_from_slice(&60u32.to_le_bytes());
+        rec[0..8].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        ensure!(
+            frame_window(&rec).is_none(),
+            "host pointer overflow accepted"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_tx_frame_record_bounds
+);
+
+fn smoke_ath11k_ko_loss_cleanup_lifecycle_winner() -> TestResult {
+    use super::ko_tx::{link_loss_cleanup_needed, CopyTx};
+    run_test(|| {
+        let mut q = CopyTx::new();
+        ensure!(q.admit(&[1; 60], 1), "old association");
+        let old = q.take_batch().remove(0).ticket;
+        ensure!(q.cancel().len() == 1, "old owner not cancelled");
+        ensure!(q.admit(&[2; 70], 2), "new association");
+        if link_loss_cleanup_needed(true, false, false) {
+            q.cancel();
+        }
+        let new = q.take_batch();
+        ensure!(
+            new.len() == 1 && new[0].frame == [2; 70],
+            "stale loss erased new association"
+        );
+        ensure!(
+            q.complete(old).is_none(),
+            "old terminal consumed new association"
+        );
+        ensure!(
+            !link_loss_cleanup_needed(false, true, false),
+            "loss would reopen suspend"
+        );
+        ensure!(
+            !link_loss_cleanup_needed(false, false, true),
+            "loss would reopen removal"
+        );
+        ensure!(
+            link_loss_cleanup_needed(false, false, false),
+            "active loss not cleaned"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_loss_cleanup_lifecycle_winner
 );

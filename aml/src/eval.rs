@@ -7,13 +7,26 @@
 //! Walks AML opcode sequences inside a Method body and returns a Value.
 //! Implements the subset of ACPI 6.5 §20 needed to evaluate _STA / _PIC /
 //! _OSC and common math/logic patterns.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/dsobject.c::acpi_ds_build_internal_buffer_obj and
+//! dspkginit.c::acpi_ds_build_internal_package_obj for declared aggregate extents;
+//! exoparg1.c / exresolv.c for ObjectType and NULL element read behavior.
+//! Independent Rust implementation; explicit object budgets below are NARF policy.
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{AmlError, AmlNode, NameValue, NodeKind, Value};
+use crate::{AmlError, AmlNode, NameValue, NodeKind, Value as PublicValue};
+use alloc::sync::Arc;
+#[path = "eval_object.rs"]
+mod objects;
+pub(crate) use objects::Object;
+use objects::{Object as Value, Reference, Slot};
+#[path = "eval_convert.rs"]
+mod convert;
 
 #[path = "strict.rs"]
 pub mod strict;
@@ -100,8 +113,8 @@ enum Signal {
 }
 
 struct EvalState {
-    locals: [Value; 8],
-    args: Vec<Value>,
+    locals: [Slot; 8],
+    args: Vec<Slot>,
     /// Current method's scope path. Audit #15: ACPI 6.5 §5.3
     /// resolves a relative NameString by trying the current
     /// scope, then each parent up to root. Pre-fix the eval
@@ -134,17 +147,8 @@ impl EvalState {
         // Rust doesn't let us `[Value::Integer(0); 8]` (non-Copy), so build
         // the array manually.
         Self {
-            locals: [
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-                Value::Integer(0),
-            ],
-            args: args.to_vec(),
+            locals: core::array::from_fn(|_| Object::slot(Value::Integer(0))),
+            args: args.iter().cloned().map(Object::slot).collect(),
             scope: alloc::string::String::from(scope),
             call_depth: 0,
             nest_depth: 0,
@@ -152,19 +156,35 @@ impl EvalState {
     }
 
     fn local(&self, idx: usize) -> Value {
-        self.locals[idx].clone()
+        self.locals[idx].lock().clone()
     }
     fn arg(&self, idx: usize) -> Value {
-        self.args.get(idx).cloned().unwrap_or(Value::Integer(0))
+        self.args
+            .get(idx)
+            .map(|v| v.lock().clone())
+            .unwrap_or(Value::Integer(0))
     }
     fn set_local(&mut self, idx: usize, v: Value) {
-        self.locals[idx] = v;
+        *self.locals[idx].lock() = v;
     }
-    fn set_arg(&mut self, idx: usize, v: Value) {
-        if idx < self.args.len() {
-            self.args[idx] = v;
+    fn set_arg(&mut self, idx: usize, value: Value) -> Result<(), AmlError> {
+        let slot = self.args.get(idx).ok_or(AmlError::OperandValue)?;
+        let current = slot.lock().clone();
+        match current {
+            Value::Reference(Reference::Named(path)) => {
+                // ACPICA dsmthdat.c: an Arg containing RefOf(Name) forwards
+                // Store without implicit conversion; a Local is overwritten.
+                if crate::find_node(&path).is_some_and(|node| node.kind == NodeKind::Name) {
+                    return replace_named_object(&path, value.copy_for_local()?);
+                }
+                return store_named_object(&path, value);
+            }
+            Value::Reference(reference @ Reference::Slot(_)) => return reference.write(value),
+            _ => {}
         }
-        // Silently ignore out-of-range arg stores.
+        let value = value.copy_for_local()?;
+        *slot.lock() = value;
+        Ok(())
     }
 }
 
@@ -177,8 +197,8 @@ impl EvalState {
 /// Callers that need a value use [`Completion::into_value`], which
 /// fails closed with `AmlError::NoReturnValue` for `Void` — the
 /// ACPICA strict-mode `AE_AML_NO_RETURN_VALUE` equivalent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Completion {
+#[derive(Clone, Debug)]
+enum MethodCompletion {
     /// The method completed without `Return` (empty body or
     /// fall-through). Legitimate for void methods (`_BCM`, `_PTS`,
     /// `_ON`, …); meaningless as an operand value.
@@ -187,7 +207,7 @@ pub enum Completion {
     Value(Value),
 }
 
-impl Completion {
+impl MethodCompletion {
     /// Extract the returned value, or fail closed when the method
     /// was void. Value-requiring readers (battery `_BST`, thermal
     /// `_TMP`, `_PSR`, `_BQC`, `_PRT`/`_CRS`/`_STA`, WMI query
@@ -195,8 +215,24 @@ impl Completion {
     /// instead of a fabricated zero.
     pub fn into_value(self) -> Result<Value, AmlError> {
         match self {
-            Completion::Value(v) => Ok(v),
-            Completion::Void => Err(AmlError::NoReturnValue),
+            MethodCompletion::Value(v) => Ok(v),
+            MethodCompletion::Void => Err(AmlError::NoReturnValue),
+        }
+    }
+}
+
+/// Public method result. Returned buffers/packages are owned snapshots; mutable
+/// interpreter object identity never escapes this boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Void,
+    Value(PublicValue),
+}
+impl Completion {
+    pub fn into_value(self) -> Result<PublicValue, AmlError> {
+        match self {
+            Self::Void => Err(AmlError::NoReturnValue),
+            Self::Value(v) => Ok(v),
         }
     }
 }
@@ -220,30 +256,42 @@ impl Completion {
 /// so this wrapper keeps the slack mapping. Callers that need a
 /// value must use [`evaluate_method_completion`] and
 /// [`Completion::into_value`] instead.
-pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Value, AmlError> {
+pub fn evaluate_method(path: &str, args: &[PublicValue]) -> Result<PublicValue, AmlError> {
     match evaluate_method_completion(path, args)? {
         Completion::Value(v) => Ok(v),
-        Completion::Void => Ok(Value::Integer(0)),
+        Completion::Void => Ok(PublicValue::Integer(0)),
     }
 }
 
 /// Evaluate an AML method that must return a value. Strict
 /// shorthand for `evaluate_method_completion(path, args)?` +
-/// `Completion::into_value()`: a void method fails closed with
+/// `MethodCompletion::into_value()`: a void method fails closed with
 /// `AmlError::NoReturnValue` instead of reading as a fabricated
 /// `Integer(0)`. This is the entry point for value-requiring
 /// readers (`_BST`/`_BIX`, `_TMP`, `_PSR`, `_BQC`,
 /// `_PRT`/`_CRS`/`_STA`, WMI query blocks, `_DSM`, `APMF`).
-pub fn evaluate_method_value(path: &str, args: &[Value]) -> Result<Value, AmlError> {
+pub fn evaluate_method_value(path: &str, args: &[PublicValue]) -> Result<PublicValue, AmlError> {
     evaluate_method_completion(path, args)?.into_value()
 }
 
 /// Evaluate an AML method, distinguishing a `Return(v)` from a
 /// void completion. Same walk as [`evaluate_method`], but the
-/// strict discipline: a void method is `Ok(Completion::Void)`,
+/// strict discipline: a void method is `Ok(MethodCompletion::Void)`,
 /// never a fabricated `Integer(0)`.
-pub fn evaluate_method_completion(path: &str, args: &[Value]) -> Result<Completion, AmlError> {
-    evaluate_method_completion_with_depth(path, args, 0)
+pub fn evaluate_method_completion(
+    path: &str,
+    args: &[PublicValue],
+) -> Result<Completion, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    let args = args
+        .iter()
+        .cloned()
+        .map(Object::from_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    match evaluate_method_completion_with_depth(path, &args, 0)? {
+        MethodCompletion::Void => Ok(Completion::Void),
+        MethodCompletion::Value(value) => Ok(Completion::Value(value.snapshot()?)),
+    }
 }
 
 /// Internal entry point carrying the caller's live method-call
@@ -265,7 +313,7 @@ fn evaluate_method_completion_with_depth(
     path: &str,
     args: &[Value],
     depth: u32,
-) -> Result<Completion, AmlError> {
+) -> Result<MethodCompletion, AmlError> {
     // 1a. Predefined methods we handle without consulting the AML
     //     namespace. `_OSI(string)` (ACPI 6.5 §5.7.2) is the
     //     compatibility shim DSDTs gate behaviour on — touchpad
@@ -278,7 +326,7 @@ fn evaluate_method_completion_with_depth(
     //     (which Linux disables but for our bring-up target
     //     compatibility wins over historical caution).
     if path == "\\_OSI" || path.ends_with("._OSI") {
-        return Ok(Completion::Value(predefined_osi(args)));
+        return Ok(MethodCompletion::Value(predefined_osi(args)));
     }
     // SEC-F1 (#1289): numeric call-depth budget. ACPI 6.5 §5.7.5
     // leaves the maximum "implementation defined"; without a cap
@@ -300,7 +348,7 @@ fn evaluate_method_completion_with_depth(
     // 2. Pull body bytes from the AML store.
     let (offset, length) = node.method_body;
     if length == 0 {
-        return Ok(Completion::Void);
+        return Ok(MethodCompletion::Void);
     }
     // SEC-F4 (#1291): cap the allocation to the AML store's actual
     // remaining length at this offset. The `copied < length` check
@@ -312,19 +360,14 @@ fn evaluate_method_completion_with_depth(
         return Err(AmlError::Truncated);
     }
 
-    // 3. Evaluate. Method scope = the path's parent (so
-    // relative NameString lookups resolve in the device this
-    // method belongs to, walking parents per ACPI §5.3).
-    let scope = match path.rfind('.') {
-        Some(i) => &path[..i],
-        None => "\\",
-    };
-    let mut state = EvalState::with_scope(args, scope);
+    // Method-local Name/CreateField declarations live under the method;
+    // lexical lookup then walks outward to its device and root.
+    let mut state = EvalState::with_scope(args, path);
     state.call_depth = depth + 1;
     let mut cur = 0usize;
     match walk_term_list(&body, &mut cur, body.len(), &mut state)? {
-        Signal::Return(v) => Ok(Completion::Value(v)),
-        _ => Ok(Completion::Void),
+        Signal::Return(v) => Ok(MethodCompletion::Value(v)),
+        _ => Ok(MethodCompletion::Void),
     }
 }
 
@@ -345,12 +388,13 @@ fn evaluate_method_completion_with_depth(
 /// body from the AML store (the same path `eval_term_arg` takes
 /// when AML code reads the name). `args` are only meaningful for
 /// the Method shape and are ignored for Names.
-pub fn evaluate_object(path: &str, args: &[Value]) -> Result<Value, AmlError> {
+pub fn evaluate_object(path: &str, args: &[PublicValue]) -> Result<PublicValue, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
     let node = crate::find_node(path).ok_or(AmlError::MethodNotFound)?;
     match node.kind {
         crate::NodeKind::Method => evaluate_method(path, args),
         crate::NodeKind::Name => match node.value {
-            Some(nv) => name_value_to_value(nv),
+            Some(_) => named_object(path)?.snapshot(),
             None => Err(AmlError::MethodNotFound),
         },
         _ => Err(AmlError::MethodNotFound),
@@ -407,9 +451,8 @@ fn resolve_name(name: &str, scope: &str) -> Option<crate::AmlNode> {
             effective_scope = alloc::string::String::from("\\");
         }
     }
-    // Final fallback: the unqualified-suffix search (matches
-    // pre-fix behaviour for tables we already pass).
-    crate::find_node_by_suffix(name)
+    // An unrelated device's same-named object is not in this scope.
+    None
 }
 
 /// Find the EC device (`_HID == "PNP0C09"`), evaluate its
@@ -531,7 +574,10 @@ pub fn notify_reg_handlers() {
         work.push((method_path, space_id));
     });
     for (path, space) in work {
-        let _ = evaluate_method(&path, &[Value::Integer(space), Value::Integer(1)]);
+        let _ = evaluate_method(
+            &path,
+            &[PublicValue::Integer(space), PublicValue::Integer(1)],
+        );
     }
 }
 
@@ -547,9 +593,12 @@ pub fn notify_reg_handlers() {
 fn predefined_osi(args: &[Value]) -> Value {
     const TRUE: Value = Value::Integer(u64::MAX);
     const FALSE: Value = Value::Integer(0);
-    let s = match args.first() {
-        Some(Value::String(s)) => s.as_str(),
+    let bytes = match args.first().and_then(|value| value.resolve().ok()) {
+        Some(Value::String(bytes)) => bytes.lock().clone(),
         _ => return FALSE,
+    };
+    let Ok(s) = core::str::from_utf8(&bytes) else {
+        return FALSE;
     };
     // ACPI 5.0+ explicitly-supported strings. Add new "Windows
     // YYYY" entries here as new firmware needs them.
@@ -618,8 +667,8 @@ pub fn evaluate_dsm(
     uuid: [u8; 16],
     revision: u64,
     function: u64,
-    args: Value,
-) -> Result<Value, AmlError> {
+    args: PublicValue,
+) -> Result<PublicValue, AmlError> {
     let method = if device_path.ends_with('.') {
         let mut s = String::from(device_path);
         s.push_str("_DSM");
@@ -631,9 +680,9 @@ pub fn evaluate_dsm(
         s
     };
     let args = [
-        Value::Buffer(uuid.to_vec()),
-        Value::Integer(revision),
-        Value::Integer(function),
+        PublicValue::Buffer(uuid.to_vec()),
+        PublicValue::Integer(revision),
+        PublicValue::Integer(function),
         args,
     ];
     evaluate_method_value(&method, &args)
@@ -647,7 +696,12 @@ pub fn evaluate_dsm(
 /// length}`. There are no Locals / Args, so any opcode that needs
 /// per-frame state (Local0..Local7, Arg0..Arg6) returns
 /// `Value::Integer(0)`.
-pub fn decode_value(bytes: &[u8]) -> Result<Value, AmlError> {
+pub fn decode_value(bytes: &[u8]) -> Result<PublicValue, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    decode_object(bytes)?.snapshot()
+}
+
+fn decode_object(bytes: &[u8]) -> Result<Value, AmlError> {
     let mut state = EvalState::new(&[]);
     let mut cur = 0usize;
     eval_term_arg(bytes, &mut cur, &mut state)
@@ -667,8 +721,22 @@ pub fn decode_value(bytes: &[u8]) -> Result<Value, AmlError> {
 /// "returns Ones" (its real implementation lives outside this
 /// crate, but the cursor advances regardless of the value).
 pub fn skip_term_arg(bytes: &[u8], cur: &mut usize) -> Result<(), AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
     let mut state = EvalState::new(&[]);
     eval_term_arg(bytes, cur, &mut state).map(|_| ())
+}
+
+/// Evaluate a single deferred OpRegion operand or selected device's read-only
+/// Name-assignment source, in its original lexical scope.
+pub(crate) fn load_argument(bytes: &[u8], scope: &str) -> Result<PublicValue, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    let mut state = EvalState::with_scope(&[], scope);
+    let mut cur = 0;
+    let value = eval_term_arg(bytes, &mut cur, &mut state)?;
+    if cur != bytes.len() {
+        return Err(AmlError::OutOfPkg);
+    }
+    value.snapshot()
 }
 
 // ── Core walker ──────────────────────────────────────────────────────────────
@@ -728,7 +796,8 @@ fn eval_term(
             *cur -= 1;
             eval_term_arg(buf, cur, state)?;
         }
-        BYTE_PREFIX | WORD_PREFIX | DWORD_PREFIX | QWORD_PREFIX | STRING_PREFIX => {
+        BYTE_PREFIX | WORD_PREFIX | DWORD_PREFIX | QWORD_PREFIX | STRING_PREFIX
+        | INDEX_OP | REF_OF_OP | DEREF_OF_OP | SIZE_OF_OP | MID_OP | OBJECT_TYPE_OP | MATCH_OP => {
             *cur -= 1;
             eval_term_arg(buf, cur, state)?;
         }
@@ -742,17 +811,29 @@ fn eval_term(
 
         // ── ReturnOp ──────────────────────────────────────────────────────
         RETURN_OP => {
-            let v = eval_term_arg(buf, cur, state)?;
-            return Ok(Signal::Return(v));
+            // ACPICA dscontrol.c resolves frame-bound Local/Arg references
+            // before teardown, but returns calculated Index references intact.
+            let value = eval_term_arg_raw(buf, cur, state)?;
+            let value = match value {
+                Value::Reference(Reference::Byte(_, _) | Reference::Element(_, _)) => value,
+                _ => value.resolve()?,
+            };
+            return Ok(Signal::Return(value));
         }
 
         // ── BreakOp / ContinueOp ──────────────────────────────────────────
         BREAK_OP    => return Ok(Signal::Break),
         CONTINUE_OP => return Ok(Signal::Continue),
 
+        0x08 => { // Name: retain the complete evaluated data object.
+            let path=read_name_string(buf,cur,&state.scope)?;
+            let value=eval_term_arg(buf,cur,state)?;
+            crate::define_name(&path,value.name_snapshot()?)?;
+        }
+
         // ── StoreOp ───────────────────────────────────────────────────────
         STORE_OP => {
-            let src = eval_term_arg(buf, cur, state)?;
+            let src = eval_term_arg_raw(buf, cur, state)?;
             write_target(buf, cur, src, state)?;
         }
 
@@ -828,12 +909,12 @@ fn eval_term(
         INCREMENT_OP => {
             let (old, name) = read_super_name_value(buf, cur, state)?;
             let r = Value::Integer(old.as_integer().wrapping_add(1));
-            write_super_name_back(name, r, state);
+            write_super_name_back(name, r, state)?;
         }
         DECREMENT_OP => {
             let (old, name) = read_super_name_value(buf, cur, state)?;
             let r = Value::Integer(old.as_integer().wrapping_sub(1));
-            write_super_name_back(name, r, state);
+            write_super_name_back(name, r, state)?;
         }
         NOT_OP => {
             let a = eval_term_arg(buf, cur, state)?.as_integer();
@@ -843,32 +924,37 @@ fn eval_term(
         // ── Conversion opcodes (audit #8) — operand TermArg, target ───
         TO_BUFFER_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            write_target(buf, cur, to_buffer(&src), state)?;
+            write_target(buf, cur, Object::from_value(convert::to_buffer(&src.snapshot()?))?, state)?;
         }
         TO_INTEGER_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            write_target(buf, cur, to_integer(&src), state)?;
+            write_target(buf, cur, Object::from_value(convert::to_integer(&src.snapshot()?))?, state)?;
         }
         TO_DECIMAL_STRING_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            write_target(buf, cur, to_decimal_string(&src), state)?;
+            write_target(buf, cur, Object::from_value(convert::to_decimal_string(&src.snapshot()?))?, state)?;
         }
         TO_HEX_STRING_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            write_target(buf, cur, to_hex_string(&src), state)?;
+            write_target(buf, cur, Object::from_value(convert::to_hex_string(&src.snapshot()?))?, state)?;
         }
         TO_STRING_OP => {
             // ToString(Buffer, Length, Target). Length is a TermArg
             // — `Ones` (u64::MAX) means "until NUL or end of buffer".
             let src = eval_term_arg(buf, cur, state)?;
             let len = eval_term_arg(buf, cur, state)?.as_integer();
-            write_target(buf, cur, to_string(&src, len), state)?;
+            write_target(buf, cur, Object::from_value(convert::to_string(&src.snapshot()?, len))?, state)?;
         }
         CONCAT_OP => {
             // Concatenate(Source1, Source2, Target).
             let a = eval_term_arg(buf, cur, state)?;
             let b = eval_term_arg(buf, cur, state)?;
-            write_target(buf, cur, concatenate(&a, &b), state)?;
+            write_target(buf, cur, Object::from_value(convert::concatenate(&a.snapshot()?, &b.snapshot()?))?, state)?;
+        }
+
+        0x84 => { // ConcatenateResTemplate
+            let a=eval_term_arg(buf,cur,state)?;let b=eval_term_arg(buf,cur,state)?;
+            let value=Object::from_value(convert::concatenate_resources(a.snapshot()?,b.snapshot()?)?)?;write_target(buf,cur,value,state)?;
         }
 
         // ── Logic (no target, result is the value itself) ─────────────────
@@ -998,7 +1084,7 @@ fn eval_term(
 
         // ── NotifyOp (0x86): SuperName TermArg ────────────────────────────
         0x86 => {
-            let target = read_name_string(buf, cur, "\\")?;
+            let target = parse_named_path(buf, cur, state)?;
             let value  = eval_term_arg(buf, cur, state)?.as_integer();
             crate::sync::dispatch_notify(&target, value);
         }
@@ -1009,48 +1095,14 @@ fn eval_term(
             match ext {
                 // CondRefOf: 0x5B 0x12 NameString Target.
                 // Returns Ones if the name resolves, Zero
-                // otherwise; stores the "reference" (we model
-                // refs as values, so the looked-up value) into
-                // Target. ACPI 6.5 §19.6.31.
-                0x12 => {
-                    // `read_name_string` roots every name at `\`; a
-                    // relative name must instead go through the
-                    // ACPI 6.5 §5.3 upward scope search, so strip
-                    // that root back off before resolving — the
-                    // same shape as `write_target`'s Store-target
-                    // fix. Otherwise a relative name resolves only
-                    // at root and a scope-local node is missed.
-                    let relative = !matches!(
-                        buf.get(*cur).copied().unwrap_or(0),
-                        ROOT_CHAR | PARENT_PREFIX
-                    );
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let lookup = if relative {
-                        name.strip_prefix('\\').unwrap_or(&name)
-                    } else {
-                        name.as_str()
-                    };
-                    let value = match resolve_name(lookup, &state.scope) {
-                        Some(_n) => {
-                            // Could materialise the node's value
-                            // here; for now write 0 to the target
-                            // and Continue — the existence return
-                            // is what matters at statement level.
-                            Value::Integer(0)
-                        }
-                        None => Value::Integer(0),
-                    };
-                    let _ = value;
-                    // Skip the Target by parsing it as a write
-                    // destination. We don't have a value to
-                    // write meaningfully, so use a no-op write.
-                    let _ = write_target(buf, cur, Value::Integer(0), state);
-                }
+                // otherwise; stores the actual named/slot reference into
+                // Target only when the source exists. ACPI 6.5 §19.6.31.
+                0x12 => { let _ = cond_ref_of(buf, cur, state)?; }
                 // CreateField (variable-width): 0x5B 0x13
                 // SourceBuf BitIndex NumBits NameString.
                 0x13 => {
                     let src_path = match buf[*cur..].first() {
-                        Some(b) if is_name_lead(*b) => Some(read_name_string(buf, cur, "\\")?),
+                        Some(b) if is_name_lead(*b) => Some(read_buffer_source(buf,cur,state)?),
                         _ => {
                             let _ = eval_term_arg(buf, cur, state)?;
                             None
@@ -1058,7 +1110,7 @@ fn eval_term(
                     };
                     let bit_idx = eval_term_arg(buf, cur, state)?.as_integer();
                     let bit_len = eval_term_arg(buf, cur, state)?.as_integer();
-                    let name = read_name_string(buf, cur, "\\")?;
+                    let name = read_name_string(buf, cur, &state.scope)?;
                     if let Some(src) = src_path {
                         crate::register_buffer_field(&name, &src, bit_idx, bit_len);
                     }
@@ -1077,35 +1129,35 @@ fn eval_term(
                 }
                 // AcquireOp: 0x5B 0x23  SuperName  u16-timeout
                 0x23 => {
-                    let name = read_name_string(buf, cur, "\\")?;
+                    let name = parse_named_path(buf, cur, state)?;
                     let lo   = next_u8(buf, cur)? as u16;
                     let hi   = next_u8(buf, cur)? as u16;
                     let timeout = lo | (hi << 8);
                     // Result (0=acquired, 1=timeout) is discarded at
                     // statement level.
-                    let _ = crate::sync::acquire(&name, timeout);
+                    let _ = crate::sync::acquire(&name, timeout)?;
                 }
                 // SignalOp: 0x5B 0x24  SuperName
                 0x24 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::signal(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::signal(&name)?;
                 }
                 // WaitOp: 0x5B 0x25  SuperName  TermArg(timeout)
                 0x25 => {
-                    let name    = read_name_string(buf, cur, "\\")?;
+                    let name    = parse_named_path(buf, cur, state)?;
                     let timeout = eval_term_arg(buf, cur, state)?.as_integer();
                     // Result discarded at statement level.
-                    let _ = crate::sync::wait(&name, timeout as u16);
+                    let _ = crate::sync::wait(&name, timeout as u16)?;
                 }
                 // ResetOp: 0x5B 0x26  SuperName
                 0x26 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::reset(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::reset(&name)?;
                 }
                 // ReleaseOp: 0x5B 0x27  SuperName
                 0x27 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::release(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::release(&name)?;
                 }
                 // FatalOp: 0x5B 0x32  u8-type  u32-code  TermArg
                 0x32 => {
@@ -1139,7 +1191,7 @@ fn eval_term(
                 buf.get(*cur).copied().unwrap_or(0),
                 ROOT_CHAR | PARENT_PREFIX
             );
-            let name = read_name_string(buf, cur, "\\")?;
+            let name = read_name_string(buf, cur, if relative {"\\"} else {&state.scope})?;
             let lookup = if relative {
                 name.strip_prefix('\\').unwrap_or(&name)
             } else {
@@ -1157,7 +1209,7 @@ fn eval_term(
                     let mut args: alloc::vec::Vec<Value> =
                         alloc::vec::Vec::with_capacity(argc);
                     for _ in 0..argc {
-                        args.push(eval_term_arg(buf, cur, state)?);
+                        args.push(eval_term_arg_raw(buf, cur, state)?);
                     }
                     // SEC-F1 (#1289): nested calls carry the
                     // caller's live depth so the method-call
@@ -1168,7 +1220,7 @@ fn eval_term(
                     // error, it does not continue on a fabricated
                     // value); a void callee is still success here,
                     // because the statement discards the value and
-                    // `Completion::Void` is `Ok`.
+                    // `MethodCompletion::Void` is `Ok`.
                     evaluate_method_completion_with_depth(
                         &node.path,
                         &args,
@@ -1189,7 +1241,7 @@ fn eval_term(
         0x8D | 0x8C | 0x8B | 0x8A | 0x8F => {
             let (kind_bits_per_unit, _name) = match buf[*cur..].first() {
                 Some(b) if is_name_lead(*b) => {
-                    let src = read_name_string(buf, cur, "\\")?;
+                    let src = read_buffer_source(buf,cur,state)?;
                     (Some(src), false)
                 }
                 _ => {
@@ -1198,7 +1250,7 @@ fn eval_term(
                 }
             };
             let idx = eval_term_arg(buf, cur, state)?.as_integer();
-            let name = read_name_string(buf, cur, "\\")?;
+            let name = read_name_string(buf, cur, &state.scope)?;
             if let Some(src) = kind_bits_per_unit {
                 let (bit_offset, bit_length) = match op {
                     0x8D => (idx, 1),         // CreateBitField
@@ -1223,6 +1275,18 @@ fn eval_term(
     Ok(Signal::None)
 }
 
+fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<String, AmlError> {
+    let relative = !matches!(buf.get(*cur).copied(), Some(ROOT_CHAR | PARENT_PREFIX));
+    let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
+    let lookup = if relative {
+        name.trim_start_matches('\\')
+    } else {
+        &name
+    };
+    let node = resolve_name(lookup, &state.scope).ok_or(AmlError::NameNotFound)?;
+    Ok(node.path)
+}
+
 /// Evaluate the next TermArg at `*cur`, returning its Value.
 /// This is the recursive descent entry — it handles any opcode that
 /// produces a value.
@@ -1235,6 +1299,14 @@ fn eval_term(
 /// `RecursionDepthExceeded` — the caller must not substitute a
 /// default value.
 fn eval_term_arg(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Value, AmlError> {
+    eval_term_arg_raw(buf, cur, state)?.resolve()
+}
+
+fn eval_term_arg_raw(
+    buf: &[u8],
+    cur: &mut usize,
+    state: &mut EvalState,
+) -> Result<Value, AmlError> {
     if state.nest_depth >= crate::MAX_EVAL_NESTING {
         return Err(AmlError::RecursionDepthExceeded);
     }
@@ -1288,7 +1360,7 @@ fn eval_term_arg_inner(
                 }
                 s.push(c as char);
             }
-            Value::String(s)
+            Value::string(s)
         }
 
         // Locals
@@ -1404,13 +1476,13 @@ fn eval_term_arg_inner(
         INCREMENT_OP => {
             let (old, name) = read_super_name_value(buf, cur, state)?;
             let r = Value::Integer(old.as_integer().wrapping_add(1));
-            write_super_name_back(name, r.clone(), state);
+            write_super_name_back(name, r.clone(), state)?;
             r
         }
         DECREMENT_OP => {
             let (old, name) = read_super_name_value(buf, cur, state)?;
             let r = Value::Integer(old.as_integer().wrapping_sub(1));
-            write_super_name_back(name, r.clone(), state);
+            write_super_name_back(name, r.clone(), state)?;
             r
         }
         NOT_OP => {
@@ -1423,79 +1495,83 @@ fn eval_term_arg_inner(
         // ── Conversion opcodes (audit #8) — TermArg form ──────────────
         TO_BUFFER_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            let r = to_buffer(&src);
+            let r = Object::from_value(convert::to_buffer(&src.snapshot()?))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
         TO_INTEGER_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            let r = to_integer(&src);
+            let r = Object::from_value(convert::to_integer(&src.snapshot()?))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
         TO_DECIMAL_STRING_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            let r = to_decimal_string(&src);
+            let r = Object::from_value(convert::to_decimal_string(&src.snapshot()?))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
         TO_HEX_STRING_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            let r = to_hex_string(&src);
+            let r = Object::from_value(convert::to_hex_string(&src.snapshot()?))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
         TO_STRING_OP => {
             let src = eval_term_arg(buf, cur, state)?;
             let len = eval_term_arg(buf, cur, state)?.as_integer();
-            let r = to_string(&src, len);
+            let r = Object::from_value(convert::to_string(&src.snapshot()?, len))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
         CONCAT_OP => {
             let a = eval_term_arg(buf, cur, state)?;
             let b = eval_term_arg(buf, cur, state)?;
-            let r = concatenate(&a, &b);
+            let r = Object::from_value(convert::concatenate(&a.snapshot()?, &b.snapshot()?))?;
             write_target(buf, cur, r.clone(), state)?;
             r
         }
 
+        0x84 => {
+            let a = eval_term_arg(buf, cur, state)?;
+            let b = eval_term_arg(buf, cur, state)?;
+            let value = Object::from_value(convert::concatenate_resources(
+                a.snapshot()?,
+                b.snapshot()?,
+            )?)?;
+            write_target(buf, cur, value.clone(), state)?;
+            value
+        }
+
         // Audit #8 — reference / index / size opcodes.
         INDEX_OP => {
-            // Index(src, idx, target). For Buffer / String returns
-            // the byte at idx; for Package returns the indexed
-            // Value. We don't model real ACPI references, so the
-            // value is what gets stored — DerefOf becomes
-            // identity.
-            let src = eval_term_arg(buf, cur, state)?;
-            let idx = eval_term_arg(buf, cur, state)?.as_integer() as usize;
-            let r = match &src {
-                Value::Buffer(b) => Value::Integer(b.get(idx).copied().unwrap_or(0) as u64),
-                Value::String(s) => {
-                    Value::Integer(s.as_bytes().get(idx).copied().unwrap_or(0) as u64)
-                }
-                Value::Package(p) => p.get(idx).cloned().unwrap_or(Value::Integer(0)),
-                _ => Value::Integer(0),
-            };
-            write_target(buf, cur, r.clone(), state)?;
-            r
+            let source = eval_term_arg(buf, cur, state)?;
+            let index = eval_term_arg(buf, cur, state)?.as_integer();
+            // Consume the full Target before reporting an index/type error.
+            let target = parse_target(buf, cur, state)?;
+            let index = usize::try_from(index).map_err(|_| AmlError::OperandValue)?;
+            let value = Value::Reference(source.index(index)?);
+            store_target(target, value.clone(), state)?;
+            value
         }
-        DEREF_OF_OP => {
-            // DerefOf(ref). We model references as plain Values
-            // already, so this is identity. Real ACPI semantics
-            // require following a Reference object; minimal cost
-            // for the common DerefOf(Index(...)) pattern that
-            // _PRT walking uses.
-            eval_term_arg(buf, cur, state)?
-        }
+        DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
+            Value::Reference(reference) => reference.read()?.resolve()?,
+            Value::String(bytes) => {
+                let text =
+                    String::from_utf8(bytes.lock().clone()).map_err(|_| AmlError::TypeMismatch)?;
+                let node = resolve_name(&text, &state.scope).ok_or(AmlError::NameNotFound)?;
+                named_object(&node.path)?
+            }
+            _ => return Err(AmlError::TypeMismatch),
+        },
         SIZE_OF_OP => {
             // SizeOf(obj). Buffer → byte count; String → char
             // count (excludes NUL); Package → element count.
             let v = eval_term_arg(buf, cur, state)?;
             Value::Integer(match v {
-                Value::Buffer(b) => b.len() as u64,
-                Value::String(s) => s.len() as u64,
-                Value::Package(p) => p.len() as u64,
+                Value::Buffer(b) => b.lock().len() as u64,
+                Value::String(s) => s.lock().len() as u64,
+                Value::Package(p) => p.lock().len() as u64,
                 _ => 0,
             })
         }
@@ -1508,15 +1584,16 @@ fn eval_term_arg_inner(
             let len = eval_term_arg(buf, cur, state)?.as_integer() as usize;
             let r = match &src {
                 Value::Buffer(b) => {
+                    let b = b.lock();
                     let start = idx.min(b.len());
-                    let end = (start + len).min(b.len());
-                    Value::Buffer(b[start..end].to_vec())
+                    let end = start.saturating_add(len).min(b.len());
+                    Value::buffer(b[start..end].to_vec())
                 }
                 Value::String(s) => {
-                    let bytes = s.as_bytes();
+                    let bytes = s.lock();
                     let start = idx.min(bytes.len());
-                    let end = (start + len).min(bytes.len());
-                    Value::String(
+                    let end = start.saturating_add(len).min(bytes.len());
+                    Value::string(
                         alloc::string::String::from_utf8_lossy(&bytes[start..end]).into_owned(),
                     )
                 }
@@ -1529,19 +1606,17 @@ fn eval_term_arg_inner(
             // ObjectType(obj) — ACPI 6.5 §19.6.93 returns the
             // type code: 0=Uninitialised, 1=Integer, 2=String,
             // 3=Buffer, 4=Package, ...
-            let v = eval_term_arg(buf, cur, state)?;
+            let v = eval_term_arg_raw(buf, cur, state)?.resolve_for_type()?;
             Value::Integer(match v {
+                Value::Uninitialized => 0,
                 Value::Integer(_) => 1,
                 Value::String(_) => 2,
                 Value::Buffer(_) => 3,
                 Value::Package(_) => 4,
+                Value::Reference(_) => unreachable!("operand resolved"),
             })
         }
-        REF_OF_OP => {
-            // RefOf(name). We don't model real refs so return
-            // the looked-up value (identity with DerefOf).
-            eval_term_arg(buf, cur, state)?
-        }
+        REF_OF_OP => Value::Reference(parse_reference(buf, cur, state)?),
         MATCH_OP => {
             // Match(SearchPkg, Op1, MatchObj1, Op2, MatchObj2,
             //        StartIndex). ACPI 6.5 §19.6.85: walk
@@ -1559,12 +1634,14 @@ fn eval_term_arg_inner(
             let m2 = eval_term_arg(buf, cur, state)?;
             let start = eval_term_arg(buf, cur, state)?.as_integer() as usize;
             let items = match pkg {
-                Value::Package(items) => items,
+                Value::Package(items) => items.lock().clone(),
                 _ => alloc::vec::Vec::new(),
             };
             let mut found = u64::MAX;
             for (i, elem) in items.iter().enumerate().skip(start) {
-                if match_check(elem, op1, &m1) && match_check(elem, op2, &m2) {
+                if convert::match_check(&elem.snapshot()?, op1, &m1.snapshot()?)
+                    && convert::match_check(&elem.snapshot()?, op2, &m2.snapshot()?)
+                {
                     found = i as u64;
                     break;
                 }
@@ -1595,7 +1672,11 @@ fn eval_term_arg_inner(
             // because both sides truncate to their first 8 bytes.
             let a = eval_term_arg(buf, cur, state)?;
             let b = eval_term_arg(buf, cur, state)?;
-            Value::Integer(if values_equal(&a, &b) { 1 } else { 0 })
+            Value::Integer(if convert::values_equal(&a.snapshot()?, &b.snapshot()?) {
+                1
+            } else {
+                0
+            })
         }
         LGREATER_OP => {
             // ACPI 6.5 §19.6.87: like LEqual, operates on Integer,
@@ -1606,90 +1687,73 @@ fn eval_term_arg_inner(
             // silently take the wrong branch.
             let a = eval_term_arg(buf, cur, state)?;
             let b = eval_term_arg(buf, cur, state)?;
-            Value::Integer(if values_cmp(&a, &b) == core::cmp::Ordering::Greater {
-                1
-            } else {
-                0
-            })
+            Value::Integer(
+                if convert::values_cmp(&a.snapshot()?, &b.snapshot()?)
+                    == core::cmp::Ordering::Greater
+                {
+                    1
+                } else {
+                    0
+                },
+            )
         }
         LLESS_OP => {
             // ACPI 6.5 §19.6.88, same shape as LGreater.
             let a = eval_term_arg(buf, cur, state)?;
             let b = eval_term_arg(buf, cur, state)?;
-            Value::Integer(if values_cmp(&a, &b) == core::cmp::Ordering::Less {
-                1
-            } else {
-                0
-            })
+            Value::Integer(
+                if convert::values_cmp(&a.snapshot()?, &b.snapshot()?) == core::cmp::Ordering::Less
+                {
+                    1
+                } else {
+                    0
+                },
+            )
         }
 
-        // Buffer: BufferOp PkgLength SizeTermArg ByteList
+        // ACPICA allocates max(declared size, initializer bytes), zero-filled.
         BUFFER_OP => {
-            let pkg_start = *cur;
-            let pkg_len = read_pkg_length(buf, cur)?;
-            // SEC-F4 (#1291): clamp pkg_end to the enclosing buffer
-            // end so `data_len` below — and the capacity it sizes —
-            // cannot exceed the bytes actually present. No-op when
-            // the length is honest.
-            let pkg_end = pkg_start.saturating_add(pkg_len).min(buf.len());
-            // Size is a TermArg (may be any integer).
-            let _size = eval_term_arg(buf, cur, state)?.as_integer();
-            // Collect remaining bytes as the buffer payload.
-            let data_len = pkg_end.saturating_sub(*cur);
-            let mut data = Vec::with_capacity(data_len);
-            for _ in 0..data_len {
-                if *cur >= buf.len() {
-                    break;
-                }
-                data.push(buf[*cur]);
-                *cur += 1;
+            let pkg_end = read_data_pkg_end(buf, cur)?;
+            let size = eval_term_arg(&buf[..pkg_end], cur, state)?.as_integer();
+            let size = usize::try_from(size).map_err(|_| AmlError::ExecutionLimit)?;
+            let initializer = &buf[*cur..pkg_end];
+            let length = size.max(initializer.len());
+            if length > MAX_BUFFER_BYTES {
+                return Err(AmlError::ExecutionLimit);
             }
-            *cur = pkg_end.min(buf.len());
-            Value::Buffer(data)
+            let mut data = Vec::new();
+            data.try_reserve_exact(length)
+                .map_err(|_| AmlError::ExecutionLimit)?;
+            data.extend_from_slice(initializer);
+            data.resize(length, 0);
+            *cur = pkg_end;
+            Value::buffer(data)
         }
 
-        // Package: PackageOp PkgLength NumElements TermList
-        PACKAGE_OP => {
-            let pkg_start = *cur;
-            let pkg_len = read_pkg_length(buf, cur)?;
-            // SEC-F4 (#1291): clamp pkg_end to the enclosing buffer
-            // end (same clamp as BufferOp above). The element count
-            // stays a single u8 — safe as-is, do not churn it.
-            let pkg_end = pkg_start.saturating_add(pkg_len).min(buf.len());
-            let num_elems = next_u8(buf, cur)? as usize;
-            let mut items = Vec::with_capacity(num_elems);
-            // Evaluate up to num_elems TermArgs within pkg bounds.
-            while *cur < pkg_end && items.len() < num_elems {
-                let item = eval_term_arg(buf, cur, state)?;
-                items.push(item);
+        // Both Package forms retain their declared slots. Missing initializer
+        // elements are NULL, not integer zero; Index Store can initialize them.
+        PACKAGE_OP | VAR_PACKAGE_OP => {
+            let pkg_end = read_data_pkg_end(buf, cur)?;
+            let count = if op == PACKAGE_OP {
+                u64::from(next_u8(&buf[..pkg_end], cur)?)
+            } else {
+                eval_term_arg(&buf[..pkg_end], cur, state)?.as_integer()
+            };
+            let count = usize::try_from(count).map_err(|_| AmlError::ExecutionLimit)?;
+            if count > MAX_PACKAGE_ELEMENTS {
+                return Err(AmlError::ExecutionLimit);
             }
-            *cur = pkg_end.min(buf.len());
-            Value::Package(items)
-        }
-        // VarPackage (audit #12): VarPackageOp PkgLength
-        // NumElementsTermArg TermList. Same shape as PACKAGE_OP
-        // but the element count is a TermArg (eval'd) instead
-        // of a u8 byte. Used by _DSM that returns dynamically-
-        // sized packages and any DSDT routine that builds a
-        // package with a runtime length.
-        VAR_PACKAGE_OP => {
-            let pkg_start = *cur;
-            let pkg_len = read_pkg_length(buf, cur)?;
-            // SEC-F4 (#1291): clamp pkg_end to the enclosing buffer
-            // end, then cap the reservation by the bytes actually
-            // present — each element is >= 1 byte, so the count
-            // cannot exceed `pkg_end - cur`. A lying NumElements
-            // TermArg (a full u64) can no longer reserve a
-            // firmware-sized Vec.
-            let pkg_end = pkg_start.saturating_add(pkg_len).min(buf.len());
-            let num_elems = eval_term_arg(buf, cur, state)?.as_integer() as usize;
-            let mut items = Vec::with_capacity(num_elems.min(pkg_end.saturating_sub(*cur)));
-            while *cur < pkg_end && items.len() < num_elems {
-                let item = eval_term_arg(buf, cur, state)?;
-                items.push(item);
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(count)
+                .map_err(|_| AmlError::ExecutionLimit)?;
+            while *cur < pkg_end && items.len() < count {
+                items.push(eval_term_arg(&buf[..pkg_end], cur, state)?);
             }
-            *cur = pkg_end.min(buf.len());
-            Value::Package(items)
+            items.resize(count, Value::Uninitialized);
+            // ACPICA truncates an initializer list longer than NumElements.
+            *cur = pkg_end;
+            Value::package(items)
         }
 
         // IfOp as TermArg (unusual but handle gracefully).
@@ -1746,7 +1810,7 @@ fn eval_term_arg_inner(
                 buf.get(*cur).copied().unwrap_or(0),
                 ROOT_CHAR | PARENT_PREFIX
             );
-            let name = read_name_string(buf, cur, "\\")?;
+            let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
             let lookup = if relative {
                 name.strip_prefix('\\').unwrap_or(&name)
             } else {
@@ -1759,6 +1823,11 @@ fn eval_term_arg_inner(
             // `Return (PRTP)` after a `Method(_PRT)` returns the
             // actual Package, not Integer(0).
             let resolved = resolve_name(lookup, &state.scope);
+            if let Some(node) = resolved.as_ref() {
+                if let Some(value) = crate::load::osi_constant(node)? {
+                    return Ok(Value::Integer(value));
+                }
+            }
             match resolved {
                 Some(node) => match node.kind {
                     // Method invocation as TermArg (audit #1, the
@@ -1775,7 +1844,7 @@ fn eval_term_arg_inner(
                         let argc = (node.method_flags & 0x07) as usize;
                         let mut args: alloc::vec::Vec<Value> = alloc::vec::Vec::with_capacity(argc);
                         for _ in 0..argc {
-                            args.push(eval_term_arg(buf, cur, state)?);
+                            args.push(eval_term_arg_raw(buf, cur, state)?);
                         }
                         // Recursive evaluate_method, carrying the
                         // caller's live depth (SEC-F1, #1289).
@@ -1818,57 +1887,17 @@ fn eval_term_arg_inner(
                     // the pre-existing `unwrap_or(0)`, which made
                     // a dead field indistinguishable from a live
                     // zero.
-                    crate::NodeKind::Field => Value::Integer(
-                        crate::oregion::read_field(&node.path)
+                    crate::NodeKind::Field => Object::from_value(
+                        crate::oregion::read_field_value(&node.path)
                             .map_err(|_| AmlError::FieldAccess)?,
-                    ),
-                    _ => match node.value {
-                        Some(NameValue::Integer(v)) => Value::Integer(v),
-                        Some(NameValue::String(s)) => Value::String(s),
-                        // Live values stored by an earlier `Store`
-                        // (see `value_to_name_value`) read back as
-                        // themselves, per ACPI 6.5 §19.6.116.
-                        Some(NameValue::Buffer(b)) => Value::Buffer(b),
-                        Some(NameValue::Package(p)) => {
-                            let mut out = alloc::vec::Vec::with_capacity(p.len());
-                            for item in p {
-                                out.push(name_value_to_value(item)?);
-                            }
-                            Value::Package(out)
+                    )?,
+                    _ => {
+                        if node.value.is_none() {
+                            Value::Integer(0)
+                        } else {
+                            named_object(&node.path)?
                         }
-                        Some(NameValue::Unparsed { offset, length }) if length > 0 => {
-                            // SEC-F4 (#1291): cap the allocation to
-                            // the bytes the AML store actually holds
-                            // at this offset; the `n < length` check
-                            // below fails closed with `Truncated`
-                            // instead of the pre-existing
-                            // `Integer(0)`, and a decode failure
-                            // propagates instead of fabricating 0.
-                            let mut body =
-                                alloc::vec![0u8; length.min(crate::aml_remaining_len(offset))];
-                            let n = crate::copy_aml_bytes(offset, &mut body);
-                            if n < length {
-                                return Err(AmlError::Truncated);
-                            } else {
-                                decode_value(&body)?
-                            }
-                        }
-                        // A zero-length Unparsed body has nothing
-                        // to decode — fail closed (Truncated).
-                        Some(NameValue::Unparsed { .. }) => {
-                            return Err(AmlError::Truncated);
-                        }
-                        // A resolved object that holds no value
-                        // (Device / Scope / … referenced as a
-                        // TermArg): no `Value` representation for
-                        // object references exists, and
-                        // `ObjectType(<device>)` reads through
-                        // this arm, so keep the historical
-                        // `Integer(0)` here rather than aborting
-                        // the method. Known limitation — see
-                        // `AmlError::TypeMismatch`.
-                        None => Value::Integer(0),
-                    },
+                    }
                 },
                 // The name resolved to no node at all — the #2673
                 // shape (`Return (RBUF)` missing and silently
@@ -1879,7 +1908,7 @@ fn eval_term_arg_inner(
 
         // ── NotifyOp (0x86) as TermArg ────────────────────────────────────
         0x86 => {
-            let target = read_name_string(buf, cur, "\\")?;
+            let target = parse_named_path(buf, cur, state)?;
             let value = eval_term_arg(buf, cur, state)?.as_integer();
             crate::sync::dispatch_notify(&target, value);
             Value::Integer(0)
@@ -1889,6 +1918,8 @@ fn eval_term_arg_inner(
         0x5B => {
             let ext = next_u8(buf, cur)?;
             match ext {
+                0x12 => cond_ref_of(buf, cur, state)?,
+
                 // StallOp: 0x5B 0x21  TermArg
                 0x21 => {
                     let us = eval_term_arg(buf, cur, state)?.as_integer();
@@ -1906,43 +1937,41 @@ fn eval_term_arg_inner(
                 // AcquireOp: 0x5B 0x23  SuperName  u16-timeout
                 // Returns Integer(0) = acquired, Integer(1) = timeout (ACPI spec).
                 0x23 => {
-                    let name = read_name_string(buf, cur, "\\")?;
+                    let name = parse_named_path(buf, cur, state)?;
                     let lo = next_u8(buf, cur)? as u16;
                     let hi = next_u8(buf, cur)? as u16;
                     let timeout = lo | (hi << 8);
-                    match crate::sync::acquire(&name, timeout) {
-                        Ok(true) => Value::Integer(0),  // acquired
-                        Ok(false) => Value::Integer(1), // timeout
-                        Err(_) => Value::Integer(1),
+                    match crate::sync::acquire(&name, timeout)? {
+                        true => Value::Integer(0),  // acquired
+                        false => Value::Integer(1), // timeout
                     }
                 }
                 // SignalOp: 0x5B 0x24  SuperName
                 0x24 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::signal(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::signal(&name)?;
                     Value::Integer(0)
                 }
                 // WaitOp: 0x5B 0x25  SuperName  TermArg(timeout)
                 // Returns Integer(0) = signaled, Integer(1) = timeout (ACPI spec).
                 0x25 => {
-                    let name = read_name_string(buf, cur, "\\")?;
+                    let name = parse_named_path(buf, cur, state)?;
                     let timeout = eval_term_arg(buf, cur, state)?.as_integer();
-                    match crate::sync::wait(&name, timeout as u16) {
-                        Ok(true) => Value::Integer(0),  // signaled
-                        Ok(false) => Value::Integer(1), // timeout
-                        Err(_) => Value::Integer(1),
+                    match crate::sync::wait(&name, timeout as u16)? {
+                        true => Value::Integer(0),  // signaled
+                        false => Value::Integer(1), // timeout
                     }
                 }
                 // ResetOp: 0x5B 0x26  SuperName
                 0x26 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::reset(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::reset(&name)?;
                     Value::Integer(0)
                 }
                 // ReleaseOp: 0x5B 0x27  SuperName
                 0x27 => {
-                    let name = read_name_string(buf, cur, "\\")?;
-                    let _ = crate::sync::release(&name);
+                    let name = parse_named_path(buf, cur, state)?;
+                    crate::sync::release(&name)?;
                     Value::Integer(0)
                 }
                 // FatalOp: 0x5B 0x32  u8-type  u32-code  TermArg
@@ -1972,171 +2001,341 @@ fn eval_term_arg_inner(
     Ok(v)
 }
 
-/// A reference to a SuperName (LocalN, ArgN, or named path).
-/// Used by `Increment`/`Decrement` which need a read-modify-write.
-enum SuperNameRef {
+#[derive(Clone, Debug)]
+enum Target {
+    Null,
     Local(usize),
     Arg(usize),
-    Named(String),
-    Null,
+    Reference(Reference),
 }
 
-/// Read the current value of a SuperName at `*cur` and consume the
-/// SuperName specifier. Returns `(current_value, ref_for_write_back)`.
+fn parse_named_path(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<String, AmlError> {
+    let relative = !matches!(buf.get(*cur).copied(), Some(ROOT_CHAR | PARENT_PREFIX));
+    let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
+    let lookup = if relative {
+        name.trim_start_matches('\\')
+    } else {
+        &name
+    };
+    resolve_name(lookup, &state.scope)
+        .map(|node| node.path)
+        .ok_or(AmlError::NameNotFound)
+}
+
+fn parse_reference(
+    buf: &[u8],
+    cur: &mut usize,
+    state: &mut EvalState,
+) -> Result<Reference, AmlError> {
+    let op = *buf.get(*cur).ok_or(AmlError::Truncated)?;
+    match op {
+        0x60..=0x67 => {
+            *cur += 1;
+            Ok(Reference::Slot(Arc::downgrade(
+                &state.locals[usize::from(op - 0x60)],
+            )))
+        }
+        0x68..=0x6e => {
+            *cur += 1;
+            let slot = state
+                .args
+                .get(usize::from(op - 0x68))
+                .ok_or(AmlError::OperandValue)?;
+            Ok(Reference::Slot(Arc::downgrade(slot)))
+        }
+        op if is_name_lead(op) => Ok(Reference::Named(parse_named_path(buf, cur, state)?)),
+        _ => Err(AmlError::UnsupportedOpcode),
+    }
+}
+
+fn parse_target(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Target, AmlError> {
+    let op = next_u8(buf, cur)?;
+    Ok(match op {
+        0 => Target::Null,
+        0x60..=0x67 => Target::Local(usize::from(op - 0x60)),
+        0x68..=0x6e => Target::Arg(usize::from(op - 0x68)),
+        INDEX_OP => {
+            *cur -= 1;
+            match eval_term_arg_raw(buf, cur, state)? {
+                Value::Reference(reference) => Target::Reference(reference),
+                _ => return Err(AmlError::TypeMismatch),
+            }
+        }
+        DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
+            Value::Reference(reference) => Target::Reference(reference),
+            _ => return Err(AmlError::TypeMismatch),
+        },
+        0x5b if next_u8(buf, cur)? == 0x31 => Target::Null, // Debug object.
+        op if is_name_lead(op) => {
+            *cur -= 1;
+            Target::Reference(Reference::Named(parse_named_path(buf, cur, state)?))
+        }
+        _ => return Err(AmlError::UnsupportedOpcode),
+    })
+}
+
+fn store_target(target: Target, value: Value, state: &mut EvalState) -> Result<(), AmlError> {
+    match target {
+        Target::Null => Ok(()),
+        Target::Local(index) => {
+            state.set_local(index, value.copy_for_local()?);
+            Ok(())
+        }
+        Target::Arg(index) => state.set_arg(index, value),
+        Target::Reference(reference) => reference.write(value),
+    }
+}
+
 fn read_super_name_value(
     buf: &[u8],
     cur: &mut usize,
     state: &mut EvalState,
-) -> Result<(Value, SuperNameRef), AmlError> {
-    if *cur >= buf.len() {
-        return Err(AmlError::Truncated);
-    }
-    let b = buf[*cur];
-    match b {
-        0x00 => {
-            *cur += 1;
-            Ok((Value::Integer(0), SuperNameRef::Null))
-        }
-        0x60..=0x67 => {
-            let idx = (b - 0x60) as usize;
-            *cur += 1;
-            Ok((state.local(idx), SuperNameRef::Local(idx)))
-        }
-        0x68..=0x6E => {
-            let idx = (b - 0x68) as usize;
-            *cur += 1;
-            Ok((state.arg(idx), SuperNameRef::Arg(idx)))
-        }
-        b if is_name_lead(b) => {
-            let name = read_name_string(buf, cur, "\\")?;
-            let val = match crate::find_node(&name) {
-                Some(node) => match node.value {
-                    Some(nv) => name_value_to_value(nv)?,
-                    // A resolved object that holds no value
-                    // cannot be incremented / decremented.
-                    None => return Err(AmlError::TypeMismatch),
-                },
-                // Incrementing / decrementing a name that does
-                // not exist is not a zero — fail closed.
-                None => return Err(AmlError::NameNotFound),
-            };
-            Ok((val, SuperNameRef::Named(name)))
-        }
-        _ => {
-            // A malformed SuperName byte is not a null target —
-            // fail closed instead of fabricating `(0, Null)`.
-            Err(AmlError::UnsupportedOpcode)
-        }
-    }
+) -> Result<(Value, Target), AmlError> {
+    let target = parse_target(buf, cur, state)?;
+    let value = match &target {
+        Target::Null => Value::Integer(0),
+        Target::Local(index) => state.local(*index).resolve()?,
+        Target::Arg(index) => state.arg(*index).resolve()?,
+        Target::Reference(reference) => reference.read()?.resolve()?,
+    };
+    Ok((value, target))
 }
 
-/// Write back to a SuperNameRef (after read-modify-write).
-fn write_super_name_back(name: SuperNameRef, value: Value, state: &mut EvalState) {
-    match name {
-        SuperNameRef::Local(i) => state.set_local(i, value),
-        SuperNameRef::Arg(i) => state.set_arg(i, value),
-        SuperNameRef::Named(p) => update_node_value(&p, value),
-        SuperNameRef::Null => {}
-    }
+fn write_super_name_back(
+    target: Target,
+    value: Value,
+    state: &mut EvalState,
+) -> Result<(), AmlError> {
+    store_target(target, value, state)
 }
 
-/// Write a value to the target encoded at `*cur`.
-///
-/// Target grammar: NullName (0x00) | LocalN | ArgN | NameString.
 fn write_target(
     buf: &[u8],
     cur: &mut usize,
     value: Value,
     state: &mut EvalState,
 ) -> Result<(), AmlError> {
-    if *cur >= buf.len() {
-        return Err(AmlError::Truncated);
-    }
-    let b = buf[*cur];
-    match b {
-        0x00 => {
-            *cur += 1;
-        } // NullName — discard.
-        0x60..=0x67 => {
-            *cur += 1;
-            state.set_local((b - 0x60) as usize, value);
-        }
-        0x68..=0x6E => {
-            *cur += 1;
-            state.set_arg((b - 0x68) as usize, value);
-        }
-        b if is_name_lead(b) => {
-            // Named target — resolve. Routing:
-            //  - Field:        oregion::write_field (drives HW)
-            //  - BufferField:  splice into the source Buffer
-            //                  (audit #9 — _CRS template fill-in)
-            //  - other:        update the Name node's value cache
-            // `read_name_string` roots every name at `\`; a relative
-            // target (no `\`/`^` prefix) must instead go through the
-            // ACPI 6.5 §5.3 upward scope search, so strip that root back
-            // off before resolving and store into the node actually found.
-            let relative = !matches!(b, ROOT_CHAR | PARENT_PREFIX);
-            let name = read_name_string(buf, cur, "\\")?;
-            let lookup = if relative {
-                name.strip_prefix('\\').unwrap_or(&name)
-            } else {
-                name.as_str()
-            };
-            let resolved = resolve_name(lookup, &state.scope);
-            let name = resolved.as_ref().map_or(name.clone(), |n| n.path.clone());
-            match resolved.as_ref().map(|n| n.kind) {
-                Some(crate::NodeKind::Field) => {
-                    let _ = crate::oregion::write_field(&name, value.as_integer());
-                }
-                Some(crate::NodeKind::BufferField) => {
-                    if let Some(bf) = resolved.and_then(|n| n.buffer_field) {
-                        crate::write_buffer_field(
-                            &bf.source_path,
-                            bf.bit_offset,
-                            bf.bit_length,
-                            value.as_integer(),
-                        );
-                    }
-                }
-                _ => update_node_value(&name, value),
+    let target = parse_target(buf, cur, state)?;
+    store_target(target, value, state)
+}
+
+/// Obtain the namespace's canonical mutable data object. Decode without its
+/// lock, then publish only if the declaration is still the one decoded. The
+/// cache is owned by Namespace and travels with namespace rebuild/test scopes.
+fn named_object(path: &str) -> Result<Value, AmlError> {
+    for _ in 0..crate::MAX_EVAL_NESTING {
+        let node = {
+            let ns = crate::NAMESPACE.lock();
+            if let Some(value) = ns.live_values.get(path) {
+                return Ok(value.clone());
             }
+            ns.nodes
+                .iter()
+                .find(|node| node.path == path)
+                .cloned()
+                .ok_or(AmlError::NameNotFound)?
+        };
+        let value = match node.kind {
+            NodeKind::Field => {
+                return Object::from_value(
+                    crate::oregion::read_field_value(path).map_err(|_| AmlError::FieldAccess)?,
+                )
+            }
+            NodeKind::BufferField => return Ok(Value::Integer(crate::read_buffer_field(path))),
+            _ => name_value_to_value(node.value.clone().ok_or(AmlError::TypeMismatch)?)?,
+        };
+        let mut ns = crate::NAMESPACE.lock();
+        if !ns
+            .nodes
+            .iter()
+            .any(|current| current.path == path && current.value == node.value)
+        {
+            continue;
         }
-        _ => {
-            // Unexpected target byte — skip it.
-            *cur += 1;
+        return Ok(ns.live_values.entry(path.into()).or_insert(value).clone());
+    }
+    Err(AmlError::RecursionDepthExceeded)
+}
+
+fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
+    let node = crate::find_node(path).ok_or(AmlError::NameNotFound)?;
+    match node.kind {
+        NodeKind::Field => crate::oregion::write_field(path, value.resolve()?.as_integer())
+            .map_err(|_| AmlError::FieldAccess),
+        NodeKind::BufferField => {
+            let field = node.buffer_field.ok_or(AmlError::TypeMismatch)?;
+            store_named_buffer_field(
+                &field.source_path,
+                field.bit_offset,
+                field.bit_length,
+                value.resolve()?.as_integer(),
+            )
         }
+        NodeKind::Name => store_named_data(path, value),
+        _ => Err(AmlError::TypeMismatch),
+    }
+}
+
+fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
+    let destination = named_object(path)?;
+    let source_object = source.resolve()?;
+    if matches!(destination, Value::Package(_)) {
+        return if matches!(source_object, Value::Package(_)) {
+            replace_named_object(path, source_object.copy_for_local()?)
+        } else {
+            Err(AmlError::TypeMismatch)
+        };
+    }
+    let source = source_object.snapshot()?;
+    match destination {
+        Value::Buffer(bytes) => {
+            if matches!(source, PublicValue::Package(_)) {
+                return Err(AmlError::TypeMismatch);
+            }
+            let PublicValue::Buffer(source) = convert::to_buffer(&source) else {
+                return Err(AmlError::TypeMismatch);
+            };
+            let mut destination = bytes.lock();
+            // ACPICA exstorob.c: nonempty Buffer retains its length. A short
+            // source zero-fills the remainder; an oversized source truncates.
+            if destination.is_empty() {
+                *destination = source;
+            } else {
+                destination.fill(0);
+                let count = destination.len().min(source.len());
+                destination[..count].copy_from_slice(&source[..count]);
+            }
+            Ok(())
+        }
+        Value::String(bytes) => {
+            use core::fmt::Write as _;
+            let source = match source {
+                PublicValue::String(string) => string.into_bytes(),
+                PublicValue::Integer(integer) => alloc::format!("{integer:016X}").into_bytes(),
+                PublicValue::Buffer(buffer) => {
+                    let mut text = String::new();
+                    for (index, byte) in buffer.iter().enumerate() {
+                        if index != 0 {
+                            text.push(' ');
+                        }
+                        let _ = write!(text, "0x{byte:02X}");
+                    }
+                    text.into_bytes()
+                }
+                PublicValue::Package(_) => return Err(AmlError::TypeMismatch),
+            };
+            *bytes.lock() = source;
+            Ok(())
+        }
+        Value::Integer(_) => {
+            let integer = match source {
+                PublicValue::Integer(integer) => integer,
+                PublicValue::Buffer(buffer) => PublicValue::Buffer(buffer).as_integer(),
+                PublicValue::String(string) => {
+                    let text = string.trim_start();
+                    let text = text
+                        .strip_prefix("0x")
+                        .or_else(|| text.strip_prefix("0X"))
+                        .unwrap_or(text);
+                    let mut value = 0u64;
+                    for digit in text.chars().map_while(|digit| digit.to_digit(16)) {
+                        value = value
+                            .checked_mul(16)
+                            .and_then(|value| value.checked_add(u64::from(digit)))
+                            .ok_or(AmlError::OperandValue)?;
+                    }
+                    value
+                }
+                PublicValue::Package(_) => return Err(AmlError::TypeMismatch),
+            };
+            update_node_value(path, Value::Integer(integer))
+        }
+        Value::Uninitialized => replace_named_object(path, source_object.copy_for_local()?),
+        Value::Package(_) => unreachable!("package handled before public snapshot"),
+        Value::Reference(_) => Err(AmlError::TypeMismatch),
+    }
+}
+
+fn replace_named_object(path: &str, value: Value) -> Result<(), AmlError> {
+    let snapshot = value.name_snapshot()?;
+    let mut ns = crate::NAMESPACE.lock();
+    let node = ns
+        .nodes
+        .iter_mut()
+        .find(|node| node.path == path)
+        .ok_or(AmlError::NameNotFound)?;
+    if node.kind != NodeKind::Name {
+        return Err(AmlError::TypeMismatch);
+    }
+    node.value = Some(snapshot);
+    ns.live_values.insert(path.into(), value);
+    Ok(())
+}
+
+fn cond_ref_of(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Value, AmlError> {
+    let reference = parse_reference(buf, cur, state);
+    let target = parse_target(buf, cur, state)?;
+    match reference {
+        Ok(reference) => {
+            store_target(target, Value::Reference(reference), state)?;
+            Ok(Value::Integer(u64::MAX))
+        }
+        Err(AmlError::NameNotFound) => Ok(Value::Integer(0)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn named_buffer(path: &str) -> Result<Vec<u8>, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    match named_object(path)?.resolve()? {
+        Value::Buffer(bytes) => Ok(bytes.lock().clone()),
+        _ => Err(AmlError::TypeMismatch),
+    }
+}
+
+pub(crate) fn store_named_buffer_field(
+    path: &str,
+    offset: u64,
+    length: u64,
+    value: u64,
+) -> Result<(), AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    if length > 64 {
+        return Err(AmlError::OperandValue);
+    }
+    let Value::Buffer(bytes) = named_object(path)?.resolve()? else {
+        return Err(AmlError::TypeMismatch);
+    };
+    let end = offset.checked_add(length).ok_or(AmlError::OperandValue)?;
+    let mut bytes = bytes.lock();
+    if end > (bytes.len() as u64).saturating_mul(8) {
+        return Err(AmlError::OperandValue);
+    }
+    for bit in 0..length {
+        let dest = offset + bit;
+        let byte = &mut bytes[(dest / 8) as usize];
+        let mask = 1 << (dest % 8);
+        *byte = (*byte & !mask) | (((value >> bit) as u8 & 1) << (dest % 8));
     }
     Ok(())
 }
 
-/// Convert a live evaluator [`Value`] into the namespace's stored
-/// [`NameValue`] form (used for runtime `Store`s into a name).
-///
-/// ACPI 6.5 §19.6.116: `Store` copies the source object into the
-/// destination, and a later read of the name yields the stored
-/// object itself. Live values therefore belong in the mutable
-/// `NameValue::Buffer` / `NameValue::Package` variants, which own
-/// their bytes. `NameValue::Unparsed` is only meaningful for
-/// literal terms parsed out of a static AML table — its
-/// `(offset, length)` points into the AML store — so mapping a
-/// runtime value onto `Unparsed { offset: 0, .. }` silently
-/// destroyed the data: the stored bytes were dropped and later
-/// reads either decoded the table header at offset 0 or, via
-/// `find_node`, saw no `Buffer` at all. That was the defect behind
-/// the Dell/HP WMI fixture conversations (a firmware method's
-/// `Store(Arg2, LAST)` recorder read back nothing even though the
-/// caller had sent the exact pinned buffer).
-fn value_to_name_value(value: Value) -> NameValue {
+/// Convert a fully initialized public snapshot for the separate strict
+/// evaluator. The compatibility evaluator uses Object::name_snapshot instead,
+/// so its uninitialized package slots are retained, never coerced to zero.
+fn value_to_name_value(value: PublicValue) -> NameValue {
     match value {
-        Value::Integer(v) => NameValue::Integer(v),
-        Value::String(s) => NameValue::String(s),
-        Value::Buffer(b) => NameValue::Buffer(b),
-        Value::Package(p) => NameValue::Package(p.into_iter().map(value_to_name_value).collect()),
+        PublicValue::Integer(value) => NameValue::Integer(value),
+        PublicValue::String(value) => NameValue::String(value),
+        PublicValue::Buffer(value) => NameValue::Buffer(value),
+        PublicValue::Package(values) => {
+            NameValue::Package(values.into_iter().map(value_to_name_value).collect())
+        }
     }
 }
 
 /// Convert a stored [`NameValue`] back into a live evaluator
-/// [`Value`] (the inverse of [`value_to_name_value`]). `Unparsed`
+/// [`Value`]. `Unparsed`
 /// bodies — reachable for statically parsed names and package
 /// elements — decode from the AML store, mirroring the top-level
 /// name read in `eval_term_arg`.
@@ -2146,7 +2345,7 @@ fn value_to_name_value(value: Value) -> NameValue {
 /// construction, not by luck: every stored `Package` is built
 /// either by the evaluator's `PackageOp` arm (nested through the
 /// `eval_term_arg` gauge, so at most `MAX_EVAL_NESTING` deep)
-/// or by `value_to_name_value` from an already-evaluated `Value`
+/// or by `Object::name_snapshot` from an already-evaluated object
 /// (same bound). If a future constructor ever builds a stored
 /// package outside the evaluator, this function needs its own
 /// depth parameter.
@@ -2157,15 +2356,16 @@ fn value_to_name_value(value: Value) -> NameValue {
 /// `evaluate_sta_for` already guarded against by hand.
 fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
     match nv {
+        NameValue::Uninitialized => Ok(Value::Uninitialized),
         NameValue::Integer(v) => Ok(Value::Integer(v)),
-        NameValue::String(s) => Ok(Value::String(s)),
-        NameValue::Buffer(b) => Ok(Value::Buffer(b)),
+        NameValue::String(s) => Ok(Value::string(s)),
+        NameValue::Buffer(b) => Ok(Value::buffer(b)),
         NameValue::Package(p) => {
             let mut out = alloc::vec::Vec::with_capacity(p.len());
             for item in p {
                 out.push(name_value_to_value(item)?);
             }
-            Ok(Value::Package(out))
+            Ok(Value::package(out))
         }
         NameValue::Unparsed { offset, length } if length > 0 => {
             // SEC-F4 (#1291): cap the allocation to the bytes the
@@ -2178,7 +2378,7 @@ fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
             if n < length {
                 Err(AmlError::Truncated)
             } else {
-                decode_value(&body)
+                decode_object(&body)
             }
         }
         NameValue::Unparsed { .. } => Err(AmlError::Truncated),
@@ -2186,205 +2386,28 @@ fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
 }
 
 /// Update a `Name` node's value in the global namespace.
-fn update_node_value(path: &str, value: Value) {
-    crate::update_name_value(path, value_to_name_value(value));
+fn update_node_value(path: &str, value: Value) -> Result<(), AmlError> {
+    crate::update_name_value(path, value.name_snapshot()?);
+    Ok(())
+}
+
+// Per-object allocation limits are NARF resource policy, not ACPICA limits.
+// Declared extents are independent of initializer size, so byte-input clamps
+// cannot bound these allocations. Never truncate a requested size to a budget.
+const MAX_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_PACKAGE_ELEMENTS: usize = 4096;
+
+fn read_data_pkg_end(buf: &[u8], cur: &mut usize) -> Result<usize, AmlError> {
+    let start = *cur;
+    let length = read_pkg_length(buf, cur)?;
+    let end = start.checked_add(length).ok_or(AmlError::Truncated)?;
+    if end < *cur || end > buf.len() {
+        return Err(AmlError::Truncated);
+    }
+    Ok(end)
 }
 
 // ── Low-level helpers ─────────────────────────────────────────────────────────
-
-/// ACPI 6.5 §19.6.86 LEqual semantics: Integer/Integer compare
-/// numerically; String/String and Buffer/Buffer compare element-wise.
-/// Mixed types fall back to integer coercion (matches the prior
-/// behaviour for the integer-vs-integer common case).
-fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Buffer(x), Value::Buffer(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Package(x), Value::Package(y)) => x == y,
-        _ => a.as_integer() == b.as_integer(),
-    }
-}
-
-/// ACPI 6.5 §19.6.143 ToBuffer. Integer → 8-byte little-endian
-/// buffer; String → UTF-8 bytes + trailing NUL; Buffer → identity.
-fn to_buffer(v: &Value) -> Value {
-    match v {
-        Value::Integer(n) => Value::Buffer(n.to_le_bytes().to_vec()),
-        Value::String(s) => {
-            let mut b = s.as_bytes().to_vec();
-            b.push(0);
-            Value::Buffer(b)
-        }
-        Value::Buffer(b) => Value::Buffer(b.clone()),
-        Value::Package(_) => Value::Buffer(alloc::vec::Vec::new()),
-    }
-}
-
-/// ACPI 6.5 §19.6.146 ToInteger. Integer → identity; Buffer → first
-/// 8 bytes as u64 little-endian; String → parsed decimal or
-/// `0x`-prefix hex (case-insensitive).
-fn to_integer(v: &Value) -> Value {
-    match v {
-        Value::Integer(_) => v.clone(),
-        Value::Buffer(_) => Value::Integer(v.as_integer()),
-        Value::String(s) => {
-            let s = s.trim();
-            let n = if let Some(stripped) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                u64::from_str_radix(stripped, 16).unwrap_or(0)
-            } else {
-                s.parse::<u64>().unwrap_or(0)
-            };
-            Value::Integer(n)
-        }
-        Value::Package(_) => Value::Integer(0),
-    }
-}
-
-/// ACPI 6.5 §19.6.147 ToString(Buffer, Length). Stops at the first
-/// NUL byte or `len` bytes, whichever comes first. `len = u64::MAX`
-/// (the spec sentinel "ones") means "until NUL or end".
-fn to_string(v: &Value, len: u64) -> Value {
-    let bytes: alloc::vec::Vec<u8> = match v {
-        Value::Buffer(b) => b.clone(),
-        Value::String(s) => s.as_bytes().to_vec(),
-        Value::Integer(n) => n.to_le_bytes().to_vec(),
-        Value::Package(_) => alloc::vec::Vec::new(),
-    };
-    let cap = if len == u64::MAX || len > bytes.len() as u64 {
-        bytes.len()
-    } else {
-        len as usize
-    };
-    let mut out = alloc::string::String::new();
-    for &b in bytes.iter().take(cap) {
-        if b == 0 {
-            break;
-        }
-        out.push(b as char);
-    }
-    Value::String(out)
-}
-
-/// ACPI 6.5 §19.6.144 ToDecimalString. Integer → decimal text;
-/// Buffer → comma-joined per-byte decimals; String → identity.
-fn to_decimal_string(v: &Value) -> Value {
-    use core::fmt::Write as _;
-    match v {
-        Value::Integer(n) => {
-            let mut s = alloc::string::String::new();
-            let _ = write!(&mut s, "{}", n);
-            Value::String(s)
-        }
-        Value::String(s) => Value::String(s.clone()),
-        Value::Buffer(b) => {
-            let mut s = alloc::string::String::new();
-            for (i, byte) in b.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let _ = write!(&mut s, "{}", byte);
-            }
-            Value::String(s)
-        }
-        Value::Package(_) => Value::String(alloc::string::String::new()),
-    }
-}
-
-/// ACPI 6.5 §19.6.145 ToHexString. Same shape as ToDecimalString
-/// but `0xNN` (uppercase) per byte.
-fn to_hex_string(v: &Value) -> Value {
-    use core::fmt::Write as _;
-    match v {
-        Value::Integer(n) => {
-            let mut s = alloc::string::String::new();
-            let _ = write!(&mut s, "{:X}", n);
-            Value::String(s)
-        }
-        Value::String(s) => Value::String(s.clone()),
-        Value::Buffer(b) => {
-            let mut s = alloc::string::String::new();
-            for (i, byte) in b.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let _ = write!(&mut s, "0x{:02X}", byte);
-            }
-            Value::String(s)
-        }
-        Value::Package(_) => Value::String(alloc::string::String::new()),
-    }
-}
-
-/// ACPI 6.5 §19.6.21 Concatenate. Type of result follows type of
-/// `a`: two integers → 16-byte buffer; two strings → joined string;
-/// two buffers → joined buffer. Mixed types coerce `b` to `a`'s type.
-fn concatenate(a: &Value, b: &Value) -> Value {
-    match a {
-        Value::Integer(x) => {
-            // Integer + anything → buffer of `x` then `b` coerced
-            // to buffer.
-            let mut out = x.to_le_bytes().to_vec();
-            if let Value::Buffer(b2) = to_buffer(b) {
-                out.extend_from_slice(&b2);
-            }
-            Value::Buffer(out)
-        }
-        Value::String(s) => {
-            let mut out = s.clone();
-            match b {
-                Value::String(t) => out.push_str(t),
-                Value::Integer(n) => {
-                    use core::fmt::Write as _;
-                    let _ = write!(&mut out, "{}", n);
-                }
-                Value::Buffer(_) => {
-                    if let Value::String(t) = to_string(b, u64::MAX) {
-                        out.push_str(&t);
-                    }
-                }
-                Value::Package(_) => {}
-            }
-            Value::String(out)
-        }
-        Value::Buffer(x) => {
-            let mut out = x.clone();
-            if let Value::Buffer(b2) = to_buffer(b) {
-                out.extend_from_slice(&b2);
-            }
-            Value::Buffer(out)
-        }
-        Value::Package(_) => a.clone(),
-    }
-}
-
-/// Match opcode predicate (ACPI 6.5 §19.6.85). `op` is one of
-/// MTR(0)/MEQ(1)/MLE(2)/MLT(3)/MGE(4)/MGT(5).
-fn match_check(elem: &Value, op: u8, target: &Value) -> bool {
-    use core::cmp::Ordering as O;
-    match op {
-        0 => true, // MTR — match everything
-        1 => values_equal(elem, target),
-        2 => matches!(values_cmp(elem, target), O::Less | O::Equal),
-        3 => matches!(values_cmp(elem, target), O::Less),
-        4 => matches!(values_cmp(elem, target), O::Greater | O::Equal),
-        5 => matches!(values_cmp(elem, target), O::Greater),
-        _ => false,
-    }
-}
-
-/// Ordering comparison for `LGreater` / `LLess`. ACPI 6.5 §19.6.87 and
-/// §19.6.88 say these operate on Integer, String, and Buffer types — the
-/// same coverage as `LEqual`. Buffer and String compare lexicographically.
-/// Mixed types fall back to integer coercion (matches the integer-only
-/// pre-fix behaviour for the common case). Package ordering isn't defined
-/// by ACPI; we coerce to integer so the result is at least deterministic.
-fn values_cmp(a: &Value, b: &Value) -> core::cmp::Ordering {
-    match (a, b) {
-        (Value::Buffer(x), Value::Buffer(y)) => x.cmp(y),
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        _ => a.as_integer().cmp(&b.as_integer()),
-    }
-}
 
 #[inline]
 fn next_u8(buf: &[u8], cur: &mut usize) -> Result<u8, AmlError> {
@@ -2504,3 +2527,7 @@ fn read_name_string(buf: &[u8], cur: &mut usize, parent: &str) -> Result<String,
     }
     Ok(s)
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "eval_reference_tests.rs"]
+mod reference_tests;

@@ -182,19 +182,19 @@ fn smoke_gpio_register_irq_programs_pin_register() -> TestResult {
     let base = p.kernel_ptr::<u32>();
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let v = unsafe { core::ptr::read_volatile(base.add(17)) };
-    // Should have INTR_ENABLE (28) + INTR_DELIVERY (29) + PULL_UP (19) + INTR_STATUS clear-write (11)
-    if v & (1 << 28) == 0 || v & (1 << 29) == 0 {
+    // Should have INTR_ENABLE (11) + INTR_DELIVERY (12) + PULL_UP (20)
+    if v & (1 << 11) == 0 || v & (1 << 12) == 0 {
         return TestResult::Fail("interrupt enable/delivery bits not set");
     }
-    if v & (1 << 19) == 0 {
+    if v & (1 << 20) == 0 {
         return TestResult::Fail("pull-up bit not set");
     }
-    // edge + active-low: TRIGGER_LEVEL=0, ACTIVE_HIGH=0
-    if v & (1 << 9) != 0 {
-        return TestResult::Fail("expected edge trigger (bit 9 = 0)");
+    // Edge + active-low: level bit8=0, polarity bits9..10=1.
+    if v & (1 << 8) != 0 {
+        return TestResult::Fail("expected edge trigger (bit 8 = 0)");
     }
-    if v & (1 << 10) != 0 {
-        return TestResult::Fail("expected active-low (bit 10 = 0)");
+    if v & (3 << 9) != 1 << 9 {
+        return TestResult::Fail("expected active-low (bits 9..10 = 1)");
     }
     TestResult::Pass
 }
@@ -255,7 +255,7 @@ fn smoke_gpio_unregister_irq_clears_bits() -> TestResult {
     let base = p.kernel_ptr::<u32>();
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let v = unsafe { core::ptr::read_volatile(base.add(9)) };
-    if v & (1 << 28) != 0 || v & (1 << 29) != 0 {
+    if v & (1 << 11) != 0 || v & (1 << 12) != 0 {
         return TestResult::Fail("interrupt bits should be cleared after unregister");
     }
     // Re-registering a different handler should now succeed.
@@ -304,7 +304,7 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
     )
     .unwrap();
 
-    // Set the pin's INTR_STATUS bit (11) by hand, then drive the
+    // Set the pin's INTR_STATUS bit (28) by hand, then drive the
     // shared ISR. Synthetic backing doesn't model RW1C, so we
     // manually clear the bit between dispatches to simulate what
     // real hardware does in response to the driver's write-back.
@@ -313,7 +313,9 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
     let prev = unsafe { core::ptr::read_volatile(base.add(42)) };
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        core::ptr::write_volatile(base.add(42), prev | (1 << 11));
+        core::ptr::write_volatile(base.add(42), prev | (1 << 28));
+        // Summary bit 10 covers GPIO40..43.
+        core::ptr::write_volatile(base.add(0x2f8 / 4), 1 << 10);
     }
 
     __dispatch_for_test();
@@ -325,12 +327,12 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
         return TestResult::Fail("handler should have received pin 42");
     }
 
-    // Simulate hardware RW1C: clear bit 11 in the backing buffer.
+    // Simulate hardware RW1C: clear bit 28 in the backing buffer.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let after = unsafe { core::ptr::read_volatile(base.add(42)) };
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        core::ptr::write_volatile(base.add(42), after & !(1 << 11));
+        core::ptr::write_volatile(base.add(42), after & !((1 << 28) | (1 << 29)));
     }
     // Now a re-dispatch with no pending status must not fire.
     __dispatch_for_test();

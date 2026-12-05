@@ -27,7 +27,7 @@
 //! exec path already enforce. The atime family and NOSYMFOLLOW are
 //! validated and then have nowhere to go — see `apply_mount_attr`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -209,6 +209,149 @@ struct MountObject {
     /// `mnt_devname`: the context's `source` for an `fsmount`, the cloned
     /// mount's for an `open_tree`.
     devname: Option<String>,
+}
+
+// Detached lookup/clone reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+// fs/namespace.c::vfs_open_tree/copy_tree/clone_mnt and fs/namei.c::link_path_walk.
+// NARF keeps its own owned mount adapters. A selected subtree must be the
+// cloned root, not just the inode number reported by the descriptor.
+impl MountObject {
+    fn node_at(&self, path: &str) -> Result<Arc<dyn FsInstance>, i64> {
+        let selected = self
+            .descendants
+            .iter()
+            .filter(|(prefix, _)| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+            .max_by_key(|(prefix, _)| prefix.len());
+        let (fs, rel) = selected
+            .map_or((&self.fs, path.trim_start_matches('/')), |(prefix, fs)| {
+                (fs, path[prefix.len()..].trim_start_matches('/'))
+            });
+        narf_filesystem::clone_filesystem_subtree(fs, rel).map_err(mount_error_errno)
+    }
+
+    fn clone_relative(&self, path: &str, recursive: bool, nofollow: bool) -> Result<Self, i64> {
+        self.clone_relative_with_root(path, recursive, nofollow, || {
+            // namei.c::pick_link/nd_jump_root uses the caller's fs->root for
+            // an absolute link. A detached dirfd is not a chroot. Snapshot
+            // descendant mounts even for a nonrecursive result: the walk
+            // must still cross those mounts before selecting its final node.
+            let path = apply_chroot("/");
+            let (fs, descendants) = current_clone_mount_subtree(&path, true).ok_or(ENOENT)?;
+            Ok(Self {
+                fs,
+                descendants,
+                devname: current_mount_devname_at(&path),
+            })
+        })
+    }
+
+    fn clone_relative_with_root(
+        &self,
+        path: &str,
+        recursive: bool,
+        nofollow: bool,
+        mut caller_root: impl FnMut() -> Result<Self, i64>,
+    ) -> Result<Self, i64> {
+        let mut base = self.clone();
+        let mut root_snapshot: Option<Self> = None;
+        let mut todo: VecDeque<String> = path.split('/').map(String::from).collect();
+        let mut parts: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+        let mut fs = base.fs.clone();
+        let mut symlinks = 0;
+        let mut directory_required = path.ends_with('/');
+        while let Some(component) = todo.pop_front() {
+            if component.is_empty() {
+                continue;
+            }
+            // Even `file/.` and `file/..` require a directory before dot
+            // normalization. An empty AT_EMPTY_PATH lookup still names a file.
+            if fs.root_file().is_some() {
+                return Err(ENOTDIR);
+            }
+            if component == "." {
+                continue;
+            }
+            if component == ".." {
+                parts.pop();
+            } else {
+                parts.push(component);
+            }
+            let selected_path = alloc::format!("/{}", parts.join("/"));
+            fs = base.node_at(&selected_path)?;
+            let Some(file) = fs.root_file() else {
+                continue;
+            };
+            let last = todo.iter().all(|part| part.is_empty());
+            if file.stat().mode.file_type != narf_filesystem::FileType::Symlink
+                || (last && nofollow && !directory_required)
+            {
+                continue;
+            }
+            if symlinks == 40 {
+                return Err(ELOOP);
+            }
+            symlinks += 1;
+            let mut target = [0u8; 4096];
+            let n = crate::handlers::poll_blocking(file.read(0, &mut target))
+                .ok_or(EIO)?
+                .map_err(mount_error_errno)?;
+            if n == target.len() {
+                return Err(ENAMETOOLONG);
+            }
+            let target = core::str::from_utf8(&target[..n]).map_err(|_| ENOENT)?;
+            if target.is_empty() {
+                return Err(ENOENT);
+            }
+            if target.starts_with('/') {
+                // namei retains nd->root after its first absolute jump,
+                // even if another CLONE_FS task changes fs->root later.
+                if root_snapshot.is_none() {
+                    root_snapshot = Some(caller_root()?);
+                }
+                base = root_snapshot.as_ref().unwrap().clone();
+                parts.clear();
+            } else {
+                parts.pop();
+            }
+            if last && target.ends_with('/') {
+                directory_required = true;
+            }
+            let mut target_parts: VecDeque<String> = target.split('/').map(String::from).collect();
+            target_parts.append(&mut todo);
+            todo = target_parts;
+            fs = base.node_at(&alloc::format!("/{}", parts.join("/")))?;
+        }
+        if directory_required && fs.root_file().is_some() {
+            return Err(ENOTDIR);
+        }
+        let selected_path = alloc::format!("/{}", parts.join("/"));
+        let descendants = if recursive && fs.root_file().is_none() {
+            base.descendants
+                .iter()
+                .filter_map(|(path, fs)| {
+                    let relative = if selected_path == "/" {
+                        path.as_str()
+                    } else {
+                        path.strip_prefix(selected_path.as_str())?
+                    };
+                    (!relative.is_empty() && relative.starts_with('/'))
+                        .then(|| (String::from(relative), fs.clone()))
+                })
+                .collect()
+        } else {
+            alloc::vec::Vec::new()
+        };
+        Ok(Self {
+            fs,
+            descendants,
+            devname: base.devname.clone(),
+        })
+    }
 }
 
 static CONTEXTS: IrqSafeSpinLock<Option<BTreeMap<u64, FsContext>>> = IrqSafeSpinLock::new(None);
@@ -481,7 +624,19 @@ struct MountObjectFile {
     /// The inode the fd names. Linux `fsmount` and `open_tree` hand back
     /// `dentry_open(path, O_PATH)` of the mount's root (`fs/namespace.c`),
     /// so the fd `fstat`s as that directory, not as an anonymous inode.
-    root: narf_filesystem::inode_id::InodeId,
+    root: MountRoot,
+}
+
+enum MountRoot {
+    Directory(Arc<dyn narf_filesystem::DirOps>),
+    File(Arc<dyn FileOps>),
+}
+
+impl MountRoot {
+    fn of(fs: &Arc<dyn FsInstance>) -> Self {
+        fs.root_file()
+            .map_or_else(|| Self::Directory(fs.root()), Self::File)
+    }
 }
 
 impl Drop for FsContextFile {
@@ -501,14 +656,6 @@ impl Drop for MountObjectFile {
         // Attached mounts have already transferred their references to the
         // namespace; abandoned detached trees must release theirs here.
         drop(mount);
-    }
-}
-
-/// `(st_dev, st_ino)` of a directory, as `stat(2)` of it reports.
-fn dir_identity(dir: &Arc<dyn narf_filesystem::DirOps>) -> narf_filesystem::inode_id::InodeId {
-    narf_filesystem::inode_id::InodeId {
-        dev: dir.inode_attrs().dev,
-        ino: dir.ino(),
     }
 }
 
@@ -550,11 +697,31 @@ stub_fileops!(FsContextFile, fs_context_id);
 
 impl FileOps for MountObjectFile {
     fn ino(&self) -> u64 {
-        self.root.ino
+        match &self.root {
+            MountRoot::Directory(dir) => dir.ino(),
+            MountRoot::File(file) => file.ino(),
+        }
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        self.root.attrs()
+        match &self.root {
+            MountRoot::Directory(dir) => dir.inode_attrs(),
+            MountRoot::File(file) => file.inode_attrs(),
+        }
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        match &self.root {
+            MountRoot::Directory(dir) => dir.dir_owners(),
+            MountRoot::File(file) => file.owners(),
+        }
+    }
+
+    fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
+        match &self.root {
+            MountRoot::Directory(dir) => Some(dir.clone()),
+            MountRoot::File(_) => None,
+        }
     }
 
     fn read<'a>(&'a self, _o: u64, _b: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -566,11 +733,17 @@ impl FileOps for MountObjectFile {
     }
 
     fn stat(&self) -> Stat {
-        Stat {
-            size: 0,
-            blocks: 0,
-            mode: Mode::DIR_RO,
-            mtime_cycles: 0,
+        match &self.root {
+            MountRoot::File(file) => file.stat(),
+            MountRoot::Directory(dir) => Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: narf_filesystem::FileType::Dir,
+                    perms: dir.dir_mode(),
+                },
+                mtime_cycles: 0,
+            },
         }
     }
 
@@ -1189,7 +1362,7 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let root = dir_identity(&fs.root());
+    let root = MountRoot::of(&fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| {
         m.insert(
@@ -1425,46 +1598,31 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // addresses `run` relative to that detached mount root.
     if !raw_path.starts_with('/') {
         let source_file = mount_of(task, a.arg0 as u32);
-        if let Some(mut base_mount) = source_file
+        if let Some(base_mount) = source_file
             .as_ref()
             .and_then(|(mid, _file)| with_mounts(|m| m.get(mid).cloned()))
         {
-            let mut dir = base_mount.fs.root();
-            let mut found = true;
-            for component in raw_path
-                .split('/')
-                .filter(|part| !part.is_empty() && *part != ".")
-            {
-                dir = match dir.lookup_dir(component) {
-                    Some(next) => next,
-                    None => {
-                        found = false;
-                        break;
-                    }
-                };
-            }
-            if !found && a.arg2 & OPEN_TREE_CLONE != 0 {
-                ctx.set_return(err(ENOENT));
-                return;
-            }
-            // The fd names the looked-up directory, as Linux's
-            // `dentry_open(&path, O_PATH)` does.
-            let root = dir_identity(&dir);
-            if a.arg2 & OPEN_TREE_CLONE != 0 && a.arg2 & AT_RECURSIVE == 0 {
-                base_mount.descendants.clear();
-            }
+            let selected = match base_mount.clone_relative(
+                &raw_path,
+                a.arg2 & OPEN_TREE_CLONE != 0 && a.arg2 & AT_RECURSIVE != 0,
+                a.arg2 & AT_SYMLINK_NOFOLLOW != 0,
+            ) {
+                Ok(selected) => selected,
+                Err(errno) => {
+                    ctx.set_return(err(errno));
+                    return;
+                }
+            };
+            let root = MountRoot::of(&selected.fs);
             let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            with_mounts(|m| m.insert(mid, base_mount));
+            with_mounts(|m| m.insert(mid, selected));
             match install_fd(
                 Arc::new(MountObjectFile { id: mid, root }),
                 a.arg2 & OPEN_TREE_CLOEXEC != 0,
             ) {
                 Some(n) => ctx.set_return(ok(n as u64)),
                 None => {
-                    // `fs/namespace.c` and `fs/fsopen.c` publish these descriptors with
-                    // `FD_PREPARE`, i.e. `get_unused_fd_flags`: a table at
-                    // RLIMIT_NOFILE is -EMFILE. -EBADF here would blame the caller's
-                    // fd arguments, which had already resolved successfully.
+                    with_mounts(|mounts| mounts.remove(&mid));
                     ctx.set_return(err(EMFILE));
                 }
             }
@@ -1557,7 +1715,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let root = dir_identity(&mount.fs.root());
+    let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
     match install_fd(
@@ -1895,3 +2053,7 @@ fn mount_attr_to_mnt_flags(current: u64, attr: &MountAttr) -> u64 {
 #[cfg(feature = "kernel-test")]
 #[path = "mount_api_tests.rs"]
 mod tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "mount_api_subtree_tests.rs"]
+mod subtree_tests;

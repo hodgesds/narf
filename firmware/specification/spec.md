@@ -82,7 +82,9 @@ prevent:
 
 The registry verifies firmware from the staged initramfs at `Stage::Fs`
 before PCI probes run at `Stage::Device`. Firmware on the mounted root
-becomes available at `Stage::Late`.
+becomes available at `Stage::Late`: through the eager `firmware-scan-rootfs`
+walk, and through `request()`, which looks one name up in the root's
+`/lib/firmware` when a driver asks for it (§5, item 3a).
 
 Registry payloads prefer a contiguous coherent allocation and fall back to
 `narf_memory::vmalloc::valloc`, which maps individual physical pages into a
@@ -161,7 +163,9 @@ replace that live installation under the existing wireless lifecycle rules.
    the trusted-driver-signers list owned by `drivers/`).
    Developer builds opt out via the `firmware-allow-unsigned`
    feature flag, which prints a one-line warning at every
-   blob hand-out. The signing surface mirrors the module-
+   blob hand-out (`firmware: WARNING: handing out unsigned blob
+   '<name>' (firmware-allow-unsigned)`, printed by every `open`
+   of an unsigned entry). The signing surface mirrors the module-
    loader signing surface from `drivers/specification/spec.md`.
 
 5. **Mirror existing kernel patterns.** Cap minting +
@@ -251,6 +255,27 @@ pub fn open(
     auth: &Cap<FirmwareRegistry, Read>,
 ) -> Result<Cap<FirmwareBlob, Read>, FirmwareError>;
 
+/// Linux `request_firmware()`: look `name` up in the mounted root's
+/// `/lib/firmware` (§5, item 3a), then `open` it. Reads the disk with
+/// `narf_scheduler::block_on`, so it must be called from a context that
+/// may sleep, with no `IrqSafeSpinLock` held. From inside an executor
+/// poll or an IRQ/trap handler it skips the disk and behaves as `open`.
+/// Errors are `open`'s; why a disk candidate was refused is logged.
+pub fn request(
+    name: &str,
+    auth: &Cap<FirmwareRegistry, Read>,
+) -> Result<Cap<FirmwareBlob, Read>, FirmwareError>;
+
+/// Which blobs a root-filesystem lookup may admit. A policy can only be
+/// stricter than the build: no value admits an unsigned blob in a build
+/// without `firmware-allow-unsigned`. `request` uses `Build`.
+pub enum Policy {
+    /// Unsigned blobs only under `firmware-allow-unsigned`.
+    Build,
+    /// Signed blobs only, whatever the build allows.
+    SignedOnly,
+}
+
 /// Copy verified firmware into caller-owned storage. Equivalent in
 /// purpose to Linux `request_firmware_into_buf()`.
 pub fn read_into(
@@ -327,7 +352,53 @@ The model mirrors Linux (`linux/drivers/base/firmware_loader/main.c`
    tree onto the NARF_ROOT ext4 partition. Rootfs entries shadow
    Initramfs entries of the same name (later wins). In ISO-only
    boots (QEMU CD-only, no root partition mounted) this initcall
-   returns `NotPresent` — that is documented as OK.
+   returns `NotPresent` — that is documented as OK. The walk opens
+   `lib/firmware` as directories and does not follow a `/lib` symlink,
+   so on a usr-merged distro (`/lib -> usr/lib`: CachyOS, Arch, Fedora)
+   it finds nothing; such roots are served by 3a.
+
+3a. **Lazy root-filesystem lookup** (`request()`, `BlobSource::Rootfs`).
+   Linux `_request_firmware` → `fw_get_filesystem_firmware`, one name at
+   a time, when a driver asks for it. Nothing walks the distro tree.
+   Pure logic lives in the host-tested `narf-firmware-lookup` crate.
+   - **Candidates, in order:** for each suffix pass `""` then `.zst`,
+     each directory `lib/firmware/updates` then `lib/firmware`
+     (relative to the `/` mount). A later pass runs only if the earlier
+     one found no file at all (Linux runs the `.zst` pass only on
+     `-ENOENT`). Within a pass a refused candidate moves on to the next
+     directory, and the pass's result is its last candidate's, as in
+     Linux's `fw_get_filesystem_firmware` loop. So `<name>` anywhere
+     beats `<name>.zst` anywhere.
+   - **Paths resolve through the VFS**, so `/lib -> usr/lib` and
+     linux-firmware's per-file aliases
+     (`amdgpu/psp_13_0_4_toc.bin.zst -> psp_13_0_11_toc.bin.zst`) are
+     followed. The final file must be a regular file.
+   - **`.zst`** is decompressed in the kernel with `ruzstd` 0.9
+     (`no_std`, `default-features = false`, safe Rust). As in Linux
+     (`fw_decompress_zstd`), the frame must declare
+     `Frame_Content_Size`; the output is reserved fallibly once at that
+     size. In addition, before any decoder state is allocated, content
+     size and window are checked against `MAX_FIRMWARE_BYTES`
+     (128 MiB), reserved bits and dictionaries are refused, and decoding
+     runs in 64 KiB steps. The frame must regenerate exactly the
+     declared size, its `Content_Checksum` (XXH64) must match, and only
+     skippable frames may follow. The compressed file is also bounded
+     by the same limit before it is read.
+   - **Admission:** a file ending in an `NRFW` trailer is verified
+     exactly as an initramfs blob (§6). A file without one is a raw
+     vendor file, an unsigned blob (§6).
+   - **Priority:** what loads lands in `Rootfs`. A name already held by
+     `HotInstall` or `Rootfs` is not looked up again. A refused,
+     corrupt or unreadable file does not shadow a lower tier: the
+     request falls back to the initramfs or in-tree copy, and the
+     reason is logged (`firmware: /lib/firmware has no usable '<name>':
+     ...`).
+   - **Not implemented:** `.xz` (Linux's third pass) — a `.xz` file
+     found after both earlier passes miss is reported as
+     `XzUnsupported` and nothing loads; `firmware_class.path=`; and the
+     `/lib/firmware/updates/<UTS_RELEASE>` and
+     `/lib/firmware/<UTS_RELEASE>` directories. The user-mode fallback
+     helper is not used either.
 
 4. **Hot install** (highest priority, `BlobSource::HotInstall`).
    A privileged daemon may call `sys_firmware_install` after boot
@@ -394,6 +465,19 @@ constant (mirrors trusted-driver-signers from
 `drivers/specification/spec.md` §11). Field updates to the
 signers list require a kernel rebuild; this is intentional — a
 stolen signing key is a kernel-level security event.
+
+**Unsigned blobs.** Two kinds of blob carry no verifiable signature: an
+`NRFW` blob whose signature and fingerprint are all zero (the sentinel
+`cargo narf firmware import-firmware` writes), and a raw vendor file from
+the root filesystem (no `NRFW` trailer at all, as distros install
+linux-firmware). Both are admitted only in a `firmware-allow-unsigned`
+build and only under `Policy::Build`; a production build and
+`Policy::SignedOnly` refuse them (`UnsignedRejected`), and a refused file
+is not registered. An admitted unsigned blob has `signer: None`, and
+every `open` of it prints the hand-out warning of §3 principle 4. A
+signed `NRFW` blob (from any source, `.zst`-compressed or not) is verified
+against the trusted signers as before; an unknown signer is
+`SignatureInvalid`.
 
 Blob metadata is a small CBOR / type-length-value blob carrying:
 
@@ -497,11 +581,11 @@ self.parse_and_stage_ucode(&ucode_cap.view()?.bytes)?;
   byte-identical to what the device expects. No
   arch-conditional fixup, no on-the-fly disassembly. If a vendor
   ships a fat blob with multiple sections, the driver picks.
-- **Compression / decompression** — blobs land uncompressed. The
-  installer is expected to pre-decompress before calling
-  `install()`. Reason: keeping the registry simple makes the
-  trust boundary smaller (no decompressor in the kernel
-  surface).
+- **Compression beyond root-filesystem `.zst`** — `install()`, the
+  initramfs scan and the eager rootfs scan take uncompressed blobs;
+  the installer and `cargo narf firmware import-firmware` decompress
+  first. Only `request()`'s lazy lookup decompresses, and only zstd
+  (§5, item 3a). `.xz` is not supported.
 
 ## 11. Migration plan from the current state
 
@@ -548,6 +632,11 @@ ACP6 driver gets its mic-array data plane.
   firmware as ELF objects with a `.firmware` section and
   metadata in a `.note.NRFW` segment. ELF tooling becomes
   available for free, but the in-kernel verifier grows.
-- **Compression**: revisit if the wifi blob sizes (~5 MB
-  uncompressed for QCNFA765 AMSS) push the initramfs past a
-  pain threshold. Today: out of scope.
+- **Compression**: root-filesystem `.zst` is decompressed by
+  `request()` (§5, item 3a). Open: `.xz` (needs a bounded `no_std`
+  LZMA2 decoder), and whether the initramfs should carry compressed
+  blobs if GPU/wifi sets push it past a pain threshold.
+- **Eager scan vs lazy lookup**: `firmware-scan-rootfs` still walks
+  `/lib/firmware` eagerly and does not follow `/lib -> usr/lib`.
+  Drivers that call `request()` do not need it; whether to retire it
+  once every driver requests lazily is open.

@@ -88,7 +88,7 @@ impl<'a> BlobTrailer<'a> {
 /// Decode the trailer from a blob's full bytes.
 ///
 /// Returns `BadFormat` on truncated input or magic mismatch. Does
-/// NOT verify the signature — call `verify` after decode.
+/// NOT verify the signature — call `verify_with` after decode.
 pub fn decode(blob: &[u8]) -> Result<BlobTrailer<'_>, FirmwareError> {
     let n = blob.len();
     let footer = blob.last_chunk::<8>().ok_or(FirmwareError::BadFormat)?;
@@ -137,8 +137,11 @@ pub fn decode(blob: &[u8]) -> Result<BlobTrailer<'_>, FirmwareError> {
 /// signers list.
 ///
 /// On unsigned blobs (signature + signer both all-zero) the
-/// outcome depends on the build profile: `firmware-allow-unsigned`
-/// → `Ok(())`; otherwise `UnsignedRejected`. On signed blobs the
+/// outcome is `allow_unsigned`: `Ok(())` when set, otherwise
+/// `UnsignedRejected`. Callers pass [`ALLOW_UNSIGNED`] (the build
+/// profile, `firmware-allow-unsigned`) or `false`, never `true` on
+/// their own; `crate::Policy::allow_unsigned` is the only other
+/// source of the flag and cannot exceed the build. On signed blobs the
 /// signer fingerprint is looked up in the in-kernel trusted-
 /// signers list; on a match the Ed25519 signature is verified
 /// against the payload digest using `narf_crypto::ed25519_verify`.
@@ -147,9 +150,12 @@ pub fn decode(blob: &[u8]) -> Result<BlobTrailer<'_>, FirmwareError> {
 /// The trusted-signers list is populated by
 /// `register_trusted_signer(fingerprint, pubkey)` — typically
 /// from a build-time-baked array in the trusted bootstrap.
-pub fn verify(trailer: &BlobTrailer<'_>) -> Result<(), FirmwareError> {
+pub(crate) fn verify_with(
+    trailer: &BlobTrailer<'_>,
+    allow_unsigned: bool,
+) -> Result<(), FirmwareError> {
     if trailer.is_unsigned() {
-        if cfg!(feature = "firmware-allow-unsigned") {
+        if allow_unsigned {
             return Ok(());
         }
         return Err(FirmwareError::UnsignedRejected);
@@ -168,6 +174,9 @@ pub fn verify(trailer: &BlobTrailer<'_>) -> Result<(), FirmwareError> {
         Err(_) => Err(FirmwareError::SignatureInvalid),
     }
 }
+
+/// Whether this build accepts unsigned blobs (`firmware-allow-unsigned`).
+pub(crate) const ALLOW_UNSIGNED: bool = cfg!(feature = "firmware-allow-unsigned");
 
 /// Hash function used to compute the firmware-blob digest. Wraps
 /// `narf-crypto`'s BLAKE3. This algorithm is part of the wire contract:
@@ -242,6 +251,14 @@ pub fn register_trusted_signer(fingerprint: [u8; 32], pubkey: [u8; 32]) {
 /// Number of registered trusted signers.
 pub fn trusted_signer_count() -> usize {
     TRUSTED_SIGNERS.lock().len()
+}
+
+/// Remove `fingerprint` from the trusted-signers list. Test support: a
+/// kernel test that trusts its own key withdraws it again.
+pub(crate) fn unregister_trusted_signer(fingerprint: &[u8; 32]) {
+    TRUSTED_SIGNERS
+        .lock()
+        .retain(|signer| signer.fingerprint != *fingerprint);
 }
 
 #[doc(hidden)]

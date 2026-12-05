@@ -15,6 +15,7 @@ struct Fake {
     regs: Vec<u32>,
     vram: Vec<u8>,
     writes: Vec<(u32, u32)>,
+    reads: Vec<u32>,
     uploaded: usize,
     bad_reset: bool,
     locked_window: bool,
@@ -27,6 +28,7 @@ struct Fake {
 }
 impl Io for Fake {
     fn read(&mut self, reg: u32) -> u32 {
+        self.reads.push(reg);
         self.regs[reg as usize]
     }
     fn write(&mut self, reg: u32, value: u32) {
@@ -51,9 +53,12 @@ impl Io for Fake {
         // the CNTL2 clear, DCN 2.0/2.1 on the CNTL enable (no CNTL2).
         let released = match self.table.cntl2 {
             Some(cntl2) => reg == cntl2 && value & 1 == 0,
-            None => reg == self.table.cntl && value & ENABLE != 0,
+            None => reg == self.table.cntl && value & ENABLE != 0 && value & SOFT_RESET == 0,
         };
-        if released && self.boot_ready {
+        if released
+            && self.boot_ready
+            && self.regs[self.table.hub_reset as usize] & HUB_RESET_BIT == 0
+        {
             if self.uploaded != self.vram.len() {
                 self.violation = true;
             }
@@ -100,6 +105,7 @@ fn fixture_with(
         regs: vec![0; 0x32a3],
         vram: vec![0xa5; staging.len()],
         writes: Vec::new(),
+        reads: Vec::new(),
         uploaded: 0,
         bad_reset: false,
         locked_window: false,
@@ -125,7 +131,7 @@ fn fixture_with(
             secure_tmr: None,
             regs: table,
             cached_inbox,
-            hub_reset: HUB_RESET,
+            hub_reset: table.hub_reset,
             dcn35: false,
         },
     )
@@ -156,29 +162,36 @@ fn fixture_dcn21(cached: bool) -> (Pool, Engine<Fake>) {
 }
 
 fn dmub_psp_boot_preserves_secure_windows() -> TestResult {
-    let (_, mut engine) = fixture();
-    engine.secure = true;
-    engine.io.regs[0x1ad] = WINDOW_ENABLE | 0x123fff;
-    engine.io.regs[0x1ae] = WINDOW_ENABLE | 0x100ffff;
-    engine.io.regs[Regs::DCN314.sec_cntl as usize] = 0x3400;
-    if narf_scheduler::block_on_spin(engine.boot(Default::default())).is_err() {
-        return TestResult::Fail("PSP-configured windows rejected");
-    }
-    // The PSP-owned secure windows: SEC_CNTL, CW0/1 BASE, CW0/1 TOP,
-    // CW0/1 OFFSET/HIGH — no host write may touch any of them.
-    let regs = Regs::DCN314;
-    if engine.io.writes.iter().any(|(reg, _)| {
-        *reg == regs.sec_cntl
-            || *reg == regs.cw_base
-            || *reg == regs.cw_base + 1
-            || *reg == regs.cw_top
-            || *reg == regs.cw_top + 1
-            || (regs.cw_offset..=regs.cw_offset + 3).contains(reg)
-    }) {
-        return TestResult::Fail("host overwrote PSP-owned secure windows");
-    }
-    if narf_scheduler::block_on_spin(engine.stop()).is_err() {
-        return TestResult::Fail("secure firmware stop");
+    // Linux's PSP path does not probe the protected instruction/stack
+    // registers. Both readable and opaque windows must use the same path.
+    for visible in [false, true] {
+        let (_, mut engine) = fixture();
+        engine.secure = true;
+        if visible {
+            engine.io.regs[0x1ad] = WINDOW_ENABLE | 0x123fff;
+            engine.io.regs[0x1ae] = WINDOW_ENABLE | 0x100ffff;
+        }
+        engine.io.regs[Regs::DCN314.sec_cntl as usize] = 0x3400;
+        if narf_scheduler::block_on_spin(engine.boot(Default::default())).is_err() {
+            return TestResult::Fail("PSP-configured or opaque windows rejected");
+        }
+        let regs = Regs::DCN314;
+        let protected = |reg: u32| {
+            reg == regs.sec_cntl
+                || reg == regs.cw_base
+                || reg == regs.cw_base + 1
+                || reg == regs.cw_top
+                || reg == regs.cw_top + 1
+                || (regs.cw_offset..=regs.cw_offset + 3).contains(&reg)
+        };
+        if engine.io.writes.iter().any(|(reg, _)| protected(*reg))
+            || engine.io.reads.iter().any(|reg| protected(*reg))
+        {
+            return TestResult::Fail("host accessed PSP-owned secure windows during boot");
+        }
+        if narf_scheduler::block_on_spin(engine.stop()).is_err() {
+            return TestResult::Fail("secure firmware stop");
+        }
     }
     TestResult::Pass
 }
@@ -209,7 +222,7 @@ fn raphael_psp_reset_release_requires_both_windows_in_the_new_tmr() -> TestResul
             if result.is_err() || engine.state != State::Running {
                 return TestResult::Fail("Linux replacement windows rejected");
             }
-        } else if result != Err(Error::ConfigurationFailed)
+        } else if result != Err(Error::Invalid)
             || !reset_confirmed(engine.regs, &mut engine.io)
             || engine.io.uploaded != 0
         {
@@ -359,8 +372,9 @@ kernel_test_in!(
 fn dmub_locked_window_rejected_before_start() -> TestResult {
     let (_, mut engine) = fixture();
     engine.io.locked_window = true;
-    if narf_scheduler::block_on_spin(engine.boot(BootOptions::default()))
-        != Err(Error::ConfigurationFailed)
+    if !matches!(narf_scheduler::block_on_spin(engine.boot(BootOptions::default())),
+        Err(Error::ConfigurationFailed { register, mask: 0xffff_ff00, expected: 0x8000_0000, observed: 0 })
+            if register == engine.regs.cw_offset)
         || engine.state != State::Failed
         || !reset_confirmed(engine.regs, &mut engine.io)
     {
@@ -545,4 +559,41 @@ fn dmub_dcn21_uncached_boot_programs_region4_mailbox() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu-dmub",
     dmub_dcn21_uncached_boot_programs_region4_mailbox
+);
+
+fn inherited_windows_require_verified_reset_and_preserve_psp() -> TestResult {
+    let (_pool, mut engine) = fixture();
+    let r = Regs::DCN314;
+    engine.io.table = r;
+    engine.io.regs[r.cntl as usize] = ENABLE;
+    engine.io.regs[r.cw_top as usize] = 0x8000ffff;
+    engine.io.regs[(r.cw_top + 1) as usize] = 0x8000ffff;
+    engine.io.writes.clear();
+    if clear_retired_phoenix_windows(&mut engine.io) != Err(Error::StopTimeout)
+        || !engine.io.writes.is_empty()
+    {
+        return TestResult::Fail("inherited windows cleared before verified reset");
+    }
+    if !force_reset(r, &mut engine.io) {
+        return TestResult::Fail("fake reset failed");
+    }
+    for reg in (0x19e..=0x1a4).chain(0x1af..=0x1b4) {
+        engine.io.regs[reg as usize] = 0x8000ffff;
+    }
+    if clear_retired_phoenix_windows(&mut engine.io).is_err()
+        || engine.io.regs[r.cw_top as usize] != 0x8000ffff
+        || engine.io.regs[(r.cw_top + 1) as usize] != 0x8000ffff
+    {
+        return TestResult::Fail("retired window clear touched secure PSP windows");
+    }
+    for reg in (0x19e..=0x1a4).chain(0x1af..=0x1b4) {
+        if engine.io.regs[reg as usize] != 0 {
+            return TestResult::Fail("stale DMUB window retained");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dmub-boot",
+    inherited_windows_require_verified_reset_and_preserve_psp
 );

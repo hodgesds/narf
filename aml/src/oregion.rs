@@ -6,6 +6,12 @@
 //!
 //! Provides storage and read-only access for `OpRegion` and `Field`
 //! declarations parsed from DSDT/SSDT AML tables.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/exfield.c::acpi_ex_read_data_from_field and
+//! exfldio.c::{acpi_ex_extract_from_field,acpi_ex_field_datum_io} for typed
+//! wide fields and bit extraction. Independently implemented Rust; field-size
+//! limits and supported region forms remain NARF policy.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -146,6 +152,24 @@ pub enum FieldAccessError {
 
 // ── Static storage ────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+struct RegionArgs {
+    path: String,
+    scope: String,
+    offset: core::ops::Range<usize>,
+    length: core::ops::Range<usize>,
+}
+static DEFERRED_REGIONS: IrqSafeSpinLock<Vec<RegionArgs>> = IrqSafeSpinLock::new(Vec::new());
+// Bound nested operand/Field cycles as well as concurrent unresolved accesses.
+static REGION_RESOLUTIONS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+struct Resolution;
+impl Drop for Resolution {
+    fn drop(&mut self) {
+        REGION_RESOLUTIONS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 static REGIONS: IrqSafeSpinLock<Vec<OpRegionInfo>> = IrqSafeSpinLock::new(Vec::new());
 
 static FIELDS: IrqSafeSpinLock<Vec<FieldInfo>> = IrqSafeSpinLock::new(Vec::new());
@@ -166,7 +190,42 @@ pub fn register_field(info: FieldInfo) {
 
 /// Look up an `OpRegion` by absolute path.
 pub fn region_for(path: &str) -> Option<OpRegionInfo> {
-    REGIONS.lock().iter().find(|r| r.path == path).cloned()
+    let mut region = REGIONS.lock().iter().find(|r| r.path == path).cloned()?;
+    if region.length != 0 {
+        return Some(region);
+    }
+    let args = DEFERRED_REGIONS
+        .lock()
+        .iter()
+        .find(|r| r.path == path)
+        .cloned()?;
+    let active = REGION_RESOLUTIONS.fetch_add(1, Ordering::Acquire);
+    let _resolution = Resolution;
+    if active >= crate::MAX_METHOD_CALL_DEPTH as usize {
+        return None;
+    }
+    let evaluate = |range: &core::ops::Range<usize>| match crate::eval::load_argument(
+        &crate::load::bytes(range).ok()?,
+        &args.scope,
+    )
+    .ok()?
+    {
+        crate::Value::Integer(value) => Some(value),
+        _ => None,
+    };
+    let offset = evaluate(&args.offset)?;
+    let length = evaluate(&args.length)?;
+    if length == 0 || offset.checked_add(length).is_none() {
+        return None;
+    }
+    region.offset = offset;
+    region.length = length;
+    // Publish only a complete evaluated pair; no region lock is held while
+    // an address operand reads another field or resolves its parent region.
+    if let Some(saved) = REGIONS.lock().iter_mut().find(|r| r.path == path) {
+        *saved = region.clone();
+    }
+    Some(region)
 }
 
 /// Look up a `Field` by absolute path.
@@ -811,68 +870,176 @@ fn resolve_pci_config_addr(region: &OpRegionInfo) -> Option<u64> {
         .checked_add(region.offset)
 }
 
+// Index/data transactions run in task context. The data register is plain
+// SystemIO/SystemMemory, so this gate cannot enclose an async bus transfer.
+static INDEX_ACCESS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+fn index_read_write(fi: &FieldInfo, write: Option<u64>) -> Result<u64, FieldAccessError> {
+    let idx = fi
+        .index_field
+        .as_ref()
+        .ok_or(FieldAccessError::Unsupported)?;
+    let data = field_for(&idx.data_reg_path).ok_or(FieldAccessError::NoField)?;
+    let index = field_for(&idx.index_reg_path).ok_or(FieldAccessError::NoField)?;
+    for register in [&data, &index] {
+        if register.index_field.is_some() || register.bank_field.is_some() {
+            return Err(FieldAccessError::Unsupported);
+        }
+        let region = region_for(&register.region_path).ok_or(FieldAccessError::NoRegion)?;
+        if !matches!(
+            region.space,
+            RegionSpace::SystemIO | RegionSpace::SystemMemory
+        ) {
+            return Err(FieldAccessError::Unsupported);
+        }
+    }
+    let bits = data.bit_length;
+    if !matches!(bits, 8 | 16 | 32 | 64) || fi.bit_length == 0 || fi.bit_length > 64 {
+        return Err(FieldAccessError::Unsupported);
+    }
+    let _gate = INDEX_ACCESS.lock();
+    let first = fi.bit_offset / bits * (bits / 8);
+    let shift = fi.bit_offset % bits;
+    let count = (shift + fi.bit_length).div_ceil(bits);
+    let mask = (1u128 << fi.bit_length) - 1;
+    let mut value = 0u128;
+    for unit in 0..count {
+        write_field(&idx.index_reg_path, first + unit * (bits / 8))?;
+        let previous = read_field(&idx.data_reg_path)?;
+        value |= u128::from(previous) << (unit * bits);
+        if let Some(write) = write {
+            let unit_mask = ((mask << shift) >> (unit * bits)) as u64;
+            let unit_value = ((u128::from(write) << shift) >> (unit * bits)) as u64;
+            let old = match fi.update_rule {
+                0 => previous,
+                1 => u64::MAX,
+                2 => 0,
+                _ => return Err(FieldAccessError::Unsupported),
+            };
+            write_field(
+                &idx.data_reg_path,
+                (old & !unit_mask) | (unit_value & unit_mask),
+            )?;
+        }
+    }
+    Ok(((value >> shift) & mask) as u64)
+}
+
 // ── read_field ────────────────────────────────────────────────────────────────
 
-/// Read a field by absolute path.
-///
-/// Looks up the field and its parent region, then issues the appropriate
-/// hardware read and shifts/masks down to the field's bit-extent.
-pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
-    let fi = field_for(path).ok_or(FieldAccessError::NoField)?;
-    if fi.bit_length > 64 {
+/// Maximum returned Field buffer. A field must also fit its declared region;
+/// this cap bounds allocations and transaction counts driven by firmware.
+pub const MAX_FIELD_VALUE_BYTES: usize = 64 * 1024;
+
+/// Read an AML Field as its actual AML data type (ACPICA exfield.c): a field
+/// that fits the evaluator's 64-bit Integer is Integer, a larger one is Buffer.
+/// The byte buffer is little-endian, packed from bit zero, with unused high
+/// bits cleared. The existing scalar API continues to reject wide fields.
+pub fn read_field_value(path: &str) -> Result<crate::Value, FieldAccessError> {
+    let field = field_for(path).ok_or(FieldAccessError::NoField)?;
+    if field.bit_length <= 64 {
+        return read_field(path).map(crate::Value::Integer);
+    }
+    if field.index_field.is_some() {
+        return Err(FieldAccessError::Unsupported);
+    }
+    if let Some(bank) = &field.bank_field {
+        write_field(&bank.bank_reg_path, bank.bank_value)?;
+    }
+    let region = region_for(&field.region_path).ok_or(FieldAccessError::NoRegion)?;
+    // Do not turn the compatibility stubs for unimplemented address spaces
+    // into apparent string/data reads.
+    if !matches!(
+        region.space,
+        RegionSpace::SystemMemory
+            | RegionSpace::SystemIO
+            | RegionSpace::PciConfig
+            | RegionSpace::EmbeddedCtl
+    ) {
+        return Err(FieldAccessError::Unsupported);
+    }
+    read_region_field(&field, &region).map(crate::Value::Buffer)
+}
+
+fn read_region_field(
+    field: &FieldInfo,
+    region: &OpRegionInfo,
+) -> Result<Vec<u8>, FieldAccessError> {
+    let width = access_unit_bytes(field.access_kind);
+    let access_bits = (width * 8) as u64;
+    let first = field.bit_offset / access_bits * access_bits;
+    let end = field
+        .bit_offset
+        .checked_add(field.bit_length)
+        .ok_or(FieldAccessError::Unsupported)?;
+    if field.bit_length != 0 {
+        let last = (end - 1) / access_bits * width as u64;
+        check_unit_bounds(region, first / 8, width)?;
+        check_unit_bounds(region, last, width)?;
+    }
+    extract_field_bits(field.bit_offset, field.bit_length, width, |offset| {
+        read_unit(region, offset, width)
+    })
+}
+
+/// Copy each access unit's overlapping bits directly to the result. Packing
+/// into a u64 accumulator loses the ninth byte of an unaligned 64-bit field
+/// (and shifts by 64); this works for both scalar and arbitrary-width fields.
+fn extract_field_bits(
+    offset: u64,
+    length: u64,
+    width: usize,
+    mut read: impl FnMut(u64) -> Result<u64, FieldAccessError>,
+) -> Result<Vec<u8>, FieldAccessError> {
+    if !matches!(width, 1 | 2 | 4 | 8) {
+        return Err(FieldAccessError::Unsupported);
+    }
+    let bytes = length.checked_add(7).ok_or(FieldAccessError::TooWide)? / 8;
+    if bytes > MAX_FIELD_VALUE_BYTES as u64 {
         return Err(FieldAccessError::TooWide);
     }
-    // Audit #7 IndexField: write the field's byte offset to the
-    // index register, then read the data register. Field
-    // bit_offset is in bits; convert to bytes for the index
-    // register write.
-    if let Some(ref idx) = fi.index_field {
-        let byte_off = fi.bit_offset / 8;
-        write_field(&idx.index_reg_path, byte_off).ok();
-        // Read full unit then mask to the field's bit width.
-        let raw = read_field(&idx.data_reg_path).unwrap_or(0);
-        let mask = if fi.bit_length >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << fi.bit_length) - 1
-        };
-        return Ok(raw & mask);
+    let end = offset
+        .checked_add(length)
+        .ok_or(FieldAccessError::Unsupported)?;
+    let bits = (width * 8) as u64;
+    let first = offset / bits * bits;
+    let mut out = alloc::vec![0; bytes as usize];
+    let mut unit = first;
+    while unit < end {
+        let raw = read(unit / 8)?;
+        let lo = offset.max(unit);
+        let hi = end.min(
+            unit.checked_add(bits)
+                .ok_or(FieldAccessError::Unsupported)?,
+        );
+        for bit in lo..hi {
+            let dest = bit - offset;
+            out[(dest / 8) as usize] |= (((raw >> (bit - unit)) & 1) as u8) << (dest % 8);
+        }
+        unit = unit
+            .checked_add(bits)
+            .ok_or(FieldAccessError::Unsupported)?;
     }
-    // BankField: select the right bank window before access.
-    // ACPICA `exfldio.c:AcpiExSetupRegion` writes the bank value
-    // to the bank-selector field whenever the field info carries
-    // a non-NULL BankRegisterObj. We mirror that here. Errors are
-    // ignored so a flaky bank-write doesn't break the read.
-    if let Some(ref bf) = fi.bank_field {
-        let _ = write_field(&bf.bank_reg_path, bf.bank_value);
-    }
-    let region = region_for(&fi.region_path).ok_or(FieldAccessError::NoRegion)?;
-    let access_bytes = access_unit_bytes(fi.access_kind);
-    let access_bits = (access_bytes * 8) as u64;
+    Ok(out)
+}
 
-    // Audit #6: multi-unit reads. Walk every access unit the
-    // field spans, gluing the slices together. Per ACPI §19.6.31
-    // the interpreter must issue access-aligned hardware
-    // transactions, even when a single field crosses unit
-    // boundaries — common for 32-bit fields at non-DWord-aligned
-    // offsets in EC layouts. Pre-fix this returned TooWide and
-    // every Field write to such a layout silently failed.
-    let first_unit_bit = (fi.bit_offset / access_bits) * access_bits;
-    let bit_in_unit = fi.bit_offset - first_unit_bit;
-    let units = (bit_in_unit + fi.bit_length).div_ceil(access_bits);
-    let mut acc: u64 = 0;
-    for u in 0..units {
-        let unit_byte_offset = (first_unit_bit / 8) + u * access_bytes as u64;
-        let raw = read_unit(&region, unit_byte_offset, access_bytes)?;
-        acc |= raw << (u * access_bits);
+/// Read a field that fits a u64. Larger Fields require read_field_value.
+pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
+    let field = field_for(path).ok_or(FieldAccessError::NoField)?;
+    if field.bit_length > 64 {
+        return Err(FieldAccessError::TooWide);
     }
-    let shifted = acc >> bit_in_unit;
-    let mask = if fi.bit_length >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << fi.bit_length) - 1
-    };
-    Ok(shifted & mask)
+    if field.index_field.is_some() {
+        return index_read_write(&field, None);
+    }
+    if let Some(bank) = &field.bank_field {
+        write_field(&bank.bank_reg_path, bank.bank_value)?;
+    }
+    let region = region_for(&field.region_path).ok_or(FieldAccessError::NoRegion)?;
+    let bytes = read_region_field(&field, &region)?;
+    Ok(bytes
+        .iter()
+        .enumerate()
+        .fold(0, |value, (i, byte)| value | (u64::from(*byte) << (i * 8))))
 }
 
 /// Write a field by absolute path. Read-modify-write per
@@ -889,12 +1056,10 @@ pub fn write_field(path: &str, value: u64) -> Result<(), FieldAccessError> {
         return Err(FieldAccessError::TooWide);
     }
     // Audit #7 IndexField: index←offset, data←value.
-    if let Some(ref idx) = fi.index_field {
-        let byte_off = fi.bit_offset / 8;
-        write_field(&idx.index_reg_path, byte_off)?;
-        return write_field(&idx.data_reg_path, value);
+    if fi.index_field.is_some() {
+        index_read_write(&fi, Some(value))?;
+        return Ok(());
     }
-    // BankField pre-write — see read_field for rationale.
     if let Some(ref bf) = fi.bank_field {
         let _ = write_field(&bf.bank_reg_path, bf.bank_value);
     }
@@ -1057,7 +1222,7 @@ fn read_unit(
             let mut acc = 0u64;
             for i in 0..width.min(8) {
                 let off = (byte_offset_in_region + i as u64) as u8;
-                let b = ec_read_byte(off).unwrap_or(0);
+                let b = ec_read_byte(off)?;
                 acc |= (b as u64) << (i * 8);
             }
             Ok(acc)
@@ -1257,67 +1422,56 @@ fn cmos_write(_offset: u64, _width: usize, _val: u64) {}
 pub fn __reset_for_test() {
     REGIONS.lock().clear();
     FIELDS.lock().clear();
+    DEFERRED_REGIONS.lock().clear();
 }
 
 // ── AML parse helpers (pub(crate)) ────────────────────────────────────────────
 
-/// Parse RegionSpace + RegionOffset(TermArg) + RegionLen(TermArg) after the
-/// NameString has already been consumed. Registers the region. Returns
-/// `Ok(true)` if both TermArgs were flat literals (parser is positioned right
-/// after the declaration); `Ok(false)` if a TermArg was complex (the region
-/// is registered as a stub with offset=0/length=0, parser is positioned after
-/// the space byte only — caller should bail from the TermList loop).
-///
-/// Called from `lib.rs`'s `EXT_OP_REGION_OP` arm after the NameString is
-/// consumed and the path is known.
+/// Consume both bounded address operands without running them. Literal pairs
+/// are immediately usable; named/computed pairs resolve only on explicit Field
+/// access, after the namespace exists. An unresolved region never authorizes
+/// address zero or a fabricated size.
 pub(crate) fn parse_op_region_after_name(
     p: &mut Parser<'_>,
     path: String,
-) -> Result<bool, AmlError> {
-    let space_b = p.read_u8()?;
-    let space = RegionSpace::from_u8(space_b);
-
-    // Try to decode RegionOffset as a flat literal.
-    let start_off = p.pos;
-    let offset_val = try_read_simple_value(p, p.pos + 1);
-    let offset = match &offset_val {
-        Ok(NameValue::Integer(v)) => *v,
-        _ => {
-            // Complex TermArg — register stub and signal caller to bail.
-            register_region(OpRegionInfo {
-                path,
-                space,
-                offset: 0,
-                length: 0,
-            });
-            return Ok(false);
+    scope: &str,
+    end: usize,
+    base: usize,
+) -> Result<(), AmlError> {
+    let space = RegionSpace::from_u8(p.read_u8()?);
+    let offset = p.pos;
+    crate::load::skip_arg(p, end, scope, 0)?;
+    let middle = p.pos;
+    crate::load::skip_arg(p, end, scope, 0)?;
+    let stop = p.pos;
+    let literal = |start, finish| {
+        let mut operand = Parser::new(&p.buf[start..finish]);
+        match try_read_simple_value(&mut operand, 1).ok()? {
+            NameValue::Integer(v) if operand.pos == finish - start => Some(v),
+            _ => None,
         }
     };
-
-    // Try to decode RegionLen as a flat literal.
-    let length_val = try_read_simple_value(p, p.pos + 1);
-    let length = match &length_val {
-        Ok(NameValue::Integer(v)) => *v,
-        _ => {
-            // Complex TermArg for length — register with known offset.
-            let _ = start_off; // suppress warning
-            register_region(OpRegionInfo {
-                path,
-                space,
-                offset,
-                length: 0,
+    let pair = literal(offset, middle).zip(literal(middle, stop));
+    let (address, length) = match pair {
+        Some((address, length)) if address.checked_add(length).is_some() => (address, length),
+        Some(_) => return Err(AmlError::OperandValue),
+        None => {
+            DEFERRED_REGIONS.lock().push(RegionArgs {
+                path: path.clone(),
+                scope: scope.into(),
+                offset: base + offset..base + middle,
+                length: base + middle..base + stop,
             });
-            return Ok(false);
+            (0, 0)
         }
     };
-
     register_region(OpRegionInfo {
         path,
         space,
-        offset,
+        offset: address,
         length,
     });
-    Ok(true)
+    Ok(())
 }
 
 /// Parse the body of a `Field` declaration starting immediately after the
@@ -1546,3 +1700,7 @@ fn parse_field_list_full(
     }
     Ok(())
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "oregion_value_tests.rs"]
+mod value_tests;

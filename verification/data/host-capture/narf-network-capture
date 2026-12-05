@@ -103,6 +103,13 @@ snapshot() {
             query ethtool --disable-netlink -k "$iface"
             seen[$iface]=1
         fi
+        if [ -e "$device/phy80211" ] || [ -d "$device/wireless" ] \
+            || [[ "$(cat "$device/uevent" 2>/dev/null)" == *'DEVTYPE=wlan'* ]]; then
+            # Cached station/survey observations only: never start a scan or
+            # reconfigure the link. The normal sample cadence bounds queries.
+            query iw dev "$iface" station dump
+            query iw dev "$iface" survey dump
+        fi
         query ethtool --disable-netlink -S "$iface"
         # Includes hardware ring heads/tails and accumulated counters. Never
         # request self-tests, renegotiation, EEPROM writes or link changes.

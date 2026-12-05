@@ -702,3 +702,106 @@ fn psp_psp12_tmr_and_asd_load() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/psp-ring", psp_psp12_tmr_and_asd_load);
+
+/// Phoenix's RLC status register differs from discrete GC11.0.0 even
+/// though both use the same BOOTLOAD_COMPLETE bit.
+fn psp_phoenix_uses_gc1101_autoload_status() -> TestResult {
+    let mut gpu = raphael_gpu();
+    gpu.ip_blocks[0].revision = 4;
+    gpu.ip_blocks[2].revision = 4;
+    let gc = &mut gpu.ip_blocks[4];
+    (gc.major, gc.minor, gc.revision) = (11, 0, 1);
+    let layout = Layout::resolve(&gpu, Kind::Phoenix).unwrap();
+    assert_eq!(layout.mp0, 0x2000 * 4);
+    assert_eq!(
+        layout.gfx_status_regs,
+        Some(((0x6000 + 0xf40) * 4, (0x7000 + 0x4e7e) * 4))
+    );
+    gpu.ip_blocks[4].revision = 0;
+    assert!(Layout::resolve(&gpu, Kind::Phoenix).is_err());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-firmware",
+    psp_phoenix_uses_gc1101_autoload_status
+);
+
+/// Exercise the production constructor, rather than supplying the resident
+/// PMFW flag directly to a session model.
+fn psp_phoenix_constructor_keeps_bios_pmfw_resident() -> TestResult {
+    let mut regs = vec![0; 0x80000 / 4];
+    let mut gpu = raphael_gpu();
+    gpu.regs.virt = regs.as_mut_ptr() as u64;
+    gpu.chip = crate::amdgpu::__test_chip_info_for_pci_id(
+        crate::amdgpu::AMD_VENDOR,
+        crate::amdgpu::PHOENIX_HAWKPOINT1,
+    )
+    .unwrap();
+    gpu.ip_blocks[0].revision = 4;
+    gpu.ip_blocks[2].revision = 4;
+    let gc = &mut gpu.ip_blocks[4];
+    (gc.major, gc.minor, gc.revision) = (11, 0, 1);
+    regs[0x4000 + 0x475] = 0x800;
+    regs[0x4000 + 0x476] = 0xaff;
+    regs[0x4000 + 0x477] = 0x100;
+    let before = regs.clone();
+    // SAFETY: bookkeeping-only pool, never published to a device. The
+    // constructor reads only the separate array-backed register mapping.
+    let pool = unsafe { Pool::from_owned_range(gpu.fb_bar, 0x8_0000_0000) }.unwrap();
+    // SAFETY: exclusive array-backed register fixture; no hardware is present.
+    let mut psp = unsafe { Psp::new(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+    assert!(psp.is_phoenix());
+    assert!(psp.session.smc_resident);
+    assert!(psp.session.smc_ready());
+    assert_eq!(
+        run(psp.load_gfx_phoenix(&crate::amdgpu_phoenix_firmware::tests::fixture())),
+        Err(Error::Busy)
+    );
+    assert_eq!(regs, before);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-firmware",
+    psp_phoenix_constructor_keeps_bios_pmfw_resident
+);
+
+fn psp_control_status_waits_for_full_linux_mask() -> TestResult {
+    let (_pool, mut engine) = fixture();
+    engine.io.regs[CTRL as usize] = RESPONSE | 1;
+    if run(engine.response(false, "fixture-ready")) != Err(Error::Timeout) {
+        return TestResult::Fail("nonzero control status accepted or prematurely rejected");
+    }
+    engine.io.regs[CTRL as usize] = RESPONSE | 0x12340000;
+    if run(engine.response(false, "fixture-ready")).is_err() {
+        return TestResult::Fail("response mask includes non-status command bits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_control_status_waits_for_full_linux_mask
+);
+
+fn psp_cancelled_readiness_cannot_replay_start() -> TestResult {
+    let (_pool, mut engine) = fixture();
+    engine.io.regs[CTRL as usize] = 0;
+    {
+        let mut future = core::pin::pin!(engine.start());
+        let mut cx = Context::from_waker(Waker::noop());
+        if future.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("ready wait did not yield");
+        }
+    }
+    let writes = engine.io.writes.len();
+    if engine.state != State::Starting
+        || run(engine.start()) != Err(Error::Busy)
+        || engine.io.writes.len() != writes
+    {
+        return TestResult::Fail("cancelled readiness restarted PSP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_cancelled_readiness_cannot_replay_start
+);

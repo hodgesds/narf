@@ -223,6 +223,8 @@ pub enum Hub {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Prepared,
+    /// MMHUB VMID0 is live before PSP; GFXHUB is still untouched.
+    MmReady,
     Programming,
     Invalidating(Hub),
     Ready,
@@ -280,17 +282,21 @@ fn nbio_bank(gpu: &AmdGpu) -> Result<u64, Error> {
 impl Layout {
     fn resolve(gpu: &AmdGpu) -> Result<Self, Error> {
         let die = Gfx11Die::of(gpu).ok_or(Error::Unsupported)?;
+        // HDP's remap hole is accessed independently of every discovery bank.
+        if gpu.regs.len < 0x7f004 {
+            return Err(Error::Invalid);
+        }
         let reg = |id, versions: &[(u8, u8, u8)], index, last| {
             bank(gpu, id, versions, index, last).map_err(|_| Error::Unsupported)
         };
         // Highest dword the owner touches through each base: the GFX
-        // hub's PT_END (0x1733 on 11.0.0/11.0.1/11.0.2, 0x1743 on 11.0.3,
-        // 0x1737 on 11.5.0), the MM hub's L1 TLB control (0x08f3 on
+        // hub's VMID15 PT_END_HI (CTX0 PT_END + 15*2 + 1),
+        // the MM hub's L1 TLB control (0x08f3 on
         // 3.0.0/3.0.1, 0x0873 on 3.0.2).
         let gfx_last = match die {
-            Gfx11Die::Navi32 => 0x1743,
-            Gfx11Die::Strix => 0x1737,
-            _ => 0x1733,
+            Gfx11Die::Navi32 => 0x1762,
+            Gfx11Die::Strix => 0x1756,
+            _ => 0x1752,
         };
         let (gfx, gfx_vmhub) = match die {
             Gfx11Die::Navi32 => (GFX_11_0_3, GFXHUB_V3_0_3),
@@ -327,7 +333,16 @@ impl Layout {
             hubs: [gfx, mm],
             vmhub: [gfx_vmhub, mm_vmhub],
             nbio: nbio_bank(gpu)?,
-            osssys: reg(ip::HW_ID_OSSSYS, &[(6, 0, 0)], 0, 0x1f)?,
+            osssys: reg(
+                ip::HW_ID_OSSSYS,
+                if die == Gfx11Die::Phoenix {
+                    crate::amdgpu_ih_phoenix::PHOENIX_OSSSYS_VERSIONS
+                } else {
+                    &[(6, 0, 0)]
+                },
+                0,
+                0x1f,
+            )?,
         })
     }
 }
@@ -397,15 +412,19 @@ struct Geometry {
     aperture: Aperture,
 }
 impl Geometry {
-    fn new(fields: [u32; 3], bytes: u64, allocation: u64) -> Result<Self, Error> {
+    fn new(fields: [u32; 2], bytes: u64, allocation: u64) -> Result<Self, Error> {
         if fields.contains(&u32::MAX) {
             return Err(Error::DeviceGone);
         }
         // linux-lit: 0xffffff=FB_LOCATION_BASE__FB_BASE_MASK
         // (gc_11_0_0_sh_mask.h / mmhub_3_0_0_sh_mask.h agree).
-        let [base, top, offset] = fields.map(|v| u64::from(v & 0xff_ffff) << 24);
-        let end = top.checked_add(1 << 24).ok_or(Error::Invalid)?;
-        if end.checked_sub(base) != Some(bytes)
+        let [base, offset] = fields.map(|v| u64::from(v & 0xff_ffff) << 24);
+        // gmc_v11_0_mc_init + amdgpu_gmc_vram_location use NBIO MEMSIZE,
+        // never the inherited FB_LOCATION_TOP, which can be stale.
+        let end = base.checked_add(bytes).ok_or(Error::Invalid)?;
+        if bytes == 0
+            || bytes % 4096 != 0
+            || end > LIMIT
             || allocation < base
             || allocation.checked_add(BYTES).is_none_or(|v| v > end)
             || allocation % 4096 != 0
@@ -441,6 +460,16 @@ fn checked(value: u32) -> Result<u32, Error> {
     } else {
         Ok(value)
     }
+}
+fn verify<I: Io>(io: &mut I, address: u64, mask: u32, expected: u32) -> Result<(), Error> {
+    let observed = checked(io.read(address))?;
+    if observed & mask != expected & mask {
+        use core::fmt::Write as _;
+        let _ = writeln!(narf_console::Writer,
+            "amdgpu: GMC readback addr={address:#x} mask={mask:#x} expected={expected:#x} observed={observed:#x}");
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 fn flush<I: Io>(io: &mut I, nbio: u64) -> Result<(), Error> {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -600,10 +629,17 @@ impl<I: Io> Engine<I> {
     async fn wait(&mut self, address: u64, mask: u32) -> Result<(), Error> {
         let deadline = narf_time::Deadline::after_ms(100); // linux: n/a (adev->usec_timeout 100 ms)
         loop {
-            if self.access(|io| checked(io.read(address)))? & mask == mask {
+            let value = self.access(|io| checked(io.read(address)))?;
+            if value & mask == mask {
                 return Ok(());
             }
             if deadline.expired() {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: GMC wait {:?} addr={address:#x} mask={mask:#x} value={value:#x}",
+                    self.state
+                );
                 return Err(Error::Timeout);
             }
             // linux: n/a (NARF 1 ms poll interval)
@@ -655,6 +691,61 @@ impl<I: Io> Engine<I> {
         self.flush_tlb_on(vmid, Hub::Mm, false).await?;
         Ok(())
     }
+    /// Enable only the graphics client's fault sources after IH is owned.
+    /// GC11 and MMHUB3.0.1 CONTEXT1_CNTL share these seven interrupt bits.
+    /// Preserve all default-page, no-retry and page-table geometry fields.
+    fn enable_phoenix_faults(&mut self) -> Result<(), Error> {
+        if self.layout.die != Gfx11Die::Phoenix || self.state != State::ClientsReady {
+            return Err(Error::Invalid);
+        }
+        let layout = self.layout;
+        self.access(|io| {
+            for (base, regs) in layout.bases.into_iter().zip(layout.vmhub) {
+                for vmid in 1..=7 {
+                    let address = base + u64::from(regs.ctx0_cntl + vmid * regs.ctx_distance) * 4;
+                    let value = checked(io.read(address))? | 0x002a_aa00;
+                    io.write(address, value);
+                    if checked(io.read(address))? != value {
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    /// gmc_v11_0_process_interrupt: source 0 from SOC21 GC/VMC only.
+    /// There is no retry/page-in owner; no fault is replayed. Status is read
+    /// from the source client's hub, then acknowledged without clearing policy.
+    fn phoenix_fault(
+        &mut self,
+        vector: &crate::amdgpu_ih_phoenix::Vector,
+    ) -> Result<Option<crate::amdgpu_vmid::FaultInfo>, Error> {
+        if self.layout.die != Gfx11Die::Phoenix || self.state != State::ClientsReady {
+            return Err(Error::Invalid);
+        }
+        if vector.source != 0 || !matches!(vector.client, 0x0a | 0x12) {
+            return Ok(None);
+        }
+        let index = usize::from(vector.client == 0x12);
+        let base = self.layout.bases[index];
+        let cntl = self.layout.hubs[index].fault_cntl;
+        // gc_11_0_0: CNTL 0x15c4, STATUS 0x15c8;
+        // mmhub_3_0_1: CNTL 0x708, STATUS 0x70c (bank 1).
+        let status = self.access(|io| {
+            let address = base + u64::from(cntl + 4) * 4;
+            if !vector.vmid_source {
+                checked(io.read(address))?; // fast GRBM status-update ordering
+            }
+            let status = checked(io.read(address))?;
+            update(io, base, cntl, 1, 1)?;
+            Ok(status)
+        })?;
+        Ok(Some(crate::amdgpu_vmid::FaultInfo {
+            addr: (u64::from(vector.data[0]) << 12) | (u64::from(vector.data[1] & 15) << 44),
+            status,
+            vmhub: u32::from(vector.vmid_source),
+        }))
+    }
     /// `gmc_v11_0_get_vmid_pasid_mapping_info`: the PASID the GFX LUT
     /// holds for `vmid`, or `None` when unmapped (LUT entry 0).
     fn pasid_for_vmid(&mut self, vmid: u8) -> Result<Option<u16>, Error> {
@@ -694,12 +785,36 @@ impl<I: Io> Engine<I> {
         }
         Ok(())
     }
-    async fn initialize(&mut self) -> Result<Aperture, Error> {
-        if self.state != State::Prepared {
+    /// Linux gmc_v11_0_hw_init: MMHUB only, before PSP hw_init.
+    async fn initialize_mmhub(&mut self) -> Result<Aperture, Error> {
+        if self.layout.die != Gfx11Die::Phoenix || self.state != State::Prepared {
             return Err(Error::Busy);
         }
         self.state = State::Programming;
-        let result = self.initialize_inner().await;
+        let result = async {
+            let geometry = self.prepare_storage()?;
+            let layout = self.layout;
+            let address = self.memory.address();
+            self.access(|io| program(io, layout.bases[1], layout.hubs[1], geometry, address))?;
+            self.flush_tlb_on(0, Hub::Mm, true).await?;
+            self.verify_mmhub(geometry)?;
+            Ok(geometry.aperture)
+        }
+        .await;
+        self.state = if result.is_ok() {
+            State::MmReady
+        } else {
+            State::Failed
+        };
+        result
+    }
+    async fn initialize(&mut self) -> Result<Aperture, Error> {
+        let mm_ready = self.state == State::MmReady;
+        if self.state != State::Prepared && !mm_ready {
+            return Err(Error::Busy);
+        }
+        self.state = State::Programming;
+        let result = self.initialize_inner(mm_ready).await;
         self.state = if result.is_ok() {
             State::Ready
         } else {
@@ -707,44 +822,28 @@ impl<I: Io> Engine<I> {
         };
         result
     }
-    async fn initialize_inner(&mut self) -> Result<Aperture, Error> {
+    fn prepare_storage(&mut self) -> Result<Geometry, Error> {
         let layout = self.layout;
         let address = self.memory.address();
         let size = self.vram_size;
         let geometry = self.access(|io| {
             // linux-lit: 0x12d=mmREMAP_HDP_MEM_FLUSH_CNTL
             // linux: n/a (0x7f000 = MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL)
-            if checked(io.read(layout.nbio + 0x12d * 4))? != 0x7f000 {
-                return Err(Error::Invalid);
-            }
-            let g = Geometry::new(
-                [
-                    io.read(layout.bases[0] + u64::from(layout.hubs[0].fb_base) * 4),
-                    io.read(layout.bases[0] + u64::from(layout.hubs[0].fb_top) * 4),
-                    io.read(layout.bases[0] + u64::from(layout.hubs[0].fb_offset) * 4),
-                ],
-                size,
-                address,
-            )?;
-            // Both hubs must agree on the inherited FB base and offset.
-            // TOP is read on the GFX hub only (gmc_v11_0_vram_gtt_location
-            // uses MEMSIZE for the end; the fixture's TOP must agree).
-            // The MM hub's registers come from the resolved layout table,
-            // not the 3.0.0/3.0.1 one: a Strix part reporting MMHUB 3.0.2
-            // reads its FB base at 0x086c, not 0x08ec.
-            if u64::from(
-                checked(io.read(layout.bases[1] + u64::from(layout.hubs[1].fb_base) * 4))?
-                    & 0xffffff,
-            ) << 24
-                != g.fb
-                || u64::from(
-                    checked(io.read(layout.bases[1] + u64::from(layout.hubs[1].fb_offset) * 4))?
-                        & 0xffffff,
-                ) << 24
-                    != g.offset
-            {
-                return Err(Error::Invalid);
-            }
+            verify(io, layout.nbio + 0x12d * 4, u32::MAX, 0x7f000)?;
+            // Linux gmc_v11_0_vram_gtt_location takes the MMHUB copy as
+            // the authority before PSP/GC autoload; do not depend on GFXHUB.
+            let mm = layout.bases[1];
+            let r = layout.hubs[1];
+            let fields = [
+                io.read(mm + u64::from(r.fb_base) * 4),
+                io.read(mm + u64::from(r.fb_offset) * 4),
+            ];
+            let g = Geometry::new(fields, size, address).inspect_err(|error| {
+                use core::fmt::Write as _;
+                let _ = writeln!(narf_console::Writer,
+                    "amdgpu: GMC geometry {error:?} MM base={:#x} offset={:#x} MEMSIZE={size:#x} allocation={address:#x}+{BYTES:#x}",
+                    fields[0], fields[1]);
+            })?;
             for (base, r) in layout.bases.into_iter().zip(layout.hubs) {
                 // VMID0 is the kernel context firmware/GOP may leave enabled;
                 // gfxhub/mmhub gart_enable reprograms it, as Linux does. A
@@ -777,13 +876,53 @@ impl<I: Io> Engine<I> {
         self.memory.publish(); // before either hub can retain a PT/default address
         self.aperture = Some(geometry.aperture);
         self.geometry = Some(geometry);
+        Ok(geometry)
+    }
+    fn verify_mmhub(&mut self, geometry: Geometry) -> Result<(), Error> {
+        let base = self.layout.bases[1];
+        let r = self.layout.hubs[1];
+        let address = geometry.physical(self.memory.address()) | 1;
         self.access(|io| {
-            for (base, r) in layout.bases.into_iter().zip(layout.hubs) {
-                program(io, base, r, geometry, address)?;
+            let end = geometry.aperture.start + geometry.aperture.size - 1;
+            for (reg, mask, expected) in [
+                (r.pt_base, u32::MAX, address as u32),
+                (r.pt_base + 1, u32::MAX, (address >> 32) as u32),
+                (r.pt_start, u32::MAX, (geometry.aperture.start >> 12) as u32),
+                (r.pt_start + 1, 0xf, (geometry.aperture.start >> 44) as u32),
+                (r.pt_end, u32::MAX, (end >> 12) as u32),
+                (r.pt_end + 1, 0xf, (end >> 44) as u32),
+                (r.sys_low, 0x3fff_ffff, (geometry.fb >> 18) as u32),
+                (r.sys_high, 0x3fff_ffff, ((geometry.end - 1) >> 18) as u32),
+            ] {
+                verify(io, base + u64::from(reg) * 4, mask, expected)?;
+            }
+            verify(io, base + u64::from(r.ctx) * 4, 0x55541f, 1 | 0x555400)?;
+            Ok(())
+        })
+    }
+    async fn initialize_inner(&mut self, mm_ready: bool) -> Result<Aperture, Error> {
+        // The early MMHUB owner stays live while PSP uses VMID0. Never
+        // clear its table/default pages or reprogram MMHUB after handoff.
+        let geometry = if mm_ready {
+            let geometry = self.geometry.ok_or(Error::Invalid)?;
+            self.verify_mmhub(geometry)?;
+            geometry
+        } else {
+            self.prepare_storage()?
+        };
+        let layout = self.layout;
+        let address = self.memory.address();
+        self.access(|io| {
+            program(io, layout.bases[0], layout.hubs[0], geometry, address)?;
+            if !mm_ready {
+                program(io, layout.bases[1], layout.hubs[1], geometry, address)?;
             }
             Ok(())
         })?;
-        self.flush_tlb(0).await?;
+        self.flush_tlb_on(0, Hub::Gfx, false).await?;
+        if !mm_ready {
+            self.flush_tlb_on(0, Hub::Mm, false).await?;
+        }
         Ok(geometry.aperture)
     }
 }
@@ -955,6 +1094,20 @@ impl Gmc {
             },
         })
     }
+    /// Linux's early GMC phase, before PSP can consume VMID0 addresses.
+    /// # Safety
+    /// Trained BIOS VRAM, exclusive MMHUB/HDP ownership as for `new`.
+    /// No PSP/queue submission has started. Keep this owner through GFX init.
+    pub(crate) async unsafe fn initialize_mmhub(&mut self) -> Result<Aperture, Error> {
+        self.engine.initialize_mmhub().await
+    }
+    /// MMHUB alone is sufficient for IH and PSP, not for GC queues.
+    pub(crate) fn mmhub_ready(&self) -> bool {
+        matches!(
+            self.engine.state,
+            State::MmReady | State::Ready | State::ClientsReady
+        )
+    }
     /// The die this owner was built for.
     pub fn die(&self) -> Gfx11Die {
         self.engine.layout.die
@@ -975,6 +1128,10 @@ impl Gmc {
     pub fn framebuffer(&self) -> Option<(u64, u64)> {
         self.engine.geometry.map(|g| (g.fb, g.offset))
     }
+    /// The MMHUB/MEMSIZE geometry retained across firmware handoff.
+    pub(crate) fn framebuffer_range(&self) -> Option<core::ops::Range<u64>> {
+        self.engine.geometry.map(|g| g.fb..g.end)
+    }
     pub fn aperture(&self) -> Option<Aperture> {
         self.engine.aperture
     }
@@ -988,6 +1145,15 @@ impl Gmc {
     /// VMID until this returns.
     pub async unsafe fn prepare_client_contexts(&mut self) -> Result<(), Error> {
         self.engine.prepare_clients().await
+    }
+    pub(crate) fn enable_phoenix_faults(&mut self) -> Result<(), Error> {
+        self.engine.enable_phoenix_faults()
+    }
+    pub(crate) fn phoenix_fault(
+        &mut self,
+        vector: &crate::amdgpu_ih_phoenix::Vector,
+    ) -> Result<Option<crate::amdgpu_vmid::FaultInfo>, Error> {
+        self.engine.phoenix_fault(vector)
     }
     /// `gmc_v11_0_emit_pasid_mapping`: bind `pasid` to `vmid` in both
     /// IH LUTs. PASID 0 unmaps.

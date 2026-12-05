@@ -132,7 +132,9 @@ active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
 resume publishes that target. Active table replacement, live suspension,
 key messages, event waits, and unsupported targets/options return errors.
 These are not simulated successes. Removal returns EBUSY while any open,
-mounted filesystem or stacked mapping retains the mapped block device.
+mounted filesystem or stacked mapping retains the mapped block device, and so
+does suspension of such an active mapping (an unheld one reports the
+unimplemented live suspension as unsupported).
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
 userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
@@ -156,8 +158,11 @@ Each mapping owns a stable registered `/dev/dm-N` block node (major 253),
 published at create, plus `/dev/mapper/<name>` as a devfs alias. The mapping
 UUID/name, size, device number and backing dependency are projected into
 sysfs; procfs reports the same major/minor. Node discovery is synchronous and
-does not require udev. Udev-cookie events are not claimed: the
-UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+does not require udev. `/dev/mapper` also accepts symlinks, renames and
+unlinks as devtmpfs does, so udev's own `mapper/<name>` link (a temporary
+name renamed into place) replaces the synthesized one; such links are dropped
+with their mapping. Udev-cookie events are not claimed for control-device
+activations: the UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
 aliases for named filesystem constructors, including Btrfs and ext4 mounts.
 Linux's historical libdevmapper existence bit is preserved in successful
 responses. With the advertised ABI version, libdevmapper completes its own
@@ -175,6 +180,60 @@ with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
 Identity-bound `slaves`/`holders` links describe the backing dependency.
 `/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
 `/proc/partitions` and `/proc/diskstats` use the same block device numbers.
+
+A mapping's `dm-N` uevent carries Linux's generic block variables only
+(`MAJOR`, `MINOR`, `DEVNAME`, `DEVTYPE=disk`); its name and UUID are the
+`dm/` attributes `10-dm.rules` reads.
+
+```rust
+pub mod device_mapper {
+    /// DM_COOKIE of the boot activation's resume CHANGE: (DM_UDEV_PRIMARY_SOURCE_FLAG
+    /// | DM_UDEV_DISABLE_LIBRARY_FALLBACK) << DM_UDEV_FLAGS_SHIFT, base 0.
+    pub const BOOT_ACTIVATION_COOKIE: u32; // 0x600000
+    pub fn activate_boot_root(name: &str, uuid: &str, backing_name: &str,
+                              crypt: EncryptedBlockDevice) -> Result<&'static str, BlockIoError>;
+    pub fn release_boot_root(registry_name: &str);
+    pub fn boot_root() -> Option<(&'static str, Arc<dyn BlockDeviceSync>)>;
+    pub fn take_activation_cookie(registry_name: &str) -> Option<u32>;
+    pub fn luks_dm_uuid(version: LuksVersion, header_uuid: &str, name: &str) -> String;
+}
+pub mod sysfs {
+    pub fn dm_activated(registry_name: &str);
+}
+```
+
+`activate_boot_root` publishes a boot-unlocked root as an ordinary active
+mapping, as the initrd's `systemd-cryptsetup` would have: `dm-<lowest free
+minor>`, DM name `name`, DM UUID `uuid` (`luks_dm_uuid`: libcryptsetup's
+`CRYPT-<LUKS1|LUKS2>-<header UUID without dashes>-<name>`), one `crypt`
+target at sector 0 over the payload whose TABLE_STATUS is Linux's
+`crypt_status` line with the key redacted, and the LUKS partition as its one
+dependency. `crypt` must be an authenticated LUKS open of exactly the
+registered `backing_name`; the entry is registered through
+`narf_block::registry::register_encrypted_root`, so it keeps exactly that
+partition's write authority and `narf.disks` gates it as before. Its table is
+never replaced while registered (TABLE_LOAD and resume refuse an active
+mapping); DEV_REMOVE and DEV_SUSPEND return EBUSY while the root is mounted.
+No `allow_discards`, cryptsetup's default. DEV_STATUS reports it ACTIVE with
+a nonzero open count while mounted, which libcryptsetup's `crypt_status`
+reports as `CRYPT_BUSY`: the installed system's `systemd-cryptsetup attach`
+then logs "Volume <name> already active." and succeeds.
+`release_boot_root` withdraws it when the root then fails to mount;
+`boot_root` names it.
+
+The boot activation is announced as Linux announces a resume: the mapping's
+coldplug ADD, then a CHANGE carrying `DM_COOKIE=BOOT_ACTIVATION_COOKIE`, once
+(`take_activation_cookie`). `sysfs::emit_block_device_add_events` emits the
+CHANGE after the mapping's ADD; `sysfs::dm_activated` emits both at once when
+the boot block ADDs were already queued. On the CHANGE, `10-dm.rules` decodes
+the cookie with `dmsetup udevflags` (`DM_UDEV_PRIMARY_SOURCE_FLAG=1`), creates
+`/dev/mapper/<name>` and records the flag in the udev database;
+`13-dm-disk.rules` probes the filesystem; `99-systemd.rules` leaves the device
+ready; `95-dm-notify.rules`' `dmsetup udevcomplete` succeeds with no semaphore
+for a base-0 cookie. Every later coldplug ADD (`udevadm trigger`) imports the
+recorded flag and keeps the mapper link, as for a mapping activated in an
+initrd. A first ADD without it is treated as Linux treats `dm_create`'s ADD:
+`dm_disable`, `SYSTEMD_READY=0`.
 
 `device_mapper::device_number(registry_name)` and
 `device_mapper::mapping_info(registry_name)` supply non-secret discovery
@@ -260,6 +319,11 @@ its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
 and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
 
+`sysfs::populate_power_supply()` creates the class without inventing an AC
+adapter or BAT0. Driver-owned supplies, their live attributes and writable
+uevents survive provider refresh. The power bridge owns hardware enumeration,
+units, cached firmware snapshots and unavailable-value errors.
+
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
 read propagates the callback error to the caller. Kernel callers can use
@@ -298,11 +362,19 @@ to update seat0's active session and transfer device ACLs.
 `root=` selector strictly, including `UUID=` via immutable block-volume
 metadata. A selected LUKS1/LUKS2 container is opened through block's installed
 credential provider, its inner filesystem is detected and mounted, and the
-adapter is registered as `cryptroot`. Missing credentials and authenticated
+adapter is published as a device-mapper mapping (`device_mapper::
+activate_boot_root`, §3.0a.1): registry entry `dm-<minor>` (the first, `dm-0`,
+on a normal boot), DM name `root_mount::luks_mapping_name(args, header_uuid)`.
+That is `systemd-cryptsetup-generator`'s name: the last `rd.luks.name=` or
+`luks.name=` `<uuid>=<name>` naming the container (UUIDs compared
+case-insensitively), else `luks-<uuid>` spelt as `rd.luks.uuid=` gave it, else
+`luks-<lowercase header UUID>`. The root is mounted, and `/proc/self/mountinfo`
+names it, from `/dev/mapper/<name>`; `MountReport::device_name` is the
+registry name. Missing credentials and authenticated
 unlock failures surface as `RootMountError::LuksUnlock`; they never fall
 through to an unrelated disk.
 The decrypted view is registered before named filesystem construction so
-`ro` and `rootflags=` work. Failed construction or attachment unregisters the
+`ro` and `rootflags=` work. Failed construction or attachment withdraws the
 mapping. In root-ro/root-rw policy, selection uses the outer container UUID
 and block verifies the exact backing registration before designation.
 `RootMountError::LuksMapping(BlockIoError)` reports a name collision or a
@@ -442,6 +514,11 @@ pub fn resolve_absolute_with_root(
     f: impl FnOnce(&dyn FsInstance, Arc<Dentry>, &str) -> R,
 ) -> Option<R>; // canonical mount root + filesystem-relative path
 
+pub fn resolve_absolute_with_root_identity(
+    abs: &str,
+    f: impl FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+) -> Option<R>; // canonical root + relative path + (mount id, is mount root)
+
 pub fn with_mount_root(
     path: &str,
     f: impl FnOnce(&dyn FsInstance, Arc<Dentry>) -> R,
@@ -493,6 +570,17 @@ pub fn begin_path_mutation(
   filesystem, root, or replaced snapshot is never destroyed under the lock.
   Path walkers use `resolve_absolute_with_root`; metadata-only callers may use
   `resolve_absolute` without receiving the canonical root.
+  `resolve_absolute_with_root_identity`, on both `VfsRegistry` and
+  `MountNamespace`, obtains the filesystem, canonical root, relative suffix,
+  mount ID, and mount-root flag from the same selected attachment. Callers
+  retaining an opened inode retain this identity rather than querying the
+  current topology again after a filesystem callback or I/O. A callback may
+  overmount or detach the selected path; its references and identity still
+  describe the original selection. The root flag is true exactly when the
+  relative suffix is empty. This pairing follows Linux
+  `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+  `include/linux/path.h::path` and `fs/namei.c::path_get`; NARF uses owned
+  filesystem/dentry references and its own mount ID, without copying Linux C.
 - `Dentry` is the VFS name object, not a synonym for `DirOps` or `FileOps`.
   It has stable parent/name identity while hashed, carries either positive
   inode-operation references or an explicit negative state, and has a
@@ -788,10 +876,17 @@ wrapping SEEK_CUR, `EINVAL` otherwise). `unsigned_offsets()` (default
 `false`) is Linux `FOP_UNSIGNED_OFFSET`: `rw_verify_area` then admits a
 position at or past `LLONG_MAX` (`EOVERFLOW` only when the count would
 wrap), as `/proc/<pid>/mem` addresses kernel-half virtual addresses.
-`/proc/<pid>/task/<tid>/` serves `comm`, `mem`, `stat`, `syscall` and
-`wchan`; the last two describe that thread, from the `syscall` frame and
+`/proc/<pid>/task/<tid>/` serves `comm`, `mem`, `stat`, `stack`, `syscall`
+and `wchan`; the last two describe that thread, from the `syscall` frame and
 `wchan` name the thread-stat hook's `ThreadStat` carries. `wchan` has no
-trailing newline, as Linux `proc_pid_wchan`. It also serves the `fd` and
+trailing newline, as Linux `proc_pid_wchan`. `stack` is owner-readable 0400
+(`tid_base_stuff`, `proc_pid_stack`) and shares the process stack formatter:
+it names an existing parked lock/site or running syscall/yield site, without
+unwinding or interrupting execution.
+`set_thread_sched_snapshot_hook(fn(visible_tid) -> Option<ProcSchedSnapshot>)`
+resolves that thread through the reader's PID namespace; it never substitutes
+the process leader. A thread that exited or no longer belongs to the named
+process reads empty. It also serves the `fd` and
 `fdinfo` directories (`tid_base_stuff`), which are the process's — a thread's
 descriptor table is its process's — so `/proc/thread-self/fd/<n>` is the link
 `/proc/self/fd/<n>` is.
@@ -1548,6 +1643,11 @@ Linux-compat mount namespaces hold a private snapshot of the mount table.
 Mount, bind-mount, and unmount operations after `CLONE_NEWNS` mutate that
 snapshot only. Private tables permit mount stacking; path resolution and
 unmount select the most recently attached mount at an equal path.
+`mount_identity_at(path)` returns the covering mount ID and whether `path`
+is its root from one routing snapshot, in either a registry or namespace.
+Open descriptions can retain that identity without querying a later mount
+that covers the same spelling.
+
 Every attachment receives a nonzero mount ID, and `mount_id_at` reports the
 newest visible mount so Linux `name_to_handle_at(2)` can expose mount identity.
 Open file descriptions retain the mount ID visible at open time, including for
@@ -1669,7 +1769,16 @@ A recursive bind whose normalized source and target are identical stacks the
 root only; its descendants are already attached at the required paths.
 Nested `unshare(CLONE_NEWNS)` and `clone(CLONE_NEWNS)` copy the caller's
 current private table rather than rebuilding from the global registry.
-`clone_tree_at` exposes an arbitrary directory subtree as a detached
+Binding an existing file mount root, including a repeated self-bind, retains
+the source file and its backing inode instead of exposing a directory.
+This identity rule follows Linux `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+`fs/namespace.c::clone_mnt` / `__do_loopback`; NARF retains its own
+capability-gated mount registry and filesystem adapters.
+`clone_filesystem_subtree(source: &Arc<dyn FsInstance>, rel: &str) ->
+Result<Arc<dyn FsInstance>, FsError>` retains a file or directory inside an
+already-owned filesystem attachment without publishing a mount. Its caller
+resolves symlinks and mount crossings; it uses the existing clone adapters.
+`clone_tree_at` retains either a file or a directory subtree as a detached
 filesystem root for Linux `open_tree(2)` / `open_tree_attr(2)` and later
 `move_mount(2)`. `open_tree_attr(2)` validates the extensible Linux
 `mount_attr` record and its trailing extension bytes before publishing the
@@ -2372,7 +2481,12 @@ Procfs advertises the Linux filesystem type `proc`. Its magic links
 (`/proc/self`, `/proc/thread-self`, and per-task `exe`, `cwd`, `root`, `fd`,
 and namespace links) report symlink mode with `st_size == 0`, matching Linux;
 callers must use `readlink(2)` rather than infer a target length from stat
-metadata. A magic link's target is rendered in the READER's root
+metadata. The real `PidExtFile` exposes its existing `FileOps::as_any` downcast
+so the syscall layer can validate an executable magic inode before using the
+retained executable file; a pathname's spelling does not confer magic-link
+behavior. This follows `fs/proc/base.c::proc_exe_link/proc_pid_get_link` in
+Linux reference HEAD `b90c984d615e8ce2af96f5b1411a962d83fed2ad`.
+ A magic link's target is rendered in the READER's root
 frame, as Linux `d_path()` does (`fs/d_path.c`, reached from
 `proc_pid_readlink`): `/proc/<pid>/root` reads back as `/` whenever the target
 task's root is the reader's own — the case for every process inside one
@@ -2657,6 +2771,14 @@ one row per online CPU: reschedule IPIs received, sent, and avoided (target
 already notified, target polling in idle, kick already in flight), whether it
 is polling in idle now, and TLB-shootdown IPIs received, requests published
 (kernel and tagged), peers targeted and IPIs sent.
+
+`/proc/narf/tasks` adds the existing scheduler accounting to hidden-task
+diagnostics: `utime_ns`, `stime_ns`, completed outer `polls` and stackful
+`dispatches` on each group/task, plus each task's home `cpu` and `runnable`
+flag. At most 40 group and 64 task rows are emitted, ordered by accumulated
+CPU time. These are best-effort queued/parked snapshots, not a global
+stop-the-world view; running or wake-inbox tasks can be absent. Reads add no
+hot-path instrumentation, and the fields are cumulative counters, not rates.
 
 ### 3.16 Interrupt descriptors (`/proc/irq`)
 

@@ -26,7 +26,11 @@ Synopsys DesignWare core, the same register map serves the Intel PCH
 LPSS controllers on Tiger Lake / Alder Lake / Raptor Lake and earlier,
 which the crate handles as a second ACPI-discovered backend. Discovery
 in both cases walks the AML namespace for the relevant hardware IDs and
-decodes `_CRS` for the MMIO base and interrupt. The i801 driver handles
+decodes `_CRS` for the MMIO base and interrupt. Both platform probes map the
+complete controller window with `ioremap(Device)` before register access;
+physical addresses remain diagnostic metadata. Their ExtendedIrq routes use
+bit1 for edge/level and bit2 for active-low polarity. Pre-mapped RAM fixture
+constructors continue to use the supplied virtual address. The i801 driver handles
 Intel ICH/PCH SMBus controllers and the piix4 driver the AMD/legacy
 PIIX4 SMBus controller, both bound as PCI drivers. A GenericSerialBus
 module bridges the gap to ACPI: it installs a dispatcher so that AML

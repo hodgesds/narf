@@ -7,9 +7,8 @@
 //! owner initially polls; host interrupt delivery stays disabled until an
 //! MSI route is installed. Strix Point uses the same rings (`ih_v6_0.c`
 //! has no version arms and includes `osssys_6_0_0_offset.h`); only the GC
-//! aperture check moves — `FB_LOCATION_BASE`/`TOP` are 0x167c/0x167d on
-//! GC 11.5.0, 0x1678/0x1679 on GC 11.0.1 — so the layout carries the
-//! FB dwords per die.
+//! identity gate changes. Memory bounds come from GMC's retained
+//! MMHUB/MEMSIZE geometry, including before PSP; no FB_TOP is consulted.
 //!
 //! The v6 ring layout differs from ih7's: ring0 is
 //! CNTL 0x80 / BASE 0x81 / BASE_HI 0x82 / RPTR 0x83 / WPTR 0x84 /
@@ -29,6 +28,11 @@ use crate::{
 use core::sync::atomic::{fence, Ordering};
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
+
+/// Linux amdgpu_discovery_set_ih_ip_blocks selects ih_v6_0 for both;
+/// ih_v6_0.c uses osssys_6_0_0 offsets for 6.0.1 as well. HawkPoint's
+/// running Linux discovery reports 6.0.1. Other families retain their gate.
+pub(crate) const PHOENIX_OSSSYS_VERSIONS: &[(u8, u8, u8)] = &[(6, 0, 0), (6, 0, 1)];
 
 const SIZES: [u32; 2] = [256 * 1024, 16 * 1024];
 const OFFSETS: [u64; 2] = [0, SIZES[0] as u64];
@@ -54,6 +58,16 @@ const RING1_CLIENT_CFG_INDEX: u64 = 0x185;
 const RING1_CLIENT_CFG_DATA: u64 = 0x186;
 /// `IH_RB_CNTL.WPTR_OVERFLOW_CLEAR`.
 const OVERFLOW_CLEAR: u32 = 1 << 31;
+/// OVERFLOW_CLEAR, FULL_DRAIN_CLEAR and PAGE_RB_CLEAR are commands,
+/// not persistent configuration fields. Never verify a pulse as held-high.
+const CONTROL_COMMANDS: u32 = OVERFLOW_CLEAR | 0xc00;
+/// Defined stable fields only; ring1 has no writeback/rearm/host IRQ fields.
+const CONTROL_STABLE: [u32; 2] = [0x7f7f_f33f, 0x7f5d_f23f];
+/// Fields assigned by ih_v6_0_rb_cntl/enable_ring, plus disabled host IRQs
+/// for this polled owner. Preserve unrelated thresholds/swap/reserved state.
+const CONTROL_PROGRAM: [u32; 2] = [0x7f73_013f, 0x7f51_023f];
+const POINTER_OFFSET: u32 = 0x3fffc;
+const WPTR_STATUS: u32 = 0xc0001; // LEFT_NONE, MAY_OVERFLOW, RB_OVERFLOW
 /// Consecutive overflowed drains tolerated before the ring is declared lost.
 const OVERFLOW_STREAK: u8 = 4;
 
@@ -65,8 +79,8 @@ const CNTL_RB_USED_INT_THRESHOLD_MASK: u32 = 0xf000;
 const CNTL_WPTR_OVERFLOW_ENABLE: u32 = 0x10000;
 const CNTL_ENABLE_INTR: u32 = 0x20000;
 const CNTL_MC_SNOOP: u32 = 0x100000;
-/// `IH_RB_CNTL.MC_SPACE` = 4 (bus-addressable carve-out), bits[30:28].
-const CNTL_MC_SPACE_BUS: u32 = 0x4000_0000;
+/// `IH_RB_CNTL.MC_SPACE` = 4 (GPU-addressable VRAM), bits[30:28].
+const CNTL_MC_SPACE_GPU: u32 = 0x4000_0000;
 /// `IH_CNTL2` fields.
 const CNTL2_SELF_IV_TIMEOUT_MASK: u32 = 0x1f;
 const CNTL2_SELF_IV_ENABLE: u32 = 0x100;
@@ -88,7 +102,12 @@ pub enum Error {
     Allocation,
     Revoked,
     DeviceGone,
-    Readback,
+    Readback {
+        address: u64,
+        mask: u32,
+        expected: u32,
+        observed: u32,
+    },
     Overflow(u8),
     Protocol,
 }
@@ -163,39 +182,43 @@ pub struct Report {
 #[derive(Clone, Copy, Debug)]
 struct Layout {
     oss: u64,
-    gc: u64,
     nbio: u64,
-    /// `GCMC_VM_FB_LOCATION_BASE` / `_TOP` dwords: 0x1678/0x1679 on
-    /// Phoenix (GC 11.0.1), 0x167c/0x167d on Strix Point (GC 11.5.0).
-    fb_base: u32,
-    fb_top: u32,
+    ring_count: usize,
 }
 impl Layout {
     fn resolve(gpu: &AmdGpu) -> Result<Self, Error> {
+        if gpu.regs.len < 0x7f004 {
+            return Err(Error::Invalid);
+        }
         // DID-gated like the SMU owner: Phoenix is GC 11.0.1, Strix Point
         // is GC 11.5.0 with its FB aperture registers 0x4 higher
-        // (`gc_11_5_0_offset.h`). OSSSYS is 6.0.0 for both: `ih_v6_0.c`
-        // is version-agnostic, and the 6.0.0 bank is the one Linux's
-        // `amdgpu_discovery.c` gives every soc21 part.
-        let (gc_version, fb_base, fb_top) = match (gpu.chip.vid, gpu.chip.did) {
+        // (`gc_11_5_0_offset.h`). Phoenix also admits OSSSYS 6.0.1,
+        // which Linux drives through the same ih_v6_0 register layout.
+        let gc_version = match (gpu.chip.vid, gpu.chip.did) {
             (crate::amdgpu::AMD_VENDOR, crate::amdgpu::PHOENIX_HAWKPOINT1)
             | (crate::amdgpu::AMD_VENDOR, crate::amdgpu::PHOENIX1)
-            | (crate::amdgpu::AMD_VENDOR, crate::amdgpu::PHOENIX2) => ((11, 0, 1), 0x1678, 0x1679),
-            (crate::amdgpu::AMD_VENDOR, crate::amdgpu::STRIX_POINT) => ((11, 5, 0), 0x167c, 0x167d),
+            | (crate::amdgpu::AMD_VENDOR, crate::amdgpu::PHOENIX2) => (11, 0, 1),
+            (crate::amdgpu::AMD_VENDOR, crate::amdgpu::STRIX_POINT) => (11, 5, 0),
             _ => return Err(Error::Unsupported),
         };
         // Highest dword the owner touches: ring1's client-config data.
+        let versions = if gc_version == (11, 0, 1) {
+            PHOENIX_OSSSYS_VERSIONS
+        } else {
+            &[(6, 0, 0)]
+        };
         let oss =
-            bank(gpu, ip::HW_ID_OSSSYS, &[(6, 0, 0)], 0, 0x186).map_err(|_| Error::Unsupported)?;
-        // The GC aperture check reads FB_LOCATION_BASE/TOP.
-        let gc =
-            bank(gpu, ip::HW_ID_GC, &[gc_version], 0, fb_top).map_err(|_| Error::Unsupported)?;
+            bank(gpu, ip::HW_ID_OSSSYS, versions, 0, 0x186).map_err(|_| Error::Unsupported)?;
+        // Validate the exact GC pairing, but consume GMC's retained memory
+        // geometry instead of independently interpreting inherited FB_TOP.
+        bank(gpu, ip::HW_ID_GC, &[gc_version], 0, 0).map_err(|_| Error::Unsupported)?;
         Ok(Self {
             oss,
-            gc,
             nbio: nbio_bank(gpu)?,
-            fb_base,
-            fb_top,
+            // All admitted devices are APUs. Linux ih_v6_0_sw_init
+            // allocates ring1 only when AMD_IS_APU is absent, including
+            // for Strix Point; GC version does not select a second ring.
+            ring_count: 1,
         })
     }
     fn at(self, index: u64) -> u64 {
@@ -258,26 +281,42 @@ fn read(io: &mut impl Io, at: u64) -> Result<u32, Error> {
         value => Ok(value),
     }
 }
-fn write(io: &mut impl Io, at: u64, value: u32) -> Result<(), Error> {
-    io.write(at, value);
-    if read(io, at)? != value {
-        return Err(Error::Readback);
+fn verify(io: &mut impl Io, address: u64, mask: u32, expected: u32) -> Result<(), Error> {
+    let observed = read(io, address)?;
+    if observed & mask != expected & mask {
+        return Err(Error::Readback {
+            address,
+            mask,
+            expected,
+            observed,
+        });
     }
     Ok(())
+}
+fn write_masked(io: &mut impl Io, at: u64, value: u32, mask: u32) -> Result<(), Error> {
+    io.write(at, value);
+    verify(io, at, mask, value)
 }
 fn update(io: &mut impl Io, at: u64, mask: u32, value: u32) -> Result<(), Error> {
     let old = read(io, at)?;
     io.write(at, (old & !mask) | (value & mask));
-    if read(io, at)? & mask != value & mask {
-        return Err(Error::Readback);
-    }
-    Ok(())
+    verify(io, at, mask, value)
 }
-fn flush(io: &mut impl Io, l: Layout) {
+/// Linux ih_v6_0_toggle_ring_interrupts: 0 -> 1 -> 0. Post each write,
+/// but verify only stable fields; a command bit may already have cleared.
+fn clear_overflow(io: &mut impl Io, l: Layout, ring: usize) -> Result<(), Error> {
+    let at = l.at(CNTL[ring]);
+    let control = read(io, at)? & !CONTROL_COMMANDS;
+    write_masked(io, at, control, CONTROL_STABLE[ring])?;
+    write_masked(io, at, control | OVERFLOW_CLEAR, CONTROL_STABLE[ring])?;
+    write_masked(io, at, control, CONTROL_STABLE[ring])
+}
+fn flush(io: &mut impl Io, l: Layout) -> Result<(), Error> {
     fence(Ordering::SeqCst);
     io.write(0x7f000, 0);
-    io.read(l.nbio + 0xc3 * 4);
+    read(io, l.nbio + 0xc3 * 4)?;
     fence(Ordering::SeqCst);
+    Ok(())
 }
 fn preflight(io: &mut impl Io, l: Layout) -> Result<(), Error> {
     if read(io, l.at(CNTL[0]))? & (CNTL_ENABLE_INTR | CNTL_RB_ENABLE) != 0
@@ -296,8 +335,8 @@ fn pointer(io: &mut impl Io, l: Layout, ring: usize) -> Result<(u32, bool), Erro
     }
     // RB_LEFT_NONE/RB_MAY_OVERFLOW are hints, not address bits. Reject all
     // remaining undefined bits and partial IVs instead of silently masking.
-    let offset = raw & 0x3fffc;
-    if raw & !0xffffd != 0 || offset >= SIZES[ring] || offset & 31 != 0 {
+    let offset = raw & POINTER_OFFSET;
+    if raw & !(POINTER_OFFSET | WPTR_STATUS) != 0 || offset >= SIZES[ring] || offset & 31 != 0 {
         return Err(Error::Protocol);
     }
     Ok((offset, raw & 1 != 0))
@@ -306,9 +345,7 @@ fn pointer(io: &mut impl Io, l: Layout, ring: usize) -> Result<(u32, bool), Erro
 /// overwritten (WPTR + 32) and pulse WPTR_OVERFLOW_CLEAR so the next overflow
 /// is detected. Returns the new ring0 read offset and write offset.
 fn recover(io: &mut impl Io, l: Layout, end: u32) -> Result<(u32, u32), Error> {
-    let cntl = read(io, l.at(CNTL[0]))?;
-    io.write(l.at(CNTL[0]), cntl | OVERFLOW_CLEAR);
-    write(io, l.at(CNTL[0]), cntl & !OVERFLOW_CLEAR)?;
+    clear_overflow(io, l, 0)?;
     // Still overflowing right after the clear is a storm: fail closed.
     match pointer(io, l, 0)? {
         (_, true) => Err(Error::Overflow(0)),
@@ -319,6 +356,9 @@ fn recover(io: &mut impl Io, l: Layout, end: u32) -> Result<(u32, u32), Error> {
 /// timer Linux's `ih_v6_0_irq_init` leaves enabled (threshold 0, timeout
 /// 8). The timeout is left at 8 in both states so a later arm is one bit.
 fn set_self_interrupt(io: &mut impl Io, l: Layout, enabled: bool) -> Result<(), Error> {
+    if l.ring_count == 1 && enabled {
+        return Err(Error::Unsupported);
+    }
     update(
         io,
         l.at(CNTL2),
@@ -347,32 +387,30 @@ impl<I: Io> Engine<I> {
             .invoke(Op(|| f(io)))
             .map_err(|_| Error::Revoked)?
     }
-    fn initialize(&mut self) -> Result<Report, Error> {
+    fn initialize(&mut self, framebuffer: core::ops::Range<u64>) -> Result<Report, Error> {
         if self.state != State::Prepared {
             return Err(Error::Busy);
         }
         self.state = State::Programming;
-        let result = self.initialize_inner();
+        let result = self.initialize_inner(framebuffer);
         self.state = match result {
             Ok(_) => State::Ready,
             Err(e) => State::Failed(e),
         };
         result
     }
-    fn initialize_inner(&mut self) -> Result<Report, Error> {
+    fn initialize_inner(&mut self, framebuffer: core::ops::Range<u64>) -> Result<Report, Error> {
         let l = self.layout;
         let address = self.memory.address();
         let map = self.memory.mapping();
         self.access(|io| {
             preflight(io, l)?;
-            // `GCMC_VM_FB_LOCATION_BASE/TOP`, the GFX11 aperture the GMC
-            // owner programs; the ring must live inside it. The dwords
-            // come from the layout (0x1678/0x1679 Phoenix, 0x167c/0x167d
-            // Strix) — the hardcoded Phoenix pair would read the wrong
-            // registers on Strix.
-            let fb = u64::from(read(io, l.gc + u64::from(l.fb_base) * 4)? & 0xffffff) << 24;
-            let end = (u64::from(read(io, l.gc + u64::from(l.fb_top) * 4)? & 0xffffff) + 1) << 24;
-            if address < fb
+            // GMC established MMHUB from MM FB_BASE + NBIO MEMSIZE before
+            // PSP. Use that same receipt for the full IH allocation.
+            let (fb, end) = (framebuffer.start, framebuffer.end);
+            if fb >= end
+                || end > 1 << 48
+                || address < fb
                 || address
                     .checked_add(BYTES)
                     .is_none_or(|a| a > end || a >= 1 << 48)
@@ -383,21 +421,21 @@ impl<I: Io> Engine<I> {
             for at in (0..BYTES).step_by(4) {
                 io.memory_write(map, at, 0);
             }
-            flush(io, l);
+            flush(io, l)?;
             Ok(())
         })?;
         self.memory.publish();
         self.access(|io| {
-            for ring in 0..2 {
+            for ring in 0..l.ring_count {
                 let base = address + OFFSETS[ring];
-                write(io, l.at(BASE[ring]), (base >> 8) as u32)?;
-                write(io, l.at(BASE[ring] + 1), (base >> 40) as u32)?;
+                write_masked(io, l.at(BASE[ring]), (base >> 8) as u32, u32::MAX)?;
+                write_masked(io, l.at(BASE[ring] + 1), (base >> 40) as u32 & 0xff, 0xff)?;
                 let size = (SIZES[ring] / 4).ilog2() << 1;
                 // VMID0 GPU address space; no unprotected host physical DMA.
-                // MC_SPACE bus + MC_SNOOP, the writeback enable, and ring0's
+                // MC_SPACE GPU + MC_SNOOP, the writeback enable, and ring0's
                 // overflow enable / ring1's full drain, per
                 // `ih_v6_0_enable_ring`.
-                let flags = CNTL_MC_SPACE_BUS
+                let flags = CNTL_MC_SPACE_GPU
                     | CNTL_MC_SNOOP
                     | size
                     | if ring == 0 {
@@ -405,28 +443,51 @@ impl<I: Io> Engine<I> {
                     } else {
                         CNTL_RB_FULL_DRAIN_ENABLE
                     };
-                let mask = if ring == 0 { 0xff7fff3f } else { 0xff5dfe3f };
-                update(io, l.at(CNTL[ring]), mask, flags | 0x80000000)?;
-                update(io, l.at(CNTL[ring]), 0x80000000, 0)?;
-                write(io, l.at(WPTR[ring]), 0)?;
-                write(io, l.at(RPTR[ring]), 0)?;
-                write(io, l.at(DOORBELL[ring]), 0)?;
+                let control = (read(io, l.at(CNTL[ring]))?
+                    & !(CONTROL_PROGRAM[ring] | CONTROL_COMMANDS))
+                    | flags
+                    | OVERFLOW_CLEAR;
+                // Linux's initial clear request is a command, not a state
+                // that must read back high. Stable owned fields are verified.
+                write_masked(io, l.at(CNTL[ring]), control, CONTROL_PROGRAM[ring])?;
+                if ring == 0 {
+                    // ih_v6_0_enable_ring: writeback address before pointers.
+                    write_masked(
+                        io,
+                        l.at(WPTR_ADDR_LO),
+                        (address + WRITEBACK) as u32 & !3,
+                        0xffff_fffc,
+                    )?;
+                    write_masked(
+                        io,
+                        l.at(WPTR_ADDR_HI),
+                        ((address + WRITEBACK) >> 32) as u32 & 0xffff,
+                        0xffff,
+                    )?;
+                }
+                // WPTR includes hardware-owned empty/overflow hints. Only
+                // its OFFSET is writable pointer state (Linux ih_v6_0).
+                write_masked(io, l.at(WPTR[ring]), 0, POINTER_OFFSET)?;
+                write_masked(io, l.at(RPTR[ring]), 0, POINTER_OFFSET)?;
+                write_masked(io, l.at(DOORBELL[ring]), 0, 0x13ff_ffff)?;
             }
-            write(io, l.at(WPTR_ADDR_HI), ((address + WRITEBACK) >> 32) as u32)?;
-            write(io, l.at(WPTR_ADDR_LO), (address + WRITEBACK) as u32)?;
-            // Native GC retry faults use ring1; preserve the indexed selector.
-            let old = read(io, l.at(RING1_CLIENT_CFG_INDEX))?;
-            let result = (|| {
-                update(io, l.at(RING1_CLIENT_CFG_INDEX), 7, 0)?;
-                update(
-                    io,
-                    l.at(RING1_CLIENT_CFG_DATA),
-                    0x1ffff,
-                    RING1_CLIENT_CFG_VALUE,
-                )
-            })();
-            write(io, l.at(RING1_CLIENT_CFG_INDEX), old)?;
-            result?;
+            // Linux programs the redirect table only when ring1 exists.
+            // Phoenix is an APU: do not touch a dGPU-only redirect entry.
+            if l.ring_count == 2 {
+                let old = read(io, l.at(RING1_CLIENT_CFG_INDEX))?;
+                let result = (|| {
+                    update(io, l.at(RING1_CLIENT_CFG_INDEX), 7, 0)?;
+                    update(
+                        io,
+                        l.at(RING1_CLIENT_CFG_DATA),
+                        0x1ffff,
+                        RING1_CLIENT_CFG_VALUE,
+                    )
+                })();
+                let restore = write_masked(io, l.at(RING1_CLIENT_CFG_INDEX), old, 7);
+                result?;
+                restore?;
+            }
             // Storm/flood/MSI setup from `ih_v6_0_irq_init`; the doorbell
             // range and retry CAM are skipped (polling; APU).
             update(
@@ -446,8 +507,16 @@ impl<I: Io> Engine<I> {
             // Both rings are drained directly, so ring1 cannot strand its
             // vectors.
             update(io, l.at(CNTL2), 0x11f, 8)?;
-            update(io, l.at(CNTL[1]), CNTL_RB_ENABLE, CNTL_RB_ENABLE)?;
-            update(io, l.at(CNTL[0]), CNTL_RB_ENABLE, CNTL_RB_ENABLE)?;
+            update(
+                io,
+                l.at(CNTL[1]),
+                CNTL_RB_ENABLE,
+                if l.ring_count == 2 { CNTL_RB_ENABLE } else { 0 },
+            )?;
+            for (ring, &control) in CNTL.iter().enumerate().take(l.ring_count) {
+                update(io, l.at(control), CNTL_RB_ENABLE, CNTL_RB_ENABLE)?;
+                clear_overflow(io, l, ring)?;
+            }
             Ok(())
         })?;
         Ok(self.report())
@@ -455,7 +524,14 @@ impl<I: Io> Engine<I> {
     fn report(&self) -> Report {
         Report {
             ring_addresses: OFFSETS.map(|at| self.memory.address() + at),
-            ring_bytes: SIZES,
+            ring_bytes: [
+                SIZES[0],
+                if self.layout.ring_count == 2 {
+                    SIZES[1]
+                } else {
+                    0
+                },
+            ],
             consumed: self.consumed,
             host_interrupts: self.host_interrupts,
         }
@@ -476,9 +552,17 @@ impl<I: Io> Engine<I> {
                 lost: false,
             };
             let (mut end0, overflow) = pointer(io, l, 0)?;
-            let mut ends = [end0, pointer(io, l, 1)?.0];
-            for ring in 0..2 {
-                if read(io, l.at(CNTL[ring]))? & 1 == 0 || read(io, l.at(RPTR[ring]))? != next[ring]
+            let mut ends = [
+                end0,
+                if l.ring_count == 2 {
+                    pointer(io, l, 1)?.0
+                } else {
+                    0
+                },
+            ];
+            for ring in 0..l.ring_count {
+                if read(io, l.at(CNTL[ring]))? & 1 == 0
+                    || read(io, l.at(RPTR[ring]))? & POINTER_OFFSET != next[ring]
                 {
                     return Err(Error::Protocol);
                 }
@@ -491,9 +575,9 @@ impl<I: Io> Engine<I> {
                 ends[0] = end0;
                 batch.lost = true;
             }
-            flush(io, l);
+            flush(io, l)?;
             let mut count = 0;
-            for ring in 0..2 {
+            for ring in 0..l.ring_count {
                 for _ in 0..16 {
                     if next[ring] == ends[ring] {
                         break;
@@ -528,10 +612,12 @@ impl<I: Io> Engine<I> {
             } else {
                 batch.pending |= now != next[0];
             }
-            batch.pending |= pointer(io, l, 1)?.0 != next[1];
+            if l.ring_count == 2 {
+                batch.pending |= pointer(io, l, 1)?.0 != next[1];
+            }
             fence(Ordering::SeqCst);
-            for ring in 0..2 {
-                write(io, l.at(RPTR[ring]), next[ring])?;
+            for ring in 0..l.ring_count {
+                write_masked(io, l.at(RPTR[ring]), next[ring], POINTER_OFFSET)?;
             }
             Ok(batch)
         });
@@ -595,13 +681,14 @@ impl Rings {
         }))
     }
     /// # Safety
-    /// Same GPU's authenticated firmware, trained VRAM and ready GMC/MMHUB0.
+    /// Same GPU's trained VRAM and ready MMHUB0 (Linux's pre-PSP IH phase).
     /// Own VMID0, both IH rings and all sources; no concurrent reset or PM.
     pub unsafe fn initialize(&mut self, gmc: &gmc::Gmc) -> Result<Report, Error> {
-        if !gmc.state().vmid0_ready() {
+        if !gmc.mmhub_ready() {
             return Err(Error::Busy);
         }
-        self.0.initialize()
+        self.0
+            .initialize(gmc.framebuffer_range().ok_or(Error::Invalid)?)
     }
     pub fn state(&self) -> State {
         self.0.state

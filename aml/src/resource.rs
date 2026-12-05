@@ -6,6 +6,11 @@
 //!
 //! Pure byte/struct decoders — no global state, no hardware side effects.
 //! ACPI 6.5 §6.4 (Resource Data Types) for the buffer format.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/rsserial.c::acpi_rs_convert_gpio maps bit 0
+//! to GPIO triggering, with ACPI_LEVEL_SENSITIVE == 0 in include/acpi/acrestyp.h.
+//! The GPIO interrupt trigger decoder follows that ACPI/Linux encoding.
 
 extern crate alloc;
 
@@ -639,7 +644,7 @@ fn decode_gpio_connection(tag: u8, payload: &[u8]) -> ResourceItem {
 
     match conn_type {
         0 => ResourceItem::GpioInt {
-            level_triggered: intr_io_flags & 0x0001 != 0,
+            level_triggered: intr_io_flags & 0x0001 == 0,
             polarity: ((intr_io_flags >> 1) & 0x0003) as u8,
             shared: intr_io_flags & 0x0008 != 0,
             wake: intr_io_flags & 0x0010 != 0,

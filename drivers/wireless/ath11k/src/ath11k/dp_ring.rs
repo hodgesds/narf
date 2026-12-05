@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! Data-path ring runtime — the TCL / WBM / REO / RXDMA rings on top of
 //! the HAL SRNG core, plus TX submit / completion and RX reap / decap.
@@ -742,6 +747,7 @@ pub struct TxBuf {
     pub paddr: u64,
     pub len: u32,
     pub mac_id: u8,
+    pub host: Option<super::txq::HostTxTag>,
 }
 
 /// `struct dp_tx_ring`.
@@ -1061,10 +1067,29 @@ pub fn hal_tx_cmd_desc(ti: &HalTxInfo) -> [u32; 7] {
 pub const TCL_DATA_TLV_HDR: u32 =
     (tlv_tag::HAL_TCL_DATA_CMD << 1) | ((HAL_TCL_DESC_LEN as u32) << 10);
 
+/// Actual software TX-buffer identity. Cookie POOL_ID is the traffic AC,
+/// not a TCL ring; retries may choose a different ring for the same cookie.
+/// Linux identifies the skb through the completion ring's own txbuf IDR.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxIdentity {
+    pub ring: u8,
+    pub mac_id: u8,
+    pub msdu_id: u32,
+}
+
+/// Successful submission reports the real selected ring as well as the
+/// hardware cookie. The legacy `tx` API still returns only `desc_id`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxSubmission {
+    pub desc_id: u32,
+    pub identity: TxIdentity,
+}
+
 /// A transmitted frame's completion (`struct hal_tx_status` / the HTT
 /// variant `struct ath11k_dp_htt_wbm_tx_status`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TxCompletion {
+    pub host: Option<super::txq::HostTxTag>,
     pub ring: u8,
     pub msdu_id: u32,
     pub mac_id: u8,
@@ -1081,6 +1106,15 @@ pub struct TxCompletion {
     pub flags: u32,
     pub rate_stats: u32,
     pub len: u32,
+}
+impl TxCompletion {
+    pub fn identity(&self) -> TxIdentity {
+        TxIdentity {
+            ring: self.ring,
+            mac_id: self.mac_id,
+            msdu_id: self.msdu_id,
+        }
+    }
 }
 
 /// The fields of the 802.11 header Linux hands mac80211 with an MSDU
@@ -2921,6 +2955,23 @@ impl Dp {
         frame: &[u8],
         now_ms: u64,
     ) -> Result<u32, TransportError> {
+        self.tx_with_owner(hal, io, vif, meta, frame, now_ms, None)
+            .map(|submitted| submitted.desc_id)
+    }
+
+    /// Attach original host ownership to the selected ring's actual MSDU,
+    /// not to a second requested-status ID or a ring-ambiguous ID lookup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tx_with_owner(
+        &mut self,
+        hal: &mut Hal,
+        io: &impl ChipIo,
+        vif: &VifTx,
+        meta: &TxMeta,
+        frame: &[u8],
+        now_ms: u64,
+        host: Option<super::txq::HostTxTag>,
+    ) -> Result<TxSubmission, TransportError> {
         if self.crash_flush {
             return Err(dp_err(step::TX_SHUTDOWN, 0, errno::ESHUTDOWN));
         }
@@ -3057,6 +3108,7 @@ impl Dp {
                     paddr,
                     len: data.len() as u32,
                     mac_id: meta.pdev_idx,
+                    host,
                 },
                 0,
                 DP_TX_IDR_SIZE - 1,
@@ -3095,7 +3147,27 @@ impl Dp {
             if let Some(p) = self.pdev.as_mut() {
                 p.num_tx_pending += 1;
             }
-            return Ok(ti.desc_id);
+            return Ok(TxSubmission {
+                desc_id: ti.desc_id,
+                identity: TxIdentity {
+                    ring: ring as u8,
+                    mac_id: field_get(DP_TX_DESC_ID_MAC_ID, ti.desc_id) as u8,
+                    msdu_id,
+                },
+            });
+        }
+    }
+
+    pub fn detach_host_tx(&mut self, vdev_id: u32) {
+        for ring in &mut self.tx_ring {
+            let ids: Vec<_> = ring.txbuf.ids().collect();
+            for id in ids {
+                if let Some(buffer) = ring.txbuf.find_mut(id) {
+                    if buffer.host.is_some_and(|tag| tag.vdev_id == vdev_id) {
+                        buffer.host = None;
+                    }
+                }
+            }
         }
     }
 
@@ -3149,6 +3221,7 @@ impl Dp {
                         match tx.txbuf.remove(msdu_id) {
                             Some(b) => {
                                 out.push(TxCompletion {
+                                    host: b.host,
                                     ring: ring as u8,
                                     msdu_id,
                                     mac_id,
@@ -3175,7 +3248,29 @@ impl Dp {
                     htt_comp::REINJ | htt_comp::INSPECT => {
                         // ath11k_dp_tx_free_txbuf
                         match tx.txbuf.remove(msdu_id) {
-                            Some(_) => {
+                            Some(b) => {
+                                // The existing policy frees REINJ/INSPECT
+                                // frames rather than reinjecting them. This
+                                // is terminal ownership even without an ACK:
+                                // requested-status senders must see the drop.
+                                out.push(TxCompletion {
+                                    host: b.host,
+                                    ring: ring as u8,
+                                    msdu_id,
+                                    mac_id,
+                                    buf_rel_source: src,
+                                    status: st,
+                                    acked: false,
+                                    ack_rssi: 0,
+                                    ppdu_id: 0,
+                                    try_cnt: 0,
+                                    tid: 0,
+                                    peer_id: HTT_INVALID_PEER_ID,
+                                    flags: 0,
+                                    rate_stats: 0,
+                                    len: b.len,
+                                });
+                                self.stats.tx_completed += 1;
                                 if let Some(p) = self.pdev.as_mut() {
                                     p.num_tx_pending = p.num_tx_pending.saturating_sub(1);
                                 }
@@ -3198,6 +3293,7 @@ impl Dp {
             }
             // ath11k_dp_tx_status_parse (TQM / other)
             let mut c = TxCompletion {
+                host: b.host,
                 ring: ring as u8,
                 msdu_id,
                 mac_id,
@@ -4306,6 +4402,10 @@ impl Dp {
                 let c = self.tx_completion_handler(hal, io, i);
                 o.tx_done.extend(c);
             }
+        }
+        // Linux NAPI permits TX reclaim with no RX allowance.
+        if budget == 0 {
+            return o;
         }
         macro_rules! account {
             ($n:expr) => {{

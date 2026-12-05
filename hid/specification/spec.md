@@ -30,7 +30,8 @@ Transport-neutral HID 1.11 codec.
 - **HID 1.11 Appendix B.1** — Boot Keyboard reference descriptor,
   used as a fixture in tests/.
 
-No GPL / Linux source consulted.
+Wire semantics derive from the public USB-IF and Microsoft specifications.
+Linux usage constants were cross-checked without copying driver implementations.
 
 ## Profile decoders
 
@@ -41,7 +42,7 @@ Sources:
 - **HID Usage Tables 1.4 §16** — Digitizer page (`Touch Pad` 0x05,
   `Configuration` 0x0E, `Finger` 0x22, `Tip Switch` 0x42, `Contact
   ID` 0x51, `Contact Count` 0x54, `Scan Time` 0x56, `Device Mode`
-  0x60, etc.).
+  0x52, `Confidence` 0x47, `Latency Mode` 0x60, etc.).
 - **"Windows Precision Touchpad Implementation Guide"**, Microsoft
   public technical documentation. Defines the Required HID
   Top-Level Collections, Configuration TLC, Device Mode semantics
@@ -56,14 +57,24 @@ Surface:
   for a Touch Pad Application Collection with at least one Tip
   Switch, Contact Count, and (optionally) a Configuration TLC
   carrying Device Mode. Per-contact disambiguation: each Tip
-  Switch field starts a new contact; subsequent per-contact fields
-  bind to it until the next Tip Switch.
+  Switch or repeated per-contact member starts a new contact. Packed
+  Variable usages are scalar views at their element bit offsets, so a
+  Confidence/Tip Switch Main item contributes both fields to that slot.
+  Only fields in the Touch Pad application contribute to its profile.
 - `ptp::decode_input(&PtpProfile, &[u8]) -> Result<DecodedReport>`
   — strips the leading Report ID byte, extracts every per-contact
   field plus Contact Count / Scan Time / Button 1.
 - `ptp::build_mode_feature_report(&PtpProfile, mode) -> Vec<u8>` —
   produces the Set-Feature wire bytes for putting the touchpad
   into Multi-touch mode (`mode::MULTI_TOUCH = 3`).
+
+`PtpProfile::device_mode_report_bytes` retains the complete selected Feature
+report body length. Device Mode is usage0x52 in the Configuration collection;
+usage0x60 is Latency Mode and must never receive a mode3 write. The encoder
+checks logical bounds and sizes the whole Feature report, including padding.
+The Microsoft Configuration collection defines input mode0 as mouse and3 as
+Precision Touchpad:
+https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchpad-configuration-collection
 
 Out of scope: hover (no Tip Switch but In Range), pen tablets, and
 the Capabilities feature report — none are required for booting +

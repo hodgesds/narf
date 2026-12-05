@@ -203,7 +203,7 @@ impl Io for Fake {
             0xfb92 => 0,
             // RX 6750 XT under Linux amdgpu_regs2: selections are not echoed.
             0xc200 => 0,
-            0x0d31 => 0x0200_0000,                   // NBIO 0xD20+0x11
+            0x0d35 => 0x0200_0000,                   // NBIO7.7 0xD20+0x15
             0x263e => GB_ADDR,                       // the Mesa-visible 0x263e
             0x263d => 0,                             // CC_RB_BACKEND_DISABLE 0x1260+0x13dd
             0xfb94 => (1 << 4) * u32::from(sh == 1), // GC_USER_RB 0xA000+0x5b94
@@ -234,7 +234,7 @@ fn gfx11_topology_register_model_selects_each_array_and_restores_broadcast() -> 
         dead: false,
         disabled_sa: 0,
     };
-    let raw = sample(&mut f, &layout(), limits(), RCC_DEV0_EPF0_STRAP0).unwrap();
+    let raw = sample(&mut f, &layout(), limits(), RCC_STRAP0_RCC_DEV0_EPF0_STRAP0).unwrap();
     let t = derive(limits(), &raw).unwrap();
     let selectors = [0x4000_0000, 0x4000_0100, BROADCAST];
     // SH1 loses WGP0 (bitmap 0x3c, 4 CUs); the GC_USER_RB value staged on
@@ -256,7 +256,12 @@ fn gfx11_topology_register_model_selects_each_array_and_restores_broadcast() -> 
         dead: true,
         disabled_sa: 0,
     };
-    if sample(&mut dead, &layout(), limits(), RCC_DEV0_EPF0_STRAP0) != Err(Error::DeviceGone)
+    if sample(
+        &mut dead,
+        &layout(),
+        limits(),
+        RCC_STRAP0_RCC_DEV0_EPF0_STRAP0,
+    ) != Err(Error::DeviceGone)
         || dead.index != BROADCAST
     {
         return TestResult::Fail("device loss left the GRBM selector changed");
@@ -275,7 +280,7 @@ fn gfx11_topology_skips_whole_disabled_shader_arrays() -> TestResult {
         dead: false,
         disabled_sa: 2,
     };
-    let raw = sample(&mut f, &layout(), limits(), RCC_DEV0_EPF0_STRAP0).unwrap();
+    let raw = sample(&mut f, &layout(), limits(), RCC_STRAP0_RCC_DEV0_EPF0_STRAP0).unwrap();
     let t = derive(limits(), &raw).unwrap();
     if f.writes.contains(&0x4000_0100)
         || f.index != BROADCAST
@@ -299,9 +304,10 @@ fn gfx11_topology_revision_does_not_require_gc_harvest() -> TestResult {
         dead: true,
         disabled_sa: 0,
     };
-    if sample_revision(&mut f, &layout(), RCC_DEV0_EPF0_STRAP0) != Ok(2)
+    if sample_revision(&mut f, &layout(), RCC_STRAP0_RCC_DEV0_EPF0_STRAP0) != Ok(2)
         || !f.writes.is_empty()
-        || sample(&mut f, &layout(), limits(), RCC_DEV0_EPF0_STRAP0) != Err(Error::DeviceGone)
+        || sample(&mut f, &layout(), limits(), RCC_STRAP0_RCC_DEV0_EPF0_STRAP0)
+            != Err(Error::DeviceGone)
         || f.index != BROADCAST
     {
         return TestResult::Fail("NBIO revision coupled to GC availability or changed selection");
@@ -347,6 +353,26 @@ fn gfx11_topology_layout_resolves_only_phoenix() -> TestResult {
     if layout.gc != [0x4000 * 4, 0x8000 * 4] || layout.nbio != 0x3000 * 4 {
         return TestResult::Fail("Phoenix topology banks");
     }
+    for revision in [0, 1] {
+        let mut supported = gpu();
+        supported.ip_blocks[1].revision = revision;
+        assert!(Layout::resolve_phoenix(&supported).is_ok());
+    }
+    for version in [(7, 7, 2), (7, 2, 0), (7, 11, 0)] {
+        let mut unsupported = gpu();
+        (
+            unsupported.ip_blocks[1].major,
+            unsupported.ip_blocks[1].minor,
+            unsupported.ip_blocks[1].revision,
+        ) = version;
+        assert!(Layout::resolve_phoenix(&unsupported).is_err());
+    }
+    let mut too_short = gpu();
+    // Put NBIO past both valid GC windows: only the strap boundary is
+    // truncated, so a GC bounds failure cannot mask a bad NBIO check.
+    too_short.ip_blocks[1].base_addrs[2] = 0x40000;
+    too_short.regs.len = (0x40000 + 0x15) * 4;
+    assert!(Layout::resolve_phoenix(&too_short).is_err());
     let mut strix = gpu();
     strix.chip = crate::amdgpu::__test_chip_info_for_pci_id(
         crate::amdgpu::AMD_VENDOR,

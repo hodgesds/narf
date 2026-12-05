@@ -44,6 +44,56 @@ fn smoke_i8042_decode_a_keystroke() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_decode_a_keystroke);
 
+// Publish the production PS/2 capability set and feed the actual decoder.
+// The relative branch used to discard its populated shadow `caps`, leaving
+// a registered node with no relative axes/buttons and a synthetic identity.
+fn smoke_i8042_mouse_publication_and_three_buttons() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::evdev::{bus, key, prop, rel, EventType, ROUTER};
+    i8042_mouse::__reset_for_test();
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if caps.id.bustype != bus::I8042
+        || caps.name != "PS/2 Generic Mouse"
+        || !caps.has_prop(prop::POINTER)
+        || !caps.has(EventType::Rel, rel::REL_X)
+        || !caps.has(EventType::Rel, rel::REL_Y)
+        || [key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE]
+            .into_iter()
+            .any(|key| !caps.has(EventType::Key, key))
+    {
+        return TestResult::Fail("production PS/2 node lost identity, motion or buttons");
+    }
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    i8042_mouse::__seed_mouse_registration_for_test(id, node);
+    for byte in [0x09, 1, 0, 0x0a, 0, 0, 0x0c, 0, 0, 0x08, 0, 0] {
+        i8042_mouse::feed_byte_for_test(byte);
+    }
+    let mut events = alloc::vec::Vec::new();
+    while let Some(event) = reader.poll_event() {
+        events.push(event);
+    }
+    let has = |type_, code, value| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Rel, rel::REL_X, 1)
+        && [key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE]
+            .into_iter()
+            .all(|key| has(EventType::Key, key, 1) && has(EventType::Key, key, 0));
+    i8042_mouse::__drop_stale_mouse_registration_for_test();
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("production PS/2 route lost motion or button edges");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/i8042",
+    smoke_i8042_mouse_publication_and_three_buttons
+);
+
 // ── Issue #771: PS/2 re-probe bookkeeping ────────────────────────
 //
 // `reprobe()` itself drives the 8042 ports, so no fixture can
@@ -2125,18 +2175,15 @@ mod i2c_hid_smokes {
                 return TestResult::Fail("reset failed");
             }
             let writes = bus_for_check.writes();
-            // Expect: [desc_reg], [cmd_addr_lo, cmd_addr_hi, 0, 0x01],
-            // [input_reg_lo, input_reg_hi]
+            // Descriptor pointer, POWER_ON, RESET; completion is receive-only.
             if writes.len() != 3 {
-                return TestResult::Fail("expected 3 writes (desc, cmd, input)");
+                return TestResult::Fail("expected desc + POWER_ON + RESET writes");
             }
-            // RESET command bytes: cmd_addr=0x0005, data=0, opcode=0x01
-            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("POWER_ON must precede RESET");
+            }
+            if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
                 return TestResult::Fail("RESET command framing wrong");
-            }
-            // Input register address (0x0003)
-            if writes[2] != alloc::vec![0x03, 0x00] {
-                return TestResult::Fail("input register address wrong");
             }
             TestResult::Pass
         })
@@ -2205,25 +2252,23 @@ mod i2c_hid_smokes {
             if drv.read_descriptor().await.is_err() {
                 return TestResult::Fail("descriptor read failed");
             }
-            // Fail the next two transfers (two RESET attempts),
+            // Fail the next two transfers (two power-on attempts),
             // then let the third through. Set here — after the
-            // descriptor read — so the failures land on RESET.
+            // descriptor read — so the failures land on reset preparation.
             bus_for_check.fail_next(2);
             if drv.reset_with_retry(&policy).await.is_err() {
                 return TestResult::Fail("reset should have succeeded on attempt 3");
             }
-            // Transfers: 1 descriptor read + 2 failed RESET writes
-            // + 1 successful RESET write + 1 sentinel poll.
-            if bus_for_check.transfers() != 5 {
-                return TestResult::Fail(
-                    "expected exactly 5 transfers (1 desc + 3 RESET attempts + 1 poll)",
-                );
+            // One descriptor, two failed power-on attempts, then power-on,
+            // RESET and a receive-only completion packet.
+            if bus_for_check.transfers() != 6 {
+                return TestResult::Fail("expected exactly 6 reset/retry transfers");
             }
             let writes = bus_for_check.writes();
             if writes.len() != 3 {
-                return TestResult::Fail("expected desc + RESET + input-poll writes");
+                return TestResult::Fail("expected desc + POWER_ON + RESET writes");
             }
-            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+            if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
                 return TestResult::Fail("RESET command framing wrong on the retry that landed");
             }
             TestResult::Pass
@@ -2301,14 +2346,14 @@ mod i2c_hid_smokes {
             if !drv.is_started() {
                 return TestResult::Fail("bring_up must mark the transport Started");
             }
-            // Descriptor read + RESET write + sentinel poll +
-            // SET_POWER(ON) write.
             let writes = bus_for_check.writes();
-            if writes.len() != 4 {
-                return TestResult::Fail("expected desc + RESET + poll + SET_POWER writes");
+            if writes.len() != 3 {
+                return TestResult::Fail("expected desc + POWER_ON + RESET writes");
             }
-            if writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-                return TestResult::Fail("SET_POWER(ON) command framing wrong");
+            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08]
+                || writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01]
+            {
+                return TestResult::Fail("bring-up must power on before RESET");
             }
             TestResult::Pass
         })
@@ -3059,6 +3104,7 @@ mod i2c_hid_bind_smokes {
             && has(EventType::Abs, abs::ABS_X, 100)
             && has(EventType::Key, key::BTN_TOUCH, 1)
             && has(EventType::Key, key::BTN_LEFT, 1)
+            && has(EventType::Key, narf_input::btn::BTN_TOOL_DOUBLETAP, 1)
             && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
         if !ok {
             ROUTER.unregister_device(id);
@@ -3084,7 +3130,8 @@ mod i2c_hid_bind_smokes {
         };
         let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
             && has(EventType::Key, key::BTN_TOUCH, 0)
-            && has(EventType::Key, key::BTN_LEFT, 0);
+            && has(EventType::Key, key::BTN_LEFT, 0)
+            && has(EventType::Key, narf_input::btn::BTN_TOOL_DOUBLETAP, 0);
         ROUTER.unregister_device(id);
         if !ok {
             return TestResult::Fail("PTP release frame missing tracking -1 / releases");
@@ -6922,6 +6969,73 @@ kernel_test_in!(
     smoke_hid_goodix_fixup_report_descriptor
 );
 
+// Regression coverage for the public touchpad capability
+// contract and HID physical-unit conversion; no particular machine ID is used.
+fn smoke_ptp_caps_finger_tools_and_physical_resolution() -> TestResult {
+    use crate::i2c_hid_touch::build_ptp_caps;
+    use narf_input::{
+        abs, btn,
+        evdev::{DeviceCaps, EventType},
+    };
+    let parsed = narf_hid::parse(narf_hid::ptp::__ptp_descriptor_blob()).unwrap();
+    let mut profile = narf_hid::ptp::detect(&parsed).unwrap();
+    profile.contacts_max = 5;
+    let Some(x) = profile.contacts[0].x.as_mut() else {
+        return TestResult::Fail("fixture has no X axis");
+    };
+    x.logical_min = 0;
+    x.logical_max = 1343;
+    x.physical_min = 0;
+    x.physical_max = 1119;
+    x.unit = 0x11;
+    x.unit_exp = -2;
+    let Some(y) = profile.contacts[0].y.as_mut() else {
+        return TestResult::Fail("fixture has no Y axis");
+    };
+    y.logical_min = 0;
+    y.logical_max = 1000;
+    y.physical_min = 0;
+    y.physical_max = 100;
+    y.unit = 0x13;
+    y.unit_exp = -2;
+    let identity = DeviceCaps::new();
+    let caps = build_ptp_caps(&profile, &identity);
+    for key in [
+        btn::BTN_TOOL_FINGER,
+        btn::BTN_TOOL_DOUBLETAP,
+        btn::BTN_TOOL_TRIPLETAP,
+        btn::BTN_TOOL_QUADTAP,
+        btn::BTN_TOOL_QUINTTAP,
+    ] {
+        if !caps.has(EventType::Key, key) {
+            return TestResult::Fail("touchpad is missing a supported finger-count key");
+        }
+    }
+    for (st, mt, resolution) in [
+        (abs::ABS_X, abs::ABS_MT_POSITION_X, 12),
+        (abs::ABS_Y, abs::ABS_MT_POSITION_Y, 39),
+    ] {
+        if caps.abs_info(st).map(|i| i.res) != Some(resolution)
+            || caps.abs_info(st) != caps.abs_info(mt)
+        {
+            return TestResult::Fail("touchpad resolution or MT/ST axis metadata differs");
+        }
+    }
+    profile.contacts[0].x.as_mut().unwrap().unit = 0;
+    if build_ptp_caps(&profile, &identity)
+        .abs_info(abs::ABS_X)
+        .map(|i| i.res)
+        != Some(0)
+    {
+        return TestResult::Fail("unsupported physical units must remain unknown");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/i2c-hid",
+    smoke_ptp_caps_finger_tools_and_physical_resolution
+);
+
 fn smoke_hid_goodix_ptp_publication_buttonpad() -> TestResult {
     use crate::hid_goodix::{classify_device, GOODIX_GT7868Q_01E8, GOODIX_VENDOR_ID};
     use crate::hid_multitouch::MtClass;
@@ -7987,6 +8101,7 @@ mod psmouse_smokes {
     struct FakePs2 {
         sent: Vec<u8>,
         replies: VecDeque<u8>,
+        trackpoint: Option<[u8; 2]>,
     }
 
     impl FakePs2 {
@@ -7994,6 +8109,7 @@ mod psmouse_smokes {
             Self {
                 sent: Vec::new(),
                 replies: replies.iter().copied().collect(),
+                trackpoint: None,
             }
         }
     }
@@ -8001,6 +8117,13 @@ mod psmouse_smokes {
     impl Ps2Transport for FakePs2 {
         fn send(&mut self, byte: u8) -> bool {
             self.sent.push(byte);
+            if byte == 0xE1 {
+                let Some(reply) = self.trackpoint else {
+                    return false;
+                };
+                self.replies.push_front(reply[1]);
+                self.replies.push_front(reply[0]);
+            }
             true
         }
 
@@ -8008,6 +8131,70 @@ mod psmouse_smokes {
             self.replies.pop_front()
         }
     }
+
+    // This is the actual negotiation/capability/decoder route. Elan's
+    // secondary ID must claim the device before FF and wheel knocks; its
+    // buttons-only packets must preserve their edges without fake motion.
+    fn smoke_trackpoint_elan_identity_and_buttons() -> TestResult {
+        use crate::{i8042_mouse, psmouse};
+        use narf_input::evdev::{key, prop, EventType, ROUTER};
+        i8042_mouse::__reset_for_test();
+        let mut fake = FakePs2::new(&[0; 9]);
+        fake.trackpoint = Some([3, 0x63]);
+        let (hw, proto) = negotiate_protocol(&mut fake);
+        let mut expected = probe_prefix_sent();
+        expected.pop(); // TrackPoint claims before the fallback FF reset.
+        let wire_ok = hw == PsmouseHardware::TrackPoint
+            && proto == PsmouseProtocol::Standard
+            && fake.sent == expected
+            && fake.replies.is_empty();
+        psmouse::set_detected(hw, proto);
+        let caps = i8042_mouse::mouse_evdev_caps();
+        let identity_ok = caps.name == "TPPS/2 Elan TrackPoint"
+            && caps.id.product == 0x000a
+            && caps.id.version == 0x63
+            && caps.has_prop(prop::POINTER)
+            && caps.has_prop(prop::POINTING_STICK)
+            && prop::POINTING_STICK == 5
+            && prop::TOPBUTTONPAD == 4;
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        i8042_mouse::__seed_mouse_registration_for_test(id, node);
+        // Bit3 is not a framing requirement for Linux's TrackPoint standard
+        // decoder; sign bits can remain set on zero-valued motion bytes.
+        for status in [0x39, 0x38, 0x32, 0x30, 0x34, 0x30] {
+            for byte in [status, 0, 0] {
+                i8042_mouse::feed_byte_for_test(byte);
+            }
+        }
+        let mut edges = Vec::new();
+        let mut motion = false;
+        while let Some(event) = reader.poll_event() {
+            if event.type_ == EventType::Key {
+                edges.push((event.code, event.value));
+            }
+            motion |= event.type_ == EventType::Rel && event.value != 0;
+        }
+        let edges_ok = edges
+            == [
+                (key::BTN_LEFT, 1),
+                (key::BTN_LEFT, 0),
+                (key::BTN_RIGHT, 1),
+                (key::BTN_RIGHT, 0),
+                (key::BTN_MIDDLE, 1),
+                (key::BTN_MIDDLE, 0),
+            ];
+        i8042_mouse::__drop_stale_mouse_registration_for_test();
+        i8042_mouse::__reset_for_test();
+        if !wire_ok || !identity_ok || !edges_ok || motion {
+            return TestResult::Fail("TrackPoint claim/identity/three-button route changed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_trackpoint_elan_identity_and_buttons
+    );
 
     /// SETRATE(rate) wire bytes: [0xF3, rate].
     fn set_rate(rate: u8) -> [u8; 2] {
@@ -8032,6 +8219,8 @@ mod psmouse_smokes {
         // Elantech magic knock: SETDEFAULTS, DISABLE, 3x
         // SETSCALE11, GETINFO.
         sent.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
+        // Secondary-ID probe is rejected by an ordinary mouse.
+        sent.push(0xE1);
         // Reset.
         sent.push(0xFF);
         sent
@@ -8176,6 +8365,7 @@ mod psmouse_smokes {
         }
         want.push(0xE9);
         want.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
+        want.push(0xE1);
         want.push(0xFF);
         want.extend_from_slice(&set_rate(200));
         want.extend_from_slice(&set_rate(100));
@@ -10175,7 +10365,8 @@ mod alps_smokes {
 
     impl Ps2Transport for FakePs2Alps {
         fn send(&mut self, byte: u8) -> bool {
-            self.0.send(byte)
+            let sent = self.0.send(byte);
+            sent && byte != 0xE1
         }
 
         fn recv(&mut self) -> Option<u8> {
@@ -11133,6 +11324,34 @@ impl crate::psmouse::Ps2Transport for FakePs2 {
         self.replies.pop_front()
     }
 }
+
+fn smoke_psmouse_probe_without_power_on_reset() -> TestResult {
+    use crate::psmouse::{probe_device, MouseProbeError};
+    for id in [0, 3, 4, 0xff] {
+        let mut fake = FakePs2::new(&[id]);
+        if probe_device(&mut fake).is_err() || fake.sent != [0xf2, 0xf6] {
+            return TestResult::Fail("GETID/defaults must not require FF/BAT");
+        }
+    }
+    let mut missing_ack = FakePs2::failing(&[], 1);
+    let mut missing_id = FakePs2::new(&[]);
+    let mut wrong_id = FakePs2::new(&[0x47]);
+    if probe_device(&mut missing_ack) != Err(MouseProbeError::GetIdCommand)
+        || probe_device(&mut missing_id) != Err(MouseProbeError::GetIdReply)
+        || probe_device(&mut wrong_id) != Err(MouseProbeError::UnsupportedId(0x47))
+    {
+        return TestResult::Fail("failed device presence probe accepted");
+    }
+    let mut defaults_ack_lost = FakePs2::failing(&[0], 2);
+    if probe_device(&mut defaults_ack_lost).is_err() {
+        return TestResult::Fail("Linux-compatible defaults ACK tolerance changed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/psmouse",
+    smoke_psmouse_probe_without_power_on_reset
+);
 
 /// One sliced command + GETINFO on the wire, spelled out
 /// literally (Linux `psmouse_sliced_command`: `0xE6`, then `0xE8`

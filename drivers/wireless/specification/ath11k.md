@@ -177,6 +177,51 @@ WCN6855 HW2.0/2.1, QCA2066 HW2.1, QCA6698AQ HW2.1), from Linux
 
 ## 3. Public interface
 
+### Module RX and lifecycle control ownership
+
+The module station (`iface_module.rs`) runs independent data-delivery and
+MAC-control workers. A data turn services runtime and drains at most 64
+Ethernet frames under the runtime lock, then drops that lock before host
+RX delivery (64 is NARF's software scheduling budget). A full batch yields
+and drains again without needing another IRQ. Other runtime callers admit
+no further RX batch while Ethernet delivery remains staged; CE/WMI, TX and
+REO status progress continue with zero RX allowance. Terminal collection
+drains only ownership already observed by service, without a second RX poll.
+TX terminal ownership returns use a nonblocking TX-gate acquisition;
+a lifecycle gate held across WMI cannot park RX. MAC MLME, scan cancellation,
+keys and recovery remain serialized by the MAC mutex. This follows Linux
+`drivers/net/wireless/ath/ath11k/pcic.c::ath11k_pcic_ext_grp_napi_poll` and
+its independent NAPI/configuration ownership, at Linux reference
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`.
+
+Suspend, removal and recovery own TX gate before publishing control pause,
+then abort any scan waiter before acquiring MAC. New scan/key/authorization/
+control-port/power-save work is rejected while paused; asynchronous waiters
+recheck after acquiring MAC or TX gate. Stop cancels the firmware scan before
+removing the interface. Resume leaves control paused and `suspended` set
+until firmware, MAC and TX reconstruction complete. A stale firmware notice
+cannot restart a suspended or removed radio. Lock order is TX gate -> MAC
+-> short runtime access; synchronous SME validation/enqueue and reset use
+SME -> ext_ops, with no waits under those IRQ-safe locks. The same short SME
+admission lock orders pause publication, scan-cancellation reset and accepted
+desired power-save state. Pause advances a private 64-bit control epoch;
+deferred scan/connect/disconnect/power-save work retains its admission epoch
+through nested discovery and every MAC/TX wait. Old work is rejected even
+when an entire suspend/resume has completed before it runs. Recovery notices
+are consumed under a runtime-locked epoch check and rechecked after TX gate.
+Paused workers wait on timers rather than an unconsumed IRQ pending bit.
+Linux ordering references are `net/mac80211/pm.c::__ieee80211_suspend`,
+`net/wireless/sysfs.c::wiphy_resume` and ath11k `core.c::ath11k_core_reset` /
+`pci.c::ath11k_pci_remove`, at the same Linux revision. Adapted from NARF
+`iface_module.rs` at revision `207e833c0650a522e6a6c32f4b0338830d362425`
+([NARF source](https://github.com/hodgesds/narf)).
+
+Limits remain explicit: the WIFI-v2 synchronous event result accepts a
+queued key operation; it does not return firmware key-install failures.
+Full mac80211 key replacement/taint/drain semantics are not established by
+these gates. Detaching a host TX owner does not cancel a hardware-submitted
+DP buffer; its DMA remains owned until terminal completion or reset.
+
 `MhiBus::random_nonzero(max) -> Result<u32, MhiError>` supplies secure
 BHI/BHIe sequence IDs. The native provider uses the guarded common entropy
 API and reports MHI step 40 (`ENTROPY`, detail = mask, errno = `EIO`) on
@@ -214,7 +259,13 @@ them.
 - `register()` — registers the three Linux PCI ids.
 - `pci::probe` — identify, bring the function to D0 (`ath11k_pci_claim`'s
   `pci_enable_device`, via `narf_bus::pci::prepare_memory_probe`, before any
-  BAR access), power up, spawn the MHI bring-up task; it
+  BAR access), enable parent memory forwarding before reading the SoC
+  version, power up, spawn the MHI bring-up task; it
+  leaves endpoint and parent BME ungranted during memory-only identification
+  (existing parent BME is preserved), then enables mastering after accepted
+  silicon/reset/MSI setup. This also applies to `ath11k.ko` through
+  `narf_pci_enable`: a disabled firmware bridge must not turn the first direct
+  BAR0+`0x224` version read into an apparent link-down failure. It
   registers the `ath11k` reboot / power-off hook
   (`narf_power::system::register_shutdown_hook`), Linux's
   `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`: ASPM restore,
@@ -225,7 +276,7 @@ them.
   `pci::load_firmware` retries within `FW_WAIT_MS` until trusted loader
   authority and the MHI AMSS image (`firmware-2.bin`'s AMSS IE or
   `amss.bin`) are present before MHI power-up begins — all
-  `ath11k_mhi_register` needs; `m3.bin` and the (signed) board data are
+  `ath11k_mhi_register` needs; `m3.bin` and the board data are
   requested by the QMI handshake when Linux requests them (FW_MEM_READY,
   BDF download).
 - `pci::NativeIo` retains the exact original BusDevice/PCI cap/BAR binding through
@@ -440,16 +491,29 @@ tables.
   to make bounded owned payload copies before parsing or download. `FwBlob` owns
   its copied bytes and original source cap; `AsRef` returns that owned storage
   only while the source epoch remains current, never a registry slice around an
-  invocation. Board/calibration/regulatory roles (`board.bin`, `board-2.bin`,
-  `regdb.bin`, `caldata.bin`, `cal-*.bin`) always require a verified signer even
-  in unsigned-executable developer builds. Executable/container/M3 policy remains
-  the existing firmware registry/build policy; board identity/search order is
-  unchanged. Actual real-registry tests cover those strict roles, epoch denial
-  and owned bytes; native tests share one real cap across actual MHI/CE/DP MMIO
+  invocation. Every firmware role, including board/calibration/device-regdb
+  data, uses central registry admission, matching Linux ath11k's
+  `ath11k_core_firmware_request`/`firmware_request_nowarn` approach. The driver
+  adds no role-specific signer requirement after registry admission. Without
+  `firmware-allow-unsigned`, the registry rejects unsigned NRFW sentinels and
+  raw vendor files; with that explicit developer build flag, already-admitted
+  unsigned assets can be copied by the driver. Invalid or unknown signatures
+  remain rejected by the registry in either profile. This does not change
+  board identity/search order, cap invocation or source-epoch checks.
+  Real-registry fixtures cover production rejection/developer admission,
+  epoch denial and owned bytes; native tests share one real cap across MHI/CE/DP MMIO
   adapters and refuse revoked accesses before invalid ECAM/BAR sizing.
   BDF selection captures one current owned slice, checks offset addition and
   range before download, and rejects a revoked/empty snapshot with BDF_FETCH.
   Caldata and M3 similarly reject empty current snapshots before target DMA/QMI.
+  API-2 load failures are logged with the path and admission errno before
+  the unchanged Linux search proceeds, so a later absent `board.bin` does not
+  conceal an earlier loading failure. Qualcomm device `regdb.bin` and REGDB
+  IEs are firmware inputs, distinct from the host's Linux `regulatory.db`.
+  The latter remains authenticated at build time against upstream public
+  certificates by `firmware/build.rs`; wireless policy consumes that immutable
+  kernel asset. Central admission, trusted roots, and that verification path
+  are unchanged, and no local signing key is needed for developer images.
   A real-cap fixture revokes between board offset parsing and transfer snapshot,
   proving bounded failure without a slice panic, target allocation or traffic.
 - `fw` — `firmware-N.bin` (Linux `fw.{c,h}`): `parse_api_n`
@@ -1721,16 +1785,44 @@ parking, rather than copying its complete state through each control poll.
 The original transport, capability and cancellation owners remain attached.
 Every locked step is synchronous; waits happen on the
 interrupt source with the lock released (`Shared::wait_until`), and each
-step starts with `Rt::service()`:
+step starts with `Rt::service()`. Between retry steps,
+`ce::wait_for_service_turn` waits on the existing IRQ/deadline source and
+then returns one cooperative executor turn, even when an unrelated CE/DP
+interrupt or a NAPI reschedule made the wait immediately ready. The same
+boundary applies while another task owns the detached runtime during
+recovery or HIF power transitions, WMI credit/descriptor retries, firmware
+statistics retries, and the CE service waits used by core bring-up. All
+runtime guards are released before that boundary. The existing builtin
+scheduler or module runtime yield is used directly; there is no nested
+`block_on`, hardware sleep, new timer, or absolute-deadline adjustment.
+A ready predicate, crash completion, and expired/zero timeout still finish
+without this retry yield. This follows Linux reference
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
+`drivers/net/wireless/ath/ath11k/wmi.c::ath11k_wmi_cmd_send`
+(`wait_event_timeout`), `pcic.c::ath11k_pcic_ext_grp_napi_poll` (separate
+bounded NAPI ownership), and
+`kernel/sched/completion.c::do_wait_for_common` (a completion waiter
+schedules independently of its producer). NARF adapts that scheduling
+contract to its shared interrupt future without copying Linux C.
+
+Each service step runs:
 
 1. CE: `ce.service(pending)` (IRQ CEs + poll of the others + timers),
    `core.drain_rx()` (HTC / WMI events queued, HTT queued);
 2. HTT T2H → `dp.htt_t2h_msg_handler` (version, PEER_MAP / UNMAP);
-3. every DP group with rings: `dp.service_srng(grp, 64)` (re-polled
-   while it uses the whole budget, ≤ 8 rounds; a group still at full
-   budget stays NAPI-scheduled, as `ath11k_pcic_ext_grp_napi_poll` without
-   `napi_complete_done`: `DpIrq::reschedule_dp` makes it pending again so
-   the next pass polls it without an interrupt), work on a group whose MSI
+3. every DP group with rings: one `dp.service_srng(grp, remaining)` poll,
+   sharing one `NAPI_BUDGET` (64) RX-work allowance across the entire locked
+   service step. A full poll and every group deferred at zero remaining
+   allowance stay scheduled through `DpIrq::reschedule_dp`, without requiring
+   another hardware interrupt. The next service starts after the group that
+   exhausted the budget, preventing an earlier busy group from starving later
+   RX rings. Zero-budget calls still collect TX completions before returning;
+   they do not enter RX/error/monitor/refill processing. This adapts Linux
+   `pcic.c::ath11k_pcic_ext_grp_napi_poll`'s bounded NAPI owner and
+   `dp_rx.c::ath11k_dp_rx_process_received_packets`'s delivery boundary to
+   NARF's shared runtime lock (reference
+   `b90c984d615e8ce2af96f5b1411a962d83fed2ad`); it adds no queue capacity
+   or hardware interrupt policy. Work on a group whose MSI
    did not fire is counted (`dp_polled_without_irq`, the poll
    fallback); RX MSDUs are classified (the station found again as
    `ath11k_dp_rx_h_find_peer`: `Dp::rx_find_peer` by a non-zero peer id,
@@ -1995,6 +2087,104 @@ Deauthentication / Disassociation from the AP → its reason code +
 `__ieee80211_disconnect`), locally generated; `disassociate` and the
 stop path → 3 (`DEAUTH_LEAVING`), locally generated. The reason
 attribute is omitted for 0, as `nl80211_send_disconnected`.
+
+The loadable station profile carries these same existing counters and rate/
+signal samples through WIFI-v2 `STATION_STATS`: `REGISTER_WIPHY` advertises
+the extension and a module-local task reports at most once every five seconds
+while associated and awake. It uses nonblocking runtime/MAC snapshots, then
+releases the locks before submitting a report. Missing rate, signal and
+association-age samples stay absent. Survey reports contain only real cached
+firmware samples drained by the normal MAC service pass; no diagnostic WMI
+request, MMIO poll, power-save change or synthetic throughput value is added.
+
+The loadable WCN6855 netdev uses the existing owned-frame/backpressure ABI
+(`narf_netif_set_tx_frame_callback`, `narf_netif_set_tx_backpressure`,
+`narf_txf_free`, `narf_txq_op`), with copy-mode lends for TCP's fast path.
+The module holds one generation-checked host Frame/Charge handle per admitted
+Ethernet frame. A separate monotonic ticket follows the copied frame through
+runtime TXQs into the actual selected DP TX buffer; this tag contains no host
+handle and cannot free anything by itself. Each terminal DP release, immediate
+runtime rejection, CoDel/queue-limit drop or explicit purge returns its own
+ticket. The authoritative module owner is removed before its handle is freed,
+so duplicate/stale terminals do nothing. A later completed frame releases its
+own socket charge immediately even if an earlier descriptor remains outstanding;
+there is no admission-order completion frontier and no requested-status-ID scan.
+Exact original Ethernet byte counts feed host sent/completed accounting,
+independently of padded/encapsulated Wi-Fi DMA length. The separate timestamp
+reference carried by an owned-frame offer is released by the callback, including
+when returning a busy frame; the original Frame retains its own request.
+No hardware timestamp facility is advertised.
+
+This follows the per-MSDU ownership in Linux
+`drivers/net/wireless/ath/ath11k/dp_tx.c::ath11k_dp_tx_completion_handler`,
+`ath11k_dp_tx_htt_tx_complete_buf`, `ath11k_dp_tx_free_txbuf` and the per-skb
+free in `net/mac80211/status.c::ieee80211_free_txskb`; socket charges end as in
+`net/ipv4/tcp_output.c::tcp_wfree` (Linux reference
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`). It reuses NARF's existing
+`modules/src/kabi_data.rs` frame/charge contract at revision
+`8e16087caf54b97590fd0bb1ed7710d6ce8f2b80`
+(`https://github.com/hodgesds/narf`), modified 2026-12-05.
+
+The current module admission bound remains 511 original Ethernet frames across
+its pending owners, async submission, software TXQs and outstanding hardware
+buffers. Taking a submission batch does not return that capacity. A full/paused
+admission returns Busy (an owned frame is returned intact; copy mode releases
+its offered charge), so TCP/qdisc can retry after the shared queue wakes.
+The existing queue handles publish stop/sent/completed/reset accounting; freeing
+host handles and running qdisc/TSQ wakeups occurs without module queue or runtime
+locks, because wakeups may synchronously re-enter admission. Submission is
+bounded to 64 copied records per turn; every already-observed terminal is drained
+without waiting for another interrupt. The pending-ID bound is still smaller
+than Linux's independent MSDU IDR and is not a claim of identical capacity or
+measured hardware throughput.
+
+Ordinary module data does not allocate private requested-ACK status IDs.
+Control-port/probe correlation stores the actual `TxIdentity` (selected TCL
+ring, MAC and MSDU) returned with `TxSubmission`, including a ring selected by
+retry. The cookie's POOL_ID denotes a traffic AC, so it must not be decoded as
+the ring. The legacy `Dp::tx` wrapper still returns the unchanged wire cookie;
+DP terminal completion reports identity from its actual ring and cookie fields,
+as Linux selects the skb from that completion ring's own `txbuf_idr`.
+Control-port/probe users retain their independent requested-status map: terminal
+IDs stay reserved until collected/cancelled; a timeout abandons only the response
+and reserves the ID while queued/HW references remain. Fire-and-forget users,
+including the four-address Null probe, explicitly abandon their response.
+Await-based control/probe helpers register an atomic abandonment flag before
+waiting; dropping their Future only marks that flag, without locking or
+servicing the runtime. Terminal handling releases a flagged owner, while the
+normal bounded service pass also reaps a Future dropped after its terminal
+response was queued. The ID remains reserved while software/HW still owns its
+frame. Collection by an await helper also checks that exact registered flag
+identity before taking a response; a reset/reused vdev slot returns `ENODEV` to
+the retired waiter even if a new owner received the same numeric ACK ID.
+Raw-ID consumers keep their explicit collection/cancel contract.
+Firmware `REINJ`/`INSPECT` releases that DP frees also publish terminal dropped
+ownership. Unknown/MEC firmware statuses that retain the DP buffer retain its
+host owner until a real terminal or lifecycle cancellation; no timeout frees
+hardware-owned DMA.
+
+Association, disconnect, recovery, suspend/resume and removal pause admission
+and serialize submission/retirement with a separate async gate. Cancellation
+purges software TXQs and detaches logical host tags from outstanding DP buffers
+under the runtime lock, then frees the authoritative host owners and resets
+queue accounting. Coherent DP buffers stay pinned until hardware completes or
+resets. Tickets never restart across a queue reset, so a stale release cannot
+complete a newer association's owner. Spontaneous loss publishes down/paused
+while still holding MAC, releases MAC before acquiring the TX gate, and rechecks
+link/suspend/failure state under that gate; a newer association or system sleep
+wins over stale loss cleanup.
+
+`Rt::detach_vdev` is the shared definitive stop boundary for native and module
+vifs: purge remaining software TX ownership, release vif-local management state,
+reset link/AP state while preserving the interface address, discard staged
+Ethernet/EAPOL/monitor/MIC receive queues and finish requested statuses. It leaves
+actual DP TX IDs and DMA allocated until hardware terminal/reset. Closed virtual
+interfaces also detach before their worker exits. RX rejects a vif without its
+running attachment, so late peer/device input cannot recreate orphan delivery
+queues or stall sibling RX behind an absent consumer. This adapts Linux
+`net/mac80211/iface.c::ieee80211_do_stop` and the running-interface check in
+`net/mac80211/rx.c` at the reference above to NARF's runtime handoff. Native
+worker turns yield before an already-ready IRQ can start another full pass.
 
 **Open / stop** (`ieee80211_do_open` / `ieee80211_do_stop`):
 `register_pci` installs a registration-fenced

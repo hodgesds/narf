@@ -251,8 +251,18 @@ pub fn dbg_cpu_in_executor(cpu: usize) -> Option<u64>;   // entry cycle
 pub fn dbg_cpu_current_task(cpu: usize) -> u64;
 pub fn dbg_task_origin(task: u64)
     -> Option<(&'static str, &'static core::panic::Location<'static>)>;
+/// Cold queued/parked snapshot: id, static origin/site, home CPU, runnable,
+/// TaskTimes, completed outer polls and stackful slice-start dispatches.
+pub fn task_diagnostics() -> Vec<TaskDiagnostic>;
 pub fn origin_comm(origin: &'static str) -> &'static str;
 ```
+
+`task_diagnostics` retains only accounting accumulator owners while holding
+one queue/parked-map lock at a time, then samples them after dropping all
+queue locks. It returns scalar snapshots and static source metadata, never
+mutable task references. Migration duplicates are deduplicated by TaskId;
+currently polled or inbox-staged tasks may be absent. No dispatch counter,
+policy change, logging, or periodic sampler is installed by this API.
 
 Executor internals are per-CPU queues plus global stealing. The dispatch
 contract folds pending target-CPU wake activations into READY before
@@ -1068,7 +1078,19 @@ pub struct TaskSpec {
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is
-  moved only after it yields back to the executor.
+  moved only after it yields back to the executor. Every poll-return move
+  to a different CPU, including an affinity-forced move without a synchronous
+  wake hint, uses `TaskEnqueueReason::Migrated`. It applies the existing
+  destination virtual-time rebasing and policy notification; a same-CPU return
+  remains `Requeued` and retains its accumulated scheduling debt. This prevents
+  a runnable affinity-pinned worker from importing an unrelated CPU's virtual
+  time and waiting indefinitely behind the destination's local tasks.
+- The Linux compatibility projection places `UserPolicy::Normal` and
+  `UserPolicy::Batch` in the same native `Default` class. `SCHED_BATCH` remains
+  distinct in the ABI/inherited request and retains nice, but cannot become a
+  strict lower-class dependency beneath a normal waiter. Native `Batch` class
+  callers retain their explicit class. Desktop boot configurations select the
+  existing `sched_policy=eevdf` backend for fair service across nice levels.
 - The infallible spawn API validates that an initial mask contains an online
   CPU. A partly offline mask is retained for future hot-plug; if an internal
   caller supplies a wholly stale/offline mask, creation falls back to the

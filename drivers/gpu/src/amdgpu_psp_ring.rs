@@ -180,7 +180,7 @@ impl Io for Mmio {
     }
     fn gfx_boot_status(&mut self) -> Result<GfxBootStatus, Error> {
         let (cp, rlc) = self.gfx_status_regs.ok_or(Error::Unsupported)?;
-        // SAFETY: Layout resolved/bounded the exact GC10/GC12 register banks. These
+        // SAFETY: Layout resolved/bounded the exact GC10/GC11/GC12 register banks. These
         // are read-only status samples, with reset/PM excluded by the owner.
         Ok(unsafe {
             GfxBootStatus {
@@ -199,7 +199,7 @@ struct Engine<I: Io> {
     sequence: u32,
     /// Linux psp_cmd_submit_buf only warns on a nonzero response status on
     /// bare metal ("Some version of PSP FW doesn't write 0 to that field").
-    /// Navi22 follows it for bring-up commands; DESTROY_TMR stays strict
+    /// Navi22 and Phoenix follow it for bring-up commands; DESTROY_TMR stays strict
     /// because a refused teardown must not recycle trusted memory.
     lenient: bool,
 }
@@ -231,7 +231,26 @@ impl<I: Io> Engine<I> {
             .invoke(Op(|| f(io)))
             .map_err(|_| Error::Revoked)
     }
-    async fn response(&mut self, cleanup: bool) -> Result<(), Error> {
+    /// Failure-only snapshot: no serial output or extra MMIO in wait loops.
+    /// Command memory is read only after publication, never before ring init.
+    fn timeout_snapshot(&mut self, phase: &str, words: Option<&[u32; 256]>) {
+        let state = self.state;
+        let sequence = self.sequence;
+        let address = self.memory.address();
+        let snapshot = self.access(|io| {
+            let regs = [CTRL, SOS, WPTR, RING_LO, RING_HI, RING_SIZE].map(|r| io.read(r));
+            let memory = words.map(|_| {
+                io.invalidate();
+                [io.read_mem(FENCE), io.read_mem(COMMAND + 864)]
+            });
+            (regs, memory)
+        });
+        use core::fmt::Write as _;
+        let command = words.map(|w| (w[2], w[10], w[9]));
+        let _ = writeln!(narf_console::Writer,
+            "amdgpu: PSP timeout phase={phase} state={state:?} ring={address:#x} sequence={sequence} cmd/type/bytes={command:x?} ctrl/sos/wptr/lo/hi/size,fence/status={snapshot:x?}");
+    }
+    async fn response(&mut self, cleanup: bool, phase: &str) -> Result<(), Error> {
         let deadline = narf_time::Deadline::after_ms(500);
         #[cfg(feature = "kernel-test")]
         let mut polls = self.io.wait_poll_limit();
@@ -244,17 +263,15 @@ impl<I: Io> Engine<I> {
             if value == u32::MAX {
                 return Err(Error::DeviceGone);
             }
-            if value & RESPONSE != 0 {
-                // linux-lit: 0xffff=GFX_CMD_STATUS_MASK
-                return if value & 0xffff == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::Rejected(value & 0xffff)) // linux-lit: 0xffff=GFX_CMD_STATUS_MASK
-                };
+            // psp_v13_0_4_ring_{create,stop}: poll the complete response
+            // mask, not only bit 31 followed by an early status rejection.
+            if value & 0x8000ffff == RESPONSE {
+                return Ok(());
             }
             #[cfg(feature = "kernel-test")]
             if let Some(left) = &mut polls {
                 if *left == 0 {
+                    self.timeout_snapshot(phase, None);
                     return Err(Error::Timeout);
                 }
                 *left -= 1;
@@ -262,6 +279,7 @@ impl<I: Io> Engine<I> {
                 continue;
             }
             if deadline.expired() {
+                self.timeout_snapshot(phase, None);
                 return Err(Error::Timeout);
             }
             delay(1).await;
@@ -271,12 +289,15 @@ impl<I: Io> Engine<I> {
         if !matches!(self.state, State::Prepared | State::Stopped) {
             return Err(Error::Busy);
         }
+        self.state = State::Starting; // first await/cancellation must prevent replay
         let alive = self.access(|io| io.read(SOS))?;
         if alive == 0 || alive == u32::MAX {
             return Err(Error::DeviceGone);
         }
-        self.response(false).await?;
-        self.state = State::Starting;
+        if let Err(error) = self.response(false, "ready").await {
+            self.state = State::Failed;
+            return Err(error);
+        }
         let address = self.memory.address();
         let preparation = self.access(|io| {
             if !io.setup_hdp() {
@@ -302,7 +323,7 @@ impl<I: Io> Engine<I> {
         })?;
         // PSP11/13/14 require this delay, even for a fast response.
         delay(20).await;
-        let result = self.response(false).await;
+        let result = self.response(false, "ring-create").await;
         self.state = if result.is_ok() {
             State::Ready
         } else {
@@ -383,6 +404,7 @@ impl<I: Io> Engine<I> {
             #[cfg(feature = "kernel-test")]
             if let Some(left) = &mut polls {
                 if *left == 0 {
+                    self.timeout_snapshot("command-fence", Some(words));
                     self.state = State::Failed;
                     return Err(Error::Timeout);
                 }
@@ -391,6 +413,7 @@ impl<I: Io> Engine<I> {
                 continue;
             }
             if deadline.expired() {
+                self.timeout_snapshot("command-fence", Some(words));
                 self.state = State::Failed;
                 return Err(Error::Timeout);
             }
@@ -483,7 +506,7 @@ impl<I: Io> Engine<I> {
         // Teardown may remove existing DMA authority after cap revocation.
         self.io.write(CTRL, DESTROY);
         delay(20).await;
-        self.response(true).await?;
+        self.response(true, "ring-destroy").await?;
         // SAFETY: PSP acknowledged ring destruction, so it cannot access buffers.
         unsafe {
             self.memory.stopped();
@@ -726,6 +749,7 @@ pub(crate) struct Layout {
     pub(crate) nbio: u64,
     pub(crate) invalidate_reg: Option<u64>,
     fb_base: u64,
+    #[allow(dead_code)] // Legacy layout metadata; never a sizing/readback input.
     fb_top: u64,
     fb_offset: u64,
     gfx_status_regs: Option<(u64, u64)>,
@@ -737,26 +761,25 @@ impl Layout {
         authority: &Cap<BusDeviceCap, Write>,
         pool: &Pool,
     ) -> Result<(u64, u64), Error> {
-        let (base, top, offset) = authority
+        let (base, offset) = authority
             .invoke(Op(|| {
                 // SAFETY: constructor bounds the selected DCN/GMC register bank.
                 unsafe {
                     (
                         gpu.regs.read32(self.fb_base),
-                        gpu.regs.read32(self.fb_top),
                         gpu.regs.read32(self.fb_offset),
                     )
                 }
             }))
             .map_err(|_| Error::Revoked)?;
-        if [base, top, offset].contains(&u32::MAX) {
+        if [base, offset].contains(&u32::MAX) {
             return Err(Error::DeviceGone);
         }
         // linux-lit: 0xffffff=GCMC_VM_FB_LOCATION_BASE__FB_BASE_MASK
         let fb_base = (base as u64 & 0xffffff) << 24;
         // amdgpu_gmc_vram_location: vram_end = vram_start + mc_vram_size - 1
         // (RCC_CONFIG_MEMSIZE). FB_LOCATION_TOP is inherited 16 MiB-granular
-        // state; it is read only to detect a removed device.
+        // state and is not consulted, even for device-removal detection.
         let fb_end = fb_base.checked_add(gpu.vram.size).ok_or(Error::Invalid)?;
         // linux-lit: 0xffffff=GCMC_VM_FB_OFFSET__FB_OFFSET_MASK
         let fb_offset = (offset as u64 & 0xffffff) << 24;
@@ -1033,6 +1056,12 @@ impl Layout {
                 cp + u64::from(r.cp_status) * 4,
                 rlc + u64::from(r.rlc_status) * 4,
             ))
+        } else if kind == Kind::Phoenix {
+            // gfx_v11_0_wait_for_rlc_autoload_complete: GC11.0.1 has
+            // its own RLC status offset (0x4e7e), not GC11.0.0's 0x4e82.
+            let gc = bank(gpu, discovery::HW_ID_GC, &[(11, 0, 1)], 0, 0xf40)?;
+            let rlc = bank(gpu, discovery::HW_ID_GC, &[(11, 0, 1)], 1, 0x4e7e)?;
+            Some((gc + 0xf40 * 4, rlc + 0x4e7e * 4))
         } else {
             None
         };
@@ -1389,14 +1418,17 @@ impl Psp {
                     memory,
                     state: State::Prepared,
                     sequence: 0,
-                    lenient: kind.rdna2_profile().is_some(),
+                    lenient: kind.rdna2_profile().is_some() || kind == Kind::Phoenix,
                 },
                 pool: pool.clone(),
                 payload: None,
                 tmr: None,
                 tmr_ready: false,
                 smc_state: SmcState::Absent,
-                smc_resident: matches!(kind, Kind::Raphael | Kind::Rembrandt | Kind::Psp12),
+                smc_resident: matches!(
+                    kind,
+                    Kind::Phoenix | Kind::Raphael | Kind::Rembrandt | Kind::Psp12
+                ),
                 gfx_state: GfxLoadState::Absent,
                 gfx_status: None,
                 media_firmware: MediaFirmware::default(),
@@ -1672,6 +1704,27 @@ impl Psp {
         })?;
         self.session.load_gfx(&images).await
     }
+    pub(crate) fn is_phoenix(&self) -> bool {
+        self.kind == Kind::Phoenix
+    }
+    /// Phoenix's validated SDMA6/F32 CP/MES/IMU/RLC/media set. The
+    /// caller has quiesced all replaced consumers and retains the pool.
+    pub async fn load_gfx_phoenix(
+        &mut self,
+        firmware: &crate::amdgpu_phoenix_firmware::Firmware,
+    ) -> Result<(), Error> {
+        if !self.is_phoenix() {
+            return Err(Error::Unsupported);
+        }
+        self.session.load_gfx11(firmware).await
+    }
+    /// GC11.0.1's own CP idle/RLC completion status; queue proofs follow.
+    pub async fn wait_gfx_boot_phoenix(&mut self) -> Result<GfxBootStatus, Error> {
+        if !self.is_phoenix() {
+            return Err(Error::Unsupported);
+        }
+        self.session.wait_gfx_boot().await
+    }
     fn check_navi48_firmware(
         &self,
         firmware: &crate::amdgpu_navi48_firmware::Firmware,
@@ -1722,7 +1775,7 @@ impl Psp {
         }
         self.session.wait_gfx_boot().await
     }
-    /// Graphics upload state; remains Absent for Phoenix sessions.
+    /// Graphics upload state for this retained PSP session.
     pub fn gfx_load_state(&self) -> GfxLoadState {
         self.session.gfx_state
     }
@@ -1823,6 +1876,15 @@ impl Psp {
     /// # Safety
     /// Every engine using the TMR must have verified reset. Ring destruction
     /// alone does not stop instruction fetches from trusted memory.
+    /// Stop PSP transport ahead of a reset while quarantining the TMR.
+    /// # Safety
+    /// Exclusive reset ownership; clients remain withdrawn until rebuilt.
+    pub(crate) async unsafe fn stop_for_reset(&mut self) -> Result<(), Error> {
+        // SAFETY: backing remains quarantined even before other engines reset.
+        unsafe { self.session.stop_inner(false).await }
+    }
+    /// # Safety
+    /// Every engine fetching from the TMR must have verified reset.
     pub async unsafe fn stop(&mut self) -> Result<(), Error> {
         // SAFETY: caller guarantees quiescence of every TMR consumer.
         unsafe { self.session.stop().await }
@@ -2060,6 +2122,62 @@ impl<I: Io> Session<I> {
         };
         result
     }
+    async fn load_gfx11(
+        &mut self,
+        firmware: &crate::amdgpu_phoenix_firmware::Firmware,
+    ) -> Result<(), Error> {
+        if self.gfx_state != GfxLoadState::Absent
+            || !self.smc_ready()
+            || !self.tmr_ready
+            || self.engine.state != State::Ready
+            || self.payload.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        // Validate the complete set before the first irreversible upload.
+        firmware.validate().map_err(|_| Error::Invalid)?;
+        self.gfx_state = GfxLoadState::Loading;
+        let result = self.load_gfx11_inner(firmware).await;
+        self.gfx_state = if result.is_ok() {
+            GfxLoadState::Accepted
+        } else {
+            GfxLoadState::Failed
+        };
+        result
+    }
+    async fn load_gfx11_inner(
+        &mut self,
+        firmware: &crate::amdgpu_phoenix_firmware::Firmware,
+    ) -> Result<(), Error> {
+        use crate::amdgpu_phoenix_firmware::Source;
+        // One parsed image at a time keeps the poll frame bounded; the
+        // complete immutable set was checked before Loading was published.
+        for source in Source::ALL {
+            let image = firmware.image(source).map_err(|_| Error::Invalid)?;
+            for payload in image.payloads() {
+                let kind = payload.firmware_type();
+                let reply = self
+                    .load_ip(payload.bytes(), kind)
+                    .await
+                    .inspect_err(|error| {
+                        use core::fmt::Write as _;
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: PSP firmware {source:?} type={kind} bytes={:#x}: {error:?}",
+                            payload.bytes().len()
+                        );
+                    })?;
+                if matches!(kind, 13 | 51) {
+                    self.record_media(reply, kind, payload.bytes().len() as u64)?;
+                }
+                if kind == 8 {
+                    // amdgpu_psp.c: start immediately after UCODE_ID_RLC_G.
+                    self.engine.submit(&command(0x21, &[])).await?;
+                }
+            }
+        }
+        Ok(())
+    }
     async fn load_gfx12(
         &mut self,
         images: &[crate::amdgpu_navi48_ucode::Image<'_>; 11],
@@ -2252,6 +2370,14 @@ impl<I: Io> Session<I> {
         }
         self.gfx_state = GfxLoadState::Checking;
         let result = self.wait_gfx_boot_inner().await;
+        if let Err(error) = result {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: PSP RLC autoload {error:?}, CP/RLC={:x?}",
+                self.gfx_status
+            );
+        }
         self.gfx_state = if result.is_ok() {
             GfxLoadState::BootComplete
         } else {
@@ -2292,6 +2418,10 @@ impl<I: Io> Session<I> {
     /// Every engine using this TMR (including DMUB) must have verified reset.
     /// Ring destruction alone does not stop instruction fetches from the TMR.
     async unsafe fn stop(&mut self) -> Result<(), Error> {
+        // SAFETY: inherited all-engines-stopped contract.
+        unsafe { self.stop_inner(true).await }
+    }
+    async unsafe fn stop_inner(&mut self, all_engines_stopped: bool) -> Result<(), Error> {
         if self.tmr.is_some() {
             if self.engine.state != State::Ready {
                 return Err(Error::Busy);
@@ -2301,7 +2431,9 @@ impl<I: Io> Session<I> {
             if let Some(mut tmr) = self.tmr.take() {
                 // SAFETY: caller stopped all engines; PSP acknowledged TMR release.
                 unsafe {
-                    tmr.stopped();
+                    if all_engines_stopped {
+                        tmr.stopped();
+                    }
                 }
             }
         }

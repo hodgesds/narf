@@ -133,8 +133,9 @@ pub fn netif_register(
 /// only through the lifecycle/domain gate, and only while the context is
 /// live.
 fn netif_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-    // No offload is advertised, as for the bus netif bridge.
-    if meta != narf_net::TxMeta::plain() {
+    // No offload is advertised, as for the bus netif bridge. The optional
+    // batching hint needs no driver work and must not drop ordinary frames.
+    if meta.with_more(false) != narf_net::TxMeta::plain() {
         return Err(());
     }
     let (owner, callback) = NETIFS

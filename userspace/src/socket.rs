@@ -14737,6 +14737,124 @@ kernel_test_in!(
     smoke_wired_tcp_send_backpressure_drives_readiness
 );
 
+/// readv/writev and nonblocking write must report the same TCP errno as
+/// recv/send. Rust async clients use these paths after a connection is
+/// established; collapsing a reset into EINVAL hides the transport failure.
+fn smoke_wired_tcp_vector_syscalls_preserve_errors_and_prefixes() -> TestResult {
+    use crate::abi_test_support::{a0, a2, call, with_setup, FAKE_TASK};
+    use crate::syscall::Syscall;
+    use narf_net::tcp::core::{__install_test_tcb, __with_tcb, __with_tcb_mut};
+    use narf_net::tcp_stack::{release, remove_tcb, TcpState};
+
+    with_setup(|| {
+        let id = __install_test_tcb(
+            [10, 0, 2, 15],
+            31_126,
+            [10, 0, 2, 2],
+            443,
+            TcpState::Established,
+        );
+        let socket = SocketFile::new(AF_INET, SOCK_STREAM);
+        *socket.state.lock() = SocketState::InetWired {
+            tcb_id: id,
+            peer_addr: u32::from_be_bytes([10, 0, 2, 2]),
+            peer_port: 443,
+        };
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: socket.clone(),
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR | crate::fd::O_NONBLOCK,
+            },
+        )
+        .ok_or("install TCP fixture fd")?;
+        let result = (|| {
+            let mut first = *b"ab";
+            let mut second = *b"cdef";
+            let iovecs = [
+                [first.as_mut_ptr() as u64, first.len() as u64],
+                [second.as_mut_ptr() as u64, second.len() as u64],
+            ];
+            for nonblock in [true, false] {
+                crate::fd::with_table(FAKE_TASK, |table| {
+                    table.get_mut(fd).unwrap().status_flags =
+                        crate::fd::O_RDWR | if nonblock { crate::fd::O_NONBLOCK } else { 0 };
+                });
+                for errno in [104, 110, 113] {
+                    // ECONNRESET, ETIMEDOUT, EHOSTUNREACH
+                    for syscall in [Syscall::Readv, Syscall::Writev, Syscall::Write] {
+                        __with_tcb_mut(id, |t| t.sk_err = errno).unwrap();
+                        let args = if syscall == Syscall::Write {
+                            a2(fd as u64, first.as_ptr() as u64, first.len() as u64)
+                        } else {
+                            a2(fd as u64, iovecs.as_ptr() as u64, iovecs.len() as u64)
+                        };
+                        if call(syscall.raw(), args) != Some(-(errno as i64)) {
+                            return Err("TCP scalar/vector syscall changed the protocol errno");
+                        }
+                    }
+                }
+            }
+            crate::fd::with_table(FAKE_TASK, |table| {
+                table.get_mut(fd).unwrap().status_flags = crate::fd::O_RDWR | crate::fd::O_NONBLOCK;
+            });
+            __with_tcb_mut(id, |t| {
+                t.snd_wnd = 0;
+                t.notsent_lowat = 4;
+            })
+            .unwrap();
+            let vector = a2(fd as u64, iovecs.as_ptr() as u64, iovecs.len() as u64);
+            if call(Syscall::Writev.raw(), vector) != Some(4) {
+                return Err("TCP writev did not return the accepted cross-iovec prefix");
+            }
+            if !__with_tcb(id, |t| {
+                let (a, b) = t.send_buf.unsent_slices(4);
+                a.iter().chain(b).copied().eq(b"abcd".iter().copied())
+            })
+            .unwrap()
+            {
+                return Err("TCP writev changed bytes across an iovec boundary");
+            }
+            if call(Syscall::Writev.raw(), vector) != Some(-11) {
+                return Err("a full TCP vector send queue did not return EAGAIN");
+            }
+            __with_tcb_mut(id, |t| {
+                t.rcv_nxt = t.recv_buf.accept(t.rcv_nxt, b"xyzw", t.rcv_nxt);
+                t.sk_err = 104;
+            })
+            .unwrap();
+            if call(Syscall::Readv.raw(), vector) != Some(4)
+                || first != *b"xy"
+                || second[..2] != *b"zw"
+            {
+                return Err("TCP readv did not scatter queued bytes before the pending error");
+            }
+            if call(Syscall::Readv.raw(), vector) != Some(-104)
+                || call(Syscall::Readv.raw(), vector) != Some(-11)
+            {
+                return Err("TCP readv did not consume the pending reset once then return EAGAIN");
+            }
+            __with_tcb_mut(id, |t| t.fin_sent = true).unwrap();
+            if call(Syscall::Writev.raw(), vector) != Some(-32)
+                || crate::handlers::signal_pending_bits(FAKE_TASK) & (1 << 12) == 0
+            {
+                return Err("TCP writev did not preserve EPIPE and SIGPIPE");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        remove_tcb(id);
+        release(id);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_wired_tcp_vector_syscalls_preserve_errors_and_prefixes
+);
+
 /// Process exit drops its fd table instead of issuing `close(2)` one fd at a
 /// time. The final SocketFile drop must therefore close an off-box TCP TCB
 /// too; otherwise a peer FIN leaves a permanent CLOSE-WAIT entry after every

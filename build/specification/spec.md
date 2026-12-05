@@ -131,6 +131,14 @@ kernel IPC. CI checks both native-ring feature configurations.
   selected regular kernel file without rebuilding the shared target artifact.
   It reports the selected path and SHA-256. Firmware initramfs construction
   still uses the build options; the caller must supply a compatible kernel.
+- `cargo narf smoke cachyos-root-smoke --luks` selects the 21ME-style
+  fixture: a GPT ESP and LUKS1 container with an ext4 root, installer-style
+  crypttab/fstab, and key file. It types the fixture passphrase through the
+  emulated PS/2 keyboard and checks the boot-published mapping, udev identity
+  and links, cryptsetup state, mounted root source, and refusal to remove the
+  in-use mapping. The fixture is root-ro; `--rw`, `--disk`, and `--interactive`
+  conflict with `--luks`. Failed systemd units fail this variant after its
+  default shutdown and root/decoy integrity checks have run.
 - `XTASK_STAGE_BIN=/host/path[:guest/path] cargo narf run run-interactive ...`
   adds one executable host file to the generated initramfs. With no guest path
   it is installed as `/usr/bin/<basename>`, and the boot shell searches

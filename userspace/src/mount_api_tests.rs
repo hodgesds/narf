@@ -124,7 +124,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
     let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(root_released.clone()));
     // An independently retained namespace mount must survive handle close.
     let namespace_mount = fs.clone();
-    let root = dir_identity(&fs.root());
+    let root = MountRoot::of(&fs);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|mounts| {
         mounts.insert(
@@ -207,7 +207,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     const TASK: u64 = 0x4d4f_554e_5402;
     let released = Arc::new(AtomicUsize::new(0));
     let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(released.clone()));
-    let root = dir_identity(&fs.root());
+    let root = MountRoot::of(&fs);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|mounts| {
         mounts.insert(

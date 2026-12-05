@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 
+//! Laptop power-supply/error semantics checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+//! drivers/power/supply/power_supply_sysfs.c::power_supply_show_property and
+//! fs/sysfs/file.c::sysfs_kf_seq_show/sysfs_kf_read. This is a semantic
+//! reference for NARF-owned kobjects and fallible attributes; no C is copied.
+//!
 //! `SysFs` — Linux-shaped `/sys` kobject hierarchy.
 //!
 //! Implements the kobject tree that gives userspace a structured view of
@@ -1354,18 +1359,13 @@ pub fn refresh_block_devices() {
             )
         });
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
-        let dm_identity = if let Some(info) = crate::device_mapper::mapping_info(name) {
+        // A mapping's identity is its `dm/` directory, which `10-dm.rules`
+        // reads (`TEST=="dm"`, `$attr{dm/name}`). Linux `dm-<minor>` uevents
+        // carry only the generic block variables: `/dev/mapper/<name>` is
+        // udev's to create, on the resume CHANGE (see `dm_activated`).
+        if crate::device_mapper::mapping_info(name).is_some() {
             add_dm_attrs(&kobj, name, dev.dev_id);
-            format!(
-                "DM_NAME={}\nDM_UUID={}\nDM_SUSPENDED={}\nDEVLINKS=/dev/mapper/{}\n",
-                info.name,
-                info.uuid,
-                u8::from(info.suspended),
-                info.name
-            )
-        } else {
-            String::new()
-        };
+        }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
         // an ADD carrying the block dev_t; without them udev can't create
@@ -1375,7 +1375,7 @@ pub fn refresh_block_devices() {
         add_writable_uevent(
             &kobj,
             format!(
-                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}{dm_identity}",
+                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}",
             ),
         );
         kobj.add_symlink(
@@ -2094,29 +2094,67 @@ pub fn populate_pci_devices() {
 /// `/sys/devices/...` event even if the early userspace trigger helper cannot
 /// run. Re-emitting ADD is safe because udev's device-database update is
 /// idempotent.
+///
+/// A device-mapper mapping the kernel activated at boot
+/// ([`crate::device_mapper::activate_boot_root`]) is followed by its resume
+/// CHANGE, as `dm_create` (ADD) and `do_resume` (CHANGE + `DM_COOKIE`) order
+/// them on Linux.
 pub fn emit_block_device_add_events() -> usize {
-    let root = get_root();
-    let Some(devices) = root.get_child("devices") else {
-        return 0;
-    };
-    let Some(virtual_devices) = devices.get_child("virtual") else {
-        return 0;
-    };
-    let Some(virtual_block) = virtual_devices.get_child("block") else {
-        return 0;
-    };
+    BLOCK_ADDS_EMITTED.store(true, core::sync::atomic::Ordering::Release);
     let mut count = 0;
     for entry in narf_block::block_devices() {
-        let parent = match partition_parent(&entry) {
-            Some(disk) => virtual_block.get_child(disk),
-            None => Some(virtual_block.clone()),
-        };
-        if let Some(kobj) = parent.and_then(|p| p.get_child(entry.name)) {
+        if let Some(kobj) = block_kobject(&entry) {
             kobject_emit_uevent(&kobj, UeventAction::Add);
             count += 1;
+            emit_dm_activation(&kobj, entry.name);
         }
     }
     count
+}
+
+/// Set once boot has queued the block ADD events (the coldplug window).
+static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// The canonical `/sys/devices/virtual/block/...` kobject of `entry`.
+fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
+    let virtual_block = get_root()
+        .get_child("devices")?
+        .get_child("virtual")?
+        .get_child("block")?;
+    let parent = match partition_parent(entry) {
+        Some(disk) => virtual_block.get_child(disk)?,
+        None => virtual_block,
+    };
+    parent.get_child(entry.name)
+}
+
+/// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the
+/// CHANGE carrying `DM_COOKIE` that `10-dm.rules` acts on, emitted once.
+fn emit_dm_activation(kobj: &Kobject, registry_name: &str) {
+    if let Some(cookie) = crate::device_mapper::take_activation_cookie(registry_name) {
+        let cookie = format!("{cookie}");
+        kobject_emit_uevent_env(kobj, UeventAction::Change, &[("DM_COOKIE", &cookie)]);
+    }
+}
+
+/// A boot-activated mapping `registry_name` was published. Before boot
+/// queues the block ADD events, its ADD and resume CHANGE go out with them,
+/// in order; afterwards (a root mounted later) they go out now.
+pub fn dm_activated(registry_name: &str) {
+    if !BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let Some(entry) = narf_block::block_devices()
+        .into_iter()
+        .find(|e| e.name == registry_name)
+    else {
+        return;
+    };
+    if let Some(kobj) = block_kobject(&entry) {
+        kobject_emit_uevent(&kobj, UeventAction::Add);
+        emit_dm_activation(&kobj, registry_name);
+    }
 }
 
 // Lock order: NET_PUBLICATION -> IFACES (via `net_snapshots` / `net_snapshot`).
@@ -5075,61 +5113,11 @@ pub fn populate_leds() {
     }
 }
 
-/// Populate `/sys/class/power_supply/<name>/` for a mains adapter (`AC`) and a
-/// battery (`BAT0`). upower reads exactly these attrs.
-///
-/// Values are realistic fixed laptop readings (microvolt / microwatt-hour).
-/// Each device gets a `subsystem` symlink → `../../../class/power_supply`
-/// (mirroring the input/drm class wiring). Linux ref:
-/// `power_supply_sysfs.c`, Documentation/ABI/testing/sysfs-class-power-supply.
+/// Create the power-supply class. Real power drivers publish enumerated
+/// supplies; a VM or a machine without a battery must not acquire a fake BAT0.
+/// Refresh leaves existing driver-owned attributes and uevents intact.
 pub fn populate_power_supply() {
-    let class = class_register("power_supply");
-
-    // ── AC / mains adapter ────────────────────────────────────────────────
-    {
-        let ac = class_device_register(class.clone(), "AC");
-        kobject_add_attr(&ac, "type", || "Mains\n".to_string());
-        kobject_add_attr(&ac, "online", || "1\n".to_string());
-        // subsystem → /sys/class/power_supply (three levels up from the device).
-        ac.add_symlink("subsystem", "../../../class/power_supply");
-        add_writable_uevent(
-            &ac,
-            "POWER_SUPPLY_NAME=AC\n\
-             POWER_SUPPLY_TYPE=Mains\n\
-             POWER_SUPPLY_ONLINE=1\n"
-                .to_string(),
-        );
-    }
-
-    // ── BAT0 / battery ────────────────────────────────────────────────────
-    {
-        let bat = class_device_register(class.clone(), "BAT0");
-        kobject_add_attr(&bat, "type", || "Battery\n".to_string());
-        kobject_add_attr(&bat, "status", || "Full\n".to_string());
-        kobject_add_attr(&bat, "present", || "1\n".to_string());
-        kobject_add_attr(&bat, "capacity", || "100\n".to_string());
-        kobject_add_attr(&bat, "capacity_level", || "Full\n".to_string());
-        kobject_add_attr(&bat, "technology", || "Li-ion\n".to_string());
-        // Realistic microwatt-hour / microvolt integer readings.
-        kobject_add_attr(&bat, "energy_full", || "50000000\n".to_string());
-        kobject_add_attr(&bat, "energy_now", || "50000000\n".to_string());
-        kobject_add_attr(&bat, "voltage_now", || "12000000\n".to_string());
-        bat.add_symlink("subsystem", "../../../class/power_supply");
-        add_writable_uevent(
-            &bat,
-            "POWER_SUPPLY_NAME=BAT0\n\
-             POWER_SUPPLY_TYPE=Battery\n\
-             POWER_SUPPLY_STATUS=Full\n\
-             POWER_SUPPLY_PRESENT=1\n\
-             POWER_SUPPLY_CAPACITY=100\n\
-             POWER_SUPPLY_CAPACITY_LEVEL=Full\n\
-             POWER_SUPPLY_TECHNOLOGY=Li-ion\n\
-             POWER_SUPPLY_ENERGY_FULL=50000000\n\
-             POWER_SUPPLY_ENERGY_NOW=50000000\n\
-             POWER_SUPPLY_VOLTAGE_NOW=12000000\n"
-                .to_string(),
-        );
-    }
+    class_register("power_supply");
 }
 
 /// Create the thermal class; the power subsystem publishes real thermal
@@ -6258,6 +6246,7 @@ kernel_test_in!(
 /// after one of these resets.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    BLOCK_ADDS_EMITTED.store(false, core::sync::atomic::Ordering::Release);
     BLOCK_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;

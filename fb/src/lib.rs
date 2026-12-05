@@ -464,6 +464,9 @@ pub fn register_generic(fb: narf_graphics_driver::generic::GenericFb) {
     }
     #[cfg(feature = "amdgpu")]
     narf_drivers_gpu::amdgpu_platform::record_boot_framebuffer(fb);
+    // sysfb: the firmware framebuffer simpledrm publishes as a DRM card when
+    // no native display driver registers one.
+    narf_drivers_gpu::sysfb::record_boot_framebuffer(fb);
     // A GOP console inside an Intel LMEM BAR stays out of the VRAM pool.
     #[cfg(feature = "intel")]
     narf_drivers_gpu::intel_gpu_vram::record_boot_framebuffer(fb);

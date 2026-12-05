@@ -24,6 +24,14 @@ and in-tree fallbacks. The kernel scans the staged initramfs before PCI
 probes so drivers can load boot-critical firmware. Name resolution rejects empty, absolute, or `..`-bearing
 names so a driver can never escape the firmware namespace.
 
+`request()` is Linux's `request_firmware`: it looks one name up in the
+mounted root's `/lib/firmware` (`<name>`, then `<name>.zst`, under
+`updates/` first), following `/lib -> usr/lib` and per-file symlinks, and
+then opens it. `.zst` files are decompressed in the kernel by the bounded
+decoder in [`lookup/`](./lookup) (`narf-firmware-lookup`, host-tested).
+A raw distro file has no signature, so it is admitted only where unsigned
+blobs are; `.xz` is not supported.
+
 Every blob is verified before it is handed out. Signature checking uses
 `narf-crypto` against a set of trusted Ed25519 signer keys embedded at
 build time and registered before discovery runs; a blob trailer carries
@@ -42,8 +50,9 @@ surface, `narf-crypto` for signature verification, `narf-io` for the
 DMA-coherent backing memory, `narf-rcu` for safe reclaim, and
 `narf-filesystem` / `narf-initramfs` / `narf-init` / `narf-scheduler` for
 discovery and boot wiring. The `firmware-allow-unsigned` feature accepts
-the all-zero developer sentinel signature for developer and CI builds —
-every hand-out of an unsigned blob emits a warning — and is left off in
-production so the registry rejects anything unsigned.
+the all-zero developer sentinel signature, and raw distro files found by
+`request()`, for developer and CI builds — every hand-out of an unsigned
+blob emits a warning — and is left off in production so the registry
+rejects anything unsigned.
 
 - Spec: [`specification/spec.md`](./specification/spec.md)

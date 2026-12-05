@@ -16,8 +16,8 @@ esac
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
 case "$boot_id" in ''|*[!a-fA-F0-9-]*) exit 1 ;; esac
 output=/narf-diagnostics/plasma-$boot_id
-mkdir -p "$output/process-maps" || exit 1
-printf 'capture-version: 13-netlog\n' > "$output/capture-version.txt"
+mkdir -p "$output/process-maps" "$output/mesa-stacks" || exit 1
+printf 'capture-version: 16-cpu-accounting\n' > "$output/capture-version.txt"
 
 # Keep stream writes bounded and batched: dmesg's per-line writes otherwise
 # force repeated root-filesystem transactions while other services page in.
@@ -137,8 +137,9 @@ kwin_read_snapshots() {
 }
 
 process_snapshots() {
-    local round=0 process comm field thread sample pid
-    local -A mapped_comm=()
+    local round=0 process comm field thread sample pid line nr rsp rip key dest count
+    local -A mapped_comm=() mesa_stack_seen=() mesa_stack_count=()
+    local -a mesa_syscall=()
     while :; do
         # One append per sample: many tiny Btrfs writes distort boot timing.
         printf -v sample '\n===== process sample %d =====\nuptime: %s\n' "$round" "$(</proc/uptime)"
@@ -149,7 +150,7 @@ process_snapshots() {
                 pid=${process##*/}
                 printf -v sample '%spid=%s comm=%s\n' "$sample" "$pid" "$comm"
                 case "$comm" in
-                    systemd|plasmalogin*|plasma-login*|startplasma*|kwin*|plasma*|ksplash*|kded*|konsole*|cachyos-hello|systemd-execut*|systemd-tmpfile*|mount|\(mount\)|dbus*|systemd-logind|systemd-journal*|journalctl|timeout|NetworkManager|wpa_supplicant)
+                    systemd|plasmalogin*|plasma-login*|startplasma*|kwin*|plasma*|ksplash*|kded*|konsole*|cachyos-hello|systemd-execut*|systemd-tmpfile*|mount|\(mount\)|dbus*|systemd-logind|systemd-journal*|journalctl|timeout|NetworkManager|wpa_supplicant|mesa_amd_probe)
                         for field in status syscall wchan; do
                             if [ -r "$process/$field" ]; then
                                 printf -v sample '%s%s:\n%s\n' "$sample" "$field" "$(<"$process/$field")"
@@ -163,6 +164,41 @@ process_snapshots() {
                                     printf -v sample '%s  %s: %s\n' "$sample" "$field" "$(<"$thread/$field")"
                                 fi
                             done
+                            # Keep the CPU/affinity/accounting state of the
+                            # probe's initialization owner even when syscall
+                            # reports "running". Only this bounded one-shot
+                            # probe gets these extra cold-path reads.
+                            if [ "$comm" = mesa_amd_probe ]; then
+                                for field in status stat sched; do
+                                    if [ -r "$thread/$field" ]; then
+                                        printf -v sample '%s  %s:\n%s\n' "$sample" "$field" "$(<"$thread/$field")"
+                                    fi
+                                done
+                            fi
+                            # Only the one-shot rendering gate: retain bounded
+                            # userspace stacks for a wait in Mesa or a DRM ioctl.
+                            # No trap hooks or kernel/hardware memory access.
+                            if [ "$comm" = mesa_amd_probe ] && [ -r "$thread/syscall" ]; then
+                                line=$(<"$thread/syscall")
+                                read -r -a mesa_syscall <<< "$line"
+                                nr=${mesa_syscall[0]-}
+                                rsp=${mesa_syscall[7]-}
+                                rip=${mesa_syscall[8]-}
+                                key=${thread##*/}-$nr-$rsp-$rip
+                                count=${mesa_stack_count[${thread##*/}]-0}
+                                if [[ $nr =~ ^[0-9]+$ && $rsp =~ ^0x[0-9a-fA-F]+$ ]] &&
+                                   ((rsp > 0 && rsp < 0x0000800000000000 && count < 4)) &&
+                                   [ "${mesa_stack_seen[$key]-}" != 1 ]; then
+                                    mesa_stack_seen[$key]=1
+                                    mesa_stack_count[${thread##*/}]=$((count+1))
+                                    dest="$output/mesa-stacks/pid-$pid-tid-${thread##*/}-sample-$round"
+                                    printf 'pid=%s tid=%s syscall=%s\n' "$pid" "${thread##*/}" "$line" > "$dest.txt"
+                                    cat "$process/maps" > "$dest.maps"
+                                    # A fault while reading the target stack must
+                                    # not hold up the independent process stream.
+                                    timeout --kill-after=1s 2s dd if="$process/mem" of="$dest.bin" iflag=skip_bytes,count_bytes skip="$((rsp))" count=4096 status=none &
+                                fi
+                            fi
                         done
                         if [ "${mapped_comm[$pid]-}" != "$comm" ] && [ -r "$process/maps" ]; then
                             cat "$process/maps" > "$output/process-maps/$pid.maps"
@@ -173,6 +209,80 @@ process_snapshots() {
             done
             printf '%s' "$sample" | batched_stream >> "$output/processes.log"
         } 2>> "$output/process-errors.log"
+        ((round++))
+        sleep 10
+    done
+}
+
+# Read only existing cold diagnostics. Each file, scan and output is bounded;
+# a missing/unsupported proc node never stops the independent capture streams.
+cpu_snapshots() {
+    local round=0 sample path text process pid thread tid row rest user system start delta i j scanned scan_started
+    local -a fields=() top_path=() top_delta=() top_stat=()
+    local -A previous_system=() previous_start=() current_system=() current_start=()
+    while ((round < 60)); do
+        printf -v sample '\n===== cpu sample %d =====\nuptime: %s\n' "$round" "$(</proc/uptime)"
+        # Reading tasks also arms existing on-demand in-syscall tracking before
+        # a later desktop thread can enter a long-running kernel operation.
+        for path in /proc/narf/tasks /proc/stat /proc/schedstat /proc/interrupts; do
+            [ -r "$path" ] || continue
+            text=$(timeout --kill-after=1s 2s head -c 65536 "$path" 2>/dev/null) || text+=$'\n[read incomplete]'
+            printf -v sample '%s%s:\n%s\n' "$sample" "$path" "$text"
+        done
+        current_system=() current_start=() top_path=() top_delta=() top_stat=()
+        scanned=0 scan_started=$SECONDS
+        for process in /proc/[0-9]*; do
+            [ -d "$process/task" ] || continue
+            pid=${process##*/}
+            for thread in "$process"/task/[0-9]*; do
+                # Bound compatible-proc overhead independently of task churn.
+                ((scanned < 4096 && SECONDS - scan_started < 4)) || break 2
+                tid=${thread##*/}
+                [[ $tid =~ ^[0-9]+$ ]] || continue
+                # Some compatibility proc roots enumerate thread aliases too.
+                # Count/sample each visible TID once, not once per alias.
+                [ -n "${current_system[$tid]+present}" ] && continue
+                [ -r "$thread/stat" ] || continue
+                IFS= read -r row 2>/dev/null < "$thread/stat" || continue
+                ((scanned++))
+                rest=${row##*) }
+                read -r -a fields <<< "$rest"
+                user=${fields[11]-} system=${fields[12]-} start=${fields[19]-}
+                [[ $user =~ ^[0-9]+$ && $system =~ ^[0-9]+$ && $start =~ ^[0-9]+$ ]] || continue
+                current_system[$tid]=$system current_start[$tid]=$start
+                [ "${previous_start[$tid]-}" = "$start" ] || continue
+                delta=$((system - ${previous_system[$tid]:-$system}))
+                ((delta > 0)) || continue
+                # Keep only the eight largest system-time deltas. TID reuse
+                # never compares unrelated tasks, and old maps expire each pass.
+                for ((i=0; i<8; i++)); do
+                    ((delta > ${top_delta[$i]:-0})) || continue
+                    for ((j=7; j>i; j--)); do
+                        top_delta[$j]=${top_delta[$((j-1))]:-0}
+                        top_path[$j]=${top_path[$((j-1))]-}
+                        top_stat[$j]=${top_stat[$((j-1))]-}
+                    done
+                    top_delta[$i]=$delta top_path[$i]=$thread top_stat[$i]=$row
+                    break
+                done
+            done
+        done
+        previous_system=() previous_start=()
+        for tid in "${!current_system[@]}"; do
+            previous_system[$tid]=${current_system[$tid]} previous_start[$tid]=${current_start[$tid]}
+        done
+        printf -v sample '%sscanned_threads=%s max_threads=4096 scan_limit_seconds=4\n' "$sample" "$scanned"
+        for ((i=0; i<8; i++)); do
+            thread=${top_path[$i]-}
+            [ -n "$thread" ] || continue
+            printf -v sample '%sbusy_thread=%s delta_system_ticks=%s stat=%s\n' "$sample" "$thread" "${top_delta[$i]}" "${top_stat[$i]}"
+            for path in "$thread/syscall" "$thread/wchan" "$thread/stack"; do
+                [ -r "$path" ] || continue
+                text=$(timeout --kill-after=1s 2s head -c 4096 "$path" 2>/dev/null) || text+=$'\n[read incomplete]'
+                printf -v sample '%s%s:\n%s\n' "$sample" "$path" "$text"
+            done
+        done
+        printf '%s' "$sample" | batched_stream >> "$output/cpu.log"
         ((round++))
         sleep 10
     done
@@ -235,6 +345,7 @@ boot_console_snapshots &
 kernel_snapshots &
 network_snapshots &
 process_snapshots &
+cpu_snapshots &
 kwin_read_snapshots &
 service_snapshots &
 (journalctl -b --no-pager --follow --all -o short-monotonic 2>&1 | batched_stream) > "$output/journal-stream.log" &

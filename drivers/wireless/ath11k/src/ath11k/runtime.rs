@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
+// dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
+// Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame
+// ABI (modules/src/kabi_data.rs), https://github.com/hodgesds/narf,
+// revision 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
 
 //! The running device: the data path wired into bring-up, and the
 //! runtime that owns the core + DP after it — Linux's `ath11k_dp_*`
@@ -32,6 +37,23 @@
 //! (`vdev_tx_attach`, `peer_cleanup`, `set_authorized`, `mgmt_tx_done`,
 //! `set_sta_wme`) are queued ([`SyncOp`]) and applied, in order, at the
 //! start of the next locked step.
+//!
+//! Control/owner waits additionally preserve Linux's scheduling boundary:
+//! reference b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! `drivers/net/wireless/ath/ath11k/wmi.c::ath11k_wmi_cmd_send` waits on
+//! `wait_event_timeout`, and `kernel/sched/completion.c::do_wait_for_common`
+//! schedules a waiter while the separate NAPI owner services data. Our shared
+//! IRQ source can already be ready for a different operation, so each retry
+//! relinquishes the executor through `ce::wait_for_service_turn` after
+//! releasing runtime ownership. No hardware sleep or timeout adjustment is
+//! introduced; this scheduling adaptation copies no Linux C implementation.
+//! The same reference's `pcic.c::ath11k_pcic_ext_grp_napi_poll` and
+//! `dp_rx.c::ath11k_dp_rx_process_received_packets` bound RX before delivery.
+//! NARF adapts that work-owner budget to its one shared runtime lock: one
+//! aggregate NAPI_BUDGET, with deferred groups retained and fairly rotated.
+//! A prior staged Ethernet batch owns that RX turn until delivery drains it;
+//! unrelated control/TX callers may still service CE and reclaim TX, but must
+//! not manufacture additional RX batches behind the delivery owner.
 
 extern crate alloc;
 
@@ -468,10 +490,6 @@ fn he_ru_alloc(tones: u16) -> u8 {
 
 /// `NAPI_POLL_WEIGHT`.
 pub const NAPI_BUDGET: u32 = 64;
-/// NAPI re-polls of one group in one pass before yielding. A group still
-/// at full budget after these rounds stays scheduled
-/// ([`DpIrq::reschedule_dp`]) and is polled again in the next pass.
-pub const DP_MAX_ROUNDS: u32 = 8;
 /// `ATH11K_MON_TIMER_INTERVAL` (ms).
 pub const ATH11K_MON_TIMER_INTERVAL: u64 = 10;
 /// `DP_MON_SERVICE_BUDGET`.
@@ -928,16 +946,137 @@ pub struct VdevRuntime {
     /// Per-vif mac80211 TXQs and their queue-stop reasons.  CSA/CAC on one
     /// AP must never stop another concurrent vdev's traffic.
     pub txq: TxQueues,
-    /// `local->ack_status_frames` for this vif: ACK id → TCL MSDU id.
-    pub ack_frames: Idr<Option<u32>>,
+    /// `local->ack_status_frames` for this vif: ACK id → actual TX buffer.
+    /// Ring/MSDU/MAC are all required: POOL_ID in the cookie is an AC,
+    /// not the selected ring. None reserves queued/uncollected status IDs.
+    pub ack_frames: Idr<Option<super::dp_ring::TxIdentity>>,
     /// Completed requested TX statuses for this vif only.
     pub ack_status: VecDeque<(u32, TxStatus)>,
+    /// Timed-out owners: retain IDs while queued/HW references still exist,
+    /// then silently release at terminal status instead of reusing too soon.
+    ack_abandoned: Vec<u32>,
+    /// Only await-based status owners register a cancellation flag. Raw-ID
+    /// owners remain allocation-free; dropping a Future never locks Rt.
+    ack_waiters: Vec<(u32, Arc<AtomicBool>)>,
     /// Locally detected TKIP Michael failures awaiting the netdev's
     /// cfg80211 `MICHAEL_MIC_FAILURE` notification.
     pub mic_failures: VecDeque<MichaelMicFailure>,
     /// Monitor frames of this vdev's pdev while it is the monitor vdev
     /// (`ath11k_dp_rx_mon_deliver` → the monitor netdev).
     pub monitor_rx: VecDeque<super::dp_mon::MonRxFrame>,
+}
+
+/// A pending control/probe Future owns only this flag, never a runtime
+/// guard. Linux retains the skb until terminal status after its waiter goes
+/// away; dropping this response owner must not recycle the live skb's ID.
+struct AckWaitOwner(Arc<AtomicBool>);
+impl AckWaitOwner {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+}
+impl Drop for AckWaitOwner {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl VdevRuntime {
+    fn register_ack_waiter(&mut self, id: u32, owner: &AckWaitOwner) {
+        self.ack_waiters.push((id, owner.0.clone()));
+    }
+    fn take_waiter_status(
+        &mut self,
+        id: u32,
+        owner: &AckWaitOwner,
+    ) -> Option<Result<TxStatus, i32>> {
+        // A vdev slot can be reset/reused while the old Future is suspended.
+        // Numeric ID equality alone does not authorize consuming its new owner.
+        if !self
+            .ack_waiters
+            .iter()
+            .any(|(known, flag)| *known == id && Arc::ptr_eq(flag, &owner.0))
+        {
+            return Some(Err(ENODEV));
+        }
+        self.take_ack_status(id).map(Ok)
+    }
+    fn reap_ack_waiters(&mut self) {
+        // Bounded by this vdev's requested-status ID space; ordinary data
+        // never populates this list. Remove before abandon can consume status.
+        let mut abandoned = Vec::new();
+        self.ack_waiters.retain(|(id, flag)| {
+            if flag.load(Ordering::Acquire) {
+                abandoned.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in abandoned {
+            self.abandon_ack_status(id);
+        }
+    }
+    pub(crate) fn finish_ack_tx(
+        &mut self,
+        identity: super::dp_ring::TxIdentity,
+        status: TxStatus,
+    ) -> bool {
+        let id = self
+            .ack_frames
+            .ids()
+            .find(|&id| self.ack_frames.find(id) == Some(&Some(identity)));
+        let Some(id) = id else {
+            return false;
+        };
+        self.finish_ack_status(id, status);
+        true
+    }
+    /// Terminal status retains its ID reservation until the original owner
+    /// collects it. Otherwise a new frame can reuse an ID whose old status
+    /// is still queued, and collection/cancellation can steal that new owner.
+    pub(crate) fn finish_ack_status(&mut self, id: u32, status: TxStatus) {
+        let Some(slot) = self.ack_frames.find_mut(id) else {
+            return;
+        };
+        *slot = None;
+        if self.ack_abandoned.contains(&id)
+            || self
+                .ack_waiters
+                .iter()
+                .any(|(known, flag)| *known == id && flag.load(Ordering::Acquire))
+        {
+            self.ack_abandoned.retain(|known| *known != id);
+            self.ack_waiters.retain(|(known, _)| *known != id);
+            self.ack_frames.remove(id);
+            return;
+        }
+        if !self.ack_status.iter().any(|(known, _)| *known == id) {
+            self.ack_status.push_back((id, status));
+        }
+    }
+    pub(crate) fn fail_ack_statuses(&mut self) {
+        let ids: Vec<_> = self.ack_frames.ids().collect();
+        for id in ids {
+            self.finish_ack_status(id, TxStatus::DROPPED);
+        }
+    }
+    pub(crate) fn abandon_ack_status(&mut self, id: u32) {
+        if self.take_ack_status(id).is_none()
+            && self.ack_frames.find(id).is_some()
+            && !self.ack_abandoned.contains(&id)
+        {
+            self.ack_abandoned.push(id);
+        }
+    }
+    pub(crate) fn take_ack_status(&mut self, id: u32) -> Option<TxStatus> {
+        let i = self.ack_status.iter().position(|(known, _)| *known == id)?;
+        let (_, status) = self.ack_status.remove(i)?;
+        self.ack_frames.remove(id);
+        self.ack_waiters.retain(|(known, _)| *known != id);
+        self.ack_abandoned.retain(|known| *known != id);
+        Some(status)
+    }
 }
 
 /// Counters.
@@ -947,8 +1086,8 @@ pub struct RtStats {
     pub dp_irqs: [u32; ATH11K_EXT_IRQ_GRP_NUM_MAX],
     /// DP work found on a group whose MSI had not fired.
     pub dp_polled_without_irq: u32,
-    /// Groups left NAPI-scheduled at the end of a pass (whole budget in
-    /// all [`DP_MAX_ROUNDS`] rounds) and rescheduled without an interrupt.
+    /// Groups left scheduled because their poll filled its allowance or the
+    /// shared RX budget deferred them, re-polled without another interrupt.
     pub dp_napi_resched: u32,
     pub htt_rx: u32,
     pub htt_bad: u32,
@@ -1047,6 +1186,8 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// Entry index always equals its WMI `vdev_id`.
     pub vdevs: Vec<VdevRuntime>,
     pub mgmt: MgmtTx,
+    /// Original host skb/charge owners released by actual TX terminal paths.
+    host_tx_done: VecDeque<super::txq::HostTxTag>,
     pub stats: RtStats,
     /// `mon_reap_timer` armed (next expiry).
     pub mon_reap_at: Option<u64>,
@@ -1061,9 +1202,12 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// the WoW handoff.  Its deadline is restarted, rather than replayed,
     /// after MHI resumes.
     wowlan_mon_reap_active: bool,
-    /// Ext groups left NAPI-scheduled by the last service pass (whole
-    /// budget used in every round): their next poll is not an interrupt.
+    /// Ext groups left scheduled after filling or deferring their RX poll.
+    /// Their next poll is not a fresh interrupt.
     napi_scheduled: u32,
+    /// First group after the last shared-budget exhaustion. Earlier busy
+    /// rings cannot consume every later pass before higher groups run.
+    napi_next_group: usize,
     qmi_service_at: u64,
     /// A firmware crash / restart the transport reported, not yet acted
     /// on.
@@ -1185,12 +1329,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             dp,
             vdevs,
             mgmt: MgmtTx::default(),
+            host_tx_done: VecDeque::new(),
             stats: RtStats::default(),
             mon_reap_at: None,
             monitor_vdevs: Vec::new(),
             wowlan_suspended: false,
             wowlan_mon_reap_active: false,
             napi_scheduled: 0,
+            napi_next_group: 0,
             qmi_service_at: 0,
             fw_notice: None,
             crash_flush: false,
@@ -1444,7 +1590,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                     // `ieee80211_send_4addr_nullfunc`: best effort, no
                     // control-path waiter. The builder selects the exact
                     // 30-byte FromDS|ToDS Null frame from the state above.
-                    let _ = self.tx_nullfunc_status_for(vdev_id);
+                    if let Ok(id) = self.tx_nullfunc_status_for(vdev_id) {
+                        if let Some(vdev) = self.vdev_mut(vdev_id) {
+                            // Fire-and-forget owner: release on terminal TX,
+                            // never leave an uncollectable reserved status ID.
+                            vdev.abandon_ack_status(id);
+                        }
+                    }
                 }
             }
             SyncOp::FragsFlush { vdev_id, addr } => {
@@ -1680,6 +1832,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             return;
         };
         let vdev_id = peer.vdev_id as u32;
+        // Linux rx.c skips interfaces that are no longer running. A stale
+        // firmware peer must not refill a detached vif's handoff queue.
+        if self
+            .vdev(vdev_id)
+            .is_none_or(|vdev| vdev.link.vif.is_none())
+        {
+            self.stats.rx_dropped_not_ours += 1;
+            return;
+        }
         if self.vdev(vdev_id).is_some_and(|vdev| vdev.ap.is_some()) {
             self.rx_ap_msdu(vdev_id, peer, m);
             return;
@@ -1819,6 +1980,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         // status goes to ieee80211_tx_status_ext.
         self.stats.tx_completed += out.tx_done.len() as u32;
         for c in &out.tx_done {
+            self.host_tx_complete(c.host);
             self.tx_status_one(c, now);
         }
         if !out.reo_status.is_empty() {
@@ -1836,6 +1998,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     /// transport. Synchronous.
     pub fn service(&mut self) {
         self.stats.passes += 1;
+        for vdev in &mut self.vdevs {
+            vdev.reap_ack_waiters();
+        }
         if self.wowlan_suspended {
             // Linux stopped CE/DP shadow timers and disabled their IRQs
             // before entering M3.  Do not let NARF's poll fallback turn a
@@ -1856,37 +2021,48 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         let pending = self.core.hif.irq.take_dp_pending();
         let was_scheduled = core::mem::take(&mut self.napi_scheduled);
         let mut still_scheduled = 0u32;
-        for grp in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
+        // Linux gives each NAPI owner a bounded RX allowance before handing
+        // packets upward. NARF multiplexes all groups under one runtime lock,
+        // so that allowance must cover the whole locked step. Resume after
+        // the exhausting group next time; a hot low group cannot starve RX.
+        // A completed Linux NAPI batch is delivered before that owner polls
+        // again. Our other TX/control callers share this service entrypoint:
+        // any prior Ethernet delivery batch must drain before another RX
+        // allowance is admitted. TX/CE/WMI retain progress at zero allowance.
+        let mut remaining = if self.vdevs.iter().any(|vdev| !vdev.link.data_rx.is_empty()) {
+            0
+        } else {
+            NAPI_BUDGET
+        };
+        let start = self.napi_next_group;
+        for offset in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
+            let grp = (start + offset) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
             if !group_has_rings(&mask, grp) {
                 continue;
             }
             let fired = pending & (1 << grp) != 0;
-            // A group NAPI kept scheduled has its interrupt off in Linux:
-            // this poll is the re-poll, not an interrupt.
             if fired && was_scheduled & (1 << grp) == 0 {
                 self.stats.dp_irqs[grp] += 1;
             }
-            let mut again = false;
-            for _ in 0..DP_MAX_ROUNDS {
-                let out = {
-                    let hif = &mut self.core.hif;
-                    self.dp
-                        .service_srng(&mut hif.ce.hal, &hif.io, grp, NAPI_BUDGET)
-                };
-                let work = out.work_done as usize + out.tx_done.len() + out.reo_status.len();
-                if work != 0 && !fired {
-                    self.stats.dp_polled_without_irq += 1;
-                }
-                // napi_complete_done when under budget; else re-poll.
-                again = out.work_done >= NAPI_BUDGET;
-                self.handle_dp_output(out, now);
-                if !again {
-                    break;
-                }
+            let allowance = remaining;
+            let out = {
+                let hif = &mut self.core.hif;
+                // Zero RX allowance still reclaims this group's TX ownership.
+                self.dp
+                    .service_srng(&mut hif.ce.hal, &hif.io, grp, allowance)
+            };
+            let work = out.work_done as usize + out.tx_done.len() + out.reo_status.len();
+            if work != 0 && !fired {
+                self.stats.dp_polled_without_irq += 1;
             }
-            if again {
+            remaining = remaining.saturating_sub(out.work_done);
+            if allowance == 0 || out.work_done >= allowance {
                 still_scheduled |= 1 << grp;
             }
+            if allowance != 0 && remaining == 0 {
+                self.napi_next_group = (grp + 1) % ATH11K_EXT_IRQ_GRP_NUM_MAX;
+            }
+            self.handle_dp_output(out, now);
         }
         if still_scheduled != 0 {
             self.napi_scheduled = still_scheduled;
@@ -2000,11 +2176,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         // vif attached to this radio, not merely the first station vdev.
         for vdev in &mut self.vdevs {
             vdev.txq.stop(TxQueues::vif_queues(), txq::reason::DRIVER);
-            let pending: Vec<u32> = vdev.ack_frames.ids().collect();
-            for id in pending {
-                vdev.ack_frames.remove(id);
-                vdev.ack_status.push_back((id, TxStatus::DROPPED));
-            }
+            vdev.fail_ack_statuses();
         }
         self.mgmt = MgmtTx::default();
         for vdev in &mut self.vdevs {
@@ -2050,6 +2222,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         csum_partial: bool,
         no_encrypt: bool,
     ) -> Result<u32, i32> {
+        self.tx_eth_for_owner(vdev_id, eth, csum_partial, no_encrypt, None)
+            .map(|submitted| submitted.desc_id)
+    }
+
+    fn tx_eth_for_owner(
+        &mut self,
+        vdev_id: u32,
+        eth: &[u8],
+        csum_partial: bool,
+        no_encrypt: bool,
+        host: Option<super::txq::HostTxTag>,
+    ) -> Result<super::dp_ring::TxSubmission, i32> {
         if self.crash_flush {
             // ath11k_dp_tx: "if (unlikely(CRASH_FLUSH)) return -ESHUTDOWN".
             return Err(ESHUTDOWN);
@@ -2117,10 +2301,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         };
         let now = self.now_ms();
         let hif = &mut self.core.hif;
-        match self
-            .dp
-            .tx(&mut hif.ce.hal, &hif.io, &vif, &meta, &built.frame, now)
-        {
+        match self.dp.tx_with_owner(
+            &mut hif.ce.hal,
+            &hif.io,
+            &vif,
+            &meta,
+            &built.frame,
+            now,
+            host,
+        ) {
             Ok(id) => {
                 if eth.len() >= ETH_HLEN && u16::from_be_bytes([eth[12], eth[13]]) == ETH_P_PAE {
                     self.stats.tx_eapol += 1;
@@ -2178,17 +2367,21 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         };
         let now = self.now_ms();
         let hif = &mut self.core.hif;
-        match self
-            .dp
-            .tx(&mut hif.ce.hal, &hif.io, &vif, &meta, &built.frame, now)
-        {
-            Ok(desc_id) => {
-                let msdu = super::hal::field_get(super::dp_ring::DP_TX_DESC_ID_MSDU_ID, desc_id);
+        match self.dp.tx_with_owner(
+            &mut hif.ce.hal,
+            &hif.io,
+            &vif,
+            &meta,
+            &built.frame,
+            now,
+            None,
+        ) {
+            Ok(submitted) => {
                 if let Some(slot) = self
                     .vdev_mut(vdev_id)
                     .and_then(|vdev| vdev.ack_frames.find_mut(id))
                 {
-                    *slot = Some(msdu);
+                    *slot = Some(submitted.identity);
                 }
                 self.stats.tx_nullfunc += 1;
                 Ok(id)
@@ -2276,26 +2469,25 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             }
         }
         for vdev in &mut self.vdevs {
-            let ack_id = vdev
-                .ack_frames
-                .ids()
-                .find(|&id| vdev.ack_frames.find(id) == Some(&Some(c.msdu_id)));
-            if let Some(id) = ack_id {
-                vdev.ack_frames.remove(id);
-                vdev.ack_status.push_back((id, st));
+            if vdev.finish_ack_tx(c.identity(), st) {
                 break;
             }
         }
     }
 
-    /// `ieee80211_report_used_skb(.., dropped = true)` for a frame whose
-    /// sender asked for the status and that never reached TCL.
+    /// Return only the copied correlation tag; the module owns/free-checks
+    /// the original host handle independently of DP's coherent buffer.
+    fn host_tx_complete(&mut self, host: Option<super::txq::HostTxTag>) {
+        if let Some(host) = host {
+            self.host_tx_done.push_back(host);
+        }
+    }
+
+    /// `ieee80211_report_used_skb(.., dropped = true)` before TCL submission.
     fn ack_dropped(&mut self, vdev_id: u32, ack_id: Option<u32>) {
         if let Some(id) = ack_id {
             if let Some(vdev) = self.vdev_mut(vdev_id) {
-                if vdev.ack_frames.remove(id).is_some() {
-                    vdev.ack_status.push_back((id, TxStatus::DROPPED));
-                }
+                vdev.finish_ack_status(id, TxStatus::DROPPED);
             }
         }
     }
@@ -2325,6 +2517,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         no_encrypt: bool,
         ack_id: Option<u32>,
     ) -> Result<(), i32> {
+        self.tx_enqueue_full(vdev_id, eth, csum_partial, no_encrypt, ack_id, None)
+    }
+
+    fn tx_enqueue_full(
+        &mut self,
+        vdev_id: u32,
+        eth: Vec<u8>,
+        csum_partial: bool,
+        no_encrypt: bool,
+        ack_id: Option<u32>,
+        host: Option<super::txq::HostTxTag>,
+    ) -> Result<(), i32> {
         let now = self.now_ms();
         let Some(vdev) = self.vdev_mut(vdev_id) else {
             return Err(ENODEV);
@@ -2344,10 +2548,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 csum_partial,
                 no_encrypt,
                 ack_id,
+                host,
             },
         );
         self.stats.tx_queue_dropped += dropped.len() as u32;
         for d in dropped {
+            self.host_tx_complete(d.host);
             self.ack_dropped(vdev_id, d.ack_id);
         }
         Ok(())
@@ -2379,7 +2585,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             .ack_frames
             .alloc(None, txq::ACK_ID_START, txq::ACK_ID_END)
             .map_err(|_| ENOSPC)?;
-        self.tx_enqueue_ack(vdev_id, eth, false, no_encrypt, Some(id))?;
+        if let Err(errno) = self.tx_enqueue_ack(vdev_id, eth, false, no_encrypt, Some(id)) {
+            // An immediate rejection is returned synchronously: no caller
+            // owns this ID or will collect an async dropped status for it.
+            if let Some(vdev) = self.vdev_mut(vdev_id) {
+                vdev.ack_frames.remove(id);
+                vdev.ack_status.retain(|(ack_id, _)| *ack_id != id);
+            }
+            return Err(errno);
+        }
         Ok(id)
     }
 
@@ -2410,24 +2624,26 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 .tx_queue_dropped
                 .saturating_add(dropped.len() as u32);
             for dropped in dropped {
+                self.host_tx_complete(dropped.host);
                 self.ack_dropped(vdev_id, dropped.ack_id);
             }
             let Some(f) = f else { break };
-            match self.tx_eth_for_flags(vdev_id, &f.eth, f.csum_partial, f.no_encrypt) {
-                Ok(desc_id) => {
+            match self.tx_eth_for_owner(vdev_id, &f.eth, f.csum_partial, f.no_encrypt, f.host) {
+                Ok(submitted) => {
                     sent += 1;
                     if let Some(id) = f.ack_id {
-                        let msdu =
-                            super::hal::field_get(super::dp_ring::DP_TX_DESC_ID_MSDU_ID, desc_id);
                         if let Some(slot) = self
                             .vdev_mut(vdev_id)
                             .and_then(|vdev| vdev.ack_frames.find_mut(id))
                         {
-                            *slot = Some(msdu);
+                            *slot = Some(submitted.identity);
                         }
                     }
                 }
-                Err(_) => self.ack_dropped(vdev_id, f.ack_id),
+                Err(_) => {
+                    self.host_tx_complete(f.host);
+                    self.ack_dropped(vdev_id, f.ack_id);
+                }
             }
         }
         sent
@@ -2457,6 +2673,29 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         self.tx_push_for(vdev_id)
     }
 
+    /// Linux net/mac80211/iface.c::ieee80211_do_stop and rx.c's running-vif
+    /// check, reference b90c984d615e8ce2af96f5b1411a962d83fed2ad, adapted
+    /// to NARF's per-vdev runtime handoff (runtime.rs at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80).
+    /// `ieee80211_do_stop` discards this vif's queued RX/status ownership
+    /// before its consumer exits. Preserve only the interface MAC; neither
+    /// sibling vdev state nor hardware-owned DP DMA is freed here.
+    pub fn detach_vdev(&mut self, vdev_id: u32) {
+        self.purge_txqs_for(vdev_id);
+        self.drop_vdev_mgmt(vdev_id);
+        if let Some(vdev) = self.vdev_mut(vdev_id) {
+            let own = vdev.link.own;
+            vdev.link = LinkState {
+                own,
+                ..LinkState::default()
+            };
+            vdev.ap_configured = false;
+            vdev.ap = None;
+            vdev.monitor_rx.clear();
+            vdev.mic_failures.clear();
+            vdev.fail_ack_statuses();
+        }
+    }
+
     /// `ieee80211_purge_sta_txqs` (each purged frame freed:
     /// `ieee80211_free_txskb`).
     pub fn purge_txqs(&mut self) -> u32 {
@@ -2466,6 +2705,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     pub fn purge_txqs_for(&mut self, vdev_id: u32) -> u32 {
         let mut n = 0;
         while let Some(f) = self.vdev_mut(vdev_id).and_then(|vdev| vdev.txq.take_any()) {
+            self.host_tx_complete(f.host);
             self.ack_dropped(vdev_id, f.ack_id);
             n += 1;
         }
@@ -3345,8 +3585,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
                 self.tx_power_stats.lock().send_failed(token);
                 return Err(error);
             }
-            self.irq
-                .wait(((deadline - now) as u32).min(self.slice_ms))
+            ce::wait_for_service_turn(&self.irq, ((deadline - now) as u32).min(self.slice_ms))
                 .await;
         }
     }
@@ -3940,7 +4179,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             if self.is_dead() {
                 core::future::pending::<()>().await;
             }
-            self.irq.wait(self.slice_ms).await;
+            ce::wait_for_service_turn(&self.irq, self.slice_ms).await;
         }
     }
 
@@ -3981,8 +4220,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             if now >= deadline {
                 return None;
             }
-            self.irq
-                .wait(((deadline - now) as u32).min(self.slice_ms))
+            ce::wait_for_service_turn(&self.irq, ((deadline - now) as u32).min(self.slice_ms))
                 .await;
         }
     }
@@ -4028,9 +4266,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
                         ));
                         return Err(e);
                     }
-                    self.irq
-                        .wait(((deadline - now) as u32).min(self.slice_ms))
-                        .await;
+                    ce::wait_for_service_turn(
+                        &self.irq,
+                        ((deadline - now) as u32).min(self.slice_ms),
+                    )
+                    .await;
                 }
             }
         }
@@ -4180,6 +4420,91 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         Ok(id)
     }
 
+    /// Ordinary module skbs use their actual TX-buffer lifetime, like
+    /// Linux ath11k, without allocating mac80211 requested-ACK IDs.
+    pub async fn enqueue_host_tx_batch_for(&self, vdev_id: u32, frames: Vec<(u64, Vec<u8>)>) {
+        let mut g = self.lock().await;
+        for (ticket, eth) in frames {
+            let host = super::txq::HostTxTag { vdev_id, ticket };
+            if g.tx_enqueue_full(vdev_id, eth, false, false, None, Some(host))
+                .is_err()
+            {
+                g.host_tx_complete(Some(host));
+            }
+        }
+        g.tx_push_for(vdev_id);
+        g.service();
+    }
+
+    /// Drain every terminal owner already observed. Callers service first;
+    /// collection itself must not reap a second undelivered RX batch. There
+    /// is no requested-ID scan or need for another interrupt to collect it.
+    pub async fn take_host_tx_done_for(&self, vdev_id: u32) -> Vec<u64> {
+        let mut g = self.lock().await;
+        let mut tickets = Vec::new();
+        g.host_tx_done.retain(|tag| {
+            if tag.vdev_id == vdev_id {
+                tickets.push(tag.ticket);
+                false
+            } else {
+                true
+            }
+        });
+        tickets
+    }
+
+    /// After module admission is quiesced, cancel logical host ownership.
+    /// DP coherent buffers remain pinned until hardware completes or resets.
+    pub async fn cancel_host_tx_for(&self, vdev_id: u32) {
+        let mut g = self.lock().await;
+        g.purge_txqs_for(vdev_id);
+        g.dp.detach_host_tx(vdev_id);
+        g.host_tx_done.retain(|tag| tag.vdev_id != vdev_id);
+    }
+
+    /// Copy-mode module data batch: reserve per-frame terminal status IDs,
+    /// then push/service once for the whole bounded batch. Returning from
+    /// this call transfers into TXQs; it does not complete host ownership.
+    pub async fn enqueue_eth_tx_status_batch_for(
+        &self,
+        vdev_id: u32,
+        frames: Vec<Vec<u8>>,
+    ) -> Vec<Result<u32, i32>> {
+        let mut g = self.lock().await;
+        let ids = frames
+            .into_iter()
+            .map(|eth| g.tx_enqueue_status_no_encrypt_for(vdev_id, eth, false))
+            .collect();
+        g.tx_push_for(vdev_id);
+        g.service();
+        ids
+    }
+
+    /// Collect only these requested statuses after one runtime service pass.
+    /// Control-port/probe statuses remain queued for their original owners.
+    pub async fn take_eth_tx_status_batch_for(
+        &self,
+        vdev_id: u32,
+        ids: &[u32],
+    ) -> Vec<(u32, TxStatus)> {
+        let mut g = self.lock().await;
+        g.service();
+        let mut completed = Vec::new();
+        if let Some(vdev) = g.vdev_mut(vdev_id) {
+            let owned: Vec<_> = vdev
+                .ack_status
+                .iter()
+                .filter_map(|(id, _)| ids.contains(id).then_some(*id))
+                .collect();
+            for id in owned {
+                if let Some(status) = vdev.take_ack_status(id) {
+                    completed.push((id, status));
+                }
+            }
+        }
+        completed
+    }
+
     /// Consume a completed requested-TX status without waiting. This is the
     /// asynchronous counterpart of [`Self::send_eth_tx_status_for`] for
     /// nl80211 control-port frames: an interface worker polls it between
@@ -4188,11 +4513,23 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         let mut g = self.lock().await;
         g.service();
         let vdev = g.vdev_mut(vdev_id)?;
-        let i = vdev
-            .ack_status
-            .iter()
-            .position(|(ack_id, _)| *ack_id == id)?;
-        vdev.ack_status.remove(i).map(|(_, status)| status)
+        vdev.take_ack_status(id)
+    }
+
+    /// Abandon selected raw requested-status responses after quiescing their
+    /// producer. Purged/terminal IDs are released; an in-flight ID remains
+    /// reserved until DP terminal status so it cannot name a different skb.
+    /// Coherent DMA remains owned by DP throughout.
+    pub async fn cancel_eth_tx_status_for(&self, vdev_id: u32, ids: &[u32]) {
+        let mut g = self.lock().await;
+        // Purge and cancel under one runtime lock: a new control-port frame
+        // cannot reuse an old purged ID between these operations.
+        g.purge_txqs_for(vdev_id);
+        if let Some(vdev) = g.vdev_mut(vdev_id) {
+            for id in ids {
+                vdev.abandon_ack_status(*id);
+            }
+        }
     }
 
     /// Drain this vdev's locally detected TKIP Michael failures. The
@@ -4209,7 +4546,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     /// Send an Ethernet frame asking for its TX status and wait ≤
     /// `timeout_ms` for it (`ieee80211_tx_control_port` with a cookie →
     /// `cfg80211_control_port_tx_status`, the mlme probe's
-    /// `ieee80211_sta_tx_notify`). `Err(ETIMEDOUT)` frees the ack id.
+    /// `ieee80211_sta_tx_notify`). Timeout abandons the response; its ID
+    /// remains reserved until queued/HW ownership reaches terminal status.
     pub async fn send_eth_tx_status(&self, eth: &[u8], timeout_ms: u32) -> Result<TxStatus, i32> {
         self.send_eth_tx_status_for(0, eth, timeout_ms).await
     }
@@ -4222,33 +4560,32 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         eth: &[u8],
         timeout_ms: u32,
     ) -> Result<TxStatus, i32> {
+        let owner = AckWaitOwner::new();
         let id = {
             let mut g = self.lock().await;
             let id = g.tx_enqueue_status_for(vdev_id, eth.to_vec())?;
+            g.vdev_mut(vdev_id)
+                .ok_or(ENODEV)?
+                .register_ack_waiter(id, &owner);
             g.tx_push_for(vdev_id);
             g.service();
             id
         };
         let r = self
             .wait_until(timeout_ms, |rt| {
-                let vdev = rt.vdev_mut(vdev_id)?;
-                let i = vdev.ack_status.iter().position(|(a, _)| *a == id)?;
-                vdev.ack_status.remove(i).map(|(_, s)| s)
+                let Some(vdev) = rt.vdev_mut(vdev_id) else {
+                    return Some(Err(ENODEV));
+                };
+                vdev.take_waiter_status(id, &owner)
             })
             .await;
-        match r {
-            Some(s) => Ok(s),
-            None => {
-                if let Some(vdev) = self.lock().await.vdev_mut(vdev_id) {
-                    vdev.ack_frames.remove(id);
-                }
-                Err(ETIMEDOUT)
-            }
-        }
+        // The same Drop path handles timeout, error unwind and cancellation.
+        // A successful collection has already removed the flag registration.
+        r.unwrap_or(Err(ETIMEDOUT))
     }
 
     /// Send the mac80211 connection-monitor Null / QoS Null probe and
-    /// return its requested TX status. The ID is removed on timeout, just
+    /// return its requested TX status. Timeout abandons its response, just
     /// as [`Self::send_eth_tx_status`] does for a control-port frame.
     pub async fn probe_ap(&self, timeout_ms: u32) -> Result<TxStatus, i32> {
         self.probe_ap_for(0, timeout_ms).await
@@ -4256,28 +4593,27 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
 
     /// As [`Self::probe_ap`], but issue the nullfunc on `vdev_id`.
     pub async fn probe_ap_for(&self, vdev_id: u32, timeout_ms: u32) -> Result<TxStatus, i32> {
+        let owner = AckWaitOwner::new();
         let id = {
             let mut g = self.lock().await;
             let id = g.tx_nullfunc_status_for(vdev_id)?;
+            g.vdev_mut(vdev_id)
+                .ok_or(ENODEV)?
+                .register_ack_waiter(id, &owner);
             g.service();
             id
         };
         let r = self
             .wait_until(timeout_ms, |rt| {
-                let vdev = rt.vdev_mut(vdev_id)?;
-                let i = vdev.ack_status.iter().position(|(a, _)| *a == id)?;
-                vdev.ack_status.remove(i).map(|(_, s)| s)
+                let Some(vdev) = rt.vdev_mut(vdev_id) else {
+                    return Some(Err(ENODEV));
+                };
+                vdev.take_waiter_status(id, &owner)
             })
             .await;
-        match r {
-            Some(s) => Ok(s),
-            None => {
-                if let Some(vdev) = self.lock().await.vdev_mut(vdev_id) {
-                    vdev.ack_frames.remove(id);
-                }
-                Err(ETIMEDOUT)
-            }
-        }
+        // The same Drop path handles timeout, error unwind and cancellation.
+        // A successful collection has already removed the flag registration.
+        r.unwrap_or(Err(ETIMEDOUT))
     }
 
     /// `ieee80211_flush_queues(local, sdata, drop)` for the station vif:
@@ -4883,7 +5219,7 @@ impl Shared<super::core::Bar0, MsiCeIrq, super::pci::Wlfw> {
             if self.is_dead() {
                 return Err(EIO);
             }
-            self.irq.wait(self.slice_ms).await;
+            ce::wait_for_service_turn(&self.irq, self.slice_ms).await;
         };
 
         // `ath11k_ce_stop_shadow_timers` + `ath11k_dp_stop_shadow_timers`,
@@ -4926,7 +5262,7 @@ impl Shared<super::core::Bar0, MsiCeIrq, super::pci::Wlfw> {
             if self.is_dead() {
                 return Err(EIO);
             }
-            self.irq.wait(self.slice_ms).await;
+            ce::wait_for_service_turn(&self.irq, self.slice_ms).await;
         };
 
         let result = rt
@@ -4963,7 +5299,7 @@ impl Shared<super::core::Bar0, MsiCeIrq, super::pci::Wlfw> {
             if self.is_dead() {
                 return Err(EIO);
             }
-            self.irq.wait(self.slice_ms).await;
+            ce::wait_for_service_turn(&self.irq, self.slice_ms).await;
         };
 
         // `ath11k_core_suspend_default` stopped CE/DP shadow timers before

@@ -414,6 +414,18 @@ where
     })
 }
 
+/// Retains the GPIO registration for this pump's lifetime.
+#[derive(Debug)]
+struct AttnIrqLine {
+    controller: Arc<dyn narf_drivers_gpio::GpioController>,
+    pin: u16,
+}
+impl Drop for AttnIrqLine {
+    fn drop(&mut self) {
+        self.controller.unregister_irq(self.pin);
+    }
+}
+
 /// Per-device pump future. Owns the probe, the session state,
 /// and the evdev node. Loops forever — exits only if the SMBus
 /// controller goes away.
@@ -421,7 +433,7 @@ async fn pump_task(
     probe: Rmi4DeviceProbe,
     mut session_state: SmbusRmiSessionState,
     node: Arc<DeviceNode>,
-    irq_wired: bool,
+    mut irq_line: Option<AttnIrqLine>,
 ) {
     // F$01 bring-up first: mark the device configured + awake
     // so it asserts ATTN. A failure is logged, not fatal.
@@ -477,7 +489,12 @@ async fn pump_task(
             }
         }
 
-        if irq_wired {
+        if let Some(line) = irq_line.as_ref() {
+            if line.controller.rearm_irq(line.pin).is_err() {
+                // Drop the registration and continue with coordinated polling.
+                irq_line = None;
+                continue;
+            }
             // Wait for the ISR to flip the flag. Yield each poll
             // so peer tasks make progress (same shape as the
             // i2c-hid pump).
@@ -521,12 +538,15 @@ pub fn bind_and_spawn() -> AttnBindOutcome {
     };
 
     let attn = resolve_attn_gpio();
-    let mut irq_wired = false;
+    let mut irq_line = None;
     match &attn {
         Some(g) => match narf_drivers_gpio::registry::find(&g.gpio_path) {
             Some(gpio) => match gpio.register_irq(g.pin, g.pull, g.cfg, on_smbus_rmi_attn) {
                 Ok(()) => {
-                    irq_wired = true;
+                    irq_line = Some(AttnIrqLine {
+                        controller: gpio,
+                        pin: g.pin,
+                    });
                     let _ = writeln!(
                         narf_console::Writer,
                         "  smbus-rmi-attn: {} → gpio={}:{} (irq)",
@@ -593,12 +613,13 @@ pub fn bind_and_spawn() -> AttnBindOutcome {
     );
     let caps = build_rmi_caps(&probe, &identity);
     let (_id, node) = ROUTER.register_device(caps);
+    let irq_wired = irq_line.is_some();
     let _ = writeln!(
         narf_console::Writer,
         "  smbus-rmi-attn: pump spawned ({})",
         if irq_wired { "irq" } else { "polled" }
     );
-    narf_scheduler::spawn_stackful(pump_task(probe, session_state, node, irq_wired));
+    narf_scheduler::spawn_stackful(pump_task(probe, session_state, node, irq_line));
     if irq_wired {
         AttnBindOutcome::BoundIrq
     } else {

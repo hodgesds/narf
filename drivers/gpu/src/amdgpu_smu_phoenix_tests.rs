@@ -3,7 +3,6 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use crate::amdgpu_smu::{MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use core::{
     future::Future,
@@ -80,7 +79,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 /// The shared MMIO mailbox offsets (`(0x240 + n) * 4`) and the 13.0.4
 /// opcodes this owner sends, against `smu_v13_0_4_ppsmc.h`.
 fn smu_phoenix_mailbox_offsets_follow_linux() -> TestResult {
-    if (MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL, MP1_C2PMSG_RESP_REL) != (0xA08, 0xA48, 0xA68) {
+    if (MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL, MP1_C2PMSG_RESP_REL) != (0xA48, 0xA08, 0xA68) {
         return TestResult::Fail("C2PMSG_66/82/90 offsets");
     }
     if (
@@ -102,31 +101,27 @@ kernel_test_in!(
     smu_phoenix_mailbox_offsets_follow_linux
 );
 
-/// `start` runs the shared bring-up order — TestMessage echo, then
-/// GetPmfwVersion, then GetDriverIfVersion — and each send clears the
+/// `start` follows smu_cmn_get_smc_version: GetDriverIfVersion, then
+/// GetPmfwVersion, with no TestMessage echo; each send clears the
 /// response, writes the argument, then the id.
 fn smu_phoenix_start_reads_versions_in_linux_order() -> TestResult {
     let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
+        Some((RESP_OK, DRIVER_IF_VERSION)),
         Some((RESP_OK, 0x0050_4800)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
         Some((RESP_OK, 0)),
     ]);
     let versions = run(e.start());
     let expected_writes = vec![
         (RESP, 0),
-        (ARG, TEST_SENTINEL),
-        (MSG, v13::V13_MSG_TEST),
+        (ARG, 0),
+        (MSG, v13::V13_MSG_GET_DRIVER_IF),
         (RESP, 0),
         (ARG, 0),
         (MSG, v13::V13_MSG_GET_PMFW_VERSION),
-        (RESP, 0),
-        (ARG, 0),
-        (MSG, v13::V13_MSG_GET_DRIVER_IF),
     ];
     let wanted = Versions {
         smu: 0x0050_4800,
-        driver_if: SMU_13_0_4_DRIVER_IF_VERSION,
+        driver_if: DRIVER_IF_VERSION,
     };
     if versions != Ok(wanted)
         || !wanted.driver_if_matches()
@@ -147,58 +142,52 @@ kernel_test_in!(
     smu_phoenix_start_reads_versions_in_linux_order
 );
 
-/// A firmware reporting the 7.4-rc2 driver-IF value 8 is accepted and
-/// recorded (but does not match NARF's carried 0x07); anything else fails
-/// closed and leaves the versions unread.
-fn smu_phoenix_accepts_driver_if_8_refuses_9() -> TestResult {
+/// Linux records mismatched interface versions without rejecting PMFW.
+fn smu_phoenix_records_driver_if_mismatch() -> TestResult {
     let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
+        Some((RESP_OK, DRIVER_IF_VERSION)),
         Some((RESP_OK, 0x0050_4800)),
-        Some((RESP_OK, DRIVER_IF_VERSION_7_4_RC2)),
     ]);
     let versions = run(e.start());
     if versions
         != Ok(Versions {
             smu: 0x0050_4800,
-            driver_if: DRIVER_IF_VERSION_7_4_RC2,
+            driver_if: DRIVER_IF_VERSION,
         })
-        || versions.unwrap().driver_if_matches()
+        || !versions.unwrap().driver_if_matches()
     {
         return TestResult::Fail("driver-IF 8 not accepted-and-recorded");
     }
-    let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
-        Some((RESP_OK, 0x0050_4800)),
-        Some((RESP_OK, 9)),
-    ]);
-    if run(e.start()) != Err(Error::DriverIfMismatch(9)) || e.versions.is_some() {
-        return TestResult::Fail("driver-IF 9 not refused");
+    let mut e = engine(&[Some((RESP_OK, 9)), Some((RESP_OK, 0x0050_4800))]);
+    if run(e.start())
+        != Ok(Versions {
+            smu: 0x0050_4800,
+            driver_if: 9,
+        })
+    {
+        return TestResult::Fail("Linux backward-compatible IF policy");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-phoenix",
-    smu_phoenix_accepts_driver_if_8_refuses_9
+    smu_phoenix_records_driver_if_mismatch
 );
 
-/// A TestMessage that does not echo the sentinel fails start before any
-/// version is read.
-fn smu_phoenix_echo_mismatch_fails_start() -> TestResult {
-    let mut e = engine(&[Some((RESP_OK, 0x1234))]);
-    if run(e.start())
-        != Err(Error::EchoMismatch {
-            sent: TEST_SENTINEL,
-            got: 0x1234,
-        })
+/// Failure of the first version query stops before any later command.
+fn smu_phoenix_version_query_failure_stops_start() -> TestResult {
+    let mut e = engine(&[Some((RESP_PREREQ, 0))]);
+    if run(e.start()) != Err(Error::Rejected(RESP_PREREQ))
         || e.versions.is_some()
+        || e.io.log.len() != 3
     {
-        return TestResult::Fail("bad echo not refused");
+        return TestResult::Fail("failed version query continued startup");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-phoenix",
-    smu_phoenix_echo_mismatch_fails_start
+    smu_phoenix_version_query_failure_stops_start
 );
 
 /// `smu_v13_0_4_mode2_reset`: GfxDeviceDriverReset (0x11) with
@@ -215,9 +204,8 @@ fn smu_phoenix_mode2_reset_message() -> TestResult {
         return TestResult::Fail("mode 2 sent before start");
     }
     let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
+        Some((RESP_OK, DRIVER_IF_VERSION)),
         Some((RESP_OK, 0x0050_4800)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
         Some((RESP_OK, 0)),
     ]);
     if run(e.start()).is_err()
@@ -239,9 +227,8 @@ kernel_test_in!("drivers/gpu/smu-phoenix", smu_phoenix_mode2_reset_message);
 /// GFXOFF uses 0x19/0x1A — not Raphael's 0x05/0x06, 0x12/0x13, 0x16/0x17.
 fn smu_phoenix_vcn_jpeg_gfxoff_messages() -> TestResult {
     let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
+        Some((RESP_OK, DRIVER_IF_VERSION)),
         Some((RESP_OK, 0x0050_4800)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
         Some((RESP_OK, 0)),
         Some((RESP_OK, 0)),
         Some((RESP_OK, 0)),
@@ -278,9 +265,8 @@ kernel_test_in!(
 /// unknown response marks it hung, after which nothing is sent.
 fn smu_phoenix_rejection_and_hang_follow_smu_cmn() -> TestResult {
     let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
+        Some((RESP_OK, DRIVER_IF_VERSION)),
         Some((RESP_OK, 1)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
         Some((RESP_PREREQ, 0)),
         Some((RESP_OK, 0)),
         Some((0x42, 0)),
@@ -312,12 +298,7 @@ kernel_test_in!(
 
 /// A message that never answers times out.
 fn smu_phoenix_unanswered_message_times_out() -> TestResult {
-    let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
-        Some((RESP_OK, 1)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
-        None,
-    ]);
+    let mut e = engine(&[Some((RESP_OK, DRIVER_IF_VERSION)), Some((RESP_OK, 1)), None]);
     run(e.start()).unwrap();
     if run(e.started(v13::V13_MSG_POWER_UP_VCN)) != Err(Error::Timeout) {
         return TestResult::Fail("unanswered message did not time out");
@@ -331,11 +312,7 @@ kernel_test_in!(
 
 /// Revoked PCI authority stops the mailbox before any MMIO access.
 fn smu_phoenix_revocation_blocks_every_access() -> TestResult {
-    let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
-        Some((RESP_OK, 1)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
-    ]);
+    let mut e = engine(&[Some((RESP_OK, DRIVER_IF_VERSION)), Some((RESP_OK, 1))]);
     e.authority.revoke();
     if run(e.start()) != Err(Error::Revoked) || e.io.reads != 0 || !e.io.log.is_empty() {
         return TestResult::Fail("revoked authority reached the mailbox");
@@ -350,11 +327,7 @@ kernel_test_in!(
 /// A vanished device reads back all ones; the liveness check reports it
 /// instead of mistaking the ones for a response.
 fn smu_phoenix_vanished_device_reports_device_gone() -> TestResult {
-    let mut e = engine(&[
-        Some((RESP_OK, TEST_SENTINEL)),
-        Some((RESP_OK, 1)),
-        Some((RESP_OK, SMU_13_0_4_DRIVER_IF_VERSION)),
-    ]);
+    let mut e = engine(&[Some((RESP_OK, DRIVER_IF_VERSION)), Some((RESP_OK, 1))]);
     e.io.response = u32::MAX;
     if run(e.start()) != Err(Error::DeviceGone) {
         return TestResult::Fail("vanished device not reported");
@@ -430,4 +403,42 @@ fn smu_phoenix_resolves_only_the_audited_layout() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-phoenix",
     smu_phoenix_resolves_only_the_audited_layout
+);
+
+fn cancelled_smu_command_stays_spent() -> TestResult {
+    let mut e = engine(&[None]);
+    {
+        let mut future = pin!(e.send(v13::V13_MSG_TEST, 42));
+        let mut cx = Context::from_waker(Waker::noop());
+        if !matches!(future.as_mut().poll(&mut cx), Poll::Pending) {
+            return TestResult::Fail("unanswered SMU message did not yield");
+        }
+    }
+    let writes = e.io.log.len();
+    if run(e.send(v13::V13_MSG_TEST, 43)) != Err(Error::Hung) || e.io.log.len() != writes {
+        return TestResult::Fail("SMU reused a cancelled command mailbox");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu-phoenix", cancelled_smu_command_stays_spent);
+
+fn smu_phoenix_imu_enable_matches_linux() -> TestResult {
+    if ENABLE_GFX_IMU != 0x16 || ENABLE_IMU_GFXOFF != 1 {
+        return TestResult::Fail("IMU opcode/argument");
+    }
+    let mut e = engine(&[Some((RESP_OK, 0))]);
+    e.versions = Some(Versions {
+        smu: 1,
+        driver_if: 8,
+    });
+    if run(e.started_with(ENABLE_GFX_IMU, ENABLE_IMU_GFXOFF)).is_err()
+        || e.io.log != vec![(RESP, 0), (ARG, 1), (MSG, 0x16)]
+    {
+        return TestResult::Fail("IMU publication order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-phoenix",
+    smu_phoenix_imu_enable_matches_linux
 );

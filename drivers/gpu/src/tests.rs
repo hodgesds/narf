@@ -1047,7 +1047,10 @@ fn smoke_amdgpu_atom_displayobj_iter_paths() -> TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "amdgpu")]
-kernel_test_in!("drivers/gpu", smoke_amdgpu_atom_displayobj_iter_paths);
+kernel_test_in!(
+    "drivers/gpu/atom-topology",
+    smoke_amdgpu_atom_displayobj_iter_paths
+);
 
 /// A display-object table whose paths carry chains must walk by
 /// `usSize`, not by a fixed 8: path 0 is 14 bytes (8-byte header +
@@ -1135,7 +1138,7 @@ fn smoke_amdgpu_atom_displayobj_variable_stride_paths() -> TestResult {
 }
 #[cfg(feature = "amdgpu")]
 kernel_test_in!(
-    "drivers/gpu",
+    "drivers/gpu/atom-topology",
     smoke_amdgpu_atom_displayobj_variable_stride_paths
 );
 
@@ -1256,7 +1259,86 @@ fn smoke_amdgpu_kms_from_vbios_topology() -> TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "amdgpu")]
-kernel_test_in!("drivers/gpu", smoke_amdgpu_kms_from_vbios_topology);
+kernel_test_in!(
+    "drivers/gpu/atom-topology",
+    smoke_amdgpu_kms_from_vbios_topology
+);
+
+/// Probe-time regression for the physical Phoenix boot's empty topology.
+/// The fixture uses documented atomfirmware structures, not VBIOS bytes.
+#[cfg(feature = "amdgpu")]
+fn phoenix_probe_reads_atomfirmware_display_topology() -> TestResult {
+    use crate::amdgpu::{AmdGpu, Family};
+    use crate::amdgpu_atom_displayobj::ConnectorKind;
+    let mut image = fake_vbios_with_display_paths();
+    fn put16(image: &mut [u8], offset: usize, value: u16) {
+        image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    // atom_master_list_of_data_tables_v2_1: slot 5 is reserved;
+    // displayobjectinfo is slot 22. Paths are 16 bytes, not variable-size.
+    put16(&mut image, 0x140, 50);
+    image[0x142..0x144].copy_from_slice(&[2, 1]);
+    put16(&mut image, 0x144 + 5 * 2, 0);
+    put16(&mut image, 0x144 + 22 * 2, 0x180);
+    image[0x180..0x1c0].fill(0);
+    put16(&mut image, 0x180, 8 + 3 * 16);
+    image[0x182..0x184].copy_from_slice(&[1, 4]);
+    image[0x186] = 3;
+    for (index, (connector, encoder, tag)) in [
+        (0x3114, 0x211e, 2),
+        (0x330c, 0x221e, 512),
+        (0x3113, 0x2120, 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let off = 0x188 + index * 16;
+        put16(&mut image, off, connector);
+        // This is a record offset, never a path stride or device tag.
+        put16(&mut image, off + 2, 0x8000);
+        put16(&mut image, off + 4, encoder);
+        put16(&mut image, off + 12, tag);
+    }
+    for revision in [4, 5] {
+        image[0x183] = revision;
+        let (kms, _) = AmdGpu::kms_from_vbios(&image, Family::Phoenix);
+        if kms.connectors.len() != 3 || kms.encoders.len() != 3 {
+            return TestResult::Fail("atomfirmware topology missing connector or encoder");
+        }
+        for (index, (kind, instance, tag)) in [
+            (ConnectorKind::Edp, 1, 2),
+            (ConnectorKind::HdmiA, 3, 512),
+            (ConnectorKind::Dp, 1, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let connector = &kms.connectors[index];
+            if connector.kind != kind
+                || connector.instance != instance
+                || connector.device_tag != tag
+                || connector.bound_encoder != Some(index as u8)
+                || kms.encoders[index].instance != index as u8
+            {
+                return TestResult::Fail("atomfirmware connector/encoder wiring misdecoded");
+            }
+        }
+    }
+    image[0x183] = 6;
+    if !AmdGpu::kms_from_vbios(&image, Family::Phoenix)
+        .0
+        .connectors
+        .is_empty()
+    {
+        return TestResult::Fail("unsupported atomfirmware topology accepted");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "amdgpu")]
+kernel_test_in!(
+    "drivers/gpu/atom-topology",
+    phoenix_probe_reads_atomfirmware_display_topology
+);
 
 /// Navi31/32/33 identity (#2455, lane 0): every DID in
 /// `NAVI3_DEVICES` (pci.ids v2026.11.22) resolves to `Family::Navi3`
@@ -1697,7 +1779,10 @@ fn smoke_amdgpu_displayobj_object_chain_walker() -> TestResult {
     TestResult::Pass
 }
 #[cfg(feature = "amdgpu")]
-kernel_test_in!("drivers/gpu", smoke_amdgpu_displayobj_object_chain_walker);
+kernel_test_in!(
+    "drivers/gpu/atom-topology",
+    smoke_amdgpu_displayobj_object_chain_walker
+);
 
 #[cfg(feature = "amdgpu")]
 fn smoke_amdgpu_atombios_command_table_directory() -> TestResult {

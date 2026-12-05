@@ -23,6 +23,7 @@ use narf_memory::PhysAddr;
 struct Fake {
     registers: BTreeMap<u64, u32>,
     writes: Vec<(u64, u32)>,
+    reads: Vec<u64>,
     memory: Vec<u32>,
     stall: Option<u64>,
     revoke_on: Option<(u64, Cap<BusDeviceCap, Write>)>,
@@ -32,6 +33,7 @@ impl Fake {
         Self {
             registers: BTreeMap::new(),
             writes: Vec::new(),
+            reads: Vec::new(),
             memory: alloc::vec![0; (BYTES / 4) as usize],
             stall: None,
             revoke_on: None,
@@ -51,6 +53,7 @@ impl Fake {
 }
 impl Io for Fake {
     fn read(&mut self, address: u64) -> u32 {
+        self.reads.push(address);
         if Some(address) == self.stall {
             return 0;
         }
@@ -389,6 +392,17 @@ fn gmc_navi31_phoenix_resolves_mmhub_3_0_1_on_window_1() -> TestResult {
     if gmc.die() != Gfx11Die::Phoenix || gmc.state() != State::Prepared {
         return TestResult::Fail("Phoenix die or state");
     }
+    drop(gmc);
+    let gpu = phoenix(|g| {
+        let oss = g
+            .ip_blocks
+            .iter_mut()
+            .find(|b| b.hw_id == ip::HW_ID_OSSSYS)
+            .unwrap();
+        oss.revision = 1;
+    });
+    let gmc = gmc_new(&gpu, cap(), &pool).expect("HawkPoint OSSSYS 6.0.1");
+    assert_eq!(gmc.die(), Gfx11Die::Phoenix);
     drop(gmc);
     let cases: [GmcCase<'_>; 4] = [
         ("Strix DID", |g| {
@@ -901,4 +915,186 @@ fn gmc_navi31_cancel_timeout_and_revoke_retain_translation_memory() -> TestResul
 kernel_test_in!(
     "drivers/gpu/gmc-navi31",
     gmc_navi31_cancel_timeout_and_revoke_retain_translation_memory
+);
+
+fn phoenix_client_faults_preserve_policy_and_ack_the_source_hub() -> TestResult {
+    let (_pool, mut e) = fixture_for(Gfx11Die::Phoenix);
+    assert_eq!(e.enable_phoenix_faults(), Err(Error::Invalid));
+    e.state = State::ClientsReady;
+    let policy = 0x555407;
+    for (base, regs) in e.layout.bases.into_iter().zip(e.layout.vmhub) {
+        for vmid in 0..16 {
+            e.io.registers.insert(
+                base + u64::from(regs.ctx0_cntl + vmid * regs.ctx_distance) * 4,
+                policy,
+            );
+        }
+    }
+    e.enable_phoenix_faults().unwrap();
+    for (base, regs) in e.layout.bases.into_iter().zip(e.layout.vmhub) {
+        for vmid in 0..16 {
+            let expected = policy | if (1..=7).contains(&vmid) { 0x2aaa00 } else { 0 };
+            assert_eq!(
+                e.io.read(base + u64::from(regs.ctx0_cntl + vmid * regs.ctx_distance) * 4),
+                expected
+            );
+        }
+    }
+    let mut vector =
+        crate::amdgpu_ih_phoenix::Vector::decode([0x0300_000a, 0, 0, 23, 0x12345678, 0xa, 0, 0]);
+    for (client, source, base, cntl, dummy) in [
+        (0x0a, false, 0x10000, 0x15c4, true),
+        (0x12, true, 0x20000, 0x708, false),
+    ] {
+        vector.client = client;
+        vector.vmid_source = source;
+        let status = base + (cntl + 4) * 4;
+        let control = base + cntl * 4;
+        e.io.registers.insert(status, 0x80000a);
+        e.io.registers.insert(control, 0x1ffc);
+        e.io.reads.clear();
+        let fault = e.phoenix_fault(&vector).unwrap().unwrap();
+        assert_eq!(fault.addr, 0xa12345678000);
+        assert_eq!(fault.status, 0x80000a);
+        assert_eq!(fault.vmhub, u32::from(source));
+        assert_eq!(
+            e.io.reads.iter().filter(|&&at| at == status).count(),
+            if dummy { 2 } else { 1 }
+        );
+        assert_eq!(e.io.registers[&control], 0x1ffd);
+    }
+    let writes = e.io.writes.len();
+    vector.source = 1;
+    assert_eq!(e.phoenix_fault(&vector), Ok(None));
+    assert_eq!(e.io.writes.len(), writes);
+    vector.source = 0;
+    e.authority.revoke();
+    assert_eq!(e.phoenix_fault(&vector), Err(Error::Revoked));
+    assert_eq!(e.io.writes.len(), writes);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_client_faults_preserve_policy_and_ack_the_source_hub
+);
+
+/// A real dependency handoff: early MMHUB alone, retained while firmware
+/// runs, then late GFXHUB without touching MMHUB or its backing pages.
+fn gmc_phoenix_mmhub_precedes_psp_and_survives_gfx_handoff() -> TestResult {
+    let (_pool, mut engine) = fixture_for(Gfx11Die::Phoenix);
+    if run(engine.initialize_mmhub()).is_err()
+        || engine.state != State::MmReady
+        || engine.state.vmid0_ready()
+    {
+        return TestResult::Fail("early MMHUB receipt");
+    }
+    let gfx = engine.layout.bases[0];
+    if engine
+        .io
+        .writes
+        .iter()
+        .any(|(at, _)| *at >= gfx && *at < 0x20000)
+    {
+        return TestResult::Fail("GFXHUB touched before PSP");
+    }
+    // Simulate an owned page being retained across the asynchronous PSP phase.
+    engine.io.memory[100] = 0xcafe1234;
+    let writes = engine.io.writes.len();
+    if run(engine.initialize()).is_err()
+        || engine.state != State::Ready
+        || engine.io.memory[100] != 0xcafe1234
+        || engine.io.writes[writes..]
+            .iter()
+            .any(|(at, _)| *at >= 0x20000 && *at < 0x30000)
+    {
+        return TestResult::Fail("late GFX init replaced live MMHUB state");
+    }
+    if run(engine.initialize_mmhub()) != Err(Error::Busy)
+        || run(engine.initialize()) != Err(Error::Busy)
+    {
+        return TestResult::Fail("handoff replay accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_phoenix_mmhub_precedes_psp_and_survives_gfx_handoff
+);
+
+fn gmc_phoenix_rejects_changed_mmhub_after_psp() -> TestResult {
+    let (_pool, mut engine) = fixture_for(Gfx11Die::Phoenix);
+    if run(engine.initialize_mmhub()).is_err() {
+        return TestResult::Fail("early MMHUB init");
+    }
+    engine
+        .io
+        .registers
+        .insert(0x20000 + u64::from(MM.pt_base) * 4, 0);
+    let writes = engine.io.writes.len();
+    if run(engine.initialize()) != Err(Error::Invalid)
+        || engine.state != State::Failed
+        || engine.io.writes.len() != writes
+    {
+        return TestResult::Fail("changed MMHUB accepted or rewritten");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_phoenix_rejects_changed_mmhub_after_psp
+);
+
+/// Linux's MMHUB/MEMSIZE contract must not depend on inherited GFX state
+/// or on either hub's stale/all-ones FB_TOP register.
+fn gmc_phoenix_uses_memsize_before_gfx_is_ready() -> TestResult {
+    let (_pool, mut engine) = fixture_for(Gfx11Die::Phoenix);
+    for (bank, reg) in [
+        (0x10000, GFX.fb_base),
+        (0x10000, GFX.fb_offset),
+        (0x10000, GFX.fb_top),
+        (0x20000, MM.fb_top),
+    ] {
+        engine
+            .io
+            .registers
+            .insert(bank + u64::from(reg) * 4, u32::MAX);
+    }
+    if run(engine.initialize_mmhub()).is_err() || run(engine.initialize()).is_err() {
+        return TestResult::Fail("depended on stale GFX/FB_TOP instead of MMHUB + MEMSIZE");
+    }
+    for (bank, reg) in [
+        (0x10000, GFX.fb_base),
+        (0x10000, GFX.fb_offset),
+        (0x10000, GFX.fb_top),
+        (0x20000, MM.fb_top),
+    ] {
+        if engine.io.reads.contains(&(bank + u64::from(reg) * 4)) {
+            return TestResult::Fail("read an unready GFX geometry register or FB_TOP");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_phoenix_uses_memsize_before_gfx_is_ready
+);
+
+fn gmc_geometry_rejects_out_of_range_memsize_and_allocations() -> TestResult {
+    for (fields, bytes, address) in [
+        ([0x800, 0x100], 0, 0x8_0000_4000),
+        ([0x800, 0x100], 0x1001, 0x8_0000_4000),
+        ([0xff_ffff, 0x100], 32 << 20, 0xffff_ff00_0000),
+        ([0x800, 0xff_ffff], 32 << 20, 0x8_0000_4000),
+        ([0x800, 0x100], 1 << 30, 0x7_ffff_f000),
+        ([0x800, 0x100], 1 << 30, 0x8_3fff_f000),
+    ] {
+        if Geometry::new(fields, bytes, address).is_ok() {
+            return TestResult::Fail("MEMSIZE or allocation escaped the 48-bit VRAM aperture");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_geometry_rejects_out_of_range_memsize_and_allocations
 );

@@ -2269,8 +2269,12 @@ fn dispatch_card_for_file_inner(
     events: Option<&narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>,
     out_fences: Option<&narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>>,
 ) -> Result<u64, FsError> {
-    // 1. Resolve the card. Cards registered without mode_state return
-    //    ENOTSUP — bring-up drivers haven't built a Card yet.
+    // 1. Resolve the card. An unplugged device fails every ioctl with ENODEV
+    //    (drm_ioctl: `drm_dev_is_unplugged`). Cards registered without
+    //    mode_state return ENOTSUP — bring-up drivers haven't built a Card yet.
+    if !crate::drm_registry::is_present(card_index) {
+        return Err(FsError::NoDevice);
+    }
     let mode_state = crate::drm_registry::mode_state(card_index).ok_or(FsError::Unsupported)?;
 
     // 2. Build the per-fd ctx. Primary opens are always authenticated, but
@@ -8370,8 +8374,9 @@ fn note_missing_backing(op: &str, fb_id: u32) {
 /// DRM_IOCTL_MODE_DIRTYFB (`drm_mode_dirtyfb_ioctl`, DRM_MASTER): the
 /// contents of `fb_id` changed. Linux's dumb-buffer drivers flush them to
 /// the display (`drm_atomic_helper_dirtyfb`); here every CRTC showing the
-/// framebuffer presents it again through the same path as SETCRTC. Clip
-/// rectangles are accepted and the whole frame is presented. A GEM
+/// framebuffer presents it again through the same path as SETCRTC. The
+/// clip rectangles bound the rows copied on amdgpu and simpledrm; other
+/// cards present the whole frame. A GEM
 /// framebuffer is scanned out in place and needs nothing.
 fn handle_dirty_fb(
     card_index: u32,
@@ -8432,15 +8437,14 @@ fn handle_dirty_fb(
 
 /// Present dumb framebuffer `f` on `crtc_id` after DIRTYFB damaged `rows`:
 /// a native amdgpu display copies just those rows (and what its back
-/// buffer missed); anything else presents the whole frame.
+/// buffer missed), simpledrm copies just those rows; anything else
+/// presents the whole frame.
 fn present_dirty(
     card_index: u32,
     crtc_id: u32,
     f: crate::drm::card::PlaneFrame,
     rows: core::ops::Range<u32>,
 ) {
-    #[cfg(not(feature = "amdgpu"))]
-    let _ = rows;
     #[cfg(feature = "amdgpu")]
     if crate::drm_registry::driver_name(card_index) == Some("amdgpu")
         && f.bo.is_none()
@@ -8450,11 +8454,22 @@ fn present_dirty(
         && matches!(f.format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888)
     {
         if let Some(display) = crate::amdgpu_native_kms::crtc_display(crtc_id) {
-            if crate::amdgpu_native_kms::present_damaged(display, f.clone(), rows) {
+            if crate::amdgpu_native_kms::present_damaged(display, f.clone(), rows.clone()) {
                 narf_console::fb_take_for_user();
                 return;
             }
         }
+    }
+    // simpledrm copies only the damaged rows of a linear 32-bit frame
+    // (drm_atomic_helper_dirtyfb → the plane's FB_DAMAGE_CLIPS).
+    if crate::drm_registry::driver_name(card_index) == Some(crate::sysfb::DRIVER_NAME)
+        && f.bo.is_none()
+        && f.offsets == [0; 2]
+        && f.placement.is_none()
+        && matches!(f.format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888)
+    {
+        blit_dumb_rows(card_index, f.phys, f.pitch, f.width, f.height, rows);
+        return;
     }
     present_frame(card_index, crtc_id, f, None);
 }
@@ -9275,19 +9290,40 @@ fn blit_to_virtio_scanout(src_phys: u64, src_pitch: u32, src_w: u32, src_h: u32)
 /// The scanout geometry is fetched through the DRM fbdev hook installed
 /// by `narf_fb` at `Stage::Late` — avoids a circular crate dependency.
 fn blit_to_scanout(card_index: u32, src_phys: u64, src_pitch: u32, src_w: u32, src_h: u32) {
-    blit_rows_to_scanout(card_index, src_w, src_h, src_pitch, |row, dst, len| {
-        let src_row = src_phys + u64::from(row) * u64::from(src_pitch);
-        // SAFETY: src is an identity-mapped dumb buffer validated by its
-        // allocator; `len` is within its row (blit_rows_to_scanout's
-        // contract: at most `src_w` pixels).
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                narf_memory::PhysAddr::new(src_row).kernel_ptr::<u8>(),
-                dst,
-                len,
-            );
-        }
-    });
+    blit_dumb_rows(card_index, src_phys, src_pitch, src_w, src_h, 0..src_h);
+}
+
+/// [`blit_to_scanout`] for source rows `rows` only: simpledrm's damage-clipped
+/// update (`drm_fb_blit` over the plane's damage), which a DIRTYFB with clip
+/// rectangles asks for. Other rows of the scanout are left as they are.
+fn blit_dumb_rows(
+    card_index: u32,
+    src_phys: u64,
+    src_pitch: u32,
+    src_w: u32,
+    src_h: u32,
+    rows: core::ops::Range<u32>,
+) {
+    blit_row_range_to_scanout(
+        card_index,
+        src_w,
+        src_h,
+        src_pitch,
+        rows,
+        |row, dst, len| {
+            let src_row = src_phys + u64::from(row) * u64::from(src_pitch);
+            // SAFETY: src is an identity-mapped dumb buffer validated by its
+            // allocator; `len` is within its row (blit_rows_to_scanout's
+            // contract: at most `src_w` pixels).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    narf_memory::PhysAddr::new(src_row).kernel_ptr::<u8>(),
+                    dst,
+                    len,
+                );
+            }
+        },
+    );
 }
 
 /// Copy rows of a `src_w` x `src_h` 32-bpp source into the live scanout:
@@ -9298,6 +9334,19 @@ fn blit_rows_to_scanout(
     src_w: u32,
     src_h: u32,
     src_pitch: u32,
+    copy_row: impl FnMut(u32, *mut u8, usize),
+) {
+    blit_row_range_to_scanout(card_index, src_w, src_h, src_pitch, 0..src_h, copy_row);
+}
+
+/// [`blit_rows_to_scanout`] over source rows `rows` (clamped to the copied
+/// height); rows outside it are not written.
+fn blit_row_range_to_scanout(
+    card_index: u32,
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    rows: core::ops::Range<u32>,
     mut copy_row: impl FnMut(u32, *mut u8, usize),
 ) {
     let target =
@@ -9343,7 +9392,7 @@ fn blit_rows_to_scanout(
     let dst_w = info.width.min(src_w);
     let dst_h = info.height.min(src_h);
     let row_bytes = (dst_w as usize) * 4;
-    for row in 0..dst_h as usize {
+    for row in rows.start.min(dst_h) as usize..rows.end.min(dst_h) as usize {
         let offset = (row * info.stride_bytes as usize) as u64;
         // A device-memory scanout is reached through its kernel mapping; a
         // RAM-backed one through the physical map.
@@ -9687,13 +9736,33 @@ pub fn amdgpu_addfb2_bo(
         return None;
     }
     let object = gem.object(fb.handles[0])?;
-    let id = mode_state
-        .lock()
-        .addfb2_bo(&fb, object, open_id)
-        .map_err(|e| match e {
-            crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
-            _ => invalid_at(line!()),
-        });
+    let retained = Arc::clone(&object);
+    // Drop the card lock before failure diagnostics take the console lock.
+    let result = { mode_state.lock().addfb2_bo(&fb, object, open_id) };
+    let id = result.map_err(|error| {
+        if error == crate::drm::card::CardError::BadGemHandle {
+            return FsError::NotFound;
+        }
+        // Framebuffer creation failures only, bounded across this boot. No
+        // per-frame or successful-ioctl logging/counter work is added.
+        static REFUSALS: AtomicU32 = AtomicU32::new(0);
+        if REFUSALS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .is_ok()
+        {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: ADDFB2 refused {error:?} card={card_index} size={}x{} format={:#x} flags={:#x} handles={:?} pitches={:?} offsets={:?} modifiers={:x?} bo_bytes={} tiling={:#x}",
+                fb.width, fb.height, fb.pixel_format, fb.flags, fb.handles,
+                fb.pitches, fb.offsets, fb.modifier, retained.byte_len,
+                retained.tiling_flags(),
+            );
+        }
+        invalid_why(line!(), "native amdgpu ADDFB2 layout refused")
+    });
     Some(id.and_then(|id| {
         // SAFETY: as above; fb_id is the struct's first u32.
         unsafe { copy_out(arg, &id.to_le_bytes()) }.map(|()| 0)

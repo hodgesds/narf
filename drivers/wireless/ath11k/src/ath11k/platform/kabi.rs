@@ -559,8 +559,9 @@ pub mod firmware {
             Ok(Self)
         }
 
-        /// The whole file, at most `max` bytes; `signed` requires a verified
-        /// signer (board, regulatory and calibration data), as built in.
+        /// The whole file, at most `max` bytes, after central registry
+        /// admission. `signed` optionally tightens that policy for a caller;
+        /// ath11k asset loading uses the build policy, as Linux does.
         pub fn load(&self, name: &str, max: usize, signed: bool) -> Result<Vec<u8>, FwError> {
             let (mut handle, mut size) = (0u64, 0usize);
             // SAFETY: `name` is a live `&str`; both outputs are live locals.
@@ -574,9 +575,13 @@ pub mod firmware {
                 if size == 0 || size > max {
                     return Err(FwError::Invalid);
                 }
-                // SAFETY: argument-only call on our open handle.
-                if signed && unsafe { ffi::narf_firmware_signed(handle) } != 1 {
-                    return Err(FwError::Invalid);
+                if signed {
+                    // SAFETY: argument-only call on our open handle.
+                    match unsafe { ffi::narf_firmware_signed(handle) } {
+                        1 => {}
+                        0 => return Err(FwError::NoAuthority),
+                        _ => return Err(FwError::Revoked),
+                    }
                 }
                 let mut bytes = Vec::new();
                 bytes

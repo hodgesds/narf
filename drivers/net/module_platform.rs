@@ -423,7 +423,10 @@ pub mod network {
             -95
         }
         fn transmit_meta(&self, frame: &[u8], meta: super::net::TxMeta) -> Result<(), i32> {
-            if meta != super::net::TxMeta::plain() {
+            // `more` is only an optional doorbell hint. The default path
+            // sends each complete frame immediately; actual offload work
+            // still needs a driver-specific implementation.
+            if meta.csum_l4.is_some() || meta.tso_mss.is_some() || meta.vlan_tag.is_some() {
                 return Err(-95);
             }
             self.transmit(frame)

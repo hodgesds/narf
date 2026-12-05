@@ -3,6 +3,10 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Full command/PCM paths against a memory-backed HDA controller.
+//! Linux behavioral references: sound/hda/core/device.c::snd_hdac_device_init
+//! and sound/hda/codecs/generic.c::{look_for_dac,try_assign_dacs} at
+//! b90c984d615e8ce2af96f5b1411a962d83fed2ad. The ALC257 fixture's pin/DAC
+//! graph follows the target laptop's Linux codec dump; no hardware is used.
 use super::*;
 use alloc::boxed::Box;
 use core::{
@@ -62,6 +66,7 @@ struct Model {
     /// 0x10ec0282) so the #1496 full-table coef-init path has a
     /// chip to fix up.
     alc282: bool,
+    alc257: bool,
     /// Analog variant: answer as the given codec vendor id
     /// (0 = the default 0x10ec0287) — for the #776 remainder
     /// fixtures (ALC274/ALC700 parse-time updates, same-arm
@@ -143,6 +148,8 @@ impl Model {
                     self.ati_response(command)
                 } else if self.intel {
                     self.intel_response(command)
+                } else if self.alc257 {
+                    self.alc257_response(command)
                 } else if self.yoga9 {
                     self.yoga9_response(command)
                 } else {
@@ -297,6 +304,39 @@ fn response(command: u32) -> u32 {
         _ => 0,
     }
 }
+impl Model {
+    /// Target ALC257: speaker 0x14 -> DAC 2, headphone 0x21 -> DAC 2 or 3.
+    /// Root subsystem parameter is absent; AFG GET_SUBSYSTEM_ID supplies it.
+    fn alc257_response(&self, command: u32) -> u32 {
+        let nid = (command >> 20) as u8;
+        let opcode = (command >> 8) & 0xfff;
+        let parameter = command as u8;
+        match (nid, opcode, parameter) {
+            (0, 0xf00, 0) => 0x10ec0257,
+            (0, 0xf00, 2) => 0x00100001,
+            (0, 0xf00, 4) => 0x00010001,
+            (1, 0xf00, 5) => 1,
+            (1, 0xf00, 4) => 0x00020020,
+            (1, 0xf20, 0) => 0x17aa50ee,
+            (2 | 3, 0xf00, 9) => 0x41d,
+            (2 | 3, 0xf00, 0x12) => 0x00025757,
+            (2 | 3, 0xf00, 0xa) => 0x000e0060,
+            (2 | 3, 0xf00, 0xb) => 1,
+            (0x14 | 0x21, 0xf00, 9) => 0x40058d,
+            (0x14 | 0x21, 0xf00, 0x12) => 0x80000000,
+            (0x14, 0xf00, 0xc) => 0x10014,
+            (0x21, 0xf00, 0xc) => 0x1001c,
+            (0x14, 0xf1c, _) => 0x90170110,
+            (0x21, 0xf1c, _) => 0x0421101f,
+            (0x14, 0xf00, 0xe) => 1,
+            (0x21, 0xf00, 0xe) => 2,
+            (0x14, 0xf02, 0) => 2,
+            (0x21, 0xf02, 0) => 0x0302,
+            _ => 0,
+        }
+    }
+}
+
 impl Model {
     /// Selected coef index for `nid` (0 if never selected).
     fn coef_selected(&self, nid: u8) -> u16 {
@@ -614,6 +654,7 @@ struct FixtureConfig {
     line_in: bool,
     alc256: bool,
     alc282: bool,
+    alc257: bool,
     yoga9: bool,
     seed_alc256_coef: bool,
     codec_id: u32,
@@ -747,6 +788,7 @@ impl Fixture {
             line_in,
             alc256,
             alc282,
+            alc257,
             yoga9,
             seed_alc256_coef,
             codec_id,
@@ -803,6 +845,7 @@ impl Fixture {
                 line_plugged: false,
                 alc256,
                 alc282,
+                alc257,
                 yoga9,
                 codec_id,
                 hp_plugged,
@@ -4993,3 +5036,96 @@ fn intel_mst_entry() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("audio/hda", native_hda_intel_hdmi_mst_device_entry);
+
+/// Linux core fallback and generic DAC allocation through the actual probe,
+/// command transport and card controls, using the target ALC257 topology.
+fn native_hda_alc257_subsystem_and_independent_outputs() -> TestResult {
+    use narf_drivers_sound::mixer::{ControlId, ControlKind, ControlValue};
+    let mut fixture = match Fixture::build_model(FixtureConfig {
+        alc257: true,
+        ..Default::default()
+    }) {
+        Ok(fixture) => fixture,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    if dev.codecs().first().and_then(|codec| codec.subsystem_id) != Some(0x17aa50ee)
+        || !fixture.model.verbs.contains(&make_verb(0, 1, 0xf20 << 8))
+    {
+        return TestResult::Fail("missing Linux AFG subsystem fallback");
+    }
+    let allocated = |pin| {
+        dev.outputs
+            .iter()
+            .find(|path| path.nodes.pin_nid == pin)
+            .map(|path| path.nodes.converter_nid)
+    };
+    if allocated(0x14) != Some(2) || allocated(0x21) != Some(3) {
+        return TestResult::Fail("headphone path reused the speaker DAC");
+    }
+    let card = super::super::stream::Card(dev.clone());
+    fixture.model.verbs.clear();
+    if card
+        .set_control(
+            ControlId {
+                index: 10,
+                kind: ControlKind::HeadphoneVolume,
+            },
+            ControlValue::integer(0, 0),
+        )
+        .is_err()
+    {
+        return TestResult::Fail("headphone trim");
+    }
+    let left_amp = VERB_SET_AMP_GAIN_MUTE | 0xa000;
+    if !fixture
+        .model
+        .verbs
+        .contains(&make_verb(0, 2, left_amp | 87))
+        || !fixture.model.verbs.contains(&make_verb(0, 3, left_amp))
+    {
+        return TestResult::Fail("headphone trim affected the speaker converter");
+    }
+    // A flexible pin first in widget order must not steal a hardwired DAC.
+    let mut graph = dev.graphs[0].clone();
+    let speaker = graph
+        .widgets
+        .iter()
+        .position(|widget| widget.nid == 0x14)
+        .unwrap();
+    let headphone = graph
+        .widgets
+        .iter()
+        .position(|widget| widget.nid == 0x21)
+        .unwrap();
+    graph.widgets.swap(speaker, headphone);
+    let paths = crate::hda_codec::find_analog_output_paths(&graph);
+    if paths
+        .iter()
+        .find(|path| path.pin_nid == 0x21)
+        .map(|path| path.converter_nid)
+        != Some(3)
+    {
+        return TestResult::Fail("hardwired allocation depended on pin order");
+    }
+    graph.preferred_dacs.push((0x21, 2));
+    let paths = crate::hda_codec::find_analog_output_paths(&graph);
+    if paths
+        .iter()
+        .find(|path| path.pin_nid == 0x21)
+        .map(|path| path.converter_nid)
+        != Some(2)
+    {
+        return TestResult::Fail("verified shared DAC preference was lost");
+    }
+    graph.preferred_dacs.clear();
+    graph.widgets.retain(|widget| widget.nid != 3);
+    if crate::hda_codec::find_analog_output_paths(&graph).len() != 2 {
+        return TestResult::Fail("single DAC fallback lost a connected output");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda",
+    native_hda_alc257_subsystem_and_independent_outputs
+);

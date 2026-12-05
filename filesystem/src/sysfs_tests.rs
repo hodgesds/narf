@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Power attribute/error fixtures follow Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! fs/sysfs/file.c::sysfs_kf_seq_show/sysfs_kf_read and
+//! drivers/power/supply/power_supply_sysfs.c::power_supply_show_property.
+//! Fixtures use NARF synthetic kobjects, with no Linux C or hardware accesses.
+//!
 //! Smoke tests for `sysfs` (kobject hierarchy) and `uevent` (hotplug).
 //!
 //! Covers:
@@ -2789,50 +2794,27 @@ fn smoke_sysfs_leds_class() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_sysfs_leds_class);
 
-/// power_supply class — AC + BAT0 enumerate; BAT0/capacity == "100".
+/// The generic provider neither invents supplies nor replaces driver data.
 fn smoke_sysfs_power_supply_class() -> TestResult {
+    use crate::sysfs::{
+        class_device_register, class_register, kobject_add_attr, kobject_add_uevent_attr,
+    };
     crate::sysfs::__reset_for_test();
     crate::sysfs::populate_power_supply();
-
-    let names = class_device_names("power_supply");
-    if !names.iter().any(|n| n == "AC") {
-        return TestResult::Fail("AC not in /sys/class/power_supply");
+    if !class_device_names("power_supply").is_empty() {
+        return TestResult::Fail("power_supply provider invented a battery or AC adapter");
     }
-    if !names.iter().any(|n| n == "BAT0") {
-        return TestResult::Fail("BAT0 not in /sys/class/power_supply");
-    }
-
-    let root = crate::sysfs::sysfs_root();
-    let bat = match root
-        .get_child("class")
-        .and_then(|c| c.get_child("power_supply"))
-        .and_then(|p| p.get_child("BAT0"))
+    let battery = class_device_register(class_register("power_supply"), "BAT0");
+    kobject_add_attr(&battery, "capacity", || "73\n".into());
+    kobject_add_uevent_attr(&battery, "POWER_SUPPLY_CAPACITY=73\n".into());
+    crate::sysfs::populate_power_supply();
+    if attr_trimmed(&battery, "capacity").as_deref() != Some("73")
+        || attr_trimmed(&battery, "uevent").as_deref() != Some("POWER_SUPPLY_CAPACITY=73")
+        || !battery.attr_is_writable("uevent")
     {
-        Some(k) => k,
-        None => return TestResult::Fail("BAT0 kobject missing"),
-    };
-    if attr_trimmed(&bat, "capacity").as_deref() != Some("100") {
-        return TestResult::Fail("BAT0/capacity != 100");
-    }
-    if attr_trimmed(&bat, "type").as_deref() != Some("Battery") {
-        return TestResult::Fail("BAT0/type != Battery");
-    }
-    if attr_trimmed(&bat, "voltage_now").as_deref() != Some("12000000") {
-        return TestResult::Fail("BAT0/voltage_now != 12000000");
-    }
-    // subsystem symlink points at the class dir.
-    match bat.get_symlink("subsystem") {
-        Some(ref t) if t.ends_with("class/power_supply") => {}
-        _ => return TestResult::Fail("BAT0 subsystem symlink wrong/missing"),
-    }
-    // AC/online == "1".
-    let ac = root
-        .get_child("class")
-        .and_then(|c| c.get_child("power_supply"))
-        .and_then(|p| p.get_child("AC"))
-        .unwrap();
-    if attr_trimmed(&ac, "online").as_deref() != Some("1") {
-        return TestResult::Fail("AC/online != 1");
+        return TestResult::Fail(
+            "power_supply refresh replaced real driver data or writable uevent",
+        );
     }
     TestResult::Pass
 }
@@ -2878,12 +2860,15 @@ kernel_test_in!(
     smoke_sysfs_temperature_classes_require_hardware
 );
 
-/// End-to-end VFS read of /sys/class/power_supply/BAT0/capacity.
-/// Mounts sysfs, resolves the attr path, reads it back == "100\n".
+/// An unavailable battery value remains ENODEV through the actual sysfs VFS
+/// path instead of becoming zero or a fabricated healthy percentage.
 fn smoke_sysfs_power_supply_vfs_read() -> TestResult {
     crate::sysfs::__reset_for_test();
     crate::uevent::__reset_for_test();
     crate::sysfs::populate_power_supply();
+    let battery =
+        crate::sysfs::class_device_register(crate::sysfs::class_register("power_supply"), "BAT0");
+    crate::sysfs::kobject_add_fallible_attr(&battery, "capacity", || Err(crate::FsError::NoDevice));
 
     let auth = crate::bootstrap_mount_authority();
     let mnt = crate::registry().mount(&auth, "/smoke-sysfs-psu", SysFs::new());
@@ -2912,14 +2897,8 @@ fn smoke_sysfs_power_supply_vfs_read() -> TestResult {
     let _ = crate::registry().unmount(&handle, "/smoke-sysfs-psu");
 
     match n {
-        Some(Ok(n)) if n > 0 => {
-            if core::str::from_utf8(&buf[..n]).unwrap_or("") == "100\n" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("BAT0/capacity VFS read != 100")
-            }
-        }
-        _ => TestResult::Fail("read capacity returned 0 or error"),
+        Some(Err(crate::FsError::NoDevice)) => TestResult::Pass,
+        _ => TestResult::Fail("unavailable battery value did not propagate ENODEV"),
     }
 }
 kernel_test_in!("filesystem", smoke_sysfs_power_supply_vfs_read);

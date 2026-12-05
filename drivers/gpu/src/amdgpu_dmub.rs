@@ -195,7 +195,7 @@ impl Regs {
         cw_offset: 0x325f,
         cw_offset_high: 0x3260,
         cw_count: 7,
-        bound: 0x496,
+        bound: 0x32a3,
     };
     pub(crate) fn for_version(version: (u8, u8, u8)) -> Option<Self> {
         match version {
@@ -279,8 +279,16 @@ impl Firmware {
         gpu: &AmdGpu,
         authority: &Cap<narf_firmware::FirmwareRegistry, Read>,
     ) -> Result<Self, FirmwareError> {
+        let name = Self::name(gpu)?;
+        let bytes = authority.invoke(OpenFirmware(name)).map_err(|_| {
+            FirmwareError::Registry(narf_firmware::FirmwareError::AuthorityRevoked)
+        })??;
+        Ok(Self { bytes })
+    }
+    /// The DMCUB blob [`Firmware::open`] opens on `gpu`.
+    pub(crate) fn name(gpu: &AmdGpu) -> Result<&'static str, FirmwareError> {
         let ip = dmub_ip(gpu).map_err(|_| FirmwareError::Unsupported)?;
-        let name = match (ip.major, ip.minor, ip.revision) {
+        Ok(match (ip.major, ip.minor, ip.revision) {
             (2, 1, 0) => {
                 // The DMCUB blob is named per APU, not per DCN version:
                 // Renoir (MP0 11.0.3) takes renoir_dmcub.bin, Cezanne
@@ -302,11 +310,7 @@ impl Firmware {
             (3, 2, 1) => firmware::DCN321_FIRMWARE,
             (3, 5, 0) => firmware::DCN35_FIRMWARE,
             _ => firmware::DCN314_FIRMWARE,
-        };
-        let bytes = authority.invoke(OpenFirmware(name)).map_err(|_| {
-            FirmwareError::Registry(narf_firmware::FirmwareError::AuthorityRevoked)
-        })??;
-        Ok(Self { bytes })
+        })
     }
     /// Borrow the validated copy, without retaining a registry memory view.
     /// This is data already read, not authority to replace running firmware.
@@ -490,6 +494,12 @@ pub(crate) fn dpia_count(ip: &crate::amdgpu_discovery::IpBlock) -> u8 {
         _ => 0,
     }
 }
+/// The loader retains this exact mailbox reservation. The framebuffer base
+/// was checked against the allocator and PSP/GMC geometry before publication.
+pub(crate) struct OwnedMailbox {
+    pub(crate) fb_base: u64,
+    pub(crate) range: core::ops::Range<u64>,
+}
 impl Dmub {
     /// # Safety
     /// Caller exclusively owns the GPU's DMUB mailbox for the returned
@@ -541,6 +551,36 @@ impl Dmub {
         dpias: u8,
         table: Regs,
         cached_inbox: bool,
+    ) -> Result<Self, Error> {
+        // SAFETY: forwarded inherited mappings and exclusive ownership.
+        unsafe { Self::attach_regions_inner(regs, fb, base, dpias, table, cached_inbox, None) }
+    }
+    /// # Safety
+    /// Same permanent mappings and exclusive ownership as attach_regions.
+    /// `mailbox` must describe the caller's retained reservation on this GPU;
+    /// no reset, power transition or other allocator may replace it while used.
+    pub(crate) unsafe fn attach_owned_regions(
+        regs: MmioRegion,
+        fb: MmioRegion,
+        base: u64,
+        dpias: u8,
+        table: Regs,
+        cached_inbox: bool,
+        mailbox: OwnedMailbox,
+    ) -> Result<Self, Error> {
+        // SAFETY: same mappings plus caller-proved reservation ownership.
+        unsafe {
+            Self::attach_regions_inner(regs, fb, base, dpias, table, cached_inbox, Some(mailbox))
+        }
+    }
+    unsafe fn attach_regions_inner(
+        regs: MmioRegion,
+        fb: MmioRegion,
+        base: u64,
+        dpias: u8,
+        table: Regs,
+        cached_inbox: bool,
+        owned: Option<OwnedMailbox>,
     ) -> Result<Self, Error> {
         if base
             .checked_add(table.bound as u64 * 4)
@@ -596,10 +636,32 @@ impl Dmub {
         };
         // Read the aperture base from this IP's discovery window;
         // legacy MC offsets are not valid on every Phoenix revision.
-        let fb_base = ((d.reg(u64::from(table.fb_base)) & 0x00ff_ffff) as u64) << 24;
-        let fb_top = (((d.reg(u64::from(table.fb_top)) & 0x00ff_ffff) as u64) + 1) << 24;
-        if fb_top <= fb_base || address >= fb_top {
+        let raw_base = d.reg(u64::from(table.fb_base));
+        if raw_base == u32::MAX {
             return Err(Error::Invalid);
+        }
+        let fb_base = u64::from(raw_base & 0x00ff_ffff) << 24;
+        if let Some(mailbox) = owned {
+            // Linux attaches the CPU ring to mail_fb's retained allocation.
+            // The owned path has an exact reservation and visible BAR bound;
+            // inherited FB_TOP is not a size authority after GPU takeover.
+            let bytes = window_end
+                .checked_sub(u64::from(window_base))
+                .ok_or(Error::Invalid)?;
+            if bytes == 0
+                || fb_base != mailbox.fb_base
+                || address != mailbox.range.start
+                || address.checked_add(bytes) != Some(mailbox.range.end)
+            {
+                return Err(Error::Invalid);
+            }
+        } else {
+            // Firmware-only attachment has no retained allocation receipt.
+            let raw_top = d.reg(u64::from(table.fb_top));
+            let fb_top = (u64::from(raw_top & 0x00ff_ffff) + 1) << 24;
+            if raw_top == u32::MAX || fb_top <= fb_base || address >= fb_top {
+                return Err(Error::Invalid);
+            }
         }
         let offset = address.checked_sub(fb_base).ok_or(Error::Invalid)?;
         // The cached path programs the rings' window bases in
@@ -1127,6 +1189,75 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/gpu/amdgpu-dmub", dmub_shared_attach_refuses_dcn4);
+
+    fn dmub_owned_mailbox_uses_retained_range() -> TestResult {
+        let table = Regs::DCN314;
+        let mut regs = alloc::vec![0u32; table.bound as usize];
+        let mut fb = alloc::vec![0u32; 16384];
+        let region = |ptr, len| MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: ptr,
+            len,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        };
+        let reg = region(regs.as_mut_ptr() as u64, regs.len() as u64 * 4);
+        let vram = region(fb.as_mut_ptr() as u64, fb.len() as u64 * 4);
+        let fb_base = 0x2_0000_0000;
+        let address = fb_base + 4096;
+        let allocation = || OwnedMailbox {
+            fb_base,
+            range: address..address + 16384,
+        };
+        regs[table.cntl as usize] = 1 << 16;
+        regs[table.status as usize] = 3;
+        regs[table.fb_base as usize] = (fb_base >> 24) as u32;
+        regs[(table.cw_base + 4) as usize] = 0x6400_0000;
+        regs[(table.cw_top + 4) as usize] = 0x8400_4000;
+        regs[(table.cw_offset + 8) as usize] = address as u32;
+        regs[(table.cw_offset_high + 8) as usize] = (address >> 32) as u32;
+        regs[table.inbox1_base as usize] = 0x6400_0000;
+        regs[table.outbox1_base as usize] = 0x6400_2000;
+        regs[table.inbox1_size as usize] = 8192;
+        regs[table.outbox1_size as usize] = 8192;
+        for stale_top in [0, u32::MAX] {
+            regs[table.fb_top as usize] = stale_top;
+            // SAFETY: model-owned register/VRAM arrays and an exact retained
+            // mailbox range; all mappings outlive these local transports.
+            let owned =
+                unsafe { Dmub::attach_owned_regions(reg, vram, 0, 4, table, true, allocation()) };
+            match owned {
+                Ok(dmub) if dmub.inbox == 4096 && dmub.outbox == 12288 => (),
+                _ => return TestResult::Fail("owned mailbox depended on inherited FB_TOP"),
+            }
+            // SAFETY: same mappings; inherited attachment has no allocation
+            // receipt and must reject the unusable inherited aperture.
+            if !matches!(
+                // SAFETY: the same local model arrays outlive this attachment.
+                unsafe { Dmub::attach_regions(reg, vram, 0, 4, table, true) },
+                Err(Error::Invalid)
+            ) {
+                return TestResult::Fail("firmware-only attachment bypassed aperture validation");
+            }
+        }
+        // A changed hardware address is inside the BAR but outside the exact
+        // retained mailbox. It must not authorize access to another allocation.
+        regs[(table.cw_offset + 8) as usize] = address as u32 + 4096;
+        // SAFETY: same local model mappings and original reservation receipt.
+        if !matches!(
+            // SAFETY: local model mappings and original reservation receipt.
+            unsafe { Dmub::attach_owned_regions(reg, vram, 0, 4, table, true, allocation()) },
+            Err(Error::Invalid)
+        ) {
+            return TestResult::Fail("mailbox address escaped retained allocation");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu-dmub",
+        dmub_owned_mailbox_uses_retained_range
+    );
 
     fn dmub_mailbox_completion_wrap_and_cancel() -> TestResult {
         use core::{

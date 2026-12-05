@@ -25,6 +25,11 @@
 //! Blobs installed through `install()` with `Cap<FirmwareRegistry, Write>`
 //! take precedence over all boot sources.
 //!
+//! `open()` reads only the registry. `request()` is Linux's
+//! `request_firmware()`: it first looks the one name up in the mounted
+//! root's `/lib/firmware` (`<name>`, then `<name>.zst`, symlinks followed)
+//! and registers what it finds in the `Rootfs` tier. See [`request`].
+//!
 //! Signature verification uses `narf-crypto`. Deployment public keys
 //! are embedded through `NARF_FIRMWARE_TRUSTED_KEYS` and registered
 //! before discovery. The explicit `firmware-allow-unsigned` feature
@@ -47,9 +52,15 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// Loadable-module firmware blob fetch broker (`narf_firmware_*` exports).
 pub mod module_fetch;
 pub mod registry;
+mod request;
 mod signature;
 
+#[doc(hidden)]
+pub mod __test_support;
+mod request_tests;
 mod tests;
+
+pub use request::{Policy, __request_from, request};
 
 pub use signature::{
     register_trusted_signer, trusted_signer_count, BlobTrailer, BLOB_TRAILER_MAGIC,

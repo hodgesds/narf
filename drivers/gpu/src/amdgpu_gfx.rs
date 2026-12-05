@@ -51,7 +51,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use crate::amdgpu_kernel_memory::{Allocator, Memory};
 
 use crate::amdgpu_mqd::MqdProp;
 use crate::amdgpu_pm4::{Pm4Builder, Pm4Error};
@@ -608,6 +608,7 @@ pub enum MqdError {
     /// 256-byte aligned, both of which `Ring::new` guarantees today — so this
     /// is the arm that catches a change to either.
     BadProp,
+    Revoked,
 }
 
 /// Per-queue GFX submission context. Owns its ring and a host-memory
@@ -627,26 +628,176 @@ pub struct GfxContext {
     /// writeback in this minimal scaffold; production splits them". They
     /// cannot share: the CP overwrites rptr continuously while the fence has
     /// to survive until the host reads it.
-    wb: DmaBuffer,
+    wb: Memory,
     /// The memory queue descriptor the CP firmware reads: 512 dwords, one per
     /// `struct v11_gfx_mqd` field. Separate from the ring and from the
     /// writeback page because the firmware owns it between a map and an unmap
     /// and keeps queue state in it across a preemption.
-    mqd: DmaBuffer,
+    mqd: Memory,
     /// Next sequence number to publish.
     next_seq: u64,
 }
 
+/// Linux reads a 32-bit writeback for GC11; that load width alone does
+/// not establish an unbounded counter. Normalize the ring index so both a
+/// wrapped index and a cumulative writeback have the same interpretation.
+/// Callers MUST keep one slot unused, so equal indices mean empty, never
+/// full. The modulo window then has exactly one cumulative consumer at or
+/// before the retained producer. This grants ring space, not job retirement.
+pub(crate) fn gc11_read_pointer(producer: u64, consumer: u32, capacity_dw: usize) -> Option<u64> {
+    if capacity_dw < 2 || !capacity_dw.is_power_of_two() || capacity_dw as u64 > 1 << 32 {
+        return None;
+    }
+    let used = producer.wrapping_sub(u64::from(consumer)) & (capacity_dw as u64 - 1);
+    producer.checked_sub(used)
+}
+
+/// One slot distinguishes empty from full for modulo read pointers. Include
+/// the complete padded publication before making any ring store.
+fn gc11_admit(
+    producer: u64,
+    consumer: u64,
+    capacity: usize,
+    dwords: usize,
+) -> Result<(), RingError> {
+    if dwords >= capacity {
+        return Err(RingError::TooLarge);
+    }
+    let used = producer.checked_sub(consumer).ok_or(RingError::Full)?;
+    if used
+        .checked_add(dwords as u64)
+        .is_none_or(|n| n >= capacity as u64)
+    {
+        return Err(RingError::Full);
+    }
+    Ok(())
+}
+
+/// Failure path only. Caller owns these allocations under current authority.
+fn diagnose_queue(name: &str, ring: &Ring, wb: &Memory, mqd: &Memory, expected: u64) {
+    use core::fmt::Write as _;
+    // SAFETY: all reads are bounded, aligned, retained queue-owned storage.
+    let (rptr, shadow, observed, descriptor) = unsafe {
+        (
+            core::ptr::read_volatile(wb.cpu_ptr_at::<u32>(WB_RPTR_OFFSET)),
+            core::ptr::read_volatile(wb.cpu_ptr_at::<u64>(WB_WPTR_OFFSET)),
+            core::ptr::read_volatile(wb.cpu_ptr_at::<u32>(WB_FENCE_OFFSET)),
+            core::array::from_fn::<_, 40, _>(|i| {
+                core::ptr::read_volatile(mqd.cpu_ptr_at::<u32>((128 + i) as u64 * 4))
+            }),
+        )
+    };
+    let _ = writeln!(narf_console::Writer,
+        "amdgpu: {name} ring={:#x} mqd={:#x} wb={:#x} capacity={} doorbell={:#x} producer={} consumer={rptr} shadow={shadow} fence={observed}/{expected}",
+        ring.phys_addr(), mqd.gpu_address(), wb.gpu_address(), ring.capacity_dw(), ring.doorbell_index_dw(), ring.wptr());
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: {name} MQD[128..168]={descriptor:x?}"
+    );
+}
+
 impl GfxContext {
+    /// Linux cp_gfx_start followed by ring_test_ring: initialize clear state
+    /// and prove packet execution with SET_UCONFIG_REG, before IB fences.
+    /// # Safety
+    /// Current authority, exclusive powered queue and owned CSB/scratch/BAR2.
+    pub(crate) unsafe fn start_gc11(
+        &mut self,
+        csb: &[u32],
+        scratch_packet: &[u32; 3],
+        bar2: &narf_driver_runtime::MmioRegion,
+    ) -> Result<(), SubmitError> {
+        // Preserve Linux's separate commits: cp_gfx_start publishes the
+        // padded CSB; ring_test_ring then publishes its own padded probe.
+        // SAFETY: forwarded owned queue, data and current authority.
+        unsafe {
+            self.emit_packets(csb, bar2)?;
+            self.emit_packets(scratch_packet, bar2)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn diagnose(&self) {
+        diagnose_queue("gfx", &self.ring, &self.wb, &self.mqd, self.next_seq);
+    }
+    /// Boot proof through the production GC11 padded publication path.
+    /// # Safety
+    /// Exclusive initialized queue, owned IB and BAR2 under current authority.
+    pub(crate) unsafe fn submit_gc11_probe(
+        &mut self,
+        ib: u64,
+        dwords: u32,
+        bar2: &narf_driver_runtime::MmioRegion,
+    ) -> Result<Fence, SubmitError> {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let mut packet = [0; 4];
+        let mut builder = Pm4Builder::new(&mut packet);
+        builder.indirect_buffer(ib, dwords, 0)?;
+        let mut words = packet.to_vec();
+        words.extend(crate::amdgpu_gfx11_submit::release_mem_fence(
+            self.fence_phys(),
+            seq as u32,
+        ));
+        // SAFETY: forwarded queue, IB lifetime and authority contract.
+        unsafe { self.emit_packets(&words, bar2) }?;
+        Ok(Fence { seq })
+    }
+    pub(crate) fn uses_vram(&self) -> bool {
+        self.ring.is_vram() && self.wb.is_vram() && self.mqd.is_vram()
+    }
+    /// Emit an already encoded kernel frame and publish its write pointer.
+    /// # Safety
+    /// Caller exclusively owns this verified queue, keeps GFX powered,
+    /// invokes current device authority and supplies its permanent BAR2 map.
+    pub(crate) unsafe fn emit_packets(
+        &mut self,
+        words: &[u32],
+        bar2: &narf_driver_runtime::MmioRegion,
+    ) -> Result<(), RingError> {
+        // SAFETY: forwarded queue ownership; read pointer is this queue's
+        // own coherent writeback. Full-ring refusal leaves its wptr intact.
+        let pad = (256 - ((self.ring.wptr() + words.len() as u64) & 255)) & 255;
+        let mut frame = Vec::with_capacity(words.len() + pad as usize);
+        frame.extend_from_slice(words);
+        if pad != 0 {
+            // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
+            frame.push(if pad == 1 {
+                crate::amdgpu_ring::NOP_DW
+            } else {
+                crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, pad as u32 - 2)
+            });
+            frame.resize(words.len() + pad as usize, crate::amdgpu_ring::NOP_DW);
+        }
+        // SAFETY: exclusive verified queue and current authority as above;
+        // one space check covers payload and padding before any wptr advance.
+        unsafe {
+            // No partial advance if the consumer has not freed enough room.
+            let consumer = gc11_read_pointer(
+                self.ring.wptr(),
+                self.ring_rptr() as u32,
+                self.ring.capacity_dw(),
+            )
+            .ok_or(RingError::Full)?;
+            gc11_admit(
+                self.ring.wptr(),
+                consumer,
+                self.ring.capacity_dw(),
+                frame.len(),
+            )?;
+            self.ring.submit(&frame, consumer)?;
+            self.commit(bar2);
+        }
+        Ok(())
+    }
     /// Tell the context how far the engine has consumed its ring.
     ///
     /// How far the CP has consumed this ring, read back from the writeback
     /// page it was given at queue setup.
     ///
     /// GFX11's rptr is 32 bits (`gfx_v11_0_ring_get_rptr_gfx`), so the slot
-    /// holds a dword. Before the CP has run it reads 0, which makes the ring
-    /// behave as write-once — `submit` starts refusing with `Full` after a
-    /// ring's worth of dwords, which is the safe direction.
+    /// holds a dword. Before the CP has run it reads0: padded publication
+    /// refuses before unread storage could be overwritten. Modulo indexing
+    /// is safe because GC11 admission always retains one unused slot.
     pub fn ring_rptr(&self) -> u64 {
         // SAFETY: identity-mapped DMA-coherent page owned by this context;
         // the slot is within it and the CP only ever writes this dword.
@@ -681,9 +832,32 @@ impl GfxContext {
 
     /// Allocate a fresh GFX context: ring + writeback page + queue descriptor.
     pub fn new(queue_idx: u16) -> Result<Self, RingError> {
+        Self::new_with_allocator(queue_idx, &Allocator::Coherent)
+    }
+    pub(crate) fn new_with_allocator(
+        queue_idx: u16,
+        allocator: &Allocator,
+    ) -> Result<Self, RingError> {
+        Self::new_sized(queue_idx, allocator, crate::amdgpu_ring::RING_SIZE_DW)
+    }
+    pub(crate) fn new_gc11(queue_idx: u16, allocator: &Allocator) -> Result<Self, RingError> {
+        Self::new_sized(queue_idx, allocator, crate::amdgpu_ring::GC11_RING_SIZE_DW)
+    }
+    fn new_sized(
+        queue_idx: u16,
+        allocator: &Allocator,
+        capacity_dw: usize,
+    ) -> Result<Self, RingError> {
         // A GFX ring: the doorbell carries the dword wptr as a quadword.
-        let ring = Ring::new(queue_idx, crate::amdgpu_ring::DoorbellKind::Gfx)?;
-        let wb = alloc_coherent(WB_BYTES, DomainId::DRIVER_0).map_err(|_| RingError::NoMemory)?;
+        let ring = Ring::new_sized(
+            queue_idx,
+            crate::amdgpu_ring::DoorbellKind::Gfx,
+            allocator,
+            capacity_dw,
+        )?;
+        let wb = allocator
+            .allocate(WB_BYTES)
+            .map_err(|_| RingError::NoMemory)?;
         // Zero all three slots: a read before the CP has written must give 0,
         // not whatever the page held.
         // SAFETY: identity-mapped, exclusive owner, bounded by WB_BYTES.
@@ -692,7 +866,9 @@ impl GfxContext {
                 core::ptr::write_volatile(wb.cpu_mut_ptr_at::<u64>(offset), 0);
             }
         }
-        let mqd = alloc_coherent(MQD_BYTES, DomainId::DRIVER_0).map_err(|_| RingError::NoMemory)?;
+        let mqd = allocator
+            .allocate(MQD_BYTES)
+            .map_err(|_| RingError::NoMemory)?;
         // Zero the descriptor. Every field `gfx_mqd_init` does not set is
         // meant to read zero, and what the page held before is not zero.
         // SAFETY: identity-mapped, exclusive owner, bounded by MQD_BYTES.
@@ -711,7 +887,7 @@ impl GfxContext {
 
     /// Phys address of the queue descriptor.
     pub fn mqd_phys(&self) -> u64 {
-        self.mqd.dma_addr().raw()
+        self.mqd.gpu_address()
     }
 
     /// One dword of the queue descriptor, by its `v11_gfx_mqd` index.
@@ -746,7 +922,7 @@ impl GfxContext {
             hqd_base_gpu_addr: self.ring_phys(),
             rptr_gpu_addr: self.rptr_phys(),
             wptr_gpu_addr: self.wptr_phys(),
-            queue_size: crate::amdgpu_ring::RING_SIZE_DW as u64 * 4,
+            queue_size: self.ring.capacity_dw() as u64 * 4,
             doorbell_index: self.ring.doorbell_index_dw(),
             use_doorbell: true,
             // A kernel ring, so privileged packets are allowed. `kernel_queue`
@@ -780,6 +956,7 @@ impl GfxContext {
                 core::ptr::write_volatile(self.mqd.cpu_mut_ptr_at::<u32>((i * 4) as u64), *dw);
             }
         }
+        self.mqd.flush().map_err(|_| MqdError::Revoked)?;
         Ok(())
     }
 
@@ -811,19 +988,19 @@ impl GfxContext {
 
     /// Phys address of the fence slot — the `WRITE_DATA` target.
     pub fn fence_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_FENCE_OFFSET
+        self.wb.gpu_address() + WB_FENCE_OFFSET
     }
 
     /// Phys address of the rptr slot — feed this into the ring init as
     /// `rptr_writeback_phys`, so the CP has somewhere to report from.
     pub fn rptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_RPTR_OFFSET
+        self.wb.gpu_address() + WB_RPTR_OFFSET
     }
 
     /// Phys address of the wptr shadow — feed this into
     /// [`build_gfx11_ring_init`] as `wptr_poll_phys`.
     pub fn wptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_WPTR_OFFSET
+        self.wb.gpu_address() + WB_WPTR_OFFSET
     }
 
     /// Doorbell offset for the BAR2 doorbell write that kicks the
@@ -1471,6 +1648,7 @@ pub enum ComputeCtxError {
     BadProp,
     /// The (mec, pipe, queue) coordinate is outside what the MEC has.
     BadCoordinate,
+    Revoked,
 }
 
 impl From<RingError> for ComputeCtxError {
@@ -1490,13 +1668,13 @@ impl From<RingError> for ComputeCtxError {
 #[derive(Debug)]
 pub struct ComputeContext {
     ring: Ring,
-    wb: DmaBuffer,
-    mqd: DmaBuffer,
+    wb: Memory,
+    mqd: Memory,
     /// End-of-pipe buffer. Linux allocates **one** region for every compute
     /// ring and carves it at `ring_id * GFX11_MEC_HPD_SIZE`; one per context
     /// here, because a context owns its own pages and the carve is only a
     /// consequence of the shared allocation.
-    eop: DmaBuffer,
+    eop: Memory,
     /// `ring->me`, which is **`mec + 1`** — `gfx_v11_0_compute_ring_init`
     /// comments "mec0 is me1". The graphics ME is 0, so the first MEC's queues
     /// report 1, and a coordinate built with `me = mec` names the graphics
@@ -1512,11 +1690,126 @@ pub struct ComputeContext {
 pub const COMPUTE_MQD_BYTES: usize = crate::amdgpu_mqd::COMPUTE_MQD_DWORDS * 4;
 
 impl ComputeContext {
+    pub(crate) fn diagnose(&self) {
+        diagnose_queue("compute", &self.ring, &self.wb, &self.mqd, self.next_seq);
+    }
+    /// Boot proof through the production GC11 padded publication path.
+    /// # Safety
+    /// Exclusive initialized queue, owned IB and BAR2 under current authority.
+    pub(crate) unsafe fn submit_gc11_probe(
+        &mut self,
+        ib: u64,
+        dwords: u32,
+        bar2: &narf_driver_runtime::MmioRegion,
+    ) -> Result<Fence, SubmitError> {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let mut packet = [0; 4];
+        let mut builder = Pm4Builder::new(&mut packet);
+        builder.indirect_buffer_valid(ib, dwords, 0)?;
+        let mut words = packet.to_vec();
+        words.extend(crate::amdgpu_gfx11_submit::release_mem_fence(
+            self.fence_phys(),
+            seq as u32,
+        ));
+        // SAFETY: forwarded queue, IB lifetime and authority contract.
+        unsafe { self.emit_packets(&words, bar2) }?;
+        Ok(Fence { seq })
+    }
+    pub(crate) fn uses_vram(&self) -> bool {
+        self.ring.is_vram() && self.wb.is_vram() && self.mqd.is_vram() && self.eop.is_vram()
+    }
+    /// Emit an already encoded kernel frame and publish its write pointer.
+    /// # Safety
+    /// Caller exclusively owns this verified queue, keeps GFX powered,
+    /// invokes current device authority and supplies its permanent BAR2 map.
+    pub(crate) unsafe fn emit_packets(
+        &mut self,
+        words: &[u32],
+        bar2: &narf_driver_runtime::MmioRegion,
+    ) -> Result<(), RingError> {
+        // SAFETY: forwarded queue ownership; read pointer is this queue's
+        // own coherent writeback. Full-ring refusal leaves its wptr intact.
+        let pad = (256 - ((self.ring.wptr() + words.len() as u64) & 255)) & 255;
+        let mut frame = Vec::with_capacity(words.len() + pad as usize);
+        frame.extend_from_slice(words);
+        if pad != 0 {
+            // gfx_v11_ring_insert_nop; align_mask 0xff on both GC11 queues.
+            frame.push(if pad == 1 {
+                crate::amdgpu_ring::NOP_DW
+            } else {
+                crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, pad as u32 - 2)
+            });
+            frame.resize(words.len() + pad as usize, crate::amdgpu_ring::NOP_DW);
+        }
+        // SAFETY: exclusive verified queue and current authority as above;
+        // one space check covers payload and padding before any wptr advance.
+        unsafe {
+            // No partial advance if the consumer has not freed enough room.
+            let consumer = gc11_read_pointer(
+                self.ring.wptr(),
+                self.ring_rptr() as u32,
+                self.ring.capacity_dw(),
+            )
+            .ok_or(RingError::Full)?;
+            gc11_admit(
+                self.ring.wptr(),
+                consumer,
+                self.ring.capacity_dw(),
+                frame.len(),
+            )?;
+            self.ring.submit(&frame, consumer)?;
+            self.commit(bar2);
+        }
+        Ok(())
+    }
     /// Allocate a compute context for ring `ring_id` on `(mec, pipe, queue)`.
     ///
     /// `ring_id` picks the doorbell: `AMDGPU_NAVI10_DOORBELL_MEC_RING0 +
     /// ring_id`, which is the assignment-enum space [`Ring::new`] takes.
     pub fn new(ring_id: u32, mec: u32, pipe: u32, queue: u32) -> Result<Self, ComputeCtxError> {
+        Self::new_with_allocator(ring_id, mec, pipe, queue, &Allocator::Coherent)
+    }
+    pub(crate) fn new_with_allocator(
+        ring_id: u32,
+        mec: u32,
+        pipe: u32,
+        queue: u32,
+        allocator: &Allocator,
+    ) -> Result<Self, ComputeCtxError> {
+        Self::new_sized(
+            ring_id,
+            mec,
+            pipe,
+            queue,
+            allocator,
+            crate::amdgpu_ring::RING_SIZE_DW,
+        )
+    }
+    pub(crate) fn new_gc11(
+        ring_id: u32,
+        mec: u32,
+        pipe: u32,
+        queue: u32,
+        allocator: &Allocator,
+    ) -> Result<Self, ComputeCtxError> {
+        Self::new_sized(
+            ring_id,
+            mec,
+            pipe,
+            queue,
+            allocator,
+            crate::amdgpu_ring::GC11_RING_SIZE_DW,
+        )
+    }
+    fn new_sized(
+        ring_id: u32,
+        mec: u32,
+        pipe: u32,
+        queue: u32,
+        allocator: &Allocator,
+        capacity_dw: usize,
+    ) -> Result<Self, ComputeCtxError> {
         use crate::amdgpu_ring::doorbell_assignment as db;
         // The assignment table is 16-bit and the MEC block is small; a
         // ring_id that walks off it would collide with another engine's
@@ -1528,16 +1821,21 @@ impl ComputeContext {
 
         // A compute doorbell carries the dword wptr as a quadword, the same
         // protocol the GFX ring and the MES use.
-        let ring = Ring::new(slot as u16, crate::amdgpu_ring::DoorbellKind::Gfx)?;
-        let wb =
-            alloc_coherent(WB_BYTES, DomainId::DRIVER_0).map_err(|_| ComputeCtxError::NoMemory)?;
-        let mqd = alloc_coherent(COMPUTE_MQD_BYTES, DomainId::DRIVER_0)
+        let ring = Ring::new_sized(
+            slot as u16,
+            crate::amdgpu_ring::DoorbellKind::Gfx,
+            allocator,
+            capacity_dw,
+        )?;
+        let wb = allocator
+            .allocate(WB_BYTES)
             .map_err(|_| ComputeCtxError::NoMemory)?;
-        let eop = alloc_coherent(
-            crate::amdgpu_mqd::MEC_HPD_BYTES as usize,
-            DomainId::DRIVER_0,
-        )
-        .map_err(|_| ComputeCtxError::NoMemory)?;
+        let mqd = allocator
+            .allocate(COMPUTE_MQD_BYTES)
+            .map_err(|_| ComputeCtxError::NoMemory)?;
+        let eop = allocator
+            .allocate(crate::amdgpu_mqd::MEC_HPD_BYTES as usize)
+            .map_err(|_| ComputeCtxError::NoMemory)?;
         // SAFETY: identity-mapped DMA pages this context owns.
         unsafe {
             for offset in (0..WB_BYTES as u64).step_by(8) {
@@ -1567,19 +1865,19 @@ impl ComputeContext {
         self.ring.phys_addr()
     }
     pub fn mqd_phys(&self) -> u64 {
-        self.mqd.dma_addr().raw()
+        self.mqd.gpu_address()
     }
     pub fn eop_phys(&self) -> u64 {
-        self.eop.dma_addr().raw()
+        self.eop.gpu_address()
     }
     pub fn rptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_RPTR_OFFSET
+        self.wb.gpu_address() + WB_RPTR_OFFSET
     }
     pub fn wptr_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_WPTR_OFFSET
+        self.wb.gpu_address() + WB_WPTR_OFFSET
     }
     pub fn fence_phys(&self) -> u64 {
-        self.wb.dma_addr().raw() + WB_FENCE_OFFSET
+        self.wb.gpu_address() + WB_FENCE_OFFSET
     }
     /// `(me, pipe, queue)` — with `me` already `mec + 1`.
     pub fn coordinate(&self) -> (u32, u32, u32) {
@@ -1614,7 +1912,7 @@ impl ComputeContext {
             hqd_base_gpu_addr: self.ring_phys(),
             rptr_gpu_addr: self.rptr_phys(),
             wptr_gpu_addr: self.wptr_phys(),
-            queue_size: crate::amdgpu_ring::RING_SIZE_DW as u64 * 4,
+            queue_size: self.ring.capacity_dw() as u64 * 4,
             doorbell_index: self.ring.doorbell_index_dw(),
             use_doorbell: true,
             kernel_queue: true,
@@ -1636,6 +1934,7 @@ impl ComputeContext {
                 core::ptr::write_volatile(self.mqd.cpu_mut_ptr_at::<u32>((i * 4) as u64), *dw);
             }
         }
+        self.mqd.flush().map_err(|_| ComputeCtxError::Revoked)?;
         Ok(())
     }
 
@@ -1706,7 +2005,8 @@ impl ComputeContext {
         let mut staging = [0u32; 9];
         {
             let mut b = Pm4Builder::new(&mut staging);
-            b.indirect_buffer(ib_phys, ib_size_dw, 0)?;
+            // gfx_v11_0_ring_emit_ib_compute requires INDIRECT_BUFFER_VALID.
+            b.indirect_buffer_valid(ib_phys, ib_size_dw, 0)?;
             b.write_data(self.fence_phys(), seq as u32)?;
         }
 
@@ -1745,4 +2045,202 @@ impl ComputeContext {
             core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u32>(WB_FENCE_OFFSET), seq);
         }
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod compute_boot_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn compute_boot_ib_carries_valid_and_preserves_its_address_and_length() -> TestResult {
+        let mut queue = ComputeContext::new(0, 0, 0, 0).unwrap();
+        // SAFETY: inert fixture; no physical engine can fetch the allocated ring.
+        let fence = unsafe { queue.submit_ib(0x12_3456_7800, 17) }.unwrap();
+        // SAFETY: the queue owns the ring and these four written dwords.
+        let packet = unsafe { core::array::from_fn::<_, 4, _>(|i| queue.ring.peek(i as u64)) };
+        assert_eq!(packet, [0xc0023f00, 0x3456_7800, 0x12, (1 << 23) | 17]);
+        assert!(!queue.fence_completed(&fence));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        compute_boot_ib_carries_valid_and_preserves_its_address_and_length
+    );
+}
+#[cfg(feature = "kernel-test")]
+mod boot_probe_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    fn gc11_startup_has_linux_headroom_and_scratch_proof() -> TestResult {
+        let barbuf =
+            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+                .unwrap();
+        let bar = narf_driver_runtime::MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: barbuf.cpu_ptr_at::<u8>(0) as u64,
+            len: barbuf.len() as u64,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        };
+        let mut gfx = GfxContext::new_gc11(
+            crate::amdgpu_ring::doorbell_assignment::GFX_RING0,
+            &Allocator::Coherent,
+        )
+        .unwrap();
+        let compute = ComputeContext::new_gc11(0, 0, 0, 0, &Allocator::Coherent).unwrap();
+        gfx.write_mqd().unwrap();
+        compute.write_mqd().unwrap();
+        // Linux max_dw1024 * hw_submissions2 =2048 DWORDs. Descriptor sizes
+        // must describe the allocated capacity rather than the old constant.
+        assert_eq!(gfx.ring.capacity_dw(), 2048);
+        assert_eq!(compute.ring.capacity_dw(), 2048);
+        assert_eq!(
+            gfx.mqd_dword(crate::amdgpu_mqd::CP_GFX_HQD_CNTL) & 0x3f3f,
+            0x080a
+        );
+        assert_eq!(
+            compute.mqd_dword(crate::amdgpu_mqd::C_CP_HQD_PQ_CONTROL) & 0x3f,
+            10
+        );
+        let csb = crate::amdgpu_clearstate::build_preamble(0xa000, 0).unwrap();
+        let probe = build_ring_test_packet(0xa000).unwrap();
+        // SAFETY: inert, owned queues and BAR2; no actual GPU can fetch.
+        unsafe { gfx.start_gc11(&csb, &probe, &bar) }.unwrap();
+        assert_eq!(gfx.ring.wptr(), 1280);
+        assert_eq!(gfx.ring.free_dw(0), 768);
+        assert_eq!(gfx.last_fence_seq(), 0); // startup did not fabricate a job fence
+                                             // SAFETY: initialized positions in fixture-owned backing.
+        let emitted =
+            unsafe { core::array::from_fn::<_, 3, _>(|i| gfx.ring.peek(1024 + i as u64)) };
+        assert_eq!(emitted, [0xc0017900, 0x40, 0xdead_beef]);
+        // A wrapped empty index extends to the current lap. Full and
+        // empty cannot alias: publication always reserves one slot.
+        assert_eq!(gc11_read_pointer(2048, 0, 2048), Some(2048));
+        assert_eq!(gc11_read_pointer(2304, 256, 2048), Some(2304));
+        assert_eq!(gc11_admit(1792, 0, 2048, 256), Err(RingError::Full));
+        assert_eq!(gc11_admit(2304, 2304, 2048, 256), Ok(()));
+        // The second half of a larger ring must not alias the first page.
+        // SAFETY: owned logical slots; the supplied consumer has retired startup.
+        unsafe { gfx.ring.submit(&[0x12345678], 1280) }.unwrap();
+        // SAFETY: initialized slots in this fixture's retained backing.
+        let slots = unsafe { (gfx.ring.peek(1280), gfx.ring.peek(0)) };
+        assert_eq!(slots.0, 0x12345678);
+        assert_ne!(slots.1, 0x12345678);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        gc11_startup_has_linux_headroom_and_scratch_proof
+    );
+
+    fn gc11_modulo_reports_cross_wrap_and_full_publications_are_atomic() -> TestResult {
+        let bar =
+            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+                .unwrap();
+        let map = narf_driver_runtime::MmioRegion {
+            phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
+            virt: bar.cpu_mut_ptr_at::<u8>(0) as u64,
+            len: 4096,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        };
+        let mut gfx = GfxContext::new_gc11(
+            crate::amdgpu_ring::doorbell_assignment::GFX_RING0,
+            &Allocator::Coherent,
+        )
+        .unwrap();
+        // Fill seven padded commits with no consumer progress. The eighth
+        // would alias full with empty and must not advance or write.
+        for _ in 0..7 {
+            // SAFETY: inert, exclusively owned fixture queue and BAR2 map.
+            unsafe { gfx.emit_packets(&[0xc0001000, 0], &map) }.unwrap();
+        }
+        assert_eq!(gfx.ring.wptr(), 1792);
+        assert_eq!(
+            // SAFETY: same inert fixture ownership; publication must be refused.
+            unsafe { gfx.emit_packets(&[0xc0001000, 0], &map) },
+            Err(RingError::Full)
+        );
+        assert_eq!(gfx.ring.wptr(), 1792);
+        for _ in 0..12 {
+            let producer = gfx.ring.wptr();
+            // SAFETY: fixture-owned writeback, an explicit modulo report.
+            unsafe {
+                core::ptr::write_volatile(
+                    gfx.wb.cpu_mut_ptr_at::<u32>(WB_RPTR_OFFSET),
+                    (producer & 2047) as u32,
+                )
+            };
+            // SAFETY: exclusively owned inert queue and doorbell mapping.
+            unsafe { gfx.emit_packets(&[0xc0001000, 0], &map) }.unwrap();
+            assert_eq!(gfx.ring.wptr(), producer + 256);
+        }
+        assert_eq!(gc11_read_pointer(0, 0, 0), None);
+        assert_eq!(gc11_read_pointer(0, 0, 1), None);
+        assert_eq!(gc11_read_pointer(0, 0, 1536), None);
+        assert_eq!(gc11_admit(0, 0, 2048, 2048), Err(RingError::TooLarge));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        gc11_modulo_reports_cross_wrap_and_full_publications_are_atomic
+    );
+
+    fn gc11_boot_probes_use_padded_release_fences() -> TestResult {
+        let barbuf =
+            narf_driver_runtime::alloc_coherent(4096, narf_driver_runtime::DomainId::DRIVER_0)
+                .unwrap();
+        let bar = narf_driver_runtime::MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: barbuf.cpu_ptr_at::<u8>(0) as u64,
+            len: barbuf.len() as u64,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        };
+        let mut gfx = GfxContext::new(0).unwrap();
+        let mut compute = ComputeContext::new(0, 0, 0, 0).unwrap();
+        // SAFETY: inert queues and private fake doorbell page; no hardware.
+        let g = unsafe { gfx.submit_gc11_probe(0x80_01234000, 3, &bar) }.unwrap();
+        // SAFETY: same exclusive fixture, now the compute queue.
+        let c = unsafe { compute.submit_gc11_probe(0x80_01234000, 3, &bar) }.unwrap();
+        for (ring, valid) in [(&gfx.ring, false), (&compute.ring, true)] {
+            // SAFETY: both contexts retain their own allocated ring backing.
+            let dw = unsafe {
+                [
+                    ring.peek(1),
+                    ring.peek(2),
+                    ring.peek(3),
+                    ring.peek(4),
+                    ring.peek(12),
+                ]
+            };
+            if ring.wptr() != 256
+                || dw[0] != 0x1234000
+                || dw[1] != 0x80
+                || dw[2] != 3 | if valid { 1 << 23 } else { 0 }
+                || dw[3]
+                    != crate::amdgpu_pm4_defs::packet3(
+                        crate::amdgpu_pm4_defs::PACKET3_RELEASE_MEM,
+                        6,
+                    )
+                || dw[4]
+                    != crate::amdgpu_pm4_defs::packet3(crate::amdgpu_pm4_defs::PACKET3_NOP, 242)
+            {
+                return TestResult::Fail(
+                    "GC11 boot path omitted IB encoding, RELEASE_MEM or 256-DWORD padding",
+                );
+            }
+        }
+        if gfx.fence_completed(&g) || compute.fence_completed(&c) {
+            return TestResult::Fail("submission fabricated a hardware fence");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        gc11_boot_probes_use_padded_release_fences
+    );
 }

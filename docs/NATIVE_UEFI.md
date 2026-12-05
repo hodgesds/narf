@@ -306,8 +306,10 @@ firmware authentication or this test.
 The EFI loader passes the archive to the kernel and never acquires a
 credential or decrypts a disk. At Early init, the initramfs crate installs one
 explicit credential policy. Late root mounting unlocks the selected LUKS
-container, detects its inner filesystem, and exposes `/dev/cryptroot` before
-applying `ro`, `rootflags=`, and the root overlay policy.
+container, detects its inner filesystem, and exposes it as the device-mapper
+mapping `/dev/mapper/luks-<uuid>` (`/dev/dm-0`; `rd.luks.name=<uuid>=<name>`
+names it, as in a systemd initrd) before applying `ro`, `rootflags=`, and the
+root overlay policy.
 
 For serial unlock, use the **outer LUKS container UUID** for both selectors:
 

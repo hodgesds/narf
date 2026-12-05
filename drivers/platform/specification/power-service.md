@@ -1,5 +1,10 @@
 # Platform power service and SCI wake
 
+<!-- Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+drivers/acpi/ec.c::ec_install_handlers and
+drivers/acpi/acpica/evregion.c::acpi_ev_execute_reg_methods for
+EC handler installation before scoped _REG connection. -->
+
 ## 1. Purpose and scope
 
 Compose actual platform event sources, existing Power authority, device
@@ -11,6 +16,16 @@ Platform initialization owns its explicit Power grant and installs the actual
 SCI route. Firmware namespace discovery precedes wake-route resolution.
 
 ## 3. Public interface
+
+`ec::init()` installs the actual AML EC port backend and SCI route before
+notifying availability with `_REG(EmbeddedControl=3, Connect=1)`. Only present
+PNP0C09 controllers whose decoded ports match that backend are admitted.
+The controller and scopes owning its EmbeddedControl regions receive one
+bounded attempt per install; unrelated address spaces, other controllers and
+broad `_INI` execution are excluded. Missing `_REG` is allowed; evaluation
+failure is logged and does not fabricate successful telemetry. Repeated EC
+initialization returns without reconnecting regions or replacing the EC.
+
 
 `power_service::init` delegates its already-issued Power grant to
 `power::pci_wake::install_authority`, alongside the existing service action

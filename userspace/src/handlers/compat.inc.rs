@@ -874,6 +874,7 @@ fn resolve_exec_fast(
 ) -> Option<(
     alloc::string::String,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    u64,
 )> {
     // A scoped resolution may forbid symlinks, magic links, or leaving
     // the starting mount; the fast walk enforces none of that, so any
@@ -882,7 +883,7 @@ fn resolve_exec_fast(
         return None;
     }
     let expanded = normalize_abs(path);
-    let (root, rel, _) = current_single_mount_root(&expanded)?;
+    let (root, rel, mount_id) = current_single_mount_root(&expanded)?;
     let components: alloc::vec::Vec<&str> = rel
         .split('/')
         .filter(|component| !component.is_empty())
@@ -919,7 +920,7 @@ fn resolve_exec_fast(
             return None;
         }
         if is_final {
-            return Some((expanded, node));
+            return Some((expanded, node, mount_id));
         }
         // Intermediate component: it must be a real directory to keep
         // walking; anything else is the slow walk's error to report.
@@ -962,6 +963,17 @@ pub(crate) fn resolve_vfs_symlink_path(
 pub(crate) fn resolve_vfs_symlink_path_scoped(
     path: &str,
     follow_final: bool,
+) -> Result<alloc::string::String, i64> {
+    resolve_vfs_symlink_path_impl(path, follow_final, false)
+}
+
+// A stat walk can land directly on the executable object. Keep that mode
+// local to stat: pathname-only open/chmod/xattr callers retain their existing
+// full expansion instead of being handed an unconsumed proc magic inode.
+fn resolve_vfs_symlink_path_impl(
+    path: &str,
+    follow_final: bool,
+    stat_exe: bool,
 ) -> Result<alloc::string::String, i64> {
     use crate::errno::wire::{ELOOP, EXDEV};
     let scope = current_resolve_scope();
@@ -1107,6 +1119,23 @@ pub(crate) fn resolve_vfs_symlink_path_scoped(
                         None => finish(expanded),
                     };
                 }
+            }
+
+            if stat_exe
+                && is_final
+                && proc_exe_node_landing(current_task_id(), &*node)
+                    .map_err(|_| crate::errno::wire::EACCES)?
+                    .is_some()
+            {
+                if let Some(sc) = scope.as_ref() {
+                    if sc.no_magiclinks {
+                        return Err(ELOOP);
+                    }
+                    if sc.is_scoped() {
+                        return Err(EXDEV);
+                    }
+                }
+                return finish(prefix);
             }
 
             let mut bytes = alloc::vec![0u8; 4096];
@@ -1452,7 +1481,11 @@ pub(crate) fn inherit_acls_from_parent(
 }
 
 fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
-    current_resolve_absolute(path, |_fs, root, rel| {
+    current_resolve_absolute(path, |fs, root, rel| {
+        // A mount of a file has no directory at its exact mount root.
+        if rel.is_empty() && fs.root_file().is_some() {
+            return None;
+        }
         let dentry = poll_blocking(narf_filesystem::resolve_directory_dentry_async(root, rel))
             .and_then(Result::ok)?;
         dentry.directory()
@@ -1606,6 +1639,9 @@ pub(crate) fn stat_path_dir_aware(path: &str) -> Option<narf_filesystem::Stat> {
 /// that reports none) has the path walked again for one.
 fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64 {
     match first {
+        // A proc magic-link access refusal is already the walk's answer
+        // (proc_fd_access_allowed -> -EACCES), not an ENOENT to reclassify.
+        Some(narf_filesystem::FsError::PermissionDenied) => return EACCES,
         Some(error) if error.is_walk_failure() => return copy_fs_errno(error),
         Some(_) => {}
         None => {
@@ -2068,6 +2104,12 @@ type PathStat = (
     narf_filesystem::InodeAttrs,
 );
 
+/// The mount facts retained with an executable object. An unknown mount
+/// ID remains distinct from absence of a retained executable landing.
+type RetainedMountIdentity = (Option<u64>, bool);
+/// Metadata and, when a magic link changed the landed-on object, its mount.
+type PathStatWithMount = (PathStat, Option<RetainedMountIdentity>);
+
 /// On failure, the error the path's lookup failed with (Linux
 /// `filename_lookup`'s): a walk that could not be carried out (EIO, EINTR,
 /// ENOMEM) is returned as soon as it happens, without trying the path's
@@ -2077,7 +2119,16 @@ fn stat_ino_path_dir_aware_ext(
     path: &str,
     follow_final: bool,
 ) -> Result<PathStat, narf_filesystem::FsError> {
-    stat_ino_path_dir_aware_depth(path, follow_final, 0)
+    stat_ino_path_dir_aware_with_mount(path, follow_final).map(|(stat, _)| stat)
+}
+
+fn stat_ino_path_dir_aware_with_mount(
+    path: &str,
+    follow_final: bool,
+) -> Result<PathStatWithMount, narf_filesystem::FsError> {
+    let mut retained_mount = None;
+    let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut retained_mount)?;
+    Ok((stat, retained_mount))
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -2088,6 +2139,7 @@ fn stat_ino_path_dir_aware_depth(
     path: &str,
     follow_final: bool,
     depth: u8,
+    retained_mount: &mut Option<RetainedMountIdentity>,
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
@@ -2105,51 +2157,79 @@ fn stat_ino_path_dir_aware_depth(
             visible_path_of(task, path).and_then(|visible| proc_fd_landing(task, visible));
         if let Some(landing) = landing {
             return match landing {
-                ProcFdLanding::Path(host) => stat_ino_path_dir_aware_depth(&host, false, depth + 1),
+                ProcFdLanding::Path(host) => {
+                    stat_ino_path_dir_aware_depth(&host, false, depth + 1, retained_mount)
+                }
                 ProcFdLanding::Object(ops) => Ok(path_stat_of(&*ops)),
             };
         }
     }
     // The first walk's error, if it failed.
     let mut first: Option<narf_filesystem::FsError> = None;
+    let mut refused_link = false;
     let file = current_resolve_absolute(path, |fs, root, rel| {
-        if rel.is_empty() {
-            // A file-rooted mount (mount --bind of a file, e.g. systemd's
-            // read-only /proc/sys/kernel/domainname protection) IS the file at
-            // its own path — stat it directly. A directory-rooted mount falls
-            // through to the resolve_dir_absolute path below.
-            fs.root_file().map(|f| {
-                let (uid, gid) = f.owners();
-                (f.stat(), f.ino(), f.rdev(), uid, gid, f.inode_attrs())
-            })
+        // Inspect the final inode before following its link text, as
+        // namei's step_into/pick_link does. This is the ordinary file's
+        // existing lookup, not a second path probe or a filename heuristic.
+        let ops = if rel.is_empty() {
+            fs.root_file()
         } else {
-            // Drive the ASYNC resolver (same as the open/execve path):
-            // on-disk filesystems like ext2 implement `lookup_async` but
-            // stub the sync `lookup` (block reads can't run synchronously),
-            // so the old `narf_filesystem::resolve` always missed real
-            // files — `stat("/mnt/bin/busybox")` failed while
-            // `open`/`execve` of the same path succeeded. That made every
-            // PATH probe (busybox/ash search applets via stat) report
-            // "not found" inside a mounted distro rootfs.
-            // Metadata probes are disk I/O too. A heavily queued ext2 lookup
-            // may legitimately remain pending beyond poll_blocking's short
-            // fallback budget; treating that as "not found" makes statx
-            // callers such as eza render every inode as unknown.
-            poll_io_to_completion(narf_filesystem::resolve_async_dentry_ext(
-                root,
+            poll_io_to_completion(narf_filesystem::resolve_async_dentry_nofollow(
+                root.clone(),
                 rel,
-                follow_final,
             ))
-            .and_then(|r| r.map_err(|error| first = Some(error)).ok())
-            // rdev() is needed by seatd/libudev, which validate a
-            // device node's type via the MAJOR:MINOR from a PATH
-            // stat (not just fstat) — a 0 rdev reads as "not an
-            // evdev/drm device" and they refuse to open it.
-            .map(|ops| {
-                let (uid, gid) = ops.owners();
-                (ops.stat(), ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs())
-            })
+            .and_then(|result| result.map_err(|error| first = Some(error)).ok())
+        }?;
+        let stat = ops.stat();
+        if follow_final && stat.mode.file_type == narf_filesystem::FileType::Symlink {
+            if symlink_refused(current_resolve_scope().as_ref(), path) {
+                first = Some(narf_filesystem::FsError::SymlinkLoop);
+                refused_link = true;
+                return None;
+            }
+            // proc_exe_link obtains mm->exe_file, then nd_jump_link installs
+            // its path even after unlink/chroot. Validate the actual inode,
+            // including a file-rooted bind mount under any name.
+            match proc_exe_node_landing(current_task_id(), &*ops) {
+                Ok(Some(target)) => {
+                    if let Some(scope) = current_resolve_scope() {
+                        let error = if scope.no_magiclinks {
+                            Some(narf_filesystem::FsError::SymlinkLoop)
+                        } else if scope.is_scoped()
+                            || (scope.no_xdev && current_mount_id_at(path) != target.mount_id)
+                        {
+                            Some(narf_filesystem::FsError::CrossDevice)
+                        } else {
+                            None
+                        };
+                        if let Some(error) = error {
+                            first = Some(error);
+                            refused_link = true;
+                            return None;
+                        }
+                    }
+                    *retained_mount = Some((target.mount_id, target.mount_root));
+                    return Some(path_stat_of(&*target.ops));
+                }
+                Err(error) => {
+                    first = Some(error);
+                    return None;
+                }
+                Ok(None) => {}
+            }
+            // An ordinary symlink keeps normal filesystem and mount-aware
+            // follow behavior. A file-rooted link needs the latter below.
+            if rel.is_empty() {
+                return None;
+            }
+            return poll_io_to_completion(narf_filesystem::resolve_async_dentry_ext(
+                root, rel, true,
+            ))
+            .and_then(|result| result.map_err(|error| first = Some(error)).ok())
+            .map(|target| path_stat_of(&*target));
         }
+        let (uid, gid) = ops.owners();
+        Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
     })
     .flatten();
     if let Some(file) = file {
@@ -2158,7 +2238,11 @@ fn stat_ino_path_dir_aware_depth(
     // The lookup could not be carried out: that is the answer, as it is
     // `filename_lookup`'s. Trying the path's other shapes now could only
     // turn it into a wrong ENOENT.
-    if let Some(error) = first.filter(|error| error.is_walk_failure()) {
+    if let Some(error) = first.filter(|error| {
+        refused_link
+            || error.is_walk_failure()
+            || *error == narf_filesystem::FsError::PermissionDenied
+    }) {
         return Err(error);
     }
     // A retry's walk failure is the answer too; otherwise the first walk's
@@ -2183,7 +2267,12 @@ fn stat_ino_path_dir_aware_depth(
         if let Some(target) = proc_task_link_target(current_task_id(), probe) {
             let host = apply_chroot(&target);
             if host != probe && depth < MAX_STAT_RETRY {
-                return retried(stat_ino_path_dir_aware_depth(&host, true, depth + 1));
+                return retried(stat_ino_path_dir_aware_depth(
+                    &host,
+                    true,
+                    depth + 1,
+                    retained_mount,
+                ));
             }
         }
     }
@@ -2258,7 +2347,16 @@ fn stat_ino_path_dir_aware_depth(
     // which keeps `lstat` describing the final link itself while still
     // expanding the intermediate components the walk has to cross.
     if depth < MAX_STAT_RETRY {
-        if let Ok(expanded) = resolve_vfs_symlink_path_scoped(path, follow_final) {
+        let expanded = match resolve_vfs_symlink_path_impl(path, follow_final, true) {
+            Ok(expanded) => Some(expanded),
+            // A real proc exe reached through an ordinary alias still owes
+            // the target access check; never turn that refusal into ENOENT.
+            Err(crate::errno::wire::EACCES) => {
+                return Err(narf_filesystem::FsError::PermissionDenied);
+            }
+            _ => None,
+        };
+        if let Some(expanded) = expanded {
             if expanded != path {
                 // The expansion deliberately stops AT a proc-fd magic link
                 // rather than following its readlink text, because that text
@@ -2271,6 +2369,7 @@ fn stat_ino_path_dir_aware_depth(
                     &expanded,
                     follow_final,
                     depth + 1,
+                    retained_mount,
                 ));
             }
         }
@@ -2697,12 +2796,14 @@ const _: () = assert!(BRK_ARENA_TOP <= narf_memory::AddressSpace::MMAP_CURSOR_BA
 const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
-/// the file's size at open time, and its resolved host path for mount policy.
+/// the file's size at open time, its resolved host path for mount policy,
+/// and the mount identity selected together with that opened file.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
+    (u64, bool),
 );
 
 /// The image an `execve` is loading, as something the ELF loader can READ from
@@ -2715,9 +2816,14 @@ type ExecOpen = (
 /// whichever segments are copied eagerly. Reading through the file supplies
 /// exactly those. Linux never reads the image whole either; `load_elf_phdrs`
 /// reads the phdr table and `elf_map` mmaps the rest.
+pub(crate) struct ExecOverride {
+    pub bytes: alloc::vec::Vec<u8>,
+    pub file: crate::proc_identity::ExecutableFile,
+}
+
 pub enum ExecSource {
-    /// An image already in memory with no file behind it: the fexecve/memfd
-    /// arm, where the caller's fd is the only thing that ever held the bytes.
+    /// An image already copied from a pinned fd (fexecve/memfd). The proc
+    /// executable identity independently retains that source object.
     Mem(alloc::vec::Vec<u8>),
     /// A filesystem binary, read on demand through its `FileOps`.
     File {
@@ -2809,7 +2915,7 @@ fn do_execve_resolved(
     mut path_owned: alloc::string::String,
     argv_uptr: u64,
     envp_uptr: u64,
-    mut image_override: Option<alloc::vec::Vec<u8>>,
+    mut image_override: Option<ExecOverride>,
 ) {
     // `fs/exec.c::do_execveat_common`, before the binary is even opened:
     //
@@ -2978,10 +3084,14 @@ fn do_execve_resolved(
             }
             Ok(())
         };
-        let (ep, ops) = match resolve_exec_fast(&chrooted) {
-            Some((ep, ops)) => {
+        // Linux keeps file::f_path from do_open_execat through
+        // set_mm_exe_file; capture the selected mount with the inode before
+        // any image I/O, rather than resampling a possibly overmounted path.
+        let (ep, ops, mount) = match resolve_exec_fast(&chrooted) {
+            Some((ep, ops, mount_id)) => {
                 check_noexec(&ep)?;
-                (ep, ops)
+                // The fast path rejects mount roots (empty relative path).
+                (ep, ops, (mount_id, false))
             }
             None => {
                 let ep = resolve_vfs_symlink_path_scoped(&chrooted, true)?;
@@ -3007,14 +3117,26 @@ fn do_execve_resolved(
                 // still DMA'ing into a scratch buffer Drop just returned to the pool
                 // — the exact hazard poll_io_to_completion exists for, and which the
                 // PT_INTERP read (read_path_from_vfs) already avoids the same way.
-                let ops = match current_resolve_absolute(&ep, |_fs, root, rel| {
-                    poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel))
-                }) {
-                    Some(Some(Ok(o))) => o,
+                let (ops, mount) = match current_resolve_absolute_with_root_identity(
+                    &ep,
+                    |fs, root, rel, mount| {
+                        let result = if rel.is_empty() {
+                            Some(fs.root_file().ok_or(narf_filesystem::FsError::InvalidPath))
+                        } else {
+                            poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel))
+                        };
+                        (result, mount)
+                    },
+                ) {
+                    Some((Some(Ok(o)), mount)) => (o, mount),
                     None => return Err(-ENOENT),
-                    Some(Some(Err(
-                        narf_filesystem::FsError::NotFound | narf_filesystem::FsError::InvalidPath,
-                    ))) => {
+                    Some((
+                        Some(Err(
+                            narf_filesystem::FsError::NotFound
+                            | narf_filesystem::FsError::InvalidPath,
+                        )),
+                        _,
+                    )) => {
                         // This resolver opens files only: a directory (including a
                         // mount root) is InvalidPath, not a storage failure. Linux's
                         // do_open_execat/may_open rejects non-regular files as EACCES.
@@ -3028,14 +3150,14 @@ fn do_execve_resolved(
                     // Genuinely-wedged device (2G-poll backstop exhausted) → EIO.
                     // Loud: a silent EIO here cost a full debugging session (bash
                     // reports only "Input/output error").
-                    Some(None) => {
+                    Some((None, _)) => {
                         use core::fmt::Write as _;
                         let _ =
                             writeln!(narf_console::Writer, "EXECVE-EIO resolve overrun path={ep}");
                         return Err(-EIO);
                     }
                     // Preserve filesystem errors; only actual I/O failures are EIO.
-                    Some(Some(Err(e))) => {
+                    Some((Some(Err(e)), _)) => {
                         let errno = copy_fs_errno(e);
                         if errno == EIO {
                             use core::fmt::Write as _;
@@ -3047,7 +3169,7 @@ fn do_execve_resolved(
                         return Err(-errno);
                     }
                 };
-                (ep, ops)
+                (ep, ops, mount)
             }
         };
         let stat = ops.stat();
@@ -3117,7 +3239,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        Ok((buf, ops, file_size as u64, ep))
+        Ok((buf, ops, file_size as u64, ep, mount))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -3136,24 +3258,26 @@ fn do_execve_resolved(
     let exec_src;
     // The resolved binary, when the image came from a filesystem path. Handing
     // it to the loader lets each PT_LOAD be demand-paged instead of copied, so
-    // a process pays for the pages it touches. `None` for the fexecve/memfd
-    // arm below, whose bytes are already in hand with no file behind them.
-    let mut exec_file: Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> = None;
+    // a process pays for the pages it touches. Anonymous fexecve/memfd
+    // images retain their source fd object too, although the loader consumes
+    // their copied bytes instead of a filesystem-backed ExecSource.
+    let mut exec_file = image_override.as_ref().map(|image| image.file.ops.clone());
+    let mut exe_identity = image_override.as_ref().map(|image| image.file.clone());
     let mut exec_mount_path = None;
     // fexecve fast path: the bytes are already in hand (a memfd fd with no
     // filesystem path). Skip path resolution + shebang — a fexecve'd image is
     // a real binary, and argv[0] is whatever the caller passed.
-    if let Some(bytes) = image_override {
-        if bytes.len() < 64 {
+    if let Some(image) = image_override {
+        if image.bytes.len() < 64 {
             // Too small to be a valid ELF → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
             return;
         }
-        exec_src = ExecSource::Mem(bytes);
+        exec_src = ExecSource::Mem(image.bytes);
     } else {
         let mut depth = 0u32;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path) = match read_exec(&cur_path) {
+            let (prefix, resolved_ops, file_size, mount_path, mount) = match read_exec(&cur_path) {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
@@ -3208,6 +3332,11 @@ fn do_execve_resolved(
                 ops: alloc::sync::Arc::clone(&resolved_ops),
                 size: file_size,
             };
+            exe_identity = Some(crate::proc_identity::ExecutableFile {
+                ops: resolved_ops.clone(),
+                mount_id: Some(mount.0),
+                mount_root: mount.1,
+            });
             exec_file = Some(resolved_ops);
             exec_mount_path = Some(mount_path);
             break;
@@ -3222,8 +3351,8 @@ fn do_execve_resolved(
     // interpreter, whose set-id bits apply while the script's do not, as in
     // Linux (`bprm->file` has been swapped for the interpreter by then). The
     // mount lookup uses the same chrooted path `read_exec` resolved. An
-    // image with no file behind it (an anonymous memfd) has no set-id bits,
-    // but still gets the capability recomputation.
+    // anonymous fd image retains its source FileOps while the loader consumes
+    // copied bytes, so credential preparation sees the source inode too.
     //
     // PREPARED here and COMMITTED only after the image loads: the loader
     // publishes the new ids and AT_SECURE in the auxv, and an exec that
@@ -3252,7 +3381,12 @@ fn do_execve_resolved(
             &exec_aux,
             None,
             crate::ProcessId(task_to_pid_raw(task).unwrap_or(task)),
-            exec_file.as_ref(),
+            // Retaining an anonymous source for proc/credential identity
+            // does not change its existing eager copied-image loader path.
+            match &exec_src {
+                ExecSource::File { ops, .. } => Some(ops),
+                ExecSource::Mem(_) => None,
+            },
             // AT_EXECFN — the name of the image being mapped as it was
             // spelled (relative stays relative, as `bprm->exec` does), and
             // not `argv_refs[0]`, which a caller may set to anything at all.
@@ -3339,7 +3473,7 @@ fn do_execve_resolved(
     crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &cur_path);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
-    set_proc_exe(task, &cur_path);
+    set_proc_exe_image(task, &cur_path, exe_identity.take());
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
 
     // Tell the tracer the exec happened — the exec report AND the execve
@@ -3409,17 +3543,17 @@ fn do_execve_resolved(
             unsafe {
                 core::arch::asm!("mov {v}, cr3", v = out(reg) cr3,
                     options(nostack, nomem, preserves_flags));
+                }
+                narf_scheduler::stackful::set_current_user_cr3(cr3);
+                // Linux flush_thread() resets all user xstate on a successful
+                // exec. This own-stack path keeps the same task/FPU allocation and
+                // jumps directly into the new image, so reset it explicitly before
+                // abandoning the execve syscall continuation.
+                assert!(
+                    narf_scheduler::stackful::reset_current_user_fpu(),
+                    "own-stack exec lost its published x86 FPU image"
+                );
             }
-            narf_scheduler::stackful::set_current_user_cr3(cr3);
-            // Linux flush_thread() resets all user xstate on a successful
-            // exec. This own-stack path keeps the same task/FPU allocation and
-            // jumps directly into the new image, so reset it explicitly before
-            // abandoning the execve syscall continuation.
-            assert!(
-                narf_scheduler::stackful::reset_current_user_fpu(),
-                "own-stack exec lost its published x86 FPU image"
-            );
-        }
         });
         // Demand-paged pages fault in on first touch after the jump below —
         // there is no eager page-in inside execve, matching Linux's
@@ -3761,8 +3895,19 @@ pub(crate) fn proc_task_link_target(
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
-fn read_fd_image(task: u64, fd: u32) -> Option<alloc::vec::Vec<u8>> {
-    let ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone())).flatten()?;
+pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
+    let (ops, description) = fd::with_table(task, |table| {
+        Some((table.get(fd)?.ops.clone(), table.description(fd)?))
+    })
+    .flatten()?;
+    // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
+    // name() and all inode/I/O operations run after the fd-table lock.
+    let name = description.name();
+    let file = crate::proc_identity::ExecutableFile {
+        ops: ops.clone(),
+        mount_id: name.as_ref().and_then(|name| name.mount_id),
+        mount_root: name.is_some_and(|name| name.mount_root),
+    };
     let size = ops.stat().size as usize;
     if size == 0 || size > 64 * 1024 * 1024 {
         return None;
@@ -3792,7 +3937,7 @@ fn read_fd_image(task: u64, fd: u32) -> Option<alloc::vec::Vec<u8>> {
     if buf.len() < 64 {
         None
     } else {
-        Some(buf)
+        Some(ExecOverride { bytes: buf, file })
     }
 }
 
@@ -4828,6 +4973,25 @@ where
     }
 }
 
+// Linux fs/exec.c::do_open_execat retains the file's selected f_path;
+// local reference HEAD b90c984d615e8ce2af96f5b1411a962d83fed2ad. Select
+// the root, inode lookup context and mount facts from one routing snapshot.
+fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+where
+    F: FnOnce(
+        &dyn narf_filesystem::FsInstance,
+        alloc::sync::Arc<narf_filesystem::Dentry>,
+        &str,
+        (u64, bool),
+    ) -> R,
+{
+    if let Some(ns) = current_mount_namespace() {
+        ns.resolve_absolute_with_root_identity(path, resolve)
+    } else {
+        narf_filesystem::registry().resolve_absolute_with_root_identity(path, resolve)
+    }
+}
+
 /// Namespace-aware `resolve_parent_absolute`. Every directory-MUTATION
 /// syscall must go through this rather than `registry()` directly, or a task
 /// in a private mount namespace can create a file it cannot then rename or
@@ -4962,6 +5126,13 @@ fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, al
     current_mount_namespace()
         .map(|ns| ns.list_with_names())
         .unwrap_or_else(|| narf_filesystem::registry().list_with_names())
+}
+
+fn current_mount_identity_at(path: &str) -> Option<(u64, bool)> {
+    match current_mount_namespace() {
+        Some(ns) => ns.mount_identity_at(path),
+        None => narf_filesystem::registry().mount_identity_at(path),
+    }
 }
 
 fn current_mount_id_at(path: &str) -> Option<u64> {
@@ -8332,8 +8503,65 @@ pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
 /// exec path is resolved against the caller's cwd so the link is
 /// always absolute (Linux renders a resolved path here, never `./x`).
 pub fn set_proc_exe(pid: u64, path: &str) {
+    set_proc_exe_with_file(pid, path, None);
+}
+
+// Linux semantic reference (local reference HEAD
+// b90c984d615e8ce2af96f5b1411a962d83fed2ad): fs/exec.c begin_new_exec,
+// kernel/fork.c set_mm_exe_file/get_task_exe_file, and fs/proc/base.c
+// proc_exe_link/proc_pid_get_link -> fs/namei.c nd_jump_link.
+// Publish the display name and executable object together. Retire the old
+// object outside the identity lock; its destructor may release VFS state.
+pub(crate) fn set_proc_exe_with_file(
+    pid: u64,
+    path: &str,
+    file: Option<Arc<dyn narf_filesystem::FileOps>>,
+) {
+    let mount = current_mount_identity_at(&apply_chroot(path));
+    let file = file.map(|ops| crate::proc_identity::ExecutableFile {
+        ops,
+        mount_id: mount.map(|mount| mount.0),
+        mount_root: mount.is_some_and(|mount| mount.1),
+    });
+    set_proc_exe_image(pid, path, file);
+}
+
+fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::ExecutableFile>) {
     let exe = Arc::new(proc_absolute_path(pid, path));
-    drop(crate::proc_identity::update(pid, |state| state.exe.replace(exe)));
+    drop(crate::proc_identity::update(pid, |state| {
+        (
+            state.exe.replace(exe),
+            core::mem::replace(&mut state.exe_file, file),
+        )
+    }));
+}
+
+fn proc_exe_file(pid: u64) -> Option<crate::proc_identity::ExecutableFile> {
+    let task = proc_pid_to_tid(pid);
+    crate::proc_identity::read(task, |state| state.exe_file.clone()).flatten()
+}
+
+/// Following an actual procfs executable inode lands on the retained file.
+/// A synthetic tree or ordinary symlink with the same spelling cannot jump.
+fn proc_exe_node_landing(
+    caller: u64,
+    node: &dyn narf_filesystem::FileOps,
+) -> Result<Option<crate::proc_identity::ExecutableFile>, narf_filesystem::FsError> {
+    use narf_filesystem::procfs::pid_ext::{PidExtField, PidExtFile};
+    let Some(link) = node
+        .as_any()
+        .and_then(|node| node.downcast_ref::<PidExtFile>())
+    else {
+        return Ok(None);
+    };
+    if !matches!(link.field, PidExtField::Exe) {
+        return Ok(None);
+    }
+    let owner = proc_pid_to_tid(link.pid);
+    if !ptrace_may_access_mode(caller, owner, PtraceCreds::Fs) {
+        return Err(narf_filesystem::FsError::PermissionDenied);
+    }
+    Ok(proc_exe_file(link.pid))
 }
 
 /// `/proc/[pid]/exe` hook — None until the task has exec'd.
@@ -8537,7 +8765,18 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
 /// condition, and the saved register state is the same snapshot
 /// `PTRACE_GETREGS` serves.
 pub fn proc_sched_snapshot(pid: u64) -> narf_filesystem::procfs::ProcSchedSnapshot {
-    let task = proc_pid_to_tid(pid);
+    proc_sched_snapshot_for_task(proc_pid_to_tid(pid))
+}
+
+/// A thread stack names the reader-visible TID, including a non-leader in a
+/// nested PID namespace. Do not resolve it through the process-ID helper.
+pub fn proc_thread_sched_snapshot(
+    tid: u64,
+) -> Option<narf_filesystem::procfs::ProcSchedSnapshot> {
+    Some(proc_sched_snapshot_for_task(task_of_visible_tid(tid)?))
+}
+
+fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSchedSnapshot {
     let (timeslices, voluntary_switches, involuntary_switches) = crate::task::switch_counts(task);
     let syscall = proc_task_syscall_frame(task);
     let wchan = proc_wchan_of_frame(syscall);
@@ -8562,7 +8801,7 @@ pub fn proc_sched_snapshot(pid: u64) -> narf_filesystem::procfs::ProcSchedSnapsh
         voluntary_switches,
         involuntary_switches,
         policy: read_sched_state(task).policy as u32,
-        nice: nice_of(pid),
+        nice: nice_of_task(task),
         syscall,
         wchan,
         wait_site,
@@ -8813,6 +9052,16 @@ pub fn proc_pid_report(outer: u64) -> Option<u64> {
     }
 }
 
+#[derive(Default)]
+struct HiddenTaskTotals {
+    count: usize,
+    rss: u64,
+    utime_ns: u64,
+    stime_ns: u64,
+    polls: u64,
+    dispatches: u64,
+}
+
 /// `/proc/narf/tasks`: every scheduler task that `/proc` does not list (no
 /// pid binding), with what it still holds. A task the scheduler keeps after
 /// its process left `/proc` keeps its future, its kernel stack and, if it has
@@ -8821,20 +9070,27 @@ pub fn proc_pid_report(outer: u64) -> Option<u64> {
 /// Header lines count scheduler tasks, `/proc`-visible ones, hidden ones,
 /// hidden ones that still own an address space and those address spaces'
 /// resident pages. Then one `group` line per (registry state, syscall, wait
-/// site) with its count and resident pages, largest first, and up to 64
-/// `task` lines.
+/// site) with its count, resident pages and existing CPU accounting, and up to
+/// 64 `task` lines. Groups and tasks with the most accumulated CPU time come
+/// first; no additional hot-path instrumentation is installed.
 pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     use alloc::collections::BTreeMap;
     use core::fmt::Write as _;
-    let ids = narf_scheduler::task_origins();
+    let mut ids = narf_scheduler::task_diagnostics();
+    ids.sort_unstable_by(|a, b| {
+        b.times.total_ns().cmp(&a.times.total_ns()).then(a.id.cmp(&b.id))
+    });
     let mut visible = 0usize;
     let mut hidden = 0usize;
     let mut hidden_as = 0usize;
     let mut hidden_rss = 0u64;
-    let mut groups: BTreeMap<alloc::string::String, (usize, u64)> = BTreeMap::new();
+    let mut groups: BTreeMap<alloc::string::String, HiddenTaskTotals> = BTreeMap::new();
     let mut lines = alloc::string::String::new();
     let mut listed = 0usize;
-    for (id, origin, spawned_at) in ids.iter() {
+    for diagnostic in ids.iter() {
+        let id = diagnostic.id;
+        let origin = diagnostic.origin;
+        let spawned_at = diagnostic.site;
         let tid = id.raw();
         if task_to_pid_raw(tid).is_some() {
             visible += 1;
@@ -8857,7 +9113,7 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
         let site = crate::handlers::parked_wait_site(tid)
             .or_else(|| crate::handlers::parked_park_site(tid))
             .or_else(|| crate::handlers::yielded_site(tid));
-        let space = narf_scheduler::address_space_of(*id);
+        let space = narf_scheduler::address_space_of(id);
         let rss = space.as_ref().map_or(0, |s| s.memory_stats().resident_pages);
         let as_refs = space.as_ref().map_or(0, |s| Arc::strong_count(s).saturating_sub(1));
         if space.is_some() {
@@ -8877,7 +9133,7 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
                 }
             }
             if cut == 0 {
-                *origin
+                origin
             } else {
                 &origin[cut + 2..]
             }
@@ -8892,20 +9148,30 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
             sys.as_deref().unwrap_or("-"),
             site.as_deref().unwrap_or("-"),
         );
-        let e = groups.entry(key).or_insert((0, 0));
-        e.0 += 1;
-        e.1 = e.1.saturating_add(rss);
+        let totals = groups.entry(key).or_default();
+        totals.count += 1;
+        totals.rss = totals.rss.saturating_add(rss);
+        totals.utime_ns = totals.utime_ns.saturating_add(diagnostic.times.utime_ns);
+        totals.stime_ns = totals.stime_ns.saturating_add(diagnostic.times.stime_ns);
+        totals.polls = totals.polls.saturating_add(diagnostic.polls);
+        totals.dispatches = totals.dispatches.saturating_add(diagnostic.dispatches);
         if listed < 64 {
             listed += 1;
             let _ = writeln!(
                 lines,
-                "task tid={} pid={} comm={} {} as_rss={} as_refs={} sys={} at={} origin={}",
+                "task tid={} pid={} comm={} {} as_rss={} as_refs={} cpu={} runnable={} utime_ns={} stime_ns={} polls={} dispatches={} sys={} at={} origin={}",
                 tid,
                 last_pid,
                 proc_comm_of_task(tid).unwrap_or_default(),
                 state,
                 rss,
                 as_refs,
+                diagnostic.home_cpu,
+                u8::from(diagnostic.runnable),
+                diagnostic.times.utime_ns,
+                diagnostic.times.stime_ns,
+                diagnostic.polls,
+                diagnostic.dispatches,
                 sys.as_deref().unwrap_or("-"),
                 site.as_deref().unwrap_or("-"),
                 origin,
@@ -8919,9 +9185,22 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     let _ = writeln!(s, "hidden_with_as {}", hidden_as);
     let _ = writeln!(s, "hidden_as_rss_pages {}", hidden_rss);
     let mut sorted: alloc::vec::Vec<_> = groups.into_iter().collect();
-    sorted.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    for (key, (count, rss)) in sorted.iter().take(40) {
-        let _ = writeln!(s, "group n={} rss_pages={} {}", count, rss, key);
+    sorted.sort_unstable_by(|a, b| {
+        let runtime = |v: &HiddenTaskTotals| v.utime_ns.saturating_add(v.stime_ns);
+        runtime(&b.1).cmp(&runtime(&a.1)).then(b.1.count.cmp(&a.1.count))
+    });
+    for (key, totals) in sorted.iter().take(40) {
+        let _ = writeln!(
+            s,
+            "group n={} rss_pages={} utime_ns={} stime_ns={} polls={} dispatches={} {}",
+            totals.count,
+            totals.rss,
+            totals.utime_ns,
+            totals.stime_ns,
+            totals.polls,
+            totals.dispatches,
+            key
+        );
     }
     s.push_str(&lines);
     s.into_bytes()

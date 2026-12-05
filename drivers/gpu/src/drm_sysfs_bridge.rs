@@ -156,8 +156,32 @@ pub fn populate_drm_class() {
                 .position(|c| Arc::ptr_eq(c, &card))
                 .unwrap_or(0) as u32
         };
+        // An unplugged card (a native driver took the display from
+        // simpledrm) has no minor.
+        if !crate::drm_registry::is_present(idx) {
+            continue;
+        }
         populate_card_node(class_drm.clone(), card, idx);
     }
+}
+
+/// Publish a card that became ready after the Stage::Late projection.
+/// Keep PCI ancestry, devnum links and udev ADD replay identical to boot.
+/// A nonexistent card or missing real PCI parent is never fabricated.
+pub(crate) fn publish_registered_card(index: u32) -> bool {
+    if !crate::drm_registry::is_present(index) {
+        return false;
+    }
+    let Some(card) = crate::drm_registry::card(index) else {
+        return false;
+    };
+    narf_filesystem::sysfs::populate_pci_devices();
+    if pci_addr_for_card(card.as_ref(), index).is_none() {
+        return false;
+    }
+    narf_filesystem::uevent::begin_boot_udevd_replay();
+    populate_card_node(class_register("drm"), card, index);
+    true
 }
 
 /// `power_dpm_force_performance_level` and (where the card has a PMFW
@@ -306,6 +330,11 @@ fn populate_card_node(
     card: Arc<dyn crate::drm_registry::DrmCard>,
     idx: u32,
 ) {
+    if let Some(platform) = card.platform_device() {
+        let parent = crate::sysfb::parent_pci();
+        populate_platform_card_node(&class_drm, card.as_ref(), idx, platform, parent);
+        return;
+    }
     // A PCI DRM node without an enumerated PCI parent is worse than absent:
     // libdrm would read a made-up identity/configuration and bind the wrong
     // userspace driver.  Driver registration must be wired to the bus
@@ -466,6 +495,12 @@ fn populate_card_node(
     class_drm.add_symlink(card_name.clone(), format!("{minor_prefix}/{card_name}"));
     char_dev_link(idx, &format!("{minor_prefix}/{card_name}"));
 
+    if !card.render_node() {
+        kobject_emit_uevent(&dev_kobj, UeventAction::Add);
+        kobject_emit_uevent(&kobj, UeventAction::Add);
+        return;
+    }
+
     // ── renderD<N+128> sibling device node ───────────────────────────────
     let render_idx = idx + 128;
     let render_name = format!("renderD{}", render_idx);
@@ -543,6 +578,136 @@ fn populate_card_node(
     kobject_emit_uevent(&dev_kobj, UeventAction::Add);
     kobject_emit_uevent(&kobj, UeventAction::Add);
     kobject_emit_uevent(&render_kobj, UeventAction::Add);
+}
+
+/// The DRM directory a platform card's minor was created in, so an unplug
+/// can take the minor out of the tree again.
+static PLATFORM_MINORS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u32, Arc<Kobject>)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// `n` parent steps, as a relative-path prefix.
+fn up(n: usize) -> String {
+    "../".repeat(n)
+}
+
+/// A card whose minors hang off a platform device (simpledrm), as
+/// `platform_device_add` + `drm_dev_register` lay it out:
+///
+/// ```text
+/// /sys/devices/<parent>/<name>/            uevent DRIVER=, MODALIAS=platform:<driver>
+///     subsystem -> /sys/bus/platform, driver -> .../drivers/<driver>
+///     drm/card<N>/  name, dev, uevent; device -> ../../../<name>
+/// ```
+///
+/// `<parent>` is the PCI display function whose memory BAR holds the
+/// framebuffer when there is one (`sysfb_parent_dev`), else `platform`.
+/// No render minor: simpledrm is not `DRIVER_RENDER`.
+pub(crate) fn populate_platform_card_node(
+    class_drm: &Arc<Kobject>,
+    card: &dyn crate::drm_registry::DrmCard,
+    idx: u32,
+    platform: crate::drm_registry::PlatformDevice,
+    parent: Option<narf_bus::PcieAddr>,
+) {
+    let root = get_root();
+    let devices = get_or_create_child(&root, "devices");
+    let (parent_kobj, parent_rel) = match parent {
+        Some(addr) => {
+            let host = format!("pci{:04x}:{:02x}", addr.segment, addr.bus);
+            let bdf = format!(
+                "{:04x}:{:02x}:{:02x}.{}",
+                addr.segment, addr.bus, addr.device, addr.function
+            );
+            let host_kobj = get_or_create_child(&devices, &host);
+            (
+                get_or_create_child(&host_kobj, &bdf),
+                format!("{host}/{bdf}"),
+            )
+        }
+        None => (
+            get_or_create_child(&devices, "platform"),
+            String::from("platform"),
+        ),
+    };
+    // Levels below /sys of the platform device: devices/<parent_rel>/<name>.
+    let pdev_depth = 2 + parent_rel.split('/').count();
+    let pdev_rel = format!("{parent_rel}/{}", platform.name);
+    let pdev = get_or_create_child(&parent_kobj, platform.name);
+    if !pdev.has_attr("modalias") {
+        let modalias = format!("platform:{}\n", platform.driver);
+        kobject_add_attr(&pdev, "modalias", move || modalias.clone());
+        kobject_add_uevent_attr(
+            &pdev,
+            format!(
+                "DRIVER={}\nMODALIAS=platform:{}\n",
+                platform.driver, platform.driver
+            ),
+        );
+    }
+    pdev.add_symlink("subsystem", format!("{}bus/platform", up(pdev_depth)));
+    pdev.add_symlink(
+        "driver",
+        format!("{}bus/platform/drivers/{}", up(pdev_depth), platform.driver),
+    );
+    let bus = get_or_create_child(&root, "bus");
+    let platform_bus = get_or_create_child(&bus, "platform");
+    get_or_create_child(&platform_bus, "devices")
+        .add_symlink(platform.name, format!("../../../devices/{pdev_rel}"));
+    let drivers = get_or_create_child(&platform_bus, "drivers");
+    get_or_create_child(&drivers, platform.driver)
+        .add_symlink(platform.name, format!("../../../../devices/{pdev_rel}"));
+
+    let drm_dir = get_or_create_child(&pdev, "drm");
+    let card_name = format!("card{idx}");
+    let kobj = Kobject::new_child(drm_dir.clone(), card_name.clone());
+    {
+        let name = format!("card{idx}\n");
+        kobject_add_attr(&kobj, "name", move || name.clone());
+        let dev = format!("{DRM_MAJOR}:{idx}\n");
+        kobject_add_attr(&kobj, "dev", move || dev.clone());
+    }
+    kobject_add_uevent_attr(&kobj, card_uevent(idx, card.driver()));
+    remember_card_node(idx, &kobj);
+    kobj.add_symlink("subsystem", format!("{}class/drm", up(pdev_depth + 2)));
+    kobj.add_symlink("device", format!("../../../{}", platform.name));
+    let minor = format!("../../devices/{pdev_rel}/drm/{card_name}");
+    class_drm.add_symlink(card_name, minor.clone());
+    char_dev_link(idx, &minor);
+    {
+        let mut minors = PLATFORM_MINORS.lock();
+        minors.retain(|(i, _)| *i != idx);
+        minors.push((idx, drm_dir));
+    }
+    kobject_emit_uevent(&pdev, UeventAction::Add);
+    kobject_emit_uevent(&kobj, UeventAction::Add);
+}
+
+/// `drm_dev_unregister` for a platform card's minor: a `remove` uevent (udev
+/// and logind drop it from the seat), then the minor leaves the canonical
+/// tree, `/sys/class/drm` and `/sys/dev/char`. Returns `false` when the card
+/// has no platform minor (never populated, or already removed).
+pub(crate) fn remove_platform_card_node(idx: u32) -> bool {
+    let Some(drm_dir) = ({
+        let mut minors = PLATFORM_MINORS.lock();
+        minors
+            .iter()
+            .position(|(i, _)| *i == idx)
+            .map(|at| minors.swap_remove(at).1)
+    }) else {
+        return false;
+    };
+    let card_name = format!("card{idx}");
+    if let Some(kobj) = drm_dir.get_child(&card_name) {
+        kobject_emit_uevent(&kobj, UeventAction::Remove);
+    }
+    CARD_NODES.lock().retain(|(i, _)| *i != idx);
+    drm_dir.remove_child(&card_name);
+    class_register("drm").remove_symlink(&card_name);
+    let root = get_root();
+    if let Some(char_dir) = root.get_child("dev").and_then(|dev| dev.get_child("char")) {
+        char_dir.remove_symlink(&format!("{DRM_MAJOR}:{idx}"));
+    }
+    true
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

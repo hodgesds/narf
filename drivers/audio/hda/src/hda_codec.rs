@@ -17,7 +17,12 @@
 //!     Capabilities, Pin Capabilities, Input/Output Amp Capabilities,
 //!     Connection List Length).
 //!
-//! Enumeration and routing checked against Linux sound/hda/core and codecs/generic.c.
+//! Linux behavioral references at b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+//! `sound/hda/core/device.c::snd_hdac_device_init` / `setup_fg_nodes`, and
+//! `sound/hda/codecs/generic.c::{look_for_dac,try_assign_dacs,fill_and_eval_dacs}`.
+//! The generic parser is Copyright (c) 2004 Takashi Iwai <tiwai@suse.de>,
+//! GPL-2.0-or-later; the codec core reference is GPL-2.0-only.
+//! This Rust implementation uses NARF's owned widget graph and verb transport.
 //!
 //! ## What this module is
 //!
@@ -53,6 +58,8 @@ pub const fn make_verb(cad: u8, nid: u8, verb: u32) -> u32 {
 /// 20-bit payload position, ready to be OR'd with payload bits.
 pub mod verb {
     pub const GET_PARAMETER: u32 = 0xF00 << 8;
+    /// A function-group verb, distinct from root parameter SUBSYSTEM_ID.
+    pub const GET_SUBSYSTEM_ID: u32 = 0xF20 << 8;
     pub const GET_CONNECTION_LIST_ENTRY: u32 = 0xF02 << 8;
     pub const GET_PROCESSING_STATE: u32 = 0xF03 << 8;
     pub const GET_AMP_GAIN_MUTE: u32 = 0xB << 16;
@@ -92,10 +99,9 @@ pub mod verb {
 /// Get-Parameter sub-codes (§7.3.4). OR with `verb::GET_PARAMETER`.
 pub mod param {
     pub const VENDOR_ID: u32 = 0x00;
-    /// Subsystem ID (§7.3.4.2): `subvendor << 16 | subdevice`, read
-    /// from the root node (nid 0). Linux reads the same word as
-    /// `AC_VERB_GET_SUBSYSTEM_ID` (0xF01); it is the key the
-    /// Realtek quirk tables match on (#776).
+    /// Subsystem ID root parameter (`AC_PAR_SUBSYSTEM_ID`). Many codecs
+    /// return zero here; Linux then uses GET_SUBSYSTEM_ID (0xF20) on the
+    /// audio function group, or the modem function group when no AFG exists.
     pub const SUBSYSTEM_ID: u32 = 0x01;
     pub const REVISION_ID: u32 = 0x02;
     pub const SUBORDINATE_NODE_COUNT: u32 = 0x04;
@@ -112,6 +118,47 @@ pub mod param {
     pub const GPIO_COUNT: u32 = 0x11;
     pub const OUTPUT_AMP_CAPS: u32 = 0x12;
     pub const VOLUME_KNOB_CAPS: u32 = 0x13;
+}
+
+/// Linux `snd_hdac_device_init`: root parameter first, then function-group
+/// GET_SUBSYSTEM_ID when it is absent. Never substitute the PCI subsystem ID.
+pub(crate) fn read_subsystem_id(addr: u8, mut read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    let valid = |value: &u32| *value != 0 && *value != u32::MAX;
+    if let Some(id) = read(make_verb(
+        addr,
+        0,
+        verb::GET_PARAMETER | param::SUBSYSTEM_ID,
+    ))
+    .filter(valid)
+    {
+        return Some(id);
+    }
+    let sub = read(make_verb(
+        addr,
+        0,
+        verb::GET_PARAMETER | param::SUBORDINATE_NODE_COUNT,
+    ))?;
+    let first = ((sub >> 16) & 0xff) as u16;
+    let count = (sub & 0xff) as u16;
+    if first == 0 || first + count > 256 {
+        return None;
+    }
+    let (mut audio, mut modem) = (None, None);
+    for node in first..first + count {
+        let nid = node as u8;
+        match read(make_verb(
+            addr,
+            nid,
+            verb::GET_PARAMETER | param::FUNCTION_GROUP_TYPE,
+        ))
+        .map(|value| value & 0xff)
+        {
+            Some(1) => audio = Some(nid),
+            Some(2) => modem = Some(nid),
+            _ => {}
+        }
+    }
+    read(make_verb(addr, audio.or(modem)?, verb::GET_SUBSYSTEM_ID)).filter(valid)
 }
 
 // ── Decoded widget graph ─────────────────────────────────────────
@@ -637,6 +684,79 @@ pub fn find_output_path(c: &Codec) -> Option<AudioPath> {
         }
     }
     None
+}
+
+/// Allocate analog output DACs as Linux's generic parser does: honor a
+/// reachable verified preference, reserve hardwired paths, then prefer an
+/// unused reachable DAC before sharing one. Connection-list order alone
+/// must not put independent speaker/headphone gain controls on the same DAC.
+pub(crate) fn find_analog_output_paths(c: &Codec) -> Vec<AudioPath> {
+    let pins: Vec<&Widget> = c
+        .widgets
+        .iter()
+        .filter(|pin| {
+            pin.ty() == WidgetType::PinComplex
+                && !pin.caps.digital()
+                && pin.pin_caps.unwrap_or(0) & 0x10 != 0
+                && pin.pin_config.is_some_and(|cfg| {
+                    cfg.port_connectivity != 1 && matches!(cfg.default_device, 0..=2)
+                })
+        })
+        .collect();
+    let reachable: Vec<Vec<AudioPath>> = pins
+        .iter()
+        .map(|pin| {
+            c.widgets
+                .iter()
+                .filter(|dac| dac.ty() == WidgetType::AudioOutput && !dac.caps.digital())
+                .filter_map(|dac| {
+                    let mut chain = Vec::new();
+                    trace_step_to(c, pin.nid, dac.nid, 16, &mut chain).map(|converter_nid| {
+                        AudioPath {
+                            pin_nid: pin.nid,
+                            chain,
+                            converter_nid,
+                        }
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let mut paths: Vec<Option<AudioPath>> = alloc::vec![None; pins.len()];
+    let mut used = Vec::new();
+    // Explicit board preferences may deliberately share a converter.
+    for (index, pin) in pins.iter().enumerate() {
+        if let Some((_, dac)) = c.preferred_dacs.iter().find(|(nid, _)| *nid == pin.nid) {
+            if let Some(path) = reachable[index]
+                .iter()
+                .find(|path| path.converter_nid == *dac)
+            {
+                used.push(*dac);
+                paths[index] = Some(path.clone());
+            }
+        }
+    }
+    // Reserve single-DAC pins before a flexible pin can consume that DAC.
+    for (index, candidates) in reachable.iter().enumerate() {
+        if paths[index].is_none() && candidates.len() == 1 {
+            used.push(candidates[0].converter_nid);
+            paths[index] = Some(candidates[0].clone());
+        }
+    }
+    for (index, candidates) in reachable.iter().enumerate() {
+        if paths[index].is_some() {
+            continue;
+        }
+        if let Some(path) = candidates
+            .iter()
+            .find(|path| !used.contains(&path.converter_nid))
+            .or_else(|| candidates.first())
+        {
+            used.push(path.converter_nid);
+            paths[index] = Some(path.clone());
+        }
+    }
+    paths.into_iter().flatten().collect()
 }
 
 /// The AMD/ATI GPU HDMI/DP codec Linux's atihdmi driver binds (`R6xx HDMI`,

@@ -4618,13 +4618,15 @@ fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
         sync_requeue_candidate(requested, cpu, slot.spec.affinity.allowed, online_cpu_set())
             .filter(|_| cpu_lifecycle::cpu_online(CpuId(requested)))
     };
-    let (target, reason) = if let Some(target) = sync_target {
-        (target, policy::TaskEnqueueReason::Migrated)
+    let target = sync_target.unwrap_or_else(|| requeue_cpu_for_affinity(slot.spec.affinity, cpu));
+    // A hard-affinity update can move the live slot just as a sync hint can.
+    // Both must enter the destination's time domain through Migrated: an
+    // ordinary requeue carries the old CPU's absolute vruntime and can strand
+    // a runnable task behind a destination whose virtual-time floor is lower.
+    let reason = if target == cpu {
+        policy::TaskEnqueueReason::Requeued
     } else {
-        (
-            requeue_cpu_for_affinity(slot.spec.affinity, cpu),
-            policy::TaskEnqueueReason::Requeued,
-        )
+        policy::TaskEnqueueReason::Migrated
     };
     enqueue_on(target, slot, reason);
 }
@@ -6239,6 +6241,74 @@ pub fn task_origins() -> alloc::vec::Vec<(
     out.sort_unstable_by_key(|entry| entry.0);
     out.dedup_by_key(|entry| entry.0);
     out
+}
+
+/// Cold diagnostic of a queued or parked task. Only owned scalar values and
+/// static source metadata leave the scheduler; no mutable task reference does.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskDiagnostic {
+    pub id: TaskId,
+    pub origin: &'static str,
+    pub site: &'static core::panic::Location<'static>,
+    pub home_cpu: u32,
+    pub runnable: bool,
+    pub times: TaskTimes,
+    /// Completed outer future polls (the existing BudgetAccount counter).
+    pub polls: u64,
+    /// Stackful slice starts (the existing TaskCputime counter).
+    pub dispatches: u64,
+}
+
+/// Read existing task accounting without instrumenting dispatch. Like
+/// `task_origins`, this is a best-effort queue/parked-map snapshot: currently
+/// polled or inbox-staged tasks may be absent, and a migrating task appears
+/// once. Accumulator owners are retained under the queue lock, then sampled
+/// only after every queue lock has been dropped.
+pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
+    let mut pending = alloc::vec::Vec::new();
+    let mut capture = |slot: &TaskSlot| {
+        pending.push((
+            TaskDiagnostic {
+                id: slot.id,
+                origin: slot.origin,
+                site: slot.site,
+                home_cpu: slot.awake.cpu.load(Ordering::Acquire),
+                runnable: slot.awake.executor_runnable(),
+                times: TaskTimes::default(),
+                polls: slot.account.polls,
+                dispatches: 0,
+            },
+            slot.awake.cputime.clone(),
+        ));
+    };
+    for q in READY.iter() {
+        let g = q.lock();
+        if let Some(ref slots) = *g {
+            for slot in slots {
+                capture(slot);
+            }
+        }
+    }
+    for q in PARKED.iter() {
+        let g = q.lock();
+        if let Some(ref slots) = *g {
+            for entry in slots.values() {
+                capture(&entry.slot);
+            }
+        }
+    }
+    pending.sort_unstable_by_key(|entry| entry.0.id);
+    pending.dedup_by_key(|entry| entry.0.id);
+    pending
+        .into_iter()
+        .map(|(mut diagnostic, cputime)| {
+            if let Some(cputime) = cputime {
+                diagnostic.times = cputime.sample();
+                diagnostic.dispatches = cputime.dispatches();
+            }
+            diagnostic
+        })
+        .collect()
 }
 
 /// Snapshot every distinct live user address space, including tasks currently

@@ -47,12 +47,22 @@
 //!   [`I2cHidTransport`](crate::i2c_hid_transport::I2cHidTransport), so
 //!   it appears as `/dev/hidrawN`, and tees every input report into it
 //!   before decoding; the pump's exit unregisters it.
-//! - Loops: wait on the wake flag (set by the GPIO ISR) — or, if
-//!   no GPIO IRQ is wired, yield + retry — read one input report,
+//! - Loops: park on the per-device GPIO wake queue — or, if no GPIO
+//!   IRQ is wired, sleep between polls — then read one input report,
 //!   decode, push. Bus errors back off, then escalate to a
 //!   RESET/re-bind; a device that cannot RESET after the bounded
 //!   budget is unregistered (router + sysfs) and the pump exits
 //!   (issue #771).
+//!
+//! IRQ scheduling reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! `drivers/hid/i2c-hid/i2c-hid-core.c::{i2c_hid_init_irq,i2c_hid_irq,
+//! i2c_hid_core_remove}` and `kernel/irq/manage.c::{irq_wait_for_interrupt,
+//! irq_finalize_oneshot}`: sleep until delivery, drain in task context, rearm
+//! after service, and detach on removal. Wait registration/cleanup follows
+//! `kernel/sched/wait.c::{prepare_to_wait_event,finish_wait}` through NARF's
+//! existing WaitQueue. This is a semantic adaptation; no Linux C code is copied.
+//! The timer-paced no-IRQ fallback is a NARF extension: Linux rejects a missing
+//! client IRQ in `i2c_hid_core_probe`.
 //!
 //! Sources:
 //! - Microsoft "HID over I2C Protocol Specification" v1.0 — _DSM
@@ -72,12 +82,16 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::{Context, Poll};
 
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_drivers_i2c::{registry as i2c_registry, I2cBus};
 use narf_input::evdev::{DeviceId, DeviceNode};
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy, POWER_ON};
@@ -217,19 +231,87 @@ impl Default for BoundNodes {
 /// path on exit.
 static BOUND_PATHS: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
 
+/// With no usable GPIO IRQ, read at most once per 16 ms polling interval.
+/// IRQ-wired devices have no timer wake while waiting for input.
+const INPUT_POLL_INTERVAL_MS: u64 = 16;
+
+/// One IRQ source and one consuming pump. Keep the source flag separate from
+/// the waiter queue so a delivery before registration remains observable.
+#[derive(Debug)]
+struct GpioWake {
+    pending: AtomicBool,
+    waiters: WaitQueue,
+}
+
+impl GpioWake {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            waiters: WaitQueue::new(),
+        }
+    }
+
+    /// IRQ-safe and drop-free: publish first, then notify an armed waiter.
+    fn signal(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.waiters.wake(1);
+    }
+
+    fn wait(&self) -> GpioWakeWait<'_> {
+        GpioWakeWait { source: self }
+    }
+}
+
+/// Exactly one waiter exists per device: its input pump. The fixed queue ID
+/// belongs to that one consumer. Dropping an interrupted/cancelled wait removes
+/// its waker, while an unconsumed IRQ stays in the source flag.
+struct GpioWakeWait<'a> {
+    source: &'a GpioWake,
+}
+
+impl Future for GpioWakeWait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.source
+            .waiters
+            .arm(1, 1, cx.waker(), || {
+                u32::from(self.source.pending.swap(false, Ordering::Acquire))
+            })
+            .map(|_| ())
+    }
+}
+
+impl Drop for GpioWakeWait<'_> {
+    fn drop(&mut self) {
+        self.source.waiters.disarm(1);
+    }
+}
+
+/// Owns the interrupt registration until the asynchronous HID pump exits.
+#[derive(Debug)]
+struct GpioIrqLine {
+    controller: Arc<dyn narf_drivers_gpio::GpioController>,
+    pin: u16,
+}
+impl Drop for GpioIrqLine {
+    fn drop(&mut self) {
+        self.controller.unregister_irq(self.pin);
+    }
+}
+
 /// Pin → wake-flag table consulted by the GPIO ISR. Single AMD FCH
 /// GPIO block per system, so the pin number alone keys the lookup;
 /// extending to multi-controller systems would key on
 /// `(controller_name_hash, pin)`.
-static PIN_WAKES: IrqSafeSpinLock<Vec<(u16, &'static AtomicBool)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PIN_WAKES: IrqSafeSpinLock<Vec<(u16, &'static GpioWake)>> = IrqSafeSpinLock::new(Vec::new());
 
-/// GPIO ISR shim. Sets every wake flag whose pin matches.
+/// GPIO ISR shim. Publishes/wakes every device whose pin matches.
 fn on_gpio_irq(pin: u16) {
     let g = PIN_WAKES.lock();
     for (p, flag) in g.iter() {
         if *p == pin {
-            flag.store(true, Ordering::Release);
+            flag.signal();
         }
     }
 }
@@ -239,7 +321,7 @@ fn on_gpio_irq(pin: u16) {
 /// leaked by design (`Box::leak` in `bind_one`); only the lookup
 /// entry is removed so a rebound device does not accumulate stale
 /// entries.
-fn remove_pin_wake(pin: u16, flag: &'static AtomicBool) {
+fn remove_pin_wake(pin: u16, flag: &'static GpioWake) {
     let mut g = PIN_WAKES.lock();
     if let Some(idx) = g
         .iter()
@@ -358,6 +440,30 @@ fn bind_one(path: &str) -> bool {
     if BOUND_PATHS.lock().iter().any(|p| p == path) {
         return false;
     }
+    // The selected HID device's firmware may initialize its identity,
+    // descriptor register and resource buffers in _INI (SYNA8018 on ThinkPad).
+    // Do this before _CRS/_DSM; do not initialize unrelated ACPI devices.
+    match narf_aml::device_status(path) {
+        Ok(status) if status & 1 != 0 => {}
+        Ok(_) => return false,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-bind: {path} _STA failed: {error:?}"
+            );
+            return false;
+        }
+    }
+    let ini = alloc::format!("{path}._INI");
+    if let Err(error) = narf_aml::eval::evaluate_method(&ini, &[]) {
+        if error != narf_aml::AmlError::MethodNotFound {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-bind: {path} _INI failed: {error:?}"
+            );
+            return false;
+        }
+    }
     let items = match narf_aml::prt_crs::evaluate_crs_for(path) {
         Ok(v) => v,
         Err(e) => {
@@ -440,17 +546,20 @@ fn bind_one(path: &str) -> bool {
 
     let hid_desc_register = resolve_hid_desc_register(path).unwrap_or(DEFAULT_HID_DESC_REGISTER);
 
-    // Allocate the per-device wake flag. Leak it so the GPIO ISR can
-    // borrow it for &'static (one of these per HID device, max ~5).
-    let wake_flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    // Allocate the per-device wake source. Its static lifetime matches the
+    // existing GPIO callback table; each pending wait disarms on Drop.
+    let wake_flag: &'static GpioWake = Box::leak(Box::new(GpioWake::new()));
 
-    let mut wired_irq = false;
+    let mut gpio_line = None;
     if let (Some(gp), Some(pin), Some(cfg)) = (gpio_path.as_deref(), gpio_pin, gpio_irq_cfg) {
         if let Some(gpio) = narf_drivers_gpio::registry::find(gp) {
             PIN_WAKES.lock().push((pin, wake_flag));
             match gpio.register_irq(pin, gpio_pull, cfg, on_gpio_irq) {
                 Ok(()) => {
-                    wired_irq = true;
+                    gpio_line = Some(GpioIrqLine {
+                        controller: gpio,
+                        pin,
+                    });
                     let _ = writeln!(
                         narf_console::Writer,
                         "  i2c-hid-bind: {} → bus={} addr={:#04x} hid_desc_reg={:#06x} gpio={}:{} (irq)",
@@ -473,7 +582,7 @@ fn bind_one(path: &str) -> bool {
         }
     }
 
-    if !wired_irq {
+    if gpio_line.is_none() {
         let _ = writeln!(
             narf_console::Writer,
             "  i2c-hid-bind: {} → bus={} addr={:#04x} hid_desc_reg={:#06x} (polled)",
@@ -510,7 +619,7 @@ fn bind_one(path: &str) -> bool {
         identity,
         driver,
         wake_flag,
-        wired_irq,
+        gpio_line,
         gpio_pin,
     ));
     true
@@ -693,11 +802,12 @@ async fn pump_task(
     path: String,
     identity: I2cHidIdentity,
     driver: I2cHidDriver,
-    wake: &'static AtomicBool,
-    irq_wired: bool,
+    wake: &'static GpioWake,
+    gpio_line: Option<GpioIrqLine>,
     gpio_pin: Option<u16>,
 ) {
-    pump_task_inner(path.clone(), identity, driver, wake, irq_wired).await;
+    pump_task_inner(path.clone(), identity, driver, wake, gpio_line.as_ref()).await;
+    drop(gpio_line);
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
     }
@@ -708,8 +818,8 @@ async fn pump_task_inner(
     path: String,
     identity: I2cHidIdentity,
     mut driver: I2cHidDriver,
-    wake: &'static AtomicBool,
-    irq_wired: bool,
+    wake: &'static GpioWake,
+    gpio_line: Option<&GpioIrqLine>,
 ) {
     // Bounded bring-up (issue #771): descriptor + RESET with
     // retry/backoff + POWER_ON. A device that cannot RESET after
@@ -897,11 +1007,14 @@ async fn pump_task_inner(
     let mut elan_node: Option<Arc<narf_input::evdev::DeviceNode>> = None;
     let mut elan_mute_led: Option<crate::hid_elan::ElanMuteLed> = None;
     let mut elan_state = crate::rmi4_core::Rmi4PumpState::new();
+    let standard_multitouch = ptp.is_some() || touchscreen.is_some();
     if let Some(quirks) = crate::hid_rmi::classify_device(
         &identity.acpi_hid,
         hid_desc.w_vendor_id,
         hid_desc.w_product_id,
-    ) {
+    )
+    .filter(|_| !standard_multitouch)
+    {
         let mut session = crate::hid_rmi::HidRmiSession::new(
             &driver,
             hid_desc.w_max_output_length as usize,
@@ -943,7 +1056,9 @@ async fn pump_task_inner(
         &identity.acpi_hid,
         hid_desc.w_vendor_id,
         hid_desc.w_product_id,
-    ) {
+    )
+    .filter(|_| !standard_multitouch)
+    {
         match elan_probe(&driver).await {
             Ok(params) => {
                 // HAS_LED comes from the device-id row (Linux
@@ -1147,14 +1262,23 @@ async fn pump_task_inner(
     let mut recovery_pending = false;
 
     loop {
-        if irq_wired && !recovery_pending {
-            // Wait for ISR to flip the flag. Yield each poll so peer
-            // tasks (i8042, FB drain, init) make progress.
-            while !wake.swap(false, Ordering::Acquire) {
-                narf_scheduler::yield_now().await;
+        if let Some(line) = gpio_line.filter(|_| !recovery_pending) {
+            if let Err(error) = line.controller.rearm_irq(line.pin) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i2c-hid-pump: {path}: GPIO rearm failed ({error:?}); exiting"
+                );
+                return;
             }
-        } else {
+            // Arm before consuming/rechecking the IRQ flag. Pending parks
+            // without a self-wake; a delivery before/during arm is durable.
+            wake.wait().await;
+        } else if recovery_pending {
+            // Keep recovery's existing immediate retry after its backoff.
             narf_scheduler::yield_now().await;
+        } else {
+            // A missing IRQ must not turn empty report reads into a spin.
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
         }
         recovery_pending = false;
 
@@ -2170,3 +2294,6 @@ pub mod tests {
     }
     kernel_test_in!("drivers/input", smoke_i2c_hid_mt_attach_binds_goodix_class);
 }
+
+#[path = "i2c_hid_irq_wait_tests.rs"]
+mod irq_wait_tests;
