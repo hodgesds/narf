@@ -209,6 +209,20 @@ pub struct ReportDescriptor {
     /// [`Field::collection_path`] of enclosed fields is the first
     /// pending Usage instead.
     pub collections: Vec<(u16, u16)>,
+    /// `true` iff some `Collection` opened with the global Usage
+    /// Page in force equal to the Sensor page (0x20) and a
+    /// Physical (0x00) or Application (0x01) kind. That is the
+    /// exact predicate Linux's `hid_scan_collection()` uses to
+    /// assign `HID_GROUP_SENSOR_HUB`
+    /// (`drivers/hid/hid-core.c:862-870`, torvalds/linux
+    /// v7.4-rc5): the page is the *global* page in force at the
+    /// Collection open, not the collection usage's own page, and
+    /// only Physical / Application kinds count (a Sensor Logical
+    /// collection does not). Group assignment in Linux runs the
+    /// whole scan first and only then promotes a still-Generic
+    /// Synaptics device to RMI, so a sensor-hub device never
+    /// takes the RMI group route.
+    pub has_sensor_collection: bool,
 }
 
 impl ReportDescriptor {
@@ -268,6 +282,7 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
     let mut fields: Vec<Field> = Vec::new();
     let mut top_level_apps: Vec<(u16, u16)> = Vec::new();
     let mut collections: Vec<(u16, u16)> = Vec::new();
+    let mut has_sensor_collection = false;
 
     let mut global = GlobalState::default();
     let mut local = LocalState::default();
@@ -351,6 +366,20 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                     0xA => {
                         if collection_stack.len() >= MAX_NESTED_COLLECTIONS {
                             return Err(DescriptorError::CollectionTooDeep);
+                        }
+                        // Sensor-hub group signal (see
+                        // `has_sensor_collection` on
+                        // `ReportDescriptor`): Linux keys it on the
+                        // global Usage Page in force here and the
+                        // Collection kind, not on the pending
+                        // Usage list.
+                        if global.usage_page == crate::usage::sensor::PAGE
+                            && matches!(
+                                CollectionKind::from_byte(raw_u as u8),
+                                CollectionKind::Physical | CollectionKind::Application
+                            )
+                        {
+                            has_sensor_collection = true;
                         }
                         // Record every Usage pending at this
                         // Collection open (see `collections` on
@@ -451,6 +480,7 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
         has_report_ids,
         top_level_apps,
         collections,
+        has_sensor_collection,
     })
 }
 

@@ -23,6 +23,11 @@ pub mod generic_desktop {
     pub const WHEEL: u16 = 0x38;
 }
 
+/// Sensor Page (HID Usage Tables 1.4 §17, page 0x20).
+pub mod sensor {
+    pub const PAGE: u16 = 0x20;
+}
+
 /// Keyboard / Keypad Page (HID Usage Tables 1.4 §10).
 pub mod keyboard {
     pub const PAGE: u16 = 0x07;
