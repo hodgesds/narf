@@ -750,7 +750,10 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
     use crate::abs;
     use crate::evdev::{DeviceCaps, EventType, MtContactUpdate, MtEvdevState, ROUTER};
 
-    let (id, node) = ROUTER.register_device(DeviceCaps::new());
+    let mut caps = DeviceCaps::new();
+    caps.add_key(crate::btn::BTN_TOOL_FINGER);
+    caps.add_key(crate::btn::BTN_TOOL_DOUBLETAP);
+    let (id, node) = ROUTER.register_device(caps);
     let reader = ROUTER.open_reader(id).expect("reader");
     let mut state = MtEvdevState::new(2);
     let upd = |slot, active, tracking_id, x, y| MtContactUpdate {
@@ -787,6 +790,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
         || !has(EventType::Abs, abs::ABS_X, 100)
         || !has(EventType::Key, crate::evdev::key::BTN_TOUCH, 1)
+        || !has(EventType::Key, crate::btn::BTN_TOOL_DOUBLETAP, 1)
     {
         return TestResult::Fail("two-contact frame missing MT/ST events");
     }
@@ -813,8 +817,20 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         || !has(EventType::Abs, abs::ABS_X, 300)
         || !has(EventType::Key, crate::evdev::key::BTN_LEFT, 1)
         || has(EventType::Key, crate::evdev::key::BTN_TOUCH, 0)
+        || !has(EventType::Key, crate::btn::BTN_TOOL_DOUBLETAP, 0)
+        || !has(EventType::Key, crate::btn::BTN_TOOL_FINGER, 1)
     {
         return TestResult::Fail("release frame must hand off primary and keep BTN_TOUCH");
+    }
+    let _ = state.dispatch_frame(&node, &[upd(1, false, 9, 300, 400)], false, false);
+    let mut released = false;
+    while let Some(ev) = reader.poll_event() {
+        released |=
+            ev.type_ == EventType::Key && ev.code == crate::btn::BTN_TOOL_FINGER && ev.value == 0;
+    }
+    if !released || state.dispatch_frame(&node, &[], false, false) != 0 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("finger release missing or unchanged frame emitted events");
     }
     ROUTER.unregister_device(id);
     TestResult::Pass

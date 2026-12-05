@@ -759,7 +759,7 @@ const PTP_DESCRIPTOR: &[u8] = &[
     0x85, 0x03, //   Report ID (3)
     0x09, 0x22, //   Usage (Finger)
     0xA1, 0x02, //   Collection (Logical)
-    0x09, 0x60, //     Usage (Device Mode)
+    0x09, 0x52, //     Usage (Device Mode)
     0x15, 0x00, 0x25, 0x0A, //     Logical 0..10
     0x75, 0x08, 0x95, 0x01, //     Size 8, Count 1
     0xB1, 0x02, //     Feature (Data,Var,Abs)
@@ -1257,3 +1257,60 @@ fn smoke_touchscreen_rejects_wrong_report_id() -> TestResult {
     }
 }
 kernel_test_in!("hid/touchscreen", smoke_touchscreen_rejects_wrong_report_id);
+
+// Synthetic protocol layout: two packed Confidence/Tip fields, packed X/Y,
+// and a padded Input Mode report. No device firmware bytes are embedded.
+fn smoke_hid_ptp_packed_variables_and_input_mode() -> TestResult {
+    let mut blob = alloc::vec![0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x03];
+    for _ in 0..2 {
+        blob.extend_from_slice(&[
+            0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, 0x09, 0x47, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x09, 0x51, 0x25, 0x07, 0x75, 0x03, 0x95, 0x01,
+            0x81, 0x02, 0x75, 0x03, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xff,
+            0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
+        ]);
+    }
+    blob.extend_from_slice(&[
+        0x05, 0x0d, 0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0, 0x05, 0x0d, 0x09, 0x0e,
+        0xa1, 0x01, 0x85, 0x04, 0x09, 0x52, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x01, 0xb1,
+        0x02, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x03, 0xc0,
+    ]);
+    let Ok(parsed) = parse(&blob) else {
+        return TestResult::Fail("packed descriptor parse");
+    };
+    let Some(profile) = detect(&parsed) else {
+        return TestResult::Fail("packed PTP not detected");
+    };
+    if profile.contacts.len() != 2
+        || profile.contacts[0].tip_switch.bit_offset != 1
+        || profile.contacts[0]
+            .confidence
+            .as_ref()
+            .map(|f| f.bit_offset)
+            != Some(0)
+        || profile.contacts[0].y.as_ref().map(|f| f.bit_offset) != Some(24)
+        || profile.contacts[1].tip_switch.bit_offset != 41
+    {
+        return TestResult::Fail("packed variable element offsets");
+    }
+    // Two five-byte contact slots + one contact-count byte, prefixed by ID3.
+    let raw = [3, 0x0f, 0xd2, 0x04, 0xa4, 0x01, 0, 0, 0, 0, 0, 1];
+    let Ok(report) = decode_input(&profile, &raw) else {
+        return TestResult::Fail("packed input decode");
+    };
+    let contact = &report.contacts[0];
+    if !contact.tip_switch
+        || !contact.confidence
+        || contact.contact_id != 3
+        || contact.x != 1234
+        || contact.y != 420
+        || report.contact_count != 1
+    {
+        return TestResult::Fail("packed input values");
+    }
+    if build_mode_feature_report(&profile, mode::MULTI_TOUCH) != Some(alloc::vec![4, 3, 0]) {
+        return TestResult::Fail("InputMode0x52 or full padded Feature report");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_ptp_packed_variables_and_input_mode);

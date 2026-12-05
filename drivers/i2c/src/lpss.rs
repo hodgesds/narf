@@ -623,15 +623,65 @@ pub fn probe_all() -> usize {
 fn probe_one(hid: &str, path: &str) -> Option<()> {
     use core::fmt::Write;
 
+    // Select only this driver-owned ACPI device. Copy its own scalar Name
+    // assignments before _CRS, then admit only present/enabled hardware.
+    if let Err(error) = narf_aml::prepare_device_names(path) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  platform: {path} Name preparation failed: {error:?}"
+        );
+        return None;
+    }
+    match narf_aml::device_status(path) {
+        Ok(status) if status & 3 == 3 => {}
+        Ok(_) => return None,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  platform: {path} _STA failed: {error:?}"
+            );
+            return None;
+        }
+    }
     let res = decode_ctrl_crs(path)?;
+    // The low identity map is gone before Device initcalls. Map the
+    // complete firmware-owned controller window as device memory first.
+    if res.mmio_base % 4 != 0 || res.mmio_len < IC_COMP_TYPE + 4 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c: {path} invalid MMIO range {:#x}+{:#x}",
+            res.mmio_base,
+            res.mmio_len
+        );
+        return None;
+    }
+    // SAFETY: this serial platform probe owns the controller's CRS window;
+    // the mapping covers every driver register and remains cache-owned.
+    let mapping = match unsafe {
+        narf_memory::ioremap::ioremap(
+            res.mmio_base,
+            res.mmio_len,
+            narf_memory::ioremap::MmioAttrs::Device,
+        )
+    } {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c: {path} MMIO mapping failed: {error:?}"
+            );
+            return None;
+        }
+    };
 
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
 
-    let mut driver = LpssI2c::new(
+    let mut driver = LpssI2c::with_regs(
         path.to_string(),
         PhysAddr::new(res.mmio_base),
         res.mmio_len,
         irq_vec,
+        MmioDwRegs::from_mapping(mapping),
     );
     // #772: record the grounded input clock for this HID and the
     // composed _CRS bus speed (slowest declared wins, Linux
@@ -691,12 +741,12 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 #[cfg(target_arch = "x86_64")]
 fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     let v = narf_interrupts::vector::alloc().ok()?;
-    let pol = if acpi_flags & (1 << 1) != 0 {
+    let pol = if acpi_flags & (1 << 2) != 0 {
         narf_acpi::ioapic::POLARITY_LOW
     } else {
         narf_acpi::ioapic::POLARITY_HIGH
     };
-    let trig = if acpi_flags & (1 << 2) != 0 {
+    let trig = if acpi_flags & (1 << 1) == 0 {
         narf_acpi::ioapic::TRIGGER_LEVEL
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE

@@ -1,0 +1,68 @@
+# Input hardware driver scheduling
+
+## 1. Purpose and scope
+
+Scheduling and wake lifetime for the HID-over-I2C report pump. Event vocabulary,
+report decoding, multitouch, button and TrackPoint routing retain their owning
+input/HID contracts.
+
+## 2. Assumptions
+
+A bound device has one input pump. Firmware supplies its I2C address and GPIO
+resource. GPIO controllers mask a level interrupt until the consumer explicitly
+rearms it after servicing the device.
+
+## 3. Public interface
+
+`i2c_hid_bind::bind_all()` binds each device once and starts its report pump.
+With a GPIO IRQ, the pump rearms the line and waits on a per-device queue;
+it does not self-wake while the source flag is false. The IRQ publishes the
+flag before waking registered consumers. The waiter registers before consuming
+and rechecking the flag, making delivery before or during registration durable.
+Ready completion and cancellation both remove the waiter; cancellation does not
+consume an undelivered source flag. One report read follows each consumed flag.
+
+Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
+bus-error backoff/reset behavior and its immediate recovery retry remain intact.
+The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
+
+## 4. Invariants
+
+Exactly one wait future consumes each device's wake source. Pending does not
+call wake_by_ref. GPIO callbacks perform only flag publication and the existing
+IRQ-safe, drop-free WaitQueue notification; report I/O stays in task context.
+No GPIO/table/queue guard crosses an await. The GPIO registration remains owned
+by the pump, and its existing teardown unregisters the line. No report/protocol,
+button mapping or input-device capability behavior changes.
+
+## 5. Architecture
+
+The waiter is architecture neutral and uses narf_lib::readiness::WaitQueue.
+GPIO configuration and rearm remain controller-specific. IRQ waits have no
+periodic fallback timer; only devices without a usable IRQ use timer polling.
+
+## 6. Dependencies and provenance
+
+narf_lib readiness/synchronization, narf_time sleep, the GPIO and I2C registries,
+and the existing input/HID report pipeline.
+
+Semantic reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+`drivers/hid/i2c-hid/i2c-hid-core.c::{i2c_hid_init_irq,i2c_hid_irq,
+i2c_hid_core_remove,i2c_hid_core_probe}` (threaded IRQF_ONESHOT delivery,
+removal and required IRQ), `kernel/irq/manage.c::{irq_wait_for_interrupt,
+irq_finalize_oneshot}` (sleep/rearm), and
+`kernel/sched/wait.c::{prepare_to_wait_event,finish_wait}` (registration and
+cleanup). NARF expresses these scheduling semantics through its existing Rust
+queue primitive; no Linux C code is copied.
+
+## 7. Stage assignment and verification
+
+Stage 5 native laptop input. Compile-only regression fixtures exercise an idle
+consumer without self-wakes, IRQ delivery before/after registration, one-time
+flag consumption and cancellation without retained wakers or lost input.
+
+## 8. Open questions
+
+The existing pin lookup assumes one GPIO controller. Multi-controller routing
+needs a controller identity in that key. The per-device wake allocation retains
+its existing static lifetime; waiter cancellation releases task-owned wakers.

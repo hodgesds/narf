@@ -77,13 +77,12 @@
 //!   1. Enable the AUX channel via cmd 0xA8.
 //!   2. Set bit 1 (AUX IRQ) in the controller config; clear bit 5
 //!      (AUX disable).
-//!   3. Send 0xD4 + 0xFF on the data port to reset the device,
-//!      then 0xD4 + 0xF6 (set defaults). Each pair is best-effort —
-//!      a system without a PS/2 mouse won't ack but the kernel
-//!      keeps booting.
+//!   3. GETID (0xF2), then defaults/disabled state (0xF6), as in
+//!      Linux psmouse_probe. Do not require an initial FF/BAT reset.
+//!      A failed device probe or final ENABLE does not publish a node.
 //!   4. Negotiate the protocol (`psmouse::negotiate_protocol`):
-//!      Synaptics/ALPS/Elantech vendor probes, a reset to defaults,
-//!      then the IntelliMouse/Explorer knocks. On failure the
+//!      Synaptics/ALPS/Elantech probes, TrackPoint secondary ID, then
+//!      a reset and IntelliMouse/Explorer knocks for an unclaimed mouse. On failure the
 //!      device stays a 3-byte standard mouse. An Elantech match
 //!      returns before the reset/knocks, with absolute mode
 //!      already enabled.
@@ -165,7 +164,6 @@ use crate::alps::{self, AlpsDecode, AlpsDecoder, AlpsEvent, AlpsFields, AlpsProt
 use crate::i8042::{PS2_CMD, PS2_DATA, PS2_STATUS};
 use crate::psmouse::{self, Ps2Transport};
 
-const STATUS_OUTPUT_FULL: u8 = 1 << 0;
 const STATUS_INPUT_FULL: u8 = 1 << 1;
 
 const CMD_ENABLE_AUX: u8 = 0xA8;
@@ -182,8 +180,11 @@ const CONFIG_WAIT_MS: u64 = 5;
 /// Mouse-channel reply wait; see i8042.rs for the EC-latency rationale.
 /// PS/2 mouse reset also returns a 3rd "device id" byte that can
 /// arrive up to ~100 ms after BAT.
-const MOUSE_REPLY_MS: u64 = 100;
-const MOUSE_BAT_MS: u64 = 500;
+// Linux libps2 allows 200 ms for an ACK, 500 ms for command replies,
+// and 4 s for a power-on BAT. Reset's ACK itself can take 1 s.
+const MOUSE_ACK_MS: u64 = 200;
+const MOUSE_REPLY_MS: u64 = 500;
+const MOUSE_BAT_MS: u64 = 4000;
 
 const MOUSE_ACK: u8 = 0xFA;
 const MOUSE_BAT_OK: u8 = 0xAA;
@@ -520,13 +521,25 @@ fn wait_input_clear_ms(ms: u64) -> Result<(), InitError> {
     Err(InitError::Timeout)
 }
 
-fn wait_output_ms(ms: u64) -> Option<u8> {
+fn wait_output_ms(ms: u64, aux_reply: bool) -> Option<u8> {
     let deadline = deadline_cycles(ms);
     while narf_time::now_cycles() < deadline {
-        // SAFETY: 0x64 status read.
-        if unsafe { inb(PS2_STATUS) } & STATUS_OUTPUT_FULL != 0 {
-            // SAFETY: 0x60 data read.
-            return Some(unsafe { inb(PS2_DATA) });
+        // Status and data must be read together, as in the normal receive
+        // path. A keyboard byte is never an AUX command reply (a late keyboard
+        // BAT or a scancode could otherwise abort mouse probing immediately).
+        {
+            let _port = crate::i8042::PORT_LOCK.lock();
+            if let Some((status, byte)) = crate::i8042::read_byte_locked() {
+                let from_aux = status & crate::i8042::STATUS_AUX_DATA != 0;
+                if from_aux == aux_reply {
+                    return (status & 0xC0 == 0).then_some(byte);
+                }
+                if !from_aux {
+                    crate::i8042::keyboard_byte(byte);
+                }
+                // Unsolicited AUX bytes during a controller config reply are
+                // stale input; negotiation has not selected a decoder yet.
+            }
         }
         core::hint::spin_loop();
     }
@@ -537,21 +550,38 @@ fn wait_output_ms(ms: u64) -> Option<u8> {
 /// command port, then the byte on the data port. Returns `true`
 /// when the device ACKs (`0xFA`) within `MOUSE_REPLY_MS`.
 fn aux_send(byte: u8) -> bool {
-    let _ = wait_input_clear_ms(MOUSE_REPLY_MS);
-    // SAFETY: 0x64 cmd write; `CMD_WRITE_AUX` (0xD4) routes the next 0x60 byte
-    // to the AUX (mouse) channel instead of the keyboard.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe {
-        outb(PS2_CMD, CMD_WRITE_AUX);
+    // Linux libps2 retries a RESEND response. Each attempt must reissue the
+    // i8042 WRITE_AUX prefix; a failed input-buffer wait must not write anyway.
+    for _ in 0..3 {
+        if wait_input_clear_ms(MOUSE_ACK_MS).is_err() {
+            return false;
+        }
+        // SAFETY: 0xD4 selects AUX for the next data-port write, and the
+        // caller owns the controller command exchange during bring-up.
+        unsafe {
+            outb(PS2_CMD, CMD_WRITE_AUX);
+        }
+        if wait_input_clear_ms(MOUSE_ACK_MS).is_err() {
+            return false;
+        }
+        // SAFETY: input buffer is empty and WRITE_AUX was accepted above.
+        unsafe {
+            outb(PS2_DATA, byte);
+        }
+        match wait_output_ms(
+            if byte == psmouse::CMD_RESET {
+                1000
+            } else {
+                MOUSE_ACK_MS
+            },
+            true,
+        ) {
+            Some(MOUSE_ACK) => return true,
+            Some(0xFE) => continue,
+            _ => return false,
+        }
     }
-    let _ = wait_input_clear_ms(MOUSE_REPLY_MS);
-    // SAFETY: 0x60 data write; the preceding 0xD4 forwards this byte to the
-    // AUX device.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe {
-        outb(PS2_DATA, byte);
-    }
-    wait_output_ms(MOUSE_REPLY_MS) == Some(MOUSE_ACK)
+    false
 }
 
 /// Send a command byte plus one parameter byte to the AUX device
@@ -561,19 +591,19 @@ fn aux_send_param(cmd: u8, param: u8) -> bool {
 }
 
 /// Reset the AUX device: `0xFF`, expect ACK, then BAT (`0xAA`,
-/// up to ~500 ms), then the device-id byte (informational).
+/// up to 4 s), then the device-id byte (informational).
 /// Restores power-on defaults (3-byte packets, rate 100,
 /// reporting disabled).
 fn aux_reset() -> bool {
     if !aux_send(psmouse::CMD_RESET) {
         return false;
     }
-    if wait_output_ms(MOUSE_BAT_MS) != Some(MOUSE_BAT_OK) {
+    if wait_output_ms(MOUSE_BAT_MS, true) != Some(MOUSE_BAT_OK) {
         return false;
     }
     // Device id (0x00 for standard mouse) follows BAT but
     // is informational; don't gate on it.
-    let _ = wait_output_ms(MOUSE_REPLY_MS);
+    let _ = wait_output_ms(MOUSE_REPLY_MS, true);
     true
 }
 
@@ -588,7 +618,7 @@ impl Ps2Transport for AuxTransport {
     }
 
     fn recv(&mut self) -> Option<u8> {
-        wait_output_ms(MOUSE_REPLY_MS)
+        wait_output_ms(MOUSE_REPLY_MS, true)
     }
 
     fn reset(&mut self) -> bool {
@@ -597,7 +627,7 @@ impl Ps2Transport for AuxTransport {
 }
 
 /// Re-enable the AUX (mouse) channel: enable AUX, restore the
-/// AUX-IRQ config, reset the mouse, set defaults, negotiate the
+/// AUX-IRQ config, probe GETID and set defaults, negotiate the
 /// protocol, restore the sample rate, attempt Synaptics
 /// absolute-mode enablement, activate a negotiated ALPS pad,
 /// enable data reporting.
@@ -621,6 +651,10 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         outb(PS2_CMD, CMD_ENABLE_AUX);
     }
 
+    // Drain already pending input before asking the controller for its
+    // untagged config response; keyboard input follows the normal decoder.
+    crate::i8042::poll();
+
     // 2. Update config: set AUX_IRQ, clear AUX_DIS.
     wait_input_clear_ms(CONFIG_WAIT_MS)?;
     // SAFETY: 0x64 cmd write; input buffer drained above so the controller
@@ -629,7 +663,7 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
     unsafe {
         outb(PS2_CMD, CMD_READ_CONFIG);
     }
-    let mut conf = wait_output_ms(CONFIG_WAIT_MS).ok_or(InitError::Timeout)?;
+    let mut conf = wait_output_ms(CONFIG_WAIT_MS, false).ok_or(InitError::Timeout)?;
     conf |= CONF_AUX_IRQ;
     conf &= !CONF_AUX_DIS;
     conf |= CONF_KBD_IRQ;
@@ -649,19 +683,24 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         outb(PS2_DATA, conf);
     }
 
-    // 3. Reset + verify ACK + BAT + device-id. AUX commands ride
-    //    behind 0xD4 (WRITE_AUX) per the i8042 spec — every byte
-    //    sent to the mouse needs the prefix.
-    let mut reporting_ok = aux_reset();
-
-    if reporting_ok {
-        // 4a. Set defaults (0xF6) — ACK. This also clears the
-        // Absolute mode bit (Guide §2.5), so the pad is in
-        // relative mode for the negotiation below.
-        if !aux_send(psmouse::CMD_SET_DEFAULTS) {
-            reporting_ok = false;
-        }
+    // Linux probes GETID and resets defaults without making a power-on
+    // FF/BAT reset a prerequisite. TrackPoint detection can then claim the
+    // device before an unnecessary reset or wheel knock changes its state.
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Generic,
+        psmouse::PsmouseProtocol::Standard,
+    );
+    clear_alps_protocol();
+    if let Err(error) = psmouse::probe_device(&mut AuxTransport) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i8042-mouse: device probe failed: {:?}",
+            error
+        );
+        return Ok(false);
     }
+    let mut reporting_ok = true;
 
     if reporting_ok {
         // 4b. Negotiate the protocol: Synaptics/ALPS/Elantech
@@ -696,6 +735,9 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
             psmouse::PsmouseProtocol::ElantechV1 | psmouse::PsmouseProtocol::Elantech
         ) {
             let _ = aux_send_param(psmouse::CMD_SET_RATE, psmouse::RESTORE_RATE);
+            // Linux restores resolution and 1:1 scaling after protocol probing.
+            let _ = aux_send_param(psmouse::CMD_SET_RES, 3);
+            let _ = aux_send(psmouse::CMD_SET_SCALE11);
         }
     }
 
@@ -778,6 +820,11 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         // mouse from "idle" to "actively sending packets" — for a
         // negotiated Synaptics pad, the 6-byte absolute stream.
         if !aux_send(psmouse::CMD_ENABLE) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i8042-mouse: ENABLE not acknowledged"
+            );
             reporting_ok = false;
         }
     }
@@ -799,11 +846,11 @@ pub unsafe fn init() -> Result<(), InitError> {
         return Ok(());
     }
 
-    // 1-4. Enable the AUX channel + reset the mouse + enable reporting.
+    // 1-4. Enable AUX, probe/negotiate the device, then enable reporting.
     // Shared with `resume()`; see `enable_mouse_channel`.
-    let reporting_ok = enable_mouse_channel()?;
-    let _ = reporting_ok; // tracked via STATE.initialized only; mouse
-                          // doesn't have a separate panel atom yet.
+    if !enable_mouse_channel()? {
+        return Err(InitError::Timeout);
+    }
     STATE.initialized.store(true, Ordering::Release);
 
     // Register the PS/2 mouse as an evdev device. Capabilities
@@ -817,6 +864,18 @@ pub unsafe fn init() -> Result<(), InitError> {
     // its vendor name; an Elantech pad reports absolute packets
     // (`ABS_X`/`ABS_Y` + protocol-B MT slots) and no relative axes
     // at all.
+    let caps = mouse_evdev_caps();
+    let (dev_id, node_arc) = ROUTER.register_device(caps);
+    MOUSE_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
+    *MOUSE_EVDEV_NODE.lock() = Some(node_arc);
+    *MOUSE_EVDEV_ID.lock() = Some(dev_id);
+
+    Ok(())
+}
+
+/// The exact capability set registered by init, also used by publication
+/// regression fixtures without touching the controller ports.
+pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
     let proto = psmouse::protocol();
     let hw = psmouse::hardware();
     let absolute = proto == psmouse::PsmouseProtocol::SynapticsAbsolute;
@@ -936,20 +995,36 @@ pub unsafe fn init() -> Result<(), InitError> {
             (psmouse::PsmouseHardware::Elantech, _) => "PS/2 Elantech TouchPad",
             (psmouse::PsmouseHardware::Synaptics, _) => "PS/2 Synaptics TouchPad",
             (psmouse::PsmouseHardware::Alps, _) => "PS/2 ALPS TouchPad",
+            (psmouse::PsmouseHardware::TrackPoint, _) => psmouse::trackpoint_info()
+                .map(|info| info.name())
+                .unwrap_or("TPPS/2 TrackPoint"),
             (_, psmouse::PsmouseProtocol::IntelliMouse) => "PS/2 Wheel Mouse",
             (_, psmouse::PsmouseProtocol::Explorer | psmouse::PsmouseProtocol::ExplorerTilt) => {
                 "PS/2 Explorer Mouse"
             }
             _ => "PS/2 Generic Mouse",
         };
-        let mut caps = DeviceCaps::new();
         caps.set_identity(
             name,
             "isa0060/serio1/input0",
             "",
-            narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x0001, 0),
+            narf_input::evdev::InputId::new(
+                narf_input::evdev::bus::I8042,
+                0x0002,
+                if hw == psmouse::PsmouseHardware::TrackPoint {
+                    0x000a
+                } else {
+                    0x0001
+                },
+                psmouse::trackpoint_info()
+                    .map(|info| info.firmware as u16)
+                    .unwrap_or(0),
+            ),
         );
         caps.add_prop(narf_input::evdev::prop::POINTER);
+        if hw == psmouse::PsmouseHardware::TrackPoint {
+            caps.add_prop(narf_input::evdev::prop::POINTING_STICK);
+        }
         if !is_elantech && !is_alps {
             caps.add_rel(rel::REL_X);
             caps.add_rel(rel::REL_Y);
@@ -1056,12 +1131,7 @@ pub unsafe fn init() -> Result<(), InitError> {
             }
         }
     }
-    let (dev_id, node_arc) = ROUTER.register_device(caps);
-    MOUSE_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
-    *MOUSE_EVDEV_NODE.lock() = Some(node_arc);
-    *MOUSE_EVDEV_ID.lock() = Some(dev_id);
-
-    Ok(())
+    caps
 }
 
 // ── Device power management (#770) ─────────────────────────────
@@ -1098,10 +1168,12 @@ pub(crate) fn resume() {
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
     STATE.syn_pkt_type.store(0, Ordering::Release);
-    if !STATE.initialized.load(Ordering::Acquire) {
+    if MOUSE_NODE_PTR.load(Ordering::Acquire).is_null() {
         return;
     }
-    let _ = enable_mouse_channel();
+    let reporting_ok = matches!(enable_mouse_channel(), Ok(true));
+    STATE.initialized.store(reporting_ok, Ordering::Release);
+    narf_input::I8042_MOUSE_INIT_OK.store(reporting_ok, Ordering::Release);
 }
 
 /// Return the evdev `DeviceNode` for the PS/2 mouse if registered.
@@ -2078,7 +2150,10 @@ fn feed_relative_byte(byte: u8) {
     // a plain mouse can never be mis-parsed as a wheel mouse.
     let len = psmouse::packet_len() as u8;
     let phase = STATE.phase.load(Ordering::Acquire);
-    if phase == 0 && (byte & 0x08) == 0 {
+    if phase == 0
+        && (byte & 0x08) == 0
+        && psmouse::hardware() != psmouse::PsmouseHardware::TrackPoint
+    {
         // Sync bit not set — drop until we re-sync.
         return;
     }
@@ -2100,8 +2175,22 @@ fn feed_relative_byte(byte: u8) {
     };
     STATE.phase.store(0, Ordering::Release);
 
-    let dx = if b0 & 0x10 != 0 { b1 - 256 } else { b1 } as i32;
-    let dy_raw = if b0 & 0x20 != 0 { b2 - 256 } else { b2 } as i32;
+    // Linux preserves a zero movement byte even with a stale sign bit.
+    // Otherwise a button-only report can move the pointer by 256 pixels.
+    let dx = if b1 == 0 {
+        0
+    } else if b0 & 0x10 != 0 {
+        b1 - 256
+    } else {
+        b1
+    } as i32;
+    let dy_raw = if b2 == 0 {
+        0
+    } else if b0 & 0x20 != 0 {
+        b2 - 256
+    } else {
+        b2
+    } as i32;
     // PS/2 reports +Y as up; our screen convention is +Y is down.
     let dy = -dy_raw;
 
@@ -2189,22 +2278,7 @@ pub unsafe fn on_irq12() {
         return;
     }
     drop(port);
-    let irqs = narf_input::I8042_MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    // Log every 64 IRQs and at IRQ 1 — the user can grep
-    // /dev/kmsg to see if PS/2 mouse activity is reaching the
-    // ISR. Logging from inside on_irq12 is acceptable because
-    // klog's IrqSafeSpinLock is disjoint from the console
-    // backend's lock (see klog::record).
-    if irqs == 1 || irqs % 64 == 0 {
-        use core::fmt::Write as _;
-        let pkts = narf_input::I8042_MOUSE_PACKET_COUNT.load(Ordering::Relaxed);
-        let _ = writeln!(
-            narf_console::Writer,
-            "  i8042-mouse: irqs={} packets={}",
-            irqs,
-            pkts
-        );
-    }
+    narf_input::I8042_MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
 
     feed_byte(byte);
 }

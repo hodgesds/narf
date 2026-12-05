@@ -12,6 +12,8 @@ name = "narf_drivers_gpio"
 path = "src/lib.rs"
 
 [dependencies]
+narf-scheduler    = { path = "../../scheduler" }
+narf-time         = { path = "../../time" }
 narf-lib          = { path = "../../lib" }
 narf-memory       = { path = "../../memory" }
 narf-arch         = { path = "../../arch" }

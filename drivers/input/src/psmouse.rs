@@ -92,7 +92,7 @@
 //!   reports its own `ABS_MT_PRESSURE`.
 //!
 //! Probe order follows Linux `psmouse_extensions()`: Synaptics, then
-//! ALPS, then Elantech, then a full reset to defaults (the vendor probes
+//! ALPS, then Elantech, then TrackPoint, then a full reset (the vendor probes
 //! can confuse a plain mouse), then Explorer (whose knock includes the
 //! IntelliMouse knock as a prefix), then IntelliMouse, then bare PS/2
 //! fallback. An Elantech match claims the device outright — absolute
@@ -430,6 +430,8 @@ pub enum PsmouseHardware {
     /// Elantech pad (`elantech_detect` magic knock + firmware
     /// signature matched; absolute mode already enabled).
     Elantech = 3,
+    /// PS/2 pointing stick identified by its secondary ID (0xE1).
+    TrackPoint = 4,
 }
 
 impl PsmouseHardware {
@@ -439,6 +441,7 @@ impl PsmouseHardware {
             PsmouseHardware::Synaptics => "Synaptics",
             PsmouseHardware::Alps => "ALPS",
             PsmouseHardware::Elantech => "Elantech",
+            PsmouseHardware::TrackPoint => "TrackPoint",
         }
     }
 }
@@ -516,6 +519,7 @@ pub fn hardware() -> PsmouseHardware {
         1 => PsmouseHardware::Synaptics,
         2 => PsmouseHardware::Alps,
         3 => PsmouseHardware::Elantech,
+        4 => PsmouseHardware::TrackPoint,
         _ => PsmouseHardware::Generic,
     }
 }
@@ -555,6 +559,9 @@ pub fn set_detected(hw: PsmouseHardware, proto: PsmouseProtocol) {
     }
     if hw != PsmouseHardware::Alps {
         clear_alps_info();
+    }
+    if hw != PsmouseHardware::TrackPoint {
+        TRACKPOINT_INFO.store(0, Ordering::Release);
     }
 }
 
@@ -868,6 +875,77 @@ pub fn alps_enable_absolute<T: Ps2Transport>(t: &mut T) -> Result<AlpsInfo, Alps
         return Err(AlpsEnableError::AbsoluteMode);
     }
     Ok(AlpsInfo { protocol, dev_id })
+}
+
+/// Secondary-ID command supported by IBM and compatible pointing sticks.
+pub const CMD_TRACKPOINT_ID: u8 = 0xE1;
+
+/// Identity returned by a TrackPoint's two-byte secondary-ID reply.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TrackPointInfo {
+    pub variant: u8,
+    pub firmware: u8,
+}
+
+impl TrackPointInfo {
+    pub fn name(self) -> &'static str {
+        match self.variant {
+            1 => "TPPS/2 IBM TrackPoint",
+            2 => "TPPS/2 ALPS TrackPoint",
+            3 => "TPPS/2 Elan TrackPoint",
+            4 => "TPPS/2 NXP TrackPoint",
+            5 => "TPPS/2 JYT_Synaptics TrackPoint",
+            6 => "TPPS/2 Synaptics TrackPoint",
+            _ => "TPPS/2 TrackPoint",
+        }
+    }
+}
+
+static TRACKPOINT_INFO: AtomicU16 = AtomicU16::new(0);
+
+pub fn trackpoint_info() -> Option<TrackPointInfo> {
+    let raw = TRACKPOINT_INFO.load(Ordering::Acquire);
+    let variant = (raw >> 8) as u8;
+    (1..=6).contains(&variant).then_some(TrackPointInfo {
+        variant,
+        firmware: raw as u8,
+    })
+}
+
+/// Linux psmouse_probe first checks GETID, then resets defaults/disabled
+/// state with F6. A power-on FF/BAT reset is not a prerequisite for probing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MouseProbeError {
+    GetIdCommand,
+    GetIdReply,
+    UnsupportedId(u8),
+}
+
+pub fn probe_device<T: Ps2Transport>(t: &mut T) -> Result<(), MouseProbeError> {
+    if !t.send(CMD_GET_ID) {
+        return Err(MouseProbeError::GetIdCommand);
+    }
+    let id = t.recv().ok_or(MouseProbeError::GetIdReply)?;
+    if !matches!(id, ID_STANDARD | ID_INTELLI | ID_EXPLORER | 0xFF) {
+        return Err(MouseProbeError::UnsupportedId(id));
+    }
+    // Linux warns on a missed RESET_DIS ACK but still probes the device.
+    let _ = t.send(CMD_SET_DEFAULTS);
+    Ok(())
+}
+
+fn detect_trackpoint<T: Ps2Transport>(t: &mut T) -> Option<TrackPointInfo> {
+    if !t.send(CMD_TRACKPOINT_ID) {
+        return None;
+    }
+    let mut reply = [0u8; 2];
+    if !t.recv_exact(&mut reply) || !(1..=6).contains(&reply[0]) {
+        return None;
+    }
+    Some(TrackPointInfo {
+        variant: reply[0],
+        firmware: reply[1],
+    })
 }
 
 // ── Transport ─────────────────────────────────────────────────────────────
@@ -1635,7 +1713,8 @@ fn knock_get_id<T: Ps2Transport>(t: &mut T, rates: &[u8]) -> Option<u8> {
 /// Elantech detect (magic knock + firmware signature +
 /// absolute-mode enablement — a match claims the device outright
 /// and returns immediately, before any reset or wheel knock),
-/// full reset to defaults, Explorer attempt (IntelliMouse knock as
+/// TrackPoint secondary ID (claims the standard protocol), full reset to
+/// defaults, Explorer attempt (IntelliMouse knock as
 /// its prefix, then the Explorer knock; ID must be `0x04`, then the
 /// 4.0 tilt knock), IntelliMouse attempt (ID must be `0x03`), bare
 /// PS/2 fallback.
@@ -1652,6 +1731,7 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
     // to read. Same for the ALPS info below.
     clear_elantech_info();
     clear_alps_info();
+    TRACKPOINT_INFO.store(0, Ordering::Release);
     let mut hw = PsmouseHardware::Generic;
     if detect_synaptics(t) {
         hw = PsmouseHardware::Synaptics;
@@ -1691,6 +1771,17 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
             PsmouseProtocol::Elantech
         };
         return (PsmouseHardware::Elantech, proto);
+    }
+
+    // TrackPoint claims the standard three-byte protocol before the full
+    // reset and wheel knocks, in Linux psmouse_extensions order. Compatible
+    // Elan/NXP/Synaptics variants do not support IBM extended-register writes.
+    if let Some(info) = detect_trackpoint(t) {
+        TRACKPOINT_INFO.store(
+            ((info.variant as u16) << 8) | info.firmware as u16,
+            Ordering::Release,
+        );
+        return (PsmouseHardware::TrackPoint, PsmouseProtocol::Standard);
     }
 
     // Reset to defaults before the wheel knocks.

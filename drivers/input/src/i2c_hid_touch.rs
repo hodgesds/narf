@@ -75,6 +75,50 @@ fn axis(min: i32, max: i32) -> AxisInfo {
     }
 }
 
+// HID length globals describe physical extent in cm or inches. Publish the
+// corresponding evdev units/mm, rounded to nearest integer, without guessing
+// a sensor size when the descriptor omits or corrupts its physical metadata.
+fn position_axis(field: &narf_hid::descriptor::Field) -> AxisInfo {
+    let mut info = axis(field.logical_min, field.logical_max);
+    let logical = i128::from(field.logical_max) - i128::from(field.logical_min);
+    let physical = i128::from(field.physical_max) - i128::from(field.physical_min);
+    if logical <= 0 || physical <= 0 || !(-8..=7).contains(&field.unit_exp) {
+        return info;
+    }
+    let (mut numerator, mut denominator) = match field.unit {
+        0x11 => (logical, physical * 10), // centimetres -> millimetres
+        0x13 => (logical * 10, physical * 254), // inches -> millimetres
+        _ => return info,
+    };
+    let scale = 10_i128.pow(field.unit_exp.unsigned_abs());
+    if field.unit_exp < 0 {
+        numerator *= scale;
+    } else {
+        denominator *= scale;
+    }
+    info.res = i32::try_from((numerator + denominator / 2) / denominator).unwrap_or(0);
+    info
+}
+
+// Touchpads advertise the legacy finger-count keys alongside protocol-B
+// slots. libinput requires BTN_TOOL_FINGER even for a fully MT device.
+fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
+    for (at, code) in [
+        btn::BTN_TOOL_FINGER,
+        btn::BTN_TOOL_DOUBLETAP,
+        btn::BTN_TOOL_TRIPLETAP,
+        btn::BTN_TOOL_QUADTAP,
+        btn::BTN_TOOL_QUINTTAP,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if at < max_slots.max(2) {
+            caps.add_key(code);
+        }
+    }
+}
+
 fn add_mt_axes(caps: &mut DeviceCaps, max_slots: usize, x: AxisInfo, y: AxisInfo) {
     caps.add_abs_info(abs::ABS_X, x);
     caps.add_abs_info(abs::ABS_Y, y);
@@ -95,13 +139,14 @@ pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps
     let first = profile.contacts.first();
     let x = first
         .and_then(|c| c.x.as_ref())
-        .map(|f| axis(f.logical_min, f.logical_max))
+        .map(position_axis)
         .unwrap_or_else(|| axis(0, 0x7FFF));
     let y = first
         .and_then(|c| c.y.as_ref())
-        .map(|f| axis(f.logical_min, f.logical_max))
+        .map(position_axis)
         .unwrap_or_else(|| axis(0, 0x7FFF));
     add_mt_axes(&mut caps, profile.contacts_max.max(1), x, y);
+    add_touchpad_tools(&mut caps, profile.contacts_max);
     if let Some(f) = profile.contacts.iter().find_map(|c| c.pressure.as_ref()) {
         let p = axis(f.logical_min, f.logical_max);
         caps.add_abs_info(abs::ABS_PRESSURE, p);
@@ -201,6 +246,7 @@ pub fn build_elan_caps(
     let x = axis(0, params.max_x as i32);
     let y = axis(0, params.max_y as i32);
     add_mt_axes(&mut caps, ELAN_MAX_FINGERS, x, y);
+    add_touchpad_tools(&mut caps, ELAN_MAX_FINGERS);
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, ELAN_MAX_PRESSURE as i32));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, ELAN_MAX_PRESSURE as i32));
     caps.add_key(evkey::BTN_TOUCH);
@@ -231,6 +277,7 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
         axis(0, max_x as i32),
         axis(0, max_y as i32),
     );
+    add_touchpad_tools(&mut caps, slots);
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);

@@ -88,6 +88,31 @@ it only after a successful hardware drain/reset, normally from
 `narf_module_exit`. A failed drain leaves DMA pinned after context destruction.
 IGC's `.ko` follows this contract and shares the built-in register protocol.
 
+HID-over-I2C touchpad publication includes the legacy `BTN_TOOL_FINGER` and
+supported `BTN_TOOL_*TAP` capability bits alongside protocol-B slots, matching
+the Linux evdev touchpad contract consumed by libinput. PTP X/Y resolution is
+derived from HID logical/physical extents and cm/inch unit globals in units/mm;
+the single-touch and MT axes carry identical metadata. Unknown or invalid
+physical metadata keeps resolution zero. PTP, Elan and RMI touchpad producers
+share the finger-tool capability rules; touchscreen nodes retain direct-input
+semantics without touchpad finger-tool keys.
+
+PS/2 mouse publication registers the capability set populated for the
+negotiated protocol, including I8042 identity, relative X/Y and left/right/middle
+buttons for a standard mouse or TrackPoint. The relative and absolute branches
+populate the same returned capability set; populated branch-local state must
+not be discarded before registering the evdev node. Device bring-up probes
+GETID then defaults/disabled state, without requiring an initial power-on BAT.
+A missing GETID reply, unsupported ID or unacknowledged final ENABLE does not
+publish an initialized mouse. AUX replies are selected by the controller's
+source bit; interleaved keyboard bytes take their normal decoder path and
+cannot satisfy a mouse command. RESEND retries are bounded, and failed
+controller input-buffer waits never issue a write. TrackPoint secondary-ID detection precedes the
+fallback reset/wheel knocks and retains the standard three-byte protocol;
+recognized variants publish POINTING_STICK, all three buttons and the firmware
+identity. The relative decoder accepts TrackPoint source-tag bit values as
+Linux does and preserves zero movement bytes regardless of stale sign bits.
+
 ### 3.1 The `narf-driver-sdk` crate
 
 A single crate that re-exports the strict subset of kernel APIs a
@@ -543,6 +568,26 @@ as one write + repeated-START read sized to the transfer buffer, which is
 data longer than the buffer is `-EINVAL`, and a response for another report
 ID `-EINVAL`. I2C timeouts are `ETIMEDOUT`; every other bus failure is
 `EIO` (`HidIoError` has no `EREMOTEIO`/`EAGAIN`/`EBUSY`/`EPROTO`).
+
+Recognized Precision Touchpad or touchscreen profiles take precedence over
+vendor RMI/Elan probes; a standard multitouch device must not receive vendor
+mode commands merely because its vendor ID or ACPI name matches.
+
+HID input and RESET completion use receive-only I2C transactions. RESET
+powers the device on first, accepts only a zero-length completion and polls
+cooperatively with a one-second deadline per reset attempt. The selected
+PNP0C50 device's `_INI` runs before `_CRS` and `_DSM` so firmware can supply
+the descriptor register and GPIO pin.
+
+AMD GPIO uses level bit8, polarity bits9..10, enable/unmask bits11/12,
+pulls20/21 and RW1C status28/29. Configuration waits boundedly for debounce
+to settle while delivery is masked. Dispatch reads the controller summary,
+clears status after the handler and sends GPIO master EOI. Level interrupts stay masked after dispatch until the async consumer calls
+`GpioController::rearm_irq(pin)` after draining the source, as with a threaded
+one-shot IRQ. The HID and SMBus RMI pumps retain and unregister their GPIO lines on exit;
+both rearm level delivery after reading their respective transport.
+Reserved register
+slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
 ### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)
 

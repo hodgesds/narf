@@ -53,6 +53,7 @@ pub mod digitizer {
     pub const IN_RANGE: u16 = 0x32;
     pub const TOUCH_VALID: u16 = 0x33;
     pub const TIP_SWITCH: u16 = 0x42;
+    pub const CONFIDENCE: u16 = 0x47;
     /// Width of the contact bounding box (HID Usage Tables 1.4
     /// §16). Touchscreens report this for finger-shape-aware
     /// gesture engines; Stage-0 touchscreen decoder ignores it
@@ -67,7 +68,8 @@ pub mod digitizer {
     pub const SCAN_TIME: u16 = 0x56;
     pub const BUTTON_TYPE: u16 = 0x59;
     pub const SECONDARY_BARREL_SWITCH: u16 = 0x5A;
-    pub const DEVICE_MODE: u16 = 0x60;
+    pub const DEVICE_MODE: u16 = 0x52;
+    pub const LATENCY_MODE: u16 = 0x60;
     pub const DEVICE_IDENTIFIER: u16 = 0x53;
 }
 

@@ -15,7 +15,7 @@
 //!   `usage` submodule pulls page + ID constants from this table.
 //!   <https://usb.org/document-library/hid-usage-tables-14>
 //!
-//! Linux source not consulted.
+//! Wire semantics are derived from the public USB-IF specifications above.
 //!
 //! ## What this crate is
 //!

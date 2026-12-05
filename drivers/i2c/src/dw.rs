@@ -58,8 +58,15 @@ pub struct MmioDwRegs {
 }
 
 impl MmioDwRegs {
+    /// Legacy pre-mapped address constructor, also used by RAM fixtures.
+    /// Platform probes use `from_mapping` after mapping their physical CRS.
     pub fn new(base: PhysAddr) -> Self {
         Self { base: base.raw() }
+    }
+
+    pub(crate) fn from_mapping(mapping: narf_memory::ioremap::IoMapping) -> Self {
+        // IoMapping is a persistent, cache-owned mapping, not a drop guard.
+        Self { base: mapping.va() }
     }
 }
 

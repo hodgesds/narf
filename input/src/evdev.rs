@@ -412,7 +412,9 @@ pub mod prop {
     /// The device is an external pad attached to a tablet.
     pub const EXTERNAL: u16 = 0x04;
     /// The touchpad has buttons along its top edge.
-    pub const TOPBUTTONPAD: u16 = 0x05;
+    pub const TOPBUTTONPAD: u16 = 0x04;
+    /// Relative pointing stick, including a ThinkPad TrackPoint.
+    pub const POINTING_STICK: u16 = 0x05;
 }
 
 /// Stable hardware identity for one evdev device — the in-kernel form of
@@ -1574,6 +1576,9 @@ struct MtSlotState {
 ///   lowest-numbered live slot and `BTN_TOUCH` tracks "any contact
 ///   down", exactly the shape libinput's touchpad/touchscreen paths
 ///   consume;
+/// * declared `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` reflect exactly
+///   one through five live contacts, with edge-only updates; nodes without
+///   these capabilities (touchscreens) do not receive these keys;
 /// * the device's integrated buttons ride as `BTN_LEFT`/`BTN_RIGHT`
 ///   edge transitions (PTP clickpads);
 /// * exactly one `SYN_REPORT` terminates a frame that emitted
@@ -1584,6 +1589,7 @@ struct MtSlotState {
 pub struct MtEvdevState {
     slots: Vec<MtSlotState>,
     btn_touch: bool,
+    finger_count: usize,
     btn_left: bool,
     btn_right: bool,
 }
@@ -1595,6 +1601,7 @@ impl MtEvdevState {
         Self {
             slots: alloc::vec![MtSlotState::default(); max_slots.max(1)],
             btn_touch: false,
+            finger_count: 0,
             btn_left: false,
             btn_right: false,
         }
@@ -1690,6 +1697,27 @@ impl MtEvdevState {
                 key::BTN_TOUCH,
                 if any_active { 1 } else { 0 },
             );
+        }
+        // Emit only finger-count keys declared by this node. Touchscreens
+        // share this emitter but do not acquire touchpad tool semantics.
+        let finger_count = self.active_contacts();
+        if finger_count != self.finger_count {
+            for (at, code) in [
+                crate::btn::BTN_TOOL_FINGER,
+                crate::btn::BTN_TOOL_DOUBLETAP,
+                crate::btn::BTN_TOOL_TRIPLETAP,
+                crate::btn::BTN_TOOL_QUADTAP,
+                crate::btn::BTN_TOOL_QUINTTAP,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let down = finger_count == at + 1;
+                if down != (self.finger_count == at + 1) && node.caps.has(EventType::Key, code) {
+                    push(EventType::Key, code, i32::from(down));
+                }
+            }
+            self.finger_count = finger_count;
         }
         if button_primary != self.btn_left {
             self.btn_left = button_primary;
