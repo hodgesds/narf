@@ -21,6 +21,12 @@
 //!      query byte, and evaluate `<EC>._Qxx` on the AML namespace.
 //!    - Otherwise: try `\_GPE._Lxx` then `\_GPE._Exx` per ACPI §5.6.4.
 //!    - W1C-clear the GPE status bit.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/ec.c::ec_install_handlers and
+//! drivers/acpi/acpica/evregion.c::acpi_ev_execute_reg_methods for installing
+//! the EC backend before scoped _REG connection. Independently implemented Rust;
+//! this reference does not claim full ACPICA handler coverage.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -241,6 +247,78 @@ pub fn init() {
         let _ = writeln!(narf_console::Writer, "  acpi-ec: enabled GPE {}", g);
     }
     init_sci(gpe.map(|g| g as u8));
+    connect_ec_regions(data, ctrl);
+}
+
+/// Scopes owning real EC regions under one controller, never unrelated AML
+/// initializers or another controller's regions. The controller's own _REG
+/// is also admitted (ACPICA's orphan _REG handling).
+fn ec_reg_scopes(
+    ec_path: &str,
+    regions: &[narf_aml::oregion::OpRegionInfo],
+) -> Vec<alloc::string::String> {
+    let mut scopes = alloc::vec![alloc::string::String::from(ec_path)];
+    let prefix = format!("{ec_path}.");
+    for region in regions {
+        if region.space != narf_aml::oregion::RegionSpace::EmbeddedCtl
+            || !region.path.starts_with(&prefix)
+        {
+            continue;
+        }
+        if let Some((scope, _)) = region.path.rsplit_once('.') {
+            if !scopes.iter().any(|saved| saved == scope) {
+                scopes.push(scope.into());
+            }
+        }
+    }
+    scopes
+}
+
+fn connect_ec_regions(data: u16, ctrl: u16) {
+    if narf_aml::oregion::ec_ports().is_some_and(|ports| ports != (data, ctrl)) {
+        return;
+    }
+    let mut regions = Vec::new();
+    narf_aml::oregion::for_each_region(|region| regions.push(region.clone()));
+    for device in narf_aml::find_all_devices_by_hid("PNP0C09") {
+        if !matches!(narf_aml::device_status(&device.path), Ok(status) if status & 1 != 0) {
+            continue;
+        }
+        // The backend is global today. Do not announce another EC's region
+        // handler unless its decoded ports are actually the installed pair.
+        let Ok(resources) = narf_aml::prt_crs::evaluate_crs_for(&device.path) else {
+            continue;
+        };
+        if narf_aml::ec::decode_ports_from_crs(&resources) != Some((data, ctrl)) {
+            continue;
+        }
+        // Confirm the exact namespace controller ports even on the ECDT
+        // path. Never install an AML backend from a guessed legacy pair or
+        // an ECDT address whose address space the current ECDT view omits.
+        narf_aml::oregion::set_ec_ports(data, ctrl);
+        for scope in ec_reg_scopes(&device.path, &regions) {
+            let method = format!("{scope}._REG");
+            let Some(node) = narf_aml::find_node(&method) else {
+                continue;
+            };
+            if node.kind != narf_aml::NodeKind::Method || node.method_flags & 7 != 2 {
+                continue;
+            }
+            // Linux ec_install_handlers installs the address-space handler
+            // first, then acpi_execute_reg_methods(..., EC). init is install-
+            // once, so each admitted scope receives one bounded attempt.
+            let result = narf_aml::eval::evaluate_method_completion(
+                &method,
+                &[narf_aml::Value::Integer(3), narf_aml::Value::Integer(1)],
+            );
+            let _ = writeln!(
+                narf_console::Writer,
+                "  acpi-ec: {} connect={:?}",
+                method,
+                result.map(|_| ())
+            );
+        }
+    }
 }
 
 /// ACPI 6.5 §12.11: every EC declares `_GPE` either as `Name(_GPE,
@@ -815,4 +893,37 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // task context (AllocContext::Sleepable is valid).
         narf_scheduler::spawn(sci_drain_task());
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod region_connection_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_ec_reg_connection_scope() -> TestResult {
+        use narf_aml::oregion::{OpRegionInfo, RegionSpace};
+        let region = |path: &str, space| OpRegionInfo {
+            path: path.into(),
+            space,
+            offset: 0,
+            length: 256,
+        };
+        let scopes = ec_reg_scopes(
+            "\\EC00",
+            &[
+                region("\\EC00.ECOR", RegionSpace::EmbeddedCtl),
+                region("\\EC00.SUB0.EC01", RegionSpace::EmbeddedCtl),
+                region("\\EC00.SUB0.EC02", RegionSpace::EmbeddedCtl),
+                region("\\EC00.SUB1.SMEM", RegionSpace::SystemMemory),
+                region("\\EC01.ECOR", RegionSpace::EmbeddedCtl),
+            ],
+        );
+        if scopes != alloc::vec![alloc::string::String::from("\\EC00"), "\\EC00.SUB0".into()] {
+            return TestResult::Fail(
+                "EC _REG scopes crossed a controller/space or duplicated a scope",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_ec_reg_connection_scope);
 }
