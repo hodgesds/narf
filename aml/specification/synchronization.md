@@ -1,0 +1,81 @@
+# AML synchronization ownership and lifetime
+
+<!-- Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+drivers/acpi/acpica/exmutex.c::{acpi_ex_acquire_mutex_object,
+acpi_ex_release_all_mutexes} and exsystem.c::acpi_ex_system_wait_mutex.
+The documented resource bound and Rust synchronization are NARF policy. -->
+
+## 1. Purpose and scope
+
+The compatibility evaluator's named Mutex/Event runtime, real owner identity,
+recursive acquisition and terminal cleanup. This does not implement serialized
+method locks, SyncLevel ordering or the ACPI Global Lock.
+
+## 2. Assumptions
+
+Scheduler task IDs are unique during a live evaluation and survive migration.
+Early boot evaluations have no task ID and stay on their boot CPU. Callers
+retain their existing platform/OpRegion authority.
+
+## 3. Public interface
+
+`sync::acquire(path, timeout_ms)` and `sync::wait(path, timeout_ms)` return
+`Ok(true)` only after acquiring the mutex or consuming a real event signal.
+An explicit finite timeout returns `Ok(false)`. Timeout zero tries once.
+`0xffff` indefinite waits have a declared five-second implementation resource
+bound; reaching it returns terminal `AmlError::ExecutionLimit`, propagated by
+statement and expression evaluation so protected operations do not continue.
+Deadlines use calibrated `narf_time::Deadline`, not an assumed cycle/ns ratio.
+
+`sync::release(path)` accepts only the actual owner and decrements its recursive
+depth. An unowned/foreign release returns `OperandValue` and changes nothing.
+Owner and depth are updated atomically relative to all callers under the
+existing runtime table lock. `signal` increments a saturating event count;
+`wait` consumes one count and `reset` clears it. No expiry fabricates a signal.
+
+Each public compatibility evaluation entry holds a crate-private
+`sync::evaluation_scope()` guard. Nested public reentry shares the current
+execution owner's scope depth; only outermost completion releases every
+still-held AML mutex, including after an interpreter error bypasses Release.
+This follows ACPICA's per-thread acquired-mutex list cleanup. Normal nested
+method calls share the outer owner and guard.
+
+## 4. Invariants
+
+An owner is tagged `Task(TaskId)` or `BootCpu(cpu)`; boot IDs cannot collide
+with task IDs. Recursion never admits a different task or CPU. No table lock
+is held across waiting or cooperative yield. A guard is not Send and cannot
+be transferred to a different interpreter task. Event consumption, ownership
+publication and final release have one runtime-table critical section each.
+
+## 5. Architecture
+
+Architecture-neutral task/CPU identities and calibrated deadlines apply on
+x86_64 and aarch64. Existing scheduler `responsive_spin_until` drives waits;
+a stackful caller cooperatively yields only when IRQs are enabled and outside
+IRQ context. Early boot, plain executor polls and IRQ-masked contexts retain
+bounded responsive polling; no executor-reentrant block_on is used.
+
+Stall uses calibrated busy_wait_cycles at at most 255 microseconds. Sleep is
+clamped to ACPICA's two-second bound and uses the same responsive/cooperative
+wait discipline. These sync paths are not a fully parked async interpreter.
+
+## 6. Dependencies
+
+AML namespace kind resolution, `narf_scheduler`, `narf_time`, `narf_arch` and
+IRQ-safe runtime table storage. Linux references: aclinuxex.h
+`acpi_os_get_thread_id`, exmutex.c `acpi_ex_acquire_mutex_object`,
+`acpi_ex_release_mutex_object` and `acpi_ex_release_all_mutexes`.
+
+## 7. Stage assignment
+
+Stage 5 firmware correctness for battery/AC/thermal/platform readers. Fixtures
+cover cross-owner recursion/refusal, zero timeout, actual event consumption,
+terminal indefinite-wait expiry and normal/error scope cleanup.
+
+## 8. Open questions
+
+Serialized method ownership and SyncLevel ordering need a separate complete
+interpreter contract. The five-second indefinite-wait cap is an explicit
+deviation from ACPICA's truly indefinite wait. A fully parked asynchronous
+interpreter would avoid responsive polling in plain executor contexts.

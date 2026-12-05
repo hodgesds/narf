@@ -36,6 +36,12 @@
 //!
 //! Encoding: ACPI 6.5 §20 (AML grammar). PkgLength: §20.2.4.
 //! NameString: §20.2.2.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/dsobject.c::acpi_ds_build_internal_buffer_obj and
+//! dspkginit.c::acpi_ds_build_internal_package_obj. Aggregate Name bodies remain
+//! deferred, with validated byte extents; NULL package slots retain their own
+//! namespace snapshot variant. This is an independent Rust implementation.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -64,6 +70,7 @@ pub mod sync;
 pub mod wmi;
 
 mod e2e_tests;
+mod load;
 mod tests;
 
 #[cfg(feature = "kernel-test")]
@@ -153,6 +160,13 @@ pub enum AmlError {
     /// existing BIOSes). The evaluation aborts; the method is
     /// unevaluated, never stalled.
     OperandValue,
+    /// Reading an uninitialized package slot, matching ACPICA's
+    /// AE_AML_UNINITIALIZED_ELEMENT; a slot can still be initialized by Store.
+    UninitializedElement,
+    /// A bounded firmware execution resource limit expired. Unlike an explicit
+    /// finite Acquire timeout, this aborts evaluation; callers must not proceed
+    /// as though an unacquired AML mutex protects subsequent hardware access.
+    ExecutionLimit,
     /// A TermArg-position opcode the evaluator does not implement
     /// (unknown bare opcode, unknown `0x5B`-extended opcode, or a
     /// malformed SuperName byte). The silent-zero sweep: an
@@ -170,7 +184,7 @@ pub enum AmlError {
     NoReturnValue,
     /// An OpRegion field read failed (`FieldAccessError`: no such
     /// field, no backing region, unsupported space, or a field
-    /// wider than 64 bits). The silent-zero sweep: the TermArg
+    /// with an invalid or unsupported access). The silent-zero sweep: the TermArg
     /// field-read arm used to fold this to `Integer(0)`, so a dead
     /// EC/field read was indistinguishable from a live zero.
     FieldAccess,
@@ -268,6 +282,9 @@ pub enum NodeKind {
 /// body is a single literal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameValue {
+    /// A declared package slot without an initializer. Distinct from Integer(0);
+    /// Index/Store can initialize it, while reading it as a value fails.
+    Uninitialized,
     /// `0` (ZeroOp), `1` (OneOp), `0xFF...` (OnesOp), or a typed
     /// integer literal.
     Integer(u64),
@@ -344,6 +361,8 @@ pub const MAX_AML_STORE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Default)]
 struct Namespace {
     nodes: Vec<AmlNode>,
+    /// Canonical runtime objects; declarations remain owned NameValue snapshots.
+    live_values: alloc::collections::BTreeMap<String, eval::Object>,
     /// Integer semantics selected by the actual DSDT revision. Unknown
     /// metadata cannot authorize strict 64-bit arithmetic.
     integer_width: Option<u8>,
@@ -355,6 +374,8 @@ struct Namespace {
     /// `PowerResource(name, SystemLevel, ResourceOrder)` declarations:
     /// `(path, system_level, resource_order)`.
     power_resources: Vec<(String, u8, u16)>,
+    load_assignments: Vec<load::Assignment>,
+    resolved_osi_names: Vec<String>,
 }
 
 impl Namespace {
@@ -378,9 +399,12 @@ impl Namespace {
 
 pub(crate) static NAMESPACE: IrqSafeSpinLock<Namespace> = IrqSafeSpinLock::new(Namespace {
     nodes: Vec::new(),
+    live_values: alloc::collections::BTreeMap::new(),
     integer_width: None,
     aml: Vec::new(),
     power_resources: Vec::new(),
+    load_assignments: Vec::new(),
+    resolved_osi_names: Vec::new(),
 });
 
 /// `PowerResource(name, SystemLevel, ResourceOrder)` of `path`: Linux
@@ -427,10 +451,21 @@ pub(crate) fn aml_remaining_len(offset: usize) -> usize {
 
 /// Snapshot of the current namespace. Returns the count.
 pub fn copy_nodes(out: &mut Vec<AmlNode>) -> usize {
-    let g = NAMESPACE.lock();
+    let snapshot: Vec<_> = {
+        let ns = NAMESPACE.lock();
+        ns.nodes
+            .iter()
+            .map(|node| (node.clone(), ns.live_values.get(&node.path).cloned()))
+            .collect()
+    };
     out.clear();
-    out.extend(g.nodes.iter().cloned());
-    g.nodes.len()
+    for (mut node, value) in snapshot {
+        if let Some(value) = value {
+            node.value = value.name_snapshot().ok();
+        }
+        out.push(node);
+    }
+    out.len()
 }
 
 /// Total number of nodes in the namespace.
@@ -795,8 +830,17 @@ pub fn boot_i2c_ctrl_children_count() -> u32 {
 /// Find the first node with the given canonical path
 /// (e.g. `"\\_SB.PCI0"`). Path comparison is exact.
 pub fn find_node(path: &str) -> Option<AmlNode> {
-    let g = NAMESPACE.lock();
-    g.nodes.iter().find(|n| n.path == path).cloned()
+    let (mut node, live) = {
+        let ns = NAMESPACE.lock();
+        (
+            ns.nodes.iter().find(|n| n.path == path).cloned()?,
+            ns.live_values.get(path).cloned(),
+        )
+    };
+    if let Some(live) = live {
+        node.value = Some(live.name_snapshot().ok()?);
+    }
+    Some(node)
 }
 
 /// Suffix-match fallback for the AML evaluator's relative-name
@@ -824,8 +868,15 @@ pub fn find_node_by_suffix(path: &str) -> Option<AmlNode> {
         s.push_str(tail);
         s
     };
-    let g = NAMESPACE.lock();
-    g.nodes.iter().find(|n| n.path.ends_with(&needle)).cloned()
+    let path = {
+        let ns = NAMESPACE.lock();
+        ns.nodes
+            .iter()
+            .find(|n| n.path.ends_with(&needle))?
+            .path
+            .clone()
+    };
+    find_node(&path)
 }
 
 /// Iterate every Device node, calling `f` with its path.
@@ -853,12 +904,10 @@ pub fn for_each_device<F: FnMut(&AmlNode)>(mut f: F) {
 /// Iterate every namespace node, calling `f`. Same lock-released
 /// callback contract as [`for_each_device`].
 pub fn for_each_node<F: FnMut(&AmlNode)>(mut f: F) {
-    let snapshot: alloc::vec::Vec<AmlNode> = {
-        let g = NAMESPACE.lock();
-        g.nodes.clone()
-    };
-    for n in &snapshot {
-        f(n);
+    let mut snapshot = Vec::new();
+    copy_nodes(&mut snapshot);
+    for node in &snapshot {
+        f(node);
     }
 }
 
@@ -867,12 +916,18 @@ pub fn for_each_node<F: FnMut(&AmlNode)>(mut f: F) {
 /// Same lock-released-during-callback contract as
 /// [`for_each_device`].
 pub fn for_each_node_of_kind<F: FnMut(&AmlNode)>(kind: NodeKind, mut f: F) {
-    let snapshot: alloc::vec::Vec<AmlNode> = {
-        let g = NAMESPACE.lock();
-        g.nodes.iter().filter(|n| n.kind == kind).cloned().collect()
+    let paths: Vec<_> = {
+        let ns = NAMESPACE.lock();
+        ns.nodes
+            .iter()
+            .filter(|node| node.kind == kind)
+            .map(|node| node.path.clone())
+            .collect()
     };
-    for n in &snapshot {
-        f(n);
+    for path in paths {
+        if let Some(node) = find_node(&path) {
+            f(&node);
+        }
     }
 }
 
@@ -901,8 +956,7 @@ pub fn device_hid(device_path: &str) -> Option<alloc::string::String> {
     use alloc::string::String;
     let mut hid_path = String::from(device_path);
     hid_path.push_str("._HID");
-    let g = NAMESPACE.lock();
-    let node = g.nodes.iter().find(|n| n.path == hid_path)?;
+    let node = find_node(&hid_path)?;
     match &node.value {
         Some(NameValue::String(s)) => Some(s.clone()),
         Some(NameValue::Integer(v)) => Some(eisa_id_from_u32(*v as u32)),
@@ -921,8 +975,7 @@ pub fn device_cids(device_path: &str) -> alloc::vec::Vec<alloc::string::String> 
     use alloc::string::String;
     let mut cid_path = String::from(device_path);
     cid_path.push_str("._CID");
-    let g = NAMESPACE.lock();
-    let node = match g.nodes.iter().find(|n| n.path == cid_path) {
+    let node = match find_node(&cid_path) {
         Some(n) => n,
         None => return alloc::vec::Vec::new(),
     };
@@ -974,23 +1027,8 @@ pub fn evaluate_s4() -> Option<(u8, u8)> {
 /// A `\_Sx` Name's first two integers, masked to SLP_TYP's three bits.
 fn evaluate_sleep_types(name: &str, alternate: &str) -> Option<(u8, u8)> {
     let node = find_node(name).or_else(|| find_node(alternate))?;
-    let (offset, length) = match node.value? {
-        NameValue::Unparsed { offset, length } if length > 0 => (offset, length),
-        _ => return None,
-    };
-    // SEC-F4 (#1291): cap the allocation to the bytes the AML store
-    // actually holds at this offset. The `n < length` check below
-    // still rejects the truncated body — it just cannot drive a
-    // firmware-sized allocation first.
-    let mut body = alloc::vec![0u8; length.min(aml_remaining_len(offset))];
-    let n = copy_aml_bytes(offset, &mut body);
-    if n < length {
+    let Value::Package(pkg) = eval::evaluate_object(&node.path, &[]).ok()? else {
         return None;
-    }
-    let value = crate::eval::decode_value(&body).ok()?;
-    let pkg = match value {
-        crate::Value::Package(p) => p,
-        _ => return None,
     };
     if pkg.len() < 2 {
         return None;
@@ -1033,20 +1071,27 @@ pub fn eisa_id_from_u32(v: u32) -> alloc::string::String {
 
 /// Find the first Device node whose `_HID` property matches `hid`.
 pub fn find_device_by_hid(hid: &str) -> Option<AmlNode> {
-    let g = NAMESPACE.lock();
-    for device in g.nodes.iter().filter(|n| n.kind == NodeKind::Device) {
-        // Look for _HID child of this device.
-        let mut hid_path = String::from(&device.path);
-        hid_path.push_str("._HID");
-        if let Some(hid_node) = g.nodes.iter().find(|n| n.path == hid_path) {
-            if let Some(NameValue::String(s)) = &hid_node.value {
-                if s == hid {
-                    return Some(device.clone());
-                }
-            }
-        }
+    list_all_device_paths()
+        .into_iter()
+        .find(|path| device_hid(path).as_deref() == Some(hid))
+        .and_then(|path| find_node(&path))
+}
+
+/// Copy the selected device's unconditional scalar/reference load-time
+/// assignments into its own declared Name objects. Never runs a table-wide
+/// initializer, a control method, a conditional assignment, or a Field write.
+pub fn prepare_device_names(path: &str) -> Result<(), AmlError> {
+    load::prepare_names(path)
+}
+/// Missing _STA defaults to present/enabled/functional; evaluation errors
+/// and non-integer returns remain errors for driver admission.
+pub fn device_status(path: &str) -> Result<u64, AmlError> {
+    match eval::evaluate_object(&alloc::format!("{path}._STA"), &[]) {
+        Ok(Value::Integer(value)) => Ok(value),
+        Ok(_) => Err(AmlError::TypeMismatch),
+        Err(AmlError::MethodNotFound) => Ok(0x0f),
+        Err(error) => Err(error),
     }
-    None
 }
 
 /// Find every device whose normalized `_HID` (string form, with
@@ -1086,12 +1131,15 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
     {
         let mut g = NAMESPACE.lock();
         g.nodes.clear();
+        g.live_values.clear();
         // Clear the AML store too: a rebuild must not double-count
         // the previous parse, or a second call could trip the
         // store cap (SEC-F2) on legitimate tables.
         g.aml.clear();
         g.integer_width = None;
         g.power_resources.clear();
+        g.load_assignments.clear();
+        g.resolved_osi_names.clear();
     }
 
     // SAFETY: caller assertion.
@@ -1188,7 +1236,7 @@ unsafe fn walk_aml_table(phys: u64, root_path: &str) -> Result<u32, AmlError> {
 
     let mut p = Parser::new(aml_slice);
     let mut count = 0u32;
-    parse_term_list(&mut p, root_path, &mut count, aml_slice.len(), base, 0)?;
+    parse_term_list(&mut p, root_path, &mut count, aml_slice.len(), base, 0, &[])?;
     Ok(count)
 }
 
@@ -1489,6 +1537,7 @@ fn parse_term_list(
     end_offset: usize,
     base: usize,
     depth: u32,
+    guards: &[load::Guard],
 ) -> Result<(), AmlError> {
     // Soft-fail wrapper: BadNameSegment / Truncated mid-parse return
     // Ok(()) instead of propagating, so the boot-time DSDT walk
@@ -1506,7 +1555,7 @@ fn parse_term_list(
     // the rest of the table still parse. Failing the whole table
     // on one pathological Scope nest would trade a bounded
     // firmware bug for a boot without ACPI at all.
-    match parse_term_list_inner(p, parent, count, end_offset, base, depth) {
+    match parse_term_list_inner(p, parent, count, end_offset, base, depth, guards) {
         Ok(()) => Ok(()),
         Err(AmlError::BadNameSegment) => Ok(()),
         Err(AmlError::Truncated) => Ok(()),
@@ -1524,6 +1573,7 @@ fn parse_term_list_inner(
     end_offset: usize,
     base: usize,
     depth: u32,
+    guards: &[load::Guard],
 ) -> Result<(), AmlError> {
     // SEC-F1 (#1289): namespace build recurses into
     // Scope/Device/If/Else bodies with no depth parameter, so a
@@ -1534,11 +1584,15 @@ fn parse_term_list_inner(
     if depth >= MAX_NAMESPACE_DEPTH {
         return Err(AmlError::RecursionDepthExceeded);
     }
+    let mut previous_if: Option<load::Guard> = None;
     while p.pos < end_offset {
         let op = match p.peek() {
             Some(b) => b,
             None => return Ok(()),
         };
+        if op != IF_OP && op != ELSE_OP {
+            previous_if = None;
+        }
         match op {
             SCOPE_OP => {
                 p.skip(1)?;
@@ -1564,7 +1618,7 @@ fn parse_term_list_inner(
                     buffer_field: None,
                 });
                 *count += 1;
-                parse_term_list(p, &path, count, pkg_end, base, depth + 1)?;
+                parse_term_list(p, &path, count, pkg_end, base, depth + 1, guards)?;
                 if p.pos != pkg_end {
                     p.pos = pkg_end;
                 }
@@ -1602,11 +1656,11 @@ fn parse_term_list_inner(
                     p.skip(1)?;
                     let pkg_payload_start = p.pos;
                     let pkg_len = read_pkg_length(p)?;
-                    let total_body = 1 + pkg_len; // op + (pkglen + payload)
+                    let total_body = 1usize.checked_add(pkg_len).ok_or(AmlError::Truncated)?;
                     let body_end = pkg_payload_start
                         .checked_add(pkg_len)
-                        .ok_or(AmlError::Truncated)?
-                        .min(p.buf.len());
+                        .filter(|end| *end >= p.pos && *end <= end_offset && *end <= p.buf.len())
+                        .ok_or(AmlError::Truncated)?;
                     p.pos = body_end;
                     Some(NameValue::Unparsed {
                         offset: base + body_start,
@@ -1695,7 +1749,7 @@ fn parse_term_list_inner(
                             buffer_field: None,
                         });
                         *count += 1;
-                        parse_term_list(p, &path, count, pkg_end, base, depth + 1)?;
+                        parse_term_list(p, &path, count, pkg_end, base, depth + 1, guards)?;
                         if p.pos != pkg_end {
                             p.pos = pkg_end;
                         }
@@ -1722,7 +1776,7 @@ fn parse_term_list_inner(
                             buffer_field: None,
                         });
                         *count += 1;
-                        parse_term_list(p, &path, count, pkg_end, base, depth + 1)?;
+                        parse_term_list(p, &path, count, pkg_end, base, depth + 1, guards)?;
                         if p.pos != pkg_end {
                             p.pos = pkg_end;
                         }
@@ -1752,7 +1806,7 @@ fn parse_term_list_inner(
                             buffer_field: None,
                         });
                         *count += 1;
-                        parse_term_list(p, &path, count, pkg_end, base, depth + 1)?;
+                        parse_term_list(p, &path, count, pkg_end, base, depth + 1, guards)?;
                         if p.pos != pkg_end {
                             p.pos = pkg_end;
                         }
@@ -1773,7 +1827,7 @@ fn parse_term_list_inner(
                             buffer_field: None,
                         });
                         *count += 1;
-                        parse_term_list(p, &path, count, pkg_end, base, depth + 1)?;
+                        parse_term_list(p, &path, count, pkg_end, base, depth + 1, guards)?;
                         if p.pos != pkg_end {
                             p.pos = pkg_end;
                         }
@@ -1828,10 +1882,7 @@ fn parse_term_list_inner(
                         // continue). Returns false for complex TermArgs — bail
                         // so the outer pkg_end clamp re-anchors (same as the
                         // original behaviour for non-literal regions).
-                        match oregion::parse_op_region_after_name(p, path) {
-                            Ok(true) => {} // parsed cleanly; continue loop
-                            Ok(false) | Err(_) => return Ok(()),
-                        }
+                        oregion::parse_op_region_after_name(p, path, parent, end_offset, base)?;
                     }
                     EXT_FIELD_OP => {
                         let pkg_start = p.pos;
@@ -1926,48 +1977,71 @@ fn parse_term_list_inner(
                 return Ok(());
             }
             IF_OP | ELSE_OP => {
-                // Conditional block. Spec (ACPI 6.5 §20.2.5.3):
-                //   IfOp PkgLength Predicate TermList
-                //   ElseOp PkgLength TermList
-                //
-                // Recurse into the body's TermList so any
-                // Device / Method / Name etc. declared inside
-                // a top-level conditional registers in the
-                // namespace. Both branches of an If/Else
-                // declare the same names statically (the body
-                // is part of the namespace regardless of
-                // run-time predicate value), so walking
-                // unconditionally is correct for namespace
-                // building.
                 let is_if = op == IF_OP;
                 p.skip(1)?;
-                let pkg_start = p.pos;
-                let pkg_len = read_pkg_length(p)?;
-                let pkg_end = pkg_start.saturating_add(pkg_len).min(p.buf.len());
-
-                if is_if {
-                    // Skip the predicate TermArg. If the
-                    // skipper can't decode it, fall back to
-                    // jumping past the whole package — same
-                    // behaviour as before this change, just
-                    // localised.
-                    if skip_predicate_term_arg(p.buf, &mut p.pos, pkg_end, 0).is_err() {
-                        p.pos = pkg_end;
+                let start = p.pos;
+                let length = read_pkg_length(p)?;
+                let stop = start
+                    .checked_add(length)
+                    .filter(|end| *end >= p.pos && *end <= end_offset)
+                    .ok_or(AmlError::OutOfPkg)?;
+                let guard = if is_if {
+                    let predicate = p.pos;
+                    if load::skip_arg(p, stop, parent, 0).is_err() {
+                        p.pos = stop;
                         continue;
                     }
+                    let guard = load::Guard {
+                        bytes: base + predicate..base + p.pos,
+                        inverted: false,
+                    };
+                    previous_if = Some(guard.clone());
+                    guard
+                } else {
+                    let mut guard = previous_if.take().ok_or(AmlError::UnsupportedOpcode)?;
+                    guard.inverted = true;
+                    guard
+                };
+                let mut nested = guards.to_vec();
+                nested.push(guard);
+                parse_term_list(p, parent, count, stop, base, depth + 1, &nested)?;
+                p.pos = stop;
+            }
+            0xa3 => {
+                p.skip(1)?;
+            } // Noop does not terminate a namespace scope.
+            0x15 => {
+                // External is metadata, not a defined runtime object.
+                p.skip(1)?;
+                let _ = read_name_string(p, parent)?;
+                p.skip(2)?;
+                if p.pos > end_offset {
+                    return Err(AmlError::OutOfPkg);
                 }
-
-                // Recurse into the body. Use the soft-fail
-                // wrapper so a malformed inner body doesn't
-                // abort the outer walk.
-                if p.pos < pkg_end {
-                    parse_term_list(p, parent, count, pkg_end, base, depth + 1)?;
+            }
+            0x70 => {
+                p.skip(1)?;
+                let source = p.pos;
+                load::skip_arg(p, end_offset, parent, 0)?;
+                let source_end = p.pos;
+                let name_target = p.peek().is_some_and(is_parse_name_lead);
+                let target = if name_target {
+                    Some(read_name_string(p, parent)?)
+                } else {
+                    load::skip_arg(p, end_offset, parent, 0)?;
+                    None
+                };
+                if p.pos > end_offset {
+                    return Err(AmlError::OutOfPkg);
                 }
-                // Re-anchor at pkg_end regardless of how far
-                // the inner walk progressed — guards against
-                // partial sub-walks leaving the cursor inside
-                // an undecoded tail.
-                p.pos = pkg_end;
+                if let Some(target) = target {
+                    NAMESPACE.lock().load_assignments.push(load::Assignment {
+                        scope: parent.into(),
+                        source: base + source..base + source_end,
+                        target,
+                        guards: guards.to_vec(),
+                    });
+                }
             }
             // CreateBitField / CreateByteField / CreateWordField /
             // CreateDWordField / CreateQWordField at namespace-build
@@ -2090,6 +2164,7 @@ fn read_simple_uint(p: &mut Parser<'_>) -> Result<u64, AmlError> {
 /// `MAX_EVAL_NESTING`, the same budget as the evaluator's own
 /// TermArg nesting — a predicate deeper than any expression the
 /// evaluator would accept is not one the builder needs to follow.
+#[cfg(feature = "kernel-test")]
 pub(crate) fn skip_predicate_term_arg(
     buf: &[u8],
     cur: &mut usize,
@@ -2222,6 +2297,7 @@ pub(crate) fn skip_predicate_term_arg(
 /// existing `read_pkg_length(p: &mut Parser)` works against the
 /// crate's Parser type; this is the same algorithm against a
 /// raw slice).
+#[cfg(feature = "kernel-test")]
 fn read_pkg_length_at(buf: &[u8], cur: &mut usize) -> Result<usize, AmlError> {
     if *cur >= buf.len() {
         return Err(AmlError::Truncated);
@@ -2250,6 +2326,7 @@ fn read_pkg_length_at(buf: &[u8], cur: &mut usize) -> Result<usize, AmlError> {
 /// (or concatenated for DualName / MultiName). RootChar prefix
 /// (`\`) and ParentPrefix (`^`) are stripped; predicates use
 /// short relative names overwhelmingly.
+#[cfg(feature = "kernel-test")]
 fn read_name_string_inline(buf: &[u8], cur: &mut usize, end: usize) -> Result<String, AmlError> {
     let mut name = String::new();
     if *cur >= end {
@@ -2298,6 +2375,7 @@ fn read_name_string_inline(buf: &[u8], cur: &mut usize, end: usize) -> Result<St
 /// than method invocations in predicates.
 ///
 /// Reference: ACPI 6.5 §5.7 "Predefined Objects".
+#[cfg(feature = "kernel-test")]
 fn predefined_method_argcount(name: &str) -> usize {
     // Trim trailing underscores (NameSeg padding) before matching.
     let trimmed = name.trim_end_matches('_');
@@ -2313,6 +2391,7 @@ fn predefined_method_argcount(name: &str) -> usize {
 
 fn push_node(n: AmlNode) {
     let mut g = NAMESPACE.lock();
+    g.live_values.remove(&n.path);
     g.nodes.push(n);
 }
 
@@ -2339,7 +2418,31 @@ pub(crate) fn update_name_value(path: &str, value: NameValue) {
     let mut g = NAMESPACE.lock();
     if let Some(node) = g.nodes.iter_mut().find(|n| n.path == path) {
         node.value = Some(value);
+        g.live_values.remove(path);
     }
+}
+
+/// Define a method-local Name, reusing its own slot on repeated evaluations.
+pub(crate) fn define_name(path: &str, value: NameValue) -> Result<(), AmlError> {
+    let mut ns = NAMESPACE.lock();
+    ns.live_values.remove(path);
+    if let Some(node) = ns.nodes.iter_mut().find(|n| n.path == path) {
+        if node.kind != NodeKind::Name {
+            return Err(AmlError::TypeMismatch);
+        }
+        node.value = Some(value);
+        return Ok(());
+    }
+    ns.nodes.push(AmlNode {
+        path: path.into(),
+        kind: NodeKind::Name,
+        processor_id: None,
+        value: Some(value),
+        method_body: (0, 0),
+        method_flags: 0,
+        buffer_field: None,
+    });
+    Ok(())
 }
 
 /// Register a `BufferField` node (CreateXxxField). Audit #9: real
@@ -2347,7 +2450,7 @@ pub(crate) fn update_name_value(path: &str, value: NameValue) {
 /// into named bit/byte/word/dword/qword slots. Reads return the
 /// bit-slice as Integer; writes splice into the source buffer.
 pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit_length: u64) {
-    push_node(AmlNode {
+    let node = AmlNode {
         path: alloc::string::String::from(path),
         kind: NodeKind::BufferField,
         processor_id: None,
@@ -2359,7 +2462,17 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
             bit_offset,
             bit_length,
         }),
-    });
+    };
+    let mut ns = NAMESPACE.lock();
+    if let Some(existing) = ns
+        .nodes
+        .iter_mut()
+        .find(|n| n.path == path && n.kind == NodeKind::BufferField)
+    {
+        *existing = node;
+    } else {
+        ns.nodes.push(node);
+    }
 }
 
 /// Read the current Buffer bytes of a Name node. Materialises
@@ -2368,42 +2481,7 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
 /// and in-place writes (audit #9 — splice instead of append-and-
 /// repoint, so live updates don't bloat the AML store).
 pub fn read_name_as_buffer(path: &str) -> Option<alloc::vec::Vec<u8>> {
-    {
-        let g = NAMESPACE.lock();
-        if let Some(node) = g.nodes.iter().find(|n| n.path == path) {
-            if let Some(NameValue::Buffer(ref b)) = node.value {
-                return Some(b.clone());
-            }
-        }
-    }
-    // Not yet materialised — decode from the AML store.
-    let node = find_node(path)?;
-    let buf = match node.value? {
-        NameValue::Buffer(b) => b,
-        NameValue::Unparsed { offset, length } if length > 0 => {
-            // SEC-F4 (#1291): cap the allocation to the bytes the
-            // AML store actually holds at this offset; the `n <
-            // length` check below still rejects the truncated body.
-            let mut body = alloc::vec![0u8; length.min(aml_remaining_len(offset))];
-            let n = copy_aml_bytes(offset, &mut body);
-            if n < length {
-                return None;
-            }
-            let v = crate::eval::decode_value(&body).ok()?;
-            match v {
-                crate::Value::Buffer(b) => b,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    // Cache the decoded form on the node so future reads/writes
-    // skip the AML decode + work in place.
-    let mut g = NAMESPACE.lock();
-    if let Some(node) = g.nodes.iter_mut().find(|n| n.path == path) {
-        node.value = Some(NameValue::Buffer(buf.clone()));
-    }
-    Some(buf)
+    eval::named_buffer(path).ok()
 }
 
 /// Splice `value` into the Name node's underlying Buffer at the
@@ -2411,35 +2489,7 @@ pub fn read_name_as_buffer(path: &str) -> Option<alloc::vec::Vec<u8>> {
 /// `NameValue::Buffer` so the AML store doesn't grow on every
 /// CreateXxxField write.
 pub fn write_buffer_field(source_path: &str, bit_offset: u64, bit_length: u64, value: u64) {
-    // Make sure the source is materialised as NameValue::Buffer.
-    let _ = read_name_as_buffer(source_path);
-    let mut g = NAMESPACE.lock();
-    let node = match g.nodes.iter_mut().find(|n| n.path == source_path) {
-        Some(n) => n,
-        None => return,
-    };
-    let buf = match node.value {
-        Some(NameValue::Buffer(ref mut b)) => b,
-        _ => return,
-    };
-    let total_bits = (bit_offset + bit_length) as usize;
-    let need_bytes = total_bits.div_ceil(8);
-    if buf.len() < need_bytes {
-        buf.resize(need_bytes, 0);
-    }
-    let mut bit = bit_offset as usize;
-    let end = (bit_offset + bit_length) as usize;
-    let mut v = value;
-    while bit < end {
-        let byte_idx = bit / 8;
-        let in_byte = bit % 8;
-        let take = (8 - in_byte).min(end - bit);
-        let mask = ((1u64 << take) - 1) as u8;
-        let val_bits = (v & mask as u64) as u8;
-        buf[byte_idx] = (buf[byte_idx] & !(mask << in_byte)) | (val_bits << in_byte);
-        v >>= take;
-        bit += take;
-    }
+    let _ = eval::store_named_buffer_field(source_path, bit_offset, bit_length, value);
 }
 
 /// Read a BufferField bit-slice as a u64. Returns 0 on missing
@@ -2482,9 +2532,12 @@ pub fn read_buffer_field(field_path: &str) -> u64 {
 pub fn __reset_for_test() {
     let mut g = NAMESPACE.lock();
     g.nodes.clear();
+    g.live_values.clear();
     g.aml.clear();
     g.integer_width = None;
     g.power_resources.clear();
+    g.load_assignments.clear();
+    g.resolved_osi_names.clear();
 }
 
 /// Test entry: parse a synthetic AML body (no SDT header) under the
@@ -2501,6 +2554,6 @@ pub fn __parse_body_for_test(body: &[u8], root: &str) -> Result<u32, AmlError> {
     };
     let mut p = Parser::new(body);
     let mut count = 0u32;
-    parse_term_list(&mut p, root, &mut count, body.len(), base, 0)?;
+    parse_term_list(&mut p, root, &mut count, body.len(), base, 0, &[])?;
     Ok(count)
 }

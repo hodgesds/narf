@@ -9,15 +9,21 @@
 //! `IrqSafeSpinLock<Vec<...>>` statics; entries are lazily created on
 //! first use by looking up the corresponding namespace node.
 //!
-//! Timing: uses `narf_time::now_cycles()`.  At Stage 1 there is no
-//! calibrated clock, so we treat 1 cycle ≈ 1 ns and multiply
-//! `timeout_ms * 1_000_000` to obtain a cycle deadline.  The
-//! 0xFFFF "wait forever" sentinel is capped at 5 000 000 spin
-//! iterations rather than a real deadline so we cannot wedge forever
-//! in a single-CPU boot context.  `Sleep`/`Stall` are bounded the
-//! same way (SEC-F6, #1301): `Sleep` clamps to `MAX_SLEEP_MS`,
-//! `Stall` rejects operands over `MAX_STALL_US` — both mirror
-//! ACPICA's `acpi_ex_system_do_sleep` / `acpi_ex_system_do_stall`.
+//! Mutex recursion belongs to one scheduler task (or one tagged boot CPU),
+//! not to every firmware caller. Owner and depth change together under the
+//! runtime table lock. Outer evaluation scopes release abandoned acquisitions
+//! on normal/error return, as ACPICA's acquired-mutex list does.
+//!
+//! Waits use calibrated monotonic deadlines and existing scheduler-responsive
+//! primitives. The AML 0xffff indefinite wait has a five-second resource bound;
+//! reaching that bound aborts evaluation, never fabricates acquisition/signal.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/acpica/exmutex.c::{acpi_ex_acquire_mutex_object,
+//! acpi_ex_release_all_mutexes} and exsystem.c::{acpi_ex_system_wait_mutex,
+//! acpi_ex_system_wait_event} for owner recursion, unwind and finite timeouts.
+//! Independently implemented Rust; the five-second indefinite-wait bound is
+//! NARF resource policy, not an ACPICA timeout.
 
 extern crate alloc;
 
@@ -29,10 +35,26 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{AmlError, NodeKind};
 
-// ── KERNEL_OWNER sentinel ─────────────────────────────────────────────────────
+/// ACPICA's OS-thread identity. Boot evaluation has no scheduler TaskId, so
+/// its CPU identity uses a disjoint enum tag rather than a colliding sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionOwner {
+    Task(u64),
+    BootCpu(usize),
+}
 
-/// Fake "CPU owner" ID used by Acquire/Release.  0 means free.
-const KERNEL_OWNER: u32 = 1;
+fn execution_owner() -> ExecutionOwner {
+    let task = narf_scheduler::current_task_id().raw();
+    if task == 0 {
+        ExecutionOwner::BootCpu(narf_lib::percpu::current_cpu())
+    } else {
+        ExecutionOwner::Task(task)
+    }
+}
+
+/// Resource bound for AML 0xffff indefinite Mutex/Event waits. Expiry is an
+/// evaluation error, distinct from an explicitly requested finite timeout.
+pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 
 // ── MutexState ────────────────────────────────────────────────────────────────
 
@@ -40,10 +62,9 @@ const KERNEL_OWNER: u32 = 1;
 pub struct MutexState {
     pub path: String,
     pub sync_level: u8,
-    /// 0 = free, KERNEL_OWNER = held.
-    pub locked: AtomicU32,
-    /// Recursive lock count (same owner can re-enter).
-    pub owner: AtomicU32,
+    /// These two fields are published/released together under MUTEXES.
+    owner: Option<ExecutionOwner>,
+    depth: u32,
 }
 
 impl core::fmt::Debug for MutexState {
@@ -94,7 +115,66 @@ impl core::fmt::Debug for NotifyEntry {
 
 static MUTEXES: IrqSafeSpinLock<Vec<MutexState>> = IrqSafeSpinLock::new(Vec::new());
 static EVENTS: IrqSafeSpinLock<Vec<EventState>> = IrqSafeSpinLock::new(Vec::new());
+static EVALUATIONS: IrqSafeSpinLock<Vec<(ExecutionOwner, u32)>> = IrqSafeSpinLock::new(Vec::new());
 static HANDLERS: IrqSafeSpinLock<Vec<NotifyEntry>> = IrqSafeSpinLock::new(Vec::new());
+
+/// An interpreter thread's acquired-mutex lifetime. Nested public evaluation
+/// reentry shares the owner's depth and cannot release an outer method's locks.
+/// The guard is not Send: its synchronous evaluation stays on this task.
+pub(crate) struct EvaluationScope {
+    owner: ExecutionOwner,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+pub(crate) fn evaluation_scope() -> EvaluationScope {
+    evaluation_scope_for_owner(execution_owner())
+}
+
+fn evaluation_scope_for_owner(owner: ExecutionOwner) -> EvaluationScope {
+    let mut evaluations = EVALUATIONS.lock();
+    if let Some((_, depth)) = evaluations.iter_mut().find(|(id, _)| *id == owner) {
+        // Firmware's method/nesting bounds are many orders below this limit.
+        *depth = depth
+            .checked_add(1)
+            .expect("AML evaluation scope depth overflow");
+    } else {
+        evaluations.push((owner, 1));
+    }
+    EvaluationScope {
+        owner,
+        _not_send: core::marker::PhantomData,
+    }
+}
+
+impl Drop for EvaluationScope {
+    fn drop(&mut self) {
+        let outermost = {
+            let mut evaluations = EVALUATIONS.lock();
+            let Some(index) = evaluations.iter().position(|(id, _)| *id == self.owner) else {
+                return;
+            };
+            let depth = &mut evaluations[index].1;
+            *depth -= 1;
+            if *depth != 0 {
+                false
+            } else {
+                evaluations.swap_remove(index);
+                true
+            }
+        };
+        if outermost {
+            // No evaluation-list lock is held while taking the mutex table.
+            // ACPICA acpi_ex_release_all_mutexes: terminal error paths may
+            // bypass AML Release, so clear every depth of this owner only.
+            for mutex in MUTEXES.lock().iter_mut() {
+                if mutex.owner == Some(self.owner) {
+                    mutex.depth = 0;
+                    mutex.owner = None;
+                }
+            }
+        }
+    }
+}
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
@@ -119,8 +199,8 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
         g.push(MutexState {
             path: String::from(path),
             sync_level: 0,
-            locked: AtomicU32::new(0),
-            owner: AtomicU32::new(0),
+            owner: None,
+            depth: 0,
         });
     }
     Ok(())
@@ -148,145 +228,127 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
     Ok(())
 }
 
-/// Compute a cycle deadline from `timeout_ms`. Returns `None` for the
-/// 0xFFFF "wait forever" sentinel (caller uses iteration cap instead).
-fn deadline_cycles(timeout_ms: u16) -> Option<u64> {
-    if timeout_ms == 0xFFFF {
-        None
-    } else {
-        let cycles = (timeout_ms as u64).saturating_mul(1_000_000);
-        Some(narf_time::now_cycles().saturating_add(cycles))
+/// Use scheduler primitives rather than a private spin loop. A stackful
+/// interpreter can yield to a same-CPU holder only with IRQs enabled (no
+/// IrqSafeSpinLock guard may cross that yield). Plain executor polls/early
+/// boot keep the existing responsive pump path and a truthful deadline.
+fn contention_yield() {
+    if narf_arch::interrupts_enabled() && !narf_lib::context::in_irq() {
+        let _ = narf_scheduler::cooperative_yield();
     }
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
+fn wait_until(
+    timeout_ms: u16,
+    deadline: narf_time::Deadline,
+    mut attempt: impl FnMut() -> Result<bool, AmlError>,
+) -> Result<bool, AmlError> {
+    let ready = attempt()?;
+    if ready || timeout_ms == 0 {
+        return Ok(ready);
+    }
+    let mut outcome = None;
+    narf_scheduler::responsive_spin_until(
+        || match attempt() {
+            Ok(false) => {
+                if !deadline.expired() {
+                    contention_yield();
+                }
+                false
+            }
+            result => {
+                outcome = Some(result);
+                true
+            }
+        },
+        deadline,
+    );
+    outcome.unwrap_or(if timeout_ms == u16::MAX {
+        Err(AmlError::ExecutionLimit)
+    } else {
+        Ok(false)
+    })
+}
 
-/// Acquire the named Mutex with a timeout in milliseconds.
-///
-/// Returns `Ok(true)` when acquired, `Ok(false)` on timeout.
-/// 0xFFFF = wait forever (capped at 5 000 000 iterations).
+fn wait_deadline(timeout_ms: u16) -> narf_time::Deadline {
+    let ms = if timeout_ms == u16::MAX {
+        MAX_INDEFINITE_WAIT_MS
+    } else {
+        u64::from(timeout_ms)
+    };
+    narf_time::Deadline::after_ms(ms)
+}
+
+fn try_acquire_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError> {
+    let mut mutexes = MUTEXES.lock();
+    let mutex = mutexes
+        .iter_mut()
+        .find(|m| m.path == path)
+        .ok_or(AmlError::Truncated)?;
+    match mutex.owner {
+        None => {
+            mutex.owner = Some(owner);
+            mutex.depth = 1;
+            Ok(true)
+        }
+        Some(held) if held == owner => {
+            mutex.depth = mutex.depth.checked_add(1).ok_or(AmlError::ExecutionLimit)?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
+/// Acquire the named Mutex. Finite timeout returns Ok(false); an exhausted
+/// indefinite-wait resource bound aborts evaluation with ExecutionLimit.
 pub fn acquire(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
     ensure_mutex(path)?;
-
-    let deadline = deadline_cycles(timeout_ms);
-    let mut iters: u32 = 0;
-    const MAX_ITERS: u32 = 5_000_000;
-
-    loop {
-        // Audit #10: recursive ownership. Every AML evaluation
-        // uses the same KERNEL_OWNER, so a method that calls
-        // another method which both Acquire the same Mutex
-        // shouldn't deadlock — increment owner count instead.
-        // Decrement on Release; only flip locked back to 0 when
-        // the count drops to zero.
-        let recursive = {
-            let g = MUTEXES.lock();
-            if let Some(m) = g.iter().find(|m| m.path == path) {
-                if m.locked.load(Ordering::Acquire) == KERNEL_OWNER {
-                    m.owner.fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                return Err(AmlError::Truncated);
-            }
-        };
-        if recursive {
-            return Ok(true);
-        }
-
-        // Try to CAS 0 → KERNEL_OWNER.
-        let result = {
-            let g = MUTEXES.lock();
-            if let Some(m) = g.iter().find(|m| m.path == path) {
-                m.locked
-                    .compare_exchange(0, KERNEL_OWNER, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            } else {
-                return Err(AmlError::Truncated);
-            }
-        };
-
-        if result {
-            // Set owner count to 1 (first-time acquire).
-            let g = MUTEXES.lock();
-            if let Some(m) = g.iter().find(|m| m.path == path) {
-                m.owner.store(1, Ordering::Relaxed);
-            }
-            return Ok(true);
-        }
-
-        // Timeout check.
-        iters = iters.wrapping_add(1);
-        match deadline {
-            None if iters >= MAX_ITERS => return Ok(true), // "forever" — just succeed
-            Some(dl) if narf_time::now_cycles() >= dl => return Ok(false),
-            _ => {}
-        }
-        core::hint::spin_loop();
-    }
+    let owner = execution_owner();
+    wait_until(timeout_ms, wait_deadline(timeout_ms), || {
+        try_acquire_owned(path, owner)
+    })
 }
 
-/// Release the named Mutex. Decrements the recursive owner
-/// count; only releases the lock when it reaches 0 (audit #10).
+fn release_owned(path: &str, owner: ExecutionOwner) -> Result<(), AmlError> {
+    let mut mutexes = MUTEXES.lock();
+    let mutex = mutexes
+        .iter_mut()
+        .find(|m| m.path == path)
+        .ok_or(AmlError::Truncated)?;
+    if mutex.owner != Some(owner) || mutex.depth == 0 {
+        return Err(AmlError::OperandValue);
+    }
+    mutex.depth -= 1;
+    if mutex.depth == 0 {
+        mutex.owner = None;
+    }
+    Ok(())
+}
+
+/// Only the real owner can decrement recursion or release this Mutex.
 pub fn release(path: &str) -> Result<(), AmlError> {
     ensure_mutex(path)?;
-    let g = MUTEXES.lock();
-    if let Some(m) = g.iter().find(|m| m.path == path) {
-        // Decrement; release lock only when count hits 0.
-        let prev = m.owner.fetch_sub(1, Ordering::Relaxed);
-        if prev <= 1 {
-            m.owner.store(0, Ordering::Relaxed);
-            m.locked.store(0, Ordering::Release);
-        }
-        Ok(())
-    } else {
-        Err(AmlError::Truncated)
-    }
+    release_owned(path, execution_owner())
 }
 
-/// Wait for the named Event to be signaled.
-///
-/// Returns `Ok(true)` when the event was consumed, `Ok(false)` on timeout.
-/// 0xFFFF = wait forever (capped at 5 000 000 iterations).
+/// Wait for and consume one actual Event signal. The same calibrated finite
+/// timeout / terminal indefinite-wait resource bound applies as to Acquire.
 pub fn wait(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
     ensure_event(path)?;
-
-    let deadline = deadline_cycles(timeout_ms);
-    let mut iters: u32 = 0;
-    const MAX_ITERS: u32 = 5_000_000;
-
-    loop {
-        // Try to consume one signal count.
-        let consumed = {
-            let g = EVENTS.lock();
-            if let Some(e) = g.iter().find(|e| e.path == path) {
-                let cur = e.signaled.load(Ordering::Acquire);
-                if cur > 0 {
-                    e.signaled
-                        .compare_exchange(cur, cur - 1, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                } else {
-                    false
-                }
-            } else {
-                return Err(AmlError::Truncated);
-            }
-        };
-
-        if consumed {
-            return Ok(true);
+    wait_until(timeout_ms, wait_deadline(timeout_ms), || {
+        let events = EVENTS.lock();
+        let event = events
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or(AmlError::Truncated)?;
+        let signals = event.signaled.load(Ordering::Acquire);
+        if signals == 0 {
+            Ok(false)
+        } else {
+            event.signaled.store(signals - 1, Ordering::Release);
+            Ok(true)
         }
-
-        iters = iters.wrapping_add(1);
-        match deadline {
-            None if iters >= MAX_ITERS => return Ok(true), // "forever" — succeed
-            Some(dl) if narf_time::now_cycles() >= dl => return Ok(false),
-            _ => {}
-        }
-        core::hint::spin_loop();
-    }
+    })
 }
 
 /// Signal the named Event (increment its count by one).
@@ -294,7 +356,9 @@ pub fn signal(path: &str) -> Result<(), AmlError> {
     ensure_event(path)?;
     let g = EVENTS.lock();
     if let Some(e) = g.iter().find(|e| e.path == path) {
-        e.signaled.fetch_add(1, Ordering::Release);
+        let signals = e.signaled.load(Ordering::Relaxed);
+        e.signaled
+            .store(signals.saturating_add(1), Ordering::Release);
         Ok(())
     } else {
         Err(AmlError::Truncated)
@@ -383,49 +447,33 @@ pub(crate) fn clamped_sleep_ms(milliseconds: u64) -> u64 {
     milliseconds.min(MAX_SLEEP_MS)
 }
 
-/// Busy-wait for at least `microseconds` microseconds.
-/// Treats 1 cycle ≈ 1 ns, so 1 µs ≈ 1 000 cycles.
-///
-/// Rejects operands over [`MAX_STALL_US`] with
-/// [`AmlError::OperandValue`] instead of spinning (SEC-F6, #1301):
-/// a `Stall(0xFFFFFFFF)` used to busy-wait ~71 minutes. Mirrors
-/// ACPICA `acpi_ex_system_do_stall`, which errors with
-/// `AE_AML_OPERAND_VALUE` above 255 µs. The operand is `u64` (the
-/// full TermArg) so values over `u32::MAX` are rejected, not
-/// truncated to a small stall.
+/// The ACPI Stall operator: a calibrated busy delay for at most 255us.
+/// Longer operands fail with ACPICA's OperandValue-shaped error.
 pub fn stall(microseconds: u64) -> Result<(), AmlError> {
     if microseconds > MAX_STALL_US {
         return Err(AmlError::OperandValue);
     }
-    let cycles = microseconds.saturating_mul(1_000);
-    let deadline = narf_time::now_cycles().saturating_add(cycles);
-    while narf_time::now_cycles() < deadline {
-        core::hint::spin_loop();
-    }
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(microseconds.saturating_mul(1_000)));
     Ok(())
 }
 
-/// Busy-wait for at least `milliseconds` milliseconds.
-/// Treats 1 cycle ≈ 1 ns, so 1 ms ≈ 1 000 000 cycles.
-///
-/// Clamps the operand to [`MAX_SLEEP_MS`] (SEC-F6, #1301): a
-/// `Sleep(0xFFFFFFFF)` used to busy-wait ~49.7 days. Mirrors ACPICA
-/// `acpi_ex_system_do_sleep`, which clamps to `ACPI_MAX_SLEEP`.
-///
-/// NOTE: this is still a busy-wait, not a scheduler sleep — Linux
-/// implements `Sleep` via `msleep`, and ACPICA releases the
-/// interpreter around `acpi_os_sleep`. Converting NARF's `Sleep` to
-/// a timer sleep needs an async evaluator (or a `block_on` audit of
-/// every evaluation call site, which today includes sync driver
-/// paths that cannot block on the executor); that is follow-up work,
-/// not part of this cap.
+/// Sleep remains a synchronous interpreter operation, clamped to ACPICA's
+/// two-second resource bound. Use a calibrated responsive deadline and yield
+/// an own-stack caller when safe; never re-enter block_on from an executor
+/// poll. A fully parked async interpreter remains future work.
 pub fn sleep(milliseconds: u64) {
-    let ms = clamped_sleep_ms(milliseconds);
-    let cycles = ms.saturating_mul(1_000_000);
-    let deadline = narf_time::now_cycles().saturating_add(cycles);
-    while narf_time::now_cycles() < deadline {
-        core::hint::spin_loop();
-    }
+    let deadline = narf_time::Deadline::after_ms(clamped_sleep_ms(milliseconds));
+    narf_scheduler::responsive_spin_until(
+        || {
+            if deadline.expired() {
+                true
+            } else {
+                contention_yield();
+                false
+            }
+        },
+        deadline,
+    );
 }
 
 // ── Test helper ───────────────────────────────────────────────────────────────
@@ -436,6 +484,7 @@ pub fn __reset_for_test() {
     MUTEXES.lock().clear();
     EVENTS.lock().clear();
     HANDLERS.lock().clear();
+    EVALUATIONS.lock().clear();
 }
 
 // ── Tests (SEC-F6, #1301) ───────────────────────────────────────────────────
@@ -551,3 +600,132 @@ kernel_test_in!(
     "aml/sync",
     sync_notify_unregister_removes_only_matching_handler
 );
+
+/// Each fixture owns only its named runtime entries, preserving unrelated AML
+/// namespace/notify state. Production ensure_* accepts an existing entry.
+struct SyncFixture {
+    path: &'static str,
+}
+
+impl SyncFixture {
+    fn mutex(path: &'static str) -> Self {
+        MUTEXES.lock().push(MutexState {
+            path: String::from(path),
+            sync_level: 0,
+            owner: None,
+            depth: 0,
+        });
+        Self { path }
+    }
+    fn event(path: &'static str) -> Self {
+        EVENTS.lock().push(EventState {
+            path: String::from(path),
+            signaled: AtomicU32::new(0),
+        });
+        Self { path }
+    }
+}
+
+impl Drop for SyncFixture {
+    fn drop(&mut self) {
+        MUTEXES.lock().retain(|mutex| mutex.path != self.path);
+        EVENTS.lock().retain(|event| event.path != self.path);
+    }
+}
+
+fn sync_real_owner_recursion_and_foreign_release() -> TestResult {
+    let fixture = SyncFixture::mutex("\\_NARF_SYNC_OWNER");
+    let a = ExecutionOwner::Task(u64::MAX - 1);
+    let b = ExecutionOwner::Task(u64::MAX - 2);
+    if ExecutionOwner::Task(1) == ExecutionOwner::BootCpu(1) {
+        return TestResult::Fail("boot owner must be tagged apart from task ids");
+    }
+    if try_acquire_owned(fixture.path, a) != Ok(true)
+        || try_acquire_owned(fixture.path, a) != Ok(true)
+        || try_acquire_owned(fixture.path, b) != Ok(false)
+        || release_owned(fixture.path, b) != Err(AmlError::OperandValue)
+        || release_owned(fixture.path, a).is_err()
+        || try_acquire_owned(fixture.path, b) != Ok(false)
+        || release_owned(fixture.path, a).is_err()
+        || try_acquire_owned(fixture.path, b) != Ok(true)
+        || release_owned(fixture.path, b).is_err()
+        || release_owned(fixture.path, b) != Err(AmlError::OperandValue)
+    {
+        return TestResult::Fail(
+            "only the real owner can recurse/release; depth must not underflow",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/sync", sync_real_owner_recursion_and_foreign_release);
+
+fn sync_zero_timeout_and_actual_event_consumption() -> TestResult {
+    let mutex = SyncFixture::mutex("\\_NARF_SYNC_ZERO_MUTEX");
+    let event = SyncFixture::event("\\_NARF_SYNC_ZERO_EVENT");
+    let foreign = ExecutionOwner::Task(u64::MAX - 3);
+    if try_acquire_owned(mutex.path, foreign) != Ok(true)
+        || acquire(mutex.path, 0) != Ok(false)
+        || wait(event.path, 0) != Ok(false)
+        || signal(event.path).is_err()
+        || wait(event.path, 0) != Ok(true)
+        || wait(event.path, 0) != Ok(false)
+    {
+        return TestResult::Fail(
+            "zero timeout must neither fake ownership nor consume an absent signal",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/sync", sync_zero_timeout_and_actual_event_consumption);
+
+fn sync_indefinite_resource_limit_is_terminal() -> TestResult {
+    let expired = || narf_time::Deadline::after_ms(0);
+    if wait_until(0, expired(), || Ok(false)) != Ok(false)
+        || wait_until(1, expired(), || Ok(false)) != Ok(false)
+        || wait_until(u16::MAX, expired(), || Ok(false)) != Err(AmlError::ExecutionLimit)
+        || wait_until(u16::MAX, expired(), || Err(AmlError::TypeMismatch))
+            != Err(AmlError::TypeMismatch)
+    {
+        return TestResult::Fail(
+            "resource-bound expiry must abort, finite timeout must remain false",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/sync", sync_indefinite_resource_limit_is_terminal);
+
+fn sync_outer_error_releases_all_owned_depths() -> TestResult {
+    let fixture = SyncFixture::mutex("\\_NARF_SYNC_UNWIND");
+    let a = ExecutionOwner::Task(u64::MAX - 4);
+    let b = ExecutionOwner::Task(u64::MAX - 5);
+    {
+        let _outer = evaluation_scope_for_owner(a);
+        if try_acquire_owned(fixture.path, a) != Ok(true) {
+            return TestResult::Fail("outer scope did not acquire");
+        }
+        {
+            let _nested = evaluation_scope_for_owner(a);
+            if try_acquire_owned(fixture.path, a) != Ok(true) {
+                return TestResult::Fail("nested same-thread scope did not recurse");
+            }
+        }
+        if try_acquire_owned(fixture.path, b) != Ok(false) {
+            return TestResult::Fail("nested return released an outer evaluation's mutex");
+        }
+    }
+    let fail_after_acquire = || -> Result<(), AmlError> {
+        let _scope = evaluation_scope_for_owner(a);
+        if !try_acquire_owned(fixture.path, a)? {
+            return Err(AmlError::OperandValue);
+        }
+        Err(AmlError::TypeMismatch)
+    };
+    if fail_after_acquire() != Err(AmlError::TypeMismatch)
+        || try_acquire_owned(fixture.path, b) != Ok(true)
+        || release_owned(fixture.path, b).is_err()
+    {
+        return TestResult::Fail("outer error unwind left the AML mutex owned");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/sync", sync_outer_error_releases_all_owned_depths);

@@ -1,5 +1,10 @@
 # aml — ACPI Machine Language Namespace Builder and Evaluator
 
+<!-- Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+drivers/acpi/acpica/{dsmthdat.c,exstore.c,exmutex.c,dspkginit.c}
+are behavior references for the linked compatibility contracts.
+This focused Rust interpreter retains the stated NARF limitations. -->
+
 Legacy Processor identities follow the [namespace contract](specification/namespace.md).
 
 `narf-aml` reads the ACPI Machine Language (AML) bytecode carried in the
@@ -51,3 +56,6 @@ to run methods and deliver firmware events into the live kernel.
 
 The opt-in evaluator for bounded firmware-operation receipts is specified in
 [Strict bounded firmware evaluation](specification/strict-evaluation.md).
+
+The compatibility interpreter mutex/event contract is specified in
+[AML synchronization ownership and lifetime](specification/synchronization.md).

@@ -13,6 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 narf-lib         = { path = "../lib" }
+# Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+# drivers/acpi/acpica/exsystem.c::acpi_ex_system_wait_mutex. This HAL dependency
+# supplies NARF's wait primitive; the dependency declaration is NARF-specific.
+narf-arch        = { path = "../arch" }
 narf-console     = { path = "../console" }
 narf-acpi        = { path = "../acpi" }
 narf-memory      = { path = "../memory" }
