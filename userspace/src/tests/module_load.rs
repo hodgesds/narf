@@ -123,6 +123,9 @@ fn smoke_module_load_real_ko_round_trip() -> TestResult {
                         R::NoTargetSection => {
                             "sys_init_module: rela targets a non-loadable section"
                         }
+                        R::ProviderGoing(_) => {
+                            "sys_init_module: a provider module is unloading (retry)"
+                        }
                         R::ArchMismatch { .. } => "sys_init_module: relocator arch mismatch",
                     }
                 }
