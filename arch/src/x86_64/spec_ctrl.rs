@@ -75,6 +75,7 @@ impl SpecCtrlFeatures {
         use super::ident::{read, Vendor};
         // SAFETY: leaf 0 and the extended maximum are always defined.
         let max_basic = unsafe { cpuid(0, 0).0 };
+        // SAFETY: leaf 0x8000_0000 is always defined.
         let max_ext = unsafe { cpuid(0x8000_0000, 0).0 };
         let amd = matches!(read().vendor, Vendor::Amd | Vendor::Hygon);
         // SAFETY: query only leaves enumerated for the current CPU/vendor.
