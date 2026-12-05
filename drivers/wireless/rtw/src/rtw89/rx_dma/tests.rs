@@ -341,12 +341,16 @@ fn smoke_rtw89_rx_station_step_drains_napi_poll_weight_frames() -> TestResult {
     {
         return TestResult::Fail("station step did not drain exactly the NAPI budget");
     }
+    // SAFETY: same retained native station owner as the first station step
+    // above; private RAM model, no hardware producer.
     let Ok(second) = (unsafe { f.rx.poll_station_step(&mut f.model, BUDGET) }) else {
         return TestResult::Fail("second station step was rejected");
     };
     if second.events.len() != 6 || !second.consumed {
         return TestResult::Fail("station step did not drain the remaining frames");
     }
+    // SAFETY: same retained native station owner as the first station step
+    // above; private RAM model, no hardware producer.
     let Ok(third) = (unsafe { f.rx.poll_station_step(&mut f.model, BUDGET) }) else {
         return TestResult::Fail("third station step was rejected");
     };
