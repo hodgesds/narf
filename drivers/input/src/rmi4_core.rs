@@ -43,13 +43,14 @@ use narf_input::{
 };
 
 pub use narf_input::rmi4::{
-    f01_device_control_byte, F01DeviceStatus, Finger, PdtEntry, Rmi4Error, TouchpadReport,
-    F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH, F01_SLEEP_NORMAL,
-    F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL,
-    F01_STATUS_CONFIG_CRC_FAILURE, F01_STATUS_DEVICE_FAILURE, F01_STATUS_FIRMWARE_CRC_FAILURE,
-    F01_STATUS_FIRMWARE_INTEGRITY_FAILURE, F01_STATUS_INVALID_CONFIG, F01_STATUS_OK,
-    F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
-    F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET,
+    f01_device_control_byte, f01_probe_ctrl0, F01DeviceStatus, Finger, PdtEntry, Rmi4Error,
+    TouchpadReport, F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH,
+    F01_SLEEP_MODE_MASK, F01_SLEEP_NORMAL, F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP,
+    F01_SLEEP_SLEEP_NO_RECAL, F01_STATUS_CONFIG_CRC_FAILURE, F01_STATUS_DEVICE_FAILURE,
+    F01_STATUS_FIRMWARE_CRC_FAILURE, F01_STATUS_FIRMWARE_INTEGRITY_FAILURE,
+    F01_STATUS_INVALID_CONFIG, F01_STATUS_OK, F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD,
+    F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED, F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE,
+    PDT_LAST_SLOT_OFFSET,
 };
 
 // ── F$01 Product info ──────────────────────────────────────────────
@@ -334,6 +335,58 @@ pub fn classic_clickpad_buttons(bitmap: u32) -> (bool, bool, bool) {
     ((bitmap & 1) != 0, (bitmap & 2) != 0, (bitmap & 4) != 0)
 }
 
+/// Size in bytes of the F$30 control block for the decoded
+/// query (Linux `rmi_f30_initialize`, `rmi_f30.c:500-663`,
+/// torvalds/linux v7.4-rc5 `fe6ff8d5`): the block is the
+/// concatenation of the present control registers, in order —
+/// ctrl0 `register_count` bytes iff GPIO + LED, ctrl1 1 byte
+/// always, ctrl2/ctrl3 `register_count` iff GPIO, ctrl4
+/// `register_count` iff LED, ctrl5 6 bytes iff LED with
+/// extended patterns else 2, ctrl6 `gpioled_count` iff LED or
+/// GPIO-driver-control, ctrl7 `gpioled_count` iff mappable
+/// buttons, ctrl8 `register_count` iff haptic, ctrl9 1 byte
+/// iff haptic, ctrl10 1 byte iff mechanical mouse buttons —
+/// with `register_count = ceil(gpioled_count / 8)`. At most
+/// 91 bytes (31 lines, all features). The caller reads that
+/// many bytes at the F$30 control base and writes them back
+/// (see [`configure_f30`]).
+pub fn f30_control_size(query: &F30Query) -> usize {
+    let register_count = (query.gpio_led_count as usize).div_ceil(8);
+    let gpioled_count = query.gpio_led_count as usize;
+    let has_gpio = query.has_gpio();
+    let has_led = query.has_led();
+    let has_extended = (query.query_byte_0 & f30_query::EXTENDED_PATTERNS) != 0;
+    let has_mappable = (query.query_byte_0 & f30_query::HAS_MAPPABLE_BUTTONS) != 0;
+    let has_haptic = (query.query_byte_0 & f30_query::HAS_HAPTIC) != 0;
+    let has_gpio_drv_ctl = (query.query_byte_0 & f30_query::HAS_GPIO_DRV_CTL) != 0;
+    let mut size = 0usize;
+    if has_gpio && has_led {
+        size += register_count;
+    }
+    size += 1; // ctrl1
+    if has_gpio {
+        size += 2 * register_count; // ctrl2 + ctrl3
+    }
+    if has_led {
+        size += register_count; // ctrl4
+        size += if has_extended { 6 } else { 2 }; // ctrl5
+    }
+    if has_led || has_gpio_drv_ctl {
+        size += gpioled_count; // ctrl6
+    }
+    if has_mappable {
+        size += gpioled_count; // ctrl7
+    }
+    if has_haptic {
+        size += register_count; // ctrl8
+        size += 1; // ctrl9
+    }
+    if query.has_mech_mouse_btns() {
+        size += 1; // ctrl10
+    }
+    size
+}
+
 // ── F$11 / F$12 sensor-maximum queries ─────────────────────────────
 //
 // Linux references:
@@ -379,6 +432,13 @@ pub fn classic_clickpad_buttons(bitmap: u32) -> (bool, bool, bool) {
 /// `RMI_F11_NR_FINGERS_MASK` in `rmi_f11.c`).
 pub const F11_QUERY_NR_FINGERS_MASK: u8 = 0x07;
 
+/// Number of F$11 control registers (Linux
+/// `RMI_F11_CTRL_REG_COUNT` in `rmi_f11.c`): the whole
+/// control block is read back and written back unchanged
+/// when the device carries no platform-data deltas (see
+/// [`configure_f11`]).
+pub const F11_CTRL_REG_COUNT: usize = 12;
+
 /// F$11 control-register offsets of the sensor-maximum
 /// positions (Linux `F11_CTRL_SENSOR_MAX_X_POS_OFFSET` /
 /// `F11_CTRL_SENSOR_MAX_Y_POS_OFFSET` in `rmi_f11.c`). Each
@@ -389,6 +449,16 @@ pub const F11_CTRL_SENSOR_MAX_Y_POS_OFFSET: u16 = 8;
 /// F$12 Query 0 bit: the device carries register descriptors
 /// (Linux `rmi_f12_probe`: `!(buf & BIT(0))` → -ENODEV).
 pub const F12_QUERY_HAS_DESCRIPTORS: u8 = 1 << 0;
+
+/// F$12 Query 0 bit: the device carries a dribble control
+/// (Linux `rmi_f12_probe`: `f12->has_dribble = !!(buf &
+/// BIT(3))`).
+pub const F12_QUERY_HAS_DRIBBLE: u8 = 1 << 3;
+
+/// F$12 control register holding the dribble bit (Linux
+/// `rmi_f12_update_dribble`: `rmi_get_register_desc_item(
+/// &f12->control_reg_desc, 20)`).
+pub const F12_CTRL_DRIBBLE: u8 = 20;
 
 /// F$12 Control register 8: sensor tuning — subpacket 0 is the
 /// sensor maximum X/Y (Linux `rmi_f12_read_sensor_tuning`).
@@ -918,32 +988,27 @@ pub trait Rmi4Transport {
 // ── F$01 reset detection + recovery (issue #2774) ─────────────────
 //
 // Linux (`drivers/input/rmi4/`, v7.4-rc5 `fe6ff8d5`):
-//   * `rmi_f01_attention` (`rmi_f01.c:682`) reads the F$01 device
+//   * `rmi_f01_attention` (`rmi_f01.c:1244`) reads the F$01 device
 //     status on every F$01-source ATTN, warns on bootloader mode,
-//     and invokes the reset handler on UNCONFIGURED (`:700`);
-//     `rmi_f01_probe` (`:383`) fails probe on unconfigured status
-//     (`:562`).
-//   * `rmi_driver_reset_handler` (`rmi_driver.c:429`) re-reads the
+//     and invokes the reset handler on UNCONFIGURED (`:1277`);
+//     `rmi_f01_probe` (`:689`) fails probe on unconfigured status
+//     (`:1012`).
+//   * `rmi_driver_reset_handler` (`rmi_driver.c:776`) re-reads the
 //     IRQ mask and re-applies per-function config (reset +
-//     config requests); `rmi_initial_reset` (`:837`) issues the
-//     reset command (`RMI_DEVICE_RESET_CMD` 0x01, `:34`) at probe
-//     and waits `DEFAULT_RESET_DELAY_MS` 100 ms (`:35`).
+//     config requests); `rmi_initial_reset` issues the reset
+//     command (`RMI_DEVICE_RESET_CMD` 0x01) at probe and waits
+//     `DEFAULT_RESET_DELAY_MS` 100 ms.
 //   * `rmi_smb_reset` (`rmi_smbus.c:260`) clears the mapping
 //     table + re-enables SMBus mode; `rmi_hid_reset`
 //     (`hid-rmi.c:507`) re-sets ATTN mode + the core reset
 //     handler.
 //
 // NARF's shape mirrors that, minus the pieces NARF does not own:
-// NARF holds no host-side IRQ mask (the interrupt map is derived
-// from the PDT, which survives a reset, and NARF never programs
-// the F$01 IRQ-enable mask at `control_base + 1`), so the
-// "re-read the IRQ mask" step has no NARF counterpart — the
-// re-applied config is the F$01 control byte, the only config
-// NARF writes. Likewise NARF issues the reset command only when
-// F$01 status actually reports a reset at bring-up, not
-// unconditionally at probe: the probe is synchronous (no delay
-// available) and a 100 ms stall on every healthy bind buys
-// nothing the status check does not already cover.
+// NARF issues the reset command only when F$01 status actually
+// reports a reset at bring-up, not unconditionally at probe:
+// the probe is synchronous (no delay available) and a 100 ms
+// stall on every healthy bind buys nothing the status check
+// does not already cover.
 
 /// F$01 command-register value that resets the device (Linux
 /// `RMI_DEVICE_RESET_CMD`, `rmi_driver.c:34`).
@@ -986,30 +1051,249 @@ pub fn issue_f01_reset(
     transport.write_block(f01.command_base as u16, &[RMI_DEVICE_RESET_CMD])
 }
 
-/// Re-apply the F$01 device-control byte (sleep normal,
-/// `CONFIGURED`) — the "host has configured the device"
-/// handshake Linux's `rmi_f01_config` (`rmi_f01.c:584`) performs,
-/// and the whole of the per-function config NARF owns.
+// ── Per-function control programming (issue #2776) ────────────────
+//
+// Before this, NARF wrote exactly one control byte — the F$01
+// device-control byte, blind (no read first) — and never
+// programmed any other function control register or the F$01
+// IRQ-enable mask, relying on power-on defaults. Linux
+// programs all of them at probe and re-runs the config on
+// reset (`rmi_driver_process_config_requests`,
+// `rmi_driver.c`); the functions below are NARF's equivalent,
+// built from the same Linux sources at v7.4-rc5 `fe6ff8d5`:
+//
+//   * F$01: `rmi_f01_probe` (`rmi_f01.c:740-810`) read-modify-
+//     writes ctrl0 — NOSLEEP per platform data (NARF holds
+//     none, so the bit is preserved as read), stale sleep mode
+//     cleared with a warning, CONFIGURED set — then a dummy
+//     IRQ read at `data_base + 1` (`:813`) and a status read
+//     that fails probe while UNCONFIGURED (`:1012`).
+//   * IRQ mask: `rmi_init_functions` (`rmi_driver.c:2081`)
+//     reads the current mask at `control_base + 1` and each
+//     function's config ORs its bits into it
+//     (`rmi_driver_set_irq_bits`, `:672`); NARF ORs in the
+//     sources its pumps dispatch on (F$01, the sensor, F$30)
+//     the same read-modify-write way, preserving the bits of
+//     functions it does not manage. One byte: the probe maps
+//     at most 8 sources.
+//   * F$11: `rmi_f11_initialize` (`rmi_f11.c:1977`) reads the
+//     12 control registers and writes them back with the
+//     platform-data deltas applied; NARF holds no deltas, so
+//     the write-back is the identity. (Deliberate difference:
+//     `rmi_f11_config` (`:2395`) writes that block to
+//     `query_base_addr`; NARF writes it to `control_base_addr`,
+//     where `rmi_f11_initialize` reads it from.)
+//   * F$12: `rmi_f12_write_control_regs` (`rmi_f12.c:627`)
+//     touches only the dribble bit — control 20, read
+//     `min(reg_size, 3)` bytes (`rmi_f12_update_dribble`,
+//     `:532`) — and only when Query 0 says the device has
+//     dribble (`:769`) and the platform data sets dribble
+//     off/on; NARF's dribble state is DEFAULT, so the bytes
+//     are written back unchanged. A missing control
+//     descriptor or control 20 means nothing to program
+//     (Linux returns 0 there).
+//   * F$30: `rmi_f30_config` (`rmi_f30.c:298`) writes the
+//     whole control block back at the control base; its size
+//     comes from the query (`rmi_f30_initialize`, `:500`,
+//     see [`f30_control_size`]).
+//
+// Out of scope here, all platform-data-driven: the F$01 doze
+// interval / wakeup threshold / doze holdoff registers, the
+// F$11 delta-threshold / reduced-report / palm-detect deltas,
+// and F$12 dribble on/off. Those await the platform-data /
+// quirk surface (same audit, G43). `probe_device` stays
+// read-only discovery; config lives in bring-up + recovery,
+// matching the #2774 architecture.
+
+/// Re-apply the F$01 device-control byte — the "host has
+/// configured the device" handshake Linux's `rmi_f01_probe`
+/// (`rmi_f01.c:740-810`) performs: read ctrl0, compute the
+/// probe byte with [`f01_probe_ctrl0`] (stale sleep cleared,
+/// NOSLEEP and the other bits preserved, CONFIGURED set),
+/// write it back, clear any pending interrupt with a dummy
+/// read at `data_base + 1`, then read the device status and
+/// fail when it still reports UNCONFIGURED — the device was
+/// reset mid-configuration or ignored the write (Linux:
+/// "Device was reset during configuration process",
+/// `:1012`).
+///
+/// Returns `Ok(true)` when a stale sleep mode was cleared
+/// (the caller logs Linux's warning); the F$01 step is the
+/// only one that reports that.
 pub fn apply_f01_config(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<bool, TransportError> {
+    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+        .copied()
+        .ok_or(TransportError::Protocol)?;
+    let mut current = [0u8; 1];
+    transport.read_block(f01.control_base as u16, &mut current)?;
+    let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+    transport.write_block(f01.control_base as u16, &[ctrl])?;
+    // Dummy read in order to clear irqs (Linux `rmi_f01.c:813`).
+    let mut irq = [0u8; 1];
+    transport.read_block(f01.data_base as u16 + 1, &mut irq)?;
+    let status = read_f01_status(transport, probe)?;
+    if status.unconfigured {
+        return Err(TransportError::Protocol);
+    }
+    Ok(stale_sleep)
+}
+
+/// Program the F$01 IRQ-enable mask at `control_base + 1`
+/// (Linux `rmi_driver_set_irq_bits`, `rmi_driver.c:672`):
+/// read the current mask, OR in the interrupt sources the
+/// pumps dispatch on (F$01 itself, the 2D sensor, F$30),
+/// write it back. Read-modify-write preserves the bits of
+/// functions NARF does not manage (F$34, F$54, ...) instead
+/// of disabling them with a blind write — and re-enables the
+/// serviced sources after a reset, when silicon may default
+/// the mask to all-disabled (the old remainder in
+/// `smbus_rmi_attn`'s module docs). One byte: the probe maps
+/// at most 8 sources, so the first mask register covers the
+/// whole interrupt map.
+///
+/// The serviced set is the pump's dispatch set, not
+/// Linux's per-function abs/rel split: NARF does not decode
+/// has_abs/has_rel (same audit, G45), so a sensor function's
+/// whole source mask is enabled. Enabling a relative source
+/// changes nothing the pump does — it already dispatches on
+/// the whole mask.
+pub fn apply_irq_mask(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
 ) -> Result<(), TransportError> {
     let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
         .copied()
         .ok_or(TransportError::Protocol)?;
-    let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-    transport.write_block(f01.control_base as u16, &[ctrl])
+    let mut serviced = probe.source_mask_for(F01_DEVICE_CONTROL);
+    serviced |= probe.source_mask_for(F11_2D_TOUCHPAD);
+    serviced |= probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
+    serviced |= probe.source_mask_for(F30_GPIO_LED);
+    if serviced == 0 {
+        return Ok(());
+    }
+    let mut current = [0u8; 1];
+    transport.read_block(f01.control_base as u16 + 1, &mut current)?;
+    let mask = current[0] | serviced;
+    transport.write_block(f01.control_base as u16 + 1, &[mask])
+}
+
+/// Program the F$11 control registers: read the whole
+/// 12-byte block (`RMI_F11_CTRL_REG_COUNT`) at the control
+/// base and write it back unchanged. NARF holds no
+/// platform-data deltas, so the identity write-back is
+/// Linux's default-platform-data behaviour
+/// (`rmi_f11_initialize`, `rmi_f11.c:1977`); the write is
+/// what matters — it proves the host, not the power-on
+/// default, owns the sensor tuning. No F$11 function means
+/// nothing to program. Read/write errors propagate.
+pub fn configure_f11(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<(), TransportError> {
+    let Some(f11) = probe.f11.as_ref() else {
+        return Ok(());
+    };
+    let mut ctrl = [0u8; F11_CTRL_REG_COUNT];
+    transport.read_block(f11.control_base as u16, &mut ctrl)?;
+    transport.write_block(f11.control_base as u16, &ctrl)
+}
+
+/// Program the F$12 control registers: only the dribble bit
+/// is host-programmable without platform data (Linux
+/// `rmi_f12_write_control_regs`, `rmi_f12.c:627`). When Query
+/// 0 reports no dribble support there is nothing to do;
+/// otherwise read `min(reg_size, 3)` bytes of control 20 at
+/// its descriptor offset (`rmi_f12_update_dribble`, `:532` —
+/// the EnableDribble bit lives in byte 0 or 2 depending on
+/// subpacket 0, so the first three bytes cover it) and write
+/// them back unchanged: NARF's dribble state is DEFAULT
+/// (preserve), the `RMI_REG_STATE_DEFAULT` arm that changes
+/// no bit. A missing descriptor or a missing control 20
+/// means nothing to program (Linux returns 0); only a
+/// failed control-20 register read/write propagates. No F$12
+/// function means nothing to program.
+pub fn configure_f12(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<(), TransportError> {
+    let Some(f12) = probe.f12.as_ref() else {
+        return Ok(());
+    };
+    let mut query0 = [0u8; 1];
+    transport.read_block(f12.query_base as u16, &mut query0)?;
+    if (query0[0] & F12_QUERY_HAS_DRIBBLE) == 0 {
+        return Ok(());
+    }
+    let Ok(desc) = read_register_descriptor(transport, f12.query_base as u16 + 4) else {
+        return Ok(());
+    };
+    let Some(item) = desc.item(F12_CTRL_DRIBBLE) else {
+        return Ok(());
+    };
+    let Some(offset) = desc.reg_offset(F12_CTRL_DRIBBLE) else {
+        return Ok(());
+    };
+    let size = item.reg_size.min(3);
+    let mut buf = [0u8; 3];
+    transport.read_block(f12.control_base as u16 + offset as u16, &mut buf[..size])?;
+    transport.write_block(f12.control_base as u16 + offset as u16, &mut buf[..size])
+}
+
+/// Program the F$30 control registers: re-read the 2-byte
+/// query, compute the control-block size with
+/// [`f30_control_size`], read that many bytes at the control
+/// base and write them back (Linux `rmi_f30_config`,
+/// `rmi_f30.c:298`). No F$30 function means nothing to
+/// program. Query/read/write errors propagate — the size is
+/// unknowable without the query, and a device that answered
+/// at probe and fails now is a real bus problem.
+pub fn configure_f30(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<(), TransportError> {
+    let Some(f30) = probe.f30.as_ref() else {
+        return Ok(());
+    };
+    let mut qbuf = [0u8; 2];
+    transport.read_block(f30.query_base as u16, &mut qbuf)?;
+    let query = F30Query::decode(&qbuf).map_err(|_| TransportError::Protocol)?;
+    let size = f30_control_size(&query);
+    let mut ctrl = alloc::vec![0u8; size];
+    transport.read_block(f30.control_base as u16, &mut ctrl)?;
+    transport.write_block(f30.control_base as u16, &ctrl)
+}
+
+/// Run the whole per-function config, in Linux's order
+/// (`rmi_driver_process_config_requests`): F$01 control,
+/// IRQ mask, F$11, F$12, F$30 — stopping at the first
+/// error. Returns the F$01 step's stale-sleep flag (see
+/// [`apply_f01_config`]).
+pub fn configure_functions(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<bool, TransportError> {
+    let stale_sleep = apply_f01_config(transport, probe)?;
+    apply_irq_mask(transport, probe)?;
+    configure_f11(transport, probe)?;
+    configure_f12(transport, probe)?;
+    configure_f30(transport, probe)?;
+    Ok(stale_sleep)
 }
 
 /// Recover from a spontaneous device reset (Linux
 /// `rmi_driver_reset_handler`): drop the host-side transport
 /// state the reset flushed, release the pump's stale contacts
 /// (the device forgot every finger; the host must surface the
-/// lifts instead of tracking ghosts), and re-apply the F$01
-/// config. Returns the number of release (`Up`) events pushed.
-/// The reset command itself is NOT re-issued here — the device
-/// already reset itself; Linux's handler likewise reconfigures
-/// without resetting again.
+/// lifts instead of tracking ghosts), and re-run the whole
+/// per-function config — a reset device lost its control
+/// registers and IRQ mask along with its fingers. Returns the
+/// number of release (`Up`) events pushed. The reset command
+/// itself is NOT re-issued here — the device already reset
+/// itself; Linux's handler likewise reconfigures without
+/// resetting again.
 pub fn recover_from_reset(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
@@ -1018,7 +1302,7 @@ pub fn recover_from_reset(
 ) -> Result<usize, TransportError> {
     transport.reset_transport();
     let released = state.release_all(node, probe.sensor_bounds());
-    apply_f01_config(transport, probe)?;
+    configure_functions(transport, probe)?;
     Ok(released)
 }
 

@@ -126,6 +126,11 @@ pub const F01_NOSLEEP: u8 = 1 << 2;
 pub const F01_REPORT_RATE_HIGH: u8 = 1 << 6;
 pub const F01_CONFIGURED: u8 = 1 << 7;
 
+/// Sleep-mode bits of the F$01 control register byte 0
+/// (Linux `RMI_F01_CTRL0_SLEEP_MODE_MASK`, `rmi_f01.c`,
+/// torvalds/linux v7.4-rc5 `fe6ff8d5`).
+pub const F01_SLEEP_MODE_MASK: u8 = 0x03;
+
 /// Build the F$01 control register byte 0 (Device Control).
 pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_high: bool) -> u8 {
     let mut v = sleep_mode & 0x03;
@@ -136,6 +141,24 @@ pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_hig
         v |= F01_CONFIGURED;
     }
     v
+}
+
+/// Compute the F$01 control byte the host writes at probe /
+/// bring-up / recovery from the byte the device currently
+/// holds (Linux `rmi_f01_probe`, `rmi_f01.c:740-810`):
+/// clear a stale sleep mode left over from a crash or a
+/// reboot without a power cycle, preserve every other bit
+/// (NOSLEEP, charger, report-rate, reserved — NARF holds no
+/// platform data, so NOSLEEP stays whatever the device
+/// holds, Linux's `RMI_REG_STATE_DEFAULT` arm), and set
+/// CONFIGURED. Returns the new byte and whether a stale
+/// sleep mode was cleared (the caller logs Linux's
+/// "Non-zero sleep mode found. Clearing..." warning).
+pub fn f01_probe_ctrl0(current: u8) -> (u8, bool) {
+    let stale = (current & F01_SLEEP_MODE_MASK) != F01_SLEEP_NORMAL;
+    let mut next = current & !F01_SLEEP_MODE_MASK;
+    next |= F01_CONFIGURED;
+    (next, stale)
 }
 
 /// Decoded F$01 status byte 0 (Device Status, §4.5.5):

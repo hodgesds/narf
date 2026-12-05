@@ -48,11 +48,11 @@
 //!    byte of zero means "spurious wake, nothing to do".
 //!    When the F$01 source bit is set, the device-status byte
 //!    itself is read too (issue #2774, Linux `rmi_f01_attention`,
-//!    `rmi_f01.c:682`): a reset is recovered inline — the
+//!    `rmi_f01.c:1244`): a reset is recovered inline — the
 //!    host-side transport state is dropped, stale contacts are
-//!    released, and the F$01 control byte is re-applied — and
-//!    the pass ends there, since any F$12/F$30 data in the same
-//!    ATTN is pre-reset state.
+//!    released, and the whole per-function config is re-run
+//!    (issue #2776) — and the pass ends there, since any
+//!    F$12/F$30 data in the same ATTN is pre-reset state.
 //! 2. Dispatch on the source bitmap via the probe's
 //!    interrupt map (the same `source_mask_for` the HID pump
 //!    uses): F$12 (or F$11) data is read back through the
@@ -87,11 +87,13 @@
 //! The pump task first reads the F$01 device-status byte
 //! (issue #2774): a device that reset before the pump started
 //! reports it here, and the pump answers with an explicit reset
-//! command (Linux `rmi_initial_reset`, `rmi_driver.c:837`),
-//! drops the host-side transport state the reset flushed, and
-//! sleeps the 100 ms reset delay before writing the F$01
-//! device-control byte (sleep normal, `CONFIGURED`) via the
-//! in-tree [`apply_f01_config`] helper — the standard "host has
+//! command (Linux `rmi_initial_reset`), drops the host-side
+//! transport state the reset flushed, and sleeps the 100 ms
+//! reset delay before running the whole per-function config
+//! (issue #2776) via the in-tree [`configure_functions`]
+//! helper — the F$01 control byte (sleep normal, `CONFIGURED`,
+//! read-modify-write), the IRQ-enable mask, and the
+//! F$11/F$12/F$30 control write-backs — the standard "host has
 //! configured the device" handshake Linux's `rmi_f01` config
 //! performs during probe, without which the silicon is not
 //! required to assert ATTN. A failed status read or control
@@ -110,19 +112,16 @@
 //!
 //! ## Remainders
 //!
-//! - NARF holds no host-side IRQ mask (the interrupt map is
-//!   derived from the PDT, which survives a reset, and NARF
-//!   never programs the F$01 IRQ-enable mask at
-//!   `control_base + 1`), so Linux's "re-read the IRQ mask"
-//!   step in `rmi_driver_reset_handler` has no NARF
-//!   counterpart; the re-applied config is the F$01 control
-//!   byte. If silicon defaults the mask to all-disabled after
-//!   a reset, ATTNs stop — that needs a hardware observation,
-//!   not a guessed write.
+//! - NARF holds no host-side IRQ mask copy (the interrupt map
+//!   is derived from the PDT, which survives a reset); the
+//!   device's mask is read back on every config run
+//!   (`apply_irq_mask`, issue #2776) instead — Linux's
+//!   "re-read the IRQ mask" step in
+//!   `rmi_driver_reset_handler`, read-modify-write.
 //! - A device stuck unconfigured that keeps asserting the F$01
-//!   source is recovered on every pass (one control-byte write
-//!   per 16 ms poll tick); the recovery itself cannot wedge
-//!   the pump, but a wedged device still needs a power cycle.
+//!   source is recovered on every pass (one config re-run per
+//!   16 ms poll tick); the recovery itself cannot wedge the
+//!   pump, but a wedged device still needs a power cycle.
 //!
 //! The F$12 object count and the axis ranges used to be
 //! placeholders (5 objects, decoder field widths); they now
@@ -148,7 +147,7 @@ use narf_input::rmi4::TouchpadReport;
 use crate::hid_rmi::{clickpad_btn_left, USB_VENDOR_ID_SYNAPTICS};
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
-    apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
+    configure_functions, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
     read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe, Rmi4PumpState,
     Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
     F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
@@ -346,9 +345,10 @@ pub fn service_attn(
     }
     // F$01-source ATTN: the device's own status changed — read
     // the device-status byte (issue #2774, Linux
-    // `rmi_f01_attention`, `rmi_f01.c:682`). A reset is
+    // `rmi_f01_attention`, `rmi_f01.c:1244`). A reset is
     // recovered inline (transport state cleared, stale contacts
-    // released, F$01 config re-applied) and the pass ends here:
+    // released, whole per-function config re-run — issue #2776)
+    // and the pass ends here:
     // any F$12/F$30 data in this ATTN is pre-reset state, and
     // the next ATTN carries current state. A failed status read
     // falls through to normal pumping — a wedged status byte
@@ -481,15 +481,19 @@ pub fn service_attn(
     Ok(0)
 }
 
-/// F$01 bring-up for the pump: write the device-control byte
-/// (sleep normal, `CONFIGURED`) so the silicon asserts ATTN.
-/// See the module docs; a failure is logged by the caller, not
-/// fatal. Delegates to the shared [`apply_f01_config`].
+/// F$01 bring-up for the pump: run the whole per-function
+/// config (issue #2776) — the F$01 control byte
+/// (read-modify-write, sleep normal, `CONFIGURED`), the F$01
+/// IRQ-enable mask, and the F$11/F$12/F$30 control
+/// write-backs — so the silicon asserts ATTN for the sources
+/// the pump dispatches on. See the module docs; a failure is
+/// logged by the caller, not fatal. Delegates to the shared
+/// [`configure_functions`].
 pub(crate) fn f01_bringup(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
-) -> Result<(), TransportError> {
-    apply_f01_config(transport, probe)
+) -> Result<bool, TransportError> {
+    configure_functions(transport, probe)
 }
 
 /// F$01 status check at pump bring-up (issue #2774): read the
@@ -591,8 +595,10 @@ async fn pump_task(
         narf_time::sleep_ms(RMI_DEFAULT_RESET_DELAY_MS).await;
     }
 
-    // F$01 bring-up next: mark the device configured + awake
-    // so it asserts ATTN. A failure is logged, not fatal.
+    // F$01 bring-up next: run the whole per-function config
+    // (issue #2776) so the device is configured + awake and
+    // asserts ATTN for the serviced sources. A failure is
+    // logged, not fatal.
     match with_smbus_rmi(&mut session_state, |t| f01_bringup(t, &probe)) {
         None => {
             let _ = writeln!(
@@ -601,7 +607,14 @@ async fn pump_task(
             );
             return;
         }
-        Some(Ok(())) => {}
+        Some(Ok(stale_sleep)) => {
+            if stale_sleep {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: WARNING: Non-zero sleep mode found. Clearing...",
+                );
+            }
+        }
         Some(Err(e)) => {
             let _ = writeln!(
                 narf_console::Writer,

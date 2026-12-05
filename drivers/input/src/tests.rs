@@ -10444,13 +10444,16 @@ mod psmouse_smokes {
 mod smbus_rmi_smokes {
     use alloc::vec::Vec;
     use narf_drivers_platform::smbus::SmbusError;
+    use narf_input::rmi4::f01_probe_ctrl0;
     use narf_input::{
         __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
     };
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    use crate::rmi4_core::{decode_f12_data1, probe_device, Rmi4PumpState, Rmi4Transport};
+    use crate::rmi4_core::{
+        decode_f12_data1, f30_control_size, probe_device, F30Query, Rmi4PumpState, Rmi4Transport,
+    };
     use crate::smbus_rmi::{
         probe_at, probe_at_with_state, SmbusIo, SmbusRmiTransport, SmbusRmiVersion,
         SMBUS_RMI_DEFAULT_ADDR,
@@ -10483,6 +10486,11 @@ mod smbus_rmi_smokes {
         packets: IrqSafeSpinLock<Vec<(u16, Vec<u8>)>>,
         writes: IrqSafeSpinLock<Vec<(u8, u8, Vec<u8>)>>,
         reads: IrqSafeSpinLock<Vec<(u8, u8)>>,
+        /// When set, a CONFIGURED ctrl0 write does NOT clear
+        /// the UNCONFIGURED status bit — models a device that
+        /// ignores the write, for the still-unconfigured
+        /// failure test (issue #2776).
+        sticky_unconfigured: IrqSafeSpinLock<bool>,
     }
 
     impl FakeSmbus {
@@ -10496,7 +10504,12 @@ mod smbus_rmi_smokes {
                 packets: IrqSafeSpinLock::new(Vec::new()),
                 writes: IrqSafeSpinLock::new(Vec::new()),
                 reads: IrqSafeSpinLock::new(Vec::new()),
+                sticky_unconfigured: IrqSafeSpinLock::new(false),
             }
+        }
+
+        fn set_sticky_unconfigured(&self, sticky: bool) {
+            *self.sticky_unconfigured.lock() = sticky;
         }
 
         /// Register a multi-byte packet register: a read of K
@@ -10533,7 +10546,26 @@ mod smbus_rmi_smokes {
                 return;
             }
             match *self.page.lock() {
-                0 => self.mem.lock()[addr as usize] = value,
+                0 => {
+                    let sticky = *self.sticky_unconfigured.lock();
+                    let mut mem = self.mem.lock();
+                    mem[addr as usize] = value;
+                    // Silicon behaviour the F$01 config check
+                    // relies on (issue #2776): writing ctrl0
+                    // with CONFIGURED set clears the
+                    // UNCONFIGURED bit of the device-status byte
+                    // at data base 0x13 — the bit means "needs
+                    // configuration", and the write is the
+                    // configuration. (In these flat images the
+                    // F$01 control base is 0x12 and the data
+                    // base 0x13; on silicon the control and data
+                    // blocks never overlap.) Only the
+                    // UNCONFIGURED bit is cleared — the status
+                    // code bits survive, as on silicon.
+                    if addr == 0x12 && (value & 0x80) != 0 && !sticky {
+                        mem[0x13] &= !0x80;
+                    }
+                }
                 1 => self.mem1.lock()[addr as usize] = value,
                 _ => {}
             }
@@ -10756,6 +10788,24 @@ mod smbus_rmi_smokes {
         mem[0x38..0x3B].copy_from_slice(&[15, 0x03, 0x01]);
         mem[0x39..0x3F].copy_from_slice(&[0x03, 0x01, 40, 0x1F, 8, 0x01]);
         mem[0x69..0x6D].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        mem
+    }
+
+    /// ATTN-fixture image with an F$11 sensor added (issue
+    /// #2776): the [`attn_page0`] layout plus an F$11 PDT entry
+    /// at 0xD7 (terminator moves to 0xD1), Query 1 at 0x31 and
+    /// the 12 control bytes at 0x32..0x3E. The sensor maxima
+    /// in ctrl 6..9 are 0x0800 x 0x0600; the other control
+    /// bytes are distinctive so the write-back is assertable.
+    fn attn_page0_f11() -> [u8; 256] {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+        mem[0xD7..0xDD].copy_from_slice(&[0x30, 0x31, 0x32, 0x50, 0x01, 0x11]);
+        // Terminator at 0xD1 stays zero (function 0x00).
+        mem[0x31] = 0x04; // Query 1: 5 fingers.
+        mem[0x32..0x3E].copy_from_slice(&[
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x08, 0x00, 0x06, 0xBB, 0xCC,
+        ]);
         mem
     }
 
@@ -11865,6 +11915,376 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_bringup_reset_check
+    );
+
+    // ── Per-function control programming (issue #2776) ─────────
+    //
+    // Fixture collision to keep in mind: in these flat images
+    // the F$01 control base (0x12) and data base (0x13) are
+    // adjacent, so the IRQ-mask register at `control_base + 1`
+    // (0x13) IS the device-status address. On silicon the
+    // control and data blocks never overlap. The tests
+    // therefore assert the mask write through the writes log,
+    // never through `mem[0x13]` — and the config order
+    // (status check before mask write) is what keeps the
+    // status read true.
+
+    fn smoke_smbus_rmi_f01_probe_ctrl0() -> TestResult {
+        use narf_input::rmi4::{F01_CONFIGURED, F01_NOSLEEP};
+        // Healthy: already normal, just gains CONFIGURED.
+        if f01_probe_ctrl0(0x00) != (F01_CONFIGURED, false) {
+            return TestResult::Fail("0x00 must gain CONFIGURED only");
+        }
+        // Stale sleep modes are cleared (Linux: "Non-zero sleep
+        // mode found. Clearing...").
+        for stale in [0x01u8, 0x02, 0x03] {
+            if f01_probe_ctrl0(stale) != (F01_CONFIGURED, true) {
+                return TestResult::Fail("stale sleep mode must clear to CONFIGURED");
+            }
+        }
+        // NOSLEEP is preserved, not forced.
+        if f01_probe_ctrl0(F01_NOSLEEP) != (F01_NOSLEEP | F01_CONFIGURED, false) {
+            return TestResult::Fail("NOSLEEP must be preserved");
+        }
+        // Charger + report-rate + reserved bits preserved.
+        if f01_probe_ctrl0(0x64) != (0xE4, false) {
+            return TestResult::Fail("charger/report-rate bits must be preserved");
+        }
+        // Everything set: only the sleep bits clear.
+        if f01_probe_ctrl0(0xFF) != (0xFC, true) {
+            return TestResult::Fail("0xFF must clear only the sleep bits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_probe_ctrl0);
+
+    fn smoke_smbus_rmi_f30_control_size() -> TestResult {
+        // (query byte 0, gpio/led count) -> expected size.
+        let cases: &[(u8, u8, usize)] = &[
+            (0x48, 8, 4),   // fixture: GPIO + mech mouse buttons
+            (0x00, 0, 1),   // nothing: ctrl1 only
+            (0x08, 8, 3),   // GPIO only: ctrl1 + ctrl2 + ctrl3
+            (0x0C, 8, 15),  // GPIO + LED: + ctrl0/4/5/6
+            (0x0D, 8, 19),  // + extended patterns: ctrl5 is 6
+            (0x02, 16, 17), // mappable only: ctrl1 + ctrl7
+            (0x20, 8, 9),   // GPIO-driver-control only: ctrl1 + ctrl6
+            (0x10, 8, 3),   // haptic only: ctrl1 + ctrl8 + ctrl9
+            (0x40, 0, 2),   // mech mouse buttons only: ctrl1 + ctrl10
+            (0xFF, 31, 91), // everything: the documented maximum
+        ];
+        for (q0, count, want) in cases {
+            let query = match F30Query::decode(&[*q0, *count]) {
+                Ok(q) => q,
+                Err(_) => return TestResult::Fail("F30 query decode failed"),
+            };
+            if f30_control_size(&query) != *want {
+                return TestResult::Fail("F30 control size wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f30_control_size);
+
+    fn smoke_smbus_rmi_f01_config_rmw() -> TestResult {
+        // NOSLEEP preserved across bring-up.
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        fake.mem.lock()[0x12] = 0x04; // NOSLEEP, sleep normal
+        match f01_bringup(&mut t, &probe) {
+            Ok(false) => {}
+            Ok(true) => return TestResult::Fail("normal sleep must not report stale"),
+            Err(_) => return TestResult::Fail("F$01 bring-up failed"),
+        }
+        if fake.mem.lock()[0x12] != 0x84 {
+            return TestResult::Fail("NOSLEEP must survive bring-up (want 0x84)");
+        }
+        // Stale sleep mode is cleared and reported.
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        fake.mem.lock()[0x12] = 0x01; // sensor sleep, a crash hangover
+        match f01_bringup(&mut t, &probe) {
+            Ok(true) => {}
+            Ok(false) => return TestResult::Fail("stale sleep must be reported"),
+            Err(_) => return TestResult::Fail("F$01 bring-up failed"),
+        }
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("stale sleep must clear to 0x80");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_config_rmw);
+
+    fn smoke_smbus_rmi_f01_config_fails_when_still_unconfigured() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        // The device reports UNCONFIGURED and ignores the
+        // CONFIGURED write (sticky): the config must fail
+        // instead of pumping a device that never configured
+        // (Linux: "Device was reset during configuration
+        // process", `rmi_f01.c:1012`).
+        fake.set_sticky_unconfigured(true);
+        fake.mem.lock()[0x13] = 0x81;
+        if f01_bringup(&mut t, &probe).is_ok() {
+            return TestResult::Fail("bring-up must fail while the device stays unconfigured");
+        }
+        // The write itself landed — the failure is the status
+        // check, not the write.
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("control byte must still land at 0x12");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_config_fails_when_still_unconfigured
+    );
+
+    fn smoke_smbus_rmi_irq_mask_programmed() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // Interrupt map for this image (PDT scan order): F$12
+        // bit 0, F$01 bit 1, F$30 bit 2 — the mask write at
+        // `control_base + 1` (0x13) must OR in exactly those
+        // three sources (0x07). Asserted through the writes
+        // log, not `mem[0x13]`: in this flat image 0x13 is
+        // also the device-status address, so the mask write
+        // overwrites the status byte (on silicon the control
+        // and data blocks never overlap).
+        let writes = fake.writes.lock();
+        let Some(mask_pos) = writes
+            .iter()
+            .position(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x07])
+        else {
+            return TestResult::Fail("IRQ mask write of 0x07 at 0x13 missing");
+        };
+        // Read-modify-write, not a blind write: the mask was
+        // read before it was written.
+        if !writes[..mask_pos]
+            .iter()
+            .any(|(op, c)| *op == OP_READ_BYTE && *c == 0x13)
+        {
+            return TestResult::Fail("IRQ mask must be read before it is written");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_irq_mask_programmed
+    );
+
+    fn smoke_smbus_rmi_f11_control_writeback() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0_f11(), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the F$11 image"),
+        };
+        if probe.f11.is_none() {
+            return TestResult::Fail("probe missed F$11");
+        }
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // The whole 12-byte control block is written back
+        // unchanged at the control base (0x32).
+        let want: [u8; 12] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x08, 0x00, 0x06, 0xBB, 0xCC,
+        ];
+        let writes = fake.writes.lock();
+        for (i, b) in want.iter().enumerate() {
+            let cmd = 0x32 + i as u8;
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [*b])
+            {
+                return TestResult::Fail("F$11 control byte was not written back");
+            }
+        }
+        // The F$11 source (bit 3) joins the IRQ mask.
+        if !writes
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x0F])
+        {
+            return TestResult::Fail("IRQ mask must include the F$11 source (want 0x0F)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f11_control_writeback
+    );
+
+    fn smoke_smbus_rmi_f12_dribble_control_writeback() -> TestResult {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Query 0: register descriptors + dribble support.
+        mem[0x00] = 0x09;
+        // Distinctive control-20 bytes at the F$12 control
+        // base (0x02).
+        mem[0x02] = 0xA5;
+        mem[0x03] = 0x5A;
+        mem[0x04] = 0xC3;
+        let fake = FakeSmbus::new(mem, 0x01); // v2
+                                              // Control descriptor at query_base + 4 (0x04): one
+                                              // register, control 20, 3 bytes, subpacket 0 present.
+                                              // Presence [struct size 2, bitmap regs {20}],
+                                              // structure [reg size 3, subpacket map 0b00000001].
+        fake.register_packet(0x04, &[0x04]);
+        fake.register_packet(0x05, &[0x02, 0x00, 0x00, 0x10]);
+        fake.register_packet(0x06, &[0x03, 0x01]);
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // Control 20 is read back and written back unchanged
+        // (dribble DEFAULT = preserve) at the control base.
+        let writes = fake.writes.lock();
+        for (cmd, b) in [(0x02u8, 0xA5u8), (0x03, 0x5A), (0x04, 0xC3)] {
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [b])
+            {
+                return TestResult::Fail("F$12 control 20 byte was not written back");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f12_dribble_control_writeback
+    );
+
+    fn smoke_smbus_rmi_f30_control_writeback() -> TestResult {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Distinctive control bytes at the F$30 control base
+        // (0x22): ctrl1..ctrl3 + ctrl10 for this query
+        // (GPIO + mech mouse buttons, 8 lines → 4 bytes).
+        mem[0x22] = 0x11;
+        mem[0x23] = 0x22;
+        mem[0x24] = 0x33;
+        mem[0x25] = 0x44;
+        let fake = FakeSmbus::new(mem, 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        let writes = fake.writes.lock();
+        for (cmd, b) in [(0x22u8, 0x11u8), (0x23, 0x22), (0x24, 0x33), (0x25, 0x44)] {
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [b])
+            {
+                return TestResult::Fail("F$30 control byte was not written back");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f30_control_writeback
+    );
+
+    fn smoke_smbus_rmi_attn_f01_reset_reruns_full_config() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("finger-down ATTN service failed");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => return TestResult::Fail("expected Down before the reset"),
+        }
+        // Distinctive F$30 control byte so the recovery's
+        // write-back is assertable.
+        fake.mem.lock()[0x22] = 0x11;
+        let n_writes = fake.writes.lock().len();
+        // The device resets: device status 0x81 (UNCONFIGURED
+        // + "Reset Occurred") and the F$01 source bit alone in
+        // the interrupt-status byte.
+        fake.mem.lock()[0x13] = 0x81;
+        fake.mem.lock()[0x14] = 0x02;
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("reset ATTN service failed");
+        }
+        // The recovery re-ran the whole config, not just the
+        // F$01 control byte: the IRQ mask and the F$30 control
+        // block were written back too.
+        let writes = fake.writes.lock();
+        let tail = &writes[n_writes..];
+        if !tail
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x07])
+        {
+            return TestResult::Fail("reset recovery must re-program the IRQ mask");
+        }
+        if !tail
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x22 && d.as_slice() == [0x11])
+        {
+            return TestResult::Fail("reset recovery must re-write the F$30 control block");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f01_reset_reruns_full_config
     );
 }
 

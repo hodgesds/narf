@@ -51,14 +51,14 @@ use alloc::vec::Vec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, find_function,
-    parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ProductInfo,
-    F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
-    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
-    F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
-    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
-    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
-    RMI_REG_DESC_STRUCT_MAX,
+    build_interrupt_map, f01_probe_ctrl0, f12_sensor_from_descriptors, f30_control_size,
+    find_function, parse_register_descriptor, register_descriptor_header, F01DeviceStatus,
+    F01ProductInfo, F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe,
+    Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL,
+    F11_2D_TOUCHPAD, F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
+    F12_CTRL_DRIBBLE, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F12_QUERY_HAS_DRIBBLE,
+    F30_GPIO_LED, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET,
+    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
@@ -985,17 +985,136 @@ impl<'d> HidRmiSession<'d> {
         f12_sensor_from_descriptors(&ctrl_desc, &data_desc, &buf[..item.reg_size])
     }
 
+    /// Async mirror of `crate::rmi4_core::apply_f01_config`:
+    /// read-modify-write the F$01 control byte, dummy IRQ read,
+    /// then fail when the device still reports UNCONFIGURED.
+    /// Returns whether a stale sleep mode was cleared.
+    async fn apply_f01_config(&mut self, probe: &Rmi4DeviceProbe) -> Result<bool, TransportError> {
+        let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+            .copied()
+            .ok_or(TransportError::Protocol)?;
+        let mut current = [0u8; 1];
+        self.read_block(f01.control_base as u16, &mut current)
+            .await?;
+        let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+        self.write_block(f01.control_base as u16, &[ctrl]).await?;
+        let mut irq = [0u8; 1];
+        self.read_block(f01.data_base as u16 + 1, &mut irq).await?;
+        let mut status = [0u8; 1];
+        self.read_block(f01.data_base as u16, &mut status).await?;
+        if F01DeviceStatus::decode(status[0]).unconfigured {
+            return Err(TransportError::Protocol);
+        }
+        Ok(stale_sleep)
+    }
+
+    /// Async mirror of `crate::rmi4_core::apply_irq_mask`:
+    /// read-modify-write the F$01 IRQ-enable mask with the
+    /// sources the pumps dispatch on.
+    async fn apply_irq_mask(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+            .copied()
+            .ok_or(TransportError::Protocol)?;
+        let mut serviced = probe.source_mask_for(F01_DEVICE_CONTROL);
+        serviced |= probe.source_mask_for(F11_2D_TOUCHPAD);
+        serviced |= probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
+        serviced |= probe.source_mask_for(F30_GPIO_LED);
+        if serviced == 0 {
+            return Ok(());
+        }
+        let mut current = [0u8; 1];
+        self.read_block(f01.control_base as u16 + 1, &mut current)
+            .await?;
+        let mask = current[0] | serviced;
+        self.write_block(f01.control_base as u16 + 1, &[mask]).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f11`.
+    async fn configure_f11(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f11) = probe.f11.as_ref() else {
+            return Ok(());
+        };
+        let mut ctrl = [0u8; F11_CTRL_REG_COUNT];
+        self.read_block(f11.control_base as u16, &mut ctrl).await?;
+        self.write_block(f11.control_base as u16, &ctrl).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f12`.
+    async fn configure_f12(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f12) = probe.f12.as_ref() else {
+            return Ok(());
+        };
+        let mut query0 = [0u8; 1];
+        self.read_block(f12.query_base as u16, &mut query0).await?;
+        if (query0[0] & F12_QUERY_HAS_DRIBBLE) == 0 {
+            return Ok(());
+        }
+        let Ok(desc) = self
+            .read_register_descriptor(f12.query_base as u16 + 4)
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(item) = desc.item(F12_CTRL_DRIBBLE) else {
+            return Ok(());
+        };
+        let Some(offset) = desc.reg_offset(F12_CTRL_DRIBBLE) else {
+            return Ok(());
+        };
+        let size = item.reg_size.min(3);
+        let mut buf = [0u8; 3];
+        self.read_block(f12.control_base as u16 + offset as u16, &mut buf[..size])
+            .await?;
+        self.write_block(f12.control_base as u16 + offset as u16, &mut buf[..size])
+            .await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f30`.
+    async fn configure_f30(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f30) = probe.f30.as_ref() else {
+            return Ok(());
+        };
+        let mut qbuf = [0u8; 2];
+        self.read_block(f30.query_base as u16, &mut qbuf).await?;
+        let query = F30Query::decode(&qbuf).map_err(|_| TransportError::Protocol)?;
+        let size = f30_control_size(&query);
+        let mut ctrl = alloc::vec![0u8; size];
+        self.read_block(f30.control_base as u16, &mut ctrl).await?;
+        self.write_block(f30.control_base as u16, &ctrl).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_functions`:
+    /// run the whole per-function config (issue #2776) — F$01
+    /// control, IRQ mask, F$11, F$12, F$30 — stopping at the
+    /// first error. Returns the F$01 step's stale-sleep flag.
+    /// Used by [`HidRmiSession::probe`] and by the HID pump's
+    /// reset recovery (`i2c_hid_bind::pump_rmi_attn`), the
+    /// async counterpart of `recover_from_reset`.
+    pub(crate) async fn configure_functions(
+        &mut self,
+        probe: &Rmi4DeviceProbe,
+    ) -> Result<bool, TransportError> {
+        let stale_sleep = self.apply_f01_config(probe).await?;
+        self.apply_irq_mask(probe).await?;
+        self.configure_f11(probe).await?;
+        self.configure_f12(probe).await?;
+        self.configure_f30(probe).await?;
+        Ok(stale_sleep)
+    }
+
     /// Probe the device: set RMI mode with ATTN reports, walk the
     /// page-0 PDT, read the F$01 product-info query block, and
     /// decode the F$11/F$12 sensor-maximum queries. A sensor
     /// whose limits fail to decode is dropped from the probe
     /// (issue #2778; Linux fails that function probe instead of
     /// binding it on placeholder maxima), and the probe fails
-    /// when no usable 2D sensor is left.
+    /// when no usable 2D sensor is left — then runs the whole
+    /// per-function config (issue #2776).
     /// Returns the shared [`Rmi4DeviceProbe`] the bind pump and
     /// the SMBus transport both consume. Fails when the device
-    /// does not answer in RMI mode or has no F$01 function — the
-    /// caller then falls back to generic HID routing.
+    /// does not answer in RMI mode, has no F$01 function, or the
+    /// config fails — the caller then falls back to generic HID
+    /// routing.
     pub async fn probe(&mut self) -> Result<Rmi4DeviceProbe, TransportError> {
         use core::fmt::Write as _;
         self.set_mode(RMI_MODE_ATTN_REPORTS).await?;
@@ -1085,28 +1204,7 @@ impl<'d> HidRmiSession<'d> {
         if f11.is_none() && f12.is_none() {
             return Err(TransportError::Protocol);
         }
-        // F$01 status at bring-up (issue #2774, Linux
-        // `rmi_f01_probe` reads the status at `rmi_f01.c:553`):
-        // a device that reset before probe finished reports
-        // UNCONFIGURED here. Recover the same way the ATTN path
-        // does (Linux `rmi_hid_reset`, `hid-rmi.c:507`): drop
-        // the stale page cache, re-set ATTN mode, and re-apply
-        // the F$01 control byte. A failed status read proceeds
-        // as before — the first F$01-source ATTN runs the full
-        // recovery if the device is still unconfigured.
-        let mut status = [0u8; 1];
-        let reset_at_probe = self
-            .read_block(f01.data_base as u16, &mut status)
-            .await
-            .is_ok()
-            && F01DeviceStatus::decode(status[0]).reset_detected();
-        if reset_at_probe {
-            self.invalidate_page_cache();
-            let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
-            let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-            let _ = self.write_block(f01.control_base as u16, &[ctrl]).await;
-        }
-        Ok(Rmi4DeviceProbe {
+        let probe = Rmi4DeviceProbe {
             table,
             product,
             f11,
@@ -1116,7 +1214,37 @@ impl<'d> HidRmiSession<'d> {
             f11_sensor,
             f12_sensor,
             interrupt_map,
-        })
+        };
+        // F$01 status at bring-up (issue #2774): a device that
+        // reset before probe finished reports UNCONFIGURED here.
+        // Recover the way the ATTN path does (Linux
+        // `rmi_hid_reset`, `hid-rmi.c:507`): drop the stale page
+        // cache and re-set ATTN mode, then run the whole
+        // per-function config (issue #2776). A failed config
+        // fails probe, the way Linux's `rmi_f01_probe` fails on
+        // unconfigured status (`rmi_f01.c:1012`). A failed
+        // status read proceeds as before — the first
+        // F$01-source ATTN runs the full recovery if the device
+        // is still unconfigured.
+        let mut status = [0u8; 1];
+        let reset_at_probe = self
+            .read_block(f01.data_base as u16, &mut status)
+            .await
+            .is_ok()
+            && F01DeviceStatus::decode(status[0]).reset_detected();
+        if reset_at_probe {
+            self.invalidate_page_cache();
+            let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
+        }
+        let stale_sleep = self.configure_functions(&probe).await?;
+        if stale_sleep {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  hid-rmi: WARNING: Non-zero sleep mode found. Clearing...",
+            );
+        }
+        Ok(probe)
     }
 }
 
