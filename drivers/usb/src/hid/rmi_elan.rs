@@ -131,10 +131,10 @@ use narf_input_driver::{
     },
     hid_rmi::{self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport},
     rmi4_core::{
-        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function, walk_pdt_page,
-        F01ProductInfo, F12SensorInfo, F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL,
-        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED,
-        RMI4_FALLBACK_MAX_COUNT,
+        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
+        read_f01_product_info, walk_pdt_page, F01ProductInfo, F12SensorInfo, F30Query,
+        Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+        F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_MAX_COUNT,
     },
 };
 use narf_lib::sync::IrqSafeSpinLock;
@@ -769,9 +769,10 @@ impl RmiProbe {
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
-        let mut query = [0u8; 11];
-        transport.read_block(f01.query_base as u16, &mut query)?;
-        let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        // Full F$01 product info (issue #2779): the 21-byte
+        // basic query plus the conditional Query 42 / DS4 /
+        // package-ID / build-ID queries.
+        let product = read_f01_product_info(transport, f01.query_base as u16)?;
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
         let f30 = find_function(&table, F30_GPIO_LED).copied();
@@ -2141,10 +2142,15 @@ pub(crate) mod tests {
         page[s3 + 5] = F30_GPIO_LED;
         // Terminator (function_number = 0) at the next slot.
         page[s3 - PDT_ENTRY_SIZE + 5] = 0x00;
-        // F$01 product info at query base 0x10: manuf=1, props,
-        // firmware 0x1234, date, tester, serial.
-        page[0x10..0x10 + 11]
-            .copy_from_slice(&[0x01, 0x10, 0x34, 0x12, 24, 5, 29, 0x42, 0x42, 0xCA, 0xFE]);
+        // F$01 product info at query base 0x10 (21-byte basic
+        // block, issue #2779): manuf=1, Q1=0x10 (charger-input
+        // bit; no Query 42, so no conditional queries follow),
+        // productinfo 0x101, date 24/05/29, product ID
+        // "SYNA8002".
+        page[0x10..0x10 + 21].copy_from_slice(&[
+            0x01, 0x10, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
+        ]);
         // F$30 query at its query base 0x40: HAS_GPIO + 8 lines.
         page[0x40] = 0x08;
         page[0x40 + 1] = 0x08;

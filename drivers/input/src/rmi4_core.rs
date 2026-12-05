@@ -9,6 +9,9 @@
 //! event-types crate so they're reusable from the verification
 //! harness. This module adds:
 //!
+//!   * F$01 product-info decode: the 21-byte basic query plus
+//!     the conditional Query 42 / DS4 / package-ID / build-ID
+//!     queries (issue #2779, Linux `rmi_f01_read_properties`).
 //!   * F$12 modern 2D-sensor object decode (Win8+ "Synaptics modern"
 //!     touchpads — used by every ThinkPad / Yoga / Surface touchpad
 //!     since ~2014).
@@ -55,8 +58,10 @@ pub use narf_input::rmi4::{
 
 // ── F$01 Product info ──────────────────────────────────────────────
 //
-// Linux: `drivers/input/rmi4/rmi_f01.c` `rmi_f01_initialize()`
-// reads 11 query bytes starting at F01.query_base. We surface the
+// Linux: `drivers/input/rmi4/rmi_f01.c` `rmi_f01_read_properties()`
+// reads the 21-byte basic query block starting at
+// F01.query_base plus the conditional Query 42 / DS4 /
+// package-ID / build-ID queries (issue #2779). We surface the
 // fields touchpad userland cares about (manufacturer/product/fw
 // id) so the panel + a future "lsinput" syscall can report which
 // silicon shipped on this machine.
@@ -67,48 +72,155 @@ pub use narf_input::rmi4::{
 /// we expect to actually see in laptop hardware.
 pub const RMI_MANUFACTURER_SYNAPTICS: u8 = 1;
 
-/// F$01 product-info block — decoded from the first 11 query
-/// registers (`Query 0` … `Query 10`).
+/// Length of the F$01 basic query block (Q0..Q20), Linux
+/// `RMI_F01_BASIC_QUERY_LEN` in `rmi_f01.c:44` (v7.4-rc5
+/// `fe6ff8d5`).
+pub const RMI_F01_BASIC_QUERY_LEN: usize = 21;
+
+/// Length of the F$01 product-ID string (Q11..Q20), Linux
+/// `RMI_PRODUCT_ID_LENGTH` in `rmi_f01.c:15`.
+pub const RMI_PRODUCT_ID_LENGTH: usize = 10;
+
+/// F$01 Query 1 capability bits, Linux `RMI_F01_QRY1_*` in
+/// `rmi_f01.c:29-36`.
+pub mod f01_query1 {
+    /// Custom (non-RMI4) register map.
+    pub const CUSTOM_MAP: u8 = 1 << 0;
+    /// Non-compliant with the RMI4 spec.
+    pub const NON_COMPLIANT: u8 = 1 << 1;
+    /// Long-term-support firmware (LTS) present.
+    pub const HAS_LTS: u8 = 1 << 2;
+    /// A sensor-ID query byte follows the basic query block.
+    pub const HAS_SENSOR_ID: u8 = 1 << 3;
+    /// Charger-input bit supported.
+    pub const HAS_CHARGER_INP: u8 = 1 << 4;
+    /// Adjustable doze interval supported.
+    pub const HAS_ADJ_DOZE: u8 = 1 << 5;
+    /// Adjustable doze holdoff supported.
+    pub const HAS_ADJ_DOZE_HOFF: u8 = 1 << 6;
+    /// A Query 42 byte follows the basic query block (and the
+    /// sensor-ID byte, when present).
+    pub const HAS_QUERY42: u8 = 1 << 7;
+}
+
+/// Mask for the F$01 product-info bytes (Q2/Q3), Linux
+/// `RMI_F01_QRY2_PRODINFO_MASK` in `rmi_f01.c:42`.
+pub const F01_QRY2_PRODINFO_MASK: u8 = 0x7f;
+
+/// Masks for the F$01 date-code bytes (Q5/Q6/Q7), Linux
+/// `RMI_F01_QRY5_YEAR_MASK` / `RMI_F01_QRY6_MONTH_MASK` /
+/// `RMI_F01_QRY7_DAY_MASK` in `rmi_f01.c:38-40`.
+pub const F01_QRY5_YEAR_MASK: u8 = 0x1f;
+pub const F01_QRY6_MONTH_MASK: u8 = 0x0f;
+pub const F01_QRY7_DAY_MASK: u8 = 0x1f;
+
+/// F$01 product-info block — decoded from the 21-byte basic
+/// query block (`Query 0` … `Query 20`) plus the conditional
+/// queries that follow it (see [`F01ExtendedQuery`]).
+///
+/// Linux: `rmi_f01_read_properties` (`rmi_f01.c:137`).
 ///
 /// ```text
-///   Q0  Manufacturer ID
-///   Q1  Properties (bit 5 = HAS_SENSOR_ID, bit 4 = HAS_PRODUCT_PROPERTIES2,
-///                   bit 3 = HAS_LTS, etc.)
-///   Q2  Product Info byte 0 (firmware revision low)
-///   Q3  Product Info byte 1 (firmware revision high)
-///   Q4-Q6  Date code (year, month, day)
-///   Q7-Q8  Tester ID
-///   Q9-Q10 Serial number low / high
+///   Q0   Manufacturer ID
+///   Q1   Properties (see `f01_query1`: bit 2 = HAS_LTS,
+///                   bit 3 = HAS_SENSOR_ID, bit 5 = HAS_ADJ_DOZE,
+///                   bit 6 = HAS_ADJ_DOZE_HOFF, bit 7 = HAS_QUERY42)
+///   Q2   Product info byte 0 (masked 0x7f, high 7 bits)
+///   Q3   Product info byte 1 (masked 0x7f, low 7 bits)
+///   Q4   (unused by Linux)
+///   Q5   Date code year (masked 0x1f; "20YY")
+///   Q6   Date code month (masked 0x0f)
+///   Q7   Date code day (masked 0x1f)
+///   Q8-Q10 (unused by Linux)
+///   Q11-Q20 Product-ID string (10 bytes, NUL-terminated)
 /// ```
+///
+/// The old NARF decode read only 11 bytes and mis-mapped the
+/// block: `firmware_id` was the LE16 of Q2/Q3 (Linux's
+/// `productinfo`), the date came from Q4–Q6 instead of Q5–Q7,
+/// and the Q1 bit comments mislabelled bit 5 as HAS_SENSOR_ID.
+/// The firmware revision lives in the build-ID query, not in
+/// the basic block — see [`F01ExtendedQuery`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct F01ProductInfo {
     pub manufacturer_id: u8,
+    /// Raw Q1 properties byte (see `f01_query1`).
     pub properties: u8,
-    pub firmware_id: u16,
+    /// Product info: `((Q2 & 0x7f) << 7) | (Q3 & 0x7f)`.
+    /// This is NOT the firmware revision.
+    pub productinfo: u16,
+    /// Date of manufacture, masked per Linux (`20YY/MM/DD`).
     pub year: u8,
     pub month: u8,
     pub day: u8,
-    pub tester_id: u16,
-    pub serial: u16,
+    /// Product-ID string, Q11..Q20 plus a NUL terminator
+    /// (Linux `product_id[RMI_PRODUCT_ID_LENGTH + 1]`).
+    pub product_id: [u8; RMI_PRODUCT_ID_LENGTH + 1],
+    /// Firmware ID from the build-ID query:
+    /// `b0 | (b1 << 8) | (b2 * 65536)`. Zero when the device
+    /// exposes no build-ID query (no DS4 queries, or DS4
+    /// Query 0 bit 1 clear).
+    pub firmware_id: u32,
+    /// Package ID from the package-ID query (LE64). Zero when
+    /// the device exposes no package-ID query.
+    pub package_id: u64,
+    /// LTS firmware present (Q1 bit 2).
+    pub has_lts: bool,
+    /// Adjustable doze interval supported (Q1 bit 5). Gates
+    /// the F$01 doze-interval control register.
+    pub has_adjustable_doze: bool,
+    /// Adjustable doze holdoff supported (Q1 bit 6). Gates
+    /// the F$01 doze-holdoff control register.
+    pub has_adjustable_doze_holdoff: bool,
+    /// A sensor-ID query byte follows the basic block (Q1
+    /// bit 3).
+    pub has_sensor_id: bool,
+    /// A Query 42 byte follows the basic block (Q1 bit 7).
+    pub has_query42: bool,
+    /// DS4 queries exist (Query 42 bit 0).
+    pub has_ds4_queries: bool,
+    /// A package-ID query exists (DS4 Query 0 bit 0).
+    pub has_package_id_query: bool,
+    /// A build-ID query exists (DS4 Query 0 bit 1).
+    pub has_build_id_query: bool,
 }
 
 impl F01ProductInfo {
-    /// Decode the 11-byte query block returned from
-    /// `F01.query_base` (registers Q0..Q10). Shorter buffers
+    /// Decode the 21-byte basic query block returned from
+    /// `F01.query_base` (registers Q0..Q20). Shorter buffers
     /// produce `Err(Rmi4Error::Short)`.
+    ///
+    /// This decodes only the basic block: the conditional
+    /// queries (sensor ID, Query 42, DS4, package/build ID)
+    /// are read and folded in by [`F01ExtendedQuery`]. Until
+    /// that runs, `firmware_id` / `package_id` stay zero and
+    /// the `has_*_query` flags stay false.
     pub fn decode(buf: &[u8]) -> Result<Self, Rmi4Error> {
-        if buf.len() < 11 {
+        if buf.len() < RMI_F01_BASIC_QUERY_LEN {
             return Err(Rmi4Error::Short);
         }
+        let q1 = buf[1];
+        let mut product_id = [0u8; RMI_PRODUCT_ID_LENGTH + 1];
+        product_id[..RMI_PRODUCT_ID_LENGTH].copy_from_slice(&buf[11..11 + RMI_PRODUCT_ID_LENGTH]);
         Ok(Self {
             manufacturer_id: buf[0],
-            properties: buf[1],
-            firmware_id: u16::from_le_bytes([buf[2], buf[3]]),
-            year: buf[4],
-            month: buf[5],
-            day: buf[6],
-            tester_id: u16::from_be_bytes([buf[7], buf[8]]),
-            serial: u16::from_be_bytes([buf[9], buf[10]]),
+            properties: q1,
+            productinfo: (((buf[2] & F01_QRY2_PRODINFO_MASK) as u16) << 7)
+                | (buf[3] & F01_QRY2_PRODINFO_MASK) as u16,
+            year: buf[5] & F01_QRY5_YEAR_MASK,
+            month: buf[6] & F01_QRY6_MONTH_MASK,
+            day: buf[7] & F01_QRY7_DAY_MASK,
+            product_id,
+            firmware_id: 0,
+            package_id: 0,
+            has_lts: q1 & f01_query1::HAS_LTS != 0,
+            has_adjustable_doze: q1 & f01_query1::HAS_ADJ_DOZE != 0,
+            has_adjustable_doze_holdoff: q1 & f01_query1::HAS_ADJ_DOZE_HOFF != 0,
+            has_sensor_id: q1 & f01_query1::HAS_SENSOR_ID != 0,
+            has_query42: q1 & f01_query1::HAS_QUERY42 != 0,
+            has_ds4_queries: false,
+            has_package_id_query: false,
+            has_build_id_query: false,
         })
     }
 
@@ -116,6 +228,208 @@ impl F01ProductInfo {
     pub fn is_synaptics(&self) -> bool {
         self.manufacturer_id == RMI_MANUFACTURER_SYNAPTICS
     }
+}
+
+/// Conditional F$01 queries that follow the 21-byte basic block,
+/// Linux `rmi_f01_read_properties` (`rmi_f01.c:137`).
+///
+/// The basic query's Q1 advertises which conditional queries
+/// exist; this state machine walks them in Linux's order and
+/// folds the results back into the [`F01ProductInfo`]:
+///
+/// ```text
+///   query_base + 21            basic block ends here
+///   [+1 when HAS_SENSOR_ID]    sensor-ID byte (skipped)
+///   [+1 when HAS_QUERY42]      Query 42: bit 0 = DS4 queries exist
+///   [+1 when DS4]              DS4 query length
+///   [+1 when length > 0]       DS4 Query 0: bit 0 = package-ID query,
+///                              bit 1 = build-ID query
+///   query_base + 17            product-info area:
+///     8 bytes when package-ID  package ID (LE64)
+///     3 bytes when build-ID    build ID → firmware_id
+///                              (read at prod_info_addr + 1 after a
+///                              package-ID read, exactly as Linux
+///                              does: `prod_info_addr++`)
+/// ```
+///
+/// One state machine serves all three probe sites — the sync
+/// `probe_device`, the async HID `probe`, and the USB
+/// `RmiProbe::probe` — each driving it with its own transport
+/// reads:
+///
+/// ```text
+///   let mut seq = F01ExtendedQuery::new(f01.query_base as u16, &product);
+///   while let Some((addr, len)) = seq.next_read() {
+///       let mut buf = [0u8; 8];
+///       transport.read_block(addr, &mut buf[..len])?;
+///       seq.feed(&buf[..len]);
+///   }
+///   seq.finish(&mut product);
+/// ```
+///
+/// A read failure propagates to the caller (Linux fails the
+/// probe the same way when any of these reads fails); a device
+/// that advertises none of the conditional queries needs no
+/// reads at all and `finish` is a no-op.
+#[derive(Debug)]
+pub struct F01ExtendedQuery {
+    /// Next query-register address to read.
+    offset: u16,
+    /// Product-info area address (`query_base + 17`),
+    /// advanced past a package-ID read.
+    prod_info_addr: u16,
+    step: F01ExtendedStep,
+    has_ds4_queries: bool,
+    has_package_id_query: bool,
+    has_build_id_query: bool,
+    package_id: u64,
+    firmware_id: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum F01ExtendedStep {
+    Query42,
+    Ds4Len,
+    Ds4Flags,
+    PackageId,
+    BuildId,
+    Done,
+}
+
+impl F01ExtendedQuery {
+    /// Start the conditional-query walk for the device whose
+    /// basic block decoded to `product`. `query_base` is the
+    /// F$01 query-base register from the PDT.
+    pub fn new(query_base: u16, product: &F01ProductInfo) -> Self {
+        let mut offset = query_base.wrapping_add(RMI_F01_BASIC_QUERY_LEN as u16);
+        if product.has_sensor_id {
+            offset = offset.wrapping_add(1);
+        }
+        let step = if product.has_query42 {
+            F01ExtendedStep::Query42
+        } else {
+            F01ExtendedStep::Done
+        };
+        Self {
+            offset,
+            prod_info_addr: query_base.wrapping_add(17),
+            step,
+            has_ds4_queries: false,
+            has_package_id_query: false,
+            has_build_id_query: false,
+            package_id: 0,
+            firmware_id: 0,
+        }
+    }
+
+    /// The next register read the walk needs — `(address,
+    /// byte count)` — or `None` when the walk is complete.
+    /// The largest read is the 8-byte package ID, so callers
+    /// can stage an 8-byte buffer.
+    pub fn next_read(&self) -> Option<(u16, usize)> {
+        match self.step {
+            F01ExtendedStep::Query42 => Some((self.offset, 1)),
+            F01ExtendedStep::Ds4Len => Some((self.offset, 1)),
+            F01ExtendedStep::Ds4Flags => Some((self.offset, 1)),
+            F01ExtendedStep::PackageId => Some((self.prod_info_addr, 8)),
+            F01ExtendedStep::BuildId => Some((self.prod_info_addr, 3)),
+            F01ExtendedStep::Done => None,
+        }
+    }
+
+    /// Feed the bytes returned by the last [`Self::next_read`]
+    /// read and advance the walk. `bytes` must hold at least
+    /// the requested count; extra bytes are ignored.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        match self.step {
+            F01ExtendedStep::Query42 => {
+                self.has_ds4_queries = bytes.first().copied().unwrap_or(0) & 1 != 0;
+                self.offset = self.offset.wrapping_add(1);
+                self.step = if self.has_ds4_queries {
+                    F01ExtendedStep::Ds4Len
+                } else {
+                    F01ExtendedStep::Done
+                };
+            }
+            F01ExtendedStep::Ds4Len => {
+                self.offset = self.offset.wrapping_add(1);
+                self.step = if bytes.first().copied().unwrap_or(0) > 0 {
+                    F01ExtendedStep::Ds4Flags
+                } else {
+                    F01ExtendedStep::Done
+                };
+            }
+            F01ExtendedStep::Ds4Flags => {
+                let flags = bytes.first().copied().unwrap_or(0);
+                self.has_package_id_query = flags & 1 != 0;
+                self.has_build_id_query = flags & (1 << 1) != 0;
+                self.step = if self.has_package_id_query {
+                    F01ExtendedStep::PackageId
+                } else if self.has_build_id_query {
+                    F01ExtendedStep::BuildId
+                } else {
+                    F01ExtendedStep::Done
+                };
+            }
+            F01ExtendedStep::PackageId => {
+                let mut raw = [0u8; 8];
+                let n = bytes.len().min(8);
+                raw[..n].copy_from_slice(&bytes[..n]);
+                self.package_id = u64::from_le_bytes(raw);
+                // Linux: `prod_info_addr++` after the
+                // package-ID read — the build-ID read lands
+                // one register past the package-ID start.
+                self.prod_info_addr = self.prod_info_addr.wrapping_add(1);
+                self.step = if self.has_build_id_query {
+                    F01ExtendedStep::BuildId
+                } else {
+                    F01ExtendedStep::Done
+                };
+            }
+            F01ExtendedStep::BuildId => {
+                let b0 = bytes.first().copied().unwrap_or(0) as u32;
+                let b1 = bytes.get(1).copied().unwrap_or(0) as u32;
+                let b2 = bytes.get(2).copied().unwrap_or(0) as u32;
+                self.firmware_id = b0 | (b1 << 8) | (b2 * 65536);
+                self.step = F01ExtendedStep::Done;
+            }
+            F01ExtendedStep::Done => {}
+        }
+    }
+
+    /// Fold the walked results into `product`. A no-op when
+    /// the device advertised no conditional queries.
+    pub fn finish(self, product: &mut F01ProductInfo) {
+        product.has_ds4_queries = self.has_ds4_queries;
+        product.has_package_id_query = self.has_package_id_query;
+        product.has_build_id_query = self.has_build_id_query;
+        product.package_id = self.package_id;
+        product.firmware_id = self.firmware_id;
+    }
+}
+
+/// Read the full F$01 product info over a synchronous transport:
+/// the 21-byte basic query block plus the conditional queries
+/// (see [`F01ExtendedQuery`]). Fails when any read fails —
+/// Linux fails the probe the same way. Used by the sync probe
+/// sites (`probe_device` and the USB `RmiProbe::probe`); the
+/// async HID probe drives the same state machine with its own
+/// reads.
+pub fn read_f01_product_info(
+    transport: &mut dyn Rmi4Transport,
+    query_base: u16,
+) -> Result<F01ProductInfo, TransportError> {
+    let mut query = [0u8; RMI_F01_BASIC_QUERY_LEN];
+    transport.read_block(query_base, &mut query)?;
+    let mut product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+    let mut seq = F01ExtendedQuery::new(query_base, &product);
+    while let Some((addr, len)) = seq.next_read() {
+        let mut buf = [0u8; 8];
+        transport.read_block(addr, &mut buf[..len])?;
+        seq.feed(&buf[..len]);
+    }
+    seq.finish(&mut product);
+    Ok(product)
 }
 
 // ── F$12 Modern 2D sensor objects ──────────────────────────────────
@@ -1415,9 +1729,7 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
     let f01 = find_function(&table, F01_DEVICE_CONTROL)
         .copied()
         .ok_or(TransportError::Protocol)?;
-    let mut query = [0u8; 11];
-    transport.read_block(f01.query_base as u16, &mut query)?;
-    let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+    let product = read_f01_product_info(transport, f01.query_base as u16)?;
     let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
     let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
     let f30 = find_function(&table, F30_GPIO_LED).copied();

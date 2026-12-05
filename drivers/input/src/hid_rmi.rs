@@ -53,11 +53,12 @@ use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
     build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, f30_build_key_map,
     f30_control_offsets, find_function, parse_register_descriptor, register_descriptor_header,
-    F01DeviceStatus, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
-    PdtEntry, Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError,
-    F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
-    F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
-    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
+    F01DeviceStatus, F01ExtendedQuery, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap,
+    F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError,
+    TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
+    F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING,
+    F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET,
+    PDT_LAST_SLOT_OFFSET, RMI_F01_BASIC_QUERY_LEN, RMI_REG_DESC_PRESENCE_MAX,
     RMI_REG_DESC_STRUCT_MAX,
 };
 
@@ -1022,9 +1023,21 @@ impl<'d> HidRmiSession<'d> {
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
-        let mut query = [0u8; 11];
+        // Full F$01 product info (issue #2779): the 21-byte
+        // basic query plus the conditional Query 42 / DS4 /
+        // package-ID / build-ID queries, driven through the
+        // shared `F01ExtendedQuery` state machine with this
+        // session's async reads.
+        let mut query = [0u8; RMI_F01_BASIC_QUERY_LEN];
         self.read_block(f01.query_base as u16, &mut query).await?;
-        let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        let mut product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        let mut seq = F01ExtendedQuery::new(f01.query_base as u16, &product);
+        while let Some((addr, len)) = seq.next_read() {
+            let mut buf = [0u8; 8];
+            self.read_block(addr, &mut buf[..len]).await?;
+            seq.feed(&buf[..len]);
+        }
+        seq.finish(&mut product);
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
         let f30 = find_function(&table, F30_GPIO_LED).copied();

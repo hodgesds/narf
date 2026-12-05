@@ -4676,7 +4676,7 @@ mod i2c_hid_touch_smokes {
         // Fake PDT, page 0, in scan order (offsets 0xE9 down):
         //   0xE9 F$12 (query 0x00, data 0x03, 1 source)
         //   0xE3 F$01 (query 0x10, 1 source)
-        //   0xDD F$30 (query 0x20, data 0x23, 1 source)
+        //   0xDD F$30 (query 0x26, data 0x23, 1 source)
         //   0xD7 terminator (function 0x00)
         // Interrupt map: F$12 → bit 0, F$01 → bit 1, F$30 → bit 2.
         fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
@@ -4714,11 +4714,15 @@ mod i2c_hid_touch_smokes {
             0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
         )));
         bus.stage_read(read_data_report(&pdt_entry(
-            0x20, 0x21, 0x22, 0x23, 0x01, 0x30,
+            0x26, 0x21, 0x22, 0x23, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        // 21-byte F$01 basic query (issue #2779): manuf 1, Q1
+        // 0x00 (no conditional queries), productinfo 0x101,
+        // date 24/05/29, product ID "SYNA8002".
         bus.stage_read(read_data_report(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
         // (7)-(8) F$30 control reads, in the probe's order
@@ -5169,7 +5173,7 @@ mod i2c_hid_touch_smokes {
         // Fake PDT, page 0, in scan order (offsets 0xE9 down):
         //   0xE9 F$11 (query 0x50, ctrl 0x52, data 0x60, 1 source)
         //   0xE3 F$01 (query 0x10, 1 source)
-        //   0xDD F$30 (query 0x20, data 0x80, 1 source)
+        //   0xDD F$30 (query 0x26, data 0x80, 1 source)
         //   0xD7 terminator (function 0x00)
         // Interrupt map: F$11 → bit 0, F$01 → bit 1, F$30 → bit 2.
         fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
@@ -5224,11 +5228,15 @@ mod i2c_hid_touch_smokes {
             0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
         )));
         bus.stage_read(read_data_report(&pdt_entry(
-            0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
+            0x26, 0x21, 0x22, 0x80, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        // 21-byte F$01 basic query (issue #2779): manuf 1, Q1
+        // 0x00 (no conditional queries), productinfo 0x101,
+        // date 24/05/29, product ID "SYNA8002".
         bus.stage_read(read_data_report(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
         // F$30 control reads, in the probe's order (issue
@@ -5452,20 +5460,35 @@ kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_three_function_walk);
 
 fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     use crate::rmi4_core::{F01ProductInfo, RMI_MANUFACTURER_SYNAPTICS};
-    // 11 query bytes: manuf=1, props=0x10, firmware=0x1234 (LE), date 24/05/29,
-    // tester=0x4242, serial=0xCAFE.
+    // 21-byte basic query block (Linux `rmi_f01_read_properties`):
+    // manuf=1, Q1=0xE4 (HAS_LTS | HAS_ADJ_DOZE | HAS_ADJ_DOZE_HOFF
+    // | HAS_QUERY42), productinfo 0x101 (Q2/Q3 masked 0x7f),
+    // date 24/05/29 from Q5/Q6/Q7, product ID "SYNA8002".
+    // The old 11-byte mapping (firmware from Q2/Q3, date from
+    // Q4–Q6, tester/serial from Q7–Q10) is gone: Linux reads
+    // none of those fields from the basic block.
     let buf = [
         RMI_MANUFACTURER_SYNAPTICS,
-        0x10,
-        0x34,
-        0x12,
-        24,
-        5,
-        29,
-        0x42,
-        0x42,
-        0xCA,
-        0xFE,
+        0xE4,
+        0x82,
+        0x01,
+        0x00,
+        0x18,
+        0x05,
+        0x1D,
+        0xAA,
+        0xBB,
+        0xCC,
+        b'S',
+        b'Y',
+        b'N',
+        b'A',
+        b'8',
+        b'0',
+        b'0',
+        b'2',
+        0x00,
+        0x00,
     ];
     let p = match F01ProductInfo::decode(&buf) {
         Ok(p) => p,
@@ -5474,18 +5497,169 @@ fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     if !p.is_synaptics() {
         return TestResult::Fail("expected Synaptics manuf");
     }
-    if p.firmware_id != 0x1234 {
-        return TestResult::Fail("firmware id");
+    if p.productinfo != 0x101 {
+        return TestResult::Fail("productinfo must be ((Q2 & 0x7f) << 7) | (Q3 & 0x7f)");
     }
     if p.year != 24 || p.month != 5 || p.day != 29 {
-        return TestResult::Fail("date");
+        return TestResult::Fail("date must come from Q5/Q6/Q7");
     }
-    if p.tester_id != 0x4242 || p.serial != 0xCAFE {
-        return TestResult::Fail("tester/serial");
+    if p.product_id != *b"SYNA8002\0\0\0" {
+        return TestResult::Fail("product ID must be Q11..Q20, NUL-terminated");
+    }
+    // The basic block carries no firmware/package ID: those
+    // come from the conditional queries (`F01ExtendedQuery`).
+    if p.firmware_id != 0 || p.package_id != 0 {
+        return TestResult::Fail("firmware/package ID must be 0 before the extended walk");
+    }
+    if !p.has_lts || !p.has_adjustable_doze || !p.has_adjustable_doze_holdoff {
+        return TestResult::Fail("doze/LTS capability bits wrong");
+    }
+    if !p.has_query42 || p.has_sensor_id || p.has_ds4_queries {
+        return TestResult::Fail("query42/sensor-ID/DS4 flags wrong");
+    }
+    // The old 11-byte block is no longer a valid basic query.
+    if F01ProductInfo::decode(&buf[..11]).is_ok() {
+        return TestResult::Fail("11-byte buffer must be Short");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_product_info_decode);
+
+/// Issue #2779: the conditional F$01 queries after the basic
+/// block (Linux `rmi_f01_read_properties`). Drive the shared
+/// `F01ExtendedQuery` state machine with canned register
+/// bytes — no transport — through every branch: no Query 42
+/// (no reads at all), the full walk with a sensor-ID skip and
+/// package + build IDs, a zero DS4 length (walk ends), and a
+/// build-only DS4 (no package read).
+fn smoke_rmi4_f01_extended_query_walk() -> TestResult {
+    use crate::rmi4_core::{F01ExtendedQuery, F01ProductInfo};
+    // 21-byte basic block with a chosen Q1; everything else
+    // zero (manufacturer 1, product ID blank).
+    let basic = |q1: u8| {
+        let mut buf = [0u8; 21];
+        buf[0] = 0x01;
+        buf[1] = q1;
+        buf
+    };
+    // (A) No Query 42, no sensor ID: the walk needs no reads.
+    let mut product = match F01ProductInfo::decode(&basic(0x00)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case A decode"),
+    };
+    let seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case A must need no reads");
+    }
+    seq.finish(&mut product);
+    if product.firmware_id != 0 || product.package_id != 0 || product.has_ds4_queries {
+        return TestResult::Fail("case A must leave the extended fields zero");
+    }
+    // (B) Full walk: sensor ID + Query 42 + DS4 (len 1, flags
+    // package + build) at query base 0x10.
+    let mut product = match F01ProductInfo::decode(&basic(0x88)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case B decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    // Sensor-ID byte at query_base + 21 is skipped: first
+    // read is Query 42 at 0x26.
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case B must read Query 42 at 0x26");
+    }
+    seq.feed(&[0x01]); // DS4 queries exist
+    if seq.next_read() != Some((0x27, 1)) {
+        return TestResult::Fail("case B must read the DS4 length at 0x27");
+    }
+    seq.feed(&[0x01]); // DS4 length > 0
+    if seq.next_read() != Some((0x28, 1)) {
+        return TestResult::Fail("case B must read the DS4 flags at 0x28");
+    }
+    seq.feed(&[0x03]); // package-ID + build-ID queries exist
+    if seq.next_read() != Some((0x21, 8)) {
+        return TestResult::Fail("case B must read the package ID at 0x21");
+    }
+    seq.feed(&[0x32, 0x34, 0x12, 0x01, 0x07, 0x01, 0x01, 0x03]);
+    // Linux reads the build ID at prod_info_addr + 1 after the
+    // package-ID read (`prod_info_addr++`).
+    if seq.next_read() != Some((0x22, 3)) {
+        return TestResult::Fail("case B must read the build ID at 0x22");
+    }
+    seq.feed(&[0x34, 0x12, 0x01]);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case B must be done after the build ID");
+    }
+    seq.finish(&mut product);
+    if !product.has_ds4_queries || !product.has_package_id_query || !product.has_build_id_query {
+        return TestResult::Fail("case B must set the DS4/package/build flags");
+    }
+    if product.package_id != 0x0301_0107_0112_3432 {
+        return TestResult::Fail("case B package ID wrong");
+    }
+    if product.firmware_id != 0x011234 {
+        return TestResult::Fail("case B firmware ID must come from the build ID");
+    }
+    // (C) DS4 length 0: the walk ends with no package/build
+    // reads, but DS4 itself was advertised.
+    let mut product = match F01ProductInfo::decode(&basic(0x80)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case C decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read() != Some((0x25, 1)) {
+        return TestResult::Fail("case C must read Query 42 at 0x25");
+    }
+    seq.feed(&[0x01]);
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case C must read the DS4 length at 0x26");
+    }
+    seq.feed(&[0x00]); // DS4 length 0 → no flags byte, no IDs
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case C must be done after a zero DS4 length");
+    }
+    seq.finish(&mut product);
+    if !product.has_ds4_queries || product.has_package_id_query || product.has_build_id_query {
+        return TestResult::Fail("case C flags wrong");
+    }
+    if product.firmware_id != 0 || product.package_id != 0 {
+        return TestResult::Fail("case C must leave the IDs zero");
+    }
+    // (D) Build-only DS4 (flags 0x02): no package read — the
+    // build ID comes straight from the product-info area.
+    let mut product = match F01ProductInfo::decode(&basic(0x80)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case D decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read() != Some((0x25, 1)) {
+        return TestResult::Fail("case D must read Query 42 at 0x25");
+    }
+    seq.feed(&[0x01]); // DS4 exists
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case D must read the DS4 length at 0x26");
+    }
+    seq.feed(&[0x01]); // DS4 length > 0
+    if seq.next_read() != Some((0x27, 1)) {
+        return TestResult::Fail("case D must read the DS4 flags at 0x27");
+    }
+    seq.feed(&[0x02]); // build-ID query only
+    if seq.next_read() != Some((0x21, 3)) {
+        return TestResult::Fail("case D must read the build ID at 0x21");
+    }
+    seq.feed(&[0x34, 0x12, 0x01]);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case D must be done after the build ID");
+    }
+    seq.finish(&mut product);
+    if product.has_package_id_query || !product.has_build_id_query {
+        return TestResult::Fail("case D flags wrong");
+    }
+    if product.package_id != 0 || product.firmware_id != 0x011234 {
+        return TestResult::Fail("case D IDs wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_extended_query_walk);
 
 fn smoke_rmi4_f11_finger_decode() -> TestResult {
     use narf_input::rmi4::{Finger, TouchpadReport};
@@ -5873,26 +6047,32 @@ impl crate::rmi4_core::Rmi4Transport for MemTransport {
 /// Page-0 image with F$11 + F$12 sensor maxima wired up (see
 /// [`MemTransport`]): PDT entries (F$12 @ 0xE9, F$11 @ 0xE3,
 /// F$01 @ 0xDD, F$30 @ 0xD7, terminator @ 0xD1), the F$01
-/// query (manufacturer 1) at 0x10, the F$30 query (8 lines)
-/// at 0x20, F$11 Query 1 (4 → 5 fingers) at 0x51 with
-/// control maxima 0x0C80 x 0x0960 at 0x58/0x5A, and the F$12
-/// descriptors (control register 0, size 1, precedes register
-/// 8 so the Control-8 read lands at offset 1 — this pins the
-/// byte-sum offset, not a register count; data register 1,
-/// 80 bytes, 10 subpackets) with Control-8 maxima
-/// 0x1234 x 0x2345 at control_base + 1 (0x81).
+/// query (manufacturer 1, 21-byte basic block) at 0x10, the
+/// F$30 query (8 lines) at 0x26 — past the 21-byte F$01 block
+/// (0x10..0x24) so the two query blocks do not overlap — F$11
+/// Query 1 (4 → 5 fingers) at 0x51 with control maxima 0x0C80
+/// x 0x0960 at 0x58/0x5A, and the F$12 descriptors (control
+/// register 0, size 1, precedes register 8 so the Control-8
+/// read lands at offset 1 — this pins the byte-sum offset, not
+/// a register count; data register 1, 80 bytes, 10 subpackets)
+/// with Control-8 maxima 0x1234 x 0x2345 at control_base + 1
+/// (0x81).
 fn mem_transport_with_sensor_maxima() -> MemTransport {
     let mut mem = [0u8; 256];
     // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
     mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x80, 0x33, 0x01, 0x12]);
     mem[0xE3..0xE9].copy_from_slice(&[0x50, 0x51, 0x52, 0x53, 0x01, 0x11]);
     mem[0xDD..0xE3].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-    mem[0xD7..0xDD].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x01, 0x30]);
+    mem[0xD7..0xDD].copy_from_slice(&[0x26, 0x27, 0x22, 0x23, 0x01, 0x30]);
     // Terminator at 0xD1 stays zero (function 0x00).
-    mem[0x10..0x1B].copy_from_slice(&[
-        0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+    // F$01 basic query: manuf 1, Q1 0x00 (no conditional
+    // queries), productinfo 0x101, date 24/05/29, product ID
+    // "SYNA8002".
+    mem[0x10..0x25].copy_from_slice(&[
+        0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N', b'A',
+        b'8', b'0', b'0', b'2', 0x00, 0x00,
     ]);
-    mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+    mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
     // F$30 control block (query 0x48 = HAS_GPIO +
     // HAS_MECH_MOUSE_BTNS, 8 lines, no LED): ctrl1 at
     // control_base + 0 (0x22), ctrl2 (direction) at +1
@@ -6254,6 +6434,110 @@ fn smoke_rmi4_f30_single_button_is_buttonpad() -> TestResult {
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_f30_single_button_is_buttonpad
+);
+
+/// Page-0 image for the F$01 extended-query probe test (issue
+/// #2779): same PDT/sensor layout as
+/// [`mem_transport_with_sensor_maxima`], but the F$01 basic
+/// query advertises Query 42 (Q1 = 0x80) with a build-only DS4
+/// (flags 0x02), and the F$30 query moves to 0x29 — past the
+/// conditional query bytes (Query 42 at 0x25, DS4 length at
+/// 0x26, DS4 flags at 0x27).
+///
+/// The product-info area (query_base + 17 = 0x21) overlaps the
+/// product-ID string tail on the wire: Linux reads the build
+/// ID from the same registers that hold product-ID bytes 7..9,
+/// so the fixture's tail bytes `[0x34, 0x12, 0x01]` are both
+/// the product-ID tail and the build ID (firmware 0x011234).
+/// The F$11/F$12 sensor setup is copied from the maxima
+/// fixture so the test also proves the extended reads do not
+/// disturb the rest of the probe.
+fn mem_transport_with_f01_extended_queries() -> MemTransport {
+    let mut mem = [0u8; 256];
+    // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+    mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x80, 0x33, 0x01, 0x12]);
+    mem[0xE3..0xE9].copy_from_slice(&[0x50, 0x51, 0x52, 0x53, 0x01, 0x11]);
+    mem[0xDD..0xE3].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
+    mem[0xD7..0xDD].copy_from_slice(&[0x29, 0x2A, 0x22, 0x23, 0x01, 0x30]);
+    // Terminator at 0xD1 stays zero (function 0x00).
+    // F$01 basic query: manuf 1, Q1 0x80 (HAS_QUERY42),
+    // productinfo 0x101, date 24/05/29, product-ID tail
+    // [0x34, 0x12, 0x01] doubling as the build ID.
+    mem[0x10..0x25].copy_from_slice(&[
+        0x01, 0x80, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N', b'A',
+        b'8', b'0', 0x34, 0x12, 0x01, 0x00,
+    ]);
+    // Conditional queries: Query 42 (DS4 exists), DS4 length
+    // 1, DS4 flags 0x02 (build-ID query only).
+    mem[0x25] = 0x01;
+    mem[0x26] = 0x01;
+    mem[0x27] = 0x02;
+    mem[0x29..0x2B].copy_from_slice(&[0x48, 0x08]);
+    // F$11: Query 1 at 0x51 (nr_fingers = 4 → 5 fingers),
+    // maxima at control_base + 6 (0x58) / + 8 (0x5A).
+    mem[0x51] = 0x04;
+    mem[0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
+    // F$12: Query 0 at 0x30 (descriptors present).
+    mem[0x30] = 0x01;
+    // Descriptor size bytes (plain registers).
+    mem[0x34] = 0x03; // control descriptor: 3-byte presence
+    mem[0x37] = 0x02; // data descriptor: 2-byte presence
+                      // Control 8 (sensor tuning) at control_base + 1 (0x81):
+                      // maxima 0x1234 x 0x2345 in the first 4 bytes.
+    mem[0x81..0x85].copy_from_slice(&[0x34, 0x12, 0x45, 0x23]);
+    MemTransport {
+        mem,
+        packets: &[
+            // Control descriptor presence at 0x35: structure
+            // size 4, bitmap regs {0, 8}.
+            (0x35, &[0x04, 0x01, 0x01]),
+            // Control descriptor structure at 0x36: reg 0
+            // (size 1, 1 subpacket), reg 8 (size 15,
+            // subpackets 0–4).
+            (0x36, &[0x01, 0x01, 0x0F, 0x1F]),
+            // Data descriptor presence at 0x38: structure
+            // size 3, bitmap regs {1}.
+            (0x38, &[0x03, 0x02]),
+            // Data descriptor structure at 0x39: reg 1
+            // (size 80, subpackets 0–9 → 10 objects).
+            (0x39, &[0x50, 0xFF, 0x07]),
+        ],
+    }
+}
+
+fn smoke_rmi4_probe_reads_f01_extended_queries() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_f01_extended_queries();
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the extended-query image"),
+    };
+    // The firmware ID comes from the build-ID query, not from
+    // Q2/Q3 (those are the productinfo field now).
+    if probe.product.firmware_id != 0x011234 {
+        return TestResult::Fail("firmware ID must come from the build-ID query");
+    }
+    if probe.product.productinfo != 0x101 {
+        return TestResult::Fail("productinfo must be ((Q2 & 0x7f) << 7) | (Q3 & 0x7f)");
+    }
+    if probe.product.package_id != 0 || probe.product.has_package_id_query {
+        return TestResult::Fail("build-only DS4 must leave the package ID unset");
+    }
+    if !probe.product.has_query42
+        || !probe.product.has_ds4_queries
+        || !probe.product.has_build_id_query
+    {
+        return TestResult::Fail("query42/DS4/build flags wrong");
+    }
+    // The extended reads must not disturb the sensor decode.
+    if probe.sensor_axis_maxima() != (0x1234, 0x2345) || probe.sensor_slots() != 10 {
+        return TestResult::Fail("sensor maxima / slots wrong after the extended walk");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_probe_reads_f01_extended_queries
 );
 
 /// Issue #2771: the shared RMI4 pump must emit no synthetic
@@ -11152,20 +11436,22 @@ mod smbus_rmi_smokes {
 
     /// Standard Synaptics page-0 image shared by the fixtures:
     /// PDT entries (F$12 @ 0xE9, F$01 @ 0xE3, F$30 @ 0xDD,
-    /// terminator @ 0xD7), the F$01 query (manufacturer 1) at
-    /// 0x10, the F$30 query (8 lines) at 0x20, and one F$12
-    /// finger object at data base 0x03.
+    /// terminator @ 0xD7), the F$01 query (manufacturer 1,
+    /// 21-byte basic block) at 0x10, the F$30 query (8 lines)
+    /// at 0x26 — past the 21-byte F$01 block (0x10..0x24) —
+    /// and one F$12 finger object at data base 0x03.
     fn synaptics_page0() -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x03, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x23, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         mem[0x03..0x0B].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
         // F$12 descriptors (issue #2778: the probe now decodes
         // them for real — a query0 of 0x00 would decline the
@@ -11197,29 +11483,30 @@ mod smbus_rmi_smokes {
     /// (40-byte) F$12 read would decode query bytes as phantom
     /// fingers; this image lays the blocks out separately:
     /// PDT entries (F$12 @ 0xE9, F$01 @ 0xE3, F$30 @ 0xDD,
-    /// terminator @ 0xD7), the F$01 query (manufacturer 1) at
-    /// 0x10, the F$30 query (8 lines) at 0x20, F$01 data
-    /// (device status 0x13, interrupt status 0x14), F$12 Data 1
-    /// (5 objects) at 0x40, F$30 data at 0x70. `status` is the
-    /// F$01 interrupt-status byte; `f30_data` the F$30 button
-    /// bitmap (active-low). The F$12 query/descriptor block at
-    /// 0x30..0x3F and the Control-8 tuning at 0x69 carry real
-    /// descriptors (issue #2778 — the probe decodes them now),
-    /// maxima (0xFFFF, 0xFFFF), 5 objects; the descriptor
-    /// structure read runs 0x39..0x48 but the parser consumes
-    /// only its first 6 bytes, so the finger bytes at 0x40 are
-    /// never parsed as structure.
+    /// terminator @ 0xD7), the F$01 query (manufacturer 1,
+    /// 21-byte basic block) at 0x10, the F$30 query (8 lines)
+    /// at 0x26, F$01 data (device status 0x13, interrupt status
+    /// 0x14), F$12 Data 1 (5 objects) at 0x40, F$30 data at
+    /// 0x70. `status` is the F$01 interrupt-status byte;
+    /// `f30_data` the F$30 button bitmap (active-low). The F$12
+    /// query/descriptor block at 0x30..0x3F and the Control-8
+    /// tuning at 0x69 carry real descriptors (issue #2778 —
+    /// the probe decodes them now), maxima (0xFFFF, 0xFFFF),
+    /// 5 objects; the descriptor structure read runs 0x39..0x48
+    /// but the parser consumes only its first 6 bytes, so the
+    /// finger bytes at 0x40 are never parsed as structure.
     fn attn_page0(status: u8, f30_data: u8) -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x40, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x70, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x70, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         // One F$12 finger object at data base 0x40; the other
         // four object slots stay zero (no object).
         mem[0x40..0x48].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
@@ -11968,23 +12255,25 @@ mod smbus_rmi_smokes {
     /// ATTN-fixture page-0 image for an F$11-only 5-finger
     /// touchpad (issue #2773): PDT entries (F$11 @ 0xE9, F$01
     /// @ 0xE3, F$30 @ 0xDD, terminator @ 0xD7), the F$01 query
-    /// (manufacturer 1) at 0x10, the F$30 query (8 lines) at
-    /// 0x20, F$11 Query 1 at 0x51 (nr_fingers = 4 → 5 fingers,
-    /// has_abs), F$11 sensor maxima at control_base + 6
-    /// (0x58: 0x1000 x 0x2000), F$11 Data at 0x60 (2 state
-    /// bytes + 5 finger blocks), F$30 data at 0x80.
+    /// (manufacturer 1, 21-byte basic block) at 0x10, the F$30
+    /// query (8 lines) at 0x26, F$11 Query 1 at 0x51
+    /// (nr_fingers = 4 → 5 fingers, has_abs), F$11 sensor
+    /// maxima at control_base + 6 (0x58: 0x1000 x 0x2000), F$11
+    /// Data at 0x60 (2 state bytes + 5 finger blocks), F$30
+    /// data at 0x80.
     /// `status` is the F$01 interrupt-status byte.
     fn attn_f11_page0(status: u8) -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x50, 0x51, 0x52, 0x60, 0x01, 0x11]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x80, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x80, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         mem[0x51] = 0x14; // F$11 Query 1: 5 fingers, has_abs
         mem[0x58..0x5C].copy_from_slice(&[0x00, 0x10, 0x00, 0x20]);
         // F$11 frame at 0x60: fingers 0–4 present, finger i at
