@@ -601,6 +601,45 @@ kernel_test_in!(
     smoke_rtw88_vht80_record_span_and_bw80_program
 );
 
+/// Sampled register map as a chip-core `RegIo`, for driving the
+/// `radio::c21` operating readbacks directly.
+struct MapReg<'a> {
+    regs: &'a alloc::collections::BTreeMap<u16, u32>,
+}
+impl narf_drivers_wireless_rtl_chip::RegIo for MapReg<'_> {
+    async fn read8(&mut self, reg: u16) -> Result<u8, narf_drivers_wireless_rtl_chip::ChipError> {
+        Ok(self.regs.get(&reg).copied().unwrap_or(0) as u8)
+    }
+    async fn read16(&mut self, reg: u16) -> Result<u16, narf_drivers_wireless_rtl_chip::ChipError> {
+        Ok(self.regs.get(&reg).copied().unwrap_or(0) as u16)
+    }
+    async fn read32(&mut self, reg: u16) -> Result<u32, narf_drivers_wireless_rtl_chip::ChipError> {
+        Ok(self.regs.get(&reg).copied().unwrap_or(0))
+    }
+    async fn write8(
+        &mut self,
+        _reg: u16,
+        _value: u8,
+    ) -> Result<(), narf_drivers_wireless_rtl_chip::ChipError> {
+        Err(narf_drivers_wireless_rtl_chip::ChipError::Unsupported)
+    }
+    async fn write16(
+        &mut self,
+        _reg: u16,
+        _value: u16,
+    ) -> Result<(), narf_drivers_wireless_rtl_chip::ChipError> {
+        Err(narf_drivers_wireless_rtl_chip::ChipError::Unsupported)
+    }
+    async fn write32(
+        &mut self,
+        _reg: u16,
+        _value: u32,
+    ) -> Result<(), narf_drivers_wireless_rtl_chip::ChipError> {
+        Err(narf_drivers_wireless_rtl_chip::ChipError::Unsupported)
+    }
+    async fn delay_us(&mut self, _us: u32) {}
+}
+
 fn smoke_rtw88_vht80_station_profile_descriptor_rx_and_readback() -> TestResult {
     use crate::rtw88::{packet_format::VhtRates, vht};
     // VHT Operation (192): channel width 1, CCFS0 42, CCFS1 0.
@@ -758,19 +797,26 @@ fn smoke_rtw88_vht80_station_profile_descriptor_rx_and_readback() -> TestResult 
         );
     }
     regs.insert(0x2860, radio8821c::rf18_for(42, 80));
-    let read =
-        crate::rtw88::firmware_transport::Sampled(|r: u16| Ok(regs.get(&r).copied().unwrap_or(0)));
-    if crate::rtw88::firmware_transport::now(radio8821c::operating_readback_vht(
-        read, legacy, mcs, vwords, 42,
-    ))
+    // The chip-core readbacks, driven over a fake `RegIo` on the same
+    // sampled register map.
+    let mut read = MapReg { regs: &regs };
+    if crate::rtw88::firmware_transport::now(
+        narf_drivers_wireless_rtl_chip::radio::c21::operating_readback_vht(
+            &mut read, legacy, mcs, vwords, 42,
+        ),
+    )
     .is_err()
-        || crate::rtw88::firmware_transport::now(radio8821c::operating_readback_wide(
-            read, legacy, mcs, 42,
-        ))
+        || crate::rtw88::firmware_transport::now(
+            narf_drivers_wireless_rtl_chip::radio::c21::operating_readback_wide(
+                &mut read, legacy, mcs, 42,
+            ),
+        )
         .is_ok()
-        || crate::rtw88::firmware_transport::now(radio8821c::operating_readback_vht(
-            read, legacy, mcs, [0; 12], 42,
-        ))
+        || crate::rtw88::firmware_transport::now(
+            narf_drivers_wireless_rtl_chip::radio::c21::operating_readback_vht(
+                &mut read, legacy, mcs, [0; 12], 42,
+            ),
+        )
         .is_ok()
     {
         return TestResult::Fail("C21 VHT80 readback differs from the 80MHz program");

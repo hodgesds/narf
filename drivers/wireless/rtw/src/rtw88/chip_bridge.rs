@@ -15,7 +15,7 @@
 //! The bridge therefore *captures* the exact native error of the last failed
 //! access; a shim maps the core's `ChipError` back with [`IoReg::err`], which
 //! prefers that captured error over the lossy `ChipError` round-trip.
-use super::firmware_transport::{Error, Io};
+use super::firmware_transport::{Error, Io, Read32};
 use narf_drivers_wireless_rtl_chip::{ChipError, RegIo};
 
 /// `Io` (a `Send` superset of `RegIo`) wrapped as a `RegIo` for the chip core.
@@ -103,6 +103,58 @@ impl<T: Io> RegIo for IoReg<'_, T> {
     async fn delay_us(&mut self, us: u32) {
         self.io.delay_us(u64::from(us)).await
     }
+}
+
+/// A read-only [`Read32`] wrapped as a `RegIo` for the chip core's
+/// readback functions. Only `read32` forwards (the low bytes/half-word of
+/// the same word serve `read8`/`read16`); the core readbacks never write or
+/// delay, so writes refuse and the delay is a no-op. Like [`IoReg`] it
+/// captures the exact native error; map the core result with
+/// [`Read32Reg::err`].
+pub(super) struct Read32Reg<'a, R: Read32> {
+    read: &'a mut R,
+    err: Option<Error>,
+}
+
+/// Wrap `read` for a chip-core readback call.
+pub(super) fn read32_reg<R: Read32>(read: &mut R) -> Read32Reg<'_, R> {
+    Read32Reg { read, err: None }
+}
+
+impl<R: Read32> Read32Reg<'_, R> {
+    /// Map a chip-core error back into the native error set, preferring the
+    /// exact native error captured during the run (see [`IoReg::err`]).
+    pub(super) fn err(&mut self, chip: ChipError) -> Error {
+        self.err.take().unwrap_or_else(|| from_chip(chip))
+    }
+    async fn read_word(&mut self, reg: u16) -> Result<u32, ChipError> {
+        self.read.read32(reg).await.map_err(|e| {
+            self.err = Some(e);
+            to_chip(e)
+        })
+    }
+}
+
+impl<R: Read32> RegIo for Read32Reg<'_, R> {
+    async fn read8(&mut self, reg: u16) -> Result<u8, ChipError> {
+        Ok(self.read_word(reg).await? as u8)
+    }
+    async fn read16(&mut self, reg: u16) -> Result<u16, ChipError> {
+        Ok(self.read_word(reg).await? as u16)
+    }
+    async fn read32(&mut self, reg: u16) -> Result<u32, ChipError> {
+        self.read_word(reg).await
+    }
+    async fn write8(&mut self, _reg: u16, _value: u8) -> Result<(), ChipError> {
+        Err(ChipError::Unsupported)
+    }
+    async fn write16(&mut self, _reg: u16, _value: u16) -> Result<(), ChipError> {
+        Err(ChipError::Unsupported)
+    }
+    async fn write32(&mut self, _reg: u16, _value: u32) -> Result<(), ChipError> {
+        Err(ChipError::Unsupported)
+    }
+    async fn delay_us(&mut self, _us: u32) {}
 }
 
 /// [`IoReg`] that also enforces the native station gate before each access.
