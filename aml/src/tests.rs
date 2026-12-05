@@ -3788,17 +3788,50 @@ fn smoke_aml_sec1291_varpackage_count_capped() -> TestResult {
     if crate::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("lying varpackage method parse failed");
     }
+    // Linux keeps the declared count exactly (ACPICA dspkginit.c:
+    // "the number of elements in the package will always be the
+    // num_elements count ... padded out with objects of type
+    // Uninitialized") and fails only when the count cannot be
+    // allocated (AE_NO_MEMORY). A lying u64::MAX count narrows to
+    // u32 0xFFFFFFFF, so the element array cannot be allocated;
+    // NARF maps that to ExecutionLimit per the never-truncate
+    // policy (eval.rs) instead of capping the count to the
+    // elements present.
     match crate::eval::evaluate_method("\\VP1", &[]) {
+        Err(crate::AmlError::ExecutionLimit) => {}
+        Ok(_) => return TestResult::Fail("lying varpackage must fail closed (ExecutionLimit)"),
+        Err(_) => return TestResult::Fail("lying varpackage failed with the wrong error"),
+    }
+
+    // In-budget lying count: the declared count is retained and
+    // the missing elements are Uninitialized, as in ACPICA.
+    let padded_body: &[u8] = &[
+        0xA4, // ReturnOp
+        0x13, // VarPackageOp
+        0x05, // PkgLength = 5 (1 + 2 + 2)
+        0x0A, 0x04, // NumElements = 4
+        0x01, 0x01, // One, One
+    ];
+    let blob = build_eval_method_blob(b"VP3_", 0, padded_body);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("padded varpackage method parse failed");
+    }
+    match crate::eval::evaluate_method("\\VP3", &[]) {
         Ok(crate::Value::Package(items)) => {
-            if items.len() != 2 {
-                return TestResult::Fail("lying varpackage held wrong element count");
+            if items.len() != 4 {
+                return TestResult::Fail("padded varpackage held wrong element count");
             }
-            if items.iter().any(|v| v.as_integer() != 1) {
-                return TestResult::Fail("lying varpackage elements wrong");
+            if items[0].as_integer() != 1 || items[1].as_integer() != 1 {
+                return TestResult::Fail("padded varpackage elements wrong");
+            }
+            if !matches!(items[2], crate::Value::Uninitialized)
+                || !matches!(items[3], crate::Value::Uninitialized)
+            {
+                return TestResult::Fail("padded varpackage padding wrong");
             }
         }
-        Ok(_) => return TestResult::Fail("lying varpackage decoded wrong"),
-        Err(_) => return TestResult::Fail("lying varpackage evaluation failed"),
+        Ok(_) => return TestResult::Fail("padded varpackage decoded wrong"),
+        Err(_) => return TestResult::Fail("padded varpackage evaluation failed"),
     }
 
     // Honest twin: NumElements = BytePrefix 2.
