@@ -666,10 +666,22 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
     });
 }
 
+/// Power-supply name for an `ACPI0003` adapter: its ACPI device name
+/// (last namespace segment, e.g. `\\_SB.PCI0.LPCB.ACAD` -> `ACAD`), as
+/// Linux's `acpi_device_bid()` names it (drivers/acpi/ac.c). Falls back
+/// to `AC` for a degenerate path.
+fn ac_supply_name(path: &str) -> String {
+    match path.rsplit('.').next().map(|s| s.trim_start_matches('\\')) {
+        Some(seg) if !seg.is_empty() => seg.to_string(),
+        _ => "AC".to_string(),
+    }
+}
+
 /// Enumerated mains adapter with a real cached `_PSR` value. Firmware errors
 /// remain errors in sysfs and are omitted from its self-consistent uevent.
 pub fn register_ac_sysfs(adapter: AcAdapter) {
-    let kobj = class_device_register(class_register("power_supply"), "AC");
+    let name = ac_supply_name(&adapter.path);
+    let kobj = class_device_register(class_register("power_supply"), &name);
     kobj.add_symlink("subsystem", "../../../class/power_supply");
     kobject_add_attr(&kobj, "type", || "Mains\n".to_string());
     let initial = adapter.present();
@@ -684,7 +696,7 @@ pub fn register_ac_sysfs(adapter: AcAdapter) {
     narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
     let event_cache = cache.clone();
     kobject_add_attr(&kobj, "uevent", move || {
-        let mut event = "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\n".to_string();
+        let mut event = format!("POWER_SUPPLY_NAME={name}\nPOWER_SUPPLY_TYPE=Mains\n");
         if let Ok(online) = *event_cache.read(|| adapter.present()) {
             event.push_str(&format!("POWER_SUPPLY_ONLINE={}\n", u8::from(online)));
         }
@@ -1048,10 +1060,9 @@ pub fn populate_power_supply_and_thermal() {
         register_battery_sysfs(bat, i as u32);
     }
 
-    // AC adapters: ACPI0003 devices → /sys/class/power_supply/AC/
-    // (only the first adapter is exposed as "AC"; multi-adapter
-    // servers can extend this to AC0, AC1, ... in a later wave).
-    if let Some(ac) = crate::ac::enumerate().into_iter().next() {
+    // AC adapters: one /sys/class/power_supply/<bid>/ per ACPI0003
+    // device, named after its ACPI device name (e.g. ACAD), as Linux.
+    for ac in crate::ac::enumerate() {
         register_ac_sysfs(ac);
     }
 
@@ -1686,6 +1697,25 @@ mod tests {
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_sysfs_bat_status_full_when_at_design
+    );
+
+    // ── AC supply naming follows the ACPI device name ───────────────
+
+    fn smoke_sysfs_ac_supply_name_is_device_bid() -> TestResult {
+        if ac_supply_name("\\_SB.PCI0.LPCB.ACAD") != "ACAD" {
+            return TestResult::Fail("nested path must name the supply by its last segment");
+        }
+        if ac_supply_name("\\_SB.AC") != "AC" {
+            return TestResult::Fail("\\_SB.AC must name the supply AC");
+        }
+        if ac_supply_name("\\") != "AC" {
+            return TestResult::Fail("degenerate path must fall back to AC");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_ac_supply_name_is_device_bid
     );
 
     // ── Smoke 5: AC/online = "1" when _PSR == 1 ─────────────────────

@@ -10,8 +10,8 @@
 //!
 //! Walks the AML namespace for `ACPI0003` (AC Adapter) devices
 //! and registers one `AcAdapter` per device. `_PSR` returns
-//! `Integer(0)` (off-line / running on battery) or `Integer(1)`
-//! (on-line / mains attached); we re-evaluate the method per
+//! `Integer(0)` (off-line / running on battery) or non-zero
+//! (on-line / mains attached, as Linux treats it); we re-evaluate the method per
 //! `is_charging()` query so the answer reflects the live state
 //! when the user yanks the cable.
 
@@ -54,7 +54,7 @@ impl PowerSource for AcAdapter {
     /// already use for "is the wall power present?".
     fn capacity_percent(&self) -> u8 {
         match self.read_psr() {
-            Some(1) => 100,
+            Some(v) if v != 0 => 100,
             _ => 0,
         }
     }
@@ -65,7 +65,7 @@ impl PowerSource for AcAdapter {
     /// what `power-monitor` should display as `(charging)` when
     /// reporting any battery.
     fn is_charging(&self) -> bool {
-        matches!(self.read_psr(), Some(1))
+        matches!(self.read_psr(), Some(v) if v != 0)
     }
 
     fn name(&self) -> &'static str {

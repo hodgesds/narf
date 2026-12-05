@@ -31,7 +31,8 @@ pub enum AcAdapterState {
 /// Errors decoding the `_PSR` return value.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PsrError {
-    /// `_PSR` returned a value other than 0 or 1.
+    /// Reserved: no `_PSR` value is rejected today. Linux treats any
+    /// non-zero value as on-line (drivers/acpi/ac.c).
     BadValue(u32),
 }
 
@@ -39,8 +40,7 @@ pub enum PsrError {
 pub fn decode_psr(value: u32) -> Result<AcAdapterState, PsrError> {
     match value {
         0 => Ok(AcAdapterState::Offline),
-        1 => Ok(AcAdapterState::Online),
-        other => Err(PsrError::BadValue(other)),
+        _ => Ok(AcAdapterState::Online),
     }
 }
 
