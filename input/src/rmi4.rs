@@ -326,6 +326,120 @@ impl TouchpadReport {
     }
 }
 
+/// F$11 Query 1 capability bits (Linux `RMI_F11_HAS_REL` /
+/// `RMI_F11_HAS_ABS` in `drivers/input/rmi4/rmi_f11.c`,
+/// torvalds/linux fe6ff8d5). Query 1 is the first query
+/// register, at `query_base`; the finger count is its low 3
+/// bits (`RMI_F11_NR_FINGERS_MASK`).
+pub const F11_QUERY_HAS_REL: u8 = 1 << 3;
+pub const F11_QUERY_HAS_ABS: u8 = 1 << 4;
+
+/// One finger's relative motion as reported by an F$11
+/// rel-only sensor: two signed bytes (X, Y) per finger
+/// (Linux `rmi_f11_rel_pos_report`, `rmi_f11.c:548` — each
+/// byte is an `s8` delta, already in the `[-128, 127]`
+/// range `rmi_2d_sensor_rel_report` clamps to).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelFinger {
+    pub x: i8,
+    pub y: i8,
+}
+
+/// Decode an F$11 relative-motion report. The data packet
+/// layout is the finger-state header (`ceil(n/4)` bytes),
+/// then the absolute finger blocks (`5` bytes each, only
+/// when the sensor has absolute reporting), then `2` bytes
+/// per finger of relative motion (Linux
+/// `f11_2d_construct_data`, `rmi_f11.c:660` — `rel_pos`
+/// follows `abs_pos` in the packet, and `pkt_size` counts
+/// both). A rel-only sensor (`has_abs` false) carries no
+/// absolute blocks, so the rel bytes start right after the
+/// state header.
+///
+/// Linux's rel branch (`rmi_f11_finger_handler`,
+/// `rmi_f11.c:644`) reports relative motion for every
+/// finger whose delta is non-zero and never consults the
+/// finger-state bits, so this parse does not either: it
+/// returns every complete 2-byte pair. A short/truncated
+/// block reports the complete pairs it carries instead of
+/// failing the whole frame (the same clamp Linux applies
+/// via `rel_fingers = (size - abs_size) / 2`). `Err(Short)`
+/// survives only when the block does not even hold the
+/// finger-state header, so the rel offset cannot be
+/// located at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct F11RelReport {
+    pub fingers: Vec<RelFinger>,
+}
+
+impl F11RelReport {
+    /// Full F$11 rel frame size for `max_fingers` finger
+    /// slots: the finger-state bytes plus the absolute
+    /// blocks (when `has_abs`) plus 2 bytes per finger.
+    /// Linux `f11_2d_construct_data`: `pkt_size =
+    /// DIV_ROUND_UP(nbr_fingers, 4) + nbr_fingers * 5`
+    /// (abs only when `has_abs`) `+ nbr_fingers * 2` (rel
+    /// only when `has_rel`).
+    pub const fn rel_frame_size(max_fingers: usize, has_abs: bool) -> usize {
+        let abs = if has_abs {
+            max_fingers * Finger::REPORT_SIZE
+        } else {
+            0
+        };
+        max_fingers.div_ceil(4) + abs + max_fingers * 2
+    }
+
+    /// Parse an F$11 data block as relative motion.
+    /// `has_abs` selects whether absolute finger blocks
+    /// precede the rel bytes (a sensor that reports both
+    /// but has absolute reporting disabled still sends the
+    /// abs bytes — Linux's rel branch skips `abs_size`
+    /// bytes to reach `rel_pos`).
+    pub fn parse(buf: &[u8], max_fingers: usize, has_abs: bool) -> Result<Self, Rmi4Error> {
+        if max_fingers == 0 {
+            return Err(Rmi4Error::BadEntry);
+        }
+        let state_bytes = max_fingers.div_ceil(4); // 2 bits per finger
+        if buf.len() < state_bytes {
+            return Err(Rmi4Error::Short);
+        }
+        let abs_bytes = if has_abs {
+            max_fingers * Finger::REPORT_SIZE
+        } else {
+            0
+        };
+        let rel_off = state_bytes + abs_bytes;
+        if buf.len() <= rel_off {
+            return Ok(Self {
+                fingers: Vec::new(),
+            });
+        }
+        // Complete 2-byte pairs only; a trailing odd byte
+        // is a truncated finger, not a delta.
+        let complete = ((buf.len() - rel_off) / 2).min(max_fingers);
+        let mut fingers = Vec::with_capacity(complete);
+        for i in 0..complete {
+            let off = rel_off + i * 2;
+            fingers.push(RelFinger {
+                x: buf[off] as i8,
+                y: buf[off + 1] as i8,
+            });
+        }
+        Ok(Self { fingers })
+    }
+
+    /// Net relative motion of the frame: the sum of every
+    /// finger's delta. Linux reports each finger's
+    /// `REL_X`/`REL_Y` separately and the input core
+    /// accumulates them, so the consumer-visible motion of
+    /// one frame is this sum.
+    pub fn summed_delta(&self) -> (i32, i32) {
+        self.fingers.iter().fold((0i32, 0i32), |(ax, ay), f| {
+            (ax + f.x as i32, ay + f.y as i32)
+        })
+    }
+}
+
 // ── F$34 Flash Reflash ─────────────────────────────────────────────
 
 /// F$34 command codes (§4.10.4 of the public Synaptics RMI4 docs).

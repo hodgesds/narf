@@ -5363,6 +5363,249 @@ mod i2c_hid_touch_smokes {
         "drivers/input/i2c-hid",
         smoke_fake_i2c_hid_rmi4_f11_truncated_attn
     );
+
+    /// Issue #2788: end-to-end rel-only F$11 over fake
+    /// I2C-HID. The fixture sensor reports `has_rel` without
+    /// `has_abs` (Query 1 `0x0C`); ATTN frames carry 2 state
+    /// bytes + 2 signed bytes per finger. Expect summed
+    /// `PointerEvent` motion on the ring and no `TouchEvent`s
+    /// at all — the rel pump never synthesises contacts —
+    /// plus the clickpad button riding the same frame.
+    fn smoke_fake_i2c_hid_rmi4_f11_rel_only() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+        use narf_input::{
+            __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
+        };
+
+        // Fake PDT, page 0, in scan order (offsets 0xE9 down):
+        //   0xE9 F$11 (query 0x50, ctrl 0x52, data 0x60, 1 source)
+        //   0xE3 F$01 (query 0x10, 1 source)
+        //   0xDD F$30 (query 0x20, data 0x80, 1 source)
+        //   0xD7 terminator (function 0x00)
+        // Interrupt map: F$11 → bit 0, F$01 → bit 1, F$30 → bit 2.
+        fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
+            [query, cmd, ctrl, data, sources, func]
+        }
+        // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+        // `body` bytes: [len][0x0B][count][body...].
+        fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+            let mut framed = alloc::vec![0u8; body.len() + 4];
+            framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+            framed[2] = 0x0B;
+            framed[3] = body.len() as u8;
+            framed[4..].copy_from_slice(body);
+            framed
+        }
+        // 12-byte rel frame for a 5-finger part: 2 state bytes
+        // + 2 signed bytes per finger.
+        fn rel_f11_frame(deltas: [(i8, i8); 5]) -> [u8; 12] {
+            let mut frame = [0u8; 12];
+            frame[0] = 0x55; // fingers 0–3: state 01 (present) each
+            frame[1] = 0x01; // finger 4: state 01 (present)
+            for (i, (dx, dy)) in deltas.iter().enumerate() {
+                frame[2 + i * 2] = *dx as u8;
+                frame[2 + i * 2 + 1] = *dy as u8;
+            }
+            frame
+        }
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 20, 0x06CB); // wVendorID (Synaptics)
+        put16(&mut hid_desc, 22, 0x0000); // wProductID
+                                          // (1) HID descriptor. (2) RESET sentinel.
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        // (3)-(6) Probe reads: three PDT entries, the terminator,
+        // the F$01 query, the F$30 query.
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x50, 0x51, 0x52, 0x60, 0x01, 0x11,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
+        )));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        // (7)-(8) F$11 sensor decode: Query 1 (nr_fingers = 4
+        // → 5 fingers, has_rel, no has_abs), then Control 6/8
+        // (maxima 0x1000 x 0x2000 — unused in rel mode, but the
+        // probe still reads them).
+        bus.stage_read(read_data_report(&[0x0C]));
+        bus.stage_read(read_data_report(&[0x00, 0x10, 0x00, 0x20]));
+        // (9)-(10) Phase-2 fallback reads, consumed by the
+        // multi-source ATTN below — in the order the pump issues
+        // them (F$30 button read first, then the F$11 data
+        // read): the F$30 data byte (0xFE: bit 0 low = click),
+        // then the 12-byte rel frame.
+        bus.stage_read(read_data_report(&[0xFE]));
+        bus.stage_read(read_data_report(&rel_f11_frame([
+            (1, 1),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ])));
+        // (11)-(12) Phase-3 fallback reads: F$30 released
+        // (0xFF: no buttons), then an all-zero rel frame.
+        bus.stage_read(read_data_report(&[0xFF]));
+        bus.stage_read(read_data_report(&rel_f11_frame([
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ])));
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+                Some(q) => q,
+                None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
+            };
+            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let probe = match session.probe().await {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("RMI4 probe failed"),
+            };
+            if probe.f11.is_none() || probe.f12.is_some() {
+                return TestResult::Fail("probe must find F$11 only");
+            }
+            match probe.f11_sensor {
+                Some(s)
+                    if s.max_x == 0x1000
+                        && s.max_y == 0x2000
+                        && s.max_fingers == 5
+                        && !s.has_abs
+                        && s.has_rel => {}
+                _ => return TestResult::Fail("probe must decode the rel-only F$11 sensor"),
+            }
+            if !probe.f11_report_rel() {
+                return TestResult::Fail("rel-only sensor must report rel");
+            }
+            let caps =
+                crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+            if !caps.has(
+                narf_input::evdev::EventType::Rel,
+                narf_input::evdev::rel::REL_X,
+            ) || !caps.has(
+                narf_input::evdev::EventType::Rel,
+                narf_input::evdev::rel::REL_Y,
+            ) {
+                return TestResult::Fail("rel-only caps must advertise REL_X/REL_Y");
+            }
+            let (evdev_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+            let mut state = crate::rmi4_core::Rmi4PumpState::new();
+            // Phase 1: single-source ATTN (F$11 only) carrying
+            // a 12-byte rel frame — finger 0 (+10, -5), finger
+            // 1 (+3, +7), the rest zero. The net motion is the
+            // sum (Linux reports each finger's REL_X/REL_Y and
+            // the input core accumulates): (+13, +2). No
+            // TouchEvents — the rel pump never synthesises
+            // contacts.
+            let frame = rel_f11_frame([(10, -5), (3, 7), (0, 0), (0, 0), (0, 0)]);
+            let mut attn1 = [0u8; 14];
+            attn1[0] = 0x0C;
+            attn1[1] = 0x01; // F$11 bit 0 only
+            attn1[2..].copy_from_slice(&frame);
+            let attn1 = match AttnReport::decode(&attn1) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, &node)
+                .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 13 && p.dy == 2 && p.buttons == PointerButtons::EMPTY => {}
+                Some(_) => return TestResult::Fail("phase 1: expected PointerEvent (+13, +2)"),
+                None => return TestResult::Fail("phase 1: missing PointerEvent"),
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 1: rel-only sensor must not emit TouchEvents");
+            }
+            // Phase 2: multi-source ATTN (F$11 + F$30) — the
+            // register-read fallback. Click pressed, finger 0
+            // (+1, +1): the PointerEvent carries the motion
+            // and the LEFT button together.
+            let frame = rel_f11_frame([(1, 1), (0, 0), (0, 0), (0, 0), (0, 0)]);
+            let mut attn2 = [0u8; 14];
+            attn2[0] = 0x0C;
+            attn2[1] = 0x05; // F$11 bit 0 + F$30 bit 2
+            attn2[2..].copy_from_slice(&frame);
+            let attn2 = match AttnReport::decode(&attn2) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 2)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2, &mut state, &node)
+                .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 1 && p.dy == 1 && p.buttons == PointerButtons::LEFT => {}
+                Some(_) => {
+                    return TestResult::Fail("phase 2: expected PointerEvent (+1, +1) + LEFT");
+                }
+                None => return TestResult::Fail("phase 2: missing PointerEvent"),
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 2: rel-only sensor must not emit TouchEvents");
+            }
+            // Phase 3: button released, zero motion — the pump
+            // still emits the button edge (a zero-delta
+            // PointerEvent with no buttons), so the click does
+            // not stick down.
+            let frame = rel_f11_frame([(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]);
+            let mut attn3 = [0u8; 14];
+            attn3[0] = 0x0C;
+            attn3[1] = 0x05; // F$11 bit 0 + F$30 bit 2
+            attn3[2..].copy_from_slice(&frame);
+            let attn3 = match AttnReport::decode(&attn3) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 3)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn3, &mut state, &node)
+                .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 0 && p.dy == 0 && p.buttons == PointerButtons::EMPTY => {}
+                Some(_) => return TestResult::Fail("phase 3: expected zero PointerEvent"),
+                None => return TestResult::Fail("phase 3: missing button-release PointerEvent"),
+            }
+            narf_input::evdev::ROUTER.unregister_device(evdev_id);
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_rmi4_f11_rel_only
+    );
 }
 
 // ─── RMI4 core protocol smoke tests ────────────────────────────────
@@ -5874,7 +6117,7 @@ impl crate::rmi4_core::Rmi4Transport for MemTransport {
 /// [`MemTransport`]): PDT entries (F$12 @ 0xE9, F$11 @ 0xE3,
 /// F$01 @ 0xDD, F$30 @ 0xD7, terminator @ 0xD1), the F$01
 /// query (manufacturer 1) at 0x10, the F$30 query (8 lines)
-/// at 0x20, F$11 Query 1 (4 → 5 fingers) at 0x51 with
+/// at 0x20, F$11 Query 1 (4 → 5 fingers, has_abs) at 0x50 with
 /// control maxima 0x0C80 x 0x0960 at 0x58/0x5A, and the F$12
 /// descriptors (control register 0, size 1, precedes register
 /// 8 so the Control-8 read lands at offset 1 — this pins the
@@ -5900,9 +6143,12 @@ fn mem_transport_with_sensor_maxima() -> MemTransport {
     // lines 0–2 actual buttons → BTN_LEFT/RIGHT/MIDDLE.
     mem[0x23] = 0x00;
     mem[0x24] = 0x07;
-    // F$11: Query 1 at 0x51 (nr_fingers = 4 → 5 fingers),
+    // F$11: Query 1 at 0x50 (nr_fingers = 4 → 5 fingers,
+    // has_abs set, has_rel clear — Query 1 is the first
+    // query register, at query_base; the old read at 0x51
+    // was Query 2, the X-electrode count — issue #2788),
     // maxima at control_base + 6 (0x58) / + 8 (0x5A).
-    mem[0x51] = 0x04;
+    mem[0x50] = 0x14;
     mem[0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
     // F$12: Query 0 at 0x30 (descriptors present).
     mem[0x30] = 0x01;
@@ -5944,9 +6190,14 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
             max_x: 0x0C80,
             max_y: 0x0960,
             max_fingers: 5,
+            has_abs: true,
+            has_rel: false,
         })
     {
         return TestResult::Fail("F$11 sensor maxima / finger count wrong");
+    }
+    if probe.f11_report_rel() {
+        return TestResult::Fail("abs-capable F$11 sensor must not report rel");
     }
     if probe.f12_sensor
         != Some(F12SensorInfo {
@@ -6213,6 +6464,91 @@ kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_probe_drops_f11_on_query_read_failure
 );
+/// Issue #2788: F$11 Query 1 carries the finger count in
+/// its low 3 bits, `has_rel` in bit 3, `has_abs` in bit 4
+/// (Linux `rmi_f11_get_query_parameters`). Absolute wins
+/// when both are set; relative is the fallback when absolute
+/// is unavailable; neither means no 2D reporting.
+fn smoke_rmi4_f11_query1_decode() -> TestResult {
+    use crate::rmi4_core::F11SensorInfo;
+    let abs = F11SensorInfo::from_query1(0x14); // nr=4, abs
+    if abs.max_fingers != 5 || !abs.has_abs || abs.has_rel {
+        return TestResult::Fail("abs-only Query 1 decode wrong");
+    }
+    if !abs.report_abs() || abs.report_rel() {
+        return TestResult::Fail("abs-only sensor must report abs, not rel");
+    }
+    let rel = F11SensorInfo::from_query1(0x0C); // nr=4, rel-only
+    if rel.max_fingers != 5 || rel.has_abs || !rel.has_rel {
+        return TestResult::Fail("rel-only Query 1 decode wrong");
+    }
+    if rel.report_abs() || !rel.report_rel() {
+        return TestResult::Fail("rel-only sensor must report rel, not abs");
+    }
+    let both = F11SensorInfo::from_query1(0x1D); // nr=5 -> 10, abs+rel
+    if both.max_fingers != 10 || !both.has_abs || !both.has_rel {
+        return TestResult::Fail("abs+rel Query 1 decode wrong");
+    }
+    if !both.report_abs() || both.report_rel() {
+        return TestResult::Fail("abs+rel sensor must report abs (abs wins)");
+    }
+    let neither = F11SensorInfo::from_query1(0x02); // nr=2 -> 3, neither
+    if neither.max_fingers != 3 || neither.has_abs || neither.has_rel {
+        return TestResult::Fail("neither Query 1 decode wrong");
+    }
+    if neither.report_abs() || neither.report_rel() {
+        return TestResult::Fail("neither sensor must report nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f11_query1_decode);
+
+/// Issue #2788: a rel-only F$11 sensor probes as rel mode
+/// and gets relative caps — `EV_REL` + `REL_X`/`REL_Y` and
+/// the clickpad button, no MT axes (Linux
+/// `rmi_2d_sensor_set_input_params`). The fixture image
+/// also carries an F$12 function; only the F$11 decode and
+/// the caps are under test here (the pumps prefer F$12 when
+/// both sensors exist).
+fn smoke_rmi4_probe_rel_only_f11() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_sensor_maxima();
+    t.mem[0x50] = 0x0C; // nr=4 -> 5 fingers, rel-only
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the rel-only image"),
+    };
+    match probe.f11_sensor {
+        Some(s) if s.max_fingers == 5 && !s.has_abs && s.has_rel => {}
+        _ => {
+            return TestResult::Fail("rel-only F$11 sensor must decode has_rel without has_abs");
+        }
+    }
+    if !probe.f11_report_rel() {
+        return TestResult::Fail("rel-only F$11 sensor must report rel");
+    }
+    let caps = crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+    if !caps.has(
+        narf_input::evdev::EventType::Rel,
+        narf_input::evdev::rel::REL_X,
+    ) || !caps.has(
+        narf_input::evdev::EventType::Rel,
+        narf_input::evdev::rel::REL_Y,
+    ) {
+        return TestResult::Fail("rel-only caps must advertise REL_X/REL_Y");
+    }
+    if caps.abs_info(narf_input::abs::ABS_MT_POSITION_X).is_some() {
+        return TestResult::Fail("rel-only caps must not advertise MT axes");
+    }
+    if !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_LEFT,
+    ) {
+        return TestResult::Fail("rel-only caps must keep the clickpad button");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_probe_rel_only_f11);
 
 /// Issue #2782: exactly one mapped F$30 button is a clickpad —
 /// Linux `rmi_f30_map_gpios` (`rmi_f30.c:266-267`) sets

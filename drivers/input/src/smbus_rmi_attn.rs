@@ -143,7 +143,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_input::evdev::{bus, DeviceCaps, DeviceNode, InputId, ROUTER};
-use narf_input::rmi4::TouchpadReport;
+use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
 use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
 use crate::i2c_hid_touch::build_rmi_caps;
@@ -386,6 +386,9 @@ pub fn service_attn(
         }
     }
     let buttons = read_smbus_rmi_buttons(transport, probe, sources);
+    // `pump_rel` takes the left button only (issue #2788); the
+    // absolute pump takes the whole triple.
+    let btn_left = buttons.map(|(left, _, _)| left);
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
@@ -425,6 +428,40 @@ pub fn service_attn(
     }
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
+            let nfingers = probe.f11_max_fingers();
+            if probe.f11_report_rel() {
+                // Rel-only F$11 sensor (issue #2788): the frame
+                // is `ceil(n/4)` finger-state bytes + 2 bytes
+                // of relative motion per finger — no absolute
+                // blocks (`F11RelReport::rel_frame_size` with
+                // `has_abs` false, Linux
+                // `f11_2d_construct_data`). The deltas are
+                // the device's own motion, not a derivation
+                // from absolute positions.
+                let mut buf = alloc::vec![0u8; F11RelReport::rel_frame_size(nfingers, false)];
+                if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  smbus-rmi-pump: F$11 rel data read failed ({:?}); frame dropped",
+                        e
+                    );
+                    return Err(e);
+                }
+                return match F11RelReport::parse(&buf, nfingers, false) {
+                    Ok(rep) => Ok(state.pump_rel(node, &rep.fingers, btn_left)),
+                    Err(e) => {
+                        // Only the finger-state header itself
+                        // was short (see `F11RelReport::parse`):
+                        // the rel offset cannot be located.
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  smbus-rmi-pump: F$11 rel frame too short to parse ({:?}); frame dropped",
+                            e
+                        );
+                        Ok(0)
+                    }
+                };
+            }
             // F$11 frame: `TouchpadReport::frame_size` —
             // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
@@ -433,7 +470,6 @@ pub fn service_attn(
             // byte short for every >= 5-finger part, so
             // `TouchpadReport::parse` failed every frame
             // (issue #2773).
-            let nfingers = probe.f11_max_fingers();
             let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(nfingers)];
             if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
                 let _ = writeln!(
@@ -478,8 +514,13 @@ pub fn service_attn(
     }
     // Buttons-only ATTN (or an F$01-only status change with a
     // coincident button bit): pump the button state with no
-    // contacts rather than dropping the frame.
+    // contacts rather than dropping the frame. A rel-only
+    // sensor takes the relative pump so the button stays
+    // owned by one pump (issue #2788).
     if sources & probe.source_mask_for(F30_GPIO_LED) != 0 {
+        if probe.f11_report_rel() {
+            return Ok(state.pump_rel(node, &[], btn_left));
+        }
         return Ok(state.pump_contacts(node, &[], buttons, probe.sensor_bounds()));
     }
     Ok(0)
@@ -630,12 +671,17 @@ async fn pump_task(
                 // Teardown (issue #2774): the transport is
                 // gone — release every tracked contact so
                 // userspace does not keep a ghost finger down
-                // forever. The GPIO registration drops with
-                // `irq_line` on return.
-                let released = pump_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                // forever. A rel-only sensor tracks no contacts;
+                // release just its button (issue #2788). The GPIO
+                // registration drops with `irq_line` on return.
+                let released = if probe.f11_report_rel() {
+                    pump_state.release_rel(Some(node.as_ref()))
+                } else {
+                    pump_state.release_all(Some(node.as_ref()), probe.sensor_bounds())
+                };
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  smbus-rmi-pump: controller gone ({} contacts released); pump exiting",
+                    "  smbus-rmi-pump: controller gone ({} release events); pump exiting",
                     released,
                 );
                 return;

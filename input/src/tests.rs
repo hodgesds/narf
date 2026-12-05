@@ -592,6 +592,81 @@ kernel_test_in!(
     smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers
 );
 
+/// Issue #2788: a rel-only F$11 sensor reports 2 signed
+/// bytes of motion per finger after the finger-state header
+/// (Linux `f11_2d_construct_data` / `rmi_f11_rel_pos_report`).
+/// The rel branch never consults the finger-state bits, so a
+/// frame parses every complete pair — including fingers whose
+/// state bits say absent — and the pump reports the non-zero
+/// deltas.
+fn smoke_rmi4_f11_rel_report_parse() -> TestResult {
+    use crate::rmi4::{F11RelReport, Rmi4Error};
+    // 2-finger rel-only frame: 1 state byte + 2x2 rel bytes.
+    // Finger 0: (+5, -3); finger 1: (-128, +127) — the
+    // extremes of the s8 range Linux clamps to.
+    let buf = [0x00, 0x05, 0xFD, 0x80, 0x7F];
+    let r = match F11RelReport::parse(&buf, 2, false) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("rel-only frame must parse"),
+    };
+    if r.fingers.len() != 2 {
+        return TestResult::Fail("rel-only frame must report both fingers");
+    }
+    if r.fingers[0].x != 5 || r.fingers[0].y != -3 {
+        return TestResult::Fail("finger 0 rel delta wrong");
+    }
+    if r.fingers[1].x != -128 || r.fingers[1].y != 127 {
+        return TestResult::Fail("finger 1 rel delta wrong (s8 extremes)");
+    }
+    // The consumer-visible motion of one frame is the sum
+    // (Linux reports each finger's REL_X/REL_Y and the input
+    // core accumulates them).
+    if r.summed_delta() != (-123, 124) {
+        return TestResult::Fail("summed rel delta wrong");
+    }
+    // A frame with has_abs still sends the abs blocks: the
+    // rel bytes start after state + 5 bytes per finger
+    // (Linux's rel branch skips `abs_size` bytes).
+    let mut buf = [0u8; 1 + 5 + 2];
+    buf[6] = 0xFE; // -2
+    buf[7] = 0x03; // +3
+    let r = match F11RelReport::parse(&buf, 1, true) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("abs+rel frame must parse"),
+    };
+    if r.fingers.len() != 1 || r.fingers[0].x != -2 || r.fingers[0].y != 3 {
+        return TestResult::Fail("rel bytes must follow the abs blocks");
+    }
+    // Truncation clamps to complete pairs: a trailing odd
+    // byte is a truncated finger, not a delta.
+    let buf = [0x00, 0x01, 0x02, 0x03];
+    let r = match F11RelReport::parse(&buf, 2, false) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("truncated rel frame must parse, not fail"),
+    };
+    if r.fingers.len() != 1 || r.fingers[0].x != 1 || r.fingers[0].y != 2 {
+        return TestResult::Fail("truncated rel frame must report only the complete pair");
+    }
+    // A block shorter than the state header itself is still
+    // rejected: the rel offset cannot be located at all.
+    let buf = [0u8; 1];
+    match F11RelReport::parse(&buf, 5, false) {
+        Err(Rmi4Error::Short) => {}
+        _ => return TestResult::Fail("header-short rel buffer must be rejected"),
+    }
+    // Frame sizes: ceil(n/4) + n*2 rel-only, + n*5 with abs.
+    if F11RelReport::rel_frame_size(1, false) != 3
+        || F11RelReport::rel_frame_size(2, false) != 5
+        || F11RelReport::rel_frame_size(5, false) != 12
+        || F11RelReport::rel_frame_size(5, true) != 37
+        || F11RelReport::rel_frame_size(10, false) != 23
+    {
+        return TestResult::Fail("F$11 rel frame sizes wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input/rmi4", smoke_rmi4_f11_rel_report_parse);
+
 fn smoke_rmi4_touchpad_report_frame_size() -> TestResult {
     use crate::rmi4::TouchpadReport;
     // Linux `f11_2d_construct_data`: ceil(n/4) + n*5.

@@ -890,9 +890,10 @@ impl<'d> HidRmiSession<'d> {
         f11: &PdtEntry,
     ) -> Result<F11SensorInfo, SensorDecodeError> {
         let mut query1 = [0u8; 1];
-        self.read_block(f11.query_base as u16 + 1, &mut query1)
+        self.read_block(f11.query_base as u16, &mut query1)
             .await
             .map_err(|_| SensorDecodeError::ReadFailed)?;
+        let mut info = F11SensorInfo::from_query1(query1[0]);
         let mut ctrl = [0u8; 4];
         self.read_block(
             f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
@@ -900,11 +901,15 @@ impl<'d> HidRmiSession<'d> {
         )
         .await
         .map_err(|_| SensorDecodeError::ReadFailed)?;
-        Ok(F11SensorInfo {
-            max_x: u16::from_le_bytes([ctrl[0], ctrl[1]]),
-            max_y: u16::from_le_bytes([ctrl[2], ctrl[3]]),
-            max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
-        })
+        let max_x = u16::from_le_bytes([ctrl[0], ctrl[1]]);
+        let max_y = u16::from_le_bytes([ctrl[2], ctrl[3]]);
+        if max_x > 0 {
+            info.max_x = max_x;
+        }
+        if max_y > 0 {
+            info.max_y = max_y;
+        }
+        Ok(info)
     }
 
     /// Read one register descriptor over this session (see

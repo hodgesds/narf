@@ -45,7 +45,7 @@ use narf_hid::pen::{DecodedPen, PenProfile};
 use narf_hid::ptp::{DecodedReport as DecodedPtpReport, PtpProfile};
 use narf_hid::touchscreen::{DecodedTouchContact, DecodedTouchReport, TouchscreenProfile};
 use narf_input::evdev::{
-    key as evkey, led as evled, prop, DeviceCaps, DeviceNode, EvdevEvent, EventType,
+    key as evkey, led as evled, prop, rel as evrel, DeviceCaps, DeviceNode, EvdevEvent, EventType,
     MtContactUpdate, MtEvdevState,
 };
 use narf_input::{
@@ -272,7 +272,23 @@ pub fn build_elan_caps(
 /// (F$12 Control 8 / F$11 Control 6/8 — field-width fallbacks
 /// when the query reads failed), with one slot per reported
 /// object/finger.
+///
+/// A rel-only F$11 sensor (issue #2788) advertises relative
+/// motion instead of absolute axes (Linux
+/// `rmi_2d_sensor_set_input_params`: `EV_REL` + `REL_X`/
+/// `REL_Y` when `report_rel`, no MT axes when `!report_abs`)
+/// plus the clickpad button; the pumps emit `REL_X`/`REL_Y`
+/// and `BTN_LEFT` only for such a device.
 pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceCaps {
+    if probe.f11_report_rel() {
+        let mut caps = identity.clone();
+        caps.add_rel(evrel::REL_X);
+        caps.add_rel(evrel::REL_Y);
+        caps.add_key(evkey::BTN_LEFT);
+        caps.add_prop(prop::POINTER);
+        caps.add_prop(prop::BUTTONPAD);
+        return caps;
+    }
     let mut caps = identity.clone();
     let (max_x, max_y) = probe.sensor_axis_maxima();
     let slots = probe.sensor_slots();

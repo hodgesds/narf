@@ -39,18 +39,19 @@ use core::fmt::Write as _;
 
 use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use narf_input::{
-    evdev::{DeviceNode, MtContactUpdate, MtEvdevState},
-    push_global, InputEvent, TouchEvent, TouchState,
+    evdev::{dispatch_pointer_to_node, key, DeviceNode, MtContactUpdate, MtEvdevState},
+    push_global, InputEvent, PointerButtons, PointerEvent, TouchEvent, TouchState,
 };
 
 pub use narf_input::rmi4::{
-    f01_device_control_byte, F01DeviceStatus, Finger, PdtEntry, Rmi4Error, TouchpadReport,
-    F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH, F01_SLEEP_NORMAL,
-    F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL,
+    f01_device_control_byte, F01DeviceStatus, F11RelReport, Finger, PdtEntry, RelFinger, Rmi4Error,
+    TouchpadReport, F01_CONFIGURED, F01_DEVICE_CONTROL, F01_NOSLEEP, F01_REPORT_RATE_HIGH,
+    F01_SLEEP_NORMAL, F01_SLEEP_RESERVED, F01_SLEEP_SENSOR_SLEEP, F01_SLEEP_SLEEP_NO_RECAL,
     F01_STATUS_CONFIG_CRC_FAILURE, F01_STATUS_DEVICE_FAILURE, F01_STATUS_FIRMWARE_CRC_FAILURE,
     F01_STATUS_FIRMWARE_INTEGRITY_FAILURE, F01_STATUS_INVALID_CONFIG, F01_STATUS_OK,
-    F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
-    F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET,
+    F01_STATUS_RESET_OCCURRED, F11_2D_TOUCHPAD, F11_QUERY_HAS_ABS, F11_QUERY_HAS_REL,
+    F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED, F34_FLASH_REFLASH, F54_TEST_AND_REPORTING, PDT_ENTRY_SIZE,
+    PDT_LAST_SLOT_OFFSET,
 };
 
 // ── F$01 Product info ──────────────────────────────────────────────
@@ -550,7 +551,10 @@ pub fn f30_build_key_map(query: &F30Query, ctrl2: &[u8], ctrl3: &[u8]) -> F30But
 // it can be added against that passage.
 
 /// F$11 Query 1 finger-count field mask (Linux
-/// `RMI_F11_NR_FINGERS_MASK` in `rmi_f11.c`).
+/// `RMI_F11_NR_FINGERS_MASK` in `rmi_f11.c`). Query 1 is the
+/// first query register, at `query_base`; its bit 3 is
+/// `has_rel` and bit 4 is `has_abs` (see
+/// `F11_QUERY_HAS_REL` / `F11_QUERY_HAS_ABS`).
 pub const F11_QUERY_NR_FINGERS_MASK: u8 = 0x07;
 
 /// F$11 control-register offsets of the sensor-maximum
@@ -605,12 +609,19 @@ pub const RMI4_FALLBACK_F11_MAX: u16 = 0x0FFF;
 pub const RMI4_FALLBACK_F12_MAX: u16 = 0xFFFF;
 
 /// Decoded F$11 sensor limits: the sensor-maximum X/Y from
-/// Control registers 6/8 and the finger count from Query 1.
+/// Control registers 6/8, the finger count from Query 1, and
+/// the Query 1 capability bits — whether the sensor reports
+/// absolute positions, relative motion, or both (Linux
+/// `rmi_f11_get_query_parameters`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct F11SensorInfo {
     pub max_x: u16,
     pub max_y: u16,
     pub max_fingers: usize,
+    /// Query 1 bit 4: the sensor reports absolute positions.
+    pub has_abs: bool,
+    /// Query 1 bit 3: the sensor reports relative motion.
+    pub has_rel: bool,
 }
 
 impl F11SensorInfo {
@@ -625,6 +636,43 @@ impl F11SensorInfo {
         } else {
             nr as usize + 1
         }
+    }
+
+    /// Decode the Query 1 byte into a sensor info with
+    /// field-width fallback maxima; the caller overwrites
+    /// `max_x`/`max_y` from the control-register maxima.
+    /// Query 1 lives at `query_base` — the first query
+    /// register (Linux reads the 4-byte Query 1..4 block at
+    /// `query_base`; the old NARF read at `query_base + 1`
+    /// was Query 2, the X-electrode count, so the finger
+    /// count came from the wrong register — issue #2788).
+    pub fn from_query1(query1: u8) -> Self {
+        Self {
+            max_x: RMI4_FALLBACK_F11_MAX,
+            max_y: RMI4_FALLBACK_F11_MAX,
+            max_fingers: Self::fingers_from_query1(query1),
+            has_abs: query1 & F11_QUERY_HAS_ABS != 0,
+            has_rel: query1 & F11_QUERY_HAS_REL != 0,
+        }
+    }
+
+    /// Absolute reporting is available (Linux
+    /// `rmi_f11_initialize`: `report_abs = has_abs`, minus
+    /// the platform-data `disable_report_mask` NARF has no
+    /// surface for — issue #2780).
+    pub fn report_abs(&self) -> bool {
+        self.has_abs
+    }
+
+    /// Relative reporting is the fallback when absolute is
+    /// unavailable (Linux `rmi_f11_initialize`: `if
+    /// (!report_abs) report_rel = has_rel`). A sensor with
+    /// both capabilities reports absolute; a rel-only sensor
+    /// reports relative; a sensor with neither reports
+    /// nothing (the pumps keep the old absolute parse for
+    /// that malformed case — see `Rmi4DeviceProbe`).
+    pub fn report_rel(&self) -> bool {
+        !self.has_abs && self.has_rel
     }
 }
 
@@ -957,23 +1005,26 @@ pub fn f12_sensor_from_descriptors(
 }
 
 /// Decode the F$11 sensor limits over a synchronous transport:
-/// Query 1 (finger count) plus the control-register sensor
-/// maxima. Any failed read fails the decode (issue #2778):
-/// Linux `rmi_f11_initialize` (`rmi_f11.c`) fails the
-/// function probe when the query, the control-register, or
-/// either sensor-maximum read fails, and the caller drops the
-/// F$11 function instead of running on placeholder maxima.
-/// The maxima are taken verbatim, as Linux takes
-/// `max_x_pos`/`max_y_pos` verbatim (`DEFAULT_XY_MAX` is
-/// defined but unused in `rmi_f11.c`).
+/// Query 1 (finger count + `has_abs`/`has_rel`) plus the
+/// control-register sensor maxima. Query 1 is the first query
+/// register, at `query_base` (Linux reads the 4-byte Query 1..4
+/// block at `query_base`; the old NARF read at `query_base + 1`
+/// was Query 2, the X-electrode count — issue #2788). Any failed
+/// read fails the decode (issue #2778): Linux `rmi_f11_initialize`
+/// (`rmi_f11.c`) fails the function probe when the query, the
+/// control-register, or either sensor-maximum read fails, and the
+/// caller drops the F$11 function instead of running on
+/// placeholder maxima. Nonzero control-register maxima overwrite
+/// the Query-1 field-width fallbacks.
 pub fn decode_f11_sensor(
     transport: &mut dyn Rmi4Transport,
     f11: &PdtEntry,
 ) -> Result<F11SensorInfo, SensorDecodeError> {
     let mut query1 = [0u8; 1];
     transport
-        .read_block(f11.query_base as u16 + 1, &mut query1)
+        .read_block(f11.query_base as u16, &mut query1)
         .map_err(|_| SensorDecodeError::ReadFailed)?;
+    let mut info = F11SensorInfo::from_query1(query1[0]);
     // Control registers 6..9 hold the maxima (two LE u16s in
     // one 4-byte read at control_base + 6; Linux reads X and Y
     // as two 2-byte reads and fails the probe when either
@@ -985,11 +1036,15 @@ pub fn decode_f11_sensor(
             &mut ctrl,
         )
         .map_err(|_| SensorDecodeError::ReadFailed)?;
-    Ok(F11SensorInfo {
-        max_x: u16::from_le_bytes([ctrl[0], ctrl[1]]),
-        max_y: u16::from_le_bytes([ctrl[2], ctrl[3]]),
-        max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
-    })
+    let max_x = u16::from_le_bytes([ctrl[0], ctrl[1]]);
+    let max_y = u16::from_le_bytes([ctrl[2], ctrl[3]]);
+    if max_x > 0 {
+        info.max_x = max_x;
+    }
+    if max_y > 0 {
+        info.max_y = max_y;
+    }
+    Ok(info)
 }
 
 /// Decode the F$12 sensor limits over a synchronous transport:
@@ -1191,7 +1246,14 @@ pub fn recover_from_reset(
     node: Option<&DeviceNode>,
 ) -> Result<usize, TransportError> {
     transport.reset_transport();
-    let released = state.release_all(node, probe.sensor_bounds());
+    // Rel-only F$11 sensors track no contacts — release
+    // just the button (issue #2788); absolute sensors
+    // release every tracked contact plus the button.
+    let released = if probe.f11_report_rel() {
+        state.release_rel(node)
+    } else {
+        state.release_all(node, probe.sensor_bounds())
+    };
     apply_f01_config(transport, probe)?;
     Ok(released)
 }
@@ -1319,6 +1381,17 @@ impl Rmi4DeviceProbe {
         self.f11_sensor
             .map(|s| s.max_fingers)
             .unwrap_or(RMI4_FALLBACK_MAX_COUNT)
+    }
+
+    /// True when the F$11 sensor reports relative motion
+    /// instead of absolute positions (issue #2788): the
+    /// sensor has `has_rel` but no `has_abs` (Linux
+    /// `rmi_f11_initialize`). `false` when there is no F$11
+    /// sensor, when the Query 1 read failed, or when the
+    /// sensor reports absolute — the pumps keep the absolute
+    /// parse for all of those, as before.
+    pub fn f11_report_rel(&self) -> bool {
+        self.f11_sensor.map(|s| s.report_rel()).unwrap_or(false)
     }
 
     /// Maximum F$12 objects the sensor reports (same
@@ -1541,6 +1614,10 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
 // state are the whole stream, as on Linux; pointer motion for
 // these devices is a consumer-side derivation from the absolute
 // contacts (the way libinput does it), not a synthesised feed.
+// A rel-only F11 sensor is the exception (issue #2788):
+// `Rmi4PumpState::pump_rel` emits the device's own relative
+// deltas as `REL_X`/`REL_Y` plus the button edge — the one
+// relative stream Linux produces for RMI4.
 
 /// Maximum simultaneously tracked contacts in the shared RMI4
 /// pump. Matches the F$11/F$12 five-finger panels with room for
@@ -1673,6 +1750,64 @@ impl Rmi4PumpState {
         }
         self.last_buttons = btn;
         pushed
+    }
+
+    /// Pump one relative-motion frame from a rel-only F$11
+    /// sensor (issue #2788). `rel` is the frame's per-finger
+    /// deltas; the net motion is their sum — Linux reports
+    /// each finger's `REL_X`/`REL_Y` separately and the input
+    /// core accumulates them, so the consumer-visible motion
+    /// of one frame is the sum. The button state rides the
+    /// same frame (the F$30 clickpad button is independent
+    /// of the 2D sensor mode), so motion and the button edge
+    /// are emitted as one evdev frame via
+    /// `dispatch_pointer_to_node` and one `PointerEvent` on
+    /// the global ring — the relative counterpart of
+    /// `pump_contacts`. A frame with no motion and no button
+    /// change emits nothing (Linux's `rmi_f11_rel_pos_report`
+    /// likewise skips zero deltas). Returns 1 when a
+    /// `PointerEvent` was pushed, 0 otherwise.
+    pub fn pump_rel(
+        &mut self,
+        node: Option<&DeviceNode>,
+        rel: &[RelFinger],
+        btn_left: Option<bool>,
+    ) -> usize {
+        let (dx, dy) = rel.iter().fold((0i32, 0i32), |(ax, ay), f| {
+            (ax + f.x as i32, ay + f.y as i32)
+        });
+        // `None` holds the previous button state (see
+        // `pump_contacts`).
+        let btn = btn_left.unwrap_or(self.last_button);
+        let btn_changed = btn != self.last_button;
+        if let Some(node) = node {
+            if btn_changed {
+                dispatch_pointer_to_node(node, dx, dy, &[(key::BTN_LEFT, btn)]);
+            } else {
+                dispatch_pointer_to_node(node, dx, dy, &[]);
+            }
+        }
+        self.last_button = btn;
+        if dx == 0 && dy == 0 && !btn_changed {
+            return 0;
+        }
+        let mut buttons = PointerButtons::EMPTY;
+        if btn {
+            buttons.insert(PointerButtons::LEFT);
+        }
+        let _ = push_global(InputEvent::Pointer(PointerEvent { dx, dy, buttons }));
+        1
+    }
+
+    /// Release the button held by the relative pump (issue
+    /// #2788): pump one empty rel frame with the button
+    /// released, so a rel-only device's click does not stick
+    /// down in userspace after a reset or teardown. The
+    /// absolute counterpart is `release_all` (which also
+    /// releases tracked contacts — a rel sensor has none).
+    /// Returns 1 when a release was emitted, 0 otherwise.
+    pub fn release_rel(&mut self, node: Option<&DeviceNode>) -> usize {
+        self.pump_rel(node, &[], Some(false))
     }
 
     /// Release every tracked contact and the button (issue

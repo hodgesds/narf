@@ -1807,7 +1807,7 @@ pub(crate) async fn pump_rmi_attn(
         F01DeviceStatus, Rmi4Contact, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
         F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
     };
-    use narf_input::rmi4::TouchpadReport;
+    use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
     let sources = attn.interrupt_sources;
 
@@ -1836,7 +1836,13 @@ pub(crate) async fn pump_rmi_attn(
                     let _ = session
                         .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
                         .await;
-                    state.release_all(Some(node), probe.sensor_bounds());
+                    // Rel-only sensors track no contacts —
+                    // release just the button (issue #2788).
+                    if probe.f11_report_rel() {
+                        state.release_rel(Some(node));
+                    } else {
+                        state.release_all(Some(node), probe.sensor_bounds());
+                    }
                     let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
                     let _ = session.write_block(f01.control_base as u16, &[ctrl]).await;
                     return;
@@ -1909,6 +1915,31 @@ pub(crate) async fn pump_rmi_attn(
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
             let single_source = sources == f11_mask;
+            let max_fingers = probe.f11_max_fingers();
+            if probe.f11_report_rel() {
+                // Rel-only F$11 sensor (issue #2788): the frame
+                // is `ceil(n/4)` finger-state bytes + 2 bytes of
+                // relative motion per finger — no absolute blocks
+                // (`F11RelReport::rel_frame_size` with `has_abs`
+                // false, Linux `f11_2d_construct_data`). The
+                // single-source path parses the device-supplied
+                // ATTN bytes as-is; the multi-source path reads
+                // the rel frame back from the data register.
+                let decoded = if single_source {
+                    F11RelReport::parse(attn.data, max_fingers, false).ok()
+                } else {
+                    let mut buf =
+                        alloc::vec![0u8; F11RelReport::rel_frame_size(max_fingers, false)];
+                    match session.read_block(f11.data_base as u16, &mut buf).await {
+                        Ok(()) => F11RelReport::parse(&buf, max_fingers, false).ok(),
+                        Err(_) => None,
+                    }
+                };
+                if let Some(rep) = decoded {
+                    state.pump_rel(Some(node), &rep.fingers, btn_left);
+                }
+                return;
+            }
             // F$11 frame: `TouchpadReport::frame_size` —
             // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
@@ -1920,7 +1951,6 @@ pub(crate) async fn pump_rmi_attn(
             // device-supplied ATTN bytes as-is; a short ATTN
             // now reports its complete fingers instead of
             // dropping the frame (`TouchpadReport::parse`).
-            let max_fingers = probe.f11_max_fingers();
             let decoded = if single_source {
                 TouchpadReport::parse(attn.data, max_fingers).ok()
             } else {
