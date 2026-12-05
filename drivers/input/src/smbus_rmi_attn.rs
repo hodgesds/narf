@@ -276,12 +276,18 @@ fn read_smbus_rmi_buttons(
 ///
 /// The status read acknowledges the interrupt at the device,
 /// so a zero byte means "spurious wake" (`Ok(0)`). A failed
-/// status read is the only `Err` — the bus is wedged and the
-/// caller retries on the next wake/poll. A failed data read
-/// after a successful status read returns `Ok(0)`: the ATTN
-/// was already acknowledged and the next ATTN carries current
-/// state (same rationale as the HID pump's interleaved-ATTN
-/// note).
+/// status read is an `Err` — the bus is wedged and the caller
+/// retries on the next wake/poll. A failed data read after a
+/// successful status read is likewise an `Err` (issue #2773):
+/// Linux returns `IRQ_RETVAL(error)` on the failed read
+/// (`rmi_f12.c:256`, `rmi_f11.c:1297`), and NARF logs it here
+/// so the pump task's consecutive-error tally counts it,
+/// instead of swallowing it as `Ok(0)`. The pump loop
+/// continues either way — the next ATTN carries current state
+/// — but the failure is now visible. A failed *decode* of a
+/// successfully-read frame still returns `Ok(0)`: the bytes
+/// arrived, they just do not form a frame, and the next ATTN
+/// supersedes them.
 ///
 /// Returns the number of `TouchEvent`s pushed to the global
 /// ring. F$12 takes precedence over F$11 (a device never
@@ -317,37 +323,55 @@ pub fn service_attn(
             // (fallback 5).
             let nobj = probe.f12_max_objects();
             let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-            if transport.read_block(f12.data_base as u16, &mut buf).is_ok() {
-                if let Ok(objs) = decode_f12_data1(&buf, nobj) {
-                    let contacts: Vec<Rmi4Contact> = objs
-                        .iter()
-                        .map(|o| Rmi4Contact {
-                            present: o.present && o.is_touching_finger(),
-                            x: o.x as i32,
-                            y: o.y as i32,
-                            pressure: o.z as i32,
-                        })
-                        .collect();
-                    return Ok(state.pump_contacts(
-                        node,
-                        &contacts,
-                        btn_left,
-                        probe.sensor_bounds(),
-                    ));
-                }
+            if let Err(e) = transport.read_block(f12.data_base as u16, &mut buf) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: F$12 data read failed ({:?}); frame dropped",
+                    e
+                );
+                return Err(e);
             }
+            if let Ok(objs) = decode_f12_data1(&buf, nobj) {
+                let contacts: Vec<Rmi4Contact> = objs
+                    .iter()
+                    .map(|o| Rmi4Contact {
+                        present: o.present && o.is_touching_finger(),
+                        x: o.x as i32,
+                        y: o.y as i32,
+                        pressure: o.z as i32,
+                    })
+                    .collect();
+                return Ok(state.pump_contacts(node, &contacts, btn_left, probe.sensor_bounds()));
+            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "  smbus-rmi-pump: F$12 data decode failed; frame dropped"
+            );
             return Ok(0);
         }
     }
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
-            // F$11 frame: 1 finger-state byte + 5 bytes per
+            // F$11 frame: `TouchpadReport::frame_size` —
+            // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
             // Query 1 register at probe time (fallback 5).
+            // The old `1 + n * 5` allocation was one state
+            // byte short for every >= 5-finger part, so
+            // `TouchpadReport::parse` failed every frame
+            // (issue #2773).
             let nfingers = probe.f11_max_fingers();
-            let mut buf = alloc::vec![0u8; 1 + nfingers * 5];
-            if transport.read_block(f11.data_base as u16, &mut buf).is_ok() {
-                if let Ok(rep) = TouchpadReport::parse(&buf, nfingers) {
+            let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(nfingers)];
+            if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: F$11 data read failed ({:?}); frame dropped",
+                    e
+                );
+                return Err(e);
+            }
+            match TouchpadReport::parse(&buf, nfingers) {
+                Ok(rep) => {
                     let contacts: Vec<Rmi4Contact> = rep
                         .fingers
                         .iter()
@@ -365,8 +389,18 @@ pub fn service_attn(
                         probe.sensor_bounds(),
                     ));
                 }
+                Err(e) => {
+                    // Only the finger-state header itself was
+                    // short (see `TouchpadReport::parse`):
+                    // no finger state can be determined.
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  smbus-rmi-pump: F$11 frame too short to parse ({:?}); frame dropped",
+                        e
+                    );
+                    return Ok(0);
+                }
             }
-            return Ok(0);
         }
     }
     // Buttons-only ATTN (or an F$01-only status change with a

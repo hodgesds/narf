@@ -1795,14 +1795,22 @@ pub(crate) async fn pump_rmi_attn(
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
             let single_source = sources == f11_mask;
-            // F$11 frame: 1 finger-state byte + 5 bytes per
+            // F$11 frame: `TouchpadReport::frame_size` —
+            // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
             // Query 1 register at probe time (fallback 5).
+            // The old `1 + n * 5` read-back buffer was one
+            // state byte short for every >= 5-finger part, so
+            // the multi-source read-back never parsed (issue
+            // #2773). The single-source path parses the
+            // device-supplied ATTN bytes as-is; a short ATTN
+            // now reports its complete fingers instead of
+            // dropping the frame (`TouchpadReport::parse`).
             let max_fingers = probe.f11_max_fingers();
             let decoded = if single_source {
                 TouchpadReport::parse(attn.data, max_fingers).ok()
             } else {
-                let mut buf = alloc::vec![0u8; 1 + max_fingers * 5];
+                let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(max_fingers)];
                 match session.read_block(f11.data_base as u16, &mut buf).await {
                     Ok(()) => TouchpadReport::parse(&buf, max_fingers).ok(),
                     Err(_) => None,
