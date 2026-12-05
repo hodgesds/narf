@@ -175,6 +175,12 @@ pub(super) struct Core {
     tx_device: [u16; 5],
     rx: u16,
     tag: u16,
+    /// WARN-only RX mismatch counts (Linux `pci.c:684` `rtw_pci_dma_check`
+    /// warns and continues; #2947 D2). A mismatch never fails the core.
+    /// Cumulative across ring resets; the counts are the warning record —
+    /// this crate has no log sink to emit them through.
+    rx_index_mismatches: u32,
+    rx_tag_mismatches: u32,
     next_id: u64,
     reports: u8,
     rx_idle: bool,
@@ -301,6 +307,8 @@ impl Core {
             tx_device: [0; 5],
             rx: 0,
             tag: 0,
+            rx_index_mismatches: 0,
+            rx_tag_mismatches: 0,
             next_id: 1,
             reports: 0,
             rx_idle: false,
@@ -493,7 +501,14 @@ impl Core {
         let host = (index & 0xfff) as u16;
         let device = ((index >> 16) & 0xfff) as u16;
         if host != self.rx || device >= 512 {
-            return Err(Error::Packet);
+            // Linux never fails RX on the index word: the pending count is
+            // computed from HW wp vs host wp (`pci.c:1024`
+            // `rtw_pci_get_hw_rx_ring_nr`) and a torn or out-of-range read
+            // simply yields no work this poll. Warn (count it) and retry
+            // on the next poll; the core stays alive and TX completions
+            // still flow through `poll()`. (#2947 D2)
+            self.rx_index_mismatches = self.rx_index_mismatches.saturating_add(1);
+            return Ok(());
         }
         if device == self.rx {
             self.rx_idle = true;
@@ -503,9 +518,23 @@ impl Core {
         step.consumed_rx = true;
         let slot = usize::from(self.rx);
         let bd = port.rx_descriptor(slot)?;
-        // RX-tag mode stores a13-bit sequence, not a packet byte count.
+        // RX-tag mode stores a 13-bit sequence, not a packet byte count.
         if u16::from_le_bytes([bd[2], bd[3]]) != self.tag {
-            return Err(Error::Packet);
+            // Linux only warns on a tag mismatch (`pci.c:684`
+            // `rtw_pci_dma_check`: `rtw_warn` + `rx_tag =
+            // (rx_tag + 1) % RX_TAG_MAX`) and the NAPI loop continues
+            // (`pci.c:1064`). Drop this one frame, repost the slot, and
+            // advance both indices exactly as the success path does; a
+            // drift of k frames resyncs over k polls. `consumed_rx` is
+            // already set, so the station drain loop continues to the next
+            // frame. (#2947 D2)
+            self.rx_tag_mismatches = self.rx_tag_mismatches.saturating_add(1);
+            port.rx_repost(slot)?;
+            self.rx = (self.rx + 1) % 512;
+            self.tag = (self.tag + 1) % 8192;
+            barrier();
+            port.publish(0x3b4, self.rx)?;
+            return Ok(());
         }
         let descriptor = port.rx_bytes(slot, 0, format::RX_DESC)?;
         if let Ok(descriptor) = <&[u8; format::RX_DESC]>::try_from(descriptor.as_slice()) {
