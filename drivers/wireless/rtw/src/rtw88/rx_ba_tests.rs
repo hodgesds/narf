@@ -381,6 +381,53 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// One station step drains exactly `RX_POLL_BUDGET` (Linux NAPI poll weight)
+/// frames, no more: queue budget + 6 ordinary data frames and read three
+/// consecutive `station_poll()` steps. This pins the per-step RX drain cap,
+/// not the number itself — the test reads the constant, so a later change of
+/// the constant does not break it. (Caps audit
+/// `~/workspace/queue/wifi-caps-gbps-audit-2026-12-05.md`.)
+pub(super) fn poll_budget<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    // Ordinary data needs a live TID 0 recipient agreement, as in
+    // `original_amsdu`; the 64-frame window matches the drain cap, so the
+    // cap — not the window — binds the first step.
+    agreement(&f, 0, 4, 0, 64, 0)?;
+    f.peer().lock().data_sequence = 0;
+    let budget = super::station::RX_POLL_BUDGET;
+    let mut expected = Vec::new();
+    for label in 0..budget + 6 {
+        let (e, b) = raw(&f, label as u8)?;
+        expected.push(e);
+        f.inject(&b, 19, 0);
+    }
+    let step = || -> Result<Vec<Vec<u8>>, &'static str> {
+        let mut retained = f
+            .device()
+            .lifecycle
+            .retained
+            .try_lock()
+            .ok_or("poll-budget owner lock")?;
+        crate::rtw88::firmware_transport::now(
+            retained
+                .as_mut()
+                .ok_or("poll-budget native owner")?
+                .station_poll(),
+        )
+        .map_err(|_| "poll-budget native receive")
+    };
+    let first = step()?;
+    let second = step()?;
+    let third = step()?;
+    if first.len() != budget || second.len() != 6 || !third.is_empty() {
+        return Err("one station step did not drain exactly RX_POLL_BUDGET frames");
+    }
+    let drained: Vec<Vec<u8>> = first.into_iter().chain(second).collect();
+    if drained != expected {
+        return Err("poll-budget drain lost or reordered frames");
+    }
+    Ok(())
+}
 pub(super) fn receipt_and_delba<F: Fixture>() -> Result<(), &'static str> {
     for retire in [false, true] {
         let (f, _) = fixture::<F>(true)?;
