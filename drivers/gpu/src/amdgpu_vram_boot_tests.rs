@@ -1053,7 +1053,7 @@ kernel_test_in!(
 
 fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     use crate::amdgpu::{ChipInfo, Family};
-    use crate::amdgpu_discovery::{IpBlock, HW_ID_DCN, MAX_BASE_ADDRS};
+    use crate::amdgpu_discovery::{IpBlock, HW_ID_DCN, HW_ID_MMHUB, MAX_BASE_ADDRS};
     use crate::amdgpu_dmub_boot::{Loader, State};
     if crate::amdgpu::is_probed() {
         return TestResult::Skip("requires no physical AMD GPU mailbox owner");
@@ -1064,6 +1064,11 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     regs.resize(0x1700, 0);
     regs[0x1678] = regs[0x475];
     regs[0x15a7] = regs[0x477];
+    // Phoenix reads FB geometry from MMHUB 3.0.1 BASE_IDX 1, not the GC
+    // registers above: regMMMC_VM_FB_LOCATION_BASE 0x08ec and
+    // regMMMC_VM_FB_OFFSET 0x08d7 (MMHUB bank base 0 here).
+    regs[0x08ec] = regs[0x475];
+    regs[0x08d7] = regs[0x477];
     regs[0xca] = 1 << 16; // DMCUB supported fuse
     let before = regs.clone();
     let gpu = AmdGpu {
@@ -1106,6 +1111,17 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
                 variant: 0,
                 base_addrs: [0; MAX_BASE_ADDRS],
                 num_bases: 1,
+            },
+            IpBlock {
+                hw_id: HW_ID_MMHUB,
+                instance: 0,
+                major: 3,
+                minor: 0,
+                revision: 1,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 2,
             },
             IpBlock {
                 hw_id: HW_ID_DCN,
