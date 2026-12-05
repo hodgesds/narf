@@ -10127,6 +10127,62 @@ kernel_test_in!(
     smoke_amdgpu_compute_context_describes_itself
 );
 
+/// Fake-publish a Phoenix snapshot's device for the publication-gated
+/// INFO queries (option B for #2923).
+///
+/// #2899 gates Phoenix `DEV_INFO` on a live published device: the
+/// production bring-up path publishes only after real queue/preamble
+/// proofs, so a snapshot alone no longer answers. The tests below assert
+/// DEV_INFO *values* for described devices, so they publish a fixture
+/// device instead: the DID matches the snapshot, and the topology is
+/// derived from the snapshot's own GC table, so the replies still
+/// describe this device. Nothing production changes — the gate still
+/// refuses unpublished devices — and the guard withdraws on drop, so no
+/// publication leaks into the next test.
+#[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+struct FakePhoenixPublished {
+    card: u32,
+}
+#[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+impl Drop for FakePhoenixPublished {
+    fn drop(&mut self) {
+        crate::amdgpu_info_phoenix::withdraw(self.card);
+    }
+}
+#[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+fn fake_publish_phoenix(snap: &crate::amdgpu_info::Snapshot) -> Option<FakePhoenixPublished> {
+    use crate::amdgpu_gfx11_topology::{derive, Limits, Sample};
+    use crate::amdgpu_info_navi22::Firmware;
+    use crate::amdgpu_info_phoenix::{publish, Published};
+    use narf_capabilities::Cap;
+    let limits = Limits::from_gc(snap.gc.as_ref()?).ok()?;
+    let sample = Sample {
+        strap0: 0x0200_0000,
+        gb_addr_config: 0x343,
+        ..Default::default()
+    };
+    let topology = derive(limits, &sample).ok()?;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&gpu, Cap::bootstrap()).ok()?;
+    // The card id is arbitrary — no submitter exists for it, so
+    // ACCEL_WORKING still reports false — and mirrors the phoenix
+    // fixture's value.
+    let card = 0x9d11_7001;
+    publish(Published {
+        card,
+        did: snap.did,
+        pci_rev: 0xd2,
+        mall_size: 4 << 20,
+        topology,
+        firmware: Firmware::default(),
+        smc: 0,
+        mes: [0, 0],
+        imu: 0,
+        clock,
+    });
+    Some(FakePhoenixPublished { card })
+}
+
 /// The APU / discrete axis, and the three answers it changes.
 ///
 /// Every part this driver had supported was an APU, and three places said so
@@ -10288,13 +10344,23 @@ fn smoke_amdgpu_discrete_is_not_an_apu() -> TestResult {
 
     // The same snapshot as an APU does claim it, so the flag follows the
     // part rather than having been deleted.
-    // Navi 22 cannot be an APU, so the APU twin is a Phoenix.
+    // Navi 22 cannot be an APU, so the APU twin is a Phoenix — and a
+    // Phoenix's GC block must say 11.0.1, not Navi 22's 10.3.2, or the
+    // publication-gated query below refuses it as not-a-Phoenix.
     let apu = Snapshot {
         did: 0x15BF,
         family: Family::Phoenix,
         visible_vram_size: VRAM,
         is_apu: true,
+        ip_blocks: alloc::vec![ip(HW_ID_GC, 11, 0, 1)],
         ..discrete.clone()
+    };
+    // #2899 gates Phoenix DEV_INFO on a live published device (option B
+    // for #2923): fake-publish the twin so the query answers.
+    #[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+    let _published = match fake_publish_phoenix(&apu) {
+        Some(g) => g,
+        None => return TestResult::Fail("the Phoenix fixture could not be published"),
     };
     let dev = match query_against(&apu, u::AMDGPU_INFO_DEV_INFO, [0; 4]) {
         Ok(b) => b,
@@ -11309,6 +11375,17 @@ fn smoke_amdgpu_info_reports_the_sourced_device() -> TestResult {
         reference_clock_10khz: 10_000,
         vram_type: u::AMDGPU_VRAM_TYPE_GDDR6,
         vram_bit_width: 256,
+    };
+
+    // #2899 gates Phoenix DEV_INFO on a live published device (option B
+    // for #2923): fake-publish the snapshot's device so the query
+    // answers. The guard stays live for the whole test — the no-GC-table
+    // check below still needs it, since an unpublished device is refused
+    // with NoDevice instead of InvalidData — and withdraws on drop.
+    #[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
+    let _published = match fake_publish_phoenix(&snap) {
+        Some(g) => g,
+        None => return TestResult::Fail("the Phoenix fixture could not be published"),
     };
 
     let decode = |bytes: &[u8]| -> u::DrmAmdgpuInfoDevice {
