@@ -124,8 +124,12 @@ fn sat_u32(v: u64) -> u32 {
 /// markers (`0xFFFF_FFFF` for the `_BIX`-only fields), which the
 /// `narf_acpi` shape also reads as unknown; `power_unit` /
 /// `technology` follow Linux's `== 1` check (anything else reads
-/// as the mW / primary default, matching the lenient `power`
-/// decoders — range validation is #2735's scope).
+/// as the mW / primary default). The leniency stands: Linux
+/// stores those ints raw with no range validation
+/// (`drivers/acpi/battery.c:489-522`, pinned v7.4-rc5 `fe6ff8d5`)
+/// and only maps the type string (`acpi_battery_technology`,
+/// `:147-161`), so rejecting an out-of-range int here would drop
+/// a battery Linux serves (Refs #2735).
 pub(crate) fn power_info_to_acpi_info(info: &narf_power::battery::BatteryInfo) -> BatteryInfo {
     BatteryInfo {
         power_unit: if info.power_unit == 1 {
