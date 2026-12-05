@@ -3788,17 +3788,47 @@ fn smoke_aml_sec1291_varpackage_count_capped() -> TestResult {
     if crate::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("lying varpackage method parse failed");
     }
+    // Linux keeps the declared count exactly (ACPICA dspkginit.c:
+    // "the number of elements in the package will always be the
+    // num_elements count ... padded out with objects of type
+    // Uninitialized") and fails only when the count cannot be
+    // allocated (AE_NO_MEMORY). A lying u64::MAX count narrows to
+    // u32 0xFFFFFFFF, so the element array cannot be allocated;
+    // NARF maps that to ExecutionLimit per the never-truncate
+    // policy (eval.rs) instead of capping the count to the
+    // elements present.
     match crate::eval::evaluate_method("\\VP1", &[]) {
-        Ok(crate::Value::Package(items)) => {
-            if items.len() != 2 {
-                return TestResult::Fail("lying varpackage held wrong element count");
-            }
-            if items.iter().any(|v| v.as_integer() != 1) {
-                return TestResult::Fail("lying varpackage elements wrong");
-            }
+        Err(crate::AmlError::ExecutionLimit) => {}
+        Ok(_) => return TestResult::Fail("lying varpackage must fail closed (ExecutionLimit)"),
+        Err(_) => return TestResult::Fail("lying varpackage failed with the wrong error"),
+    }
+
+    // In-budget lying count: the declared count is retained and
+    // the missing elements are Uninitialized at the Object level,
+    // as in ACPICA (eval.rs resizes with Object::Uninitialized).
+    // The public boundary fails closed instead of coercing them
+    // to zero: Object::snapshot() returns UninitializedElement
+    // for a package holding uninitialized slots, so a method
+    // returning the padded package errors here. That error pins
+    // the padding: no padding would return Ok([1, 1]), and zero
+    // padding would return Ok([1, 1, 0, 0]).
+    let padded_body: &[u8] = &[
+        0xA4, // ReturnOp
+        0x13, // VarPackageOp
+        0x05, // PkgLength = 5 (1 + 2 + 2)
+        0x0A, 0x04, // NumElements = 4
+        0x01, 0x01, // One, One
+    ];
+    let blob = build_eval_method_blob(b"VP3_", 0, padded_body);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("padded varpackage method parse failed");
+    }
+    match crate::eval::evaluate_method("\\VP3", &[]) {
+        Err(crate::AmlError::UninitializedElement) => {}
+        Ok(_) => {
+            return TestResult::Fail("padded varpackage must fail closed (UninitializedElement)");
         }
-        Ok(_) => return TestResult::Fail("lying varpackage decoded wrong"),
-        Err(_) => return TestResult::Fail("lying varpackage evaluation failed"),
+        Err(_) => return TestResult::Fail("padded varpackage failed with the wrong error"),
     }
 
     // Honest twin: NumElements = BytePrefix 2.

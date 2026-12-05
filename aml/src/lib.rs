@@ -1659,9 +1659,36 @@ fn parse_term_list_inner(
                     let total_body = 1usize.checked_add(pkg_len).ok_or(AmlError::Truncated)?;
                     let body_end = pkg_payload_start
                         .checked_add(pkg_len)
-                        .filter(|end| *end >= p.pos && *end <= end_offset && *end <= p.buf.len())
-                        .ok_or(AmlError::Truncated)?;
-                    p.pos = body_end;
+                        .filter(|end| *end >= p.pos && *end <= end_offset && *end <= p.buf.len());
+                    match body_end {
+                        Some(end) => {
+                            p.pos = end;
+                        }
+                        None => {
+                            // Lying extent: the declared PkgLength
+                            // escapes the enclosing buffer. Linux
+                            // rejects the length at parse time
+                            // (AE_AML_PACKAGE_LIMIT, ACPICA psargs.c
+                            // ARGP_PKGLENGTH) but swallows the error
+                            // at module level and keeps loading the
+                            // table ("Ignoring error and continuing
+                            // table load", psobject.c
+                            // AcpiPsCompleteOp) — the node stays
+                            // published but valueless, and the
+                            // following siblings still parse. Mirror
+                            // that: record Unparsed with the lying
+                            // length (consumers fail closed at read
+                            // time) and leave the cursor right after
+                            // the PkgLength field, so the term-list
+                            // loop parses the remaining bytes — the
+                            // value's interior as stray top-level
+                            // terms, then the next sibling — instead
+                            // of jumping past them. (Do NOT advance
+                            // to the lying end: that would consume
+                            // the siblings, the exact hazard the
+                            // declared-extents test guards.)
+                        }
+                    }
                     Some(NameValue::Unparsed {
                         offset: base + body_start,
                         length: total_body,
@@ -2079,6 +2106,29 @@ fn parse_term_list_inner(
                     register_buffer_field(&fpath, &src, bit_offset, bit_length);
                     *count += 1;
                 }
+            }
+            // Bare flat-integer literals at top level: stray
+            // TermArgs left over when a lying named aggregate's
+            // extent is refused (see NAME_OP above) — ACPICA
+            // parses them as top-level terms and discards them.
+            // They carry no PkgLength, so skipping their
+            // fixed-size encoding cannot misalign the walk;
+            // skip and continue so the following sibling
+            // still parses.
+            ZERO_OP | ONE_OP | ONES_OP => {
+                p.skip(1)?;
+            }
+            BYTE_PREFIX => {
+                p.skip(2)?;
+            }
+            WORD_PREFIX => {
+                p.skip(3)?;
+            }
+            DWORD_PREFIX => {
+                p.skip(5)?;
+            }
+            QWORD_PREFIX => {
+                p.skip(9)?;
             }
             _ => {
                 // Anything else: best-effort skip of one byte.

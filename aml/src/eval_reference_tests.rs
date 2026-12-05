@@ -521,10 +521,32 @@ fn declared_extents_are_bounded_and_do_not_consume_siblings() -> TestResult {
     {
         return TestResult::Fail("deferred named aggregate consumed its sibling");
     }
+    // A lying named aggregate extent fails the PkgLength check
+    // (AE_AML_PACKAGE_LIMIT) but must not abort the table load:
+    // ACPICA swallows the error at module level and keeps parsing
+    // ("Ignoring error and continuing table load"), the node stays
+    // published but valueless, and the following sibling parses.
+    // (Linux v7.4-rc5: psargs.c ARGP_PKGLENGTH, psobject.c
+    // AcpiPsCompleteOp, psloop.c module-level swallow.)
     let mut body = name(b"BAD0", &[0x11, 63, 0x0a, 3]);
     body.extend(name(b"AFTR", &[1]));
-    if crate::__parse_body_for_test(&body, "\\").is_ok() || crate::find_node("\\BAD0").is_some() {
-        return TestResult::Fail("invalid named aggregate extent was published");
+    if crate::__parse_body_for_test(&body, "\\").is_err() {
+        return TestResult::Fail("lying named aggregate aborted the parse");
+    }
+    if !matches!(
+        crate::find_node("\\BAD0").and_then(|node| node.value),
+        Some(crate::NameValue::Unparsed { .. })
+    ) {
+        return TestResult::Fail("lying named aggregate must stay published as Unparsed");
+    }
+    if crate::read_name_as_buffer("\\BAD0").is_some() {
+        return TestResult::Fail("lying named aggregate must fail closed on read");
+    }
+    if !matches!(
+        crate::find_node("\\AFTR").and_then(|node| node.value),
+        Some(crate::NameValue::Integer(1))
+    ) {
+        return TestResult::Fail("sibling after a lying named aggregate must still parse");
     }
     TestResult::Pass
 }
