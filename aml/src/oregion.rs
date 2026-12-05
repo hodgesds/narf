@@ -1222,7 +1222,7 @@ fn read_unit(
             let mut acc = 0u64;
             for i in 0..width.min(8) {
                 let off = (byte_offset_in_region + i as u64) as u8;
-                let b = ec_read_byte(off)?;
+                let b = ec_read_byte(off).unwrap_or(0);
                 acc |= (b as u64) << (i * 8);
             }
             Ok(acc)
