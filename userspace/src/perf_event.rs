@@ -1034,6 +1034,15 @@ fn remote_pmu_call(
     }
     let vector = ensure_remote_pmu_vector()?;
     let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
+    // Both waits below spin with interrupts masked (callers hold the
+    // lifecycle lock, an IrqSafeSpinLock, across the remote call), so the
+    // target CPU's PMU IPI cannot be taken while this CPU waits — and the
+    // target may itself be spinning in a TLB-shootdown ack-wait for this
+    // CPU. Drain the rendezvous work a masked spinner would otherwise
+    // strand (pending shootdowns, membarrier) while waiting: answering the
+    // peer's shootdown lets it re-enable interrupts, take the PMU IPI and
+    // reply, which is what breaks the mutual spin. This is the same
+    // `service_masked_spin` every masked spin-wait in the tree must call.
     while mailbox
         .state
         .compare_exchange_weak(
@@ -1044,6 +1053,7 @@ fn remote_pmu_call(
         )
         .is_err()
     {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     *mailbox.command.lock() = Some(command);
@@ -1053,6 +1063,7 @@ fn remote_pmu_call(
         .store(RemotePmuMailbox::READY, Ordering::Release);
     narf_interrupts::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
     while mailbox.state.load(Ordering::Acquire) != RemotePmuMailbox::DONE {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     let reply = mailbox
@@ -4013,6 +4024,12 @@ fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize)>) -
 fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
     // SAFETY: this handler is installed only on LVT-PC and runs at CPL0.
     let counters = unsafe { narf_arch::x86_64::pmu::handle_sampling_overflow_slots() };
+    // The APIC masks LVT-PC on delivery, so a PMI that is never unmasked is
+    // also the last PMI this CPU ever takes: acknowledging and re-arming the
+    // counters is not enough. Unmask after re-arming, on every delivery —
+    // including a spurious one (counters == 0), where no overflow bit is set
+    // and nothing is left asserting, so unmasking cannot retrigger.
+    unmask_pmi();
     if counters == 0 {
         return narf_interrupts::IrqStatus::None;
     }
@@ -4022,6 +4039,18 @@ fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
     // task or an unrelated process's next syscall.
     queue_sample_drain(cpu);
     narf_interrupts::IrqStatus::Handled
+}
+
+/// Clear the mask bit the APIC set on this CPU's LVT-PC when the PMI was
+/// delivered, so the next overflow can interrupt again.
+#[cfg(target_arch = "x86_64")]
+fn unmask_pmi() {
+    let Some(vector) = *PMI_VECTOR.lock() else {
+        return;
+    };
+    // SAFETY: this handler is installed only on LVT-PC and runs at CPL0 on
+    // the CPU whose entry is programmed; the vector is this CPU's PMI vector.
+    let _ = unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc(vector, false) };
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -4905,6 +4934,7 @@ impl Drop for PerfEventFile {
         // CPU it is active on. A counter here is released now; one on another
         // CPU goes to that CPU's mux timer, because Drop may run under the
         // registry lock, where a synchronous cross-CPU call could deadlock.
+        // The file's own counter follows the same rule below.
         let slots = core::mem::replace(
             &mut self.sched.lock().slots,
             [None; narf_lib::percpu::MAX_CPUS],
@@ -4916,7 +4946,13 @@ impl Drop for PerfEventFile {
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(counter) = self.pmu_counter {
-            release_pmu_on(counter);
+            // Same deferred path as the sched slots above, not the
+            // synchronous `release_pmu_on`: a counter owned by another CPU
+            // is parked for that CPU's mux timer, which releases it there.
+            // `release_slot_counter` still releases directly when the
+            // counter is on this CPU.
+            let cpu = counter.cpu as usize;
+            narf_lib::sync::without_interrupts(|| release_slot_counter(cpu, counter));
         }
         #[cfg(target_arch = "aarch64")]
         {
