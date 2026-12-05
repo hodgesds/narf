@@ -1367,6 +1367,7 @@ pub mod v4l2_tests {
         let uvc = alloc::vec![StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Mjpeg,
+            guid_format: None,
             default_frame_index: 1,
             frames: alloc::vec![FrameMode {
                 frame_index: 1,
