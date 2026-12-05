@@ -23,8 +23,11 @@
 //! fields of absent optionals must be zero.
 
 use crate::{
-    GtkRekeyMaterial, NetDetectConfig, NetDetectMatch, NetDetectScanPlan, RateInfo,
-    SchedScanSupport, StationInfo, SurveyInfo, WowlanConfig, WowlanPattern, WowlanSupport,
+    ApConfig, ApStartSettings, ControlPort, ControlPortTxRequest, FilsDiscoveryConfig,
+    FtmResponderConfig, GtkRekeyMaterial, HeBssColorConfig, HeObssPdConfig, KeyParams,
+    MbssidConfig, MgmtTxRequest, NetDetectConfig, NetDetectMatch, NetDetectScanPlan,
+    P2pGoPowerSave, RateInfo, SchedScanSupport, StationConfig, StationInfo, StationTxPower,
+    SurveyInfo, UnsolBcastProbeRespConfig, WowlanConfig, WowlanPattern, WowlanSupport,
 };
 use alloc::vec::Vec;
 
@@ -73,9 +76,17 @@ pub mod ext {
     /// [`super::OP_SCHED_SCAN_RESULTS`], and a module-side end as
     /// [`super::OP_SCHED_SCAN_STOPPED`].
     pub const SCHED_SCAN: u32 = 1 << 6;
+    /// Native AP role (Linux `mt7921_start_ap` / `ieee80211_start_ap`):
+    /// the module takes the AP control plane — START/STOP/BEACON, station
+    /// add/set/del, keys, management/control TX and frame registration
+    /// become [`super::EVENT_AP_START`] .. [`super::EVENT_AP_CONTROL_TX`];
+    /// each completes as [`super::OP_AP_RESULT`] and native receive events
+    /// arrive as [`super::OP_AP_EVENT`]. Only meaningful with the AP mode
+    /// bit; the auth/assoc state machine stays userspace (hostapd).
+    pub const AP: u32 = 1 << 7;
     /// Every bit this host knows.
     pub const KNOWN: u32 =
-        CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM | MONITOR_FLAGS | SCHED_SCAN;
+        CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM | MONITOR_FLAGS | SCHED_SCAN | AP;
 
     /// The MONITOR_FLAGS mask [`MONITOR_FLAGS`] admits:
     /// `1 << NL80211_MNTR_FLAG_CONTROL | 1 << NL80211_MNTR_FLAG_OTHER_BSS`.
@@ -125,6 +136,18 @@ pub const OP_SCHED_SCAN_RESULTS: u32 = 0x12;
 /// scan (a firmware stop, or a start that failed after its acceptance);
 /// empty payload.
 pub const OP_SCHED_SCAN_STOPPED: u32 = 0x13;
+/// One AP operation's terminal result (only with [`ext::AP`]):
+/// [`encode_ap_result`] — `seq u64 | op u8 | status i32 | ack u8 |
+/// reserved u8[2]`. `op` is the [`EVENT_AP_START`] .. [`EVENT_AP_CONTROL_TX`]
+/// id it completes; `status` is 0 or a negative errno; `ack` is the native
+/// peer ACK of a management/control TX (0 for every other op).
+pub const OP_AP_RESULT: u32 = 0x14;
+/// One native AP receive event (only with [`ext::AP`]):
+/// [`encode_ap_event`] — a management frame for a registered frame type, or
+/// a control-port PDU for the started AP's control port. The module reports
+/// only events its own frame registrations / control-port admit, exactly as
+/// the built-in AP delivery filters them.
+pub const OP_AP_EVENT: u32 = 0x15;
 
 /// `ieee80211_set_cqm_rssi_config`: `enabled u8 | reserved u8[3] |
 /// threshold_dbm i32 | hysteresis_db u32` (disabled: both zero).
@@ -147,6 +170,40 @@ pub const EVENT_ROAM: u32 = 0x10;
 pub const EVENT_SCHED_SCAN_START: u32 = 0x11;
 /// `rdev_sched_scan_stop` (empty payload).
 pub const EVENT_SCHED_SCAN_STOP: u32 = 0x12;
+/// AP START (`start_ap_with_settings_async`): [`encode_ap_start`]. The
+/// callback's return is the driver's synchronous admission; the native
+/// start runs afterwards and completes as [`OP_AP_RESULT`].
+pub const EVENT_AP_START: u32 = 0x13;
+/// AP STOP (`stop_ap_async`): `seq u64`. Same admission/completion split as
+/// [`EVENT_AP_START`].
+pub const EVENT_AP_STOP: u32 = 0x14;
+/// AP SET_BEACON (`set_beacon_async`): [`encode_ap_beacon`].
+pub const EVENT_AP_SET_BEACON: u32 = 0x15;
+/// AP NEW_STATION (`add_station_async`): [`encode_ap_station`].
+pub const EVENT_AP_ADD_STA: u32 = 0x16;
+/// AP SET_STATION (`set_station_async`): [`encode_ap_station`].
+pub const EVENT_AP_SET_STA: u32 = 0x17;
+/// AP DEL_STATION (`del_station_async`): `seq u64 | present u8 | reserved
+/// u8 | reason u16 | reserved u16 | peer[6]` (`present` 0 deletes every
+/// station).
+pub const EVENT_AP_DEL_STA: u32 = 0x18;
+/// AP NEW_KEY (`add_key_ap_async`): [`encode_ap_key`].
+pub const EVENT_AP_ADD_KEY: u32 = 0x19;
+/// AP DEL_KEY (`del_key_ap_async`): `seq u64 | idx u8 | pairwise u8 |
+/// has_peer u8 | reserved u8 | peer[6]`.
+pub const EVENT_AP_DEL_KEY: u32 = 0x1a;
+/// AP SET_KEY default (`default_key_ap_async`): `seq u64 | idx u8 |
+/// unicast u8 | multicast u8 | management u8 | beacon u8 | reserved u8[3]`.
+pub const EVENT_AP_DEFAULT_KEY: u32 = 0x1b;
+/// AP management TX (`mgmt_tx_ap_async`): [`encode_ap_mgmt_tx`].
+pub const EVENT_AP_MGMT_TX: u32 = 0x1c;
+/// AP REGISTER_FRAME (`register_mgmt_frame_ap_async`): `seq u64 |
+/// frame_type u16 | prefix_len u16 | prefix` (prefix ≤ 256, as the
+/// built-in registration refuses longer).
+pub const EVENT_AP_REGISTER_FRAME: u32 = 0x1d;
+/// AP control-port TX (`tx_control_port_ap_async`):
+/// [`encode_ap_control_tx`].
+pub const EVENT_AP_CONTROL_TX: u32 = 0x1e;
 
 /// [`OP_CQM`] kinds.
 pub const CQM_RSSI: u8 = 0;
@@ -1115,4 +1172,1263 @@ pub fn decode_sched_scan_request(b: &[u8]) -> Result<NetDetectConfig, i32> {
         delay_secs: u32_at(b, 0),
         random_mac,
     })
+}
+
+// ── AP control plane (ext::AP) ────────────────────────────────────────────
+// Wire layouts, per event. Every AP event payload starts with the shell's
+// `seq u64`; the module echoes it in OP_AP_RESULT so the shell can match a
+// completion to the awaited operation. All integers are little-endian unless
+// noted; reserved bytes must be zero and every record is exact-length.
+// Caps are the native bounds from `mt7921/ap_plan.rs`, `ap_peer.rs` and
+// `ap_crypto.rs` — a config the wire refuses is one the native owner would
+// refuse too, and a config the wire carries is still refused by the module
+// when the native owner refuses it.
+
+/// AP beacon head/tail cap: the native owner assembles
+/// head + 8-byte TIM + tail and refuses past 480 bytes
+/// (`mt7921/ap_plan.rs:53-160`).
+pub const AP_MAX_BEACON: usize = 480;
+/// AP probe-response template cap, from the same native bound.
+pub const AP_MAX_PROBE: usize = 4032;
+/// Management frame cap for AP TX/RX (`wireless/src/ap_event.rs`).
+pub const AP_MAX_MGMT_FRAME: usize = 4096;
+/// Control-port PDU cap (`wireless/src/ap_event.rs`).
+pub const AP_MAX_CONTROL_PDU: usize = 2304;
+/// FILS/unsol-bcast template cap: the native owner refuses the feature at
+/// any size, so any wire cap keeps the verdict identical.
+pub const AP_MAX_TEMPLATE: usize = 2304;
+/// FTM LCI/civic cap, same reasoning as [`AP_MAX_TEMPLATE`].
+pub const AP_MAX_FTM_BLOB: usize = 512;
+/// Pairwise-cipher / AKM-suite count cap: the native owner accepts exactly
+/// one suite each; a longer list is refused either way.
+pub const AP_MAX_CIPHER_SUITES: usize = 8;
+/// AP key material cap: the native owner accepts CCMP (16 bytes) only.
+pub const AP_MAX_KEY: usize = 32;
+/// AP key-sequence (RSC) cap: the native owner accepts 0 or 6 bytes.
+pub const AP_MAX_KEY_SEQ: usize = 8;
+/// AP frame-registration prefix cap, as the built-in registration refuses
+/// longer prefixes.
+pub const AP_MAX_FRAME_PREFIX: usize = 256;
+/// MBSSID/EMA element-list cap: the native owner refuses any non-empty list,
+/// so any wire cap keeps the verdict identical.
+pub const AP_MAX_MBSSID_ELEMS: usize = 8;
+
+/// Take `n` bytes at `*at`, advancing it; `None` on overrun.
+fn take(b: &[u8], at: &mut usize, n: usize) -> Option<usize> {
+    let start = *at;
+    let end = start.checked_add(n)?;
+    if end > b.len() {
+        return None;
+    }
+    *at = end;
+    Some(start)
+}
+
+/// Take one byte.
+fn take_u8(b: &[u8], at: &mut usize) -> Option<u8> {
+    let start = take(b, at, 1)?;
+    Some(b[start])
+}
+
+/// Take one boolean byte (0 or 1 only).
+fn take_bool(b: &[u8], at: &mut usize) -> Option<bool> {
+    match take_u8(b, at)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Encode a boolean as one byte.
+fn bool8(value: bool) -> u8 {
+    u8::from(value)
+}
+
+fn i16_at(b: &[u8], at: usize) -> i16 {
+    i16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn i32_at(b: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u16_at_be(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+/// Encode [`EVENT_AP_START`] (and the START half of
+/// `start_ap_with_settings_async`).
+///
+/// Layout:
+/// ```text
+/// seq u64
+/// ssid_len u8 | hidden_ssid u32 | privacy u8 | channel_width u32
+/// beacon_interval u32 | dtim_period u32
+/// frequency_mhz u32 | center1_present u8 | center2_present u8 | reserved u16
+/// center1_mhz u32 | center2_mhz u32
+/// head_len u16 | tail_len u16 | probe_present u8 | probe_len u16 | reserved u8
+/// mbssid_elems_count u8 | ema_rnr_count u8 | reserved u8[2]
+/// ssid | head | tail | probe? | mbssid_elems[] | ema_rnr_elems[]
+/// sub-presence: mbssid u8 | fils u8 | unsol u8 | ftm u8 | twt u8 |
+///   he_obss u8 | he_color u8 | reserved u8
+/// mbssid?: index u8 | tx_ifindex_present u8 | tx_ifindex u32 | ema u8
+/// fils?: min_interval_tu u32 | max_interval_tu u32 | template_len u16 | template
+/// unsol?: interval_tu u32 | template_len u16 | template
+/// ftm?: lci_len u16 | civic_len u16 | lci | civicloc
+/// he_obss?: min u8 | max u8 | non_srg u8 | sr_ctrl u8 |
+///   bss_color_bitmap[2] u32 | partial_bssid_bitmap[2] u32
+/// he_color?: color u8 | disabled u8 | partial u8 | reserved u8
+/// auth_present u8 | auth_type u32 | wpa_present u8 | wpa_versions u32 |
+///   group_present u8 | group_cipher u32
+/// pairwise_present u8 | pairwise_count u8 | akm_present u8 | akm_count u8
+/// control: enabled u8 | ethertype u16 | no_encrypt u8 | over_nl80211 u8 |
+///   no_preauth u8 | reserved u8
+/// p2p_go_present u8 | ctwindow_present u8 | ctwindow u8 |
+///   opp_present u8 | opp u8 | reserved u8[2]
+/// pairwise_ciphers[] u32 | akms[] u32
+/// ```
+pub fn encode_ap_start(seq: u64, config: &ApConfig, settings: &ApStartSettings) -> Option<Vec<u8>> {
+    if config.ssid.len() > 32 || config.ssid.is_empty() {
+        return None;
+    }
+    if config.beacon_head.len() > AP_MAX_BEACON || config.beacon_tail.len() > AP_MAX_BEACON {
+        return None;
+    }
+    if let Some(probe) = &config.probe_resp {
+        if probe.len() > AP_MAX_PROBE {
+            return None;
+        }
+    }
+    if config.mbssid_elems.len() > AP_MAX_MBSSID_ELEMS
+        || config.ema_rnr_elems.len() > AP_MAX_MBSSID_ELEMS
+        || config
+            .mbssid_elems
+            .iter()
+            .any(|e| e.len() > AP_MAX_TEMPLATE)
+        || config
+            .ema_rnr_elems
+            .iter()
+            .any(|e| e.len() > AP_MAX_TEMPLATE)
+    {
+        return None;
+    }
+    if let Some(fils) = &config.fils_discovery {
+        if fils.template.len() > AP_MAX_TEMPLATE {
+            return None;
+        }
+    }
+    if let Some(unsol) = &config.unsol_bcast_probe_resp {
+        if unsol.template.len() > AP_MAX_TEMPLATE {
+            return None;
+        }
+    }
+    if let Some(ftm) = &config.ftm_responder {
+        if ftm.lci.len() > AP_MAX_FTM_BLOB || ftm.civicloc.len() > AP_MAX_FTM_BLOB {
+            return None;
+        }
+    }
+    if settings.pairwise_ciphers.as_ref().map_or(0, |c| c.len()) > AP_MAX_CIPHER_SUITES
+        || settings.akms.as_ref().map_or(0, |a| a.len()) > AP_MAX_CIPHER_SUITES
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(config.ssid.len() as u8);
+    out.extend_from_slice(&config.hidden_ssid.to_le_bytes());
+    out.push(bool8(config.privacy));
+    out.extend_from_slice(&config.channel_width.to_le_bytes());
+    out.extend_from_slice(&config.beacon_interval.to_le_bytes());
+    out.extend_from_slice(&config.dtim_period.to_le_bytes());
+    out.extend_from_slice(&config.frequency_mhz.to_le_bytes());
+    out.push(bool8(config.center_freq1_mhz.is_some()));
+    out.push(bool8(config.center_freq2_mhz.is_some()));
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&config.center_freq1_mhz.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&config.center_freq2_mhz.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&(config.beacon_head.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(config.beacon_tail.len() as u16).to_le_bytes());
+    out.push(bool8(config.probe_resp.is_some()));
+    let probe_len = config.probe_resp.as_ref().map_or(0, |p| p.len());
+    out.extend_from_slice(&(probe_len as u16).to_le_bytes());
+    out.push(0);
+    out.push(config.mbssid_elems.len() as u8);
+    out.push(config.ema_rnr_elems.len() as u8);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&config.ssid);
+    out.extend_from_slice(&config.beacon_head);
+    out.extend_from_slice(&config.beacon_tail);
+    if let Some(probe) = &config.probe_resp {
+        out.extend_from_slice(probe);
+    }
+    for elem in &config.mbssid_elems {
+        out.extend_from_slice(&(elem.len() as u16).to_le_bytes());
+        out.extend_from_slice(elem);
+    }
+    for elem in &config.ema_rnr_elems {
+        out.extend_from_slice(&(elem.len() as u16).to_le_bytes());
+        out.extend_from_slice(elem);
+    }
+    out.push(bool8(config.mbssid.is_some()));
+    out.push(bool8(config.fils_discovery.is_some()));
+    out.push(bool8(config.unsol_bcast_probe_resp.is_some()));
+    out.push(bool8(config.ftm_responder.is_some()));
+    out.push(bool8(config.twt_responder));
+    out.push(bool8(config.he_obss_pd.is_some()));
+    out.push(bool8(config.he_bss_color.is_some()));
+    out.push(0);
+    if let Some(mbssid) = &config.mbssid {
+        out.push(mbssid.index);
+        out.push(bool8(mbssid.tx_ifindex.is_some()));
+        out.extend_from_slice(&mbssid.tx_ifindex.unwrap_or(0).to_le_bytes());
+        out.push(bool8(mbssid.ema));
+    }
+    if let Some(fils) = &config.fils_discovery {
+        out.extend_from_slice(&fils.min_interval_tu.to_le_bytes());
+        out.extend_from_slice(&fils.max_interval_tu.to_le_bytes());
+        out.extend_from_slice(&(fils.template.len() as u16).to_le_bytes());
+        out.extend_from_slice(&fils.template);
+    }
+    if let Some(unsol) = &config.unsol_bcast_probe_resp {
+        out.extend_from_slice(&unsol.interval_tu.to_le_bytes());
+        out.extend_from_slice(&(unsol.template.len() as u16).to_le_bytes());
+        out.extend_from_slice(&unsol.template);
+    }
+    if let Some(ftm) = &config.ftm_responder {
+        out.extend_from_slice(&(ftm.lci.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(ftm.civicloc.len() as u16).to_le_bytes());
+        out.extend_from_slice(&ftm.lci);
+        out.extend_from_slice(&ftm.civicloc);
+    }
+    if let Some(obss) = &config.he_obss_pd {
+        out.push(obss.min_offset);
+        out.push(obss.max_offset);
+        out.push(obss.non_srg_max_offset);
+        out.push(obss.sr_ctrl);
+        for bitmap in &obss.bss_color_bitmap {
+            out.extend_from_slice(&bitmap.to_le_bytes());
+        }
+        for bitmap in &obss.partial_bssid_bitmap {
+            out.extend_from_slice(&bitmap.to_le_bytes());
+        }
+    }
+    if let Some(color) = &config.he_bss_color {
+        out.push(color.color);
+        out.push(bool8(color.disabled));
+        out.push(bool8(color.partial));
+        out.push(0);
+    }
+    out.push(bool8(settings.auth_type.is_some()));
+    out.extend_from_slice(&settings.auth_type.unwrap_or(0).to_le_bytes());
+    out.push(bool8(settings.wpa_versions.is_some()));
+    out.extend_from_slice(&settings.wpa_versions.unwrap_or(0).to_le_bytes());
+    out.push(bool8(settings.group_cipher.is_some()));
+    out.extend_from_slice(&settings.group_cipher.unwrap_or(0).to_le_bytes());
+    out.push(bool8(settings.pairwise_ciphers.is_some()));
+    let pairwise_count = settings.pairwise_ciphers.as_ref().map_or(0, |c| c.len());
+    out.push(pairwise_count as u8);
+    out.push(bool8(settings.akms.is_some()));
+    let akm_count = settings.akms.as_ref().map_or(0, |a| a.len());
+    out.push(akm_count as u8);
+    out.push(bool8(settings.control_port.enabled));
+    out.extend_from_slice(&settings.control_port.ethertype.to_le_bytes());
+    out.push(bool8(settings.control_port.no_encrypt));
+    out.push(bool8(settings.control_port.over_nl80211));
+    out.push(bool8(settings.control_port.no_preauth));
+    out.push(0);
+    out.push(bool8(settings.p2p_go.is_some()));
+    let go = settings.p2p_go.unwrap_or_default();
+    out.push(bool8(go.ctwindow_tu.is_some()));
+    out.push(go.ctwindow_tu.unwrap_or(0));
+    out.push(bool8(go.opportunistic.is_some()));
+    out.push(go.opportunistic.unwrap_or(false) as u8);
+    out.extend_from_slice(&[0, 0]);
+    if let Some(ciphers) = &settings.pairwise_ciphers {
+        for cipher in ciphers {
+            out.extend_from_slice(&cipher.to_le_bytes());
+        }
+    }
+    if let Some(akms) = &settings.akms {
+        for akm in akms {
+            out.extend_from_slice(&akm.to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// Decode [`encode_ap_start`]: `(seq, config, settings)`.
+pub fn decode_ap_start(b: &[u8]) -> Option<(u64, ApConfig, ApStartSettings)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let ssid_len = take_u8(b, &mut at)? as usize;
+    let hidden_ssid = u32_at(b, take(b, &mut at, 4)?);
+    let privacy = take_bool(b, &mut at)?;
+    let channel_width = u32_at(b, take(b, &mut at, 4)?);
+    let beacon_interval = u32_at(b, take(b, &mut at, 4)?);
+    let dtim_period = u32_at(b, take(b, &mut at, 4)?);
+    let frequency_mhz = u32_at(b, take(b, &mut at, 4)?);
+    let has_center1 = take_bool(b, &mut at)?;
+    let has_center2 = take_bool(b, &mut at)?;
+    let _reserved = take(b, &mut at, 2)?;
+    let center1 = u32_at(b, take(b, &mut at, 4)?);
+    let center2 = u32_at(b, take(b, &mut at, 4)?);
+    let head_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let tail_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let has_probe = take_bool(b, &mut at)?;
+    let probe_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let _reserved2 = take_u8(b, &mut at)?;
+    let mbssid_elems_count = take_u8(b, &mut at)? as usize;
+    let ema_rnr_count = take_u8(b, &mut at)? as usize;
+    let _reserved3 = take(b, &mut at, 2)?;
+    if ssid_len == 0 || ssid_len > 32 || head_len > AP_MAX_BEACON || tail_len > AP_MAX_BEACON {
+        return None;
+    }
+    if !has_probe && probe_len != 0 || has_probe && probe_len > AP_MAX_PROBE {
+        return None;
+    }
+    if mbssid_elems_count > AP_MAX_MBSSID_ELEMS || ema_rnr_count > AP_MAX_MBSSID_ELEMS {
+        return None;
+    }
+    let ssid = take(b, &mut at, ssid_len)?;
+    let head = take(b, &mut at, head_len)?;
+    let tail = take(b, &mut at, tail_len)?;
+    let probe = if has_probe {
+        Some(take(b, &mut at, probe_len)?)
+    } else {
+        None
+    };
+    let mut mbssid_elems = Vec::with_capacity(mbssid_elems_count);
+    for _ in 0..mbssid_elems_count {
+        let len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        if len > AP_MAX_TEMPLATE {
+            return None;
+        }
+        let elem = take(b, &mut at, len)?;
+        mbssid_elems.push(b[elem..elem + len].to_vec());
+    }
+    let mut ema_rnr_elems = Vec::with_capacity(ema_rnr_count);
+    for _ in 0..ema_rnr_count {
+        let len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        if len > AP_MAX_TEMPLATE {
+            return None;
+        }
+        let elem = take(b, &mut at, len)?;
+        ema_rnr_elems.push(b[elem..elem + len].to_vec());
+    }
+    let has_mbssid = take_bool(b, &mut at)?;
+    let has_fils = take_bool(b, &mut at)?;
+    let has_unsol = take_bool(b, &mut at)?;
+    let has_ftm = take_bool(b, &mut at)?;
+    let twt = take_bool(b, &mut at)?;
+    let has_obss = take_bool(b, &mut at)?;
+    let has_color = take_bool(b, &mut at)?;
+    let _reserved4 = take_u8(b, &mut at)?;
+    let mbssid = if has_mbssid {
+        let index = take_u8(b, &mut at)?;
+        let has_tx = take_bool(b, &mut at)?;
+        let tx_ifindex = u32_at(b, take(b, &mut at, 4)?);
+        let ema = take_bool(b, &mut at)?;
+        Some(MbssidConfig {
+            index,
+            tx_ifindex: has_tx.then_some(tx_ifindex),
+            ema,
+        })
+    } else {
+        None
+    };
+    let fils = if has_fils {
+        let min_interval_tu = u32_at(b, take(b, &mut at, 4)?);
+        let max_interval_tu = u32_at(b, take(b, &mut at, 4)?);
+        let len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        if len > AP_MAX_TEMPLATE {
+            return None;
+        }
+        let template = take(b, &mut at, len)?;
+        Some(FilsDiscoveryConfig {
+            min_interval_tu,
+            max_interval_tu,
+            template: b[template..template + len].to_vec(),
+        })
+    } else {
+        None
+    };
+    let unsol = if has_unsol {
+        let interval_tu = u32_at(b, take(b, &mut at, 4)?);
+        let len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        if len > AP_MAX_TEMPLATE {
+            return None;
+        }
+        let template = take(b, &mut at, len)?;
+        Some(UnsolBcastProbeRespConfig {
+            interval_tu,
+            template: b[template..template + len].to_vec(),
+        })
+    } else {
+        None
+    };
+    let ftm = if has_ftm {
+        let lci_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        let civic_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+        if lci_len > AP_MAX_FTM_BLOB || civic_len > AP_MAX_FTM_BLOB {
+            return None;
+        }
+        let lci = take(b, &mut at, lci_len)?;
+        let civic = take(b, &mut at, civic_len)?;
+        Some(FtmResponderConfig {
+            lci: b[lci..lci + lci_len].to_vec(),
+            civicloc: b[civic..civic + civic_len].to_vec(),
+        })
+    } else {
+        None
+    };
+    let he_obss_pd = if has_obss {
+        let min_offset = take_u8(b, &mut at)?;
+        let max_offset = take_u8(b, &mut at)?;
+        let non_srg_max_offset = take_u8(b, &mut at)?;
+        let sr_ctrl = take_u8(b, &mut at)?;
+        let mut bss_color_bitmap = [0u32; 2];
+        let mut partial_bssid_bitmap = [0u32; 2];
+        for slot in &mut bss_color_bitmap {
+            *slot = u32_at(b, take(b, &mut at, 4)?);
+        }
+        for slot in &mut partial_bssid_bitmap {
+            *slot = u32_at(b, take(b, &mut at, 4)?);
+        }
+        Some(HeObssPdConfig {
+            min_offset,
+            max_offset,
+            non_srg_max_offset,
+            sr_ctrl,
+            bss_color_bitmap,
+            partial_bssid_bitmap,
+        })
+    } else {
+        None
+    };
+    let he_bss_color = if has_color {
+        let color = take_u8(b, &mut at)?;
+        let disabled = take_bool(b, &mut at)?;
+        let partial = take_bool(b, &mut at)?;
+        let _reserved5 = take_u8(b, &mut at)?;
+        Some(HeBssColorConfig {
+            color,
+            disabled,
+            partial,
+        })
+    } else {
+        None
+    };
+    let has_auth = take_bool(b, &mut at)?;
+    let auth_type = u32_at(b, take(b, &mut at, 4)?);
+    let has_wpa = take_bool(b, &mut at)?;
+    let wpa_versions = u32_at(b, take(b, &mut at, 4)?);
+    let has_group = take_bool(b, &mut at)?;
+    let group_cipher = u32_at(b, take(b, &mut at, 4)?);
+    let pairwise_present = take_bool(b, &mut at)?;
+    let pairwise_count = take_u8(b, &mut at)? as usize;
+    let akm_present = take_bool(b, &mut at)?;
+    let akm_count = take_u8(b, &mut at)? as usize;
+    if !pairwise_present && pairwise_count != 0 || pairwise_count > AP_MAX_CIPHER_SUITES {
+        return None;
+    }
+    if !akm_present && akm_count != 0 || akm_count > AP_MAX_CIPHER_SUITES {
+        return None;
+    }
+    let control_enabled = take_bool(b, &mut at)?;
+    let control_ethertype = u16_at(b, take(b, &mut at, 2)?);
+    let control_no_encrypt = take_bool(b, &mut at)?;
+    let control_over_nl80211 = take_bool(b, &mut at)?;
+    let control_no_preauth = take_bool(b, &mut at)?;
+    let _reserved6 = take_u8(b, &mut at)?;
+    let has_p2p_go = take_bool(b, &mut at)?;
+    let ctwindow_present = take_bool(b, &mut at)?;
+    let ctwindow = take_u8(b, &mut at)?;
+    let opp_present = take_bool(b, &mut at)?;
+    let opp_ps = take_bool(b, &mut at)?;
+    let _reserved7 = take(b, &mut at, 2)?;
+    let mut pairwise_ciphers = Vec::with_capacity(pairwise_count);
+    for _ in 0..pairwise_count {
+        pairwise_ciphers.push(u32_at(b, take(b, &mut at, 4)?));
+    }
+    let mut akms = Vec::with_capacity(akm_count);
+    for _ in 0..akm_count {
+        akms.push(u32_at(b, take(b, &mut at, 4)?));
+    }
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        ApConfig {
+            ssid: b[ssid..ssid + ssid_len].to_vec(),
+            beacon_head: b[head..head + head_len].to_vec(),
+            beacon_tail: b[tail..tail + tail_len].to_vec(),
+            probe_resp: probe.map(|p| b[p..p + probe_len].to_vec()),
+            beacon_interval,
+            dtim_period,
+            frequency_mhz,
+            channel_width,
+            center_freq1_mhz: has_center1.then_some(center1),
+            center_freq2_mhz: has_center2.then_some(center2),
+            hidden_ssid,
+            privacy,
+            mbssid,
+            mbssid_elems,
+            ema_rnr_elems,
+            fils_discovery: fils,
+            unsol_bcast_probe_resp: unsol,
+            ftm_responder: ftm,
+            twt_responder: twt,
+            he_obss_pd,
+            he_bss_color,
+        },
+        ApStartSettings {
+            auth_type: has_auth.then_some(auth_type),
+            wpa_versions: has_wpa.then_some(wpa_versions),
+            pairwise_ciphers: pairwise_present.then_some(pairwise_ciphers),
+            group_cipher: has_group.then_some(group_cipher),
+            akms: akm_present.then_some(akms),
+            control_port: ControlPort {
+                enabled: control_enabled,
+                ethertype: control_ethertype,
+                no_encrypt: control_no_encrypt,
+                over_nl80211: control_over_nl80211,
+                no_preauth: control_no_preauth,
+            },
+            p2p_go: has_p2p_go.then_some(P2pGoPowerSave {
+                ctwindow_tu: ctwindow_present.then_some(ctwindow),
+                opportunistic: opp_present.then_some(opp_ps),
+            }),
+        },
+    ))
+}
+
+/// Encode [`EVENT_AP_SET_BEACON`]: `seq u64 | head_present u8 | head_len
+/// u16 | tail_present u8 | tail_len u16 | probe_present u8 | probe_len u16 |
+/// reserved u8 | head | tail | probe`. An absent part leaves the running
+/// template piece unchanged, as the built-in `set_beacon` does.
+pub fn encode_ap_beacon(
+    seq: u64,
+    head: Option<&[u8]>,
+    tail: Option<&[u8]>,
+    probe: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if let Some(head) = head {
+        if head.len() > AP_MAX_BEACON {
+            return None;
+        }
+    }
+    if let Some(tail) = tail {
+        if tail.len() > AP_MAX_BEACON {
+            return None;
+        }
+    }
+    if let Some(probe) = probe {
+        if probe.len() > AP_MAX_PROBE {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(bool8(head.is_some()));
+    out.extend_from_slice(&(head.map_or(0, |h| h.len()) as u16).to_le_bytes());
+    out.push(bool8(tail.is_some()));
+    out.extend_from_slice(&(tail.map_or(0, |t| t.len()) as u16).to_le_bytes());
+    out.push(bool8(probe.is_some()));
+    out.extend_from_slice(&(probe.map_or(0, |p| p.len()) as u16).to_le_bytes());
+    out.push(0);
+    if let Some(head) = head {
+        out.extend_from_slice(head);
+    }
+    if let Some(tail) = tail {
+        out.extend_from_slice(tail);
+    }
+    if let Some(probe) = probe {
+        out.extend_from_slice(probe);
+    }
+    Some(out)
+}
+
+/// Decode [`encode_ap_beacon`]: `(seq, head, tail, probe)`.
+pub fn decode_ap_beacon(
+    b: &[u8],
+) -> Option<(u64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let has_head = take_bool(b, &mut at)?;
+    let head_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let has_tail = take_bool(b, &mut at)?;
+    let tail_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let has_probe = take_bool(b, &mut at)?;
+    let probe_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let _reserved = take_u8(b, &mut at)?;
+    if !has_head && head_len != 0 || has_head && head_len > AP_MAX_BEACON {
+        return None;
+    }
+    if !has_tail && tail_len != 0 || has_tail && tail_len > AP_MAX_BEACON {
+        return None;
+    }
+    if !has_probe && probe_len != 0 || has_probe && probe_len > AP_MAX_PROBE {
+        return None;
+    }
+    let head = if has_head {
+        Some(take(b, &mut at, head_len)?)
+    } else {
+        None
+    };
+    let tail = if has_tail {
+        Some(take(b, &mut at, tail_len)?)
+    } else {
+        None
+    };
+    let probe = if has_probe {
+        Some(take(b, &mut at, probe_len)?)
+    } else {
+        None
+    };
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        head.map(|h| b[h..h + head_len].to_vec()),
+        tail.map(|t| b[t..t + tail_len].to_vec()),
+        probe.map(|p| b[p..p + probe_len].to_vec()),
+    ))
+}
+
+/// Encode [`EVENT_AP_ADD_STA`] / [`EVENT_AP_SET_STA`].
+///
+/// Layout:
+/// ```text
+/// seq u64
+/// mac[6] | aid u16 | listen_interval u16
+/// rates_len u8 | wme_present u8 | wme u8 | uapsd_q_present u8 | uapsd_q u8
+/// uapsd_sp_present u8 | uapsd_sp u8 | mfp_present u8 | mfp u8
+/// cap_present u8 | cap u16 | he6_present u8 | he6 u16
+/// auth_present u8 | auth u8 | txp_present u8 | txp_kind u8 | txp_level i16
+/// rates | ext_present u8 | ext_len u8 | ext | ht_present u8 | ht_len u8 | ht |
+/// vht_present u8 | vht_len u8 | vht | he_present u8 | he_len u16 | he
+/// ```
+/// Caps: `ext_capability` ≤ 255, HT ≤ 26 (`ieee80211_ht_cap`), VHT ≤ 12
+/// (`ieee80211_vht_cap`), HE ≤ 255. The wire carries any length within the
+/// caps; the native owner refuses HT/VHT/HE outright, so a carried value is
+/// refused by the module the same way the built-in refuses it.
+pub fn encode_ap_station(seq: u64, station: &StationConfig) -> Option<Vec<u8>> {
+    if station.ext_capability.as_ref().map_or(0, |e| e.len()) > 255
+        || station.ht_capability.as_ref().map_or(0, |h| h.len()) > 26
+        || station.vht_capability.as_ref().map_or(0, |v| v.len()) > 12
+        || station.he_capability.as_ref().map_or(0, |h| h.len()) > 255
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&station.mac);
+    out.extend_from_slice(&station.aid.to_le_bytes());
+    out.extend_from_slice(&station.listen_interval.to_le_bytes());
+    out.push(station.supported_rates.len() as u8);
+    out.push(bool8(station.wme.is_some()));
+    out.push(station.wme.unwrap_or(false) as u8);
+    out.push(bool8(station.uapsd_queues.is_some()));
+    out.push(station.uapsd_queues.unwrap_or(0));
+    out.push(bool8(station.uapsd_max_sp.is_some()));
+    out.push(station.uapsd_max_sp.unwrap_or(0));
+    out.push(bool8(station.mfp.is_some()));
+    out.push(station.mfp.unwrap_or(false) as u8);
+    out.push(bool8(station.capability.is_some()));
+    out.extend_from_slice(&station.capability.unwrap_or(0).to_le_bytes());
+    out.push(bool8(station.he_6ghz_capability.is_some()));
+    out.extend_from_slice(&station.he_6ghz_capability.unwrap_or(0).to_le_bytes());
+    out.push(bool8(station.authorized.is_some()));
+    out.push(station.authorized.unwrap_or(false) as u8);
+    out.push(bool8(station.station_tx_power.is_some()));
+    match &station.station_tx_power {
+        Some(StationTxPower::Automatic) => {
+            out.push(0);
+            out.extend_from_slice(&0i16.to_le_bytes());
+        }
+        Some(StationTxPower::Limited(level)) => {
+            out.push(1);
+            out.extend_from_slice(&level.to_le_bytes());
+        }
+        Some(StationTxPower::Fixed) => {
+            out.push(2);
+            out.extend_from_slice(&0i16.to_le_bytes());
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&0i16.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&station.supported_rates);
+    out.push(bool8(station.ext_capability.is_some()));
+    let ext_len = station.ext_capability.as_ref().map_or(0, |e| e.len());
+    out.push(ext_len as u8);
+    if let Some(ext) = &station.ext_capability {
+        out.extend_from_slice(ext);
+    }
+    out.push(bool8(station.ht_capability.is_some()));
+    let ht_len = station.ht_capability.as_ref().map_or(0, |h| h.len());
+    out.push(ht_len as u8);
+    if let Some(ht) = &station.ht_capability {
+        out.extend_from_slice(ht);
+    }
+    out.push(bool8(station.vht_capability.is_some()));
+    let vht_len = station.vht_capability.as_ref().map_or(0, |v| v.len());
+    out.push(vht_len as u8);
+    if let Some(vht) = &station.vht_capability {
+        out.extend_from_slice(vht);
+    }
+    out.push(bool8(station.he_capability.is_some()));
+    let he_len = station.he_capability.as_ref().map_or(0, |h| h.len());
+    out.extend_from_slice(&(he_len as u16).to_le_bytes());
+    if let Some(he) = &station.he_capability {
+        out.extend_from_slice(he);
+    }
+    Some(out)
+}
+
+/// Decode [`encode_ap_station`]: `(seq, station)`.
+pub fn decode_ap_station(b: &[u8]) -> Option<(u64, StationConfig)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let mac = take(b, &mut at, 6)?;
+    let aid = u16_at(b, take(b, &mut at, 2)?);
+    let listen_interval = u16_at(b, take(b, &mut at, 2)?);
+    let rates_len = take_u8(b, &mut at)? as usize;
+    let wme_present = take_bool(b, &mut at)?;
+    let wme = take_bool(b, &mut at)?;
+    let uapsd_q_present = take_bool(b, &mut at)?;
+    let uapsd_queues = take_u8(b, &mut at)?;
+    let uapsd_sp_present = take_bool(b, &mut at)?;
+    let uapsd_max_sp = take_u8(b, &mut at)?;
+    let mfp_present = take_bool(b, &mut at)?;
+    let mfp = take_bool(b, &mut at)?;
+    let cap_present = take_bool(b, &mut at)?;
+    let capability = u16_at(b, take(b, &mut at, 2)?);
+    let he6_present = take_bool(b, &mut at)?;
+    let he_6ghz = u16_at(b, take(b, &mut at, 2)?);
+    let auth_present = take_bool(b, &mut at)?;
+    let authorized = take_bool(b, &mut at)?;
+    let txp_present = take_bool(b, &mut at)?;
+    let txp_kind = take_u8(b, &mut at)?;
+    let txp_level = i16_at(b, take(b, &mut at, 2)?);
+    if txp_kind > 2 || txp_kind != 1 && txp_level != 0 {
+        return None;
+    }
+    let rates = take(b, &mut at, rates_len)?;
+    let ext_present = take_bool(b, &mut at)?;
+    let ext_len = take_u8(b, &mut at)? as usize;
+    if !ext_present && ext_len != 0 || ext_present && ext_len > 255 {
+        return None;
+    }
+    let ext = if ext_present {
+        Some(take(b, &mut at, ext_len)?)
+    } else {
+        None
+    };
+    let ht_present = take_bool(b, &mut at)?;
+    let ht_len = take_u8(b, &mut at)? as usize;
+    if !ht_present && ht_len != 0 || ht_present && ht_len > 26 {
+        return None;
+    }
+    let ht = if ht_present {
+        Some(take(b, &mut at, ht_len)?)
+    } else {
+        None
+    };
+    let vht_present = take_bool(b, &mut at)?;
+    let vht_len = take_u8(b, &mut at)? as usize;
+    if !vht_present && vht_len != 0 || vht_present && vht_len > 12 {
+        return None;
+    }
+    let vht = if vht_present {
+        Some(take(b, &mut at, vht_len)?)
+    } else {
+        None
+    };
+    let he_present = take_bool(b, &mut at)?;
+    let he_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    if !he_present && he_len != 0 || he_present && he_len > 255 {
+        return None;
+    }
+    let he = if he_present {
+        Some(take(b, &mut at, he_len)?)
+    } else {
+        None
+    };
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        StationConfig {
+            mac: b[mac..mac + 6].try_into().ok()?,
+            aid,
+            listen_interval,
+            supported_rates: b[rates..rates + rates_len].to_vec(),
+            wme: wme_present.then_some(wme),
+            uapsd_queues: uapsd_q_present.then_some(uapsd_queues),
+            uapsd_max_sp: uapsd_sp_present.then_some(uapsd_max_sp),
+            mfp: mfp_present.then_some(mfp),
+            capability: cap_present.then_some(capability),
+            he_6ghz_capability: he6_present.then_some(he_6ghz),
+            authorized: auth_present.then_some(authorized),
+            station_tx_power: txp_present.then(|| match txp_kind {
+                0 => StationTxPower::Automatic,
+                1 => StationTxPower::Limited(txp_level),
+                _ => StationTxPower::Fixed,
+            }),
+            ext_capability: ext.map(|e| b[e..e + ext_len].to_vec()),
+            ht_capability: ht.map(|h| b[h..h + ht_len].to_vec()),
+            vht_capability: vht.map(|v| b[v..v + vht_len].to_vec()),
+            he_capability: he.map(|h| b[h..h + he_len].to_vec()),
+        },
+    ))
+}
+
+/// Encode [`EVENT_AP_ADD_KEY`]: `seq u64 | idx u8 | pairwise u8 |
+/// has_peer u8 | default_mgmt u8 | cipher u32 | peer[6] | key_len u16 |
+/// seq_len u16 | key | seq`. Caps: key ≤ [`AP_MAX_KEY`], seq ≤
+/// [`AP_MAX_KEY_SEQ`].
+pub fn encode_ap_key(seq: u64, params: &KeyParams) -> Option<Vec<u8>> {
+    if params.key.len() > AP_MAX_KEY || params.seq.len() > AP_MAX_KEY_SEQ {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(params.idx);
+    out.push(bool8(params.pairwise));
+    out.push(bool8(params.peer.is_some()));
+    out.push(bool8(params.default_mgmt));
+    out.extend_from_slice(&params.cipher.to_le_bytes());
+    out.extend_from_slice(&params.peer.unwrap_or([0; 6]));
+    out.extend_from_slice(&(params.key.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(params.seq.len() as u16).to_le_bytes());
+    out.extend_from_slice(&params.key);
+    out.extend_from_slice(&params.seq);
+    Some(out)
+}
+
+/// Decode [`encode_ap_key`]: `(seq, params)`.
+pub fn decode_ap_key(b: &[u8]) -> Option<(u64, KeyParams)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let idx = take_u8(b, &mut at)?;
+    let pairwise = take_bool(b, &mut at)?;
+    let has_peer = take_bool(b, &mut at)?;
+    let default_mgmt = take_bool(b, &mut at)?;
+    let cipher = u32_at(b, take(b, &mut at, 4)?);
+    let peer = take(b, &mut at, 6)?;
+    let key_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let seq_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    if key_len > AP_MAX_KEY || seq_len > AP_MAX_KEY_SEQ {
+        return None;
+    }
+    let key = take(b, &mut at, key_len)?;
+    let seq_bytes = take(b, &mut at, seq_len)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        KeyParams {
+            idx,
+            pairwise,
+            peer: has_peer.then_some(b[peer..peer + 6].try_into().ok()?),
+            cipher,
+            key: b[key..key + key_len].to_vec(),
+            seq: b[seq_bytes..seq_bytes + seq_len].to_vec(),
+            default_mgmt,
+        },
+    ))
+}
+
+/// Encode [`EVENT_AP_MGMT_TX`]: `seq u64 | cookie u64 | frequency_mhz u32
+/// | offchannel_ok u8 | no_cck u8 | reserved u8[2] | duration u32 |
+/// frame_len u16 | frame`. The cookie is the nl80211 frame cookie the
+/// shell minted for this TX (it is not part of [`MgmtTxRequest`]); the
+/// module echoes it in the matching [`OP_AP_RESULT`] ack path. Frame cap
+/// [`AP_MAX_MGMT_FRAME`].
+pub fn encode_ap_mgmt_tx(seq: u64, cookie: u64, request: &MgmtTxRequest) -> Option<Vec<u8>> {
+    if request.frame.len() > AP_MAX_MGMT_FRAME {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&cookie.to_le_bytes());
+    out.extend_from_slice(&request.frequency_mhz.to_le_bytes());
+    out.push(bool8(request.offchannel_ok));
+    out.push(bool8(request.no_cck));
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&request.duration.to_le_bytes());
+    out.extend_from_slice(&(request.frame.len() as u16).to_le_bytes());
+    out.extend_from_slice(&request.frame);
+    Some(out)
+}
+
+/// Decode [`encode_ap_mgmt_tx`]: `(seq, cookie, request)`.
+pub fn decode_ap_mgmt_tx(b: &[u8]) -> Option<(u64, u64, MgmtTxRequest)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let cookie = u64_at(b, take(b, &mut at, 8)?);
+    let frequency_mhz = u32_at(b, take(b, &mut at, 4)?);
+    let offchannel_ok = take_bool(b, &mut at)?;
+    let no_cck = take_bool(b, &mut at)?;
+    let _reserved = take(b, &mut at, 2)?;
+    let duration = u32_at(b, take(b, &mut at, 4)?);
+    let frame_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    if frame_len > AP_MAX_MGMT_FRAME {
+        return None;
+    }
+    let frame = take(b, &mut at, frame_len)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        cookie,
+        MgmtTxRequest {
+            frequency_mhz,
+            offchannel_ok,
+            duration,
+            no_cck,
+            frame: b[frame..frame + frame_len].to_vec(),
+        },
+    ))
+}
+
+/// Encode [`EVENT_AP_CONTROL_TX`]: `seq u64 | dest[6] | ethertype u16 (BE)
+/// | no_encrypt u8 | wait_for_ack u8 | pdu_len u16 | reserved u16 | pdu`.
+/// PDU cap [`AP_MAX_CONTROL_PDU`].
+pub fn encode_ap_control_tx(seq: u64, request: &ControlPortTxRequest) -> Option<Vec<u8>> {
+    if request.pdu().len() > AP_MAX_CONTROL_PDU {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&request.dest);
+    out.extend_from_slice(&request.ethertype.to_be_bytes());
+    out.push(bool8(request.no_encrypt));
+    out.push(bool8(request.wait_for_ack));
+    out.extend_from_slice(&(request.pdu().len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(request.pdu());
+    Some(out)
+}
+
+/// Decode [`encode_ap_control_tx`]: `(seq, request)`.
+pub fn decode_ap_control_tx(b: &[u8]) -> Option<(u64, ControlPortTxRequest)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let dest = take(b, &mut at, 6)?;
+    let ethertype = u16_at_be(b, take(b, &mut at, 2)?);
+    let no_encrypt = take_bool(b, &mut at)?;
+    let wait_for_ack = take_bool(b, &mut at)?;
+    let pdu_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    let _reserved = take(b, &mut at, 2)?;
+    if pdu_len > AP_MAX_CONTROL_PDU {
+        return None;
+    }
+    let pdu = take(b, &mut at, pdu_len)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        ControlPortTxRequest::new(
+            b[dest..dest + 6].try_into().ok()?,
+            ethertype,
+            b[pdu..pdu + pdu_len].to_vec(),
+            no_encrypt,
+            wait_for_ack,
+        ),
+    ))
+}
+
+/// Encode [`OP_AP_RESULT`]: `seq u64 | op u8 | status i32 | ack u8 |
+/// reserved u8[2]`. `op` must be an AP event id (`EVENT_AP_START` ..
+/// `EVENT_AP_CONTROL_TX`); `ack` is 0 or 1.
+pub fn encode_ap_result(seq: u64, op: u32, status: i32, ack: bool) -> Option<Vec<u8>> {
+    if !(EVENT_AP_START..=EVENT_AP_CONTROL_TX).contains(&op) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(op as u8);
+    out.extend_from_slice(&status.to_le_bytes());
+    out.push(bool8(ack));
+    out.extend_from_slice(&[0, 0]);
+    Some(out)
+}
+
+/// Decode [`encode_ap_result`]: `(seq, op, status, ack)`.
+pub fn decode_ap_result(b: &[u8]) -> Option<(u64, u32, i32, bool)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let op = take_u8(b, &mut at)? as u32;
+    let status = i32_at(b, take(b, &mut at, 4)?);
+    let ack = take_bool(b, &mut at)?;
+    let _reserved = take(b, &mut at, 2)?;
+    if !(EVENT_AP_START..=EVENT_AP_CONTROL_TX).contains(&op) {
+        return None;
+    }
+    if at != b.len() {
+        return None;
+    }
+    Some((seq, op, status, ack))
+}
+
+/// One native AP receive event, as reported by [`OP_AP_EVENT`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApEvent {
+    /// A management frame for a registered frame type.
+    Management {
+        /// Channel frequency the frame was received on.
+        frequency_mhz: u32,
+        /// Signal level, if the native path measured one.
+        signal_dbm: Option<i8>,
+        /// The full 802.11 management frame (24..=4096 bytes).
+        frame: Vec<u8>,
+    },
+    /// A control-port PDU for the started AP's control port.
+    Control {
+        /// Peer MAC the PDU came from.
+        peer: [u8; 6],
+        /// EtherType, native-endian.
+        ethertype: u16,
+        /// True when the PDU arrived unencrypted.
+        unencrypted: bool,
+        /// The PDU (≤ 2304 bytes).
+        pdu: Vec<u8>,
+    },
+}
+
+/// Encode [`OP_AP_EVENT`]: `kind u8 | reserved u8[3]` then, for kind 0
+/// (management), `frequency u32 | signal_present u8 | signal i8 | reserved
+/// u8[2] | frame_len u16 | frame`; for kind 1 (control), `peer[6] |
+/// ethertype u16 (BE) | unencrypted u8 | reserved u8 | pdu_len u16 | pdu`.
+pub fn encode_ap_event(event: &ApEvent) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    match event {
+        ApEvent::Management {
+            frequency_mhz,
+            signal_dbm,
+            frame,
+        } => {
+            if frame.len() > AP_MAX_MGMT_FRAME {
+                return None;
+            }
+            out.push(0);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(&frequency_mhz.to_le_bytes());
+            out.push(bool8(signal_dbm.is_some()));
+            out.push(signal_dbm.unwrap_or(0) as u8);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+            out.extend_from_slice(frame);
+        }
+        ApEvent::Control {
+            peer,
+            ethertype,
+            unencrypted,
+            pdu,
+        } => {
+            if pdu.len() > AP_MAX_CONTROL_PDU {
+                return None;
+            }
+            out.push(1);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(peer);
+            out.extend_from_slice(&ethertype.to_be_bytes());
+            out.push(bool8(*unencrypted));
+            out.push(0);
+            out.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
+            out.extend_from_slice(pdu);
+        }
+    }
+    Some(out)
+}
+
+/// Decode [`encode_ap_event`].
+pub fn decode_ap_event(b: &[u8]) -> Option<ApEvent> {
+    let mut at = 0usize;
+    let kind = take_u8(b, &mut at)?;
+    let _reserved = take(b, &mut at, 3)?;
+    match kind {
+        0 => {
+            let frequency_mhz = u32_at(b, take(b, &mut at, 4)?);
+            let signal_present = take_bool(b, &mut at)?;
+            let signal = take_u8(b, &mut at)? as i8;
+            let _reserved2 = take(b, &mut at, 2)?;
+            let frame_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+            if frame_len > AP_MAX_MGMT_FRAME {
+                return None;
+            }
+            let frame = take(b, &mut at, frame_len)?;
+            if at != b.len() {
+                return None;
+            }
+            Some(ApEvent::Management {
+                frequency_mhz,
+                signal_dbm: signal_present.then_some(signal),
+                frame: b[frame..frame + frame_len].to_vec(),
+            })
+        }
+        1 => {
+            let peer = take(b, &mut at, 6)?;
+            let ethertype = u16_at_be(b, take(b, &mut at, 2)?);
+            let unencrypted = take_bool(b, &mut at)?;
+            let _reserved2 = take_u8(b, &mut at)?;
+            let pdu_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+            if pdu_len > AP_MAX_CONTROL_PDU {
+                return None;
+            }
+            let pdu = take(b, &mut at, pdu_len)?;
+            if at != b.len() {
+                return None;
+            }
+            Some(ApEvent::Control {
+                peer: b[peer..peer + 6].try_into().ok()?,
+                ethertype,
+                unencrypted,
+                pdu: b[pdu..pdu + pdu_len].to_vec(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Encode [`EVENT_AP_DEL_STA`]: `seq u64 | present u8 | reserved u8 |
+/// reason u16 | reserved u16 | peer[6]`.
+pub fn encode_ap_del_station(seq: u64, peer: Option<[u8; 6]>, reason: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(bool8(peer.is_some()));
+    out.push(0);
+    out.extend_from_slice(&reason.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&peer.unwrap_or([0; 6]));
+    out
+}
+
+/// Decode [`encode_ap_del_station`]: `(seq, peer, reason)`.
+pub fn decode_ap_del_station(b: &[u8]) -> Option<(u64, Option<[u8; 6]>, u16)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let present = take_bool(b, &mut at)?;
+    let _reserved = take_u8(b, &mut at)?;
+    let reason = u16_at(b, take(b, &mut at, 2)?);
+    let _reserved2 = take(b, &mut at, 2)?;
+    let peer = take(b, &mut at, 6)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        present.then_some(b[peer..peer + 6].try_into().ok()?),
+        reason,
+    ))
+}
+
+/// Encode [`EVENT_AP_DEL_KEY`]: `seq u64 | idx u8 | pairwise u8 |
+/// has_peer u8 | reserved u8 | peer[6]`.
+pub fn encode_ap_del_key(seq: u64, index: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(index);
+    out.push(bool8(pairwise));
+    out.push(bool8(peer.is_some()));
+    out.push(0);
+    out.extend_from_slice(&peer.unwrap_or([0; 6]));
+    out
+}
+
+/// Decode [`encode_ap_del_key`]: `(seq, index, pairwise, peer)`.
+pub fn decode_ap_del_key(b: &[u8]) -> Option<(u64, u8, bool, Option<[u8; 6]>)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let index = take_u8(b, &mut at)?;
+    let pairwise = take_bool(b, &mut at)?;
+    let has_peer = take_bool(b, &mut at)?;
+    let _reserved = take_u8(b, &mut at)?;
+    let peer = take(b, &mut at, 6)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((
+        seq,
+        index,
+        pairwise,
+        has_peer.then_some(b[peer..peer + 6].try_into().ok()?),
+    ))
+}
+
+/// Encode [`EVENT_AP_DEFAULT_KEY`]: `seq u64 | idx u8 | unicast u8 |
+/// multicast u8 | management u8 | beacon u8 | reserved u8[3]`.
+pub fn encode_ap_default_key(
+    seq: u64,
+    index: u8,
+    unicast: bool,
+    multicast: bool,
+    management: bool,
+    beacon: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.push(index);
+    out.push(bool8(unicast));
+    out.push(bool8(multicast));
+    out.push(bool8(management));
+    out.push(bool8(beacon));
+    out.extend_from_slice(&[0, 0, 0]);
+    out
+}
+
+/// Decode [`encode_ap_default_key`]: `(seq, index, unicast, multicast,
+/// management, beacon)`.
+pub fn decode_ap_default_key(b: &[u8]) -> Option<(u64, u8, bool, bool, bool, bool)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let index = take_u8(b, &mut at)?;
+    let unicast = take_bool(b, &mut at)?;
+    let multicast = take_bool(b, &mut at)?;
+    let management = take_bool(b, &mut at)?;
+    let beacon = take_bool(b, &mut at)?;
+    let _reserved = take(b, &mut at, 3)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((seq, index, unicast, multicast, management, beacon))
+}
+
+/// Encode [`EVENT_AP_REGISTER_FRAME`]: `seq u64 | frame_type u16 |
+/// prefix_len u16 | prefix`. Prefix cap [`AP_MAX_FRAME_PREFIX`].
+pub fn encode_ap_register_frame(seq: u64, frame_type: u16, prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.len() > AP_MAX_FRAME_PREFIX {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&frame_type.to_le_bytes());
+    out.extend_from_slice(&(prefix.len() as u16).to_le_bytes());
+    out.extend_from_slice(prefix);
+    Some(out)
+}
+
+/// Decode [`encode_ap_register_frame`]: `(seq, frame_type, prefix)`.
+pub fn decode_ap_register_frame(b: &[u8]) -> Option<(u64, u16, Vec<u8>)> {
+    let mut at = 0usize;
+    let seq = u64_at(b, take(b, &mut at, 8)?);
+    let frame_type = u16_at(b, take(b, &mut at, 2)?);
+    let prefix_len = u16_at(b, take(b, &mut at, 2)?) as usize;
+    if prefix_len > AP_MAX_FRAME_PREFIX {
+        return None;
+    }
+    let prefix = take(b, &mut at, prefix_len)?;
+    if at != b.len() {
+        return None;
+    }
+    Some((seq, frame_type, b[prefix..prefix + prefix_len].to_vec()))
 }

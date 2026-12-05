@@ -1138,6 +1138,142 @@ pub(crate) fn boot_go_receive_current(epoch: u64) -> Result<bool, Error> {
         .as_ref()
         .map_or(Ok(false), |owner| owner.go_receive_current(epoch))
 }
+
+/// START the module AP beside the home station (`mt7921_add_interface` +
+/// `mt7921_start_ap`, no reset); returns its receive epoch. The START and
+/// the commit run in one owner hold, so the AP cannot observe a half-started
+/// state. The module path calls the Transport methods directly — `boot_ap`
+/// itself stays `#[cfg(feature = "builtin")]` (it takes the built-in
+/// netdevs) and no `Request` enum is needed here.
+pub(crate) async fn start_boot_ap(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    config: narf_wireless::ApConfig,
+    settings: narf_wireless::ApStartSettings,
+) -> Result<u64, Error> {
+    finish_boot_keys().await?;
+    let Some(mut guard) = BOOT_OWNER.try_lock() else {
+        return Err(Error::Busy);
+    };
+    let owner = guard.as_mut().ok_or(Error::DeviceGone)?;
+    owner
+        .start_ap_with_settings(authority.clone(), config, settings)
+        .await?;
+    owner.commit_ap_start(&authority)
+}
+/// STOP the module AP (`mt7921_stop_ap`, no reset).
+pub(crate) async fn stop_boot_ap(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.stop_ap(&authority))
+}
+/// One AP beacon-template update on the module AP.
+pub(crate) async fn boot_ap_beacon(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    head: Option<Vec<u8>>,
+    tail: Option<Vec<u8>>,
+    probe: Option<Vec<u8>>,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.update_ap_beacon(authority, head, tail, probe))
+}
+/// Add one AP station on the module AP.
+pub(crate) async fn boot_ap_add_station(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    config: narf_wireless::StationConfig,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.add_ap_station(authority, config))
+}
+/// Update one AP station on the module AP (`SET_STATION`).
+pub(crate) async fn boot_ap_set_station(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    config: narf_wireless::StationConfig,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.update_ap_station(authority, config))
+}
+/// Delete one AP station on the module AP (`DEL_STATION`; `None` deletes
+/// every station). The nl80211 reason is dropped, as the built-in
+/// `Request::DelStation` carries no reason either.
+pub(crate) async fn boot_ap_del_station(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    peer: Option<[u8; 6]>,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.delete_ap_station(authority, peer))
+}
+/// Install one AP key on the module AP (CCMP only, via the owned staging).
+pub(crate) async fn boot_ap_add_key(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    key: narf_wireless::OwnedKey,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.add_owned_ap_key(authority, key))
+}
+/// Delete one AP key on the module AP.
+pub(crate) async fn boot_ap_del_key(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    index: u8,
+    pairwise: bool,
+    peer: Option<[u8; 6]>,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.delete_ap_key(authority, index, pairwise, peer))
+}
+/// Select the module AP's default key. Only the index crosses the wire,
+/// as the built-in `Request::DefaultKey` carries no unicast/multicast/
+/// management/beacon flags either.
+pub(crate) async fn boot_ap_default_key(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    index: u8,
+) -> Result<(), Error> {
+    boot_owner_call!(owner => owner.default_ap_key(authority, index))
+}
+/// One AP management TX on the module AP (validated against the AP
+/// frequency, as `boot_ap::apply` validates the built-in request).
+pub(crate) async fn boot_ap_mgmt_tx(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    request: narf_wireless::MgmtTxRequest,
+) -> Result<bool, Error> {
+    boot_owner_call!(owner => owner.transmit_ap_management_request(authority, request))
+}
+/// One AP control-port TX on the module AP.
+pub(crate) async fn boot_ap_control_tx(
+    authority: Arc<crate::platform::ap_control::ApControlAuthority>,
+    request: narf_wireless::ControlPortTxRequest,
+) -> Result<bool, Error> {
+    boot_owner_call!(owner => owner.transmit_ap_control(authority, request))
+}
+/// One bounded module-AP data step after pending home key work, exactly as
+/// `step_boot_go_network`, with the 64-event `ApRxEvent` drain from
+/// `boot_ap::step`.
+pub(crate) fn step_boot_ap_network(
+    tx: Option<&[u8]>,
+) -> Result<(PacketStep, Vec<ApRxEvent>), Error> {
+    with_packet_owner(|owner| {
+        let step = owner.step_ap_network(tx)?;
+        let mut events = Vec::new();
+        for _ in 0..64 {
+            let Some(event) = owner.pop_ap_event()? else {
+                break;
+            };
+            events.push(event);
+        }
+        Ok((step, events))
+    })
+}
+/// Whether a module-AP batch epoch is still current (`ap_receive_current`).
+pub(crate) fn boot_ap_receive_current(epoch: u64) -> Result<bool, Error> {
+    let Some(owner) = BOOT_OWNER.try_lock() else {
+        return Ok(false);
+    };
+    owner
+        .as_ref()
+        .map_or(Ok(false), |owner| owner.ap_receive_current(epoch))
+}
+/// MACs of the module AP's associated stations.
+pub(crate) fn boot_ap_stations() -> Result<Vec<[u8; 6]>, Error> {
+    let Some(owner) = BOOT_OWNER.try_lock() else {
+        return Ok(Vec::new());
+    };
+    owner
+        .as_ref()
+        .map_or(Ok(Vec::new()), |owner| owner.ap_station_macs())
+}
 /// The retained boot owner's GO vif and role state.
 pub(crate) fn boot_go_state() -> Option<(crate::mt7921::vif_slots::Vif, State)> {
     let owner = BOOT_OWNER.try_lock()?;

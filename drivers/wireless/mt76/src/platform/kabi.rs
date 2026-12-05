@@ -645,13 +645,119 @@ pub mod firmware {
 /// Native AP / radio control authorities.
 ///
 /// Built in, nl80211 mints these for an AP, P2P or monitor request on the
-/// live interface. The module build publishes a station netdev only (the
-/// `WIFI` host version 2 carries no AP/P2P role), so no authority is ever
-/// created: each type has a private field and no constructor, and the AP/P2P
-/// owner paths that take one are compiled but cannot be reached. Every check
-/// refuses (`NotSupported`, not current) should one ever be reached anyway.
+/// live interface. The module build publishes a station netdev plus the AP
+/// role (`WIFI` host version 2 with `ext::AP`): the module mints its own AP
+/// authority from a static grant the netdev installs on entering AP mode
+/// and retires on leaving it, so the AP owner paths that take one are
+/// reachable in-module with the same generation / reservation checks the
+/// built-in authority carries. The radio (P2P device / ROC) and P2P GO
+/// authorities stay unconstructible stubs — the module carries no P2P
+/// device or GO role.
 pub mod ap_control {
+    use core::num::NonZeroU64;
+
     use narf_wireless::WirelessError;
+
+    use super::IrqSafeSpinLock;
+
+    /// The module's one AP grant: the MAC and generation the netdev
+    /// installed on entering AP mode. `None` outside AP mode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ApGrant {
+        mac: [u8; 6],
+        generation: NonZeroU64,
+    }
+
+    static AP_GRANT: IrqSafeSpinLock<Option<ApGrant>> = IrqSafeSpinLock::new(None);
+
+    /// Install the AP grant for this AP visit. Called by the netdev on
+    /// entering AP mode, under the module control lock.
+    pub fn install_ap_grant(mac: [u8; 6], generation: NonZeroU64) {
+        *AP_GRANT.lock() = Some(ApGrant { mac, generation });
+    }
+
+    /// Retire the AP grant. Called by the netdev on leaving AP mode, on
+    /// teardown, and on withdraw; every authority minted from the retired
+    /// grant stops being current.
+    pub fn retire_ap_grant() {
+        *AP_GRANT.lock() = None;
+    }
+
+    fn grant_current(mac: [u8; 6], generation: NonZeroU64) -> bool {
+        AP_GRANT
+            .lock()
+            .is_some_and(|grant| grant.mac == mac && grant.generation == generation)
+    }
+
+    /// Mint an AP authority for the installed grant. The minter holds the
+    /// module control lock, so the authority is reserved (`has_reservation`
+    /// is true). Refused without an installed grant for this MAC.
+    pub fn mint_ap_authority(mac: [u8; 6]) -> Result<ApControlAuthority, WirelessError> {
+        let generation = AP_GRANT
+            .lock()
+            .filter(|grant| grant.mac == mac)
+            .map(|grant| grant.generation)
+            .ok_or(WirelessError::Denied)?;
+        Ok(ApControlAuthority {
+            mac,
+            generation,
+            reserved: true,
+        })
+    }
+
+    /// The module's AP authority: the MAC and generation of the installed
+    /// grant, minted by [`mint_ap_authority`]. `current()` re-reads the
+    /// static grant, so retiring the grant invalidates every outstanding
+    /// authority, exactly as a generation bump invalidates the built-in one.
+    #[derive(Clone, Debug)]
+    pub struct ApControlAuthority {
+        mac: [u8; 6],
+        generation: NonZeroU64,
+        reserved: bool,
+    }
+
+    /// The AP interface identity behind an [`ApControlAuthority`].
+    #[derive(Clone, Debug)]
+    pub struct ApInterfaceIdentity {
+        mac: [u8; 6],
+        generation: NonZeroU64,
+    }
+
+    impl ApControlAuthority {
+        pub fn current(&self) -> Result<(), WirelessError> {
+            if grant_current(self.mac, self.generation) {
+                Ok(())
+            } else {
+                Err(WirelessError::Denied)
+            }
+        }
+        pub fn mode(&self) -> u32 {
+            3
+        }
+        pub fn has_reservation(&self) -> bool {
+            self.reserved
+        }
+        pub fn identity(&self) -> Result<ApInterfaceIdentity, WirelessError> {
+            self.current()?;
+            Ok(ApInterfaceIdentity {
+                mac: self.mac,
+                generation: self.generation,
+            })
+        }
+    }
+
+    impl ApInterfaceIdentity {
+        pub fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+        pub fn current(&self) -> Result<(), WirelessError> {
+            if grant_current(self.mac, self.generation) {
+                Ok(())
+            } else {
+                Err(WirelessError::Denied)
+            }
+        }
+    }
 
     macro_rules! unconstructible {
         ($($name:ident),* $(,)?) => {$(
@@ -662,39 +768,13 @@ pub mod ap_control {
         )*};
     }
     unconstructible!(
-        ApControlAuthority,
         RadioControlAuthority,
         RadioControlRetirement,
         RadioEventAuthority,
         RadioInterfaceIdentity,
-        ApInterfaceIdentity,
     );
 
     const REFUSED: Result<(), WirelessError> = Err(WirelessError::NotSupported);
-
-    impl ApControlAuthority {
-        pub fn current(&self) -> Result<(), WirelessError> {
-            REFUSED
-        }
-        pub fn mode(&self) -> u32 {
-            0
-        }
-        pub fn has_reservation(&self) -> bool {
-            false
-        }
-        pub fn identity(&self) -> Result<ApInterfaceIdentity, WirelessError> {
-            Err(WirelessError::NotSupported)
-        }
-    }
-
-    impl ApInterfaceIdentity {
-        pub fn mac(&self) -> [u8; 6] {
-            [0; 6]
-        }
-        pub fn current(&self) -> Result<(), WirelessError> {
-            REFUSED
-        }
-    }
 
     impl RadioControlAuthority {
         pub fn current(&self) -> Result<(), WirelessError> {

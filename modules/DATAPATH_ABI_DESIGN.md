@@ -527,6 +527,8 @@ nl80211 resolves wiphy ↔ netdev by name, so the two form one `wlan0`.
 |3 SCAN_DONE|status i32 (0, or a negative errno)|empty|
 |4 CONNECT_RESULT|802.11 status u16 (0 = success), reserved u16, BSSID[6], reserved u16, frequency u32|empty; success raises carrier|
 |5 DISCONNECTED|reason u16, locally generated u8, reserved u8|empty; drops carrier, reports unsolicited loss to nl80211|
+|20 AP_RESULT|seq u64, op u8 (the completed AP event 0x13..0x1e), status i32, ack u8|empty; completes the matching in-flight AP operation (seq + op must match, else refused)|
+|21 AP_EVENT|kind u8 (0 = management, 1 = control), management: frequency u32, signal i16, present u8, frame len u16, frame; control: peer MAC[6], ethertype u16, unencrypted u8, PDU len u16, PDU|empty; a native AP receive event, filtered by the module's frame registrations (management) or control port (control)|
 
 `flags` are the module's SME offloads: `PSK_OFFLOAD = 1` (4-way handshake
 from a PMK), `SAE_OFFLOAD = 2` (WPA3-SAE from a password),
@@ -540,8 +542,20 @@ split); a userspace SME (`SecurityConfig::External`) is refused.
 |2 CONNECT|BSSID[6] (zero = any), security u8 (open/PSK/SAE = 0..2), reserved u8, frequency u32 (0 = any), SSID len u8, reserved u8, IE len u16, secret len u16, reserved u16, SSID, IEs, secret (32-byte PMK or SAE password)|
 |3 DISCONNECT|reason u16, reserved u16|
 |4 SCAN_ABORT|empty|
-|5 SET_IFTYPE|iftype u32 (2 station, 6 monitor, 8 P2P client; 9 P2P GO and 10 P2P device refused — GO needs the AP owner, DEVICE is a control-only interface); a synchronous mode change, refused while associated, scanning, or up; the host records the new type only on acceptance|
+|5 SET_IFTYPE|iftype u32 (2 station, 3 AP, 6 monitor, 8 P2P client; 9 P2P GO and 10 P2P device refused — GO needs the AP owner plus P2P device/ROC, DEVICE is a control-only interface); a synchronous mode change, refused while associated, scanning, or up; the host records the new type only on acceptance|
 |6 SET_MONITOR_CHANNEL|frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP|
+|19 AP_START|seq u64, `ApConfig` record + `ApStartSettings` record (`narf-wireless::module_wire::encode_ap_start`); START runs the native start and commit in one owner hold and returns the receive epoch|completes as `OP_AP_RESULT`|
+|20 AP_STOP|seq u64|completes as `OP_AP_RESULT`; idempotent (STOP while not started reports 0)|
+|21 AP_SET_BEACON|seq u64, beacon head/tail/probe records (`encode_ap_beacon`)|completes as `OP_AP_RESULT`|
+|22 AP_ADD_STA|seq u64, `StationConfig` record (`encode_ap_station`)|completes as `OP_AP_RESULT`|
+|23 AP_SET_STA|seq u64, `StationConfig` record (`encode_ap_station`)|completes as `OP_AP_RESULT`|
+|24 AP_DEL_STA|seq u64, peer MAC[6] optional, reason u32 (dropped by the module, as built in)|completes as `OP_AP_RESULT`|
+|25 AP_ADD_KEY|seq u64, `KeyParams` record (`encode_ap_key`)|completes as `OP_AP_RESULT`|
+|26 AP_DEL_KEY|seq u64, idx u8, pairwise u8, unicast u8, peer MAC[6] optional|completes as `OP_AP_RESULT`|
+|27 AP_DEFAULT_KEY|seq u64, idx u8, unicast u8, multicast u8, unicast_mgmt u8, multicast_mgmt u8 (only the index reaches the module, as built in)|completes as `OP_AP_RESULT`|
+|28 AP_MGMT_TX|seq u64, cookie u64, `MgmtTxRequest` record (`encode_ap_mgmt_tx`)|completes as `OP_AP_RESULT` with the ack bit|
+|29 AP_REGISTER_FRAME|seq u64, frame_type u16, prefix bytes (`encode_ap_register_frame`)|completes as `OP_AP_RESULT`|
+|30 AP_CONTROL_TX|seq u64, `ControlPortTxRequest` record (`encode_ap_control_tx`)|completes as `OP_AP_RESULT` with the ack bit|
 
 The callback's return is acceptance; the outcome is the matching report. The
 shell waits 15 s for `SCAN_DONE`, 20 s for `CONNECT_RESULT` and 3 s for
@@ -554,7 +568,18 @@ device/client/GO interface types and the one built-in interface
 combination (at most two STATION|P2P_CLIENT, one AP|P2P_GO, one P2P_DEVICE,
 three interfaces on one channel), and a P2P client joins as a station role
 whose `CONNECT` carries the P2P network flag into the retained boot owner.
-NoA offload stays unadvertised. Monitor capture itself stays in the module:
+NoA offload stays unadvertised. An AP-capable module advertises the AP mode
+bit and the `ext::AP` extension word (bit 7) in the `REGISTER_WIPHY`
+extension word (`FLAG_EXTENDED`); the host renders the AP interface type
+and the same one built-in combination. Each AP event carries the shell's
+`seq u64` and completes as `OP_AP_RESULT` within 3 s (a late completion is
+refused as stale, and a timeout never kills a started AP); native AP
+receive events arrive as `OP_AP_EVENT` and delivery requires
+administrative UP, as built in. The auth/assoc state machine stays
+userspace (hostapd) — the driver exposes the AP control plane. Probe
+templates above ~3 KB cannot ride one 4096-byte v2 request (`MAX_REQUEST`)
+and are refused with EMSGSIZE before any hardware write. Monitor capture
+itself stays in the module:
 the host refuses any explicit MONITOR_FLAGS mask, and the module publishes
 radiotap+MPDU frames to AF_PACKET through the `narf_netif_monitor_*` KABI exports
 (`narf_netif_link_state`, `narf_netif_set_link_layer`,

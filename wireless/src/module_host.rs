@@ -56,6 +56,7 @@
 //! | `SET_WOWLAN` / `SET_REKEY_DATA` | the WoWLAN triggers, patterns and net-detect request; the GTK rekey material; only with `ext::WOWLAN` |
 //! | `ROAM` | [`encode_connect`] for another BSS of the associated ESS; only with `ext::ROAM` |
 //! | `SCHED_SCAN_START` / `SCHED_SCAN_STOP` | the parsed scheduled-scan request; empty; only with `ext::SCHED_SCAN` |
+//! | `AP_START` / `AP_STOP` / `AP_SET_BEACON` / `AP_ADD_STA` / `AP_SET_STA` / `AP_DEL_STA` / `AP_ADD_KEY` / `AP_DEL_KEY` / `AP_DEFAULT_KEY` / `AP_MGMT_TX` / `AP_REGISTER_FRAME` / `AP_CONTROL_TX` | [`crate::module_wire`] AP records (each starting with the shell's `seq u64`); only with `ext::AP` — each completes as [`OP_AP_RESULT`] and native AP receive events arrive as [`OP_AP_EVENT`] |
 //!
 //! The records from `CQM` on are [`crate::module_wire`]'s, which the
 //! kernel-free module build compiles too. Their capability bits ride the
@@ -92,6 +93,26 @@
 //! a NoA request never reaches the module. No new event or opcode is needed
 //! for P2P: the mode change rides `SET_IFTYPE` and the join rides `CONNECT`.
 //!
+//! A module that advertises AP (mode bit 2, `mt76.ko`) also answers
+//! `SET_IFTYPE` to AP (3), which the module runs as its native AP owner:
+//! the START carries the beacon template and crypto/control-port settings,
+//! stations and keys ride the AP events, and the module's AP data step
+//! feeds Ethernet frames and `ApRxEvent` reports back. The shell renders
+//! the AP interface type from the mode bit (the trait default) and the one
+//! built-in interface combination (the same combination as P2P advertises);
+//! a second interface is refused because the module supports no virtual
+//! interfaces. The auth/assoc state machine stays userspace (hostapd): the
+//! driver exposes the AP control plane and hostapd drives auth/assoc via
+//! nl80211, exactly as the built-in AP does. Each AP event carries the
+//! shell's `seq u64` and completes as `OP_AP_RESULT`; the shell keeps the
+//! AP state (started, peers, frame registrations, control port) and the
+//! retained event authority for `OP_AP_EVENT` delivery, which requires
+//! administrative UP, as the built-in delivery does. AP GET_STATION returns
+//! the built-in default record for known peers (no measured station
+//! fields), and `key_sequence_ap_async` stays unsupported (no wire op). P2P
+//! GO (9) stays refused: it needs the AP owner plus P2P device/ROC, which
+//! the module does not carry.
+//!
 //! Lifetime rules (same contract as every `module_wireless::Host`): hosts
 //! are kernel-resident — no hook points into unloadable text. The module's
 //! event callback is stored in the session, invoked only through the bus
@@ -103,11 +124,13 @@
 //! Perf class: no hot path — bring-up, scan, connect and link-loss rates.
 
 use crate::{
+    ap_control::{self, ApEventAuthority},
     iface::{HwCaps, WirelessBand, WirelessIfaceInfo, WirelessModes},
     module_wire as wire, registry,
     scan::{BssInfo, BssSecurity, ScanRequest},
-    AssociateRequest, InterfaceCombination, InterfaceTypeLimit, SecurityConfig, WirelessConfig,
-    WirelessError, WirelessNetIface,
+    ApConfig, ApStartSettings, AssociateRequest, ControlPort, ControlPortTxRequest,
+    InterfaceCombination, InterfaceTypeLimit, MgmtTxRequest, OwnedKey, SecurityConfig,
+    StationConfig, StationInfo, WirelessConfig, WirelessError, WirelessNetIface,
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
@@ -259,6 +282,9 @@ const SCAN_TIMEOUT_MS: u64 = 15_000;
 /// SAE plus the 4-way handshake on a slow AP takes seconds.
 const CONNECT_TIMEOUT_MS: u64 = 20_000;
 const DISCONNECT_TIMEOUT_MS: u64 = 3_000;
+/// An AP operation is one firmware command round-trip (START/STOP/BEACON,
+/// station, key, TX), like a disconnect.
+const AP_TIMEOUT_MS: u64 = 3_000;
 /// Re-check cadence while waiting for a report.
 const WAIT_SLICE_MS: u64 = 10;
 
@@ -343,6 +369,18 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | wire::EVENT_ROAM
             | wire::EVENT_SCHED_SCAN_START
             | wire::EVENT_SCHED_SCAN_STOP
+            | wire::EVENT_AP_START
+            | wire::EVENT_AP_STOP
+            | wire::EVENT_AP_SET_BEACON
+            | wire::EVENT_AP_ADD_STA
+            | wire::EVENT_AP_SET_STA
+            | wire::EVENT_AP_DEL_STA
+            | wire::EVENT_AP_ADD_KEY
+            | wire::EVENT_AP_DEL_KEY
+            | wire::EVENT_AP_DEFAULT_KEY
+            | wire::EVENT_AP_MGMT_TX
+            | wire::EVENT_AP_REGISTER_FRAME
+            | wire::EVENT_AP_CONTROL_TX
     ) {
         return -95;
     }
@@ -474,12 +512,43 @@ enum Pending {
     Disconnected,
 }
 
+/// One AP operation the shell is waiting to complete (`OP_AP_RESULT`).
+/// `result` is `(status, ack)` once the report arrived; `None` while
+/// waiting. Only one AP operation is in flight at a time — nl80211
+/// serializes AP controls through the authority reservation, and the shell
+/// refuses a second one with `Busy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ApPending {
+    seq: u64,
+    op: u32,
+    result: Option<(i32, bool)>,
+}
+
 struct ShellState {
     bssid: Option<[u8; 6]>,
     scan: Option<PendingScan>,
     /// Every BSS reported since registration, newest per BSSID.
     bss: Vec<Bss>,
     pending: Pending,
+    /// The in-flight AP operation, if any.
+    ap: Option<ApPending>,
+}
+
+/// The AP the shell runs (only with `ext::AP`): started state, known
+/// peers, frame registrations, the control port the START carried, and
+/// the retained event authority for `OP_AP_EVENT` delivery. Peers are
+/// learned from the shell's own add/del_station calls — the driver never
+/// spontaneously reports associations; assoc arrives as a Management
+/// `ApRxEvent` delivered to hostapd, which then calls NEW_STATION.
+#[derive(Default)]
+struct ApState {
+    started: bool,
+    peers: Vec<[u8; 6]>,
+    registrations: Vec<(u16, Vec<u8>)>,
+    control_port: Option<ControlPort>,
+    event_authority: Option<ApEventAuthority>,
+    /// Completion sequence minted per AP operation.
+    seq: u64,
 }
 
 /// Native wiphy shell for one module session: the cfg80211-visible side of
@@ -521,6 +590,15 @@ pub struct ModuleWiphy {
     wowlan_config: IrqSafeSpinLock<Option<crate::WowlanConfig>>,
     /// The scheduled scan (`ext::SCHED_SCAN`).
     sched: IrqSafeSpinLock<SchedScan>,
+    /// The AP control serial: `reserve_ap_control` hands the nl80211 AP
+    /// authority its exclusive reservation, exactly as the built-in iface's
+    /// `ExclusiveControl` does.
+    ap_serial: Arc<ap_control::ExclusiveControl>,
+    /// AP authority generation, starting at 1 and bumped on every accepted
+    /// `SET_IFTYPE` into AP (the module mints its own grant per generation).
+    ap_generation: AtomicU64,
+    /// The AP the shell runs (only with `ext::AP`).
+    ap: IrqSafeSpinLock<ApState>,
     state: IrqSafeSpinLock<ShellState>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
@@ -810,6 +888,179 @@ impl ModuleWiphy {
             crate::nl80211::notify_sched_scan_stopped(&self.name);
         }
         Ok(())
+    }
+
+    /// Map a module AP completion status (0 or a negative errno) to the
+    /// shell's error, the same mapping `event_mapped` uses for synchronous
+    /// module refusals.
+    fn ap_error(status: i32) -> WirelessError {
+        match status {
+            0 => WirelessError::HardwareError,
+            -13 => WirelessError::Denied,
+            -16 => WirelessError::Busy,
+            -19 | -95 => WirelessError::NotSupported,
+            -22 => WirelessError::InvalidArgs,
+            _ => WirelessError::HardwareError,
+        }
+    }
+
+    /// Mint the next AP completion sequence.
+    fn next_ap_seq(&self) -> u64 {
+        let mut ap = self.ap.lock();
+        ap.seq = ap.seq.wrapping_add(1);
+        ap.seq
+    }
+
+    /// Send one AP event and await its `OP_AP_RESULT`; returns
+    /// `(status, ack)` on a timely completion. The caller maps the status
+    /// and applies the state change on success. A timed-out operation
+    /// leaves the module's state unknown — no STOP is sent, so a started
+    /// AP is never killed by a late completion; the late result is refused
+    /// as stale by `report_ap_result`.
+    async fn ap_request(
+        &self,
+        op: u32,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<(i32, bool), WirelessError> {
+        {
+            let mut state = self.state.lock();
+            if state.ap.is_some() {
+                return Err(WirelessError::Busy);
+            }
+            state.ap = Some(ApPending {
+                seq,
+                op,
+                result: None,
+            });
+        }
+        if let Err(error) = self.event(op, payload) {
+            self.state.lock().ap = None;
+            return Err(error);
+        }
+        let reported = self
+            .wait_for(AP_TIMEOUT_MS, |state| {
+                state.ap.is_some_and(|pending| {
+                    pending.seq == seq && pending.op == op && pending.result.is_some()
+                })
+            })
+            .await;
+        let outcome = self.state.lock().ap.take();
+        match outcome.and_then(|pending| pending.result) {
+            Some(result) => Ok(result),
+            None if !reported => Err(WirelessError::Timeout),
+            None => Err(WirelessError::HardwareError),
+        }
+    }
+
+    /// Shared START implementation for `start_ap_async` and
+    /// `start_ap_with_settings_async`: mint the event authority first (it
+    /// must be current before any module state changes), send
+    /// `EVENT_AP_START`, and on success install the started state, the
+    /// control port and the retained event authority.
+    async fn start_ap_with_settings(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        config: ApConfig,
+        settings: ApStartSettings,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let event_authority = authority.event_authority()?;
+        let seq = self.next_ap_seq();
+        let payload =
+            wire::encode_ap_start(seq, &config, &settings).ok_or(WirelessError::InvalidArgs)?;
+        let (status, _) = self.ap_request(wire::EVENT_AP_START, seq, &payload).await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        let mut ap = self.ap.lock();
+        ap.started = true;
+        ap.control_port = Some(settings.control_port);
+        ap.event_authority = Some(event_authority);
+        Ok(())
+    }
+
+    /// `OP_AP_RESULT`: complete the awaited AP operation. A result with no
+    /// matching in-flight operation (stale, or for an op the shell never
+    /// sent) is refused; the module has already applied the outcome, so
+    /// there is nothing to do with it.
+    fn report_ap_result(&self, seq: u64, op: u32, status: i32, ack: bool) -> Result<(), i32> {
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let mut state = self.state.lock();
+        match state.ap.as_mut() {
+            Some(pending) if pending.seq == seq && pending.op == op && pending.result.is_none() => {
+                pending.result = Some((status, ack));
+                Ok(())
+            }
+            _ => Err(-22),
+        }
+    }
+
+    /// `OP_AP_EVENT`: one native AP receive event. Management frames go to
+    /// the retained event authority only when a registration admits them
+    /// (same rule as the built-in `deliver_ap_event_with`: frame ≥ 24
+    /// bytes, `frame_type = le16(frame[0..2]) & 0x00fc`, and the prefix
+    /// matches the frame past its 24-byte management header); control PDUs
+    /// go to the same authority only when they match the started AP's
+    /// control port. Delivery requires administrative UP, as the built-in
+    /// delivery does — an event while down is refused and dropped.
+    fn report_ap_event(&self, event: wire::ApEvent) -> Result<(), i32> {
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let (authority, registrations, control_port) = {
+            let ap = self.ap.lock();
+            if !ap.started {
+                return Err(-107);
+            }
+            (
+                ap.event_authority.clone(),
+                ap.registrations.clone(),
+                ap.control_port,
+            )
+        };
+        let authority = authority.ok_or(-107)?;
+        match event {
+            wire::ApEvent::Management {
+                frequency_mhz,
+                signal_dbm,
+                frame,
+            } => {
+                if frame.len() < 24 {
+                    return Err(-22);
+                }
+                let frame_type = u16::from_le_bytes([frame[0], frame[1]]) & 0x00fc;
+                let admitted = registrations.iter().any(|(registered, prefix)| {
+                    *registered == frame_type && frame[24..].starts_with(prefix)
+                });
+                if !admitted {
+                    return Err(-22);
+                }
+                authority
+                    .management_received(frequency_mhz, signal_dbm, &frame)
+                    .map_err(|_| -107)
+            }
+            wire::ApEvent::Control {
+                peer,
+                ethertype,
+                unencrypted,
+                pdu,
+            } => {
+                let port = control_port.ok_or(-107)?;
+                if !port.enabled || port.ethertype != ethertype {
+                    return Err(-22);
+                }
+                authority
+                    .control_received(peer, ethertype, &pdu, unencrypted)
+                    .map_err(|_| -107)
+            }
+        }
     }
 
     fn wowlan_capability(&self) -> Option<wire::WowlanCapability> {
@@ -1323,24 +1574,30 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     /// Down-only mode change to a role the module carries (station, monitor,
-    /// or P2P client; AP/P2P GO stay built-in-only, P2P device is a
+    /// AP, or P2P client; P2P GO stays built-in-only, P2P device is a
     /// control-only interface, never a mode of this netdev). The host refuses
-    /// an associated radio, a pending scan, or an up/carrier netdev before
-    /// the module ever sees the request; the module validates its own state
-    /// and switches the link representation, and the host records the new
-    /// type only on acceptance.
+    /// an associated radio, a pending scan, a running AP, or an up/carrier
+    /// netdev before the module ever sees the request; the module validates
+    /// its own state and switches the link representation, and the host
+    /// records the new type only on acceptance. Entering AP bumps the AP
+    /// authority generation, so the module's grant from the previous AP
+    /// visit can never be reused.
     fn set_iftype(&self, iftype: u32) -> Result<(), WirelessError> {
         const STATION: u32 = 2;
+        const AP: u32 = 3;
         const MONITOR: u32 = 6;
         const P2P_CLIENT: u32 = 8;
-        if !matches!(iftype, STATION | MONITOR | P2P_CLIENT) {
+        if iftype == AP && self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        if !matches!(iftype, STATION | AP | MONITOR | P2P_CLIENT) {
             return Err(WirelessError::NotSupported);
         }
         if iftype == self.current_iftype() {
             return Ok(());
         }
         let state = self.state.lock();
-        if state.bssid.is_some() || state.scan.is_some() {
+        if state.bssid.is_some() || state.scan.is_some() || self.ap.lock().started {
             return Err(WirelessError::Busy);
         }
         drop(state);
@@ -1349,6 +1606,9 @@ impl WirelessNetIface for ModuleWiphy {
         }
         self.event_mapped(EVENT_SET_IFTYPE, &iftype.to_le_bytes())?;
         self.iftype.store(iftype, Ordering::Release);
+        if iftype == AP {
+            self.ap_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -1368,13 +1628,14 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     /// The one built-in interface combination, when the module advertises
-    /// P2P: at most two STATION|P2P_CLIENT, one AP|P2P_GO, one P2P_DEVICE,
+    /// P2P or AP: at most two STATION|P2P_CLIENT, one AP|P2P_GO, one P2P_DEVICE,
     /// three interfaces on one channel (`Mt76Iface::interface_combinations`,
     /// Linux `if_comb_chanctx_base` with NARF's single channel context).
-    /// A module without the P2P mode bit keeps the implicit cfg80211
+    /// A module without either mode bit keeps the implicit cfg80211
     /// one-interface-per-iftype combinations (the trait default: empty).
     fn interface_combinations(&self) -> Vec<InterfaceCombination> {
-        if !self.info.lock().modes.contains(WirelessModes::P2P) {
+        let modes = self.info.lock().modes;
+        if !modes.contains(WirelessModes::P2P) && !modes.contains(WirelessModes::AP) {
             return Vec::new();
         }
         alloc::vec![InterfaceCombination {
@@ -1398,6 +1659,352 @@ impl WirelessNetIface for ModuleWiphy {
             beacon_interval_min_gcd: None,
             radar_detect_widths: None,
         }]
+    }
+
+    /// The module carries the AP control plane (only with `ext::AP`).
+    fn supports_ap(&self) -> bool {
+        self.ext & wire::ext::AP != 0
+    }
+
+    /// The AP control plane is complete for a userspace authenticator
+    /// (hostapd drives auth/assoc via nl80211); the frame-level userspace
+    /// MLME stays unsupported, as the built-in AP does not carry it either.
+    fn supports_ap_authenticator(&self) -> bool {
+        self.ext & wire::ext::AP != 0
+    }
+
+    /// The AP authority generation, bumped on every accepted `SET_IFTYPE`
+    /// into AP; legacy (no generation) without `ext::AP`.
+    fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
+        if self.ext & wire::ext::AP == 0 {
+            return None;
+        }
+        core::num::NonZeroU64::new(self.ap_generation.load(Ordering::Acquire))
+    }
+
+    /// Serialize nl80211 AP controls through the shell's exclusive serial,
+    /// exactly as the built-in iface serializes them through its own.
+    fn reserve_ap_control(
+        &self,
+    ) -> Result<Option<Arc<dyn ap_control::ApControlReservation>>, WirelessError> {
+        if self.ext & wire::ext::AP == 0 {
+            return Ok(None);
+        }
+        self.ap_serial.try_reserve().map(Some)
+    }
+
+    /// AP peers the shell knows (from its own add/del_station calls), for
+    /// the dump form of `NL80211_CMD_GET_STATION`.
+    fn ap_station_macs(&self) -> Vec<[u8; 6]> {
+        self.ap.lock().peers.clone()
+    }
+
+    /// What the shell tracks about one AP client: the built-in default
+    /// record for a known peer (no measured station fields).
+    fn ap_station_info(&self, peer: [u8; 6]) -> Option<StationInfo> {
+        self.ap
+            .lock()
+            .peers
+            .contains(&peer)
+            .then(StationInfo::default)
+    }
+
+    /// Start the module AP with default settings (the `start_ap_async`
+    /// contract); the settings-carrying form is
+    /// `start_ap_with_settings_async` below.
+    async fn start_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        config: ApConfig,
+    ) -> Result<(), WirelessError> {
+        self.start_ap_with_settings(authority, config, ApStartSettings::default())
+            .await
+    }
+
+    /// Start the module AP: mint the event authority first (it must be
+    /// current before any module state changes), send `EVENT_AP_START`,
+    /// and on success install the started state, the control port and the
+    /// retained event authority.
+    async fn start_ap_with_settings_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        config: ApConfig,
+        settings: ApStartSettings,
+    ) -> Result<(), WirelessError> {
+        self.start_ap_with_settings(authority, config, settings)
+            .await
+    }
+
+    async fn stop_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&seq.to_le_bytes());
+        let (status, _) = self.ap_request(wire::EVENT_AP_STOP, seq, &payload).await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        let mut ap = self.ap.lock();
+        ap.started = false;
+        ap.peers.clear();
+        ap.registrations.clear();
+        ap.control_port = None;
+        ap.event_authority = None;
+        Ok(())
+    }
+
+    async fn set_beacon_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        head: Option<Vec<u8>>,
+        tail: Option<Vec<u8>>,
+        probe_resp: Option<Vec<u8>>,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload =
+            wire::encode_ap_beacon(seq, head.as_deref(), tail.as_deref(), probe_resp.as_deref())
+                .ok_or(WirelessError::InvalidArgs)?;
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_SET_BEACON, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        Ok(())
+    }
+
+    async fn add_station_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        station: StationConfig,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_station(seq, &station).ok_or(WirelessError::InvalidArgs)?;
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_ADD_STA, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        let mut ap = self.ap.lock();
+        if !ap.peers.contains(&station.mac) {
+            ap.peers.push(station.mac);
+        }
+        Ok(())
+    }
+
+    async fn set_station_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        station: StationConfig,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_station(seq, &station).ok_or(WirelessError::InvalidArgs)?;
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_SET_STA, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        Ok(())
+    }
+
+    async fn del_station_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        peer: Option<[u8; 6]>,
+        reason: u16,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_del_station(seq, peer, reason);
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_DEL_STA, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        let mut ap = self.ap.lock();
+        match peer {
+            Some(peer) => ap.peers.retain(|known| *known != peer),
+            None => ap.peers.clear(),
+        }
+        Ok(())
+    }
+
+    async fn add_key_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        key: OwnedKey,
+    ) -> Result<(), i32> {
+        authority.check_for(self).map_err(|_| -95)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_key(seq, key.params()).ok_or(-22)?;
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_ADD_KEY, seq, &payload)
+            .await
+            .map_err(|_| -5)?;
+        authority.check_for(self).map_err(|_| -95)?;
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(())
+    }
+
+    async fn del_key_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        index: u8,
+        pairwise: bool,
+        peer: Option<[u8; 6]>,
+    ) -> Result<(), i32> {
+        authority.check_for(self).map_err(|_| -95)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_del_key(seq, index, pairwise, peer);
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_DEL_KEY, seq, &payload)
+            .await
+            .map_err(|_| -5)?;
+        authority.check_for(self).map_err(|_| -95)?;
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(())
+    }
+
+    async fn default_key_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        index: u8,
+        unicast: bool,
+        multicast: bool,
+        management: bool,
+        beacon: bool,
+    ) -> Result<(), i32> {
+        authority.check_for(self).map_err(|_| -95)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let seq = self.next_ap_seq();
+        let payload =
+            wire::encode_ap_default_key(seq, index, unicast, multicast, management, beacon);
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_DEFAULT_KEY, seq, &payload)
+            .await
+            .map_err(|_| -5)?;
+        authority.check_for(self).map_err(|_| -95)?;
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(())
+    }
+
+    async fn tx_control_port_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        request: ControlPortTxRequest,
+    ) -> Result<bool, i32> {
+        authority.check_for(self).map_err(|_| -95)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(-95);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_control_tx(seq, &request).ok_or(-22)?;
+        let (status, ack) = self
+            .ap_request(wire::EVENT_AP_CONTROL_TX, seq, &payload)
+            .await
+            .map_err(|_| -5)?;
+        authority.check_for(self).map_err(|_| -95)?;
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(ack)
+    }
+
+    async fn mgmt_tx_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        cookie: u64,
+        request: MgmtTxRequest,
+    ) -> Result<bool, WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload =
+            wire::encode_ap_mgmt_tx(seq, cookie, &request).ok_or(WirelessError::InvalidArgs)?;
+        let (status, ack) = self
+            .ap_request(wire::EVENT_AP_MGMT_TX, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        Ok(ack)
+    }
+
+    async fn register_mgmt_frame_ap_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        frame_type: u16,
+        match_prefix: Vec<u8>,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        if self.ext & wire::ext::AP == 0 {
+            return Err(WirelessError::NotSupported);
+        }
+        let seq = self.next_ap_seq();
+        let payload = wire::encode_ap_register_frame(seq, frame_type, &match_prefix)
+            .ok_or(WirelessError::InvalidArgs)?;
+        let (status, _) = self
+            .ap_request(wire::EVENT_AP_REGISTER_FRAME, seq, &payload)
+            .await?;
+        authority.check_for(self)?;
+        if status != 0 {
+            return Err(Self::ap_error(status));
+        }
+        let mut ap = self.ap.lock();
+        if !ap
+            .registrations
+            .iter()
+            .any(|(registered, prefix)| *registered == frame_type && *prefix == match_prefix)
+        {
+            ap.registrations.push((frame_type, match_prefix));
+        }
+        Ok(())
     }
 }
 
@@ -1853,6 +2460,8 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         wire::OP_SCHED_SCAN_RESULT => decode_scan_result(request).map(|_| ()),
         wire::OP_SCHED_SCAN_RESULTS | wire::OP_SCHED_SCAN_STOPPED if request.is_empty() => Ok(()),
         wire::OP_SCHED_SCAN_RESULTS | wire::OP_SCHED_SCAN_STOPPED => Err(-22),
+        wire::OP_AP_RESULT => wire::decode_ap_result(request).map(|_| ()).ok_or(-22),
+        wire::OP_AP_EVENT => wire::decode_ap_event(request).map(|_| ()).ok_or(-22),
         _ => Err(-95),
     }
 }
@@ -1933,6 +2542,11 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
         wire::OP_SCHED_SCAN_RESULT => shell.report_sched_result(decode_scan_result(request)?)?,
         wire::OP_SCHED_SCAN_RESULTS => shell.report_sched_results()?,
         wire::OP_SCHED_SCAN_STOPPED => shell.report_sched_stopped()?,
+        wire::OP_AP_RESULT => {
+            let (seq, op, status, ack) = wire::decode_ap_result(request).ok_or(-22)?;
+            shell.report_ap_result(seq, op, status, ack)?
+        }
+        wire::OP_AP_EVENT => shell.report_ap_event(wire::decode_ap_event(request).ok_or(-22)?)?,
         _ => return Err(-95),
     }
     Ok(Vec::new())
@@ -1982,11 +2596,15 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
         wowlan: IrqSafeSpinLock::new(None),
         wowlan_config: IrqSafeSpinLock::new(None),
         sched: IrqSafeSpinLock::new(SchedScan::default()),
+        ap_serial: Arc::new(ap_control::ExclusiveControl::new()),
+        ap_generation: AtomicU64::new(1),
+        ap: IrqSafeSpinLock::new(ApState::default()),
         state: IrqSafeSpinLock::new(ShellState {
             bssid: None,
             scan: None,
             bss: Vec::new(),
             pending: Pending::Idle,
+            ap: None,
         }),
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),

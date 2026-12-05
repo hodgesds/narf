@@ -24,7 +24,12 @@
 //!   bridge and the generic `WIFI` family host (version 2), plus the passive
 //!   monitor role: MONITOR advertised in `REGISTER_WIPHY`, mode and channel
 //!   driven by the host's `SET_IFTYPE` / `SET_MONITOR_CHANNEL` events,
-//!   capture published to AF_PACKET under a kernel-minted token.
+//!   capture published to AF_PACKET under a kernel-minted token. The AP role
+//!   is carried too: AP advertised in `REGISTER_WIPHY` with the `ext::AP`
+//!   extension word, mode driven by `SET_IFTYPE` to AP (3), and the control
+//!   plane (start/stop, beacon, stations, keys, management and control-port
+//!   TX) over the `EVENT_AP_*` events completing as `OP_AP_RESULT`, with
+//!   native receive events as `OP_AP_EVENT`.
 //!
 //! ## Hardware validation is gated
 //!

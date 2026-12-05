@@ -2188,7 +2188,7 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
   - `REGISTER_WIPHY` (§4.1) advertises the firmware-reported bands, HT/VHT,
     the built-in eight cipher suites and `PSK_OFFLOAD | SAE_OFFLOAD |
     REPORTS_DISCONNECT`, four scan SSIDs and 600 bytes of scan IEs, with the
-    mode bits STATION, MONITOR and P2P.
+    mode bits STATION, AP, MONITOR and P2P, and the `ext::AP` extension word.
   - Scan, connect (open, PSK, SAE) and disconnect run the same boot-owner
     entry points and scan/join helpers (`iface_station.rs`) as the built-in
     netdev. A `CONNECT` without a BSSID or frequency takes the strongest
@@ -2241,10 +2241,43 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
     built in. NoA offload stays unadvertised (a remainder); no new event or
     opcode is needed for P2P — the mode change rides `SET_IFTYPE` and the
     join rides `CONNECT`.
+- **AP** (`iface_module.rs`, the built-in `mt7921.md` "Native AP BSS and
+  beacon owner" carried into the `.ko`).
+  - The host drives the down-only mode change (`SET_IFTYPE`, station 2 /
+    AP 3 / monitor 6 / P2P client 8) through the `WIFI` family host; P2P GO
+    (9) and P2P device (10) are refused — GO needs the AP owner plus P2P
+    device/ROC, DEVICE is a control-only interface, never a mode of this
+    netdev. The host renders the AP interface type from the AP mode bit and
+    the one built-in interface combination (at most two STATION|P2P_CLIENT,
+    one AP|P2P_GO, one P2P_DEVICE, three interfaces on one channel); a
+    second interface is refused because the module supports no virtual
+    interfaces.
+  - Entering AP installs the module AP grant (bumped generation) in
+    `platform/kabi.rs`; the netdev mints its AP authority from the grant,
+    so the AP owner paths that take one are reachable in-module with the
+    same generation / reservation checks the built-in authority carries.
+    Leaving AP, teardown, or withdraw retires the grant.
+  - The AP control plane rides the `EVENT_AP_*` events (each starting with
+    the shell's `seq u64`, completing as `OP_AP_RESULT`): START/STOP,
+    beacon, station add/set/del, key add/del/default, management TX,
+    frame registration, control-port TX. START runs the native start and
+    commit in one owner hold and returns the receive epoch; STOP is
+    idempotent. The auth/assoc state machine stays userspace (hostapd),
+    exactly as built in — the driver exposes the AP control plane.
+  - The service pass runs the AP data step (`step_boot_ap_network`,
+    epoch-fenced Ethernet delivery, `ApRxEvent` drain) while in AP mode; no
+    station BSS, key service, or TX queue runs under the AP. Management
+    receive events are filtered by the module's frame registrations and
+    control PDUs by the started AP's control port, then reported as
+    `OP_AP_EVENT`; delivery requires administrative UP, as built in.
+  - Remainders: probe-response templates above ~3 KB cannot ride one
+    4096-byte `WIFI` v2 request (`MAX_REQUEST`) and are refused with
+    EMSGSIZE before any hardware write; AP GET_STATION returns the built-in
+    default record for known peers (no measured station fields);
+    `key_sequence_ap_async` stays unsupported (no wire op).
 - **Parameters.** `.narf_kparams` declares `debug`; `mt76.debug=1` enables
   the routine traces the built-in prints under `mt76.dyndbg=+p`.
-- **Not carried (built-in only).** AP roles (the AP owner code
-  is linked but no authority can be minted); WoW and system PM; scheduled
+- **Not carried (built-in only).** WoW and system PM; scheduled
   scan; roaming; CQM, survey and station statistics; power-save control;
   the association-comeback event; the userspace SME.
 - **Private family (retired).** The mt76 copy-mode family (`0x6d74_3736`,
