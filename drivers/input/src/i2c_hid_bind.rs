@@ -1462,7 +1462,7 @@ async fn pump_task_inner(
                     elan_state.pump_contacts(
                         Some(node.as_ref()),
                         &contacts,
-                        Some(report.btn_left),
+                        Some((report.btn_left, false, false)),
                         crate::rmi4_core::Rmi4PumpBounds {
                             x_min: 0,
                             x_max: params.max_x as i32,
@@ -1835,7 +1835,7 @@ pub(crate) async fn pump_rmi_attn(
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
-    let btn_left = read_rmi_buttons(session, probe, sources).await;
+    let buttons = read_rmi_buttons(session, probe, sources).await;
 
     // F$12 (modern 2D sensor) takes precedence — a device never
     // exposes both F$11 and F$12 as its touch sensor.
@@ -1889,7 +1889,7 @@ pub(crate) async fn pump_rmi_attn(
                         pressure: o.z as i32,
                     })
                     .collect();
-                state.pump_contacts(Some(node), &contacts, btn_left, probe.sensor_bounds());
+                state.pump_contacts(Some(node), &contacts, buttons, probe.sensor_bounds());
             }
         }
         return;
@@ -1936,24 +1936,25 @@ pub(crate) async fn pump_rmi_attn(
                         pressure: 0,
                     })
                     .collect();
-                state.pump_contacts(Some(node), &contacts, btn_left, probe.sensor_bounds());
+                state.pump_contacts(Some(node), &contacts, buttons, probe.sensor_bounds());
             }
         }
     }
 }
 
 /// Read the F$30 button bitmap when the F$30 source bit fired in
-/// this ATTN. Returns `Some(BTN_LEFT)` on a successful read and
-/// `None` when the button state is unknown this frame (no F$30
-/// function, no F$30 source, or the register read failed) — the
-/// pump then holds the previous button state instead of
-/// synthesising a release.
+/// this ATTN and map it through the probe-time per-GPIO key map
+/// (issue #2782). Returns `Some((left, right, middle))` on a
+/// successful read and `None` when the button state is unknown
+/// this frame (no F$30 function, no F$30 source, or the register
+/// read failed) — the pump then holds the previous button state
+/// instead of synthesising a release. Lines the key map leaves
+/// reserved (LED lines, non-button GPIOs) contribute nothing.
 async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
     sources: u8,
-) -> Option<bool> {
-    use crate::hid_rmi::clickpad_btn_left;
+) -> Option<(bool, bool, bool)> {
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
@@ -1972,7 +1973,7 @@ async fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(clickpad_btn_left(bitmap)),
+        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
         Err(_) => None,
     }
 }

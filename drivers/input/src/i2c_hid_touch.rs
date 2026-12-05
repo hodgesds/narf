@@ -260,8 +260,13 @@ pub fn build_elan_caps(
 }
 
 /// Caps for a Synaptics RMI4 touchpad bound through a vendor
-/// transport (HID or SMBus): slot-protocol-B axes, clickpad
-/// button, `INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD`.
+/// transport (HID or SMBus): slot-protocol-B axes, integrated
+/// buttons from the probe-time F$30 key map, `INPUT_PROP_POINTER`
+/// plus `INPUT_PROP_BUTTONPAD` only when exactly one button was
+/// mapped (issue #2782; Linux `rmi_f30_map_gpios`,
+/// `rmi_f30.c:266-267`, sets BUTTONPAD from platform data or
+/// from the mapped-button count being 1 — NARF has no platform
+/// data yet, so the count decides).
 ///
 /// Axis ranges are the sensor maxima decoded at probe time
 /// (F$12 Control 8 / F$11 Control 6/8 — field-width fallbacks
@@ -281,9 +286,25 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);
-    caps.add_key(evkey::BTN_LEFT);
+    // Only the buttons the F$30 validity filter mapped exist
+    // on this silicon: a clickpad maps one (BTN_LEFT), a
+    // two-button pad adds BTN_RIGHT, a three-button pad adds
+    // BTN_MIDDLE. Advertising an unmapped button would let
+    // libinput offer a click the hardware cannot produce.
+    let n_buttons = probe.f30_button_count();
+    if n_buttons >= 1 {
+        caps.add_key(evkey::BTN_LEFT);
+    }
+    if n_buttons >= 2 {
+        caps.add_key(evkey::BTN_RIGHT);
+    }
+    if n_buttons >= 3 {
+        caps.add_key(evkey::BTN_MIDDLE);
+    }
     caps.add_prop(prop::POINTER);
-    caps.add_prop(prop::BUTTONPAD);
+    if n_buttons == 1 {
+        caps.add_prop(prop::BUTTONPAD);
+    }
     caps
 }
 
@@ -486,7 +507,9 @@ fn pump_touchscreen_core(
     }
 
     let evdev_emitted = if let Some(node) = node {
-        state.evdev.dispatch_frame(node, &updates, false, false)
+        state
+            .evdev
+            .dispatch_frame(node, &updates, false, false, false)
     } else {
         0
     };
@@ -678,7 +701,7 @@ fn dispatch_ptp_frame(
     }
     state
         .evdev
-        .dispatch_frame(node, &updates, frame.button1, false)
+        .dispatch_frame(node, &updates, frame.button1, false, false)
 }
 
 /// Per-device pen state carried between reports.

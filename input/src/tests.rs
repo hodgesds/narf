@@ -902,6 +902,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         &[upd(0, true, 7, 100, 200), upd(1, true, 9, 300, 400)],
         false,
         false,
+        false,
     );
     if n == 0 || state.active_contacts() != 2 {
         return TestResult::Fail("two-contact frame emitted nothing");
@@ -929,8 +930,11 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
     }
 
     // Frame 2: release slot 0 — tracking id -1, ABS_X/Y hand off to the
-    // surviving slot-1 contact, BTN_TOUCH stays down.
-    let n = state.dispatch_frame(&node, &[upd(0, false, 7, 100, 200)], true, false);
+    // surviving slot-1 contact, BTN_TOUCH stays down. The middle button
+    // is pressed in the same frame and must ride in the same SYN frame
+    // as BTN_LEFT (issue #2782: `dispatch_frame` carries all three
+    // integrated buttons).
+    let n = state.dispatch_frame(&node, &[upd(0, false, 7, 100, 200)], true, false, true);
     if n == 0 || state.active_contacts() != 1 {
         return TestResult::Fail("release frame emitted nothing");
     }
@@ -946,19 +950,22 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
     if !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
         || !has(EventType::Abs, abs::ABS_X, 300)
         || !has(EventType::Key, crate::evdev::key::BTN_LEFT, 1)
+        || !has(EventType::Key, crate::evdev::key::BTN_MIDDLE, 1)
         || has(EventType::Key, crate::evdev::key::BTN_TOUCH, 0)
         || !has(EventType::Key, crate::btn::BTN_TOOL_DOUBLETAP, 0)
         || !has(EventType::Key, crate::btn::BTN_TOOL_FINGER, 1)
     {
         return TestResult::Fail("release frame must hand off primary and keep BTN_TOUCH");
     }
-    let _ = state.dispatch_frame(&node, &[upd(1, false, 9, 300, 400)], false, false);
+    // Frame 3 releases the last finger and the middle button together,
+    // so the empty frame below is a genuine no-change frame.
+    let _ = state.dispatch_frame(&node, &[upd(1, false, 9, 300, 400)], false, false, false);
     let mut released = false;
     while let Some(ev) = reader.poll_event() {
         released |=
             ev.type_ == EventType::Key && ev.code == crate::btn::BTN_TOOL_FINGER && ev.value == 0;
     }
-    if !released || state.dispatch_frame(&node, &[], false, false) != 0 {
+    if !released || state.dispatch_frame(&node, &[], false, false, false) != 0 {
         ROUTER.unregister_device(id);
         return TestResult::Fail("finger release missing or unchanged frame emitted events");
     }

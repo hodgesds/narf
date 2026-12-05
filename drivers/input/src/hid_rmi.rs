@@ -51,14 +51,16 @@ use alloc::vec::Vec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, find_function,
+    build_interrupt_map, decode_f12_sensor_tuning, f01_device_control_byte,
+    f12_sensor_from_descriptors, f30_build_key_map, f30_control_offsets, find_function,
     parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ProductInfo,
-    F11SensorInfo, F12SensorInfo, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
-    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
-    F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
-    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED, PDT_ENTRY_SIZE,
-    PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
-    RMI_REG_DESC_STRUCT_MAX,
+    F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe,
+    Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL,
+    F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
+    F12_CTRL_SENSOR_TUNING, F12_DATA_OBJECT_DATA, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
+    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI4_FALLBACK_F11_MAX,
+    RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT, RMI4_PUMP_MAX_SLOTS,
+    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
@@ -1034,7 +1036,14 @@ impl<'d> HidRmiSession<'d> {
         // F$30 GPIO/LED line count from its query registers;
         // defaults to 8 (one button byte) when the function
         // exists but the query read fails, 0 with no F$30.
+        // The per-GPIO key map (issue #2782) is built from the
+        // same query plus the ctrl2 (direction) / ctrl3 (data)
+        // control registers — the async mirror of the sync
+        // probe in `rmi4_core::probe_device`. A failed control
+        // read falls back to an empty map (no buttons) rather
+        // than guessing from the raw bitmap.
         let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
+        let mut f30_buttons = F30ButtonMap::default();
         if let Some(f30e) = &f30 {
             let mut qbuf = [0u8; 2];
             if self
@@ -1044,6 +1053,18 @@ impl<'d> HidRmiSession<'d> {
             {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
+                    if q.has_gpio() && q.register_count() > 0 {
+                        let (off2, off3) = f30_control_offsets(&q);
+                        let reg_count = q.register_count();
+                        let mut ctrl2 = alloc::vec![0u8; reg_count];
+                        let mut ctrl3 = alloc::vec![0u8; reg_count];
+                        let ctrl_base = f30e.control_base as u16;
+                        if self.read_block(ctrl_base + off2, &mut ctrl2).await.is_ok()
+                            && self.read_block(ctrl_base + off3, &mut ctrl3).await.is_ok()
+                        {
+                            f30_buttons = f30_build_key_map(&q, &ctrl2, &ctrl3);
+                        }
+                    }
                 }
             }
         }
@@ -1113,6 +1134,7 @@ impl<'d> HidRmiSession<'d> {
             f12,
             f30,
             f30_gpio_count,
+            f30_buttons,
             f11_sensor,
             f12_sensor,
             interrupt_map,

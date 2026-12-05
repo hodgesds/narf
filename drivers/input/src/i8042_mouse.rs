@@ -1443,7 +1443,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             touch_major: None,
         },
     ];
-    mt.dispatch_frame(node_ref, &updates, hw.left, hw.right);
+    mt.dispatch_frame(node_ref, &updates, hw.left, hw.right, false);
     // Second frame (Linux's second `input_sync`): `ABS_PRESSURE`
     // + `BTN_TOOL_*`, edge-only like the single-finger path's
     // hysteresis/button edges.
@@ -1695,7 +1695,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
     // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
     // so the pointee outlives this borrow. Non-null checked just above.
     let node_ref: &DeviceNode = unsafe { &*raw };
-    mt.dispatch_frame(node_ref, &updates[..n_updates], hw.left, hw.right);
+    mt.dispatch_frame(node_ref, &updates[..n_updates], hw.left, hw.right, false);
     // Second frame (Linux's pointer-emulation + finger-count
     // tail): `ABS_PRESSURE` from the SGM pressure and the
     // `BTN_TOOL_*` keys from the finger count, edge-only like the
@@ -2151,7 +2151,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             touch_major: None,
         };
     }
-    mt.dispatch_frame(node_ref, &updates, frame.left, frame.right);
+    mt.dispatch_frame(node_ref, &updates, frame.left, frame.right, false);
 }
 
 fn feed_relative_byte(byte: u8) {
@@ -2767,7 +2767,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         // is held alive in `MOUSE_EVDEV_NODE`.
         let node_ref: &DeviceNode = unsafe { &*raw };
         if let Some(mt) = alps.mt.as_mut() {
-            mt.dispatch_frame(node_ref, &updates[..n_updates], f.left, f.right);
+            mt.dispatch_frame(node_ref, &updates[..n_updates], f.left, f.right, false);
         }
         if f.middle != (prev_mask & PointerButtons::MIDDLE.bits() != 0) {
             dispatch_key_to_node(node_ref, key::BTN_MIDDLE, f.middle);

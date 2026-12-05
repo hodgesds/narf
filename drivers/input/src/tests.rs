@@ -4337,7 +4337,7 @@ mod i2c_hid_touch_smokes {
             let pushed = state.pump_contacts(
                 None,
                 &contacts,
-                Some(decoded.btn_left),
+                Some((decoded.btn_left, false, false)),
                 crate::rmi4_core::Rmi4PumpBounds {
                     x_min: 0,
                     x_max: params.max_x as i32,
@@ -4592,7 +4592,15 @@ mod i2c_hid_touch_smokes {
             0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
-        // (7)-(14) F$12 sensor-maximum decode, in the session's
+        // (7)-(8) F$30 control reads, in the probe's order
+        // (issue #2782): ctrl2 (direction) at control_base + 1,
+        // ctrl3 (data) at control_base + 2. ctrl2 = 0x00 (all
+        // lines inputs), ctrl3 = 0x03 (lines 0, 1 are buttons)
+        // → two mapped buttons, BTN_LEFT + BTN_RIGHT, and no
+        // BUTTONPAD (more than one button).
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x03]));
+        // (9)-(16) F$12 sensor-maximum decode, in the session's
         // order: Query 0 (descriptors present), the control
         // descriptor (register 8 present, size 15, subpackets
         // 0–4), the data descriptor (register 1 present, size
@@ -4608,11 +4616,11 @@ mod i2c_hid_touch_smokes {
         let mut ctrl8 = [0u8; 15];
         ctrl8[0..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x40]);
         bus.stage_read(read_data_report(&ctrl8));
-        // (15) F$01 device-status read at bring-up (issue
+        // (17) F$01 device-status read at bring-up (issue
         // #2774): 0x00 = configured, no reset — probe proceeds
         // with no recovery.
         bus.stage_read(read_data_report(&[0x00]));
-        // (16)-(17) Phase-2 fallback reads, consumed by the
+        // (18)-(19) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$12 Data 1
         // read): the F$30 data byte (0xFE: GPIO 0 low = clickpad
@@ -4625,7 +4633,14 @@ mod i2c_hid_touch_smokes {
         f12_data[3..5].copy_from_slice(&0x2000u16.to_le_bytes());
         f12_data[5] = 0x80;
         bus.stage_read(read_data_report(&f12_data));
-        // (18) Phase-3 F$01 status read: the reset ATTN's
+        // (20)-(21) Phase-2b fallback reads — same order (F$30
+        // button read first, then F$12 Data 1): the F$30 data
+        // byte (0xFD: GPIO 1 low = right button pressed, GPIO 0
+        // released — issue #2782), then the same F$12 Data 1
+        // frame.
+        bus.stage_read(read_data_report(&[0xFD]));
+        bus.stage_read(read_data_report(&f12_data));
+        // (22) Phase-3 F$01 status read: the reset ATTN's
         // device-status byte, 0x81 (UNCONFIGURED + "Reset
         // Occurred").
         bus.stage_read(read_data_report(&[0x81]));
@@ -4683,7 +4698,8 @@ mod i2c_hid_touch_smokes {
             }
             // The probe issued one read-addr output report per
             // register read (4 PDT + F$01 query + F$30 query +
-            // 8 F$12 sensor-maximum reads + 1 F$01 status read
+            // 2 F$30 control reads (issue #2782) + 8 F$12
+            // sensor-maximum reads + 1 F$01 status read
             // at bring-up) plus one set-page output report.
             // Non-quirk output reports go to the output register
             // (issue #2792, Linux `rmi_write_report`,
@@ -4693,8 +4709,8 @@ mod i2c_hid_touch_smokes {
             let is_out = |w: &alloc::vec::Vec<u8>, id: u8| {
                 w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == id
             };
-            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 15 {
-                return TestResult::Fail("probe must issue 15 read-addr output reports");
+            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 17 {
+                return TestResult::Fail("probe must issue 17 read-addr output reports");
             }
             if writes.iter().filter(|w| is_out(w, 0x09)).count() != 1 {
                 return TestResult::Fail("probe must issue 1 set-page output report");
@@ -4711,7 +4727,41 @@ mod i2c_hid_touch_smokes {
             {
                 return TestResult::Fail("caps must carry the decoded sensor maxima");
             }
+            // Issue #2782: the probe-time F$30 key map (ctrl2
+            // all inputs, ctrl3 lines 0–1 buttons) maps two
+            // buttons, so the caps carry BTN_LEFT + BTN_RIGHT
+            // and — more than one button — no BUTTONPAD.
+            if probe.f30_button_count() != 2 {
+                return TestResult::Fail("probe must map two F$30 buttons");
+            }
+            if !caps.has(
+                narf_input::evdev::EventType::Key,
+                narf_input::evdev::key::BTN_RIGHT,
+            ) {
+                return TestResult::Fail("caps must carry mapped BTN_RIGHT");
+            }
+            if caps.has_prop(narf_input::evdev::prop::BUTTONPAD) {
+                return TestResult::Fail("two-button pad must not claim BUTTONPAD");
+            }
             let (evdev_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+            let reader = narf_input::evdev::ROUTER
+                .open_reader(evdev_id)
+                .expect("reader");
+            let drain = || {
+                let mut events = alloc::vec::Vec::new();
+                while let Some(ev) = reader.poll_event() {
+                    events.push(ev);
+                }
+                events
+            };
+            let has_key =
+                |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>, code: u16, value: i32| {
+                    events.iter().any(|e| {
+                        e.type_ == narf_input::evdev::EventType::Key
+                            && e.code == code
+                            && e.value == value
+                    })
+                };
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
             // Phase 1: single-source ATTN (F$12 only) — fast path.
             let mut attn1 = [0u8; 10];
@@ -4761,6 +4811,41 @@ mod i2c_hid_touch_smokes {
             // reaches the evdev node via `dispatch_frame`.
             if pop_pointer().is_some() {
                 return TestResult::Fail("phase 2: no PointerEvent for an absolute sensor (#2771)");
+            }
+            // The mapped left button reaches the evdev node
+            // (issue #2782): F$30 data 0xFE has GPIO 0 low.
+            let events = drain();
+            if !has_key(&events, narf_input::evdev::key::BTN_LEFT, 1) {
+                return TestResult::Fail("phase 2: expected BTN_LEFT=1 on the evdev node");
+            }
+            // Phase 2b: multi-source ATTN (F$12 + F$30) with the
+            // right button pressed and the left released (issue
+            // #2782) — the key map turns GPIO 1 into BTN_RIGHT,
+            // so the evdev node sees BTN_RIGHT=1 and BTN_LEFT=0
+            // in the same frame.
+            let mut attn2b = [0u8; 10];
+            attn2b[0] = 0x0C;
+            attn2b[1] = 0x05; // F$12 bit 0 + F$30 bit 2
+            attn2b[2] = 0x01;
+            attn2b[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
+            attn2b[5..7].copy_from_slice(&0x2000u16.to_le_bytes());
+            attn2b[7] = 0x80;
+            let attn2b = match AttnReport::decode(&attn2b) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 2b)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2b, &mut state, &node)
+                .await;
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Move => {}
+                Some(_) => return TestResult::Fail("phase 2b: expected Move on held contact"),
+                None => return TestResult::Fail("phase 2b: no TouchEvent in ring"),
+            }
+            let events = drain();
+            if !has_key(&events, narf_input::evdev::key::BTN_RIGHT, 1)
+                || !has_key(&events, narf_input::evdev::key::BTN_LEFT, 0)
+            {
+                return TestResult::Fail("phase 2b: expected BTN_RIGHT=1 and BTN_LEFT=0");
             }
             // Phase 3: F$01-source ATTN with a reset status
             // (issue #2774) — the device reset itself; the pump
@@ -5017,6 +5102,13 @@ mod i2c_hid_touch_smokes {
             0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
+        // F$30 control reads, in the probe's order (issue
+        // #2782): ctrl2 (direction) at control_base + 1, ctrl3
+        // (data) at control_base + 2. ctrl2 = 0x00 (all lines
+        // inputs), ctrl3 = 0x01 (only line 0 is a button) → a
+        // single-button clickpad.
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x01]));
         // (7)-(8) F$11 sensor-maximum decode: Query 1
         // (nr_fingers = 4 → 5 fingers, has_abs), then Control
         // 6/8 (maxima 0x1000 x 0x2000).
@@ -5373,27 +5465,100 @@ fn smoke_rmi4_f12_packed_object_count() -> TestResult {
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_packed_object_count);
 
-fn smoke_rmi4_f30_button_bitmap_to_btn_codes() -> TestResult {
-    use crate::rmi4_core::{classic_clickpad_buttons, decode_f30_buttons};
-    // 3 GPIOs, lines 0 and 2 low (left + middle pressed). Active-low
-    // polarity → bitmap = 0b101.
-    let data = [0b1111_1010];
-    let bm = match decode_f30_buttons(&data, 3) {
+/// Issue #2782: the F$30 validity filter + per-GPIO key map
+/// (Linux `rmi_f30_is_valid_button` / `rmi_f30_map_gpios`,
+/// `rmi_f30.c:210`,`:223`). A line is a button only when its
+/// ctrl2 direction bit is 0 (input) AND its ctrl3 data bit is 1
+/// (actual button); valid lines map in order to BTN_LEFT /
+/// BTN_RIGHT / BTN_MIDDLE; a 4th+ valid line stays reserved
+/// (Linux maps it to BTN_SIDE+ / F$03 — no NARF emission path
+/// yet). The control layout is the one `rmi_f30_initialize`
+/// walks: ctrl0 only with GPIO+LED, then ctrl1, ctrl2, ctrl3.
+fn smoke_rmi4_f30_keymap_validity_and_mapping() -> TestResult {
+    use crate::rmi4_core::{
+        decode_f30_buttons, f30_build_key_map, f30_control_offsets, F30Query, F30_KEY_RESERVED,
+    };
+    use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+    // Query: HAS_GPIO only (0x08), 8 lines. Layout: no ctrl0,
+    // ctrl1 @ +0, ctrl2 @ +1, ctrl3 @ +2.
+    let q = F30Query {
+        query_byte_0: 0x08,
+        gpio_led_count: 8,
+    };
+    if f30_control_offsets(&q) != (1, 2) {
+        return TestResult::Fail("F$30 ctrl2/ctrl3 offsets wrong without LED");
+    }
+    // Same query with LED: ctrl0 (1 byte) shifts ctrl2/ctrl3.
+    let q_led = F30Query {
+        query_byte_0: 0x08 | 0x04,
+        gpio_led_count: 8,
+    };
+    if f30_control_offsets(&q_led) != (2, 3) {
+        return TestResult::Fail("F$30 ctrl2/ctrl3 offsets wrong with LED");
+    }
+    // ctrl2 = 0b0000_0100 (line 2 is an output → not a button),
+    // ctrl3 = 0b0001_0111 (lines 0, 1, 2, 4 are buttons).
+    // Valid: 0, 1, 4 → BTN_LEFT, BTN_RIGHT, BTN_MIDDLE.
+    // Line 2 fails the direction test; lines 3, 5–7 fail data.
+    let map = f30_build_key_map(&q, &[0b0000_0100], &[0b0001_0111]);
+    if map.button_count() != 3 {
+        return TestResult::Fail("key map must hold three valid buttons");
+    }
+    if map.key_for(0) != BTN_LEFT || map.key_for(1) != BTN_RIGHT || map.key_for(4) != BTN_MIDDLE {
+        return TestResult::Fail("valid lines must map in order to L/R/M");
+    }
+    if map.key_for(2) != F30_KEY_RESERVED || map.key_for(3) != F30_KEY_RESERVED {
+        return TestResult::Fail("invalid lines must stay reserved");
+    }
+    // 3 GPIOs, lines 0 and 2 low (pressed). Active-low polarity
+    // → bitmap = 0b101. Line 2 is reserved above, so only
+    // BTN_LEFT fires — the old bit-0-only collapse got the
+    // left half right by accident, and the key map corrects
+    // the rest: line 2 must NOT become a button.
+    let bm = match decode_f30_buttons(&[0b1111_1010], 3) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("decode_f30_buttons"),
     };
     if bm != 0b101 {
         return TestResult::Fail("bitmap polarity inversion wrong");
     }
-    let (l, r, m) = classic_clickpad_buttons(bm);
-    if !l || r || !m {
-        return TestResult::Fail("classic mapping wrong");
+    if map.buttons(bm) != (true, false, false) {
+        return TestResult::Fail("reserved line must not emit a button");
+    }
+    // All three mapped lines pressed at once (lines 0, 1, 4 low).
+    let bm = match decode_f30_buttons(&[0b1110_1100], 8) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("decode_f30_buttons"),
+    };
+    if map.buttons(bm) != (true, true, true) {
+        return TestResult::Fail("all mapped buttons must fire together");
+    }
+    // A 4th valid line stays reserved (no BTN_SIDE aliasing):
+    // ctrl3 marks lines 0, 1, 4, 5 as buttons.
+    let map = f30_build_key_map(&q, &[0b0000_0000], &[0b0011_0011]);
+    if map.button_count() != 3 || map.key_for(5) != F30_KEY_RESERVED {
+        return TestResult::Fail("4th valid line must stay reserved");
+    }
+    // No GPIO → empty map even with all data bits set.
+    let q_no_gpio = F30Query {
+        query_byte_0: 0x00,
+        gpio_led_count: 8,
+    };
+    if f30_build_key_map(&q_no_gpio, &[0x00], &[0xFF]).button_count() != 0 {
+        return TestResult::Fail("no-GPIO device must map no buttons");
+    }
+    // Short ctrl slices fail closed: a line whose direction or
+    // data byte is missing is not a button.
+    if f30_build_key_map(&q, &[], &[0xFF]).button_count() != 0
+        || f30_build_key_map(&q, &[0x00], &[]).button_count() != 0
+    {
+        return TestResult::Fail("short ctrl slices must fail closed");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/rmi4",
-    smoke_rmi4_f30_button_bitmap_to_btn_codes
+    smoke_rmi4_f30_keymap_validity_and_mapping
 );
 
 fn smoke_rmi4_f11_finger_count_from_query1() -> TestResult {
@@ -5598,6 +5763,13 @@ fn mem_transport_with_sensor_maxima() -> MemTransport {
         0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
     ]);
     mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+    // F$30 control block (query 0x48 = HAS_GPIO +
+    // HAS_MECH_MOUSE_BTNS, 8 lines, no LED): ctrl1 at
+    // control_base + 0 (0x22), ctrl2 (direction) at +1
+    // (0x23), ctrl3 (data) at +2 (0x24). All lines inputs,
+    // lines 0–2 actual buttons → BTN_LEFT/RIGHT/MIDDLE.
+    mem[0x23] = 0x00;
+    mem[0x24] = 0x07;
     // F$11: Query 1 at 0x51 (nr_fingers = 4 → 5 fingers),
     // maxima at control_base + 6 (0x58) / + 8 (0x5A).
     mem[0x51] = 0x04;
@@ -5671,6 +5843,28 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
     }
     if slot.map(|a| a.max) != Some(9) {
         return TestResult::Fail("caps must offer one slot per decoded object");
+    }
+    // Issue #2782: the probe-time F$30 key map — ctrl2 says all
+    // lines are inputs, ctrl3 says lines 0–2 are buttons — maps
+    // three buttons, so the caps carry BTN_LEFT/RIGHT/MIDDLE
+    // and (more than one button) no BUTTONPAD.
+    if probe.f30_button_count() != 3 {
+        return TestResult::Fail("probe must map three F$30 buttons");
+    }
+    if !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_LEFT,
+    ) || !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_RIGHT,
+    ) || !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_MIDDLE,
+    ) {
+        return TestResult::Fail("caps must carry the mapped L/R/M buttons");
+    }
+    if caps.has_prop(narf_input::evdev::prop::BUTTONPAD) {
+        return TestResult::Fail("three-button pad must not claim BUTTONPAD");
     }
     // F$12 without descriptors is dropped and the F$11 sensor
     // carries the probe (issue #2778): same image with Query 0
@@ -5890,6 +6084,48 @@ kernel_test_in!(
     smoke_rmi4_probe_drops_f11_on_query_read_failure
 );
 
+/// Issue #2782: exactly one mapped F$30 button is a clickpad —
+/// Linux `rmi_f30_map_gpios` (`rmi_f30.c:266-267`) sets
+/// `INPUT_PROP_BUTTONPAD` when exactly one button was mapped.
+/// Same image as the probe test above, but ctrl3 marks only
+/// line 0 as a button.
+fn smoke_rmi4_f30_single_button_is_buttonpad() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_sensor_maxima();
+    t.mem[0x24] = 0x01; // ctrl3: only line 0 is a button
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the clickpad image"),
+    };
+    if probe.f30_button_count() != 1 {
+        return TestResult::Fail("clickpad image must map exactly one button");
+    }
+    let caps = crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+    if !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_LEFT,
+    ) {
+        return TestResult::Fail("clickpad caps must carry BTN_LEFT");
+    }
+    if caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_RIGHT,
+    ) || caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_MIDDLE,
+    ) {
+        return TestResult::Fail("clickpad caps must not carry BTN_RIGHT/MIDDLE");
+    }
+    if !caps.has_prop(narf_input::evdev::prop::BUTTONPAD) {
+        return TestResult::Fail("single-button pad must claim BUTTONPAD");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_f30_single_button_is_buttonpad
+);
+
 /// Issue #2771: the shared RMI4 pump must emit no synthetic
 /// relative-pointer feed for absolute sensors. Linux reports
 /// relative motion only for rel-only F11 sensors (from the
@@ -5937,7 +6173,13 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
     };
 
     // Frame 1: finger down — primes the pump, no motion yet.
-    if pump.pump_contacts(None, &[contact(100, 200)], Some(false), bounds) != 1 {
+    if pump.pump_contacts(
+        None,
+        &[contact(100, 200)],
+        Some((false, false, false)),
+        bounds,
+    ) != 1
+    {
         return TestResult::Fail("down frame must push exactly one TouchEvent");
     }
     match pop_touch() {
@@ -5951,7 +6193,13 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
 
     // Frame 2: finger moves (dx=+50, dy=+60) — the old feed
     // emitted a PointerEvent with that delta here.
-    if pump.pump_contacts(None, &[contact(150, 260)], Some(false), bounds) != 1 {
+    if pump.pump_contacts(
+        None,
+        &[contact(150, 260)],
+        Some((false, false, false)),
+        bounds,
+    ) != 1
+    {
         return TestResult::Fail("move frame must push exactly one TouchEvent");
     }
     match pop_touch() {
@@ -5965,7 +6213,13 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
 
     // Frame 3: button press at rest — the old feed emitted a
     // PointerEvent on the button transition alone.
-    if pump.pump_contacts(None, &[contact(150, 260)], Some(true), bounds) != 1 {
+    if pump.pump_contacts(
+        None,
+        &[contact(150, 260)],
+        Some((true, false, false)),
+        bounds,
+    ) != 1
+    {
         return TestResult::Fail("button frame must push exactly one TouchEvent");
     }
     match pop_touch() {
@@ -5978,7 +6232,7 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
     }
 
     // Frame 4: lift — the Up event, still with no pointer feed.
-    if pump.pump_contacts(None, &[absent], Some(true), bounds) != 1 {
+    if pump.pump_contacts(None, &[absent], Some((true, false, false)), bounds) != 1 {
         return TestResult::Fail("lift frame must push exactly one TouchEvent");
     }
     match pop_touch() {
@@ -5995,6 +6249,109 @@ kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_pump_emits_no_relative_pointer_feed
 );
+
+/// Issue #2782: the shared RMI4 pump emits the mapped F$30
+/// buttons as BTN_LEFT / BTN_RIGHT / BTN_MIDDLE edge transitions
+/// on the evdev node, in the same SYN frame as the contact
+/// updates — not just the old bit-0 BTN_LEFT. `None` holds the
+/// previous button state; `release_all` releases all three.
+/// The node is registered from the probe-test image's caps
+/// (three mapped buttons), so the caps and the pump agree.
+fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
+    use crate::rmi4_core::{probe_device, Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let probe = match probe_device(&mut mem_transport_with_sensor_maxima()) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the maxima image"),
+    };
+    if probe.f30_button_count() != 3 {
+        return TestResult::Fail("probe image must map three buttons");
+    }
+    let caps = crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut pump = Rmi4PumpState::new();
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 0x1234,
+        y_min: 0,
+        y_max: 0x2345,
+    };
+    let contact = Rmi4Contact {
+        present: true,
+        x: 100,
+        y: 200,
+        pressure: 10,
+    };
+    let drain = || {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    };
+    let has = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == code && e.value == value)
+    };
+    // Frame 1: contact down, left pressed.
+    pump.pump_contacts(Some(&node), &[contact], Some((true, false, false)), bounds);
+    let events = drain();
+    if !has(&events, key::BTN_LEFT, 1) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("left press must emit BTN_LEFT=1");
+    }
+    // Frame 2: same contact, right pressed, left released —
+    // both edges in one frame, one SYN.
+    pump.pump_contacts(Some(&node), &[contact], Some((false, true, false)), bounds);
+    let events = drain();
+    if !has(&events, key::BTN_LEFT, 0) || !has(&events, key::BTN_RIGHT, 1) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("left release + right press must both emit");
+    }
+    if events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("button frame must carry exactly one SYN_REPORT");
+    }
+    // Frame 3: `None` holds the previous state — no button
+    // edges at all.
+    pump.pump_contacts(Some(&node), &[contact], None, bounds);
+    let events = drain();
+    if has(&events, key::BTN_LEFT, 0)
+        || has(&events, key::BTN_LEFT, 1)
+        || has(&events, key::BTN_RIGHT, 0)
+        || has(&events, key::BTN_RIGHT, 1)
+        || has(&events, key::BTN_MIDDLE, 0)
+        || has(&events, key::BTN_MIDDLE, 1)
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("held button state must emit no button edges");
+    }
+    // Frame 4: middle pressed, right released.
+    pump.pump_contacts(Some(&node), &[contact], Some((false, false, true)), bounds);
+    let events = drain();
+    if !has(&events, key::BTN_RIGHT, 0) || !has(&events, key::BTN_MIDDLE, 1) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("right release + middle press must both emit");
+    }
+    // Release-all: contact lifts and every button releases.
+    pump.release_all(Some(&node), bounds);
+    let events = drain();
+    if !has(&events, key::BTN_MIDDLE, 0) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("release_all must release BTN_MIDDLE");
+    }
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_emits_mapped_buttons);
 
 // ── HID multi-touch class driver smokes ──────────────────────────
 //
@@ -11272,6 +11629,76 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_attn_f30_button_only
+    );
+
+    /// Issue #2782: the SMBus pump maps the F$30 data byte
+    /// through the probe-time per-GPIO key map — ctrl3 marks
+    /// line 0 as a button (ctrl2 all inputs) — so a buttons-only
+    /// ATTN with GPIO 0 low emits BTN_LEFT=1 on the evdev node,
+    /// and the release ATTN emits BTN_LEFT=0.
+    fn smoke_smbus_rmi_attn_f30_button_maps_to_evdev() -> TestResult {
+        // F$30 source set (bit 2), GPIO 0 low = clickpad pressed.
+        let mut img = attn_page0(0x04, 0xFE);
+        img[0x23] = 0x00; // ctrl2: all lines inputs
+        img[0x24] = 0x01; // ctrl3: line 0 is a button
+        let fake = FakeSmbus::new(img, 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+        };
+        if probe.f30_button_count() != 1 {
+            return TestResult::Fail("probe must map one F$30 button");
+        }
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let caps =
+            crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+        let (id, node) = narf_input::evdev::ROUTER.register_device(caps);
+        let reader = narf_input::evdev::ROUTER.open_reader(id).expect("reader");
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, Some(node.as_ref())).is_err() {
+            narf_input::evdev::ROUTER.unregister_device(id);
+            return TestResult::Fail("button ATTN service failed");
+        }
+        let drain = || {
+            let mut events = alloc::vec::Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                events.push(ev);
+            }
+            events
+        };
+        let has_key = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>,
+                       code: u16,
+                       value: i32| {
+            events.iter().any(|e| {
+                e.type_ == narf_input::evdev::EventType::Key && e.code == code && e.value == value
+            })
+        };
+        if !has_key(&drain(), narf_input::evdev::key::BTN_LEFT, 1) {
+            narf_input::evdev::ROUTER.unregister_device(id);
+            return TestResult::Fail("button press must emit BTN_LEFT=1");
+        }
+        // Release: all GPIO lines high, same F$30 source — the
+        // next ATTN must surface BTN_LEFT=0.
+        fake.mem.lock()[0x70] = 0xFF;
+        if service_attn(&mut t, &probe, &mut state, Some(node.as_ref())).is_err() {
+            narf_input::evdev::ROUTER.unregister_device(id);
+            return TestResult::Fail("release ATTN service failed");
+        }
+        if !has_key(&drain(), narf_input::evdev::key::BTN_LEFT, 0) {
+            narf_input::evdev::ROUTER.unregister_device(id);
+            return TestResult::Fail("button release must emit BTN_LEFT=0");
+        }
+        narf_input::evdev::ROUTER.unregister_device(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f30_button_maps_to_evdev
     );
 
     fn smoke_smbus_rmi_attn_no_sources_is_noop() -> TestResult {

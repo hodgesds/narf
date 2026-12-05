@@ -1585,8 +1585,8 @@ struct MtSlotState {
 /// * declared `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` reflect exactly
 ///   one through five live contacts, with edge-only updates; nodes without
 ///   these capabilities (touchscreens) do not receive these keys;
-/// * the device's integrated buttons ride as `BTN_LEFT`/`BTN_RIGHT`
-///   edge transitions (PTP clickpads);
+/// * the device's integrated buttons ride as `BTN_LEFT`/`BTN_RIGHT`/
+///   `BTN_MIDDLE` edge transitions (PTP clickpads, RMI4 F$30);
 /// * exactly one `SYN_REPORT` terminates a frame that emitted
 ///   anything; a no-change frame emits nothing.
 ///
@@ -1598,6 +1598,7 @@ pub struct MtEvdevState {
     finger_count: usize,
     btn_left: bool,
     btn_right: bool,
+    btn_middle: bool,
 }
 
 impl MtEvdevState {
@@ -1610,6 +1611,7 @@ impl MtEvdevState {
             finger_count: 0,
             btn_left: false,
             btn_right: false,
+            btn_middle: false,
         }
     }
 
@@ -1622,15 +1624,17 @@ impl MtEvdevState {
     }
 
     /// Dispatch one decoded frame. `button_primary` / `button_secondary`
-    /// are the device's integrated button states for this frame (PTP
-    /// clickpad buttons; `false` for pure touchscreens). Returns the
-    /// number of non-SYN events emitted.
+    /// / `button_middle` are the device's integrated button states for
+    /// this frame (PTP clickpad buttons, RMI4 F$30 mapped buttons;
+    /// `false` for pure touchscreens). Returns the number of non-SYN
+    /// events emitted.
     pub fn dispatch_frame(
         &mut self,
         node: &DeviceNode,
         updates: &[MtContactUpdate],
         button_primary: bool,
         button_secondary: bool,
+        button_middle: bool,
     ) -> usize {
         // Monotonic NANOSECONDS — see the note in
         // `dispatch_pointer_to_node`.
@@ -1746,6 +1750,14 @@ impl MtEvdevState {
                 EventType::Key,
                 key::BTN_RIGHT,
                 if button_secondary { 1 } else { 0 },
+            );
+        }
+        if button_middle != self.btn_middle {
+            self.btn_middle = button_middle;
+            push(
+                EventType::Key,
+                key::BTN_MIDDLE,
+                if button_middle { 1 } else { 0 },
             );
         }
 
