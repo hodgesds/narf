@@ -247,8 +247,9 @@ unload request.
 
 **Decision (was open):** **NARF does NOT defend against
 speculative side channels at the domain boundary**, only at
-address-space boundaries (kernel↔user) and at
-explicit-no-leak boundaries (`DomainId::KEYS`).
+address-space boundaries (kernel↔user) and — in the limited,
+scrub-only form described below — at explicit-no-leak
+boundaries (`DomainId::KEYS`).
 
 **Rationale:** the cost of full speculative-side-channel
 mitigation across every domain transition (PKS→PKS,
@@ -273,14 +274,43 @@ that motivates kernel-page-table-isolation.
 
 **Mitigations applied at narrower boundaries:**
 
-- Kernel↔user: full Spectre v2 / Meltdown / L1TF / MDS
-  mitigations per `arch/`'s vulnerability matrix; this is
-  the same posture mainstream kernels take.
-- `DomainId::KEYS` boundary: explicit serialisation
-  (`LFENCE` + scrub) at every entry/exit. Key material is
-  the only domain whose contents must not leak even
-  speculatively. The cost is concentrated on key ops, which
-  are not hot-path.
+- Kernel↔user: a per-CPU baseline, not full coverage. On
+  x86_64, Automatic IBRS (or legacy IBRS where Auto-IBRS is
+  unavailable) plus STIBP and SSBD, applied per CPU at boot
+  (`arch/src/speculation.rs`, `arch/src/x86_64/spec_ctrl.rs`);
+  on aarch64, PSTATE.SSBS. That is the whole of the enforced
+  kernel↔user posture. IBPB (`spec_ctrl::ibpb`) and the L1D
+  flush (`spec_ctrl::l1d_flush`) exist as unwired primitives
+  with no production callers; KPTI is detection-only
+  (`arch/src/x86_64/kpti.rs::detect`) — a `Posture::Isolate`
+  verdict is recorded in `security/src/posture.rs` and logged
+  at boot, but no dual-page-table enforcement consumes it;
+  there is no MDS/TAA buffer clearing, no retpoline build,
+  and no entry-stub IBRS rewrite. The per-vulnerability
+  account is `arch/specification/cpu-security.md`, which names
+  each of these gaps as separate work; there is no `arch/`
+  vulnerability matrix, so the citation this paragraph
+  previously carried is dropped. The runtime surface reports
+  the same story honestly:
+  `/sys/devices/system/cpu/vulnerabilities/` says
+  "IBPB: disabled" and "Unknown: CPU susceptibility or
+  mitigation unverified" wherever the baseline does not cover
+  a vulnerability. This is deliberately narrower than the
+  mainstream-kernel posture the previous wording claimed.
+- `DomainId::KEYS` boundary: no `LFENCE` serialisation at
+  entry/exit exists in code — the only `LFENCE` instructions
+  in the tree are timing fences around `RDTSC`
+  (`time/src/lib.rs`, `arch/src/x86_64/tsc.rs`). What does
+  exist is dead-stack scrubbing on module-domain exit
+  (`modules/src/domain.rs`), which erases a departed
+  domain's stack residue but is not a speculative-execution
+  serialisation and is not KEYS-specific. Key material is
+  still the only domain whose contents must not leak even
+  speculatively, and the cost of protecting it is still
+  concentrated on key ops, which are not hot-path — but the
+  `LFENCE` half of the previously claimed "explicit
+  serialisation (`LFENCE` + scrub)" is not implemented, so
+  this paragraph no longer claims it.
 
 **Future work**: when CPU vendors expose per-domain SBP
 controls (Sapphire Rapids+ may have something usable for PKS),
