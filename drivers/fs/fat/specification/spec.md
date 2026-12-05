@@ -72,6 +72,11 @@ flush (QEMU validation of the panic path only).
 ## 4. Invariants
 
 - **FAT Chain Integrity:** No cluster chain shall contain cycles. Any detected cycle results in an `EIO`.
+  A file may reuse its last logical-to-physical cluster position for forward
+  reads and writes while the chain head and volume mapping generation match.
+  Replacing a link in the primary FAT invalidates prior positions before the
+  write is submitted. Allocating a free cluster or extending a tail in one
+  sector preserves existing positions.
 - **Atomic Metadata Updates:** Directory entry updates and FAT chain allocations must be ordered to prevent data loss on crash (as much as the format allows).
 - **Concurrency:** Multiple readers allowed; single writer per file/directory (gated by VFS caps).
 

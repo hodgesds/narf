@@ -135,6 +135,9 @@ pub struct FatVolume<B: BlockDevice> {
     /// observes either the pre- or the post-write sector, both
     /// valid linearisable snapshots.
     pub(crate) rmw: Mutex<()>,
+    /// Invalidates file-position hints when an existing cluster mapping may
+    /// change. Writers advance this under the sector I/O lock before submit.
+    chain_generation: AtomicU64,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
     /// Seconds ADDED to the local time a FAT timestamp holds to get UTC:
@@ -389,6 +392,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             self_weak: self_weak.clone(),
             io: Mutex::new(io),
             rmw: Mutex::new(()),
+            chain_generation: AtomicU64::new(0),
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             tz_offset_secs: opts.tz_offset_secs,
             opts,
@@ -596,6 +600,19 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// a concurrent read's submit overwrites the staged bytes before
     /// this op's DMA runs (#1988).
     pub async fn write_sector(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
+        self.submit_sector_write(lba, src, None).await
+    }
+
+    pub(crate) fn chain_generation(&self) -> u64 {
+        self.chain_generation.load(Ordering::Acquire)
+    }
+
+    async fn submit_sector_write(
+        &self,
+        lba: u64,
+        src: &[u8],
+        preserves_generation: Option<u64>,
+    ) -> Result<(), FsError> {
         let io = self.io.lock().await;
         let lbs = io.lbs;
         if src.len() != lbs {
@@ -622,6 +639,13 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             qos: QosHint::Latency,
             user_tag: 0,
         };
+        // Raw FAT-sector writes always invalidate. A known append or allocation
+        // can keep the cursor only if the sector it read was still current.
+        let start = u64::from(self.bpb.rsvd_sec_cnt);
+        let end = start + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        if (start..end).contains(&lba) && preserves_generation != Some(self.chain_generation()) {
+            self.chain_generation.fetch_add(1, Ordering::Release);
+        }
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)
     }
@@ -704,11 +728,13 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         // releases `io` before the RMW lock is taken, preserving
         // the RMW-before-`io` order (see the field comment).
         let _rmw = self.rmw.lock().await;
+        let generation = self.chain_generation();
         let mut buf = vec![0u8; lbs];
         self.read_sector(sec_num as u64, &mut buf).await?;
         // A split FAT12 entry is read-modify-written across both sectors,
         // and both go to every FAT copy (`fat_mirror_bhs`).
         let mut next = None;
+        let mut preserves_generation = None;
         if self.fat_entry_straddles(ent_offset, lbs) {
             let mut second = vec![0u8; lbs];
             self.read_sector(sec_num as u64 + 1, &mut second).await?;
@@ -718,13 +744,26 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             second[0] = pair[1];
             next = Some(second);
         } else {
+            use super::fat::{parse_entry, FatEntry};
+            let old = parse_entry(self.version, cluster, ent_offset, &buf);
             super::fat::write_entry(self.version, cluster, ent_offset, &mut buf, value);
+            let new = parse_entry(self.version, cluster, ent_offset, &buf);
+            // Allocating a free cluster or appending to a tail preserves every
+            // existing logical position. A split FAT12 entry is conservative:
+            // its intermediate on-disk value can be observed between writes.
+            if matches!(
+                (old, new),
+                (FatEntry::Free, FatEntry::EndOfChain) | (FatEntry::EndOfChain, FatEntry::Next(_))
+            ) {
+                preserves_generation = Some(generation);
+            }
         }
         let fat_sz = self.bpb.fat_size(self.fat32_ext.as_ref());
         let written: Result<(), FsError> = async {
             for i in 0..self.bpb.num_fats {
                 let fat_sec = sec_num + (i as u32 * fat_sz);
-                self.write_sector(fat_sec as u64, &buf).await?;
+                self.submit_sector_write(fat_sec as u64, &buf, preserves_generation)
+                    .await?;
                 if let Some(second) = &next {
                     self.write_sector(fat_sec as u64 + 1, second).await?;
                 }
