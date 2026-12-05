@@ -365,6 +365,15 @@ pub struct UserTaskCtx {
     /// consumed on its re-execution, or cleared by the unlocker, or dies
     /// with the task ctx), so no other path needs to clear it.
     pub futex_pi_granted_uaddr: AtomicU64,
+    /// Whether this task's current futex park is a PI lock wait: set by
+    /// `futex_lock_pi` (via `handlers::futex_park_publish`), clear for a
+    /// plain `FUTEX_WAIT`. The park loop stamps the queued waiter from
+    /// this flag (`FutexWaiter::pi`), which is what tells the unlock
+    /// path a genuine PI locker apart from a plain waiter parked on the
+    /// same word — the two share the park loop's slot 0, so the slot
+    /// cannot tell them apart (Refs #2574). Cleared with the park state
+    /// wherever it is cleared.
+    pub futex_park_pi: AtomicBool,
     /// Set non-null by `sys_execve` to hand a freshly-built
     /// `ExecRequest` to the polling routine. The routine takes
     /// ownership via `Box::from_raw` after the EXECVE longjmp
@@ -1042,6 +1051,7 @@ impl UserTaskCtx {
             futex_key_addr: AtomicU64::new(0),
             futex_key_meta: AtomicU64::new(0),
             futex_pi_granted_uaddr: AtomicU64::new(0),
+            futex_park_pi: AtomicBool::new(false),
             pending_exec: AtomicPtr::new(core::ptr::null_mut()),
             pending_fs_base: AtomicU64::new(u64::MAX),
             wait_child_pending: AtomicBool::new(false),
@@ -1919,6 +1929,7 @@ fn park_should_block(
         }
         uc.futex_uaddr.store(0, Ordering::Release);
         uc.futex_namespace.store(0, Ordering::Release);
+        uc.futex_park_pi.store(false, Ordering::Release);
         // The waiter-queue entry (if any) is dropped by the re-executed
         // fcntl's exit paths, which know the key; just clear the routing.
         uc.flock_key.store(0, Ordering::Release);
@@ -3354,6 +3365,7 @@ impl core::future::Future for UserTaskFuture {
             }
             this.task.uctx.futex_uaddr.store(0, Ordering::Release);
             this.task.uctx.futex_namespace.store(0, Ordering::Release);
+            this.task.uctx.futex_park_pi.store(false, Ordering::Release);
             this.task.uctx.sigwait_set.store(0, Ordering::Release);
             if let Some(h) = this.sleep_handle.take() {
                 drop(h);
