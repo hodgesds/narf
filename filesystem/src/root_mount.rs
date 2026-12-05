@@ -241,17 +241,16 @@ pub fn fstype_name(fs_type: FsType) -> Option<&'static str> {
 /// they mean to `mount(2)`.
 fn build_named_root(
     detect: FsType,
-    device_name: &str,
+    source: &str,
     options: &RootMountOptions,
 ) -> Result<Arc<dyn FsInstance>, RootMountError> {
     let name = fstype_name(detect).ok_or(RootMountError::NoFactory(detect))?;
     let fs_type = crate::lookup_fstype(name).ok_or(RootMountError::NoFactory(detect))?;
-    let source = alloc::format!("/dev/{device_name}");
     let data = options.flags.as_deref().unwrap_or("");
     fs_type
         .init(&crate::MountRequest {
             fs_type: name,
-            source: &source,
+            source,
             options: data,
             uid: 0,
             gid: 0,
@@ -338,13 +337,54 @@ pub fn try_mount_root(
     result
 }
 
-struct PendingRootMapping(bool);
+/// The boot-root mapping published for this candidate, withdrawn unless the
+/// root mounted from it.
+struct PendingRootMapping(Option<&'static str>);
 
 impl Drop for PendingRootMapping {
     fn drop(&mut self) {
-        if self.0 {
-            narf_block::unregister_block_device("cryptroot");
+        if let Some(registry_name) = self.0.take() {
+            crate::device_mapper::release_boot_root(registry_name);
         }
+    }
+}
+
+/// The device-mapper name the initrd's `systemd-cryptsetup-generator` gives
+/// the LUKS container whose header UUID is `header_uuid`: the name of the
+/// last `rd.luks.name=<uuid>=<name>` / `luks.name=<uuid>=<name>` naming it
+/// (the initrd strips the `rd.` prefix, so both count, in command-line
+/// order), else `luks-<uuid>`, the UUID spelt as `rd.luks.uuid=` gave it
+/// (without a `luks-` prefix) or, without one, as the header records it.
+///
+/// This is the name the installed system's `/etc/crypttab` uses for the
+/// root (`luks-<uuid>` from the installer), so its `systemd-cryptsetup`
+/// finds the volume already active instead of opening it a second time.
+pub fn luks_mapping_name(args: &narf_boot::KernelCmdline<'_>, header_uuid: &str) -> String {
+    let named = args
+        .tokens()
+        .filter_map(|token| {
+            let (key, value) = token.split_once('=')?;
+            matches!(key, "rd.luks.name" | "luks.name").then_some(value)
+        })
+        .filter_map(|value| {
+            // `sscanf(value, "%m[0-9a-fA-F-]=%ms")`
+            let (uuid, name) = value.split_once('=')?;
+            let valid_uuid =
+                !uuid.is_empty() && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            (valid_uuid && !name.is_empty() && uuid.eq_ignore_ascii_case(header_uuid))
+                .then_some(name)
+        })
+        .last();
+    if let Some(name) = named {
+        return String::from(name);
+    }
+    let selected = args
+        .value("rd.luks.uuid")
+        .map(|uuid| uuid.strip_prefix("luks-").unwrap_or(uuid))
+        .filter(|uuid| uuid.eq_ignore_ascii_case(header_uuid));
+    match selected {
+        Some(uuid) => alloc::format!("luks-{uuid}"),
+        None => alloc::format!("luks-{}", header_uuid.to_ascii_lowercase()),
     }
 }
 
@@ -483,24 +523,36 @@ pub fn try_mount_root_with_options(
                 return Err(RootMountError::Designate(error));
             }
         }
-        let mut mapping = PendingRootMapping(false);
-        let device_name = if let Some(unlocked) = unlocked_luks {
-            narf_block::registry::register_encrypted_root("cryptroot", entry.name, unlocked)
-                .map_err(RootMountError::LuksMapping)?;
-            mapping.0 = true;
-            dev = narf_block::find_block_device("cryptroot").ok_or(RootMountError::LuksMapping(
-                narf_block::BlockIoError::DeviceRemoved,
-            ))?;
-            "cryptroot"
+        // An unlocked root becomes the device-mapper mapping the initrd's
+        // cryptsetup would have made (`dm-<minor>`, `/dev/mapper/<name>`),
+        // keeping exactly the container's write authority.
+        let mut mapping = PendingRootMapping(None);
+        let (device_name, source) = if let Some(unlocked) = unlocked_luks {
+            let volume = narf_block::encrypted::probe_luks_volume(dev.as_ref())
+                .ok()
+                .flatten()
+                .ok_or(RootMountError::LuksMapping(
+                    narf_block::BlockIoError::DeviceRemoved,
+                ))?;
+            let name = luks_mapping_name(&narf_boot::args(), &volume.uuid);
+            let uuid = crate::device_mapper::luks_dm_uuid(volume.version, &volume.uuid, &name);
+            let registry_name =
+                crate::device_mapper::activate_boot_root(&name, &uuid, entry.name, unlocked)
+                    .map_err(RootMountError::LuksMapping)?;
+            mapping.0 = Some(registry_name);
+            dev = narf_block::find_block_device(registry_name).ok_or(
+                RootMountError::LuksMapping(narf_block::BlockIoError::DeviceRemoved),
+            )?;
+            (registry_name, alloc::format!("/dev/mapper/{name}"))
         } else {
-            entry.name
+            (entry.name, alloc::format!("/dev/{}", entry.name))
         };
         let fs = if options.flags.is_some()
             || options.read_only
             || options.designate
             || (selector.is_some() && matches!(detect, FsType::Btrfs | FsType::Ext))
         {
-            match build_named_root(detect, device_name, &options) {
+            match build_named_root(detect, &source, &options) {
                 Ok(fs) => fs,
                 Err(error) => {
                     last_error = Some(error);
@@ -540,11 +592,11 @@ pub fn try_mount_root_with_options(
         // The kernel mounts the root from its device, as `mount_root_generic`
         // does from `/dev/root`; the device node is what `/proc/mounts`
         // names (`mnt_devname`, for a filesystem without `show_devname`).
-        let devname = alloc::format!("/dev/{device_name}");
+        // An unlocked root is named as the initrd mounted it: its mapper link.
         let _handle = crate::registry()
-            .mount_arc_with_source(authority, "/", fs.clone(), 0, Some(&devname))
+            .mount_arc_with_source(authority, "/", fs.clone(), 0, Some(&source))
             .map_err(|e| RootMountError::FactoryFailed(detect, e))?;
-        mapping.0 = false;
+        mapping.0 = None;
         if !options.read_only
             && !options.tmpfs_overlay
             && !fs.always_read_only()

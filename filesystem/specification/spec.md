@@ -132,7 +132,9 @@ active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
 resume publishes that target. Active table replacement, live suspension,
 key messages, event waits, and unsupported targets/options return errors.
 These are not simulated successes. Removal returns EBUSY while any open,
-mounted filesystem or stacked mapping retains the mapped block device.
+mounted filesystem or stacked mapping retains the mapped block device, and so
+does suspension of such an active mapping (an unheld one reports the
+unimplemented live suspension as unsupported).
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
 userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
@@ -156,8 +158,11 @@ Each mapping owns a stable registered `/dev/dm-N` block node (major 253),
 published at create, plus `/dev/mapper/<name>` as a devfs alias. The mapping
 UUID/name, size, device number and backing dependency are projected into
 sysfs; procfs reports the same major/minor. Node discovery is synchronous and
-does not require udev. Udev-cookie events are not claimed: the
-UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+does not require udev. `/dev/mapper` also accepts symlinks, renames and
+unlinks as devtmpfs does, so udev's own `mapper/<name>` link (a temporary
+name renamed into place) replaces the synthesized one; such links are dropped
+with their mapping. Udev-cookie events are not claimed for control-device
+activations: the UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
 aliases for named filesystem constructors, including Btrfs and ext4 mounts.
 Linux's historical libdevmapper existence bit is preserved in successful
 responses. With the advertised ABI version, libdevmapper completes its own
@@ -175,6 +180,60 @@ with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
 Identity-bound `slaves`/`holders` links describe the backing dependency.
 `/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
 `/proc/partitions` and `/proc/diskstats` use the same block device numbers.
+
+A mapping's `dm-N` uevent carries Linux's generic block variables only
+(`MAJOR`, `MINOR`, `DEVNAME`, `DEVTYPE=disk`); its name and UUID are the
+`dm/` attributes `10-dm.rules` reads.
+
+```rust
+pub mod device_mapper {
+    /// DM_COOKIE of the boot activation's resume CHANGE: (DM_UDEV_PRIMARY_SOURCE_FLAG
+    /// | DM_UDEV_DISABLE_LIBRARY_FALLBACK) << DM_UDEV_FLAGS_SHIFT, base 0.
+    pub const BOOT_ACTIVATION_COOKIE: u32; // 0x600000
+    pub fn activate_boot_root(name: &str, uuid: &str, backing_name: &str,
+                              crypt: EncryptedBlockDevice) -> Result<&'static str, BlockIoError>;
+    pub fn release_boot_root(registry_name: &str);
+    pub fn boot_root() -> Option<(&'static str, Arc<dyn BlockDeviceSync>)>;
+    pub fn take_activation_cookie(registry_name: &str) -> Option<u32>;
+    pub fn luks_dm_uuid(version: LuksVersion, header_uuid: &str, name: &str) -> String;
+}
+pub mod sysfs {
+    pub fn dm_activated(registry_name: &str);
+}
+```
+
+`activate_boot_root` publishes a boot-unlocked root as an ordinary active
+mapping, as the initrd's `systemd-cryptsetup` would have: `dm-<lowest free
+minor>`, DM name `name`, DM UUID `uuid` (`luks_dm_uuid`: libcryptsetup's
+`CRYPT-<LUKS1|LUKS2>-<header UUID without dashes>-<name>`), one `crypt`
+target at sector 0 over the payload whose TABLE_STATUS is Linux's
+`crypt_status` line with the key redacted, and the LUKS partition as its one
+dependency. `crypt` must be an authenticated LUKS open of exactly the
+registered `backing_name`; the entry is registered through
+`narf_block::registry::register_encrypted_root`, so it keeps exactly that
+partition's write authority and `narf.disks` gates it as before. Its table is
+never replaced while registered (TABLE_LOAD and resume refuse an active
+mapping); DEV_REMOVE and DEV_SUSPEND return EBUSY while the root is mounted.
+No `allow_discards`, cryptsetup's default. DEV_STATUS reports it ACTIVE with
+a nonzero open count while mounted, which libcryptsetup's `crypt_status`
+reports as `CRYPT_BUSY`: the installed system's `systemd-cryptsetup attach`
+then logs "Volume <name> already active." and succeeds.
+`release_boot_root` withdraws it when the root then fails to mount;
+`boot_root` names it.
+
+The boot activation is announced as Linux announces a resume: the mapping's
+coldplug ADD, then a CHANGE carrying `DM_COOKIE=BOOT_ACTIVATION_COOKIE`, once
+(`take_activation_cookie`). `sysfs::emit_block_device_add_events` emits the
+CHANGE after the mapping's ADD; `sysfs::dm_activated` emits both at once when
+the boot block ADDs were already queued. On the CHANGE, `10-dm.rules` decodes
+the cookie with `dmsetup udevflags` (`DM_UDEV_PRIMARY_SOURCE_FLAG=1`), creates
+`/dev/mapper/<name>` and records the flag in the udev database;
+`13-dm-disk.rules` probes the filesystem; `99-systemd.rules` leaves the device
+ready; `95-dm-notify.rules`' `dmsetup udevcomplete` succeeds with no semaphore
+for a base-0 cookie. Every later coldplug ADD (`udevadm trigger`) imports the
+recorded flag and keeps the mapper link, as for a mapping activated in an
+initrd. A first ADD without it is treated as Linux treats `dm_create`'s ADD:
+`dm_disable`, `SYSTEMD_READY=0`.
 
 `device_mapper::device_number(registry_name)` and
 `device_mapper::mapping_info(registry_name)` supply non-secret discovery
@@ -298,11 +357,19 @@ to update seat0's active session and transfer device ACLs.
 `root=` selector strictly, including `UUID=` via immutable block-volume
 metadata. A selected LUKS1/LUKS2 container is opened through block's installed
 credential provider, its inner filesystem is detected and mounted, and the
-adapter is registered as `cryptroot`. Missing credentials and authenticated
+adapter is published as a device-mapper mapping (`device_mapper::
+activate_boot_root`, §3.0a.1): registry entry `dm-<minor>` (the first, `dm-0`,
+on a normal boot), DM name `root_mount::luks_mapping_name(args, header_uuid)`.
+That is `systemd-cryptsetup-generator`'s name: the last `rd.luks.name=` or
+`luks.name=` `<uuid>=<name>` naming the container (UUIDs compared
+case-insensitively), else `luks-<uuid>` spelt as `rd.luks.uuid=` gave it, else
+`luks-<lowercase header UUID>`. The root is mounted, and `/proc/self/mountinfo`
+names it, from `/dev/mapper/<name>`; `MountReport::device_name` is the
+registry name. Missing credentials and authenticated
 unlock failures surface as `RootMountError::LuksUnlock`; they never fall
 through to an unrelated disk.
 The decrypted view is registered before named filesystem construction so
-`ro` and `rootflags=` work. Failed construction or attachment unregisters the
+`ro` and `rootflags=` work. Failed construction or attachment withdraws the
 mapping. In root-ro/root-rw policy, selection uses the outer container UUID
 and block verifies the exact backing registration before designation.
 `RootMountError::LuksMapping(BlockIoError)` reports a name collision or a

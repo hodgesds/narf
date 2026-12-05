@@ -309,7 +309,7 @@ pub fn run(mode: &str) -> narf_init::InitResult {
         .value("root")
         .and_then(|root| root.strip_prefix("UUID="))
         .map(|uuid| uuid.to_ascii_lowercase());
-    let inner = narf_block::find_block_device("cryptroot").and_then(|dev| ext4_uuid(&*dev));
+    let inner = narf_filesystem::device_mapper::boot_root().and_then(|(_, dev)| ext4_uuid(&*dev));
     let harness = |uuid: &Option<String>| {
         uuid.as_deref()
             .is_some_and(|u| u.starts_with(HARNESS_UUID_PREFIX))

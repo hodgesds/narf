@@ -341,7 +341,8 @@ Every device entering the registry is wrapped in a
 `disk_policy::PolicyGuard`; `RegisteredBlockDevice::disk` is its physical-disk
 identity (`DiskId`, never reused), shared by a disk and the partitions the
 scanner registers through `register_partition_device(name, parent_name, dev,
-meta)` (and by `cryptroot`, registered against its container).
+meta)` (and by an unlocked root's device-mapper entry, registered against its
+container).
 
 ```rust
 pub mod disk_policy {
@@ -438,8 +439,12 @@ visible request to complete underlying LBAs so partial crypto data units cannot
 escape through the block trait.
 `install_luks_passphrase_provider` supplies the boot-policy seam;
 `open_luks_with_provider` probes version/UUID and dispatches to the appropriate
-reader. Root orchestration registers a successfully mounted mapping as
-`cryptroot`.
+reader. Root orchestration publishes a successfully unlocked root as a
+device-mapper mapping (`dm-<minor>`, `/dev/mapper/<name>`; filesystem spec
+§3.0a.1). `EncryptedBlockDevice::dm_crypt_params()` reports the adapter's
+public `crypt` geometry (`DmCryptParams`, 512-byte sectors) and `key_len()`
+its volume-key length, so that mapping's table status matches Linux's
+without exposing key bytes.
 
 `install_luks_passphrase_provider_with_attempts(provider, attempts)` bounds
 retries to 1–5. Only `WrongPassphrase` retries; cancellation, timeout, metadata,
@@ -453,8 +458,12 @@ It requires the concrete authenticated adapter to wrap the exact registered
 backing Arc; root-rw additionally requires btrfs or ext4 inside that adapter. In root
 policies, `root=UUID=` selects the **outer LUKS UUID**; an inner UUID alone does
 not authorize probing every encrypted disk.
-`registry::register_encrypted_root(name, parent, view)` registers that concrete
-adapter before named filesystem construction. It refuses name collisions and
+`registry::register_encrypted_root(name, parent, &crypt, view)` registers
+`view` before named filesystem construction: the concrete adapter `crypt`
+itself, or a projection that routes every request through `crypt` for as
+long as it is registered (the device-mapper mapping, whose table cannot be
+replaced while registered). `crypt` must wrap the exact registered backing
+Arc. It refuses name collisions and
 parent replacement, keeps a fresh view registration ID, and delegates writes
 only to the original backing registration's live designation. Whole-disk and
 unrelated partition guards remain read-only. Removing/replacing the designated

@@ -1076,6 +1076,20 @@ fn base64_value(byte: u8) -> Result<u8, Luks2Error> {
     }
 }
 
+/// Kernel-test fixture for other crates: an authenticated LUKS2 container
+/// (header UUID [`__FIXTURE_UUID`], keyslot 0 opened by
+/// [`__FIXTURE_PASSPHRASE`]) whose single AES-128-XTS segment of
+/// `payload_size` bytes, in 4096-byte encryption sectors with
+/// `iv_large_sectors`, starts at byte 163840 under the 0x00..0x1f volume key.
+#[doc(hidden)]
+pub fn __fixture_for_test(payload_size: usize) -> Arc<dyn BlockDeviceSync> {
+    tests::luks2_fixture_with_size(payload_size).0
+}
+#[doc(hidden)]
+pub const __FIXTURE_UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+#[doc(hidden)]
+pub const __FIXTURE_PASSPHRASE: &[u8] = b"correct horse battery staple";
+
 pub(crate) mod tests {
     use super::*;
     use alloc::format;
@@ -1180,7 +1194,9 @@ pub(crate) mod tests {
         luks2_fixture_with_size(4096)
     }
 
-    fn luks2_fixture_with_size(payload_size: usize) -> (Arc<dyn BlockDeviceSync>, [u8; 4096]) {
+    pub(crate) fn luks2_fixture_with_size(
+        payload_size: usize,
+    ) -> (Arc<dyn BlockDeviceSync>, [u8; 4096]) {
         let passphrase = b"correct horse battery staple";
         let slot_salt = [0x22u8; 32];
         let digest_salt = [0x33u8; 32];
@@ -1316,15 +1332,50 @@ pub(crate) mod tests {
             }
             policy::designate_encrypted_root("luks-test-diskp1", uuid, &view)
                 .map_err(|_| "encrypted designation")?;
-            if registry::register_encrypted_root("wrong", "luks-test-disk", view).is_ok() {
+            let view = Arc::new(view);
+            if registry::register_encrypted_root("wrong", "luks-test-disk", &view, view.clone())
+                .is_ok()
+            {
                 return Err("mapping accepted an unrelated backing registration");
             }
             let backing =
                 registry::find_block_device("luks-test-diskp1").ok_or("missing backing")?;
-            let view = EncryptedBlockDevice::open_luks2(backing, b"correct horse battery staple")
-                .map_err(|_| "reopen")?;
-            registry::register_encrypted_root("luks-test-crypt", "luks-test-diskp1", view)
-                .map_err(|_| "register mapping")?;
+            // A raw device-mapper key over the exact backing handle is not an
+            // authenticated LUKS open: it can never be delegated authority.
+            let raw = EncryptedBlockDevice::from_dm_crypt(
+                backing.clone(),
+                &[0x35; 64],
+                crate::encrypted::DmCryptParams {
+                    data_offset_sectors: 0,
+                    length_sectors: 64,
+                    iv_offset_sectors: 0,
+                    sector_size: 512,
+                    iv_large_sectors: false,
+                },
+            )
+            .map_err(|_| "raw dm-crypt fixture")?;
+            let raw = Arc::new(raw);
+            if registry::register_encrypted_root(
+                "luks-test-raw",
+                "luks-test-diskp1",
+                &raw,
+                raw.clone(),
+            )
+            .is_ok()
+            {
+                return Err("an unauthenticated crypt table acquired encrypted-root authority");
+            }
+            let view = Arc::new(
+                EncryptedBlockDevice::open_luks2(backing, b"correct horse battery staple")
+                    .map_err(|_| "reopen")?,
+            );
+            registry::register_encrypted_root(
+                "luks-test-crypt",
+                "luks-test-diskp1",
+                &view,
+                view.clone(),
+            )
+            .map_err(|_| "register mapping")?;
             let mapped = registry::find_block_device("luks-test-crypt").ok_or("mapping absent")?;
             if !policy::write_allowed("luks-test-crypt")
                 || policy::write_allowed("luks-test-disk")

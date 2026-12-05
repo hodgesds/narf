@@ -1354,18 +1354,13 @@ pub fn refresh_block_devices() {
             )
         });
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
-        let dm_identity = if let Some(info) = crate::device_mapper::mapping_info(name) {
+        // A mapping's identity is its `dm/` directory, which `10-dm.rules`
+        // reads (`TEST=="dm"`, `$attr{dm/name}`). Linux `dm-<minor>` uevents
+        // carry only the generic block variables: `/dev/mapper/<name>` is
+        // udev's to create, on the resume CHANGE (see `dm_activated`).
+        if crate::device_mapper::mapping_info(name).is_some() {
             add_dm_attrs(&kobj, name, dev.dev_id);
-            format!(
-                "DM_NAME={}\nDM_UUID={}\nDM_SUSPENDED={}\nDEVLINKS=/dev/mapper/{}\n",
-                info.name,
-                info.uuid,
-                u8::from(info.suspended),
-                info.name
-            )
-        } else {
-            String::new()
-        };
+        }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
         // an ADD carrying the block dev_t; without them udev can't create
@@ -1375,7 +1370,7 @@ pub fn refresh_block_devices() {
         add_writable_uevent(
             &kobj,
             format!(
-                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}{dm_identity}",
+                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}",
             ),
         );
         kobj.add_symlink(
@@ -2094,29 +2089,67 @@ pub fn populate_pci_devices() {
 /// `/sys/devices/...` event even if the early userspace trigger helper cannot
 /// run. Re-emitting ADD is safe because udev's device-database update is
 /// idempotent.
+///
+/// A device-mapper mapping the kernel activated at boot
+/// ([`crate::device_mapper::activate_boot_root`]) is followed by its resume
+/// CHANGE, as `dm_create` (ADD) and `do_resume` (CHANGE + `DM_COOKIE`) order
+/// them on Linux.
 pub fn emit_block_device_add_events() -> usize {
-    let root = get_root();
-    let Some(devices) = root.get_child("devices") else {
-        return 0;
-    };
-    let Some(virtual_devices) = devices.get_child("virtual") else {
-        return 0;
-    };
-    let Some(virtual_block) = virtual_devices.get_child("block") else {
-        return 0;
-    };
+    BLOCK_ADDS_EMITTED.store(true, core::sync::atomic::Ordering::Release);
     let mut count = 0;
     for entry in narf_block::block_devices() {
-        let parent = match partition_parent(&entry) {
-            Some(disk) => virtual_block.get_child(disk),
-            None => Some(virtual_block.clone()),
-        };
-        if let Some(kobj) = parent.and_then(|p| p.get_child(entry.name)) {
+        if let Some(kobj) = block_kobject(&entry) {
             kobject_emit_uevent(&kobj, UeventAction::Add);
             count += 1;
+            emit_dm_activation(&kobj, entry.name);
         }
     }
     count
+}
+
+/// Set once boot has queued the block ADD events (the coldplug window).
+static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// The canonical `/sys/devices/virtual/block/...` kobject of `entry`.
+fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
+    let virtual_block = get_root()
+        .get_child("devices")?
+        .get_child("virtual")?
+        .get_child("block")?;
+    let parent = match partition_parent(entry) {
+        Some(disk) => virtual_block.get_child(disk)?,
+        None => virtual_block,
+    };
+    parent.get_child(entry.name)
+}
+
+/// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the
+/// CHANGE carrying `DM_COOKIE` that `10-dm.rules` acts on, emitted once.
+fn emit_dm_activation(kobj: &Kobject, registry_name: &str) {
+    if let Some(cookie) = crate::device_mapper::take_activation_cookie(registry_name) {
+        let cookie = format!("{cookie}");
+        kobject_emit_uevent_env(kobj, UeventAction::Change, &[("DM_COOKIE", &cookie)]);
+    }
+}
+
+/// A boot-activated mapping `registry_name` was published. Before boot
+/// queues the block ADD events, its ADD and resume CHANGE go out with them,
+/// in order; afterwards (a root mounted later) they go out now.
+pub fn dm_activated(registry_name: &str) {
+    if !BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let Some(entry) = narf_block::block_devices()
+        .into_iter()
+        .find(|e| e.name == registry_name)
+    else {
+        return;
+    };
+    if let Some(kobj) = block_kobject(&entry) {
+        kobject_emit_uevent(&kobj, UeventAction::Add);
+        emit_dm_activation(&kobj, registry_name);
+    }
 }
 
 // Lock order: NET_PUBLICATION -> IFACES (via `net_snapshots` / `net_snapshot`).
@@ -6258,6 +6291,7 @@ kernel_test_in!(
 /// after one of these resets.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    BLOCK_ADDS_EMITTED.store(false, core::sync::atomic::Ordering::Release);
     BLOCK_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
