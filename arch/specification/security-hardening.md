@@ -18,6 +18,11 @@ This spec covers:
 It locks the MSR / CR / CPUID surface so that `frame/`,
 `memory/`, and `observability/` can be coded against it.
 
+Speculative execution is out of scope here: Spectre /
+Meltdown / L1TF / MDS mitigations are specified in
+`arch/specification/cpu-security.md` (per-CPU policy in
+`arch/src/speculation.rs`).
+
 ## 1. CET (Control-flow Enforcement)
 
 ### 1.1 Detection
@@ -228,6 +233,8 @@ boolean field but don't fail the validator.
 
 ## 5. Out of scope (v0.1)
 
+- Speculative execution (Spectre / Meltdown / L1TF / MDS
+  mitigations) — see `arch/specification/cpu-security.md`.
 - Per-task shadow stack switching at context-switch time.
 - IBT prologue (`endbr64`) emission across the kernel — that's
   a build-flag concern.
