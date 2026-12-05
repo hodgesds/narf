@@ -343,7 +343,7 @@ impl Native {
             self.io.delay_us(50).await;
             self.poll().map_err(|_| power::Error::Access)?;
             let batch = self
-                .rx_hardware_step(32)
+                .rx_hardware_step(64)
                 .map_err(|_| power::Error::Access)?;
             for event in batch.events {
                 self.retain_event(event)?;
@@ -469,7 +469,7 @@ impl Native {
             self.io.delay_us(50).await;
             self.poll().map_err(|_| power::Error::Access)?;
             let batch = self
-                .rx_hardware_step(32)
+                .rx_hardware_step(64)
                 .map_err(|_| power::Error::Access)?;
             for event in batch.events {
                 self.retain_event(event)?;

@@ -1054,7 +1054,7 @@ impl Native {
                 .map_err(|_| power::Error::Access)?;
             self.poll().map_err(|_| power::Error::Access)?;
             let batch = self
-                .rx_hardware_step(32)
+                .rx_hardware_step(64)
                 .map_err(|_| power::Error::Access)?;
             for event in batch.events {
                 let mut matched = false;

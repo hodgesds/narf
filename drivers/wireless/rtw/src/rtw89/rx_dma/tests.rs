@@ -192,9 +192,12 @@ impl Fixture {
         }
     }
     fn prepare(&mut self) -> Option<Result<(), Error>> {
+        self.prepare_depth(4)
+    }
+    fn prepare_depth(&mut self, depth: u16) -> Option<Result<(), Error>> {
         // SAFETY: private RAM model with no DMA/reset/IRQ producer; the outer
         // fixture retains every allocation and fences it before destruction.
-        ready(unsafe { self.rx.prepare(&mut self.model, 4) })
+        ready(unsafe { self.rx.prepare(&mut self.model, depth) })
     }
 }
 impl Drop for Fixture {
@@ -308,6 +311,57 @@ fn smoke_rtw89_rx_partial_descriptor_is_progress_not_idle() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_rx_partial_descriptor_is_progress_not_idle
+);
+
+fn smoke_rtw89_rx_station_step_drains_napi_poll_weight_frames() -> TestResult {
+    // Linux NAPI_POLL_WEIGHT (64): one station step drains at most 64
+    // frames; the remainder follows on the next step. Queue budget + 6.
+    const BUDGET: usize = 64;
+    let mut f = Fixture::new();
+    if f.prepare_depth(128) != Some(Ok(())) {
+        return TestResult::Fail("RX preparation");
+    }
+    let payload: Vec<u8> = (0..40).collect();
+    for slot in 0..BUDGET + 6 {
+        if !f.model.inject(&f.rx, 0, slot, &packet(0, &payload)) {
+            return TestResult::Fail("RX injection");
+        }
+    }
+    // SAFETY: same retained native station owner as the other station-step
+    // tests; private RAM model, no hardware producer.
+    let Ok(first) = (unsafe { f.rx.poll_station_step(&mut f.model, BUDGET) }) else {
+        return TestResult::Fail("station step with NAPI budget was rejected");
+    };
+    if first.events.len() != BUDGET
+        || !first.consumed
+        || !first
+            .events
+            .iter()
+            .all(|event| matches!(event, Event::Wifi(..)))
+    {
+        return TestResult::Fail("station step did not drain exactly the NAPI budget");
+    }
+    // SAFETY: same retained native station owner as the first station step
+    // above; private RAM model, no hardware producer.
+    let Ok(second) = (unsafe { f.rx.poll_station_step(&mut f.model, BUDGET) }) else {
+        return TestResult::Fail("second station step was rejected");
+    };
+    if second.events.len() != 6 || !second.consumed {
+        return TestResult::Fail("station step did not drain the remaining frames");
+    }
+    // SAFETY: same retained native station owner as the first station step
+    // above; private RAM model, no hardware producer.
+    let Ok(third) = (unsafe { f.rx.poll_station_step(&mut f.model, BUDGET) }) else {
+        return TestResult::Fail("third station step was rejected");
+    };
+    if !third.events.is_empty() || third.consumed {
+        return TestResult::Fail("empty station step invented progress");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89",
+    smoke_rtw89_rx_station_step_drains_napi_poll_weight_frames
 );
 
 fn smoke_rtw89_rx_publication_failure_cancel_and_stale_indices_are_terminal() -> TestResult {
