@@ -552,6 +552,17 @@ pub fn decode_bif(v: &Value) -> Result<BatteryInfo, BatteryError> {
 
 /// Decode a `_BST` return Value. Public so the trip-point and
 /// state-bit tests can drive it from a synthetic Package.
+///
+/// The present rate tolerates the buggy-firmware negative 16-bit
+/// rates Linux also fixes up (`drivers/acpi/battery.c:704-712`,
+/// pinned v7.4-rc5 `fe6ff8d5`): some DSDTs report a negative s16
+/// rate, or 0 as 65536, and Linux takes `abs((s16)rate_now)` when
+/// `power_unit == MA`. This decode has no `power_unit` in scope,
+/// so the fix-up applies to both units — a negative rate is never
+/// a legitimate magnitude in either unit, and the sysfs bridge
+/// already reports rates as unsigned magnitudes. The
+/// `0xFFFF_FFFF` unknown sentinel is untouched: it arrives as a
+/// positive 32-bit value, never as a 64-bit negative.
 pub fn decode_bst(v: &Value) -> Result<BatteryStatus, BatteryError> {
     let pkg = match v {
         Value::Package(p) => p,
@@ -568,10 +579,31 @@ pub fn decode_bst(v: &Value) -> Result<BatteryStatus, BatteryError> {
     let state = BatteryStateBits::from_bits_truncate(raw_state);
     Ok(BatteryStatus {
         state,
-        present_rate: package_integer(pkg, 1)?,
+        present_rate: decode_present_rate(&pkg[1])?,
         remaining_capacity: package_integer(pkg, 2)?,
         present_voltage: package_integer(pkg, 3)?,
     })
+}
+
+/// Decode `_BST[1]` (present rate) with Linux's negative-rate
+/// fix-up (see [`decode_bst`]). A plain DWORD reads through;
+/// a 64-bit two's-complement negative whose low 16 bits form a
+/// negative s16 reads as its magnitude; anything else above
+/// `u32::MAX` is garbage, not a rate.
+fn decode_present_rate(v: &Value) -> Result<u64, BatteryError> {
+    let raw = match v {
+        Value::Integer(value) => *value,
+        _ => return Err(BatteryError::InvalidField),
+    };
+    if raw <= u32::MAX as u64 {
+        return Ok(raw);
+    }
+    let signed = raw as u16 as i16;
+    if signed < 0 {
+        Ok(signed.unsigned_abs() as u64)
+    } else {
+        Err(BatteryError::InvalidField)
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────
@@ -716,6 +748,60 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/battery", smoke_battery_bst_state_bits);
+
+    fn smoke_battery_bst_negative_rate_fixed_up() -> TestResult {
+        // Linux drivers/acpi/battery.c:704-712 takes abs((s16)rate)
+        // for buggy firmware reporting negative 16-bit rates. A
+        // 64-bit two's-complement -1000 mA must decode as 1000,
+        // not fail the whole _BST read (Refs #2735).
+        let neg = Value::Package(vec![
+            Value::Integer(0b001),                 // discharging
+            Value::Integer(0xffff_ffff_ffff_fc18), // -1000 as AML Integer
+            Value::Integer(23_500),
+            Value::Integer(11_200),
+        ]);
+        let bst = match decode_bst(&neg) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("negative s16 rate rejected the _BST package"),
+        };
+        if bst.present_rate != 1_000 {
+            return TestResult::Fail("negative s16 rate did not decode as its magnitude");
+        }
+        // -1 decodes as 1.
+        let neg_one = Value::Package(vec![
+            Value::Integer(0b001),
+            Value::Integer(u64::MAX),
+            Value::Integer(23_500),
+            Value::Integer(11_200),
+        ]);
+        if decode_bst(&neg_one).map(|b| b.present_rate) != Ok(1) {
+            return TestResult::Fail("-1 rate did not decode as 1");
+        }
+        // The 0xFFFFFFFF unknown sentinel is untouched — it is a
+        // positive 32-bit value, not a 64-bit negative.
+        let unknown = Value::Package(vec![
+            Value::Integer(0b001),
+            Value::Integer(0xFFFF_FFFF),
+            Value::Integer(23_500),
+            Value::Integer(11_200),
+        ]);
+        if decode_bst(&unknown).map(|b| b.present_rate) != Ok(0xFFFF_FFFF) {
+            return TestResult::Fail("unknown-rate sentinel changed by the fix-up");
+        }
+        // A large positive value above u32::MAX with a
+        // non-negative low 16 bits is garbage, not a rate.
+        let garbage = Value::Package(vec![
+            Value::Integer(0b001),
+            Value::Integer(0x1_0000_0001),
+            Value::Integer(23_500),
+            Value::Integer(11_200),
+        ]);
+        if decode_bst(&garbage) != Err(BatteryError::InvalidField) {
+            return TestResult::Fail("out-of-range rate above u32::MAX was admitted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/battery", smoke_battery_bst_negative_rate_fixed_up);
 
     fn smoke_battery_bif_decode_maps_to_bix_shape() -> TestResult {
         // Synthetic _BIF package for the same Li-ion battery as
