@@ -42,6 +42,8 @@
 
 #![allow(dead_code)]
 
+use alloc::{vec, vec::Vec};
+
 // ── Free-list (FRBD) descriptor ─────────────────────────────────────
 
 /// `iwl_rx_transfer_desc` — one empty buffer offered to the device.
@@ -156,6 +158,23 @@ impl CompletionFormat {
         }
     }
 
+    /// Linux-effective RBD count for one RX queue: `iwl_trans_get_num_rbds`
+    /// (`iwl-trans.h:2157-2178`, torvalds/linux `fe6ff8d5`, v7.4-rc5) returns
+    /// the RF config's `num_rbds` (`iwl-config.h:723-727`: NON_HE 512,
+    /// HE 2048, EHT 4096), doubled for device families AX210 and later,
+    /// which cannot put multiple frames into one buffer. The completion
+    /// format selects the same split: Qu is the AX200/AX201 (Hr RF, HE,
+    /// pre-AX210, no doubling); Ax210 is HE doubled; Bz covers Bz and Sc
+    /// (EHT doubled). Linux applies the same count to every RX queue,
+    /// fallback and RSS alike (`pcie/rx.c:1359-1365`).
+    pub const fn rx_depth(self) -> usize {
+        match self {
+            Self::Qu => 2048,
+            Self::Ax210 => 4096,
+            Self::Bz => 8192,
+        }
+    }
+
     /// Decode one completion descriptor into `(rbid, fragmented)`.
     ///
     /// Returns `None` when `bytes` is shorter than this format's
@@ -224,28 +243,31 @@ pub struct ReturnedBuffer {
 /// drain batch. On an error, stop the queue and recover/reset; do not
 /// guess a buffer index or advance past the corrupt completion.
 #[derive(Debug)]
-pub struct CompletionTracker<const N: usize> {
+pub struct CompletionTracker {
     format: CompletionFormat,
-    posted: [bool; N],
+    posted: Vec<bool>,
     next_is_fragment: bool,
 }
 
-impl<const N: usize> CompletionTracker<N> {
+impl CompletionTracker {
     /// Create an empty pool. Hardware tags are nonzero 16-bit values.
-    pub const fn new(format: CompletionFormat) -> Self {
-        assert!(N > 0 && N <= u16::MAX as usize);
+    /// `capacity` is the queue's Linux-effective RBD count
+    /// (`CompletionFormat::rx_depth`); Qu tags are 12-bit, so a Qu pool
+    /// is bounded by `0xfff`.
+    pub fn new(format: CompletionFormat, capacity: usize) -> Self {
+        assert!(capacity > 0 && capacity <= u16::MAX as usize);
         if let CompletionFormat::Qu = format {
-            assert!(N <= 0x0fff);
+            assert!(capacity <= 0x0fff);
         }
         Self {
             format,
-            posted: [false; N],
+            posted: vec![false; capacity],
             next_is_fragment: false,
         }
     }
 
-    fn index(rbid: u16) -> Result<usize, CompletionError> {
-        if rbid == 0 || rbid as usize > N {
+    fn index(&self, rbid: u16) -> Result<usize, CompletionError> {
+        if rbid == 0 || rbid as usize > self.posted.len() {
             return Err(CompletionError::InvalidTag);
         }
         Ok(rbid as usize - 1)
@@ -253,7 +275,7 @@ impl<const N: usize> CompletionTracker<N> {
 
     /// Mark a tag as published to the device. Reject double-posts.
     pub fn post(&mut self, rbid: u16) -> Result<(), CompletionError> {
-        let index = Self::index(rbid)?;
+        let index = self.index(rbid)?;
         if self.posted[index] {
             return Err(CompletionError::AlreadyPosted);
         }
@@ -268,7 +290,7 @@ impl<const N: usize> CompletionTracker<N> {
             .format
             .decode(bytes)
             .ok_or(CompletionError::Truncated)?;
-        let index = Self::index(rbid)?;
+        let index = self.index(rbid)?;
         if !self.posted[index] {
             return Err(CompletionError::NotPosted);
         }
@@ -392,6 +414,23 @@ mod tests {
     }
     kernel_test_in!("drivers/wireless/iwlwifi/rx", smoke_rfh_family_and_doorbell);
 
+    fn smoke_rfh_rx_depth_matches_linux_num_rbds() -> TestResult {
+        // `iwl_trans_get_num_rbds` at v7.4-rc5: Qu (AX200/AX201, Hr RF)
+        // keeps the HE 2048 with no doubling; AX210 doubles HE to 4096;
+        // Bz/Sc double EHT to 8192.
+        if CompletionFormat::Qu.rx_depth() != 2048
+            || CompletionFormat::Ax210.rx_depth() != 4096
+            || CompletionFormat::Bz.rx_depth() != 8192
+        {
+            return TestResult::Fail("RX ring depth must match Linux iwl_trans_get_num_rbds");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/rx",
+        smoke_rfh_rx_depth_matches_linux_num_rbds
+    );
+
     fn smoke_rfh_transfer_wire_bytes() -> TestResult {
         let desc = RxTransferDesc::new(0x1234, 0x1234_5678_9ABC_D000).unwrap();
         // SAFETY: repr(C, packed) has no padding, all fields were
@@ -426,7 +465,7 @@ mod tests {
 
     fn smoke_rfh_out_of_order_returns() -> TestResult {
         for format in [CompletionFormat::Ax210, CompletionFormat::Bz] {
-            let mut tracker = CompletionTracker::<4>::new(format);
+            let mut tracker = CompletionTracker::new(format, 4);
             for tag in 1..=4 {
                 tracker.post(tag).unwrap();
             }
@@ -464,7 +503,7 @@ mod tests {
 
     fn smoke_rfh_invalid_completion_preserves_state() -> TestResult {
         for format in [CompletionFormat::Ax210, CompletionFormat::Bz] {
-            let mut tracker = CompletionTracker::<4>::new(format);
+            let mut tracker = CompletionTracker::new(format, 4);
             tracker.post(2).unwrap();
             for tag in [0, 5, u16::MAX] {
                 if tracker.post(tag) != Err(CompletionError::InvalidTag)
@@ -503,7 +542,7 @@ mod tests {
 
     fn smoke_rfh_drops_entire_fragment_chain() -> TestResult {
         for format in [CompletionFormat::Ax210, CompletionFormat::Bz] {
-            let mut tracker = CompletionTracker::<4>::new(format);
+            let mut tracker = CompletionTracker::new(format, 4);
             for tag in 1..=4 {
                 tracker.post(tag).unwrap();
             }

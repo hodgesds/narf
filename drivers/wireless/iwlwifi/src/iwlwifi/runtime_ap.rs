@@ -259,7 +259,7 @@ impl Hardware {
             return Ok(None);
         };
         go.current()?;
-        for _ in 0..=RX_DEPTH / 64 {
+        for _ in 0..=self.rx_depth() / 64 {
             if !self.has_pending_rx() {
                 break;
             }

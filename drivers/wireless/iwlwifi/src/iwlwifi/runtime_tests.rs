@@ -129,7 +129,9 @@ fn smoke_rfh_dma_out_of_order_and_repost() -> TestResult {
         let mut q = ReceiveQueue::new(format).unwrap();
         let mut mmio = Mmio::default();
         q.publish(&mut mmio).unwrap();
-        if q.advertised != 504 {
+        // The initial publication rounds the posted prefix down to a
+        // multiple of eight within this format's ring depth.
+        if q.advertised != (q.depth() - 1) & !7 {
             return TestResult::Fail("initial RX publication granularity");
         }
         for (slot, tag) in [7u16, 2].into_iter().enumerate() {
@@ -150,8 +152,9 @@ fn smoke_rfh_dma_out_of_order_and_repost() -> TestResult {
             packet[8] = tag as u8;
             write_dma(&q.buffers[tag as usize - 1], 0, &packet);
         }
-        // Hardware write-back includes wrap bits, masked to ring depth.
-        write_dma(&q.status, 0, &514u16.to_le_bytes());
+        // Hardware write-back includes wrap bits, masked to ring depth:
+        // one full ring plus two slots reads back as closed index 2.
+        write_dma(&q.status, 0, &(q.depth() as u16 + 2).to_le_bytes());
         let packets = q.drain(&mut mmio).unwrap();
         if packets.len() != 2 || packets[0].payload != [7] || packets[1].payload != [2] {
             return TestResult::Fail("RFH assumed descriptor order instead of tags");
@@ -165,6 +168,32 @@ fn smoke_rfh_dma_out_of_order_and_repost() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/runtime",
     smoke_rfh_dma_out_of_order_and_repost
+);
+
+fn smoke_rfh_rx_ring_depth_is_linux_num_rbds() -> TestResult {
+    // Linux `iwl_trans_get_num_rbds` at v7.4-rc5, per completion format:
+    // Qu (AX200/AX201) 2048, AX210 4096, Bz/Sc 8192. Each queue posts
+    // depth - 1 buffers and publishes the 8-rounded prefix.
+    for (format, depth) in [
+        (rx_rfh::CompletionFormat::Qu, 2048),
+        (rx_rfh::CompletionFormat::Ax210, 4096),
+        (rx_rfh::CompletionFormat::Bz, 8192),
+    ] {
+        let mut q = ReceiveQueue::new(format).unwrap();
+        if q.depth() != depth || q.buffers.len() != depth - 1 {
+            return TestResult::Fail("RX queue depth must match Linux num_rbds");
+        }
+        let mut mmio = Mmio::default();
+        q.publish(&mut mmio).unwrap();
+        if q.advertised != (depth - 1) & !7 {
+            return TestResult::Fail("RX publication must cover the full ring prefix");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_rfh_rx_ring_depth_is_linux_num_rbds
 );
 
 fn smoke_tx_completion_bounds_and_wrap() -> TestResult {

@@ -15,6 +15,9 @@ pub(super) struct QueueDma {
     pub free: u64,
     pub used: u64,
     pub free_write: u32,
+    /// Ring slots of this queue (`rx_rfh::CompletionFormat::rx_depth`):
+    /// the initial write index must stay inside it.
+    pub depth: u16,
 }
 /// Additional queues only: queue0 is already in the native context.
 /// Queue numbering is consecutive, bounded by the source sync sender mask.
@@ -32,7 +35,7 @@ pub(super) fn queue_configuration(queues: &[QueueDma]) -> Result<Vec<u8>, &'stat
             || queue.free & 0xfff != 0
             || queue.used == 0
             || queue.used & 0xfff != 0
-            || queue.free_write >= 512
+            || queue.free_write >= u32::from(queue.depth)
             || queue.free_write & 7 != 0
         {
             return Err("RFH queue identity, retained DMA geometry or initial index");
@@ -150,6 +153,7 @@ mod tests {
                 free: 0x12000,
                 used: 0x13000,
                 free_write: 504,
+                depth: 512,
             },
             QueueDma {
                 queue: 2,
@@ -157,9 +161,34 @@ mod tests {
                 free: 0x22000,
                 used: 0x23000,
                 free_write: 504,
+                depth: 512,
             },
         ];
         let bytes = queue_configuration(&queues).unwrap();
+        // The initial write index is bounded by the queue's own depth,
+        // not the old uniform 512: an AX210 queue publishes 4088, a
+        // Bz queue 8184, and a write index at the depth itself is rejected.
+        let deep = [QueueDma {
+            queue: 1,
+            status: 0x11000,
+            free: 0x12000,
+            used: 0x13000,
+            free_write: 4088,
+            depth: 4096,
+        }];
+        if queue_configuration(&deep).is_err()
+            || queue_configuration(&[QueueDma {
+                queue: 1,
+                status: 0x11000,
+                free: 0x12000,
+                used: 0x13000,
+                free_write: 4096,
+                depth: 4096,
+            }])
+            .is_ok()
+        {
+            return TestResult::Fail("RFH queue write index must be bounded by its own ring depth");
+        }
         let key = core::array::from_fn(|i| i as u8 + 1);
         let rss = rss_configuration(3, &key).unwrap();
         if bytes.len() != 68

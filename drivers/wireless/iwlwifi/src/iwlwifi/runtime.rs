@@ -42,7 +42,6 @@ impl core::future::Future for Activity {
     }
 }
 
-pub const RX_DEPTH: usize = 512;
 pub const COMMAND_DEPTH: usize = 128;
 pub const RX_BUFFER_BYTES: usize = 4096;
 
@@ -114,19 +113,26 @@ pub fn packets(bytes: &[u8]) -> Result<Vec<Packet>, &'static str> {
     Ok(result)
 }
 
+/// One RFH receive queue: a free list the host posts buffers onto, a used
+/// list the device returns them on, and a status word the device advances.
+/// The ring depth is the format's Linux-effective RBD count
+/// (`rx_rfh::CompletionFormat::rx_depth`): Qu 2048, AX210 4096, Bz 8192.
+/// One descriptor stays empty to distinguish full from empty, as in Linux
+/// (`iwl_rxq_space`, `pcie/rx.c:236-259`).
 #[derive(Debug)]
 pub struct ReceiveQueue {
     id: u8,
+    depth: usize,
     free: DmaBuffer,
     used: DmaBuffer,
     status: DmaBuffer,
     buffers: Vec<DmaBuffer>,
-    tracker: rx_rfh::CompletionTracker<RX_DEPTH>,
+    tracker: rx_rfh::CompletionTracker,
     format: rx_rfh::CompletionFormat,
     read: usize,
     write: usize,
     advertised: usize,
-    tags: [u16; RX_DEPTH],
+    tags: Vec<u16>,
 }
 
 impl ReceiveQueue {
@@ -137,27 +143,35 @@ impl ReceiveQueue {
         if id >= 16 {
             return Err("RFH queue outside native sender mask");
         }
+        let depth = format.rx_depth();
         let mut queue = Self {
             id,
-            free: dma_alloc(RX_DEPTH * format.free_size())?,
-            used: dma_alloc(RX_DEPTH * format.size())?,
+            depth,
+            free: dma_alloc(depth * format.free_size())?,
+            used: dma_alloc(depth * format.size())?,
             status: dma_alloc(16)?,
-            buffers: Vec::with_capacity(RX_DEPTH - 1),
-            tracker: rx_rfh::CompletionTracker::new(format),
+            buffers: Vec::with_capacity(depth - 1),
+            tracker: rx_rfh::CompletionTracker::new(format, depth),
             format,
             read: 0,
             write: 0,
             advertised: 0,
-            tags: [0; RX_DEPTH],
+            tags: vec![0; depth],
         };
         // One descriptor remains empty to distinguish full from empty.
-        for _ in 0..RX_DEPTH - 1 {
+        for _ in 0..depth - 1 {
             queue.buffers.push(dma_alloc(RX_BUFFER_BYTES)?);
         }
         for index in 0..queue.buffers.len() {
             queue.restock(index);
         }
         Ok(queue)
+    }
+
+    /// Linux-effective RBD count of this queue (ring slots, including the
+    /// one descriptor kept empty); `depth - 1` buffers are posted.
+    pub fn depth(&self) -> usize {
+        self.depth
     }
 
     fn restock(&mut self, index: usize) {
@@ -178,7 +192,7 @@ impl ReceiveQueue {
             write_dma(&self.free, self.write * 16, &descriptor);
         }
         self.tags[self.write] = tag;
-        self.write = (self.write + 1) & (RX_DEPTH - 1);
+        self.write = (self.write + 1) & (self.depth - 1);
     }
 
     /// RFH_QUEUE_CONFIG publishes the initial free index itself. Record
@@ -193,7 +207,7 @@ impl ReceiveQueue {
             self.tracker
                 .post(self.tags[self.advertised])
                 .map_err(|_| "double-posted configured RX buffer")?;
-            self.advertised = (self.advertised + 1) & (RX_DEPTH - 1);
+            self.advertised = (self.advertised + 1) & (self.depth - 1);
         }
         dma_barrier();
         Ok(())
@@ -211,7 +225,7 @@ impl ReceiveQueue {
             self.tracker
                 .post(self.tags[self.advertised])
                 .map_err(|_| "double-posted RX buffer")?;
-            self.advertised = (self.advertised + 1) & (RX_DEPTH - 1);
+            self.advertised = (self.advertised + 1) & (self.depth - 1);
         }
         dma_barrier();
         let (register, value) = self.format.doorbell(u16::from(self.id), next as u16);
@@ -232,7 +246,7 @@ impl ReceiveQueue {
             core::ptr::read_volatile(self.status.as_mut_ptr().cast::<u16>())
         }) as usize;
         dma_barrier();
-        let closed = closed & (RX_DEPTH - 1);
+        let closed = closed & (self.depth - 1);
         let mut output = Vec::new();
         let mut returned = Vec::new();
         while self.read != closed && returned.len() < 64 {
@@ -265,7 +279,7 @@ impl ReceiveQueue {
                 output.extend(copied);
             }
             returned.push(buffer.buffer_index);
-            self.read = (self.read + 1) & (RX_DEPTH - 1);
+            self.read = (self.read + 1) & (self.depth - 1);
         }
         for index in returned {
             self.restock(index);
@@ -523,7 +537,7 @@ impl BootImage {
             used: rx.used.dma_addr().raw(),
             status: rx.status.dma_addr().raw(),
             command: command.descriptors.dma_addr().raw(),
-            rx_depth: RX_DEPTH as u16,
+            rx_depth: rx.depth() as u16,
             command_depth: COMMAND_DEPTH as u16,
         };
         write_dma(
@@ -557,7 +571,7 @@ impl BootImage {
             used: rx.used.dma_addr().raw(),
             status: rx.status.dma_addr().raw(),
             command: command.descriptors.dma_addr().raw(),
-            rx_depth: RX_DEPTH as u16,
+            rx_depth: rx.depth() as u16,
             command_depth: COMMAND_DEPTH as u16,
         };
         let mut bytes =
@@ -1083,13 +1097,19 @@ impl Hardware {
         )
     }
 
+    /// Linux-effective RBD count of the fallback RX queue; the bound for
+    /// whole-ring drain attempts (`rx_depth() / 64` batches of 64).
+    fn rx_depth(&self) -> usize {
+        self.resources.rx.depth()
+    }
+
     pub fn has_pending_rx(&self) -> bool {
         // SAFETY: coherent status allocation remains live until DMA stop;
         // hardware publishes this aligned u16 after completion descriptors.
         let closed = u16::from_le(unsafe {
             core::ptr::read_volatile(self.resources.rx.status.as_mut_ptr().cast::<u16>())
         }) as usize
-            & (RX_DEPTH - 1);
+            & (self.rx_depth() - 1);
         self.resources.rx.read != closed
     }
 
@@ -2135,7 +2155,7 @@ impl Hardware {
     /// Discard RX MPDUs and reorder releases captured across a key/session
     /// transition. Other firmware notifications remain available.
     pub fn discard_key_transition_rx(&mut self) -> Result<(), &'static str> {
-        for _ in 0..RX_DEPTH / 64 + 1 {
+        for _ in 0..self.rx_depth() / 64 + 1 {
             self.poll()?;
             self.notifications
                 .retain(|p| p.header.group_id != 0 || !matches!(p.header.cmd, 0xc1..=0xc3));

@@ -14,7 +14,7 @@ impl Hardware {
         self.source_fence()?.invoke(|| Ok(()))?;
         // Retire the actual already-completed fallback prefix before the new
         // metadata subscription can observe its first copied notification.
-        for _ in 0..=RX_DEPTH / 64 {
+        for _ in 0..=self.rx_depth() / 64 {
             if !self.has_pending_rx() {
                 break;
             }
@@ -168,7 +168,7 @@ impl Hardware {
             return Ok(());
         };
         native.current()?;
-        for _ in 0..=RX_DEPTH / 64 {
+        for _ in 0..=self.rx_depth() / 64 {
             if !self.has_pending_rx() {
                 break;
             }

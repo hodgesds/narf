@@ -63,14 +63,14 @@ impl Actor {
                     ];
                     if body[at..at + 4] != [queue, 0, 0, 0]
                         || dma.contains(&0)
-                        || dword(body, at + 28) != 504
+                        || dword(body, at + 28) != 2040
                     {
                         return Err("MVM RFH_CONFIG literal queue/enable/DMA/index");
                     }
                     self.rx_configuration.push(Receipt {
                         queue,
                         dma,
-                        write: 504,
+                        write: 2040,
                     });
                 }
             }

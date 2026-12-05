@@ -310,7 +310,7 @@ impl Hardware {
         }
         let gate = self.p2p.gate.clone().ok_or("P2P original TX gate absent")?;
         gate.transmission()?;
-        for _ in 0..=RX_DEPTH / 64 {
+        for _ in 0..=self.rx_depth() / 64 {
             if !self.has_pending_rx() {
                 return gate.transmission();
             }
