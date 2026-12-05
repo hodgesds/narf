@@ -5672,12 +5672,13 @@ mod narf_versions_tests {
 
     #[test]
     fn kernel_abi_hash_matches_golden() {
-        // Golden value, captured at 746df27f. The hash folds the whole
+        // Golden value, updated in #2944 (6 cpufreq exports added;
+        // previously captured at 746df27f). The hash folds the whole
         // `kernel_abi!` table, so any export add/remove/signature change
         // moves it — update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x3a12_1c32
+            0x7589_bc24
         );
     }
 

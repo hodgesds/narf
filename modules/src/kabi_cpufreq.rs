@@ -105,6 +105,11 @@ pub const CPUFREQ_KIND_AMD_CPPC: u32 = 1;
 pub const CPUFREQ_KIND_ACPI_PSS: u32 = 2;
 
 /// One registered cpufreq driver. At most one exists at a time.
+///
+/// The fields are the KABI registry payload: phase 1 only stores the
+/// driver record and the phase-2 core reads the callbacks back, so
+/// nothing in this crate reads them yet.
+#[allow(dead_code)]
 #[derive(Debug)]
 struct CpufreqDriverEntry {
     owner: u64,
@@ -133,6 +138,12 @@ static CPUFREQ_DRIVER: IrqSafeSpinLock<Option<CpufreqDriverEntry>> = IrqSafeSpin
 /// for an unknown kind or a null required callback, `-EBUSY` when a
 /// driver is already registered, `-ENODEV` on aarch64 (no cpufreq
 /// core on this arch).
+//
+// Nine flat arguments mirror the `narf_register_cpufreq_driver` KABI
+// export in `kabi.rs`: flat C arguments, one per field, so the
+// signature CRC covers every field (see the module docs above).
+// Bundling them into a params struct would change the KABI surface.
+#[allow(clippy::too_many_arguments)]
 pub fn register_cpufreq_driver(
     owner: u64,
     name: &str,
@@ -293,6 +304,9 @@ fn cpuid_arch(
     use narf_arch::x86_64::cpuid::cpuid;
     // SAFETY: leaves 0 and 0x8000_0000 are always defined.
     let (max_basic, _, _, _) = unsafe { cpuid(0, 0) };
+    // SAFETY: leaf 0x8000_0000 is always defined, and `cpuid`
+    // executes with no memory access — it only returns the maximum
+    // extended leaf in EAX.
     let (max_ext, _, _, _) = unsafe { cpuid(0x8000_0000, 0) };
     let in_range = if leaf < 0x8000_0000 {
         leaf <= max_basic
@@ -305,6 +319,9 @@ fn cpuid_arch(
     // SAFETY: bounded above; the four out pointers are non-null
     // (checked by the caller) and name writable, aligned storage.
     let (eax, ebx, ecx, edx) = unsafe { cpuid(leaf, subleaf) };
+    // SAFETY: the four out pointers are non-null (checked at the top
+    // of `cpuid`) and name writable, aligned `u32` storage, per the
+    // caller's safety contract on `cpuid`.
     unsafe {
         out_eax.write(eax);
         out_ebx.write(ebx);
