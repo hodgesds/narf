@@ -4757,6 +4757,207 @@ mod i2c_hid_touch_smokes {
         "drivers/input/i2c-hid",
         smoke_fake_i2c_hid_rmi4_f12_end_to_end
     );
+
+    fn smoke_fake_i2c_hid_rmi4_f11_truncated_attn() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+        use narf_input::{
+            __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
+        };
+
+        // Fake PDT, page 0, in scan order (offsets 0xE9 down):
+        //   0xE9 F$11 (query 0x50, ctrl 0x52, data 0x60, 1 source)
+        //   0xE3 F$01 (query 0x10, 1 source)
+        //   0xDD F$30 (query 0x20, data 0x80, 1 source)
+        //   0xD7 terminator (function 0x00)
+        // Interrupt map: F$11 → bit 0, F$01 → bit 1, F$30 → bit 2.
+        fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
+            [query, cmd, ctrl, data, sources, func]
+        }
+        // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+        // `body` bytes: [len][0x0B][count][body...].
+        fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+            let mut framed = alloc::vec![0u8; body.len() + 4];
+            framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+            framed[2] = 0x0B;
+            framed[3] = body.len() as u8;
+            framed[4..].copy_from_slice(body);
+            framed
+        }
+        // Full 27-byte F$11 frame for a 5-finger part: 2 state
+        // bytes + 5 finger blocks, finger i at raw
+        // (0x100 + 16i, 0x200 + 16i).
+        fn full_f11_frame() -> [u8; 27] {
+            let mut frame = [0u8; 27];
+            frame[0] = 0x55; // fingers 0–3: state 01 (present) each
+            frame[1] = 0x01; // finger 4: state 01 (present)
+            for i in 0..5 {
+                let off = 2 + i * 5;
+                frame[off] = 0x10 + i as u8; // X high
+                frame[off + 1] = 0x20 + i as u8; // Y high
+                frame[off + 2] = 0x00; // low nibbles
+                frame[off + 3] = 0x04; // Wx
+                frame[off + 4] = 0x04; // Wy
+            }
+            frame
+        }
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 20, 0x06CB); // wVendorID (Synaptics)
+        put16(&mut hid_desc, 22, 0x0000); // wProductID
+                                          // (1) HID descriptor. (2) RESET sentinel.
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        // (3)-(6) Probe reads: three PDT entries, the terminator,
+        // the F$01 query, the F$30 query.
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x50, 0x51, 0x52, 0x60, 0x01, 0x11,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
+        )));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        // (7)-(8) F$11 sensor-maximum decode: Query 1
+        // (nr_fingers = 4 → 5 fingers, has_abs), then Control
+        // 6/8 (maxima 0x1000 x 0x2000).
+        bus.stage_read(read_data_report(&[0x14]));
+        bus.stage_read(read_data_report(&[0x00, 0x10, 0x00, 0x20]));
+        // (9)-(10) Phase-2 fallback reads, consumed by the
+        // multi-source ATTN below — in the order the pump issues
+        // them (F$30 button read first, then the F$11 data
+        // read): the F$30 data byte (0xFF: no buttons), then
+        // the full 27-byte F$11 frame.
+        bus.stage_read(read_data_report(&[0xFF]));
+        bus.stage_read(read_data_report(&full_f11_frame()));
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+                Some(q) => q,
+                None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
+            };
+            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let probe = match session.probe().await {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("RMI4 probe failed"),
+            };
+            if !probe.product.is_synaptics() {
+                return TestResult::Fail("probe product is not Synaptics");
+            }
+            if probe.f11.is_none() || probe.f12.is_some() {
+                return TestResult::Fail("probe must find F$11 only");
+            }
+            match probe.f11_sensor {
+                Some(s) if s.max_x == 0x1000 && s.max_y == 0x2000 && s.max_fingers == 5 => {}
+                _ => return TestResult::Fail("probe must decode the F$11 sensor maxima"),
+            }
+            let caps =
+                crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+            let (evdev_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+            let mut state = crate::rmi4_core::Rmi4PumpState::new();
+            // Phase 1: single-source ATTN (F$11 only) carrying
+            // a TRUNCATED 26-byte frame — the old `1 + n * 5`
+            // shape (issue #2773). Linux reports the complete
+            // fingers (`rmi_f11_finger_handler`); the old NARF
+            // parse dropped the whole frame. Expect 4 Downs
+            // (slots 0–3) and nothing for finger 4.
+            let frame = full_f11_frame();
+            let mut attn1 = [0u8; 28];
+            attn1[0] = 0x0C;
+            attn1[1] = 0x01; // F$11 bit 0 only
+            attn1[2..].copy_from_slice(&frame[..26]);
+            let attn1 = match AttnReport::decode(&attn1) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, &node)
+                .await;
+            let mut prev_x = -1i32;
+            for slot in 0..4 {
+                match pop_touch() {
+                    Some(t) if t.state == TouchState::Down && t.slot == slot => {
+                        if t.x <= prev_x {
+                            return TestResult::Fail("finger X must increase with slot");
+                        }
+                        prev_x = t.x;
+                    }
+                    Some(_) => return TestResult::Fail("phase 1: expected Down in slot order"),
+                    None => return TestResult::Fail("phase 1: missing TouchEvent"),
+                }
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 1: truncated finger 4 must not be reported");
+            }
+            if pop_pointer().is_some() {
+                return TestResult::Fail("phase 1: no PointerEvent for an absolute sensor (#2771)");
+            }
+            // Phase 2: multi-source ATTN (F$11 + F$30) — the
+            // register-read fallback, which must read the full
+            // 27-byte frame (the old 26-byte buffer never
+            // parsed). Fingers 0–3 Move, finger 4 goes Down.
+            let mut attn2 = [0u8; 28];
+            attn2[0] = 0x0C;
+            attn2[1] = 0x05; // F$11 bit 0 + F$30 bit 2
+            attn2[2..].copy_from_slice(&frame[..26]);
+            let attn2 = match AttnReport::decode(&attn2) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 2)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2, &mut state, &node)
+                .await;
+            for slot in 0..4 {
+                match pop_touch() {
+                    Some(t) if t.state == TouchState::Move && t.slot == slot => {}
+                    Some(_) => return TestResult::Fail("phase 2: expected Move in slot order"),
+                    None => return TestResult::Fail("phase 2: missing TouchEvent"),
+                }
+            }
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Down && t.slot == 4 => {}
+                Some(_) => return TestResult::Fail("phase 2: expected Down for finger 4"),
+                None => return TestResult::Fail("phase 2: missing finger 4 TouchEvent"),
+            }
+            narf_input::evdev::ROUTER.unregister_device(evdev_id);
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_rmi4_f11_truncated_attn
+    );
 }
 
 // ─── RMI4 core protocol smoke tests ────────────────────────────────
@@ -10330,6 +10531,154 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_attn_no_sources_is_noop
+    );
+
+    /// ATTN-fixture page-0 image for an F$11-only 5-finger
+    /// touchpad (issue #2773): PDT entries (F$11 @ 0xE9, F$01
+    /// @ 0xE3, F$30 @ 0xDD, terminator @ 0xD7), the F$01 query
+    /// (manufacturer 1) at 0x10, the F$30 query (8 lines) at
+    /// 0x20, F$11 Query 1 at 0x51 (nr_fingers = 4 → 5 fingers,
+    /// has_abs), F$11 sensor maxima at control_base + 6
+    /// (0x58: 0x1000 x 0x2000), F$11 Data at 0x60 (2 state
+    /// bytes + 5 finger blocks), F$30 data at 0x80.
+    /// `status` is the F$01 interrupt-status byte.
+    fn attn_f11_page0(status: u8) -> [u8; 256] {
+        let mut mem = [0u8; 256];
+        // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+        mem[0xE9..0xEF].copy_from_slice(&[0x50, 0x51, 0x52, 0x60, 0x01, 0x11]);
+        mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x80, 0x01, 0x30]);
+        // Terminator at 0xD7 stays zero (function 0x00).
+        mem[0x10..0x1B].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]);
+        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x51] = 0x14; // F$11 Query 1: 5 fingers, has_abs
+        mem[0x58..0x5C].copy_from_slice(&[0x00, 0x10, 0x00, 0x20]);
+        // F$11 frame at 0x60: fingers 0–4 present, finger i at
+        // raw (0x100 + 16i, 0x200 + 16i).
+        mem[0x60] = 0x55; // fingers 0–3: state 01 (present) each
+        mem[0x61] = 0x01; // finger 4: state 01 (present)
+        for i in 0..5 {
+            let off = 0x62 + i * 5;
+            mem[off] = 0x10 + i as u8; // X high
+            mem[off + 1] = 0x20 + i as u8; // Y high
+            mem[off + 2] = 0x00; // low nibbles
+            mem[off + 3] = 0x04; // Wx
+            mem[off + 4] = 0x04; // Wy
+        }
+        mem[0x14] = status;
+        mem[0x80] = 0xFF; // F$30: no buttons
+        mem
+    }
+
+    fn smoke_smbus_rmi_attn_f11_five_fingers() -> TestResult {
+        // Issue #2773: on a 5-finger F$11 part the old `1 +
+        // n * 5` buffer held 26 bytes against the 27-byte
+        // frame, so `TouchpadReport::parse` failed every frame
+        // and the touchpad was dead for multi-finger use. The
+        // full frame must now pump all five contacts.
+        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the F$11 image"),
+        };
+        if probe.f11.is_none() || probe.f12.is_some() {
+            return TestResult::Fail("probe must find F$11 only");
+        }
+        if probe.f11_max_fingers() != 5 {
+            return TestResult::Fail("probe must decode 5 F$11 fingers");
+        }
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("F$11 ATTN service failed"),
+        };
+        if pushed != 5 {
+            return TestResult::Fail("F$11 ATTN must push exactly 5 TouchEvents");
+        }
+        // Slots 0–4 in order, all Down, positions strictly
+        // increasing (distinct decoded fingers; the exact
+        // scaled values are pinned at the parse level).
+        let mut prev_x = -1i32;
+        let mut prev_y = -1i32;
+        for slot in 0..5 {
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Down && t.slot == slot => {
+                    if t.x <= prev_x || t.y <= prev_y {
+                        return TestResult::Fail("finger positions must increase with slot");
+                    }
+                    prev_x = t.x;
+                    prev_y = t.y;
+                }
+                Some(_) => return TestResult::Fail("expected Down in slot order"),
+                None => return TestResult::Fail("missing TouchEvent after F$11 ATTN"),
+            }
+        }
+        // Lift: clear the finger states, keep the F$11 source
+        // set — the next ATTN must surface one Up per slot.
+        fake.mem.lock()[0x60] = 0x00;
+        fake.mem.lock()[0x61] = 0x00;
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("F$11 lift ATTN service failed"),
+        };
+        if pushed != 5 {
+            return TestResult::Fail("F$11 lift ATTN must push exactly 5 TouchEvents");
+        }
+        for slot in 0..5 {
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Up && t.slot == slot => {}
+                Some(_) => return TestResult::Fail("expected Up in slot order"),
+                None => return TestResult::Fail("missing TouchEvent after F$11 lift ATTN"),
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f11_five_fingers
+    );
+
+    fn smoke_smbus_rmi_attn_f11_short_data_read_is_error() -> TestResult {
+        // Issue #2773: a failed data read after a successful
+        // status read was swallowed as `Ok(0)`. It must now
+        // surface as `Err` (logged, counted by the pump's
+        // consecutive-error tally), as Linux returns
+        // `IRQ_RETVAL(error)`. A 26-byte F$11 packet register
+        // read as the 27-byte frame is short by one byte.
+        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the F$11 image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut frame = [0u8; 26];
+        frame[..26].copy_from_slice(&attn_f11_page0(0x01)[0x60..0x7A]);
+        fake.register_packet(0x60, &frame);
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, None).is_ok() {
+            return TestResult::Fail("short F$11 data read must surface as Err, not Ok(0)");
+        }
+        if pop_touch().is_some() {
+            return TestResult::Fail("failed F$11 data read must push no TouchEvents");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f11_short_data_read_is_error
     );
 
     fn smoke_smbus_rmi_attn_v2_state_roundtrip() -> TestResult {

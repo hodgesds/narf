@@ -216,21 +216,61 @@ pub struct TouchpadReport {
 }
 
 impl TouchpadReport {
+    /// Full F$11 frame size for `max_fingers` finger slots: the
+    /// finger-state bytes (`ceil(n/4)`, two state bits per
+    /// finger) plus 5 bytes per finger. Linux
+    /// `f11_2d_construct_data` (`drivers/input/rmi4/rmi_f11.c`,
+    /// torvalds/linux fe6ff8d5): `pkt_size =
+    /// DIV_ROUND_UP(nbr_fingers, 4) + nbr_fingers * 5` (plus
+    /// rel/gesture bytes when those sources exist; the NARF
+    /// pumps report absolute fingers only, so the frame ends
+    /// here). Callers must allocate this, not `1 + n * 5` —
+    /// the old `1 + n * 5` buffer is one state byte short for
+    /// every part with 5 or more fingers (issue #2773).
+    pub const fn frame_size(max_fingers: usize) -> usize {
+        max_fingers.div_ceil(4) + max_fingers * Finger::REPORT_SIZE
+    }
+
     /// Parse an F$11 data block. `max_fingers` clamps how many finger
     /// states the caller is willing to allocate (e.g. 2 for early
     /// ClickPads, 5 for modern devices).
+    ///
+    /// A short/truncated block reports the complete fingers it
+    /// carries instead of failing the whole frame: Linux
+    /// `rmi_f11_attention` (`rmi_f11.c:2407`) clamps a short
+    /// ATTN report to `valid_bytes = min(attn_size,
+    /// attn_data.size)` — "Only process the complete fingers"
+    /// — and `rmi_f11_finger_handler` (`rmi_f11.c:1119`)
+    /// reports `abs_fingers = size / 5` complete fingers.
+    /// `Err(Short)` survives only when the block does not
+    /// even hold the finger-state header, so no finger state
+    /// can be determined at all.
+    ///
+    /// Deliberate difference from Linux: Linux divides the
+    /// *total* valid byte count by 5, which can over-count by
+    /// up to `state_bytes / 5` fingers and reads the
+    /// zero-padded tail of its `kzalloc`'d packet buffer for
+    /// them. NARF counts only fully-present 5-byte finger
+    /// blocks after the state header and never reads past the
+    /// end of the supplied buffer. A finger whose state bits
+    /// say present but whose data block is truncated is
+    /// simply not in the returned prefix; the pumps leave
+    /// that slot's prior state untouched, as Linux does for
+    /// fingers beyond `abs_fingers`.
     pub fn parse(buf: &[u8], max_fingers: usize) -> Result<Self, Rmi4Error> {
         if max_fingers == 0 {
             return Err(Rmi4Error::BadEntry);
         }
         let state_bytes = max_fingers.div_ceil(4); // 2 bits per finger
-        let total = state_bytes + max_fingers * Finger::REPORT_SIZE;
-        if buf.len() < total {
+        if buf.len() < state_bytes {
             return Err(Rmi4Error::Short);
         }
-        let mut fingers = Vec::with_capacity(max_fingers);
+        // Complete fingers only: every finger needs its full
+        // 5-byte block present after the state header.
+        let complete = ((buf.len() - state_bytes) / Finger::REPORT_SIZE).min(max_fingers);
+        let mut fingers = Vec::with_capacity(complete);
         let mut report_off = state_bytes;
-        for f in 0..max_fingers {
+        for f in 0..complete {
             let state_byte = buf[f / 4];
             let state = (state_byte >> ((f % 4) * 2)) & 0x03;
             if state == 0 || state == 3 {

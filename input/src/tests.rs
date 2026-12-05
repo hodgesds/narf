@@ -466,17 +466,107 @@ kernel_test_in!("input/rmi4", smoke_rmi4_touchpad_report_two_fingers);
 
 fn smoke_rmi4_touchpad_report_rejects_short_buffer() -> TestResult {
     use crate::rmi4::{Rmi4Error, TouchpadReport};
-    // 5 fingers requires 2 state bytes + 5*5 = 27 bytes total.
+    // 5 fingers needs 2 state bytes + 5*5 = 27 bytes total.
+    // A block shorter than the state header itself is still
+    // rejected: no finger state can be determined at all.
+    let buf = [0u8; 1];
+    match TouchpadReport::parse(&buf, 5) {
+        Err(Rmi4Error::Short) => {}
+        _ => return TestResult::Fail("header-short buffer must be rejected"),
+    }
+    // But a block that holds the state header and only some
+    // finger blocks is NOT rejected any more (issue #2773):
+    // it reports its complete fingers (here: none — 5 bytes
+    // hold the 2 state bytes and 3 bytes of finger 0).
     let buf = [0u8; 5];
     match TouchpadReport::parse(&buf, 5) {
-        Err(Rmi4Error::Short) => TestResult::Pass,
-        _ => TestResult::Fail("under-sized buffer must be rejected"),
+        Ok(r) if r.fingers.is_empty() => TestResult::Pass,
+        _ => TestResult::Fail("header-complete short buffer must clamp to 0 fingers"),
     }
 }
 kernel_test_in!(
     "input/rmi4",
     smoke_rmi4_touchpad_report_rejects_short_buffer
 );
+
+fn smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers() -> TestResult {
+    use crate::rmi4::TouchpadReport;
+    // Issue #2773: the old SMBus allocation (`1 + n * 5`)
+    // delivered 26 bytes for a 5-finger part — one state byte
+    // short of the 27-byte frame — and `parse` dropped the
+    // whole frame. Linux reports the complete fingers
+    // (`rmi_f11_finger_handler`: `abs_fingers = size / 5`).
+    // 26-byte frame: 2 state bytes, fingers 0–3 complete,
+    // finger 4 present in the state bits but missing its
+    // last (Wy) byte.
+    let mut buf = [0u8; 26];
+    buf[0] = 0x55; // fingers 0–3: state 01 (present) each
+    buf[1] = 0x01; // finger 4: state 01 (present)
+    for i in 0..4 {
+        let off = 2 + i * 5;
+        buf[off] = 0x10 + i as u8; // X high
+        buf[off + 1] = 0x20 + i as u8; // Y high
+        buf[off + 2] = 0x00; // low nibbles
+        buf[off + 3] = 0x04; // Wx
+        buf[off + 4] = 0x04; // Wy
+    }
+    // Finger 4's truncated block: first 4 bytes only.
+    buf[22] = 0x14;
+    buf[23] = 0x24;
+    buf[24] = 0x00;
+    buf[25] = 0x04;
+    let r = match TouchpadReport::parse(&buf, 5) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("truncated frame must parse, not fail"),
+    };
+    if r.fingers.len() != 4 {
+        return TestResult::Fail("truncated frame must report exactly the 4 complete fingers");
+    }
+    for (i, f) in r.fingers.iter().enumerate() {
+        if !f.present {
+            return TestResult::Fail("complete finger must be present");
+        }
+        let want_x = (0x10 + i as u16) << 4;
+        let want_y = (0x20 + i as u16) << 4;
+        if f.x != want_x || f.y != want_y {
+            return TestResult::Fail("complete finger position decode wrong");
+        }
+    }
+    // The full 27-byte frame parses all 5 fingers.
+    let mut full = [0u8; 27];
+    full[..26].copy_from_slice(&buf);
+    full[26] = 0x04; // finger 4 Wy
+    let r = match TouchpadReport::parse(&full, 5) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("full frame must parse"),
+    };
+    if r.fingers.len() != 5 || !r.fingers[4].present {
+        return TestResult::Fail("full frame must report all 5 fingers");
+    }
+    if r.fingers[4].x != 0x140 || r.fingers[4].y != 0x240 {
+        return TestResult::Fail("finger 4 position decode wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "input/rmi4",
+    smoke_rmi4_touchpad_report_truncated_clamps_to_complete_fingers
+);
+
+fn smoke_rmi4_touchpad_report_frame_size() -> TestResult {
+    use crate::rmi4::TouchpadReport;
+    // Linux `f11_2d_construct_data`: ceil(n/4) + n*5.
+    if TouchpadReport::frame_size(1) != 6
+        || TouchpadReport::frame_size(2) != 11
+        || TouchpadReport::frame_size(4) != 21
+        || TouchpadReport::frame_size(5) != 27
+        || TouchpadReport::frame_size(10) != 53
+    {
+        return TestResult::Fail("F$11 frame sizes must be ceil(n/4) + n*5");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input/rmi4", smoke_rmi4_touchpad_report_frame_size);
 
 // ── Goodix GT911 smokes ────────────────────────────────────────────
 
