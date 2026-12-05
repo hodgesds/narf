@@ -75,7 +75,7 @@ impl Native {
         for _ in 0..=usize::from(self.depth) * 2 {
             self.sleep_current(binding)?;
             let batch = self
-                .rx_hardware_step(32)
+                .rx_hardware_step(64)
                 .map_err(|_| power::Error::Access)?;
             for event in batch.events {
                 saw = true;
@@ -270,7 +270,7 @@ unsafe impl lps::Io for Port<'_> {
             self.0.poll().map_err(|_| power::Error::Access)?;
             let batch = self
                 .0
-                .rx_hardware_step(32)
+                .rx_hardware_step(64)
                 .map_err(|_| power::Error::Access)?;
             for event in batch.events {
                 self.0.retain_event(event)?;
