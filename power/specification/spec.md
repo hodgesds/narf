@@ -331,6 +331,33 @@ rendezvous path can execute the operation on the named CPU.
 while accepting explicit range/EPP control. CPPC performance values are
 unitless 0..=255 hints, not frequencies.
 
+Loadable cpufreq drivers (phase 1: KABI only, tracker #2932). The
+core, the governor, telemetry, and the thermal cooling device stay
+built-in (Linux: core + governor built-in, drivers modular). A driver
+module registers through `narf_register_cpufreq_driver` (kind `0`
+Intel HWP, `1` AMD CPPC, `2` ACPI `_PSS`) with its `init_cpu` /
+`program` callbacks required and `current` / `suspend` / `resume` /
+`exit_cpu` optional; the module declares
+`required_caps=CpufreqDriver:Write`, and the registration is
+single-driver (a second registration fails `-EBUSY`, as Linux's
+`-EEXIST`). The driver is a pure executor — the core owns policy,
+the tick, the thermal ceiling, sysfs, and the pinned per-CPU
+workers, and hands the driver a finished request window per CPU
+(Linux `amd-pstate` passive mode). The gp-safe MSR accessors
+(`narf_rdmsr_safe` / `narf_wrmsr_safe`) and `narf_cpuid` /
+`narf_cpu_current` are the only hardware primitives a driver needs.
+Phase 1 proves the exports resolve and the cap gates; the core does
+not call any driver callback yet. Phase 2 (core refactor) owns the
+internal driver interface the built-in backends go through with no
+behaviour change, the tick-through-the-gate entry path, the
+registration re-resolve on late load (Linux cpu-drivers.rst §1.2),
+and the kind-vs-hardware `-ENODEV` check. The `_PSS` backend is
+still a stub (`read_pss_package` returns `None`, `write_desired_pss`
+is a deferred no-op) and is not a module candidate until the backend
+is real. There is no aarch64 cpufreq backend and no SCMI transport;
+an ARM driver needs a different export set, designed when a backend
+exists.
+
 ### 3.3 Suspend / resume
 
 ```rust
