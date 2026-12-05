@@ -111,6 +111,18 @@ fn battery_snapshot() -> Option<(BatteryInfo, BatteryState)> {
     }
 }
 
+/// Batteries after the primary. Only the SBS transport has them
+/// here: when a control-method battery exists, SBS batteries are not
+/// the reporting transport (see [`battery_snapshot`]), so nothing is
+/// added. Reads every remaining SBS slot, as Linux registers one
+/// `power_supply` per battery.
+fn extra_battery_snapshots() -> alloc::vec::Vec<(BatteryInfo, BatteryState)> {
+    if !find_all_devices_by_hid("PNP0C0A").is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    crate::sbs::snapshot_rest()
+}
+
 /// Saturating `u64` → `u32` for the snapshot conversion. Real
 /// capacities are far below `u32::MAX`, and saturating keeps the
 /// `0xFFFF_FFFF` unknown sentinel intact.
@@ -210,6 +222,7 @@ fn providers() -> StateProviders {
         ac_adapter: Some(Arc::new(ac_snapshot)),
         lid: Some(Arc::new(lid_snapshot)),
         battery: Some(Arc::new(battery_snapshot)),
+        extra_batteries: Some(Arc::new(extra_battery_snapshots)),
         cpu_temp_mc: None,
         gpu_temp_mc: None,
     }

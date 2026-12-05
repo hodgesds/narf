@@ -987,6 +987,28 @@ pub fn snapshot_first() -> Option<(BatteryInfo, BatteryState)> {
     ))
 }
 
+/// Snapshots of every SBS battery after the first, in slot order,
+/// for the power service's extra-battery provider. A battery whose
+/// poll fails validation is skipped, never padded with stale data.
+/// The first battery is [`snapshot_first`]'s.
+pub fn snapshot_rest() -> Vec<(BatteryInfo, BatteryState)> {
+    let mut guard = SUBSYSTEM.lock();
+    let Some(sub) = guard.as_mut() else {
+        return Vec::new();
+    };
+    sub.batteries
+        .iter_mut()
+        .skip(1)
+        .filter_map(|bat| {
+            let outcome = bat.poll().ok()?;
+            Some((
+                bat.info().to_battery_info(),
+                outcome.status.to_battery_state(bat.info()),
+            ))
+        })
+        .collect()
+}
+
 /// Poll every discovered SBS battery, driving the notify
 /// fan-out. Returns how many batteries polled successfully.
 pub fn poll_all() -> usize {
