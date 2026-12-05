@@ -106,3 +106,49 @@ kernel_test_in!(
     "drivers/wireless/cyw43439/ht20",
     smoke_cyw_native_final_link_receipts_and_same_peer_receive_epoch
 );
+
+fn step_drains_napi_poll_weight_frames() -> Result<(), &'static str> {
+    let h = Harness::new_features(true, None, None, Some((1, 0)))?;
+    h.scan_and_associate(true)?;
+    let packet = downlink();
+    // One budget (64) plus a remainder, mirroring the mt76 poll-weight test.
+    for _ in 0..(ModelDevice::RX_STEP_BUDGET + 6) {
+        h.bus.downlink(&packet);
+    }
+    // One `step` pulls at most `RECEIVE_BUDGET` (16) new frames from the
+    // transport per poll, so pre-fill the runtime queue with four polls
+    // before measuring the step drain itself.
+    {
+        let mut state = h
+            .device
+            .state
+            .try_lock()
+            .ok_or("native CYW step-drain state lock")?;
+        for _ in 0..4 {
+            state
+                .station
+                .poll()
+                .map_err(|_| "native CYW step-drain pre-fill poll failed")?;
+        }
+    }
+    let first = h.device.step();
+    if first.len() != ModelDevice::RX_STEP_BUDGET {
+        return Err("native CYW step did not drain NAPI poll weight frames");
+    }
+    let second = h.device.step();
+    if second.len() != 6 {
+        return Err("native CYW step did not drain the remaining frames");
+    }
+    let third = h.device.step();
+    if !third.is_empty() {
+        return Err("native CYW step drained frames after the queue emptied");
+    }
+    Ok(())
+}
+fn smoke_cyw_native_step_drains_napi_poll_weight_frames() -> TestResult {
+    step_drains_napi_poll_weight_frames().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/ht20",
+    smoke_cyw_native_step_drains_napi_poll_weight_frames
+);
