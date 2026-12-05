@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/x86/kernel/cpu/hypervisor.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/kernel/cpu/hypervisor.c
 // - arch/x86/include/uapi/asm/kvm_para.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/include/uapi/asm/kvm_para.h
 
 //! Hypervisor detection.
 //!

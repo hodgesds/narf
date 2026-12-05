@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/x86/include/asm/special_insns.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/include/asm/special_insns.h
 // - arch/x86/include/asm/cpufeatures.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/include/asm/cpufeatures.h
 
 //! CLDEMOTE / MOVDIRI / MOVDIR64B — cache hints + direct stores.
 //!

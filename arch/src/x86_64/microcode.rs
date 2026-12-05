@@ -5,8 +5,14 @@
 // Copyright (C) 2013 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - arch/x86/kernel/cpu/microcode/intel.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/kernel/cpu/microcode/intel.c
+//   Original authors: Tigran Aivazian, Fenghua Yu
 // - arch/x86/kernel/cpu/microcode/amd.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/kernel/cpu/microcode/amd.c
+//   Original authors: Advanced Micro Devices Inc, Advanced Micro Devices, Inc
 // - arch/x86/kernel/cpu/microcode/core.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/x86/kernel/cpu/microcode/core.c
+//   Original authors: Tigran Aivazian, Fenghua Yu
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! CPU microcode loading.
