@@ -2536,6 +2536,7 @@ fn smoke_aml_irq_routing_register_and_query() -> TestResult {
 }
 kernel_test_in!("aml", smoke_aml_irq_routing_register_and_query);
 
+#[cfg(feature = "kernel-test")]
 fn smoke_aml_skip_predicate_term_arg_decodes_lequal_osi() -> TestResult {
     // Synthetic predicate: LEqual(_OSI("Linux"), Ones).
     // Wire bytes (ACPI 6.5 §20.2.5):
@@ -2557,6 +2558,7 @@ fn smoke_aml_skip_predicate_term_arg_decodes_lequal_osi() -> TestResult {
     }
     TestResult::Pass
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!("aml", smoke_aml_skip_predicate_term_arg_decodes_lequal_osi);
 
 fn smoke_aml_namespace_walks_past_if_blocks() -> TestResult {
