@@ -1271,12 +1271,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             // ieee80211_do_stop frees what is still waiting for a status.
             if let Some(vdev) = g.vdev_mut(self.vdev_id) {
                 vdev.link.vif = None;
-                let pending: Vec<u32> = vdev.ack_frames.ids().collect();
-                for id in pending {
-                    vdev.ack_frames.remove(id);
-                    vdev.ack_status
-                        .push_back((id, super::txq::TxStatus::DROPPED));
-                }
+                vdev.fail_ack_statuses();
             }
         }
         if self.shared.release_radio_mac() {

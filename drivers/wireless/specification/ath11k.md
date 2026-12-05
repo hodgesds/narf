@@ -2015,6 +2015,53 @@ Deauthentication / Disassociation from the AP → its reason code +
 stop path → 3 (`DEAUTH_LEAVING`), locally generated. The reason
 attribute is omitted for 0, as `nl80211_send_disconnected`.
 
+The loadable station profile carries these same existing counters and rate/
+signal samples through WIFI-v2 `STATION_STATS`: `REGISTER_WIPHY` advertises
+the extension and a module-local task reports at most once every five seconds
+while associated and awake. It uses nonblocking runtime/MAC snapshots, then
+releases the locks before submitting a report. Missing rate, signal and
+association-age samples stay absent. Survey reports contain only real cached
+firmware samples drained by the normal MAC service pass; no diagnostic WMI
+request, MMIO poll, power-save change or synthetic throughput value is added.
+
+The loadable WCN6855 netdev opts into the existing copy-mode module TX
+queue (`narf_netif_enable_tx_queue`): its 512-entry single TCL ring bounds
+host admission to 511 original Ethernet frames across the module FIFO,
+async submission, runtime TXQs and unretired device statuses together.
+A full/paused admission returns `EAGAIN`; TCP and qdisc retain ownership
+and resume on queue completion/reset. Moving into a runtime TXQ does not
+complete the host charge. Ordinary module data frames request the existing
+private TX-status ID, and the module reports exact original packet/byte
+counts only through a contiguous terminal FIFO frontier, including when
+hardware statuses arrive out of order. Immediate runtime rejection or a
+purge is terminal dropped ownership; immediate rejection leaves no orphan
+asynchronous status. Terminal status IDs remain reserved until their owner
+collects/cancels them; a timeout abandons only the response and retains the
+ID until the queued/HW frame is terminal, preventing reuse from stealing a
+new control-port/probe owner. Fire-and-forget requested-status users, including
+the four-address Null probe, explicitly abandon their response so terminal
+completion releases their reservation. Lifecycle purge/cancel is atomic under the
+runtime lock. Enqueue and status collection service the runtime once
+per batch, retaining control-port/probe owners' independent statuses. Firmware
+`REINJ`/`INSPECT` releases
+that the existing DP policy frees also publish terminal dropped status.
+Each service pass submits/checks at most 64 records and yields; an empty
+queue parks on its producer doorbell and pending statuses wait on the
+shared IRQ source. Association, disconnect, recovery, suspend/resume and
+removal pause admission and serialize submission/retirement with a separate async gate.
+They purge queued status references before recycling ACK IDs, reset both
+module ownership and host accounting together. Spontaneous loss publishes
+down/paused while still holding MAC, releases MAC before acquiring the TX
+gate, and rechecks link/suspend/failure state under that gate. A newer
+association or system sleep wins over stale loss cleanup; old admitted
+frames cannot cross an association/key change. These transitions preserve DP ownership
+of DMA that hardware may still use. The module's status-ID correlation
+assumes its supported WCN6855 single TCL ring; extending this module to
+multi-ring hardware requires ring-qualified correlation. Unknown firmware
+statuses that retain hardware/DMA ownership retain the host charge until a
+terminal event or lifecycle recovery; the module adds no timeout that frees
+hardware-owned TX data.
+
 **Open / stop** (`ieee80211_do_open` / `ieee80211_do_stop`):
 `register_pci` installs a registration-fenced
 `narf_net::iface::set_open_stop_target` containing a weak reference to that

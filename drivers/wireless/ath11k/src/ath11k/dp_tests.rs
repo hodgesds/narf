@@ -2295,14 +2295,17 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
         wbm_htt(ids[2], 0, 0x22, Some(3)),               // HTT OK
         wbm_htt(ids[3], 1, 0, None),                     // HTT DROP
         wbm_htt(ids[4], 2, 0, Some(9)),                  // HTT TTL
-        wbm_htt(ids[5], 3, 0, None),                     // HTT REINJ: freed silently
+        wbm_htt(ids[5], 3, 0, None),                     // HTT REINJ: terminal drop
         wbm_tqm(0x8_0000 | (40 << 2), 0, 0, 1, 0, 0, 0), // unknown msdu
     ];
     for e in ents {
         check!(comp.produce(&r.io, &e), "completion");
     }
     let c = r.dp.tx_completion_handler(&mut r.hal, &r.io, 0);
-    check!(c.len() == 5, "two TQM + three HTT completions reported");
+    check!(
+        c.len() == 6,
+        "every released buffer reports terminal ownership"
+    );
     check!(
         c[0].acked
             && c[0].status == 0
@@ -2332,6 +2335,10 @@ fn smoke_ath11k_dp_tx_completion_decode() -> TestResult {
     check!(
         !c[4].acked && c[4].status == 2 && c[4].peer_id == 9,
         "HTT TTL"
+    );
+    check!(
+        !c[5].acked && c[5].status == 3 && c[5].peer_id == 0xffff && c[5].len == 64,
+        "HTT REINJ releases a terminal dropped frame"
     );
     // A FIFO of 8 (head 0, tail 7) takes 6 per pass; the 7th waits.
     check!(

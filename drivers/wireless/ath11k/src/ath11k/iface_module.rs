@@ -86,6 +86,10 @@ mod ffi {
             tx_callback: usize,
             out_ifindex: *mut u32,
         ) -> i32;
+        pub fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32;
+        pub fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
+        pub fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32;
+        pub fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32;
         pub fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32;
         pub fn narf_wireless_open_with_event(
             dev: u64,
@@ -164,10 +168,6 @@ enum ExtOp {
     },
 }
 
-/// Frames the TX pump hands the TXQs per runtime step (`NAPI_POLL_WEIGHT`).
-const TX_BATCH: usize = 64;
-/// TX frames queued between the stack and the pump.
-const TX_QUEUE_MAX: usize = 512;
 const ENOBUFS: i32 = -105;
 
 /// The station netdev of the module build.
@@ -193,7 +193,10 @@ pub struct ModuleNetdev {
     /// The station was open when system suspend closed it; resume reopens
     /// it (`ieee80211_reconfig` for an interface still IFF_UP).
     reopen: AtomicBool,
-    tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    tx: IrqSafeSpinLock<super::ko_tx::CopyTx>,
+    /// Serializes async submission/completion with lifecycle queue resets.
+    tx_gate: Mutex<()>,
+    tx_paused: AtomicBool,
     /// Rung by [`tx_callback`] (and on teardown) for the parked TX pump.
     tx_bell: super::ko_policy::Doorbell,
     /// Rung by the host's `SCAN_ABORT` for the scan in flight.
@@ -387,6 +390,30 @@ impl ModuleNetdev {
         if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
         }
+        self.tx_paused.store(true, Ordering::Release);
+        let _tx_gate = self.tx_gate.lock().await;
+        // Recovery, suspend or removal may have won the gate while we waited.
+        if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
+            return Err(WirelessError::HardwareError);
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            return Err(WirelessError::Busy);
+        }
+        if self.tx_quiesce() != 0 {
+            self.tx_fail("quiescing TX for association failed").await;
+            return Err(WirelessError::HardwareError);
+        }
+        // Frames admitted on the old association cannot cross into new keys.
+        self.tx_cancel().await;
+        let result = self.associate_mac(req).await;
+        if self.tx_reset(1) != 0 {
+            self.tx_fail("reopening TX after association failed").await;
+            return Err(WirelessError::HardwareError);
+        }
+        result
+    }
+
+    async fn associate_mac(&self, req: AssociateRequest) -> Result<(), WirelessError> {
         let mut m = self.mac.lock().await;
         if !self.ensure_open(&mut m).await {
             return Err(WirelessError::HardwareError);
@@ -427,6 +454,13 @@ impl ModuleNetdev {
 
     /// Disconnect (the built-in netdev's `disassociate`).
     pub async fn disassociate(&self) -> Result<(), WirelessError> {
+        self.tx_paused.store(true, Ordering::Release);
+        let _tx_gate = self.tx_gate.lock().await;
+        if self.tx_quiesce() != 0 {
+            self.tx_fail("quiescing TX for disconnect failed").await;
+            return Err(WirelessError::HardwareError);
+        }
+        self.tx_cancel().await;
         let mut m = self.mac.lock().await;
         if m.link().is_some() {
             self.shared.flush_queues_for(self.vdev_id, true).await;
@@ -435,6 +469,10 @@ impl ModuleNetdev {
         let why = m.take_disconnect();
         drop(m);
         self.link_down(why);
+        if self.tx_reset(1) != 0 {
+            self.tx_fail("reopening TX after disconnect failed").await;
+            return Err(WirelessError::HardwareError);
+        }
         r
     }
 
@@ -577,6 +615,94 @@ impl ModuleNetdev {
         }
     }
 
+    /// The built-in station_info's existing completion/rate/signal sample.
+    /// Both locks are observational try-locks, dropped before any report.
+    /// Missing firmware samples remain absent rather than invented values.
+    fn station_record(&self) -> Option<narf_wireless::module_wire::StationRecord> {
+        let rt = self.shared.try_lock()?;
+        let stats = rt.stats;
+        let vdev = rt.vdev(self.vdev_id)?;
+        let ack_signal_dbm = vdev.link.last_ack_signal.map(|s| s.clamp(-128, 127) as i8);
+        let last_tx_rate = vdev.link.last_tx_rate;
+        let last_ppdu_tx_rate = vdev.link.last_ppdu_tx_rate;
+        let last_rx_rate = vdev.link.last_rx_rate;
+        let tx_duration_us = vdev.link.tx_duration_us;
+        let last_ppdu_signal_dbm = vdev.link.last_ppdu_signal_dbm;
+        let ppdu_signal_avg_dbm = vdev.link.ppdu_signal_avg_dbm;
+        let chain_signal_dbm = vdev.link.chain_signal_dbm;
+        let rx_duration_us = vdev.link.rx_duration_us;
+        drop(rt);
+        let m = self.mac.try_lock()?;
+        let bssid = m.connected_bssid()?;
+        let l = m.link()?;
+        let beacon_signal_avg_dbm = if l.beacon_signal_count >= 4 {
+            l.beacon_signal_ewma
+                .map(|ewma| -((ewma / 16) as i32))
+                .map(|signal| signal.clamp(-128, 127) as i8)
+        } else {
+            None
+        };
+        Some(narf_wireless::module_wire::StationRecord {
+            bssid,
+            info: narf_wireless::StationInfo {
+                signal_dbm: last_ppdu_signal_dbm
+                    .or_else(|| l.last_signal.map(|s| s.clamp(-128, 127) as i8)),
+                signal_avg_dbm: ppdu_signal_avg_dbm.or(beacon_signal_avg_dbm),
+                chain_signal_dbm,
+                ack_signal_dbm,
+                tx_bitrate: last_ppdu_tx_rate.or_else(|| {
+                    last_tx_rate.and_then(|raw| super::runtime::tx_rate_info(raw, l.sta.rx_nss))
+                }),
+                rx_bitrate: last_rx_rate.and_then(super::runtime::rx_rate_info),
+                tx_packets: Some(stats.tx_status_acked.saturating_add(stats.tx_status_noack)),
+                tx_retries: Some(stats.tx_retries),
+                tx_failed: Some(stats.tx_status_noack),
+                tx_duration_us: Some(tx_duration_us),
+                rx_duration_us: Some(rx_duration_us),
+                rx_packets: Some(stats.rx_data.saturating_add(stats.rx_eapol)),
+                ..Default::default()
+            },
+            connected_ms: None,
+        })
+    }
+
+    /// Publish cached station observations at a bounded diagnostic cadence,
+    /// through the existing WIFI-v2 extension. Never requests hardware stats,
+    /// changes power save or polls a register. No serial logging on this path.
+    async fn station_reports(self: Arc<Self>) {
+        use narf_wireless::module_wire as wire;
+        loop {
+            narf_module_rt::time::sleep_ms(5_000).await;
+            if self.dead.load(Ordering::Acquire) || self.shared.is_dead() {
+                return;
+            }
+            if self.suspended.load(Ordering::Acquire) || !self.link_up() {
+                continue;
+            }
+            let Some(record) = self.station_record() else {
+                continue;
+            };
+            let _ = self.report(wire::OP_STATION_INFO, &wire::encode_station_record(&record));
+            let in_use = self.shared.operating_channels();
+            let survey: Vec<_> = self
+                .shared
+                .bss_surveys()
+                .into_iter()
+                .map(|sample| narf_wireless::SurveyInfo {
+                    frequency_mhz: sample.frequency_mhz,
+                    noise_dbm: Some(sample.noise_dbm),
+                    in_use: in_use.contains(&sample.frequency_mhz),
+                    time_ms: Some(sample.time_ms),
+                    time_busy_ms: Some(sample.time_busy_ms),
+                    time_rx_ms: sample.time_rx_ms,
+                    time_tx_ms: sample.time_tx_ms,
+                    time_scan_ms: None,
+                })
+                .collect();
+            let _ = self.report(wire::OP_SURVEY, &wire::encode_survey(&survey));
+        }
+    }
+
     /// One pass of the runtime loop (the built-in `service_once`, station
     /// subset): RX delivery, firmware notices, MAC housekeeping, link loss.
     pub async fn service_once(&self) -> usize {
@@ -596,6 +722,7 @@ impl ModuleNetdev {
             self.run_ext_ops(&mut m).await;
             let loss = m.poll().await;
             let ctrl = m.take_control_port_rx();
+            let surveys = m.take_bss_survey();
             if !ctrl.is_empty() {
                 self.deliver_control_port(ctrl);
             }
@@ -606,15 +733,41 @@ impl ModuleNetdev {
             } else {
                 None
             };
-            drop(m);
-            if loss.is_some() {
+            let lost = linked.is_none() && self.link_up();
+            if lost {
+                // Publish loss before dropping MAC: a gated association may
+                // already be waiting for that guard and must observe the loss.
+                self.tx_paused.store(true, Ordering::Release);
+                self.link_down(why);
+            } else if loss.is_some() {
                 self.shared.lock().await.purge_txqs_for(self.vdev_id);
+            }
+            drop(m);
+            for survey in surveys {
+                self.shared.update_bss_survey(survey);
             }
             if scan_idle && self.shared.owns_scan(self.vdev_id) {
                 self.shared.release_scan(self.vdev_id);
             }
-            if linked.is_none() && self.link_up() {
-                self.link_down(why);
+            if lost {
+                // Preserve gate→MAC order. A newer association or suspend may
+                // win this gate; stale loss cleanup must not cancel that link
+                // or reopen its suspended queue.
+                let _tx_gate = self.tx_gate.lock().await;
+                if super::ko_tx::link_loss_cleanup_needed(
+                    self.link_up(),
+                    self.suspended.load(Ordering::Acquire),
+                    self.dead.load(Ordering::Acquire) || self.shared.is_dead(),
+                ) {
+                    if self.tx_quiesce() != 0 {
+                        self.tx_fail("quiescing TX after link loss failed").await;
+                        return n;
+                    }
+                    self.tx_cancel().await;
+                    if self.tx_reset(1) != 0 {
+                        self.tx_fail("reopening TX after link loss failed").await;
+                    }
+                }
             }
         }
         n
@@ -633,6 +786,13 @@ impl ModuleNetdev {
     /// ([`super::ko_policy::restart_disconnect`]). `true` when the radio came
     /// back.
     async fn recover(&self, notice: FwNotice) -> bool {
+        self.tx_paused.store(true, Ordering::Release);
+        let _tx_gate = self.tx_gate.lock().await;
+        if self.tx_quiesce() != 0 {
+            self.tx_fail("quiescing TX for recovery failed").await;
+            return false;
+        }
+        self.tx_cancel().await;
         log(format_args!("firmware crashed ({:?}), recovering", notice));
         let mut m = self.mac.lock().await;
         let was_open = m.vif().is_some();
@@ -645,7 +805,7 @@ impl ModuleNetdev {
                     // device (Linux: "failed to reconfigure driver on crash
                     // recovery"); nothing can reach the firmware any more.
                     drop(m);
-                    self.give_up("firmware recovery failed");
+                    self.tx_fail("firmware recovery failed").await;
                     return false;
                 }
             };
@@ -668,13 +828,18 @@ impl ModuleNetdev {
         drop(m);
         if !opened {
             self.shared.park(Box::new(()));
-            self.give_up("reopening the station after recovery failed");
+            self.tx_fail("reopening the station after recovery failed")
+                .await;
             return false;
         }
         super::future_heap::build(|| self.shared.reconfig_complete()).await;
         let bssid = self.connected().unwrap_or([0; 6]);
         if let Some(why) = super::ko_policy::restart_disconnect(self.link_up(), bssid) {
             self.link_down(Some(why));
+        }
+        if self.tx_reset(1) != 0 {
+            self.tx_fail("reopening TX after recovery failed").await;
+            return false;
         }
         platform::diag::note_wifi_recovered();
         true
@@ -732,12 +897,7 @@ impl ModuleNetdev {
             g.drop_vdev_mgmt(self.vdev_id);
             if let Some(vdev) = g.vdev_mut(self.vdev_id) {
                 vdev.link.vif = None;
-                let pending: Vec<u32> = vdev.ack_frames.ids().collect();
-                for id in pending {
-                    vdev.ack_frames.remove(id);
-                    vdev.ack_status
-                        .push_back((id, super::txq::TxStatus::DROPPED));
-                }
+                vdev.fail_ack_statuses();
             }
         }
         if self.shared.release_radio_mac() {
@@ -767,6 +927,13 @@ impl ModuleNetdev {
         if self.suspended.load(Ordering::Acquire) {
             return Err(super::mac::errno::EBUSY);
         }
+        self.tx_paused.store(true, Ordering::Release);
+        let _tx_gate = self.tx_gate.lock().await;
+        if self.tx_quiesce() != 0 {
+            self.tx_fail("quiescing TX for suspend failed").await;
+            return Err(super::runtime::EIO);
+        }
+        self.tx_cancel().await;
         let open = {
             let mut m = self.mac.lock().await;
             let open = m.vif().is_some();
@@ -781,7 +948,15 @@ impl ModuleNetdev {
                 let mut m = self.mac.lock().await;
                 let _ = self.ensure_open(&mut m).await;
             }
+            if self.tx_reset(1) != 0 {
+                self.tx_fail("reopening TX after suspend abort failed")
+                    .await;
+            }
             return Err(errno);
+        }
+        if self.tx_reset(2) != 0 {
+            self.tx_fail("suspending TX accounting failed").await;
+            return Err(super::runtime::EIO);
         }
         self.reopen.store(open, Ordering::Release);
         self.suspended.store(true, Ordering::Release);
@@ -797,6 +972,7 @@ impl ModuleNetdev {
     /// reopens the station if it was up; association is userspace's, as
     /// cfg80211 left it at suspend. A failed resume gives the radio up.
     pub async fn system_resume(&self) -> Result<(), i32> {
+        let _tx_gate = self.tx_gate.lock().await;
         if !self.suspended.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
@@ -804,7 +980,7 @@ impl ModuleNetdev {
             match super::future_heap::build(|| self.shared.resume_after_system_suspend()).await {
                 Ok(dev) => dev,
                 Err(e) => {
-                    self.give_up("firmware restart after resume failed");
+                    self.tx_fail("firmware restart after resume failed").await;
                     return Err(e.errno);
                 }
             };
@@ -827,10 +1003,15 @@ impl ModuleNetdev {
         drop(m);
         if !opened {
             self.shared.park(Box::new(()));
-            self.give_up("reopening the station after resume failed");
+            self.tx_fail("reopening the station after resume failed")
+                .await;
             return Err(super::runtime::EIO);
         }
         super::future_heap::build(|| self.shared.reconfig_complete()).await;
+        if self.tx_reset(1) != 0 {
+            self.tx_fail("reopening TX after resume failed").await;
+            return Err(super::runtime::EIO);
+        }
         log(format_args!("resumed"));
         Ok(())
     }
@@ -845,6 +1026,11 @@ impl ModuleNetdev {
     /// (now, or already for system sleep); `false` when the runtime gave
     /// the device up and only the register reset is left.
     async fn power_down(&self, deinit: bool) -> bool {
+        self.tx_paused.store(true, Ordering::Release);
+        let _tx_gate = self.tx_gate.lock().await;
+        let _ = self.tx_quiesce();
+        self.tx_cancel().await;
+        let _ = self.tx_reset(0);
         self.dead.store(true, Ordering::Release);
         // The parked TX pump sees `dead` and ends.
         self.tx_bell.ring();
@@ -879,35 +1065,143 @@ impl ModuleNetdev {
             if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
                 return;
             }
+            // A continuously pending CE/DP interrupt makes wait() ready
+            // immediately. Return Pending once per service pass so the
+            // module executor's MAX_PASSES also bounds a busy radio.
+            narf_module_rt::time::yield_now().await;
             self.shared.irq.wait(self.shared.slice_ms).await;
         }
     }
 
-    /// The TX pump: frames the stack queued → the runtime's per-AC TXQs,
-    /// at most [`TX_BATCH`] per step. With nothing queued it parks on the
-    /// doorbell [`tx_callback`] rings (dp audit F12: it used to re-arm a
-    /// 1 ms sleep forever).
+    /// Caller pauses the pump and takes `tx_gate` before closing admissions.
+    /// A callback already in flight finishes before quiesce returns. Retain the
+    /// gate through reset/reopen; never hold the IRQ-safe TX lock over await.
+    fn tx_quiesce(&self) -> i32 {
+        self.tx_paused.store(true, Ordering::Release);
+        // SAFETY: this is our registered netdev and copy-mode queue.
+        unsafe { ffi::narf_netif_tx_quiesce(platform::device(), self.ifindex) }
+    }
+
+    /// Permanent logical queue failure. Hardware DMA remains owned by Shared
+    /// if the device could not stop, independently of discarded host charges.
+    async fn tx_fail(&self, why: &str) {
+        self.give_up(why);
+        let _ = self.tx_quiesce();
+        self.tx_cancel().await;
+        let _ = self.tx_reset(0);
+    }
+
+    async fn tx_cancel(&self) {
+        let ids = self.tx.lock().cancel_ids();
+        if !self.shared.is_dead() {
+            self.shared
+                .cancel_eth_tx_status_for(self.vdev_id, &ids)
+                .await;
+        }
+        self.tx.lock().clear();
+    }
+
+    /// Reset host accounting only after cancelling our status ownership.
+    /// running=2 retains a resumable stopped queue (system sleep).
+    fn tx_reset(&self, running: u32) -> i32 {
+        // Publish admission capacity before the host's reset wake: it can
+        // synchronously re-enter tx_callback. The host still excludes enqueue
+        // until it has reopened its queue; tx_gate excludes the async pump.
+        if running == 1 {
+            self.tx_paused.store(false, Ordering::Release);
+        }
+        // SAFETY: admission was quiesced and the TX gate excludes the pump.
+        let rc = unsafe { ffi::narf_netif_tx_reset(platform::device(), self.ifindex, running) };
+        if rc != 0 {
+            self.tx_paused.store(true, Ordering::Release);
+        } else if running == 1 {
+            self.tx_bell.ring();
+        }
+        rc
+    }
+
+    /// Keep host charges until terminal runtime/HW status. Even when hardware
+    /// completes out of order, only the contiguous FIFO prefix is reported to
+    /// the copy-mode host queue. Each poll submits/checks at most one batch.
     async fn tx_pump(self: Arc<Self>) {
         loop {
-            if self.dead.load(Ordering::Acquire) {
-                return;
-            }
-            let batch: Vec<(Vec<u8>, bool, bool)> = {
-                let mut q = self.tx.lock();
-                let n = q.len().min(TX_BATCH);
-                q.drain(..n).map(|f| (f, false, false)).collect()
+            let (queued, pending) = {
+                let _gate = self.tx_gate.lock().await;
+                if self.dead.load(Ordering::Acquire) || self.shared.is_dead() {
+                    let _ = self.tx_quiesce();
+                    self.tx_cancel().await;
+                    let _ = self.tx_reset(0);
+                    return;
+                }
+                if self.tx_paused.load(Ordering::Acquire) {
+                    (false, false)
+                } else {
+                    let batch = self.tx.lock().take_batch();
+                    let (tickets, frames): (Vec<_>, Vec<_>) =
+                        batch.into_iter().map(|q| (q.ticket, q.frame)).unzip();
+                    let submitted = if self.link_up() {
+                        self.shared
+                            .enqueue_eth_tx_status_batch_for(self.vdev_id, frames)
+                            .await
+                    } else {
+                        alloc::vec![Err(super::runtime::ENOTCONN); tickets.len()]
+                    };
+                    {
+                        let mut q = self.tx.lock();
+                        for (ticket, status) in tickets.into_iter().zip(submitted) {
+                            q.submitted(ticket, status);
+                        }
+                    }
+                    let ids = self.tx.lock().poll_ids();
+                    let status_ids: Vec<_> = ids.iter().map(|(_, id)| *id).collect();
+                    let completed = self
+                        .shared
+                        .take_eth_tx_status_batch_for(self.vdev_id, &status_ids)
+                        .await;
+                    {
+                        let mut q = self.tx.lock();
+                        for (id, _) in completed {
+                            if let Some((ticket, _)) = ids.iter().find(|(_, known)| *known == id) {
+                                q.terminal(*ticket);
+                            }
+                        }
+                    }
+                    let (packets, bytes) = self.tx.lock().retirable();
+                    if packets != 0 {
+                        // The host wake may synchronously call tx_callback.
+                        // Publish the released slots first, off the host lock.
+                        // An unexpected host error permanently fails both sides.
+                        self.tx.lock().retire(packets);
+                        // SAFETY: exact original lengths, in admission order;
+                        // neither the module TX lock nor runtime lock is held.
+                        let rc = unsafe {
+                            ffi::narf_netif_tx_complete(
+                                platform::device(),
+                                self.ifindex,
+                                packets,
+                                bytes,
+                            )
+                        };
+                        if rc != 0 {
+                            self.tx_fail("TX completion accounting failed").await;
+                            return;
+                        }
+                    }
+                    let q = self.tx.lock();
+                    (q.has_queued(), q.has_pending())
+                }
             };
-            if batch.is_empty() {
+            // Mutex acquisition and IRQ wait can both be immediately ready.
+            // The module executor must regain control after every bounded pass.
+            narf_module_rt::time::yield_now().await;
+            if queued {
+                continue;
+            }
+            if pending {
+                self.shared.irq.wait(self.shared.slice_ms).await;
+            } else {
                 self.tx_bell.wait().await;
-                continue;
             }
-            if !self.link_up() {
-                continue;
-            }
-            let _ = self
-                .shared
-                .tx_frames_with_flags_for(self.vdev_id, batch)
-                .await;
         }
     }
 }
@@ -945,12 +1239,13 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
         return ENOBUFS;
     }
     // SAFETY: the bridge lends `len` readable bytes for the call.
-    let bytes = unsafe { core::slice::from_raw_parts(frame, len) }.to_vec();
+    let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
     let mut q = dev.tx.lock();
-    if q.len() >= TX_QUEUE_MAX {
-        return ENOBUFS;
+    if dev.tx_paused.load(Ordering::Acquire) || !q.admit(bytes) {
+        // Copy-mode host interprets EAGAIN as queue backpressure. It retains
+        // the frame/charge and retries only after completion/reset wakes it.
+        return -11;
     }
-    q.push_back(bytes);
     drop(q);
     dev.tx_bell.ring();
     0
@@ -1259,7 +1554,8 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
         | wifi::FLAG_SAE_OFFLOAD
         | wifi::FLAG_REPORTS_DISCONNECT
         | wifi::FLAG_POWER_SAVE
-        | wifi::FLAG_EXTERNAL_SME;
+        | wifi::FLAG_EXTERNAL_SME
+        | narf_wireless::module_wire::FLAG_EXTENDED;
     // `ath11k_mac_register`: NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR when the
     // firmware has WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT.
     if m.supports_scan_random_mac() {
@@ -1278,6 +1574,7 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
         out.push(0);
         out.extend_from_slice(list);
     }
+    out.extend_from_slice(&narf_wireless::module_wire::ext::STATION_STATS.to_le_bytes());
     out
 }
 
@@ -1339,7 +1636,9 @@ pub fn register_pci_module(
         dead: AtomicBool::new(false),
         suspended: AtomicBool::new(false),
         reopen: AtomicBool::new(false),
-        tx: IrqSafeSpinLock::new(VecDeque::new()),
+        tx: IrqSafeSpinLock::new(super::ko_tx::CopyTx::new()),
+        tx_gate: Mutex::new(()),
+        tx_paused: AtomicBool::new(false),
         tx_bell: super::ko_policy::Doorbell::new(),
         scan_abort: super::ko_policy::Doorbell::new(),
         power_save: AtomicBool::new(true),
@@ -1347,6 +1646,16 @@ pub fn register_pci_module(
         ext_ops: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new((Vec::new(), 0)),
     });
+    // Enable the host FIFO before publishing NETDEV or starting producers.
+    // SAFETY: the netdev registered above belongs to this device.
+    let rc = unsafe { ffi::narf_netif_enable_tx_queue(dev_token, ifindex, super::ko_tx::RING_LEN) };
+    if rc != 0 {
+        dev.dead.store(true, Ordering::Release);
+        log(format_args!(
+            "TX queue registration refused ({rc}); no usable wlan interface"
+        ));
+        return String::from("wlan?");
+    }
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);
     if rc != 0 {
         log(format_args!("wiphy registration refused ({rc})"));
@@ -1363,6 +1672,7 @@ pub fn register_pci_module(
         d.run().await;
     });
     platform::spawn(dev.clone().tx_pump());
+    platform::spawn(dev.clone().station_reports());
     match super::autoconnect::parse_params() {
         Ok(Some(cfg)) => {
             log(format_args!("autoconnect {:?}", cfg));

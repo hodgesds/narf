@@ -4509,8 +4509,8 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_tx_status_rules);
 /// the WBM release the device writes — TQM FRAME_ACKED (ACK, -55 dBm),
 /// TQM REMOVE_TX (no ACK), firmware HTT_TX_COMP OK / DROP / TTL (the
 /// EAPOL / null-data path), an invalid or unknown peer id (dropped), a
-/// REINJECT release (no status at all, as Linux: the wait times out and
-/// the ack id is freed); a purged or interface-down frame reports
+/// REINJECT/INSPECT releases (the discarded frame reports terminal dropped
+/// ownership); a purged or interface-down frame reports
 /// dropped; frames without a request only feed the counters.
 fn smoke_ath11k_int_tx_status() -> TestResult {
     use super::dp_ring::{htt_comp, tqm};
@@ -4531,7 +4531,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         };
         let peer = AP_PEER_ID as u32;
         let before_status = run!(u.shared.lock()).stats;
-        let cases: [(&str, TxRel, Result<TxStatus, i32>); 8] = [
+        let cases: [(&str, TxRel, Result<TxStatus, i32>); 9] = [
             (
                 "TQM acked",
                 TxRel::Tqm {
@@ -4602,7 +4602,16 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
                     rssi: 0,
                     peer: Some(peer),
                 },
-                Err(runtime::ETIMEDOUT),
+                Ok(TxStatus::DROPPED),
+            ),
+            (
+                "HTT INSPECT",
+                TxRel::Htt {
+                    status: htt_comp::INSPECT,
+                    rssi: 0,
+                    peer: Some(peer),
+                },
+                Ok(TxStatus::DROPPED),
             ),
         ];
         for (what, rel, want) in cases {
@@ -4627,7 +4636,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
             ensure!(
                 g.stats.tx_status_acked == before_status.tx_status_acked + 2
                     && g.stats.tx_status_noack == before_status.tx_status_noack + 3
-                    && g.stats.tx_status_dropped == before_status.tx_status_dropped + 2
+                    && g.stats.tx_status_dropped == before_status.tx_status_dropped + 4
                     && g.stats.tx_retries == before_status.tx_retries + 3,
                 "station completions count ACKs, failures and valid-peer retries"
             );
@@ -4657,7 +4666,7 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         };
         let purged_status = {
             let mut g = run!(u.shared.lock());
-            g.vdev_mut(0).unwrap().ack_status.pop_front()
+            g.vdev_mut(0).unwrap().take_ack_status(id).map(|s| (id, s))
         };
         ensure!(
             purged_status.is_some_and(|(i, s)| i == id && s == TxStatus::DROPPED),
@@ -4675,16 +4684,16 @@ fn smoke_ath11k_int_tx_status() -> TestResult {
         ensure!(
             g.vdev_mut(0)
                 .unwrap()
-                .ack_status
-                .pop_front()
-                .is_some_and(|(i, s)| i == id && s == TxStatus::DROPPED)
+                .take_ack_status(id)
+                .is_some_and(|s| s == TxStatus::DROPPED)
                 && g.vdev(0).unwrap().ack_frames.is_empty(),
             "interface down: dropped"
         );
         ensure!(
             g.tx_enqueue_status(eth.clone()) == Err(runtime::ENOTCONN)
-                && g.vdev(0).unwrap().ack_frames.is_empty(),
-            "no station: refused, ack id freed"
+                && g.vdev(0).unwrap().ack_frames.is_empty()
+                && g.vdev(0).unwrap().ack_status.is_empty(),
+            "no station: synchronous refusal leaves no asynchronous status owner"
         );
         Ok(())
     })
@@ -6773,4 +6782,149 @@ fn smoke_ath11k_native_sa_query_entropy_failure_sends_no_request() -> TestResult
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_native_sa_query_entropy_failure_sends_no_request
+);
+
+/// The module's batch API uses actual runtime TXQs/WBM status and collects
+/// only its own requested IDs; another control-port owner keeps its status.
+fn smoke_ath11k_int_copy_tx_status_batch_ownership() -> TestResult {
+    use super::txq::{reason, TxQueues};
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let eth = ipv4_frame(&GW, &OWN, 0, &[1]);
+        run!(u.shared.lock()).stop_queues(TxQueues::vif_queues(), reason::DRIVER);
+        let ids = run!(u.shared.enqueue_eth_tx_status_batch_for(
+            0,
+            alloc::vec![eth.clone(), eth.clone(), eth.clone()]
+        ));
+        let ids: Vec<u32> = ids
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(|_| "batch enqueue")?;
+        ensure!(ids.len() == 3, "batch omitted a frame status ID");
+        let control = run!(u.shared.enqueue_eth_tx_status_for(0, eth, false))
+            .map_err(|_| "control enqueue")?;
+        run!(u.shared.lock()).wake_queues(TxQueues::vif_queues(), reason::DRIVER);
+        pump(&u, 3);
+        let requested = [ids[1], ids[0]];
+        let late =
+            run!(u
+                .shared
+                .enqueue_eth_tx_status_for(0, ipv4_frame(&GW, &OWN, 0, &[2]), false))
+            .map_err(|_| "late control enqueue")?;
+        ensure!(
+            !ids.contains(&late) && late != control,
+            "completed but uncollected status ID was reused by another owner"
+        );
+        pump(&u, 3);
+        let selected = run!(u.shared.take_eth_tx_status_batch_for(0, &requested));
+        ensure!(
+            selected.len() == 2
+                && selected
+                    .iter()
+                    .all(|(id, _)| *id == ids[0] || *id == ids[1]),
+            "batch consumed another owner's status"
+        );
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, control)).is_some(),
+            "control status was stolen"
+        );
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, late)).is_some(),
+            "late control status was stolen"
+        );
+        let cancelled = [ids[2]];
+        run!(u.shared.cancel_eth_tx_status_for(0, &cancelled));
+        ensure!(
+            run!(u.shared.take_eth_tx_status_for(0, ids[2])).is_none(),
+            "cancel retained completed status"
+        );
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.vdev(0).unwrap().ack_frames.is_empty() && g.vdev(0).unwrap().ack_status.is_empty(),
+            "batch leaked status ownership"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_copy_tx_status_batch_ownership
+);
+
+/// Terminal status remains owned until collection. A timed-out caller may
+/// abandon its response while a queued frame still carries that same ID.
+fn smoke_ath11k_int_status_id_lifetime() -> TestResult {
+    use super::runtime::VdevRuntime;
+    use super::txq::TxStatus;
+    check(|| {
+        let mut v = VdevRuntime::default();
+        let first = v.ack_frames.alloc(None, 1, 3).map_err(|_| "first ID")?;
+        v.finish_ack_status(first, TxStatus::DROPPED);
+        let second = v.ack_frames.alloc(None, 1, 3).map_err(|_| "second ID")?;
+        ensure!(first != second, "uncollected terminal ID was recycled");
+        ensure!(
+            v.take_ack_status(first) == Some(TxStatus::DROPPED),
+            "owner could not collect terminal ID"
+        );
+        v.abandon_ack_status(second);
+        let new = v.ack_frames.alloc(None, 1, 3).map_err(|_| "recycled ID")?;
+        ensure!(
+            new != second,
+            "timeout recycled an ID still referenced by a frame"
+        );
+        v.finish_ack_status(second, TxStatus::DROPPED);
+        ensure!(
+            v.ack_frames.find(second).is_none() && v.take_ack_status(second).is_none(),
+            "abandoned terminal status retained ownership"
+        );
+        ensure!(
+            v.ack_frames.find(new).is_some(),
+            "late terminal status stole a new owner"
+        );
+        v.finish_ack_status(new, TxStatus::DROPPED);
+        v.fail_ack_statuses();
+        ensure!(
+            v.ack_status.len() == 1,
+            "purge duplicated a completed status"
+        );
+        ensure!(
+            v.take_ack_status(new).is_some() && v.ack_frames.is_empty(),
+            "final owner leaked"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_status_id_lifetime
+);
+
+/// Four-address Null is best effort with no status collector. Its requested
+/// ID must nevertheless remain reserved until its real WBM terminal event.
+fn smoke_ath11k_int_fire_and_forget_status_releases() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let before = run!(u.shared.lock()).stats.tx_nullfunc;
+        u.shared.push_op(runtime::SyncOp::StaFourAddr {
+            vdev_id: 0,
+            enabled: true,
+        });
+        pump(&u, 3);
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.stats.tx_nullfunc == before + 1,
+            "four-address Null was not submitted"
+        );
+        ensure!(
+            g.vdev(0).unwrap().ack_frames.is_empty() && g.vdev(0).unwrap().ack_status.is_empty(),
+            "fire-and-forget Null retained an uncollectable status ID"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_fire_and_forget_status_releases
 );

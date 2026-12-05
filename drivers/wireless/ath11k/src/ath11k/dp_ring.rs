@@ -3175,7 +3175,28 @@ impl Dp {
                     htt_comp::REINJ | htt_comp::INSPECT => {
                         // ath11k_dp_tx_free_txbuf
                         match tx.txbuf.remove(msdu_id) {
-                            Some(_) => {
+                            Some(b) => {
+                                // The existing policy frees REINJ/INSPECT
+                                // frames rather than reinjecting them. This
+                                // is terminal ownership even without an ACK:
+                                // requested-status senders must see the drop.
+                                out.push(TxCompletion {
+                                    ring: ring as u8,
+                                    msdu_id,
+                                    mac_id,
+                                    buf_rel_source: src,
+                                    status: st,
+                                    acked: false,
+                                    ack_rssi: 0,
+                                    ppdu_id: 0,
+                                    try_cnt: 0,
+                                    tid: 0,
+                                    peer_id: HTT_INVALID_PEER_ID,
+                                    flags: 0,
+                                    rate_stats: 0,
+                                    len: b.len,
+                                });
+                                self.stats.tx_completed += 1;
                                 if let Some(p) = self.pdev.as_mut() {
                                     p.num_tx_pending = p.num_tx_pending.saturating_sub(1);
                                 }

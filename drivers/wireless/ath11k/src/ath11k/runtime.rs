@@ -929,15 +929,59 @@ pub struct VdevRuntime {
     /// AP must never stop another concurrent vdev's traffic.
     pub txq: TxQueues,
     /// `local->ack_status_frames` for this vif: ACK id → TCL MSDU id.
+    /// None reserves an ID queued for submission or awaiting status collection.
     pub ack_frames: Idr<Option<u32>>,
     /// Completed requested TX statuses for this vif only.
     pub ack_status: VecDeque<(u32, TxStatus)>,
+    /// Timed-out owners: retain IDs while queued/HW references still exist,
+    /// then silently release at terminal status instead of reusing too soon.
+    ack_abandoned: Vec<u32>,
     /// Locally detected TKIP Michael failures awaiting the netdev's
     /// cfg80211 `MICHAEL_MIC_FAILURE` notification.
     pub mic_failures: VecDeque<MichaelMicFailure>,
     /// Monitor frames of this vdev's pdev while it is the monitor vdev
     /// (`ath11k_dp_rx_mon_deliver` → the monitor netdev).
     pub monitor_rx: VecDeque<super::dp_mon::MonRxFrame>,
+}
+
+impl VdevRuntime {
+    /// Terminal status retains its ID reservation until the original owner
+    /// collects it. Otherwise a new frame can reuse an ID whose old status
+    /// is still queued, and collection/cancellation can steal that new owner.
+    pub(crate) fn finish_ack_status(&mut self, id: u32, status: TxStatus) {
+        let Some(slot) = self.ack_frames.find_mut(id) else {
+            return;
+        };
+        *slot = None;
+        if self.ack_abandoned.contains(&id) {
+            self.ack_abandoned.retain(|known| *known != id);
+            self.ack_frames.remove(id);
+            return;
+        }
+        if !self.ack_status.iter().any(|(known, _)| *known == id) {
+            self.ack_status.push_back((id, status));
+        }
+    }
+    pub(crate) fn fail_ack_statuses(&mut self) {
+        let ids: Vec<_> = self.ack_frames.ids().collect();
+        for id in ids {
+            self.finish_ack_status(id, TxStatus::DROPPED);
+        }
+    }
+    pub(crate) fn abandon_ack_status(&mut self, id: u32) {
+        if self.take_ack_status(id).is_none()
+            && self.ack_frames.find(id).is_some()
+            && !self.ack_abandoned.contains(&id)
+        {
+            self.ack_abandoned.push(id);
+        }
+    }
+    pub(crate) fn take_ack_status(&mut self, id: u32) -> Option<TxStatus> {
+        let i = self.ack_status.iter().position(|(known, _)| *known == id)?;
+        let (_, status) = self.ack_status.remove(i)?;
+        self.ack_frames.remove(id);
+        Some(status)
+    }
 }
 
 /// Counters.
@@ -1444,7 +1488,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                     // `ieee80211_send_4addr_nullfunc`: best effort, no
                     // control-path waiter. The builder selects the exact
                     // 30-byte FromDS|ToDS Null frame from the state above.
-                    let _ = self.tx_nullfunc_status_for(vdev_id);
+                    if let Ok(id) = self.tx_nullfunc_status_for(vdev_id) {
+                        if let Some(vdev) = self.vdev_mut(vdev_id) {
+                            // Fire-and-forget owner: release on terminal TX,
+                            // never leave an uncollectable reserved status ID.
+                            vdev.abandon_ack_status(id);
+                        }
+                    }
                 }
             }
             SyncOp::FragsFlush { vdev_id, addr } => {
@@ -2000,11 +2050,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         // vif attached to this radio, not merely the first station vdev.
         for vdev in &mut self.vdevs {
             vdev.txq.stop(TxQueues::vif_queues(), txq::reason::DRIVER);
-            let pending: Vec<u32> = vdev.ack_frames.ids().collect();
-            for id in pending {
-                vdev.ack_frames.remove(id);
-                vdev.ack_status.push_back((id, TxStatus::DROPPED));
-            }
+            vdev.fail_ack_statuses();
         }
         self.mgmt = MgmtTx::default();
         for vdev in &mut self.vdevs {
@@ -2281,8 +2327,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 .ids()
                 .find(|&id| vdev.ack_frames.find(id) == Some(&Some(c.msdu_id)));
             if let Some(id) = ack_id {
-                vdev.ack_frames.remove(id);
-                vdev.ack_status.push_back((id, st));
+                vdev.finish_ack_status(id, st);
                 break;
             }
         }
@@ -2293,9 +2338,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     fn ack_dropped(&mut self, vdev_id: u32, ack_id: Option<u32>) {
         if let Some(id) = ack_id {
             if let Some(vdev) = self.vdev_mut(vdev_id) {
-                if vdev.ack_frames.remove(id).is_some() {
-                    vdev.ack_status.push_back((id, TxStatus::DROPPED));
-                }
+                vdev.finish_ack_status(id, TxStatus::DROPPED);
             }
         }
     }
@@ -2379,7 +2422,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             .ack_frames
             .alloc(None, txq::ACK_ID_START, txq::ACK_ID_END)
             .map_err(|_| ENOSPC)?;
-        self.tx_enqueue_ack(vdev_id, eth, false, no_encrypt, Some(id))?;
+        if let Err(errno) = self.tx_enqueue_ack(vdev_id, eth, false, no_encrypt, Some(id)) {
+            // An immediate rejection is returned synchronously: no caller
+            // owns this ID or will collect an async dropped status for it.
+            if let Some(vdev) = self.vdev_mut(vdev_id) {
+                vdev.ack_frames.remove(id);
+                vdev.ack_status.retain(|(ack_id, _)| *ack_id != id);
+            }
+            return Err(errno);
+        }
         Ok(id)
     }
 
@@ -4180,6 +4231,49 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         Ok(id)
     }
 
+    /// Copy-mode module data batch: reserve per-frame terminal status IDs,
+    /// then push/service once for the whole bounded batch. Returning from
+    /// this call transfers into TXQs; it does not complete host ownership.
+    pub async fn enqueue_eth_tx_status_batch_for(
+        &self,
+        vdev_id: u32,
+        frames: Vec<Vec<u8>>,
+    ) -> Vec<Result<u32, i32>> {
+        let mut g = self.lock().await;
+        let ids = frames
+            .into_iter()
+            .map(|eth| g.tx_enqueue_status_no_encrypt_for(vdev_id, eth, false))
+            .collect();
+        g.tx_push_for(vdev_id);
+        g.service();
+        ids
+    }
+
+    /// Collect only these requested statuses after one runtime service pass.
+    /// Control-port/probe statuses remain queued for their original owners.
+    pub async fn take_eth_tx_status_batch_for(
+        &self,
+        vdev_id: u32,
+        ids: &[u32],
+    ) -> Vec<(u32, TxStatus)> {
+        let mut g = self.lock().await;
+        g.service();
+        let mut completed = Vec::new();
+        if let Some(vdev) = g.vdev_mut(vdev_id) {
+            let owned: Vec<_> = vdev
+                .ack_status
+                .iter()
+                .filter_map(|(id, _)| ids.contains(id).then_some(*id))
+                .collect();
+            for id in owned {
+                if let Some(status) = vdev.take_ack_status(id) {
+                    completed.push((id, status));
+                }
+            }
+        }
+        completed
+    }
+
     /// Consume a completed requested-TX status without waiting. This is the
     /// asynchronous counterpart of [`Self::send_eth_tx_status_for`] for
     /// nl80211 control-port frames: an interface worker polls it between
@@ -4188,11 +4282,24 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         let mut g = self.lock().await;
         g.service();
         let vdev = g.vdev_mut(vdev_id)?;
-        let i = vdev
-            .ack_status
-            .iter()
-            .position(|(ack_id, _)| *ack_id == id)?;
-        vdev.ack_status.remove(i).map(|(_, status)| status)
+        vdev.take_ack_status(id)
+    }
+
+    /// Forget a copy-mode sender's requested status after its host queue has
+    /// been quiesced. This releases only the status ID: DMA remains owned by
+    /// the DP until its real completion or hardware teardown.
+    pub async fn cancel_eth_tx_status_for(&self, vdev_id: u32, ids: &[u32]) {
+        let mut g = self.lock().await;
+        // Purge and cancel under one runtime lock: a new control-port frame
+        // cannot reuse an old purged ID between these operations.
+        g.purge_txqs_for(vdev_id);
+        if let Some(vdev) = g.vdev_mut(vdev_id) {
+            for id in ids {
+                vdev.ack_frames.remove(*id);
+            }
+            vdev.ack_status.retain(|(id, _)| !ids.contains(id));
+            vdev.ack_abandoned.retain(|id| !ids.contains(id));
+        }
     }
 
     /// Drain this vdev's locally detected TKIP Michael failures. The
@@ -4209,7 +4316,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     /// Send an Ethernet frame asking for its TX status and wait ≤
     /// `timeout_ms` for it (`ieee80211_tx_control_port` with a cookie →
     /// `cfg80211_control_port_tx_status`, the mlme probe's
-    /// `ieee80211_sta_tx_notify`). `Err(ETIMEDOUT)` frees the ack id.
+    /// `ieee80211_sta_tx_notify`). Timeout abandons the response; its ID
+    /// remains reserved until queued/HW ownership reaches terminal status.
     pub async fn send_eth_tx_status(&self, eth: &[u8], timeout_ms: u32) -> Result<TxStatus, i32> {
         self.send_eth_tx_status_for(0, eth, timeout_ms).await
     }
@@ -4232,15 +4340,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         let r = self
             .wait_until(timeout_ms, |rt| {
                 let vdev = rt.vdev_mut(vdev_id)?;
-                let i = vdev.ack_status.iter().position(|(a, _)| *a == id)?;
-                vdev.ack_status.remove(i).map(|(_, s)| s)
+                vdev.take_ack_status(id)
             })
             .await;
         match r {
             Some(s) => Ok(s),
             None => {
                 if let Some(vdev) = self.lock().await.vdev_mut(vdev_id) {
-                    vdev.ack_frames.remove(id);
+                    vdev.abandon_ack_status(id);
                 }
                 Err(ETIMEDOUT)
             }
@@ -4248,7 +4355,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     }
 
     /// Send the mac80211 connection-monitor Null / QoS Null probe and
-    /// return its requested TX status. The ID is removed on timeout, just
+    /// return its requested TX status. Timeout abandons its response, just
     /// as [`Self::send_eth_tx_status`] does for a control-port frame.
     pub async fn probe_ap(&self, timeout_ms: u32) -> Result<TxStatus, i32> {
         self.probe_ap_for(0, timeout_ms).await
@@ -4265,15 +4372,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         let r = self
             .wait_until(timeout_ms, |rt| {
                 let vdev = rt.vdev_mut(vdev_id)?;
-                let i = vdev.ack_status.iter().position(|(a, _)| *a == id)?;
-                vdev.ack_status.remove(i).map(|(_, s)| s)
+                vdev.take_ack_status(id)
             })
             .await;
         match r {
             Some(s) => Ok(s),
             None => {
                 if let Some(vdev) = self.lock().await.vdev_mut(vdev_id) {
-                    vdev.ack_frames.remove(id);
+                    vdev.abandon_ack_status(id);
                 }
                 Err(ETIMEDOUT)
             }

@@ -507,3 +507,171 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_ko_external_sme_checks
 );
+
+/// The module copy-mode host charges remain outstanding during async
+/// submission and out-of-order device completion, not just FIFO admission.
+fn smoke_ath11k_ko_tx_ownership_frontier() -> TestResult {
+    use super::ko_tx::{CopyTx, BATCH, CAPACITY};
+    run_test(|| {
+        let mut q = CopyTx::new();
+        for _ in 0..CAPACITY {
+            ensure!(q.admit(&[0; 60]), "admission capacity too small");
+        }
+        ensure!(!q.admit(&[0; 60]), "full queue did not backpressure");
+        let batch = q.take_batch();
+        ensure!(
+            batch.len() == BATCH,
+            "submission exceeded its bounded batch"
+        );
+        ensure!(
+            !q.admit(&[0; 60]),
+            "async submission prematurely released host capacity"
+        );
+        let a = batch[0].ticket;
+        let b = batch[1].ticket;
+        q.submitted(a, Ok(11));
+        q.submitted(b, Ok(12));
+        q.terminal(b);
+        ensure!(
+            q.retirable() == (0, 0),
+            "out-of-order completion overtook FIFO head"
+        );
+        ensure!(
+            !q.admit(&[0; 60]),
+            "later completion freed capacity before FIFO retirement"
+        );
+        q.terminal(a);
+        ensure!(
+            q.retirable() == (2, 120),
+            "ordered byte/packet frontier is wrong"
+        );
+        q.retire(2);
+        ensure!(
+            q.admit(&[0; 70]) && q.admit(&[0; 80]),
+            "completion did not release exact slots"
+        );
+        ensure!(!q.admit(&[0; 60]), "completion released extra slots");
+        // Immediate runtime rejection is terminal, but cannot pass an older
+        // submitting frame. Purge/reset cancels waiting IDs and both FIFOs.
+        q.submitted(batch[2].ticket, Err(-107));
+        ensure!(
+            q.retirable() == (1, 60),
+            "runtime rejection did not become terminal"
+        );
+        q.submitted(batch[3].ticket, Ok(13));
+        ensure!(
+            q.cancel_ids() == alloc::vec![13],
+            "cancel missed or invented a live status ID"
+        );
+        let stale = batch[3].ticket;
+        q.clear();
+        ensure!(
+            !q.has_pending() && !q.has_queued(),
+            "reset retained source ownership"
+        );
+        ensure!(q.admit(&[0; 91]), "reset did not reopen capacity");
+        let new = q.take_batch().remove(0);
+        q.submitted(new.ticket, Ok(14));
+        q.terminal(stale);
+        ensure!(
+            q.retirable() == (0, 0),
+            "old completion retired a frame after reset"
+        );
+        q.terminal(new.ticket);
+        ensure!(
+            q.retirable() == (1, 91),
+            "reset lost the original Ethernet length"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_tx_ownership_frontier
+);
+
+/// A bounded scan rotates past an unfinished head rather than permanently
+/// hiding later device completions behind its first64 entries.
+fn smoke_ath11k_ko_tx_status_scan_rotates() -> TestResult {
+    use super::ko_tx::{CopyTx, BATCH};
+    run_test(|| {
+        let mut q = CopyTx::new();
+        for _ in 0..BATCH * 2 {
+            ensure!(q.admit(&[0; 60]), "admit");
+        }
+        let first = q.take_batch();
+        let second = q.take_batch();
+        for (i, frame) in first.iter().chain(&second).enumerate() {
+            q.submitted(frame.ticket, Ok(i as u32 + 1));
+        }
+        let first_ids = q.poll_ids();
+        let second_ids = q.poll_ids();
+        ensure!(
+            first_ids.len() == BATCH && second_ids.len() == BATCH,
+            "scan budget changed"
+        );
+        ensure!(
+            first_ids[0].1 == 1 && second_ids[0].1 == 65,
+            "scan starved later statuses"
+        );
+        for (ticket, _) in second_ids {
+            q.terminal(ticket);
+        }
+        ensure!(
+            q.retirable() == (0, 0),
+            "scan changed FIFO completion order"
+        );
+        for (ticket, _) in first_ids {
+            q.terminal(ticket);
+        }
+        ensure!(
+            q.retirable() == (128, 7680),
+            "out-of-order statuses lost byte ownership"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_tx_status_scan_rotates
+);
+
+/// Stale loss cleanup must not drop a newer association's admitted frames or
+/// reopen a queue after system suspend won the TX gate.
+fn smoke_ath11k_ko_loss_cleanup_lifecycle_winner() -> TestResult {
+    use super::ko_tx::{link_loss_cleanup_needed, CopyTx};
+    run_test(|| {
+        let mut q = CopyTx::new();
+        ensure!(q.admit(&[1; 60]), "old association admission");
+        // Loss publishes down/paused while holding MAC, then releases MAC to
+        // take TX gate. A new gated association wins, cancels old ownership,
+        // admits its own frames, and only then releases the gate.
+        q.clear();
+        ensure!(q.admit(&[2; 70]), "new association admission");
+        if link_loss_cleanup_needed(true, false, false) {
+            q.clear();
+        }
+        let new = q.take_batch();
+        ensure!(
+            new.len() == 1 && new[0].frame == [2; 70],
+            "stale loss erased the new association"
+        );
+        ensure!(
+            !link_loss_cleanup_needed(false, true, false),
+            "loss would reopen suspended TX"
+        );
+        ensure!(
+            !link_loss_cleanup_needed(false, false, true),
+            "loss would reopen failed/removed TX"
+        );
+        ensure!(
+            link_loss_cleanup_needed(false, false, false),
+            "active disconnected queue was not purged"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_loss_cleanup_lifecycle_winner
+);
