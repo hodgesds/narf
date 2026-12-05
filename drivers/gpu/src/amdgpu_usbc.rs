@@ -313,7 +313,7 @@ pub(crate) fn start() -> narf_init::InitResult {
     if !super::amdgpu::is_probed() || super::amdgpu::is_navi22() {
         return narf_init::InitResult::NotPresent;
     }
-    // An opted-in Phoenix handoff whose firmware is not in the initramfs
+    // A Phoenix handoff whose firmware is not in the initramfs
     // waits for the root filesystem (`amdgpu-phoenix-display`). Neither the
     // native start nor the DAL attach below may run first: the attach keeps
     // the mailbox for the rest of boot.

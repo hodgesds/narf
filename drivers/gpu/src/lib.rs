@@ -1366,7 +1366,7 @@ pub fn register_initcalls() {
 }
 
 /// Stage::Late initcalls that need the root filesystem's firmware: the
-/// deferred, opt-in Phoenix display handoff
+/// deferred Phoenix display handoff
 /// ([`amdgpu_phoenix_handoff::INITCALL`]). Kept out of
 /// [`register_initcalls`], which runs before the root filesystem is
 /// mounted; `bare_main` calls this after

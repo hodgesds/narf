@@ -176,15 +176,15 @@ fn finish(result: TestResult) -> TestResult {
     result
 }
 
-fn phoenix_native_display_gate_defaults_off() -> TestResult {
+fn phoenix_native_display_gate_defaults_on() -> TestResult {
     for cmdline in [
         "",
         "quiet splash",
         "amdgpu.native_display=1",
         "amdgpu.phoenix_native_display=maybe",
     ] {
-        if enabled(cmdline) {
-            return TestResult::Fail("the Phoenix handoff is on without an explicit opt-in");
+        if !enabled(cmdline) {
+            return TestResult::Fail("the Phoenix handoff is off without an explicit opt-out");
         }
     }
     for cmdline in [
@@ -202,9 +202,12 @@ fn phoenix_native_display_gate_defaults_off() -> TestResult {
     for cmdline in [
         "amdgpu.phoenix_native_display=0",
         "amdgpu.phoenix_native_display=off",
+        "amdgpu.phoenix_native_display=n",
+        "amdgpu.phoenix_native_display=no",
+        "amdgpu.phoenix_native_display=false",
     ] {
         if enabled(cmdline) {
-            return TestResult::Fail("an explicit off enabled the Phoenix handoff");
+            return TestResult::Fail("an explicit opt-out enabled the Phoenix handoff");
         }
     }
     // The other amdgpu options keep their defaults.
@@ -219,7 +222,7 @@ fn phoenix_native_display_gate_defaults_off() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/phoenix-handoff",
-    phoenix_native_display_gate_defaults_off
+    phoenix_native_display_gate_defaults_on
 );
 
 fn phoenix_handoff_firmware_follows_discovery() -> TestResult {
@@ -297,18 +300,20 @@ kernel_test_in!(
     phoenix_handoff_plan_matrix
 );
 
-/// Gate off: `prepare()` refuses at its first step even with the firmware
-/// in the registry, and `amdgpu-usbc` does not defer, so it takes the DAL
-/// attach it takes without firmware. The same controller under another
-/// family gets past the gate (to a later, firmware-free refusal), which is
-/// what shows the gate refused the Phoenix one.
+/// Gate off (opted out): `prepare()` refuses at its first step even with
+/// the firmware in the registry, and `amdgpu-usbc` does not defer, so it
+/// takes the DAL attach it takes without firmware. The same controller
+/// under another family gets past the gate (to a later, firmware-free
+/// refusal), which is what shows the gate refused the Phoenix one. This
+/// runs only on a boot that opts out: `prepare()` reads the live command
+/// line, and there is no seam to inject one.
 fn phoenix_gate_off_refuses_before_any_firmware() -> TestResult {
     if crate::amdgpu::is_probed() {
         return TestResult::Skip("a real controller owns the global slot");
     }
     let cmdline = narf_boot::args().raw();
     if enabled(cmdline) {
-        return TestResult::Skip("this boot opts in to the Phoenix handoff");
+        return TestResult::Skip("this boot does not opt out of the Phoenix handoff");
     }
     let _signer = TestSigner::trust();
     reset_registry();
@@ -348,10 +353,11 @@ kernel_test_in!(
     phoenix_gate_off_refuses_before_any_firmware
 );
 
-/// Gate on, firmware not in the initramfs: `amdgpu-usbc` defers, the
-/// deferred start requests both blobs from the root filesystem (`.bin.zst`
-/// through `lib -> usr/lib` and linux-firmware's alias), and the handoff
-/// can then start. Gate on with the initramfs copy: no deferral.
+/// Gate on (the default), firmware not in the initramfs: `amdgpu-usbc`
+/// defers, the deferred start requests both blobs from the root
+/// filesystem (`.bin.zst` through `lib -> usr/lib` and linux-firmware's
+/// alias), and the handoff can then start. Gate on with the initramfs
+/// copy: no deferral. An explicit opt-out never defers.
 fn phoenix_gate_on_requests_firmware_after_rootfs_scan() -> TestResult {
     if crate::amdgpu::is_probed() {
         return TestResult::Skip("a real controller owns the global slot");
@@ -360,8 +366,11 @@ fn phoenix_gate_on_requests_firmware_after_rootfs_scan() -> TestResult {
     reset_registry();
     let prior = crate::amdgpu::__test_swap_controller(Some(phoenix_gpu(PHOENIX_HAWKPOINT1)));
     let result = (|| {
-        if defer_with("quiet") {
-            return TestResult::Fail("deferred without the opt-in");
+        if defer_with("amdgpu.phoenix_native_display=0") {
+            return TestResult::Fail("deferred despite the opt-out");
+        }
+        if !defer_with("quiet") {
+            return TestResult::Fail("default-on did not defer without firmware");
         }
         if !defer_with(ON) || !DEFERRED.load(Ordering::Acquire) {
             return TestResult::Fail("gate on, firmware missing: amdgpu-usbc did not defer");
@@ -676,18 +685,22 @@ kernel_test_in!(
 
 fn native_graphics_excludes_a_second_smu_producer() -> TestResult {
     let native = "amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=1";
+    // Default-on: a bare accel request engages native display too.
+    let default_on = "amdgpu.rdna2_accel=1";
+    let opted_out = "amdgpu.phoenix_native_display=0 amdgpu.rdna2_accel=1";
     for did in [
         crate::amdgpu::PHOENIX_HAWKPOINT1,
         crate::amdgpu::PHOENIX1,
         crate::amdgpu::PHOENIX2,
     ] {
         if !owns_graphics_mailbox(crate::amdgpu::AMD_VENDOR, did, native)
+            || !owns_graphics_mailbox(crate::amdgpu::AMD_VENDOR, did, default_on)
             || owns_graphics_mailbox(
                 crate::amdgpu::AMD_VENDOR,
                 did,
                 "amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=0",
             )
-            || owns_graphics_mailbox(crate::amdgpu::AMD_VENDOR, did, "amdgpu.rdna2_accel=1")
+            || owns_graphics_mailbox(crate::amdgpu::AMD_VENDOR, did, opted_out)
         {
             return TestResult::Fail("native graphics mailbox ownership policy");
         }

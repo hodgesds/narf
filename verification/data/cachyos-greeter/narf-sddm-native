@@ -1,7 +1,15 @@
 #!/usr/bin/bash
 set -euo pipefail
 cmdline=" $(cat /proc/cmdline) "
-if [[ $cmdline != *' narf.disks=root-rw '* || $cmdline != *' amdgpu.phoenix_native_display=1 '* ]]; then
+opted_out=0
+for token in $cmdline; do
+    case $token in
+        amdgpu.phoenix_native_display=0|amdgpu.phoenix_native_display=off|\
+        amdgpu.phoenix_native_display=n|amdgpu.phoenix_native_display=no|\
+        amdgpu.phoenix_native_display=false) opted_out=1 ;;
+    esac
+done
+if [[ $cmdline != *' narf.disks=root-rw '* || $opted_out == 1 ]]; then
     exec /usr/bin/sddm "$@"
 fi
 umask 077
