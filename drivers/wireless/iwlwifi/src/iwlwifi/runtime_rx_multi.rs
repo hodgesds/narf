@@ -7,7 +7,6 @@
 use super::*;
 use zeroize::Zeroizing;
 
-pub(super) const QUEUES: u8 = 3; // fallback0 and two independently hashed data queues
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -99,8 +98,13 @@ impl Hardware {
             self.receive_queues.phase = Phase::Unsupported;
             return Ok(());
         }
+        // Total RX queues (fallback 0 plus RSS data queues) decided at
+        // probe time from the online CPU count (`Hardware::receive_queue_target`,
+        // Linux `num_rxqs` rule, cap 16); the RSS config, IVAR and pump all
+        // take this count, never a fixed constant.
+        let queues = self.receive_queue_target;
         let mut additional = Vec::new();
-        for queue in 1..QUEUES {
+        for queue in 1..queues {
             let mut rx = ReceiveQueue::for_queue(self.format, queue)?;
             rx.prepare_configuration()?;
             additional.push(rx);
@@ -117,7 +121,7 @@ impl Hardware {
             })
             .collect();
         let configure = super::super::rx_multi::queue_configuration(&addresses)?;
-        let rss = Zeroizing::new(super::super::rx_multi::rss_configuration(QUEUES, &key)?);
+        let rss = Zeroizing::new(super::super::rx_multi::rss_configuration(queues, &key)?);
         self.resources.extra_rx = additional;
         self.receive_queues.phase = Phase::Preparing;
         self.receive_queues._key = Some(key);
@@ -127,7 +131,7 @@ impl Hardware {
                 return Err("native additional-RFH receipt extent");
             }
             if let Some(interrupts) = &mut self.interrupts {
-                interrupts.receive_queues(QUEUES)?;
+                interrupts.receive_queues(queues)?;
             }
             #[cfg(any(test, feature = "kernel-test"))]
             let trace = self.resources.commands.trace.clone();

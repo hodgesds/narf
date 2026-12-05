@@ -49,6 +49,8 @@ mod ffi {
         ) -> u64;
         pub fn narf_dma_free(dev: u64, dma: u64) -> i32;
         pub fn narf_udelay(ns: u64) -> i32;
+        /// `num_online_cpus()` (KABI `narf_cpu_count`, `modules/src/kabi.rs`).
+        pub fn narf_cpu_count() -> u32;
         pub fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32;
         pub fn narf_mmio_write32(dev: u64, bar: u64, off: u64, val: u32) -> i32;
     }
@@ -63,6 +65,15 @@ pub mod narf_lib {
     }
     pub mod mutex {
         pub use narf_module_rt::sync::{Mutex, MutexGuard};
+    }
+    pub mod smp {
+        /// Online CPUs (`num_online_cpus()`) over the KABI, the same value
+        /// the built-in build reads from `narf_lib::smp::online_count()`.
+        pub fn online_count() -> u32 {
+            // SAFETY: `narf_cpu_count` is a pure KABI query; no buffer or
+            // device token crosses the call.
+            unsafe { super::super::ffi::narf_cpu_count() }
+        }
     }
     pub mod id {
         /// Allocation domain. A module allocates in its own effective domain

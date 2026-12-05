@@ -746,6 +746,13 @@ pub struct Hardware {
     protected_tx: u64,
     rx_epoch: rx_epoch::State,
     receive_queues: rx_multi::State,
+    /// Total RX queues (fallback queue 0 plus RSS data queues) decided at
+    /// probe time from the online CPU count
+    /// (`super::rx_multi::receive_queue_count_for`); `prepare_receive_queues`
+    /// allocates exactly this many rings. Fixed for the transport's life:
+    /// Linux likewise fixes `num_rxqs` at probe and does not resize it on
+    /// CPU hotplug, and firmware restarts reuse this target.
+    receive_queue_target: u8,
     sources: Option<source::Assets>,
     rf_policy: Option<super::mld_policy::Authority>,
     /// Retained firmware scan ownership. A received CHUB/MCC change must
@@ -814,6 +821,13 @@ impl Hardware {
         if !sc && sc_identity.is_some() {
             return Err("Sc firmware binding on another PCI profile");
         }
+        // Total RX queues for this boot's online CPU count (Linux `num_rxqs`
+        // rule, capped at the 16-queue hardware max). Read once here: the
+        // fixture model pins 3 explicitly (runtime_model.rs), and a live
+        // topology read inside `prepare_receive_queues` would make the
+        // 3-queue fixtures depend on the test guest's vCPU count.
+        let receive_queue_target =
+            super::rx_multi::receive_queue_count_for(narf_lib::smp::online_count());
         // Stop inherited DMA before allocating buffers or rejecting an
         // unsupported firmware profile. Early initialization failures must
         // not leave a previous boot's bus-master state running.
@@ -915,6 +929,7 @@ impl Hardware {
             protected_tx: 0,
             rx_epoch: rx_epoch::State::default(),
             receive_queues: rx_multi::State::new(parsed),
+            receive_queue_target,
             sources: None,
             rf_policy: None,
             scan_mcc_watch: false,
