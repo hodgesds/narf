@@ -221,7 +221,9 @@ pub struct ReportDescriptor {
     /// collection does not). Group assignment in Linux runs the
     /// whole scan first and only then promotes a still-Generic
     /// Synaptics device to RMI, so a sensor-hub device never
-    /// takes the RMI group route.
+    /// takes the RMI group route. The group scan
+    /// ([`crate::group::scan_group`]) reads this flag for its
+    /// SensorHub branch.
     pub has_sensor_collection: bool,
 }
 
@@ -385,12 +387,11 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         // Collection open (see `collections` on
                         // `ReportDescriptor`): the scan set Linux
                         // inspects for group assignment.
+                        let kind = CollectionKind::from_byte(raw_u as u8);
                         collections.extend(local.usages.iter().copied());
                         let usage = first_usage(&local).unwrap_or((global.usage_page, 0));
-                        if matches!(
-                            CollectionKind::from_byte(raw_u as u8),
-                            CollectionKind::Application
-                        ) && collection_stack.is_empty()
+                        if matches!(kind, CollectionKind::Application)
+                            && collection_stack.is_empty()
                         {
                             top_level_apps.push(usage);
                         }

@@ -41,6 +41,17 @@ power-down step for i2c-hid yet (Linux powers down when
 used: ACPI I2C devices have no `BusDevice`, so the source record lives
 in the i2c-hid PM snapshot.
 
+Once the report descriptor is parsed, the pump computes the HID device group
+(`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the
+descriptor's usages plus the descriptor VID:PID and routes on it, never on
+the ACPI `_HID` string: RMI vendor sessions only for group RMI, the
+hid-multitouch attach only for groups Multitouch / MultitouchWin8. The
+pad-vs-screen split inside the multitouch group comes from the descriptor's
+top-level Application usage (Digitizer TouchPad vs TouchScreen) — a `GDIX*`
+touchscreen takes the touchscreen path and a Goodix PTP touchpad takes the
+PTP path by descriptor alone (issue #2822). Bind-time matching (which ACPI
+IDs enter the pump at all) is a separate concern; see issue #2813.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not

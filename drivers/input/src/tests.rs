@@ -4798,11 +4798,16 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            let quirks = match classify_device(
+                "SYNA8002",
+                desc.w_vendor_id,
+                desc.w_product_id,
+                narf_hid::HidGroup::Rmi,
+            ) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
-            if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
+            if classify_device("PNP0C50", 0x1234, 0x5678, narf_hid::HidGroup::Rmi).is_some() {
                 return TestResult::Fail("non-Synaptics device classified as RMI4");
             }
             let mut session = HidRmiSession::new(&drv, 32, quirks);
@@ -5140,7 +5145,12 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            let quirks = match classify_device(
+                "SYNA8002",
+                desc.w_vendor_id,
+                desc.w_product_id,
+                narf_hid::HidGroup::Rmi,
+            ) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
@@ -5270,7 +5280,12 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            let quirks = match classify_device(
+                "SYNA8002",
+                desc.w_vendor_id,
+                desc.w_product_id,
+                narf_hid::HidGroup::Rmi,
+            ) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
@@ -7690,8 +7705,9 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_classify_synaptics_prefix_and_reject() -> TestResult {
     use crate::hid_rmi::{classify_device, USB_VENDOR_ID_SYNAPTICS};
+    use narf_hid::HidGroup;
     // Table hit (Acer Switch 5) classifies with its quirks.
-    match classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x81A7) {
+    match classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x81A7, HidGroup::Rmi) {
         Some(q) => {
             use crate::hid_rmi::DeviceQuirks;
             if !q.contains(DeviceQuirks::OUTPUT_SET_REPORT) {
@@ -7701,20 +7717,44 @@ fn smoke_hid_rmi_classify_synaptics_prefix_and_reject() -> TestResult {
         None => return TestResult::Fail("table hit must classify"),
     }
     // SYNA ACPI prefix classifies even with an unlisted PID.
-    if classify_device("SYNA8002", USB_VENDOR_ID_SYNAPTICS, 0x8002).is_none() {
+    if classify_device("SYNA8002", USB_VENDOR_ID_SYNAPTICS, 0x8002, HidGroup::Rmi).is_none() {
         return TestResult::Fail("SYNA prefix must classify as RMI4");
     }
     // Synaptics VID classifies even under a generic PNP0C50 _HID.
-    if classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x0000).is_none() {
+    if classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x0000, HidGroup::Rmi).is_none() {
         return TestResult::Fail("Synaptics VID must classify as RMI4");
     }
     // Anything else is rejected — an Elan device must never be
     // claimed as RMI4, and neither must an unknown VID/PID.
-    if classify_device("ELAN09BD", 0x04F3, 0x09BD).is_some() {
+    if classify_device("ELAN09BD", 0x04F3, 0x09BD, HidGroup::Rmi).is_some() {
         return TestResult::Fail("Elan device must not classify as RMI4");
     }
-    if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
+    if classify_device("PNP0C50", 0x1234, 0x5678, HidGroup::Rmi).is_some() {
         return TestResult::Fail("unknown device must not classify as RMI4");
+    }
+    // Group gate (issue #2822): the group decides binding, so a
+    // Synaptics Win8 PTP touchpad — group MultitouchWin8, SYNA
+    // prefix and all — must NOT classify as RMI4, and neither
+    // must a Synaptics device whose descriptor stayed Generic.
+    if classify_device(
+        "SYNA8002",
+        USB_VENDOR_ID_SYNAPTICS,
+        0x8002,
+        HidGroup::MultitouchWin8,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("Win8 PTP device must not classify as RMI4");
+    }
+    if classify_device(
+        "SYNA8002",
+        USB_VENDOR_ID_SYNAPTICS,
+        0x8002,
+        HidGroup::Generic,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("Generic-group device must not classify as RMI4");
     }
     TestResult::Pass
 }

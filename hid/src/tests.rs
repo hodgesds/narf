@@ -1383,3 +1383,191 @@ fn smoke_hid_ptp_packed_variables_and_input_mode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("hid", smoke_hid_ptp_packed_variables_and_input_mode);
+
+// ── HID device-group scan (issue #2822) ──────────────────────────
+// Linux `hid_scan_report` (`drivers/hid/hid-core.c:934-998`,
+// v7.4-rc5): the group is derived from the descriptor's usages
+// plus the descriptor VID:PID, never from the ACPI `_HID`.
+
+fn smoke_group_scan_generic_keyboard() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    let d = parse(crate::keyboard::__boot_keyboard_descriptor_blob()).expect("parse");
+    if scan_group(&d, 0x1234, 0x5678) != HidGroup::Generic {
+        return TestResult::Fail("boot keyboard must scan Generic");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/group", smoke_group_scan_generic_keyboard);
+
+fn smoke_group_scan_ptp_is_multitouch_not_rmi() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // A Precision Touchpad descriptor: ContactID input, no Win8
+    // Feature signature. A Synaptics VID must NOT flip it to RMI
+    // — Linux's RMI branch requires the group to still be
+    // Generic, and a PTP device is Multitouch.
+    let d = parse(crate::ptp::__ptp_descriptor_blob()).expect("parse");
+    let group = scan_group(&d, 0x06CB, 0x0000);
+    if group != HidGroup::Multitouch {
+        return TestResult::Fail("PTP descriptor must scan Multitouch, even for Synaptics");
+    }
+    if !group.is_multitouch() {
+        return TestResult::Fail("Multitouch must route to hid-multitouch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/group", smoke_group_scan_ptp_is_multitouch_not_rmi);
+
+fn smoke_group_scan_win8_feature_is_multitouch_win8() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // Touch Pad Application Collection with a ContactID input,
+    // plus the Win8 Feature signature: vendor usage 0xFF00:0xC5
+    // with Report Count 256 / Size 8.
+    let blob = [
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x05, // Usage (Touch Pad)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x51, //   Usage (Contact ID)
+        0x75, 0x08, 0x95, 0x01, // Size 8, Count 1
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0xC0, // End Collection
+        0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+        0x0B, 0xC5, 0x00, 0x00, 0xFF, // Usage (0xFF0000C5, 4-byte form)
+        0x85, 0x02, //   Report ID (2)
+        0x75, 0x08, //   Report Size (8)
+        0x96, 0x00, 0x01, // Report Count (256)
+        0xB1, 0x02, //   Feature (Data,Var,Abs)
+    ];
+    let d = parse(&blob).expect("parse");
+    let group = scan_group(&d, 0x1234, 0x5678);
+    if group != HidGroup::MultitouchWin8 {
+        return TestResult::Fail("ContactID + Win8 Feature must scan MultitouchWin8");
+    }
+    if !group.is_multitouch() {
+        return TestResult::Fail("MultitouchWin8 must route to hid-multitouch");
+    }
+    // The same descriptor without the Win8 signature is plain
+    // Multitouch: drop the Feature item (last two bytes).
+    let d2 = parse(&blob[..blob.len() - 2]).expect("parse");
+    if scan_group(&d2, 0x1234, 0x5678) != HidGroup::Multitouch {
+        return TestResult::Fail("without the Win8 Feature the group must be Multitouch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "hid/group",
+    smoke_group_scan_win8_feature_is_multitouch_win8
+);
+
+fn smoke_group_scan_sensor_hub() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // Accelerometer: Sensor-page Application Collection, no
+    // ContactID anywhere.
+    let d = parse(ACCEL_DESCRIPTOR).expect("parse");
+    let group = scan_group(&d, 0x1234, 0x5678);
+    if group != HidGroup::SensorHub {
+        return TestResult::Fail("sensor Application Collection must scan SensorHub");
+    }
+    if group.is_multitouch() {
+        return TestResult::Fail("SensorHub must not route to hid-multitouch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/group", smoke_group_scan_sensor_hub);
+
+fn smoke_group_scan_synaptics_vendor_pointer_is_rmi() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // Synaptics vendor-format shape: a Generic-Desktop Pointer
+    // collection plus a vendor-page (0xFF00) collection, no
+    // ContactID input. Linux's scan flags (GD_POINTER +
+    // VENDOR_SPECIFIC) plus a Synaptics VID put it in the RMI
+    // group; any other VID stays Generic.
+    let blob = [
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x01, // Usage (Pointer)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x30, //   Usage (X)
+        0x75, 0x10, 0x95, 0x01, // Size 16, Count 1
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0xC0, // End Collection
+        0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x02, //   Report ID (2)
+        0x75, 0x08, 0x95, 0x01, // Size 8, Count 1
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0xC0, // End Collection
+    ];
+    let d = parse(&blob).expect("parse");
+    if scan_group(&d, 0x06CB, 0x0000) != HidGroup::Rmi {
+        return TestResult::Fail("Synaptics vendor pointer must scan Rmi");
+    }
+    if scan_group(&d, 0x1234, 0x5678) != HidGroup::Generic {
+        return TestResult::Fail("non-Synaptics vendor pointer must stay Generic");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "hid/group",
+    smoke_group_scan_synaptics_vendor_pointer_is_rmi
+);
+
+fn smoke_group_scan_wacom_vendor_is_wacom() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // Any Wacom VID overrides the descriptor walk.
+    let d = parse(crate::keyboard::__boot_keyboard_descriptor_blob()).expect("parse");
+    if scan_group(&d, 0x056A, 0x0000) != HidGroup::Wacom {
+        return TestResult::Fail("Wacom VID must scan Wacom");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/group", smoke_group_scan_wacom_vendor_is_wacom);
+
+fn smoke_group_scan_google_vendor_is_vivaldi() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // Google-vendor page 0xFFD1, usage 0x0001, at a collection
+    // open.
+    let blob = [
+        0x06, 0xD1, 0xFF, // Usage Page (Vendor 0xFFD1)
+        0x09, 0x01, // Usage (0x0001)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x75, 0x08, 0x95, 0x01, // Size 8, Count 1
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0xC0, // End Collection
+    ];
+    let d = parse(&blob).expect("parse");
+    if scan_group(&d, 0x1234, 0x5678) != HidGroup::Vivaldi {
+        return TestResult::Fail("Google-vendor usage 0x0001 must scan Vivaldi");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/group", smoke_group_scan_google_vendor_is_vivaldi);
+
+fn smoke_group_scan_touchscreen_shape_routes_to_screen() -> TestResult {
+    use crate::group::{scan_group, HidGroup};
+    // The descriptor shape a HID-mode Goodix touchscreen
+    // presents: a Touch Screen Application Collection with
+    // ContactID inputs, no Touch Pad collection. Routing keys
+    // on the descriptor alone — the ACPI `_HID` string plays no
+    // role — so this shape takes the touchscreen path (group
+    // Multitouch, touchscreen profile present, PTP profile
+    // absent), never the PTP touchpad path. That is the GDIX
+    // split at the classification layer (issue #2822).
+    let d = parse(crate::touchscreen::__touchscreen_descriptor_blob()).expect("parse");
+    if scan_group(&d, 0x27C6, 0x0000) != HidGroup::Multitouch {
+        return TestResult::Fail("touchscreen descriptor must scan Multitouch");
+    }
+    if crate::ptp::detect(&d).is_some() {
+        return TestResult::Fail("touchscreen descriptor must not match the PTP profile");
+    }
+    if crate::touchscreen::detect(&d).is_none() {
+        return TestResult::Fail("touchscreen descriptor must match the touchscreen profile");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "hid/group",
+    smoke_group_scan_touchscreen_shape_routes_to_screen
+);

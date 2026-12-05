@@ -63,12 +63,17 @@ use crate::rmi4_core::{
 
 // ── Device ID table ────────────────────────────────────────────────
 //
-// Mirror of Linux `rmi_id[]` in `hid-rmi.c:753`. Only the
-// numeric IDs are kept — the "any device on HID_GROUP_RMI bus
-// group" catch-all is NOT implemented (issue #1718), so modern
-// Synaptics OEM touchpads (ThinkPad, Yoga, Surface, MSI
-// laptops) that bind through the HID-group route on Linux fall
-// through to the PTP / generic binders here instead.
+// Mirror of Linux `rmi_id[]` in `hid-rmi.c:793-801` (v7.4-rc5):
+// four `HID_USB_DEVICE` rows plus the "any device in
+// HID_GROUP_RMI" catch-all
+// (`HID_DEVICE(HID_BUS_ANY, HID_GROUP_RMI, HID_ANY_ID,
+// HID_ANY_ID)`). On the i2c-HID transport only the catch-all
+// row can match — the USB rows are bus-gated to `BUS_USB` — so
+// [`classify_device`] gates on the scanned HID group first
+// (issue #2822) and uses this table only to select per-device
+// quirks. The USB-HID glue has its own group check
+// (`drivers/usb/src/hid/rmi_elan.rs::classify_group`, issue
+// #1718).
 
 /// USB vendor ID for Synaptics (Linux `USB_VENDOR_ID_SYNAPTICS`,
 /// `hid-ids.h:1350`).
@@ -122,13 +127,13 @@ pub struct DeviceMatch {
     pub quirks: DeviceQuirks,
 }
 
-/// The explicit device list (Linux `rmi_id[]:754-759`). The
-/// "any device in HID_GROUP_RMI" catch-all row (`hid-rmi.c:1447`)
-/// is implemented in the USB-HID glue
-/// (`drivers/usb/src/hid/rmi_elan.rs::classify_group`, issue
-/// #1718): a Synaptics VID with no row here still binds as RMI
-/// when its report descriptor carries the group signals. This
-/// table itself stays explicit-only.
+/// The explicit device list (Linux `rmi_id[]:793-800`). The
+/// "any device in HID_GROUP_RMI" catch-all row
+/// (`hid-rmi.c:800`) is the binding rule on the i2c-HID
+/// transport — see [`classify_device`]. A Synaptics VID with no
+/// row here still binds as RMI when its report descriptor
+/// scans to the RMI group. This table itself stays
+/// explicit-only.
 pub const RMI_DEVICE_TABLE: &[DeviceMatch] = &[
     DeviceMatch {
         vendor: USB_VENDOR_ID_RAZER,
@@ -163,15 +168,33 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static DeviceMatch> {
 
 /// Classify a HID device as an RMI4 touchpad for the bind layers.
 ///
-/// A table hit returns that row's quirks. Failing that, a
-/// Synaptics VID (`0x06CB`) or an ACPI `_HID` with the `SYNA`
-/// vendor prefix also classifies as RMI4 with no quirks — modern
-/// Synaptics OEM touchpads (ThinkPad, Yoga, Surface, MSI laptops)
-/// bind through the HID-group route on the wire, not specific USB
-/// VIDs, and their ACPI nodes carry `SYNAxxxx` `_HID`s. Returns
-/// `None` for anything else, so a non-matching device is rejected
-/// by the bind layer instead of being claimed as RMI4.
-pub fn classify_device(acpi_hid: &str, vendor: u16, product: u16) -> Option<DeviceQuirks> {
+/// The group decides binding, exactly as Linux's `rmi_id[]`
+/// does on this transport: only the group-RMI catch-all row can
+/// match an i2c-HID device (the four explicit rows are
+/// `HID_USB_DEVICE`, bus-gated to USB), so a device whose
+/// descriptor does not scan to [`narf_hid::HidGroup::Rmi`]
+/// returns `None` here — a Synaptics Win8 PTP touchpad scans
+/// to `MultitouchWin8` and rides the generic PTP path instead,
+/// even though its ACPI `_HID` carries the `SYNA` prefix.
+///
+/// Once the group says RMI, a table hit returns that row's
+/// quirks; failing that, a Synaptics VID (`0x06CB`) or an ACPI
+/// `_HID` with the `SYNA` vendor prefix classifies as RMI4
+/// with no quirks — modern Synaptics OEM touchpads (ThinkPad,
+/// Yoga, Surface, MSI laptops) bind through the HID-group route
+/// on the wire, not specific USB VIDs, and their ACPI nodes
+/// carry `SYNAxxxx` `_HID`s. Returns `None` for anything else,
+/// so a non-matching device is rejected by the bind layer
+/// instead of being claimed as RMI4.
+pub fn classify_device(
+    acpi_hid: &str,
+    vendor: u16,
+    product: u16,
+    group: narf_hid::HidGroup,
+) -> Option<DeviceQuirks> {
+    if group != narf_hid::HidGroup::Rmi {
+        return None;
+    }
     if let Some(m) = match_device(vendor, product) {
         return Some(m.quirks);
     }

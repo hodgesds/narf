@@ -93,6 +93,16 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   Collection opened (`has_sensor_collection` — the
   `HID_GROUP_SENSOR_HUB` signal Linux's `hid_scan_collection()`
   assigns, issue #2794).
+- `group::scan_group(descriptor, vendor, product) -> HidGroup` —
+  Linux `hid_scan_report()` as a pure function
+  (`drivers/hid/hid-core.c:934-998`, v7.4-rc5): assigns Generic /
+  Multitouch / SensorHub / MultitouchWin8 / Rmi / Wacom /
+  Vivaldi from the descriptor's usages plus the descriptor
+  VID:PID, before driver matching (issue #2822). The SensorHub
+  branch reads the parser's `has_sensor_collection` flag. One
+  deliberate omission vs Linux is documented on the module: the
+  Microsoft Power Cover exception (position-dependent,
+  unrepresentable in the parsed descriptor).
 - `report::extract(field, body) -> Vec<i32>` — runtime report value
   decoder. Accepts the body *after* the optional report-id byte;
   applies sign-extension iff `logical_min < 0`.

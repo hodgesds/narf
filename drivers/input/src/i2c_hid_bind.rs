@@ -42,6 +42,15 @@
 //!   `MtDevice::pump_ptp`, decoded touchscreen reports through
 //!   `MtDevice::pump_screen`, so the class slot table + NSMU
 //!   sweep run on the live path instead of only in tests.
+//! - Routes vendor sessions and the MT attach on the HID group
+//!   (`narf_hid::scan_group`, Linux `hid_scan_report`, issue
+//!   #2822): RMI sessions only for group RMI, hid-multitouch
+//!   attach only for groups Multitouch / MultitouchWin8. The
+//!   pad-vs-screen split inside the multitouch group comes from
+//!   the descriptor's top-level Application usage (Digitizer
+//!   TouchPad vs TouchScreen), never from the ACPI `_HID` string
+//!   — a `GDIX*` touchscreen takes the touchscreen path and a
+//!   Goodix PTP touchpad takes the PTP path by descriptor alone.
 //! - Registers the device with the HID registry
 //!   (`narf_input::hid_device`, Linux `hid_add_device`) over an
 //!   [`I2cHidTransport`](crate::i2c_hid_transport::I2cHidTransport), so
@@ -970,6 +979,13 @@ async fn pump_task_inner(
     let ptp = narf_hid::ptp::detect(&parsed);
     let touchscreen = narf_hid::touchscreen::detect(&parsed);
     let pen = narf_hid::pen::detect(&parsed);
+    // HID device group (issue #2822): Linux `hid_scan_report`
+    // (`drivers/hid/hid-core.c:934-998`) derives the group from
+    // the report descriptor's usages plus the descriptor VID:PID
+    // before driver matching. The pump routes on it below — RMI
+    // sessions and the hid-multitouch attach are group-gated —
+    // and never on the ACPI `_HID` string.
+    let hid_group = narf_hid::scan_group(&parsed, hid_desc.w_vendor_id, hid_desc.w_product_id);
     // Sensor collections (HID Usage Page 0x20). A generic I2C-HID
     // sensor hub's collections were previously never probed at all
     // (issue #773): enumerate them here, register each with the
@@ -1005,9 +1021,10 @@ async fn pump_task_inner(
     let consumer = narf_hid::keyboard::detect_consumer(&parsed);
     let _ = writeln!(
         narf_console::Writer,
-        "  i2c-hid-pump: {}: descriptor parsed, fields={}, ptp={}, touchscreen={}, pen={}, keyboard={}, consumer={}",
+        "  i2c-hid-pump: {}: descriptor parsed, fields={}, group={:?}, ptp={}, touchscreen={}, pen={}, keyboard={}, consumer={}",
         path,
         parsed.fields.len(),
+        hid_group,
         ptp.is_some(),
         touchscreen.is_some(),
         pen.is_some(),
@@ -1049,13 +1066,18 @@ async fn pump_task_inner(
     let mut elan_mute_led: Option<crate::hid_elan::ElanMuteLed> = None;
     let mut elan_state = crate::rmi4_core::Rmi4PumpState::new();
     let standard_multitouch = ptp.is_some() || touchscreen.is_some();
+    // RMI binding is group-gated inside `classify_device`
+    // (issue #2822): only a descriptor scanning to group RMI
+    // takes this branch. The old `!standard_multitouch` filter
+    // is subsumed by the group — a Synaptics Win8 PTP device
+    // scans to MultitouchWin8, not RMI — and is dropped here so
+    // the group is the single authority for RMI routing.
     if let Some(quirks) = crate::hid_rmi::classify_device(
         &identity.acpi_hid,
         hid_desc.w_vendor_id,
         hid_desc.w_product_id,
-    )
-    .filter(|_| !standard_multitouch)
-    {
+        hid_group,
+    ) {
         let mut session = crate::hid_rmi::HidRmiSession::new(
             &driver,
             hid_desc.w_max_output_length as usize,
@@ -1222,26 +1244,49 @@ async fn pump_task_inner(
     // Class: the Goodix table row when the VID:PID matches, else
     // the generic Win8 PTP class for touchpads and Default for
     // touchscreens.
-    let mt_pad = ptp.as_ref().and_then(|_| {
-        attach_mt_device(
-            &parsed,
-            mt_class_for_ptp(
-                &identity.acpi_hid,
-                hid_desc.w_vendor_id,
-                hid_desc.w_product_id,
-            ),
-            crate::hid_multitouch::MtShape::TouchPad,
-            &path,
-        )
-    });
-    let mt_screen = touchscreen.as_ref().and_then(|_| {
-        attach_mt_device(
-            &parsed,
-            crate::hid_multitouch::MtClass::Default,
-            crate::hid_multitouch::MtShape::TouchScreen,
-            &path,
-        )
-    });
+    //
+    // Group gate (issue #2822): hid-multitouch binds only the
+    // Multitouch / MultitouchWin8 groups in Linux
+    // (`hid-multitouch.c` device table, matched on
+    // `hdev->group`), so the attach runs only when the scanned
+    // group routes to it. A digitizer profile on a Generic- or
+    // SensorHub-group device keeps the transport's own pump
+    // (which still decodes the profile) but gets no MT class
+    // device — exactly as Linux leaves it to hid-generic.
+    if (ptp.is_some() || touchscreen.is_some()) && !hid_group.is_multitouch() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-pump: {}: descriptor group {:?} does not route to hid-multitouch; keeping transport pump",
+            path,
+            hid_group,
+        );
+    }
+    let mt_pad = ptp
+        .as_ref()
+        .filter(|_| hid_group.is_multitouch())
+        .and_then(|_| {
+            attach_mt_device(
+                &parsed,
+                mt_class_for_ptp(
+                    &identity.acpi_hid,
+                    hid_desc.w_vendor_id,
+                    hid_desc.w_product_id,
+                ),
+                crate::hid_multitouch::MtShape::TouchPad,
+                &path,
+            )
+        });
+    let mt_screen = touchscreen
+        .as_ref()
+        .filter(|_| hid_group.is_multitouch())
+        .and_then(|_| {
+            attach_mt_device(
+                &parsed,
+                crate::hid_multitouch::MtClass::Default,
+                crate::hid_multitouch::MtShape::TouchScreen,
+                &path,
+            )
+        });
 
     if let Some(ts_profile) = &touchscreen {
         // One-line boot summary per the touchscreen Stage-0 spec.
