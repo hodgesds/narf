@@ -24,6 +24,12 @@ use narf_wireless::{
 use zeroize::Zeroizing;
 // One whole mandatory A-MSDU must fit after a bounded ordinary-frame batch.
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
+/// Per-step RX drain cap: Linux `NAPI_POLL_WEIGHT` (64). One `packet_poll()`
+/// consumes at most one frame, so one `progress()` / `lps_collect()` step
+/// drains at most this many frames. Linux errors on any NAPI weight above 64
+/// (commit 82dc3c63); never raise this above 64. (Caps audit
+/// `~/workspace/queue/wifi-caps-gbps-audit-2026-12-05.md`.)
+pub(super) const RX_POLL_BUDGET: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -960,7 +966,7 @@ impl State {
         source: &super::runtime_ps_scope::Bound,
     ) -> Result<(bool, bool), Error> {
         let mut wake = false;
-        for _ in 0..32 {
+        for _ in 0..RX_POLL_BUDGET {
             let step = self.admission.run(|| {
                 source.invoke(|| {
                     io.packet_poll()
@@ -1329,7 +1335,7 @@ impl State {
         io.station_allowed()?;
         let now = self.now()?;
         let mut idle = false;
-        for _ in 0..32 {
+        for _ in 0..RX_POLL_BUDGET {
             let step = io.packet_poll()?;
             if let Some(receipt) = step.receipt {
                 self.delivery(receipt)?;

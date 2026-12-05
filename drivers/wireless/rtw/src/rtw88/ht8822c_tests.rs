@@ -608,6 +608,13 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8822c",
     smoke_rtw8822ce_rx_ba_original3839_amsdu_mic_and_tid_pn
 );
+fn smoke_rtw8822ce_rx_ba_poll_budget_drains_napi_poll_weight_frames_per_step() -> TestResult {
+    result(crate::rtw88::rx_ba_tests::poll_budget::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8822c",
+    smoke_rtw8822ce_rx_ba_poll_budget_drains_napi_poll_weight_frames_per_step
+);
 fn smoke_rtw8822ce_rx_ba_held_success_ccx_capture_and_peer_delba() -> TestResult {
     result(crate::rtw88::rx_ba_tests::receipt_and_delba::<Case>)
 }
