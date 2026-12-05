@@ -5371,10 +5371,11 @@ kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_sensor_tuning_decode);
 /// register live at one address — Linux
 /// `rmi_read_register_desc` relies on this), while a read
 /// starting elsewhere returns consecutive memory bytes. The
-/// SMBus v1 transport cannot model this (it splits block reads
-/// into word/byte reads at incrementing addresses), so the
-/// sync F$12 descriptor decode is covered here, not through
-/// the SMBus fake.
+/// SMBus transport models this too (its v2/v3 fake serves
+/// registered packets through mapping-table block reads — see
+/// `smoke_smbus_rmi_v2_f12_descriptor_packets`), but the sync
+/// F$12 descriptor decode is covered here as well, through a
+/// transport-neutral fixture.
 struct MemTransport {
     mem: [u8; 256],
     packets: &'static [(u16, &'static [u8])],
@@ -9909,6 +9910,15 @@ mod smbus_rmi_smokes {
             if count as usize > buf.len() {
                 return Err(SmbusError::Failed);
             }
+            if let Some(pkt) = self.packet_at(rmiaddr) {
+                // A packet register streams its own bytes; a
+                // read longer than the packet is short, never
+                // padded with the next register's bytes — the
+                // same rule `read_i2c_block_data` applies.
+                let n = pkt.len().min(count as usize);
+                buf[..n].copy_from_slice(&pkt[..n]);
+                return Ok(n);
+            }
             for (i, slot) in buf.iter_mut().enumerate().take(count as usize) {
                 *slot = self.read_mem(rmiaddr.wrapping_add(i as u16));
             }
@@ -10018,14 +10028,14 @@ mod smbus_rmi_smokes {
         mem
     }
 
-    fn smoke_smbus_rmi_v1_probe_and_pdt_walk() -> TestResult {
-        let fake = FakeSmbus::new(synaptics_page0(), 0x00); // v1
+    fn smoke_smbus_rmi_v2_probe_and_pdt_walk() -> TestResult {
+        let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let (version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
-        if version != SmbusRmiVersion::V1 {
-            return TestResult::Fail("version byte 0x00 must negotiate v1");
+        if version != SmbusRmiVersion::V2 {
+            return TestResult::Fail("version byte 0x01 must negotiate v2");
         }
         if !probe.product.is_synaptics() {
             return TestResult::Fail("probe product is not Synaptics");
@@ -10036,36 +10046,41 @@ mod smbus_rmi_smokes {
         if probe.f11.is_some() {
             return TestResult::Fail("image has no F$11");
         }
-        // Page-select write ({0xFF, 0x00}) must precede the reads.
+        // First mapping write programs slot 0 for the PDT read
+        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // flags 0, because this is a read (Linux
+        // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
-        if !writes
-            .iter()
-            .any(|(op, cmd, data)| *op == OP_WRITE_BYTE && *cmd == 0xFF && data == &[0])
-        {
-            return TestResult::Fail("v1 probe must page-select to 0");
+        if !writes.iter().any(|(op, cmd, data)| {
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+        }) {
+            return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
-        // The 6-byte PDT entry at 0xE9 is one I2C block read —
-        // a single master-recv, the form the v1 device speaks
-        // (see the transport docs). No word/byte assembly.
+        // Every probe transfer is a mapping-table block read —
+        // no I2C block reads, no word assembly, no page-select
+        // writes: v1 framing is gone.
         let reads = fake.reads.lock();
-        if !reads
+        if reads
             .iter()
-            .any(|(op, c)| *op == OP_READ_I2C_BLOCK && *c == 0xE9)
+            .any(|(op, _)| *op != OP_READ_BYTE && *op != OP_READ_BLOCK)
         {
-            return TestResult::Fail("PDT entry must be one I2C block read at 0xE9");
+            return TestResult::Fail("v2 probe must only issue block reads (+ version byte read)");
         }
-        if reads.iter().any(|(op, _)| *op == OP_READ_WORD) {
-            return TestResult::Fail("v1 reads must not assemble blocks from word reads");
+        if writes
+            .iter()
+            .any(|(op, cmd, _)| *op == OP_WRITE_BYTE && *cmd == 0xFF)
+        {
+            return TestResult::Fail("v2 probe must not page-select");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v1_probe_and_pdt_walk
+        smoke_smbus_rmi_v2_probe_and_pdt_walk
     );
 
-    fn smoke_smbus_rmi_v1_read_write_round_trip() -> TestResult {
-        let fake = FakeSmbus::new(synaptics_page0(), 0x00); // v1
+    fn smoke_smbus_rmi_v2_read_write_round_trip() -> TestResult {
+        let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         // Reads/writes before version negotiation are refused.
         let mut tmp = [0u8; 1];
@@ -10073,34 +10088,86 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("read before probe_version must fail");
         }
         if t.probe_version().is_err() {
-            return TestResult::Fail("probe_version failed on the v1 image");
+            return TestResult::Fail("probe_version failed on the v2 image");
         }
         if t.write_block(0x40, &[0xAA, 0xBB, 0xCC]).is_err() {
-            return TestResult::Fail("v1 write failed");
+            return TestResult::Fail("v2 write failed");
         }
         let mut back = [0u8; 3];
         if t.read_block(0x40, &mut back).is_err() {
-            return TestResult::Fail("v1 read failed");
+            return TestResult::Fail("v2 read failed");
         }
         if back != [0xAA, 0xBB, 0xCC] {
-            return TestResult::Fail("v1 write/read round trip mismatch");
+            return TestResult::Fail("v2 write/read round trip mismatch");
         }
-        // The 3-byte write is three byte-data writes to
-        // incrementing addresses (no plain multi-byte write op).
+        // The 3-byte write is one block write whose data echoes
+        // the command code first, then the payload.
         let writes = fake.writes.lock();
-        let byte_writes: Vec<(u8, u8)> = writes
+        let data_writes: Vec<&(u8, u8, Vec<u8>)> = writes
             .iter()
-            .filter(|(op, cmd, _)| *op == OP_WRITE_BYTE && *cmd >= 0x40 && *cmd <= 0x42)
-            .map(|(_, cmd, data)| (*cmd, data[0]))
+            .filter(|(op, cmd, data)| {
+                *op == OP_WRITE_BLOCK
+                    && *cmd < 8
+                    && data.len() == 4
+                    && data[1..] == [0xAA, 0xBB, 0xCC]
+            })
             .collect();
-        if byte_writes != alloc::vec![(0x40, 0xAA), (0x41, 0xBB), (0x42, 0xCC)] {
-            return TestResult::Fail("v1 multi-byte write must be sequential byte writes");
+        if data_writes.len() != 1 {
+            return TestResult::Fail("v2 multi-byte write must be one block write");
+        }
+        if data_writes[0].2[0] != data_writes[0].1 {
+            return TestResult::Fail("v2 block write must echo the command code first");
+        }
+        // The write landed in the device image.
+        if fake.mem.lock()[0x40..0x43] != [0xAA, 0xBB, 0xCC] {
+            return TestResult::Fail("v2 write did not land in the device image");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v1_read_write_round_trip
+        smoke_smbus_rmi_v2_read_write_round_trip
+    );
+
+    fn smoke_smbus_rmi_v3_probe_and_mapping_framing() -> TestResult {
+        // Version byte 0x02 → version 3: accepted, and v3
+        // shares the v2 mapping-table framing (Linux
+        // `rmi_smb_enable_smbus_mode` accepts 2 or 3).
+        let fake = FakeSmbus::new(synaptics_page0(), 0x02); // v3
+        let (version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v3 probe declined the Synaptics image"),
+        };
+        if version != SmbusRmiVersion::V3 {
+            return TestResult::Fail("version byte 0x02 must negotiate v3");
+        }
+        if probe.f12.is_none() || probe.f30.is_none() {
+            return TestResult::Fail("v3 probe missed F$12 or F$30");
+        }
+        // A v3 read goes through the mapping table exactly
+        // like a v2 read — flags 0 on the program.
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v3 probe_version failed on repeat");
+        }
+        let mut buf = [0u8; 6];
+        if t.read_block(0xE9, &mut buf).is_err() {
+            return TestResult::Fail("v3 read failed");
+        }
+        if buf != [0x00, 0x01, 0x02, 0x03, 0x01, 0x12] {
+            return TestResult::Fail("v3 read returned the wrong PDT entry");
+        }
+        let writes = fake.writes.lock();
+        if !writes.iter().any(|(op, cmd, data)| {
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
+        }) {
+            return TestResult::Fail("v3 mapping write wrong (read flags must be 0)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_v3_probe_and_mapping_framing
     );
 
     fn smoke_smbus_rmi_v2_mapping_table_and_block_read() -> TestResult {
@@ -10116,12 +10183,14 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("v2 probe missed F$12");
         }
         // First mapping write programs slot 0 for the PDT read
-        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x01].
+        // at 0xE9 (6 bytes): [0x80, 0xE9, 0x00, 0x06, 0x00] —
+        // flags 0, because this is a read (Linux
+        // `rmi_smb_get_command_code`).
         let writes = fake.writes.lock();
         if !writes.iter().any(|(op, cmd, data)| {
-            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x01]
+            *op == OP_WRITE_BLOCK && *cmd == 0x80 && data == &[0x80, 0xE9, 0x00, 0x06, 0x00]
         }) {
-            return TestResult::Fail("first v2 mapping write wrong");
+            return TestResult::Fail("first v2 mapping write wrong (read flags must be 0)");
         }
         let n_slot0 = writes
             .iter()
@@ -10194,6 +10263,16 @@ mod smbus_rmi_smokes {
         if data_writes[0].2[0] != data_writes[0].1 || data_writes[1].2[0] != data_writes[1].1 {
             return TestResult::Fail("v2 block writes must echo the command code first");
         }
+        // Both chunks programmed mapping slots with flags WE
+        // (0x01): writes — unlike reads — set the flag (Linux
+        // `rmi_smb_get_command_code`).
+        let map_writes: Vec<&(u8, u8, Vec<u8>)> = writes
+            .iter()
+            .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
+            .collect();
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x01) {
+            return TestResult::Fail("v2 write mapping entries must carry flags WE (0x01)");
+        }
         drop(writes);
         // The fake device applied both chunks to its image.
         let mem = fake.mem.lock();
@@ -10207,36 +10286,68 @@ mod smbus_rmi_smokes {
         smoke_smbus_rmi_v2_write_chunks_at_31
     );
 
-    fn smoke_smbus_rmi_rejects_unknown_version_and_vendor() -> TestResult {
+    fn smoke_smbus_rmi_rejects_unknown_version() -> TestResult {
         // Version byte 0x05 → version 6: unrecognised.
         let fake = FakeSmbus::new(synaptics_page0(), 0x05);
         if probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR).is_some() {
             return TestResult::Fail("unknown SMBus version must be declined");
         }
-        // Non-Synaptics manufacturer (0x42) is declined even
-        // though the PDT walk succeeds.
-        let mut mem = synaptics_page0();
-        mem[0x10] = 0x42;
-        let fake = FakeSmbus::new(mem, 0x00);
+        // Version byte 0x00 → version 1: declined — Linux
+        // `rmi_smbus.c` has no v1 framing at all.
+        let fake = FakeSmbus::new(synaptics_page0(), 0x00);
         if probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR).is_some() {
-            return TestResult::Fail("non-Synaptics device must be declined");
+            return TestResult::Fail("SMBus version 1 must be declined");
+        }
+        // And a bare `probe_version` on a v1 image errors the
+        // same way.
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_ok() {
+            return TestResult::Fail("probe_version must fail on a v1 image");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_rejects_unknown_version_and_vendor
+        smoke_smbus_rmi_rejects_unknown_version
+    );
+
+    fn smoke_smbus_rmi_accepts_unknown_manufacturer() -> TestResult {
+        // Non-Synaptics manufacturer (0x42): accepted, like
+        // Linux `rmi_f01_probe`, which logs the manufacturer
+        // as "unknown" and proceeds — the probe still walks
+        // the PDT and decodes the functions.
+        let mut mem = synaptics_page0();
+        mem[0x10] = 0x42;
+        let fake = FakeSmbus::new(mem, 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("unknown manufacturer must be accepted"),
+        };
+        if probe.product.manufacturer_id != 0x42 {
+            return TestResult::Fail("probe must report the unknown manufacturer id");
+        }
+        if probe.product.is_synaptics() {
+            return TestResult::Fail("manufacturer 0x42 must not read as Synaptics");
+        }
+        if probe.f12.is_none() || probe.f30.is_none() {
+            return TestResult::Fail("probe missed F$12 or F$30 on the unknown-manufacturer image");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_accepts_unknown_manufacturer
     );
 
     fn smoke_smbus_rmi_f12_data_decode() -> TestResult {
-        let fake = FakeSmbus::new(synaptics_page0(), 0x00); // v1
+        let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let probe = match probe_device(&mut t) {
             Ok(p) => p,
-            Err(_) => return TestResult::Fail("PDT walk failed on the v1 image"),
+            Err(_) => return TestResult::Fail("PDT walk failed on the v2 image"),
         };
         let f12 = match probe.f12 {
             Some(f) => f,
@@ -10260,7 +10371,7 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f12_data_decode);
 
-    fn smoke_smbus_rmi_v1_f12_descriptor_packets() -> TestResult {
+    fn smoke_smbus_rmi_v2_f12_descriptor_packets() -> TestResult {
         // F$12 register-descriptor layout (Linux
         // `rmi_read_register_desc`): 1 size byte at the query
         // base, the N-byte presence packet at query+1, the
@@ -10276,7 +10387,7 @@ mod smbus_rmi_smokes {
         // purpose: 0x02 holds 0x99 (the next register's byte)
         // and 0x06 holds 0x00 (an F$12 Data1 byte).
         mem[0x02] = 0x99;
-        let fake = FakeSmbus::new(mem, 0x00); // v1
+        let fake = FakeSmbus::new(mem, 0x01); // v2
         fake.register_packet(0x01, &[0x11, 0x22, 0x33]);
         fake.register_packet(0x04, &[0x44, 0x55, 0x66]);
         // The old assembly, spelled out through the fake:
@@ -10308,7 +10419,7 @@ mod smbus_rmi_smokes {
         let mark = fake.reads.lock().len();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut size = [0u8; 1];
         if t.read_block(0x00, &mut size).is_err() {
@@ -10331,112 +10442,82 @@ mod smbus_rmi_smokes {
         if structure != [0x44, 0x55, 0x66] {
             return TestResult::Fail("structure packet bytes wrong");
         }
-        // One single-transaction I2C block read per packet —
-        // plus the probe's version-byte read, nothing else.
+        // One mapping-table block read per packet — the
+        // version-byte read first, then slots 0/1/2 in order
+        // (fresh transport, each (address, length) new).
         let reads = fake.reads.lock();
         if reads[mark..]
             != [
                 (OP_READ_BYTE, 0xFD),
-                (OP_READ_I2C_BLOCK, 0x00),
-                (OP_READ_I2C_BLOCK, 0x01),
-                (OP_READ_I2C_BLOCK, 0x04),
+                (OP_READ_BLOCK, 0),
+                (OP_READ_BLOCK, 1),
+                (OP_READ_BLOCK, 2),
             ]
         {
-            return TestResult::Fail("each descriptor read must be one I2C block read");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v1_f12_descriptor_packets
-    );
-
-    fn smoke_smbus_rmi_v1_packet_read_page_boundary() -> TestResult {
-        // A read straddling a page boundary is split into one
-        // I2C block read per page, with a page-select between
-        // them — a single transaction never crosses the
-        // boundary (the device auto-increment wraps inside
-        // the page, and 0xFF is the page-select register
-        // itself). The byte at 0xFF reads back as the flat
-        // image byte there (0x5A here); on hardware it is the
-        // page-select register's value, so a descriptor packet
-        // laid out across 0xFF would not parse — RMI4 layout
-        // keeps packets inside a page, so this is a
-        // documented corner, not a supported layout.
-        let mut mem = synaptics_page0();
-        mem[0xFE] = 0xAA;
-        mem[0xFF] = 0x5A;
-        let fake = FakeSmbus::new(mem, 0x00); // v1
-        fake.mem1.lock()[0x00] = 0xCC;
-        fake.mem1.lock()[0x01] = 0xDD;
-        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
-        if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
-        }
-        let mark = fake.reads.lock().len();
-        let mut buf = [0u8; 4];
-        if t.read_block(0xFE, &mut buf).is_err() {
-            return TestResult::Fail("page-straddling read failed");
-        }
-        if buf != [0xAA, 0x5A, 0xCC, 0xDD] {
-            return TestResult::Fail("page-straddling read bytes wrong");
-        }
-        let reads = fake.reads.lock();
-        if reads[mark..] != [(OP_READ_I2C_BLOCK, 0xFE), (OP_READ_I2C_BLOCK, 0x00)] {
-            return TestResult::Fail("straddling read must be two per-page I2C block reads");
+            return TestResult::Fail("each descriptor read must be one mapping-table block read");
         }
         drop(reads);
-        // Exactly one page-select to page 1 — between the two
-        // chunks (the probe selected page 0 once already).
+        // And all three mapping programs carry flags 0: reads
+        // never set WE.
         let writes = fake.writes.lock();
-        let to_page1 = writes
+        let map_writes: Vec<&(u8, u8, Vec<u8>)> = writes
             .iter()
-            .filter(|(op, cmd, data)| *op == OP_WRITE_BYTE && *cmd == 0xFF && data == &[1])
-            .count();
-        if to_page1 != 1 {
-            return TestResult::Fail("straddling read must page-select to 1 once");
+            .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
+            .collect();
+        if map_writes.len() != 3 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+            return TestResult::Fail("descriptor mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v1_packet_read_page_boundary
+        smoke_smbus_rmi_v2_f12_descriptor_packets
     );
 
-    fn smoke_smbus_rmi_v1_packet_read_chunks_at_32() -> TestResult {
-        // A 40-byte read is two I2C block reads (32 + 8): the
-        // SMBus 32-byte block cap binds every chunk, with the
-        // address advancing like the reference v1 loop. Flat
-        // scalar registers stream consecutive addresses, so
-        // the second chunk continues at 0x60.
+    fn smoke_smbus_rmi_v2_packet_read_chunks_at_32() -> TestResult {
+        // A 40-byte read is two mapping-table block reads
+        // (32 + 8): the SMBus 32-byte block cap binds every
+        // chunk, with the address advancing like the reference
+        // v2 loop. Flat scalar registers stream consecutive
+        // addresses, so the second chunk continues at 0x60.
         let mut mem = synaptics_page0();
         for i in 0..40usize {
             mem[0x40 + i] = 0x40 + i as u8;
         }
-        let fake = FakeSmbus::new(mem, 0x00); // v1
+        let fake = FakeSmbus::new(mem, 0x01); // v2
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mark = fake.reads.lock().len();
         let mut buf = [0u8; 40];
         if t.read_block(0x40, &mut buf).is_err() {
-            return TestResult::Fail("40-byte v1 read failed");
+            return TestResult::Fail("40-byte v2 read failed");
         }
         for (i, &byte) in buf.iter().enumerate() {
             if byte != 0x40 + i as u8 {
-                return TestResult::Fail("40-byte v1 read bytes wrong");
+                return TestResult::Fail("40-byte v2 read bytes wrong");
             }
         }
         let reads = fake.reads.lock();
-        if reads[mark..] != [(OP_READ_I2C_BLOCK, 0x40), (OP_READ_I2C_BLOCK, 0x60)] {
-            return TestResult::Fail("40-byte read must be I2C block reads at 0x40 and 0x60");
+        if reads[mark..] != [(OP_READ_BLOCK, 0), (OP_READ_BLOCK, 1)] {
+            return TestResult::Fail("40-byte read must be block reads through slots 0 and 1");
+        }
+        drop(reads);
+        // Both chunks programmed mapping slots with flags 0.
+        let writes = fake.writes.lock();
+        let map_writes: Vec<&(u8, u8, Vec<u8>)> = writes
+            .iter()
+            .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
+            .collect();
+        if map_writes.len() != 2 || map_writes.iter().any(|w| w.2[4] != 0x00) {
+            return TestResult::Fail("chunk mapping entries must carry flags 0 (reads)");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/smbus-rmi",
-        smoke_smbus_rmi_v1_packet_read_chunks_at_32
+        smoke_smbus_rmi_v2_packet_read_chunks_at_32
     );
 
     // ── ATTN pump (issue #1682) ─────────────────────────────────
@@ -10452,16 +10533,16 @@ mod smbus_rmi_smokes {
 
     fn smoke_smbus_rmi_attn_f12_finger_down_and_lift() -> TestResult {
         // F$12 source set (bit 0), no buttons (all lines high).
-        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         let n_reads_before = fake.reads.lock().len();
@@ -10479,10 +10560,20 @@ mod smbus_rmi_smokes {
         }
         // The service's first bus read after the probe must be
         // the F$01 interrupt-status byte at data_base + 1
-        // (0x14) — not the device-status byte at 0x13.
+        // (0x14) — not the device-status byte at 0x13. Under
+        // v2 that is a mapping-table block read, so resolve
+        // the slot to its programmed address.
         let reads = fake.reads.lock();
         let post_probe = &reads[n_reads_before..];
-        if post_probe.first() != Some(&(OP_READ_I2C_BLOCK, 0x14)) {
+        let (op, cmd) = match post_probe.first() {
+            Some(first) => *first,
+            None => {
+                return TestResult::Fail(
+                    "ATTN service must read the F$01 interrupt status at 0x14 first",
+                );
+            }
+        };
+        if op != OP_READ_BLOCK || fake.map.lock()[cmd as usize].0 != 0x14 {
             return TestResult::Fail(
                 "ATTN service must read the F$01 interrupt status at 0x14 first",
             );
@@ -10508,16 +10599,16 @@ mod smbus_rmi_smokes {
 
     fn smoke_smbus_rmi_attn_f30_button_only() -> TestResult {
         // F$30 source set (bit 2), GPIO 0 low = clickpad pressed.
-        let fake = FakeSmbus::new(attn_page0(0x04, 0xFE), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x04, 0xFE), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         if service_attn(&mut t, &probe, &mut state, None).is_err() {
@@ -10544,16 +10635,16 @@ mod smbus_rmi_smokes {
     );
 
     fn smoke_smbus_rmi_attn_no_sources_is_noop() -> TestResult {
-        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         let n_reads_before = fake.reads.lock().len();
@@ -10568,9 +10659,16 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("zero-source ATTN must leave the ring empty");
         }
         // Only the one status-byte read after the probe — no
-        // F$12 / F$30 data reads on a spurious wake.
+        // F$12 / F$30 data reads on a spurious wake. Under v2
+        // that is a single mapping-table block read resolving
+        // to the F$01 interrupt-status byte at 0x14.
         let reads = fake.reads.lock();
-        if reads[n_reads_before..] != [(OP_READ_I2C_BLOCK, 0x14)] {
+        let post_probe = &reads[n_reads_before..];
+        if post_probe.len() != 1 {
+            return TestResult::Fail("zero-source ATTN must issue exactly one status read");
+        }
+        let (op, cmd) = post_probe[0];
+        if op != OP_READ_BLOCK || fake.map.lock()[cmd as usize].0 != 0x14 {
             return TestResult::Fail("zero-source ATTN must issue exactly one status read");
         }
         TestResult::Pass
@@ -10625,10 +10723,10 @@ mod smbus_rmi_smokes {
         // frame, so `TouchpadReport::parse` failed every frame
         // and the touchpad was dead for multi-finger use. The
         // full frame must now pump all five contacts.
-        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x00); // v1
+        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the F$11 image"),
+            None => return TestResult::Fail("v2 probe declined the F$11 image"),
         };
         if probe.f11.is_none() || probe.f12.is_some() {
             return TestResult::Fail("probe must find F$11 only");
@@ -10640,7 +10738,7 @@ mod smbus_rmi_smokes {
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         let pushed = match service_attn(&mut t, &probe, &mut state, None) {
@@ -10700,16 +10798,16 @@ mod smbus_rmi_smokes {
         // consecutive-error tally), as Linux returns
         // `IRQ_RETVAL(error)`. A 26-byte F$11 packet register
         // read as the 27-byte frame is short by one byte.
-        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x00); // v1
+        let fake = FakeSmbus::new(attn_f11_page0(0x01), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the F$11 image"),
+            None => return TestResult::Fail("v2 probe declined the F$11 image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut frame = [0u8; 26];
         frame[..26].copy_from_slice(&attn_f11_page0(0x01)[0x60..0x7A]);
@@ -10779,14 +10877,14 @@ mod smbus_rmi_smokes {
     );
 
     fn smoke_smbus_rmi_attn_f01_bringup_writes_configured() -> TestResult {
-        let fake = FakeSmbus::new(synaptics_page0(), 0x00); // v1
+        let fake = FakeSmbus::new(synaptics_page0(), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         if f01_bringup(&mut t, &probe).is_err() {
             return TestResult::Fail("F$01 bring-up failed");
@@ -10814,16 +10912,16 @@ mod smbus_rmi_smokes {
     fn smoke_smbus_rmi_attn_f01_reset_recovers() -> TestResult {
         // Finger down first, so the recovery has a stale
         // contact to release.
-        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         if service_attn(&mut t, &probe, &mut state, None).is_err() {
@@ -10878,16 +10976,16 @@ mod smbus_rmi_smokes {
         // Bootloader mode (bit 6, configured) with the F$01
         // source set must warn, not recover: the finger stays
         // down and no CONFIGURED write lands.
-        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         init_global_ring(16);
         __reset_global_ring_for_test();
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
         let mut state = Rmi4PumpState::new();
         if service_attn(&mut t, &probe, &mut state, None).is_err() {
@@ -10973,22 +11071,20 @@ mod smbus_rmi_smokes {
     );
 
     fn smoke_smbus_rmi_bringup_reset_check() -> TestResult {
-        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x00); // v1
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
         let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
             Some(p) => p,
-            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
         };
         let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
         if t.probe_version().is_err() {
-            return TestResult::Fail("v1 probe_version failed");
+            return TestResult::Fail("v2 probe_version failed");
         }
-        let page_selects = || {
+        let map_writes = || {
             fake.writes
                 .lock()
                 .iter()
-                .filter(|(op, cmd, data)| {
-                    *op == OP_WRITE_BYTE && *cmd == 0xFF && data.as_slice() == [0]
-                })
+                .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
                 .count()
         };
         let reset_writes = || {
@@ -10996,14 +11092,14 @@ mod smbus_rmi_smokes {
                 .lock()
                 .iter()
                 .filter(|(op, cmd, data)| {
-                    *op == OP_WRITE_BYTE && *cmd == 0x11 && data.as_slice() == [0x01]
+                    *op == OP_WRITE_BLOCK && *cmd < 8 && data.len() == 2 && data[1] == 0x01
                 })
                 .count()
         };
         // Device reports a reset at bring-up: the check issues
         // the reset command (0x01 to command base 0x11) and
-        // clears the transport state — the page cache drops, so
-        // the next read re-selects page 0.
+        // clears the transport state — the mapping table drops,
+        // so the next read re-programs its slot.
         fake.mem.lock()[0x13] = 0x81;
         match check_f01_reset_at_bringup(&mut t, &probe) {
             Ok(true) => {}
@@ -11015,13 +11111,13 @@ mod smbus_rmi_smokes {
         if fake.mem.lock()[0x11] != 0x01 {
             return TestResult::Fail("reset command byte must land at command base 0x11");
         }
-        let n_selects = page_selects();
+        let n_map = map_writes();
         let mut tmp = [0u8; 1];
         if t.read_block(0x14, &mut tmp).is_err() {
             return TestResult::Fail("post-reset read failed");
         }
-        if page_selects() != n_selects + 1 {
-            return TestResult::Fail("cleared page cache must re-select page 0 on next read");
+        if map_writes() != n_map + 1 {
+            return TestResult::Fail("cleared mapping table must re-program a slot on next read");
         }
         // Device healthy at bring-up: no reset command, no
         // state cleared.
