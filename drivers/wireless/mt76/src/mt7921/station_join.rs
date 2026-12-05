@@ -40,6 +40,18 @@ const ASSOC_TIMEOUT_SHORT_MS: u64 = 100;
 /// `jiffies_to_msecs(HZ)`.
 const JOIN_ROC_MS: u32 = 1_000;
 
+/// Frames drained per packet step (Linux `NAPI_POLL_WEIGHT`, 64:
+/// `include/linux/netdevice.h`, wired by `netif_napi_add` ->
+/// `netif_napi_add_weight(..., NAPI_POLL_WEIGHT)`; `mt76_dma_rx_poll`
+/// in `drivers/net/wireless/mediatek/mt76/dma.c` processes up to
+/// `budget` frames per poll, and `mt792x_poll_rx` hands it the NAPI
+/// budget). The old bound of 4 amortized the per-step owner lock and
+/// session step over 4 frames; 64 matches Linux's per-poll
+/// granularity. The softirq round budget (`NETDEV_BUDGET`, 300
+/// packets / 2 ms) still caps each round, so this changes per-step
+/// granularity, not the round cap.
+pub(super) const RX_POLL_BUDGET: usize = 64;
+
 /// `WLAN_REASON_DEAUTH_LEAVING`: this station leaves the BSS.
 pub(super) const WLAN_REASON_DEAUTH_LEAVING: u16 = 3;
 /// No association comeback time was offered (`mlme_exchange`).
@@ -2438,7 +2450,7 @@ impl<B: Backend> Session<B> {
             false
         };
         let mut received = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..RX_POLL_BUDGET {
             let Some(frame) = self.receive_ethernet()? else {
                 break;
             };
