@@ -51,16 +51,14 @@ use alloc::vec::Vec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, decode_f12_sensor_tuning, f01_device_control_byte,
-    f12_sensor_from_descriptors, f30_build_key_map, f30_control_offsets, find_function,
-    parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ProductInfo,
-    F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe,
-    Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL,
-    F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT,
-    F12_CTRL_SENSOR_TUNING, F12_DATA_OBJECT_DATA, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
-    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI4_FALLBACK_F11_MAX,
-    RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT, RMI4_PUMP_MAX_SLOTS,
-    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
+    build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, f30_build_key_map,
+    f30_control_offsets, find_function, parse_register_descriptor, register_descriptor_header,
+    F01DeviceStatus, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
+    PdtEntry, Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError,
+    F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+    F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
+    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
+    RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
