@@ -428,7 +428,7 @@ pub struct SbsStatus {
     pub voltage_mv: u16,
     /// `Current()` — signed; positive while charging.
     pub current: i32,
-    /// `RelativeStateOfCharge()` in percent, 0–100 (validated).
+    /// `RelativeStateOfCharge()` in percent, 0–100 (clamped, as Linux).
     pub relative_state_of_charge: u8,
     /// `RemainingCapacity()` in the battery's capacity units.
     pub remaining_capacity: u32,
@@ -472,7 +472,16 @@ impl SbsStatus {
         let scale: u32 = if info.capacity_in_10mw_units { 10 } else { 1 };
         let remaining = self.remaining_capacity * scale;
         let mut bits = 0u32;
-        if self.is_discharging() {
+        let mut remaining = remaining;
+        if self.is_fully_charged() {
+            // Linux checks FULL_CHARGED first (`sbs_get_battery_property`,
+            // drivers/power/supply/sbs-battery.c): a full battery is Full
+            // even with a transient DISCHARGING bit or zero current. The
+            // shared surface has no FULL bit; consumers derive Full from
+            // remaining == last-full with neither direction bit set, so
+            // report exactly that.
+            remaining = info.full_charge_capacity;
+        } else if self.is_discharging() {
             bits |= BatteryStatus::DISCHARGING;
         } else if self.current > 0 {
             bits |= BatteryStatus::CHARGING;
@@ -679,8 +688,8 @@ impl<T: SbsTransport> SbsBattery<T> {
     }
 
     /// Read and validate the dynamic state. Refuses (typed
-    /// `Garbage`) a nonzero status error code, a zero temperature
-    /// or voltage, and a state-of-charge above 100 %.
+    /// `Garbage`) a nonzero status error code, or a zero temperature or voltage. A
+    /// state-of-charge above 100 % is clamped to 100, as Linux does.
     pub fn read_status(&self) -> Result<SbsStatus, SbsError> {
         self.select_and_verify()?;
         let t = &*self.transport;
@@ -700,12 +709,12 @@ impl<T: SbsTransport> SbsBattery<T> {
             return Err(SbsError::Garbage("voltage reads zero"));
         }
         let current = t.read_word(ADDR_BATTERY, CMD_CURRENT)? as i16 as i32;
-        let rsoc = t.read_word(ADDR_BATTERY, CMD_RELATIVE_STATE_OF_CHARGE)?;
-        if rsoc > 100 {
-            return Err(SbsError::Garbage(
-                "relative state of charge above 100 percent",
-            ));
-        }
+        // Linux clamps rather than refuses: "the spec says [0,100]
+        // but some batteries return >100" (`sbs_get_battery_property`,
+        // drivers/power/supply/sbs-battery.c, `min(ret, 100)`).
+        let rsoc = t
+            .read_word(ADDR_BATTERY, CMD_RELATIVE_STATE_OF_CHARGE)?
+            .min(100);
         let remaining_capacity = t.read_word(ADDR_BATTERY, CMD_REMAINING_CAPACITY)? as u32;
         let rte = t.read_word(ADDR_BATTERY, CMD_RUN_TIME_TO_EMPTY)?;
         Ok(SbsStatus {
@@ -1536,23 +1545,54 @@ mod tests {
         smoke_sbs_garbage_design_capacity_rejected
     );
 
-    fn smoke_sbs_garbage_rsoc_rejected() -> TestResult {
+    fn smoke_sbs_rsoc_above_100_clamped() -> TestResult {
+        // Linux: `min(ret, 100)` — some batteries report >100.
         let mut a = battery_a();
         a.set_word(CMD_RELATIVE_STATE_OF_CHARGE, 140);
         let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
         let sub = discover(bus, 0);
         check!(sub.batteries().len() == 1, "info alone is publishable");
         check!(
-            matches!(sub.batteries()[0].read_status(), Err(SbsError::Garbage(_))),
-            "state of charge above 100 percent must be refused"
+            matches!(
+                sub.batteries()[0].read_status(),
+                Ok(st) if st.relative_state_of_charge == 100
+            ),
+            "state of charge above 100 percent must clamp to 100"
         );
         check!(
-            sub.batteries()[0].snapshot().is_none(),
-            "no snapshot from garbage"
+            sub.batteries()[0].snapshot().is_some(),
+            "a clamped battery still publishes a snapshot"
         );
         TestResult::Pass
     }
-    kernel_test_in!("drivers-platform-sbs", smoke_sbs_garbage_rsoc_rejected);
+    kernel_test_in!("drivers-platform-sbs", smoke_sbs_rsoc_above_100_clamped);
+
+    fn smoke_sbs_fully_charged_wins_over_discharging() -> TestResult {
+        // FULLY_CHARGED (bit 5) with a transient DISCHARGING bit (bit 6)
+        // and nonzero current: Linux reports Full, not Discharging.
+        let mut a = battery_a();
+        a.set_word(CMD_BATTERY_STATUS, 0x0060);
+        a.set_word(CMD_REMAINING_CAPACITY, 4800);
+        let bus = Arc::new(FakeBus::new(vec![Some(a)], None, None, None));
+        let sub = discover(bus, 0);
+        let Some((binfo, bstate)) = sub.batteries().first().and_then(|b| b.snapshot()) else {
+            return TestResult::Fail("snapshot must succeed");
+        };
+        check!(
+            !bstate.status.contains(BatteryStatus::DISCHARGING)
+                && !bstate.status.contains(BatteryStatus::CHARGING),
+            "a fully charged battery carries no direction bit"
+        );
+        check!(
+            bstate.remaining_capacity == binfo.last_full_capacity,
+            "a fully charged battery reports remaining == last full"
+        );
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers-platform-sbs",
+        smoke_sbs_fully_charged_wins_over_discharging
+    );
 
     fn smoke_sbs_status_error_code_rejected() -> TestResult {
         let mut a = battery_a();
