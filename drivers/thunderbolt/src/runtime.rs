@@ -124,13 +124,7 @@ pub(crate) fn start() -> narf_init::InitResult {
             ring.bind_authority(cap);
             // Native-CM controllers only: firmware-managed fabrics were
             // stood down above and are never reset or started.
-            let started = bring_up(&mut Controller {
-                ring: &mut ring,
-                device: &device,
-                cap: &cap,
-                bar: nhi.bar0,
-            })
-            .await;
+            let started = bring_up(&mut Controller::new(&mut ring, &device, &cap, nhi.bar0)).await;
             let msix = matches!(started, Ok(Started { irq: Ok(()), .. }));
             match started {
                 Ok(started) => {
@@ -182,17 +176,18 @@ pub(crate) fn start() -> narf_init::InitResult {
                 }
             }
             let mut ctl = Control::new(ring);
-            let result = super::topology::run(domain as u32, control, &mut ctl).await;
+            let mut recovery = ResumeHardware {
+                device: &device,
+                cap: &cap,
+                bar: nhi.bar0,
+            };
+            let result =
+                super::topology::run(domain as u32, control, &mut ctl, &mut recovery).await;
             // Stop interrupt generation even if subsequent capability-checked
             // PCI bus-master revocation fails and DMA must stay quarantined;
             // revoke bus mastering before dropping DMA memory on every exit.
             let disabled = shut_down(
-                &mut Controller {
-                    ring: &mut ctl.ring,
-                    device: &device,
-                    cap: &cap,
-                    bar: nhi.bar0,
-                },
+                &mut Controller::new(&mut ctl.ring, &device, &cap, nhi.bar0),
                 msix,
             );
             if !disabled {
@@ -320,6 +315,52 @@ struct Controller<'a> {
     device: &'a BusDevice,
     cap: &'a Cap<BusDeviceCap, Write>,
     bar: narf_bus::MmioRegion,
+}
+
+impl<'a> Controller<'a> {
+    pub(crate) fn new(
+        ring: &'a mut Ring,
+        device: &'a BusDevice,
+        cap: &'a Cap<BusDeviceCap, Write>,
+        bar: narf_bus::MmioRegion,
+    ) -> Self {
+        Self {
+            ring,
+            device,
+            cap,
+            bar,
+        }
+    }
+}
+
+/// The production resume recovery (#2033): the PCI handles of the
+/// NHI the CM task owns. The ring is not held here — it lives in the
+/// `Control` the recovery is called with, and is reborrowed for the
+/// one `bring_up` call, so no second owner of ring zero exists.
+pub(crate) struct ResumeHardware<'a> {
+    device: &'a BusDevice,
+    cap: &'a Cap<BusDeviceCap, Write>,
+    bar: narf_bus::MmioRegion,
+}
+
+impl super::topology::ResumeRecovery<Ring> for ResumeHardware<'_> {
+    async fn recover(&mut self, ctl: &mut Control<Ring>) -> Result<(), Error> {
+        bring_up(&mut Controller::new(
+            &mut ctl.ring,
+            self.device,
+            self.cap,
+            self.bar,
+        ))
+        .await
+        .map_err(|e| match e {
+            StartError::Reset(e)
+            | StartError::Interrupts(e)
+            | StartError::BusMaster(e)
+            | StartError::Rings(e) => e,
+            StartError::OldRingsRunning | StartError::Quarantined => Error::Failed,
+        })
+        .map(|_| ())
+    }
 }
 
 impl Hardware for Controller<'_> {

@@ -75,7 +75,14 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   topology) from its own loop. A peer that vanished across the sleep
   is torn down, not replayed; a failed replay is never published
   live and stays named in `replay_failures()` until a resume retry
-  restores it.
+  restores it. When the resume scan itself fails — the controller
+  reset across suspend and the control channel is dead — the CM
+  re-initializes the controller once (`bring_up`, Linux `nhi_probe`
+  order) and retries the scan, as Linux `tb_resume_noirq` does
+  (tb.c:3173); a healthy channel is never re-initialized, and no
+  per-controller list is needed because the trigger is an observed
+  dead channel, not a device ID. This hooks into the existing
+  resume path; no second resume path exists.
 - `xdomain::peers()` returns `PeerInfo` snapshots of the discovered
   peer hosts (domain, route, XDomain UUID, advertised identity and
   services, ThunderboltIP login state, link state, peer MAC and
@@ -417,8 +424,9 @@ it does not emulate an AMD USB4 dock or prove physical monitor output.
 ## 8. Open work
 
 Hardware validation; firmware tunnel adoption; controller reset recovery after resume
-(tunnel replay assumes the control channel survives the sleep or is
-re-established by that recovery);
+exists (`topology::resume_scan` re-initializes a dead controller and retries the
+scan once before replay, #2033) — what remains is silicon evidence of which
+controllers actually reset on resume;
 link bonding and retimer policy.
 Legacy ICM is closed by detect-and-defer (§3): firmware-managed hosts are
 stood aside from, and implementing the ICM protocol itself — or adopting
