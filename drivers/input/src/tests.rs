@@ -4541,8 +4541,7 @@ mod i2c_hid_touch_smokes {
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
         use narf_input::{
-            __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
-            TouchState,
+            __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
         };
 
         // Fake PDT, page 0, in scan order (offsets 0xE9 down):
@@ -4743,10 +4742,12 @@ mod i2c_hid_touch_smokes {
                 Some(_) => return TestResult::Fail("phase 2: expected Move on held contact"),
                 None => return TestResult::Fail("phase 2: no TouchEvent in ring"),
             }
-            match pop_pointer() {
-                Some(p) if p.buttons == PointerButtons::LEFT => {}
-                Some(_) => return TestResult::Fail("phase 2: expected LEFT button"),
-                None => return TestResult::Fail("phase 2: no PointerEvent in ring"),
+            // Linux parity (issue #2771): a held absolute contact
+            // with the clickpad pressed emits the Move TouchEvent
+            // and no synthetic PointerEvent; the button state
+            // reaches the evdev node via `dispatch_frame`.
+            if pop_pointer().is_some() {
+                return TestResult::Fail("phase 2: no PointerEvent for an absolute sensor (#2771)");
             }
             narf_input::evdev::ROUTER.unregister_device(evdev_id);
             TestResult::Pass
@@ -5275,6 +5276,112 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_probe_decodes_f11_f12_sensor_maxima
+);
+
+/// Issue #2771: the shared RMI4 pump must emit no synthetic
+/// relative-pointer feed for absolute sensors. Linux reports
+/// relative motion only for rel-only F11 sensors (from the
+/// device's own `rel_pos` bytes) and never for F12 (`rmi_f12.c`
+/// processes Data1 only); the old first-contact dx/dy feed was
+/// derived from absolute positions — a stream Linux never
+/// produces for these devices. Drive Down → Move → button-press
+/// at rest → Up and assert the TouchEvent stream is intact
+/// while the pointer ring stays empty throughout. (The genuine
+/// relative paths — PTP `push_ptp_pointer` and the HID boot
+/// mouse — are separate pumps and untouched; their PointerEvent
+/// smokes still pin them.)
+fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
+    use crate::rmi4_core::{Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
+    };
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut pump = Rmi4PumpState::new();
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contact = |x: i32, y: i32| Rmi4Contact {
+        present: true,
+        x,
+        y,
+        pressure: 10,
+    };
+    let absent = Rmi4Contact {
+        present: false,
+        x: 0,
+        y: 0,
+        pressure: 0,
+    };
+    let no_pointer = |what: &'static str| -> Option<TestResult> {
+        if pop_pointer().is_some() {
+            Some(TestResult::Fail(what))
+        } else {
+            None
+        }
+    };
+
+    // Frame 1: finger down — primes the pump, no motion yet.
+    if pump.pump_contacts(None, &[contact(100, 200)], Some(false), bounds) != 1 {
+        return TestResult::Fail("down frame must push exactly one TouchEvent");
+    }
+    match pop_touch() {
+        Some(t) if t.state == TouchState::Down && t.x != 0 && t.y != 0 => {}
+        Some(_) => return TestResult::Fail("expected Down with non-zero coordinates"),
+        None => return TestResult::Fail("no TouchEvent for down frame"),
+    }
+    if let Some(fail) = no_pointer("down frame must not push a PointerEvent") {
+        return fail;
+    }
+
+    // Frame 2: finger moves (dx=+50, dy=+60) — the old feed
+    // emitted a PointerEvent with that delta here.
+    if pump.pump_contacts(None, &[contact(150, 260)], Some(false), bounds) != 1 {
+        return TestResult::Fail("move frame must push exactly one TouchEvent");
+    }
+    match pop_touch() {
+        Some(t) if t.state == TouchState::Move && t.x != 0 && t.y != 0 => {}
+        Some(_) => return TestResult::Fail("expected Move with non-zero coordinates"),
+        None => return TestResult::Fail("no TouchEvent for move frame"),
+    }
+    if let Some(fail) = no_pointer("move frame must not push a PointerEvent") {
+        return fail;
+    }
+
+    // Frame 3: button press at rest — the old feed emitted a
+    // PointerEvent on the button transition alone.
+    if pump.pump_contacts(None, &[contact(150, 260)], Some(true), bounds) != 1 {
+        return TestResult::Fail("button frame must push exactly one TouchEvent");
+    }
+    match pop_touch() {
+        Some(t) if t.state == TouchState::Move => {}
+        Some(_) => return TestResult::Fail("expected Move on button press at rest"),
+        None => return TestResult::Fail("no TouchEvent for button frame"),
+    }
+    if let Some(fail) = no_pointer("button press must not push a PointerEvent") {
+        return fail;
+    }
+
+    // Frame 4: lift — the Up event, still with no pointer feed.
+    if pump.pump_contacts(None, &[absent], Some(true), bounds) != 1 {
+        return TestResult::Fail("lift frame must push exactly one TouchEvent");
+    }
+    match pop_touch() {
+        Some(t) if t.state == TouchState::Up => {}
+        Some(_) => return TestResult::Fail("expected Up on lift"),
+        None => return TestResult::Fail("no TouchEvent for lift frame"),
+    }
+    if let Some(fail) = no_pointer("lift frame must not push a PointerEvent") {
+        return fail;
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pump_emits_no_relative_pointer_feed
 );
 
 // ── HID multi-touch class driver smokes ──────────────────────────
@@ -9402,8 +9509,7 @@ mod smbus_rmi_smokes {
     use alloc::vec::Vec;
     use narf_drivers_platform::smbus::SmbusError;
     use narf_input::{
-        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
-        TouchState,
+        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
     };
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
@@ -10169,16 +10275,18 @@ mod smbus_rmi_smokes {
         if service_attn(&mut t, &probe, &mut state, None).is_err() {
             return TestResult::Fail("button ATTN service failed");
         }
-        // Buttons-only ATTN: no touch events, but BTN_LEFT must
-        // still reach the ring as a PointerEvent (the HID pump
-        // drops this frame; the SMBus pump delivers it).
+        // Buttons-only ATTN: no touch events, and — Linux parity
+        // (issue #2771) — no synthetic PointerEvent either: Linux
+        // reports the clickpad button through the evdev node
+        // (`rmi_f30.c` BTN_LEFT), not as a relative-pointer feed.
+        // The button state still reaches the evdev node via
+        // `dispatch_frame` when one is attached; with node `None`
+        // here, the ring must stay empty of both event kinds.
         if pop_touch().is_some() {
             return TestResult::Fail("button-only ATTN must not push TouchEvents");
         }
-        match pop_pointer() {
-            Some(p) if p.buttons == PointerButtons::LEFT => {}
-            Some(_) => return TestResult::Fail("expected LEFT button"),
-            None => return TestResult::Fail("no PointerEvent in ring after button ATTN"),
+        if pop_pointer().is_some() {
+            return TestResult::Fail("button-only ATTN must not push PointerEvents (#2771)");
         }
         TestResult::Pass
     }

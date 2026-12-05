@@ -117,7 +117,7 @@ use narf_input::{
         key as evkey, led as evled, prop, DeviceCaps, DeviceId, DeviceNode, MtContactUpdate,
         MtEvdevState, ROUTER,
     },
-    push_global, AxisInfo, InputEvent, PointerButtons, PointerEvent, TouchEvent, TouchState,
+    push_global, AxisInfo, InputEvent, TouchEvent, TouchState,
 };
 use narf_input_driver::{
     hid_elan::{
@@ -750,9 +750,10 @@ fn read_rmi_buttons(
 // One slot table + evdev emitter drives both vendors' contact
 // streams. Semantics mirror the I2C-HID sibling's `Rmi4PumpState`
 // (PR #1686): per-slot Down/Move/Up `TouchEvent`s on the global
-// ring, a slot-protocol-B frame on the evdev node, and a
-// first-contact relative-pointer feed (the PTP pump's shape) for
-// consumers that only speak relative motion.
+// ring and a slot-protocol-B frame on the evdev node. No
+// relative-pointer feed: Linux emits none for RMI4 absolute
+// sensors or for Elan touchpads (`hid-elan.c` reports ABS_X/ABS_Y
+// + BTN_TOUCH only) — issue #2771.
 
 /// One contact in a pump frame.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -780,7 +781,6 @@ pub struct PumpState {
     slots: [bool; MAX_PUMP_SLOTS],
     last_pos: [(i32, i32); MAX_PUMP_SLOTS],
     evdev: MtEvdevState,
-    last_pointer: Option<(i32, i32)>,
     last_button: bool,
     /// Stashed Elan 0x82 first-finger half, completed by the next
     /// 0x83 second-finger half (Linux `elan_usb_report_input`).
@@ -793,15 +793,15 @@ impl PumpState {
             slots: [false; MAX_PUMP_SLOTS],
             last_pos: [(0, 0); MAX_PUMP_SLOTS],
             evdev: MtEvdevState::new(MAX_PUMP_SLOTS),
-            last_pointer: None,
             last_button: false,
             elan_prev_first: None,
         }
     }
 
     /// Emit one frame of contacts: `TouchEvent`s on the global ring
-    /// plus a slot-protocol-B evdev frame, then the first-contact
-    /// relative-pointer feed. `btn_left` of `None` keeps the
+    /// plus a slot-protocol-B evdev frame. No relative-pointer
+    /// feed: Linux emits none for RMI4 absolute sensors or Elan
+    /// touchpads (issue #2771). `btn_left` of `None` keeps the
     /// previous button state (a frame that carries no button
     /// information). Coordinates are normalised into the shared
     /// 0..=65535 touch space against `x_range` / `y_range`. Returns
@@ -816,13 +816,9 @@ impl PumpState {
     ) -> usize {
         let mut pushed = 0usize;
         let mut updates: Vec<MtContactUpdate> = Vec::new();
-        let mut first: Option<(i32, i32)> = None;
         for (i, c) in contacts.iter().enumerate().take(MAX_PUMP_SLOTS) {
             let slot = i as u8;
             if c.present {
-                if first.is_none() {
-                    first = Some((c.x, c.y));
-                }
                 let state = if self.slots[i] {
                     TouchState::Move
                 } else {
@@ -872,28 +868,13 @@ impl PumpState {
             }
         }
         // `None` holds the previous button state.
+        // The button state still reaches the evdev node via
+        // `dispatch_frame` below; the global ring and the evdev
+        // node carry no relative-pointer feed for these absolute
+        // sensors (Linux parity, issue #2771).
         let btn = btn_left.unwrap_or(self.last_button);
         self.evdev.dispatch_frame(node, &updates, btn, false);
-        // Relative-pointer feed off the first contact, mirroring
-        // the PTP pump's first-contact semantics.
-        let (dx, dy) = match (first, self.last_pointer) {
-            (Some((x, y)), Some((px, py))) => (x - px, y - py),
-            (Some(_), None) => (0, 0),
-            (None, _) => (0, 0),
-        };
-        self.last_pointer = first;
-        let button_changed = btn != self.last_button;
         self.last_button = btn;
-        if dx != 0 || dy != 0 || button_changed {
-            let buttons = if btn {
-                PointerButtons::LEFT
-            } else {
-                PointerButtons::from_bits_truncate(0)
-            };
-            let _ = push_global(InputEvent::Pointer(PointerEvent { dx, dy, buttons }));
-            narf_input::evdev::dispatch_rel_to_node(node, dx, dy);
-            pushed += 1;
-        }
         pushed
     }
 }
@@ -1827,7 +1808,9 @@ pub(crate) mod tests {
     use alloc::collections::VecDeque;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
+    };
     use narf_input_driver::rmi4_core::{PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -2899,6 +2882,81 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_elan_usb_single_finger_pump
+    );
+
+    /// Issue #2771: the USB RMI/Elan pump must emit no synthetic
+    /// relative-pointer feed for absolute sensors. Linux
+    /// `hid-elan.c` reports ABS_X/ABS_Y + BTN_TOUCH only, and
+    /// Linux F12 never reports its Data9 relative data; the old
+    /// first-contact dx/dy feed was derived from absolute
+    /// positions. Drive an Elan 0x81 down → move → button-release
+    /// sequence end to end through `pump_report` and assert the
+    /// TouchEvent stream is intact while the pointer ring stays
+    /// empty throughout.
+    fn smoke_elan_usb_pump_emits_no_relative_pointer_feed() -> TestResult {
+        let params = ElanDeviceParams {
+            max_x: 0x1234,
+            max_y: 0x5678,
+            res_x_dots_per_mm: 43,
+            res_y_dots_per_mm: 22,
+        };
+        let binding = elan_binding_for_test(params);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // 0x81 single-finger report: finger 0 present (bit 3) +
+        // button (bit 0); record at [3..8] decodes x=0x0100,
+        // y = max_y - 0x0478.
+        let down: Vec<u8> = alloc::vec![0x81, 0x00, 0x09, 0x14, 0x00, 0x78, 0x00, 0x80];
+        if pump_report(&binding, &down) < 1 {
+            return TestResult::Fail("Elan 0x81 pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {
+                if t.x == 0 || t.y == 0 {
+                    return TestResult::Fail("Elan contact coordinates must be non-zero");
+                }
+            }
+            Some(_) => return TestResult::Fail("expected Down on first Elan contact"),
+            None => return TestResult::Fail("no TouchEvent in ring after Elan pump"),
+        }
+        if pop_pointer().is_some() {
+            return TestResult::Fail("Elan down frame must not push a PointerEvent (#2771)");
+        }
+        // Moved contact, button still held: record decodes
+        // x=0x0200, y = max_y - 0x0568. The old feed emitted a
+        // PointerEvent with the first-contact delta here.
+        let moved: Vec<u8> = alloc::vec![0x81, 0x00, 0x09, 0x25, 0x00, 0x68, 0x00, 0x80];
+        if pump_report(&binding, &moved) < 1 {
+            return TestResult::Fail("Elan moved pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Move => {}
+            Some(_) => return TestResult::Fail("expected Move on moved Elan contact"),
+            None => return TestResult::Fail("no TouchEvent for moved Elan contact"),
+        }
+        if pop_pointer().is_some() {
+            return TestResult::Fail("Elan move frame must not push a PointerEvent (#2771)");
+        }
+        // Button release at rest: the old feed emitted a
+        // PointerEvent on the button transition alone.
+        let released: Vec<u8> = alloc::vec![0x81, 0x00, 0x08, 0x25, 0x00, 0x68, 0x00, 0x80];
+        if pump_report(&binding, &released) < 1 {
+            return TestResult::Fail("Elan release pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Move => {}
+            Some(_) => return TestResult::Fail("expected Move on Elan button release"),
+            None => return TestResult::Fail("no TouchEvent for Elan button release"),
+        }
+        if pop_pointer().is_some() {
+            return TestResult::Fail("Elan button release must not push a PointerEvent (#2771)");
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_elan_usb_pump_emits_no_relative_pointer_feed
     );
 
     fn smoke_elan_mt_pair_pump() -> TestResult {
