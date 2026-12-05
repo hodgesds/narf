@@ -147,6 +147,28 @@ pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// fitting block (incl. a limit below managed RAM) is `Exhausted`, never
 /// a frame above the limit. Free with `free_pages`.
 pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameAllocError>;
+/// Address zones of the buddy allocator (Linux `ZONE_DMA32` / `ZONE_NORMAL`,
+/// `include/linux/mmzone.h:862-875`): a frame's zone is a property of its
+/// address — `Dma32` below 4 GiB, `Normal` at or above it — never stored
+/// state. Buddy blocks are aligned to their size and 4 GiB is a multiple of
+/// every block size, so no block straddles the boundary. `HugePage` stays the
+/// separate boot-reserved pool, not a zone. Per-node free lists and per-CPU
+/// frame caches are split per zone, so a Normal caller can never be handed a
+/// cached Dma32 frame. While the early-phys ceiling is in force (direct map
+/// not yet covering high RAM), a Normal request is served from Dma32, as
+/// before zoning existed; once the ceiling lifts, Normal serves from Normal.
+pub enum Zone { Dma32, Normal }
+/// Allocate `2^order` contiguous frames from `zone`. The Dma32 zone is
+/// reserved for DMA-constrained callers; ordinary allocation must never
+/// take Dma32 frames. Retries (slab reclaim, cache drain, compaction)
+/// stay within the requested zone. Fails fast when the zone is exhausted
+/// (Linux `__alloc_pages` behaviour); no cross-zone fallback.
+pub fn alloc_pages_zoned(zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// `alloc_pages_zoned(Zone::Normal, order)`.
+pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// `alloc_pages_zoned` on one NUMA node (cross-node fallback only when the
+/// node cannot supply the zone at all).
+pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// Return independently owned frames; buddy batches COW shard acquisition and
 /// bounded no-allocation cache/zone publication, while alternative allocators
 /// retain the scalar default.

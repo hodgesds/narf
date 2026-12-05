@@ -159,6 +159,75 @@ impl Default for MigrateType {
     }
 }
 
+/// Address-split memory zone (Linux `enum zone_type` — `ZONE_DMA32` /
+/// `ZONE_NORMAL`, `include/linux/mmzone.h:862-875` at v7.4-rc5).
+///
+/// A zone is a property of a frame's ADDRESS, not stored state: frame
+/// `f` is `Dma32` iff `f < 2^20` (phys < 4 GiB). A buddy block never
+/// straddles the 4 GiB boundary — blocks are aligned to their size and
+/// 2^20 is a multiple of every block size — so every block, and every
+/// buddy pair, lies wholly in one zone, and filing a frame into the
+/// wrong zone is assertion-checkable from its address alone (see the
+/// `debug_assert`s in [`BuddyZone::donate_as`] and
+/// [`BuddyZone::free_inner`]).
+///
+/// `HugePage` (boot-reserved, `heap-migration.md` §3.4) is NOT a zone
+/// here: it stays the separate boot-reserved pool.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Zone {
+    /// Physical addresses below 4 GiB. Legacy device DMA buffers
+    /// (controllers with a 32-bit DMA mask).
+    Dma32 = 0,
+    /// Physical addresses at or above 4 GiB. Everything else; the
+    /// default pool for kernel objects + user-page backing.
+    Normal = 1,
+}
+
+/// Number of address zones.
+pub const NUM_ZONES: usize = 2;
+
+impl Zone {
+    /// First byte NOT in `Dma32` (4 GiB).
+    pub const DMA32_LIMIT_BYTES: u64 = 1 << 32;
+    /// First frame NOT in `Dma32` (frame 2^20).
+    pub const DMA32_LIMIT_FRAME: u64 = Self::DMA32_LIMIT_BYTES >> PAGE_SHIFT;
+
+    /// Zone-list index for this zone.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Reconstruct a zone from its list index. Any out-of-range value
+    /// maps to `Dma32`, the conservative default (a 32-bit-DMA frame is
+    /// usable by every consumer; a Normal frame handed to a 32-bit
+    /// device is not).
+    #[inline]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Zone::Normal,
+            _ => Zone::Dma32,
+        }
+    }
+
+    /// The zone a frame number belongs to, from its address alone.
+    #[inline]
+    pub const fn of_frame(frame_no: u64) -> Self {
+        if frame_no < Self::DMA32_LIMIT_FRAME {
+            Zone::Dma32
+        } else {
+            Zone::Normal
+        }
+    }
+
+    /// The zone a physical byte address belongs to.
+    #[inline]
+    pub const fn of_phys(addr: u64) -> Self {
+        Self::of_frame(addr >> PAGE_SHIFT)
+    }
+}
+
 /// Fallback search order per requested migratetype. When a request
 /// cannot be served from its own partition, the allocator steals from
 /// the next migratetype in this list (Linux's `fallbacks[]`). The
@@ -965,13 +1034,18 @@ pub(crate) struct ZoneOpStats {
     pub find_steps: u64,
 }
 
-/// Per-NUMA-node buddy zone. Stores 11 free lists (orders 0..=MAX_ORDER)
-/// of frame numbers (block heads).
+/// Per-NUMA-node, per-address-zone buddy zone. Stores free lists
+/// (orders 0..=MAX_ORDER) of frame numbers (block heads).
 ///
 /// We index free blocks by their FRAME NUMBER (not byte address) so the
 /// XOR-based buddy lookup is straightforward shifts.
 #[derive(Debug)]
 pub struct BuddyZone {
+    /// Address zone this zone serves. Assertion-only: the authoritative
+    /// zone of any frame is its address ([`Zone::of_frame`]); this tag
+    /// exists so a misfiled donate/free trips a `debug_assert` at the
+    /// filing site instead of corrupting DMA silently.
+    zone: Zone,
     /// `free_lists[M][N]` holds frame numbers of free order-N blocks
     /// belonging to migratetype `M` (see `MigrateType`). Partitioning by
     /// mobility is the anti-fragmentation mechanism: unmovable and
@@ -1003,10 +1077,20 @@ pub struct BuddyZone {
 }
 
 impl BuddyZone {
+    /// A zone serving `Dma32`'s address range. Standalone unit-test
+    /// zones use this (their synthetic frame numbers are low); the
+    /// live allocator builds one zone per (node, zone) via
+    /// [`BuddyZone::new_in_zone`].
     pub const fn new() -> Self {
+        Self::new_in_zone(Zone::Dma32)
+    }
+
+    /// A zone serving `zone`'s address range.
+    pub const fn new_in_zone(zone: Zone) -> Self {
         const NEW_VEC: Vec<u64> = Vec::new();
         const NEW_ORDERS: [Vec<u64>; NUM_ORDERS] = [NEW_VEC; NUM_ORDERS];
         Self {
+            zone,
             index: None,
             index_node: 0,
             free_lists: [NEW_ORDERS; NUM_MIGRATE_TYPES],
@@ -1021,6 +1105,12 @@ impl BuddyZone {
             total_frames: 0,
             free_frames: 0,
         }
+    }
+
+    /// The address zone this zone serves.
+    #[inline]
+    pub fn zone(&self) -> Zone {
+        self.zone
     }
 
     /// Snapshot of this zone's operation counters (scale tests only).
@@ -1360,6 +1450,15 @@ impl BuddyZone {
     /// movable) so the bulk user allocations inherit the large contiguous
     /// runs; unmovable kernel allocations steal from it on demand.
     pub fn donate_as(&mut self, first_frame: u64, frame_count: u64, mt: MigrateType) {
+        // The range must lie wholly in this zone: a block never straddles
+        // the 4 GiB boundary, so a crossing range is a caller bug, not a
+        // split to perform here (callers split at the boundary first).
+        debug_assert!(
+            frame_count == 0
+                || (Zone::of_frame(first_frame) == self.zone
+                    && Zone::of_frame(first_frame + frame_count - 1) == self.zone),
+            "donated range crosses the zone boundary"
+        );
         let mut start = first_frame;
         let end = first_frame + frame_count;
         self.total_frames += frame_count as usize;
@@ -1590,6 +1689,11 @@ impl BuddyZone {
         }
         for &src_mt in &FALLBACK_ORDER[mt.index()] {
             if let Some(frame) = self.alloc_within(order, src_mt, mt) {
+                debug_assert_eq!(
+                    Zone::of_frame(frame),
+                    self.zone,
+                    "allocation returned a frame from another zone"
+                );
                 return Some(frame);
             }
         }
@@ -1660,6 +1764,11 @@ impl BuddyZone {
             // Try the exact-order list first (fast path).
             if let Some(idx) = self.find_below(order, max_frame_no_excl, src_mt) {
                 let frame = self.list_swap_remove(src_mt.index(), order as usize, idx);
+                debug_assert_eq!(
+                    Zone::of_frame(frame),
+                    self.zone,
+                    "allocation returned a frame from another zone"
+                );
                 self.free_frames -= need as usize;
                 self.note_alloc(frame, order);
                 #[cfg(feature = "kernel-test")]
@@ -1674,6 +1783,11 @@ impl BuddyZone {
             for src in (order + 1)..=MAX_ORDER {
                 if let Some(idx) = self.find_below(src, max_frame_no_excl, src_mt) {
                     let frame = self.list_swap_remove(src_mt.index(), src as usize, idx);
+                    debug_assert_eq!(
+                        Zone::of_frame(frame),
+                        self.zone,
+                        "allocation returned a frame from another zone"
+                    );
                     let mut cur = src;
                     while cur > order {
                         cur -= 1;
@@ -1770,6 +1884,14 @@ impl BuddyZone {
     /// order costs one [`Self::list_find`] and at most one O(1) list removal,
     /// so the whole free is O(orders) for every frame the index covers.
     fn free_inner(&mut self, frame: u64, order: u8, mt: MigrateType) {
+        // A free filed into the wrong zone would hand a Dma32 frame to a
+        // Normal caller later (or vice versa); the zone is the frame's
+        // address, so a misfile is checkable here.
+        debug_assert_eq!(
+            Zone::of_frame(frame),
+            self.zone,
+            "free filed into the wrong zone"
+        );
         self.free_frames += order_frames(order) as usize;
         #[cfg(feature = "kernel-test")]
         {
@@ -1931,6 +2053,12 @@ impl BuddyZone {
     /// frame-allocator lock for the duration. Allocating here
     /// would recurse and deadlock.
     pub fn drain_into(&mut self, dest: &mut BuddyZone, predicate: impl Fn(u64) -> bool) {
+        // Rebalance moves blocks between nodes, never between zones: a
+        // block's frames all belong to one zone by address.
+        debug_assert_eq!(
+            dest.zone, self.zone,
+            "rebalance must move blocks within one zone"
+        );
         for mt in 0..NUM_MIGRATE_TYPES {
             for order in 0..NUM_ORDERS {
                 let mut i = 0;
@@ -1995,6 +2123,41 @@ mod tests {
         assert_eq!(order_bytes(0), 4096);
         assert_eq!(order_bytes(1), 8192);
         assert_eq!(order_bytes(10), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn zone_of_frame_splits_at_4gib() {
+        assert_eq!(Zone::of_frame(0), Zone::Dma32);
+        assert_eq!(Zone::of_frame(Zone::DMA32_LIMIT_FRAME - 1), Zone::Dma32);
+        assert_eq!(Zone::of_frame(Zone::DMA32_LIMIT_FRAME), Zone::Normal);
+        assert_eq!(Zone::of_frame(u64::MAX >> PAGE_SHIFT), Zone::Normal);
+        assert_eq!(Zone::of_phys(0xffff_ffff), Zone::Dma32);
+        assert_eq!(Zone::of_phys(1 << 32), Zone::Normal);
+        assert_eq!(Zone::from_index(0), Zone::Dma32);
+        assert_eq!(Zone::from_index(1), Zone::Normal);
+        assert_eq!(Zone::from_index(99), Zone::Dma32);
+    }
+
+    #[test]
+    fn zones_hold_only_their_own_frames() {
+        let mut dma = BuddyZone::new_in_zone(Zone::Dma32);
+        let mut normal = BuddyZone::new_in_zone(Zone::Normal);
+        assert_eq!(dma.zone(), Zone::Dma32);
+        assert_eq!(normal.zone(), Zone::Normal);
+        dma.donate(0x100, 16);
+        normal.donate(Zone::DMA32_LIMIT_FRAME + 0x100, 16);
+        // Dma32 has room and Normal is untouched: a Normal allocation
+        // must still come from above 4 GiB, never from the low zone.
+        for _ in 0..16 {
+            let frame = normal.alloc(0).expect("normal frame");
+            assert!(frame >= Zone::DMA32_LIMIT_FRAME);
+        }
+        assert!(normal.alloc(0).is_none());
+        for _ in 0..16 {
+            let frame = dma.alloc(0).expect("dma32 frame");
+            assert!(frame < Zone::DMA32_LIMIT_FRAME);
+        }
+        assert!(dma.alloc(0).is_none());
     }
 
     #[test]
