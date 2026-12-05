@@ -71,6 +71,9 @@ pub(crate) const fn engine_reset_domain(gt: LegacyGt, which: HwEngine) -> Option
         (LegacyGt::Gen9 | LegacyGt::Gen9Lp, HwEngine::Bcs0) => Some(1 << 3),
         (LegacyGt::Gen9 | LegacyGt::Gen9Lp, HwEngine::Vcs0) => Some(1 << 2),
         (LegacyGt::Gen9 | LegacyGt::Gen9Lp, HwEngine::Vecs0) => Some(1 << 4),
+        // `GEN8_GRDOM_MEDIA2` (1 << 7): the second video engine's own
+        // reset domain (`get_reset_domain`, Linux 7.4-rc5).
+        (LegacyGt::Gen9 | LegacyGt::Gen9Lp, HwEngine::Vcs1) => Some(1 << 7),
         (LegacyGt::Gen11, HwEngine::Bcs0) => Some(1 << 2),
         // GEN11_GRDOM_MEDIA, GEN11_GRDOM_VECS.
         (LegacyGt::Gen11, HwEngine::Vcs0) => Some(1 << 5),
@@ -451,14 +454,41 @@ const BCS0: EngineSpec = EngineSpec {
 /// `GEN11_GT_VEBOX_VDBOX_DISABLE`: VDBox disables [7:0], VEBox [23:16].
 const GEN11_VDBOX_VEBOX_DISABLE: u64 = 0x9140;
 
+/// Gen9 GT3/GT4 device IDs: the parts whose engine mask adds VCS1
+/// (`SKL_GT3_PLUS_PLATFORM`, `kbl_gt3_info`, `cfl_gt3_info`;
+/// `drivers/gpu/drm/i915/i915_pci.c`, Linux 7.4-rc5). The IDs come from
+/// `INTEL_SKL_GT3_IDS` / `INTEL_SKL_GT4_IDS`, `INTEL_KBL_GT3_IDS` /
+/// `INTEL_KBL_GT4_IDS`, `INTEL_CFL_U_GT3_IDS` and `INTEL_WHL_U_GT3_IDS`
+/// (`include/drm/intel/pciids.h`).
+const GEN9_GT3_GT4: [u16; 19] = [
+    0x1923, 0x1926, 0x1927, 0x192a, 0x192b, 0x192d, 0x1932, 0x193a, 0x193b, 0x193d, 0x5923, 0x5926,
+    0x5927, 0x593b, 0x3ea2, 0x3ea5, 0x3ea6, 0x3ea7, 0x3ea8,
+];
+
 /// The copy and media engines run beside RCS0 (`intel_engines_init_mmio`):
 /// BCS0, VCS0 and VECS0, present on every Gen9 and Gen11 part this owner
 /// admits, except a Gen11 VDBox or VEBox its fuse register disables.
-fn xcs_engines(gt: LegacyGt, mut read: impl FnMut(u64) -> u32) -> Vec<(HwEngine, EngineSpec)> {
+/// GT3/GT4 parts additionally carry VCS1 (the GT3+ engine mask).
+fn xcs_engines(
+    gt: LegacyGt,
+    device: u16,
+    mut read: impl FnMut(u64) -> u32,
+) -> Vec<(HwEngine, EngineSpec)> {
     use crate::intel_gpu_media as media;
     match gt {
         // GEN9_LP_FEATURES' engine mask is the same RCS0, BCS0, VCS0, VECS0.
-        LegacyGt::Gen9 | LegacyGt::Gen9Lp => alloc::vec![
+        LegacyGt::Gen9 => {
+            let mut engines = alloc::vec![
+                (HwEngine::Bcs0, BCS0),
+                (HwEngine::Vcs0, media::GEN9_VCS0_SPEC),
+            ];
+            if GEN9_GT3_GT4.contains(&device) {
+                engines.push((HwEngine::Vcs1, media::GEN9_VCS1_SPEC));
+            }
+            engines.push((HwEngine::Vecs0, media::GEN9_VECS0_SPEC));
+            engines
+        }
+        LegacyGt::Gen9Lp => alloc::vec![
             (HwEngine::Bcs0, BCS0),
             (HwEngine::Vcs0, media::GEN9_VCS0_SPEC),
             (HwEngine::Vecs0, media::GEN9_VECS0_SPEC),
@@ -937,12 +967,13 @@ impl Owner {
         } else {
             log(self.index, "no RP_STATE_CAP; GPU frequency left to the PCU");
         }
-        // BCS0, VCS0 and VECS0, with their media wells held from here:
+        // BCS0, VCS0 and VECS0 (plus VCS1 on GT3/GT4), with their media
+        // wells held from here:
         // intel_rc6_enable (and Gen9 LP's BIOS check) reach every engine's
         // idle count under FORCEWAKE_ALL. A lane whose well is refused is
         // left out.
         let mut media_fw = MediaForcewake::new();
-        let lanes: Vec<_> = xcs_engines(gt, |r| window.read32(r))
+        let lanes: Vec<_> = xcs_engines(gt, self.device, |r| window.read32(r))
             .into_iter()
             .filter(|&(which, _)| match media_domain(gt, which) {
                 Some(domain) if media_fw.acquire(&window, domain).is_err() => {
@@ -1849,18 +1880,18 @@ pub mod tests {
         smoke_legacy_owner_claim_resident
     );
 
-    /// BCS0, VCS0 and VECS0 beside RCS0 at their Gen9 and Gen11 bases; a
-    /// Gen11 VDBox or VEBox fused off is left out (an unreadable fuse
-    /// register keeps only the copy engine); each media engine names its
-    /// forcewake well.
+    /// BCS0, VCS0 and VECS0 beside RCS0 at their Gen9 and Gen11 bases
+    /// (plus VCS1 on a Gen9 GT3/GT4 part); a Gen11 VDBox or VEBox fused
+    /// off is left out (an unreadable fuse register keeps only the copy
+    /// engine); each media engine names its forcewake well.
     fn smoke_legacy_owner_copy_and_media_engines() -> TestResult {
-        let bases = |gt, fuse| {
-            xcs_engines(gt, |_| fuse)
+        let bases = |gt, device, fuse| {
+            xcs_engines(gt, device, |_| fuse)
                 .into_iter()
                 .map(|(which, spec)| (which, spec.base))
                 .collect::<Vec<_>>()
         };
-        if bases(LegacyGt::Gen9, 0xffff_ffff)
+        if bases(LegacyGt::Gen9, 0x1916, 0xffff_ffff)
             != alloc::vec![
                 (HwEngine::Bcs0, 0x22000),
                 (HwEngine::Vcs0, 0x12000),
@@ -1869,15 +1900,25 @@ pub mod tests {
         {
             return TestResult::Fail("Gen9 copy and media engines");
         }
-        if bases(LegacyGt::Gen11, 0)
+        if bases(LegacyGt::Gen9, 0x1926, 0xffff_ffff)
+            != alloc::vec![
+                (HwEngine::Bcs0, 0x22000),
+                (HwEngine::Vcs0, 0x12000),
+                (HwEngine::Vcs1, 0x1c000),
+                (HwEngine::Vecs0, 0x1a000),
+            ]
+        {
+            return TestResult::Fail("Gen9 GT3 carries VCS1");
+        }
+        if bases(LegacyGt::Gen11, 0x8a52, 0)
             != alloc::vec![
                 (HwEngine::Bcs0, 0x22000),
                 (HwEngine::Vcs0, 0x1c0000),
                 (HwEngine::Vecs0, 0x1c8000),
             ]
-            || bases(LegacyGt::Gen11, 1)
+            || bases(LegacyGt::Gen11, 0x8a52, 1)
                 != alloc::vec![(HwEngine::Bcs0, 0x22000), (HwEngine::Vecs0, 0x1c8000)]
-            || bases(LegacyGt::Gen11, u32::MAX) != alloc::vec![(HwEngine::Bcs0, 0x22000)]
+            || bases(LegacyGt::Gen11, 0x8a52, u32::MAX) != alloc::vec![(HwEngine::Bcs0, 0x22000)]
         {
             return TestResult::Fail("Gen11 engines follow GEN11_GT_VEBOX_VDBOX_DISABLE");
         }
@@ -1912,6 +1953,7 @@ pub mod tests {
             (LegacyGt::Gen9, HwEngine::Rcs0, Some(1 << 1)),
             (LegacyGt::Gen9, HwEngine::Bcs0, Some(1 << 3)),
             (LegacyGt::Gen9, HwEngine::Vcs0, Some(1 << 2)),
+            (LegacyGt::Gen9, HwEngine::Vcs1, Some(1 << 7)),
             (LegacyGt::Gen9, HwEngine::Vecs0, Some(1 << 4)),
             (LegacyGt::Gen11, HwEngine::Rcs0, Some(1 << 1)),
             (LegacyGt::Gen11, HwEngine::Bcs0, Some(1 << 2)),

@@ -951,7 +951,7 @@ ORed in only for graphics 11+); the CSB "switched to/away"
 fields name the SW id on both generations (Linux parses both
 with the same `gen8_csb_parse`). The Gen9 media engines are
 VCS0/VCS1/VECS0 (GT3+ mask; GT1/GT2 parts carry VCS0 only —
-the trim is first-silicon work) at the pre-Gen11 ring bases
+the mask is wired in the execlists owner (`xcs_engines`), GT3/GT4 only) at the pre-Gen11 ring bases
 (0x12000 / 0x1c000 / 0x1a000), driven through the aggregate
 media forcewake domain (Lane 6's `GEN9_FW_DOMAINS` table:
 0xA270, ack 0x0D88) since Gen9 has
@@ -1813,6 +1813,13 @@ pattern: identity and probe (§5), execlists (§8), power
   per-VDBOX/VEBOX forcewake; the 36-bit PPGTT note
   (EHL/JSL only).
 - **Recorded defaults**:
+  - Q2 hardware targets: all GT levels admitted (the 86-ID census
+    covers GT1/GT2/GT3/GT4); the GT tier is not modelled as a type —
+    tier-gated behaviour is per PCI ID. GT3/GT4 parts carry VCS1 (the
+    GT3+ engine mask, Linux `i915_pci.c` `SKL_GT3_PLUS_PLATFORM` /
+    `kbl_gt3_info` / `cfl_gt3_info`); GT1/GT2 parts carry VCS0 only
+    among the decode engines. Wired in the execlists owner
+    (`intel_gpu_legacy_owner.rs` `xcs_engines`).
   - Q4 GuC requirement: DEFAULT execlists-only
     submission, GuC-optional, mirroring Gen11 (Lane 7
     after Lane 3). GuC submission stays optional on

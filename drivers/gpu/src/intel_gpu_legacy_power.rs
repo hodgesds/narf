@@ -83,8 +83,8 @@ const DOWN_THRESHOLD: u64 = 85;
 
 /// Skylake GT3 and GT4 (`INTEL_SKL_GT3_IDS`, `INTEL_SKL_GT4_IDS`), which
 /// take `WaRsDisableCoarsePowerGating`.
-const SKL_GT3_GT4: [u16; 9] = [
-    0x1923, 0x1926, 0x1927, 0x192b, 0x192d, 0x1932, 0x193a, 0x193b, 0x193d,
+const SKL_GT3_GT4: [u16; 10] = [
+    0x1923, 0x1926, 0x1927, 0x192a, 0x192b, 0x192d, 0x1932, 0x193a, 0x193b, 0x193d,
 ];
 
 /// The frequency caps, in request units (16.67 MHz).
