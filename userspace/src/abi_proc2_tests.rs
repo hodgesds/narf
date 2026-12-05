@@ -65,6 +65,37 @@ fn smoke_abi_proc2_getpgid_other_pid() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_proc2_getpgid_other_pid);
 
+fn smoke_abi_prctl_speculation_controls() -> TestResult {
+    with_setup(|| {
+        const GET: u64 = 52;
+        const SET: u64 = 53;
+        const ENODEV: i64 = -19;
+        for selector in [0, 1, 2, u64::MAX] {
+            if call(Syscall::Prctl.raw(), a1(GET, selector)) != Some(ENODEV)
+                || call(Syscall::Prctl.raw(), a2(SET, selector, 4)) != Some(ENODEV)
+            {
+                return Err("unimplemented per-task speculation control must return ENODEV");
+            }
+        }
+        for args in [
+            a2(GET, 0, 1),
+            a3(GET, 0, 0, 1),
+            a4(GET, 0, 0, 0, 1),
+            a3(SET, 0, 4, 1),
+            a4(SET, 0, 4, 0, 1),
+        ] {
+            if call(Syscall::Prctl.raw(), args) != Some(EINVAL) {
+                return Err("nonzero reserved speculation argument must return EINVAL");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/speculation",
+    smoke_abi_prctl_speculation_controls
+);
+
 // ── prctl(2) — PR_SET/GET_NAME round-trip + NULL-pointer arms ──
 
 fn smoke_abi_proc2_prctl_name_roundtrip() -> TestResult {

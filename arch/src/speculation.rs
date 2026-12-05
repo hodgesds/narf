@@ -34,6 +34,8 @@ pub enum State {
 
 static STATES: [AtomicU8; MAX_CPUS] =
     [const { AtomicU8::new(State::Unconfigured as u8) }; MAX_CPUS];
+// State and its verified register bits are published in a single snapshot.
+const STATE_BITS: u8 = 3;
 static TRANSITIONING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Owns one current-CPU transition and restores the caller's IRQ state.
@@ -96,7 +98,8 @@ pub unsafe fn configure_current_cpu(policy: Policy) -> State {
         Some(guard) => guard,
         None => return State::Failed,
     };
-    let new_state = {
+    STATES[cpu].store(State::Unconfigured as u8, Ordering::Release);
+    let (new_state, controls) = {
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: inherited from this function's contract.
@@ -105,21 +108,36 @@ pub unsafe fn configure_current_cpu(policy: Policy) -> State {
         #[cfg(target_arch = "aarch64")]
         {
             // SAFETY: inherited from this function's contract.
-            unsafe { configure_aarch64(policy) }
+            (unsafe { configure_aarch64(policy) }, 0)
         }
     };
 
     // Publish only after the hardware operation and read-back complete.
-    STATES[cpu].store(new_state as u8, Ordering::Release);
+    STATES[cpu].store(
+        (controls << STATE_BITS) | new_state as u8,
+        Ordering::Release,
+    );
     new_state
 }
 
-/// Return the last observed state for `cpu`.
+/// Return the last observed state for `cpu`. A transition or an unverified
+/// raw register write leaves the state unconfigured until the next readback.
 pub fn state(cpu: usize) -> State {
     if cpu >= MAX_CPUS {
         return State::Failed;
     }
-    match STATES[cpu].load(Ordering::Acquire) {
+    decode_state(STATES[cpu].load(Ordering::Acquire))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn invalidate_current_cpu() {
+    if let Some(slot) = STATES.get(crate::narf_arch_cpu_id()) {
+        slot.store(State::Unconfigured as u8, Ordering::Release);
+    }
+}
+
+fn decode_state(packed: u8) -> State {
+    match packed & ((1 << STATE_BITS) - 1) {
         1 => State::Disabled,
         2 => State::Protected,
         3 => State::Unsupported,
@@ -129,19 +147,48 @@ pub fn state(cpu: usize) -> State {
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn configure_x86(policy: Policy) -> State {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct X86Controls {
+    pub auto_ibrs: bool,
+    pub ibrs: bool,
+    pub stibp: bool,
+    pub ssbd: bool,
+}
+
+/// Baseline controls verified on this CPU by the last completed policy
+/// transition. Absent when it has no verified register configuration.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_controls(cpu: usize) -> Option<X86Controls> {
+    use crate::x86_64::spec_ctrl::*;
+    let packed = STATES.get(cpu)?.load(Ordering::Acquire);
+    if !matches!(decode_state(packed), State::Protected | State::Disabled) {
+        return None;
+    }
+    let bits = packed >> STATE_BITS;
+    Some(X86Controls {
+        auto_ibrs: bits & VERIFIED_AUTO_IBRS != 0,
+        ibrs: u64::from(bits) & SPEC_CTRL_IBRS != 0,
+        stibp: u64::from(bits) & SPEC_CTRL_STIBP != 0,
+        ssbd: u64::from(bits) & SPEC_CTRL_SSBD != 0,
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn configure_x86(policy: Policy) -> (State, u8) {
+    use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
+    use crate::x86_64::spec_ctrl::{apply_controls, ApplyResult, SpecCtrlFeatures};
     let enable = matches!(policy, Policy::Protected);
-    // SAFETY: inherited from configure_current_cpu.
-    match unsafe { crate::x86_64::spec_ctrl::apply_default_controls(enable) } {
-        crate::x86_64::spec_ctrl::ApplyResult::Applied => {
+    match apply_controls(SpecCtrlFeatures::probe(), enable, rdmsr_or_gp, wrmsr_or_gp) {
+        Ok(bits) => (
             if enable {
                 State::Protected
             } else {
                 State::Disabled
-            }
-        }
-        crate::x86_64::spec_ctrl::ApplyResult::Unsupported => State::Unsupported,
-        crate::x86_64::spec_ctrl::ApplyResult::Fault => State::Failed,
+            },
+            bits,
+        ),
+        Err(ApplyResult::Unsupported) => (State::Unsupported, 0),
+        Err(_) => (State::Failed, 0),
     }
 }
 

@@ -49,6 +49,11 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
+mod speculation_control;
+#[cfg(target_arch = "x86_64")]
+mod vulnerabilities;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -4000,6 +4005,11 @@ fn populate_cpu_devices_with(
     // Linux writes the max from CONFIG_NR_CPUS-1; we use n-1.
     let kmax = format!("{}\n", n - 1);
     kobject_add_attr(&cpu_dir, "kernel_max", move || kmax.clone());
+
+    #[cfg(target_arch = "x86_64")]
+    vulnerabilities::populate(&cpu_dir, online_mask);
+    #[cfg(target_arch = "x86_64")]
+    speculation_control::populate(&cpu_dir, online_mask);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
     for cpu in 0..n {

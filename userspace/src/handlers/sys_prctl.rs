@@ -368,7 +368,13 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // prctl has no flags, so TSYNC & co. are seccomp(2)-only.
             ctx.set_return(crate::seccomp::prctl_set_seccomp(arg_a, arg_b));
         }
-        52 /* PR_GET_SPECULATION_CTRL */ | 53 /* PR_SET_SPECULATION_CTRL */ | 0x53564d41 /* PR_SET_VMA */ => {
+        52 /* PR_GET_SPECULATION_CTRL */ | 53 /* PR_SET_SPECULATION_CTRL */ => {
+            // Linux validates unused arguments before consulting the architecture.
+            // NARF's baseline follows a CPU. No per-task control is implemented.
+            let invalid = args.arg3 != 0 || args.arg4 != 0 || (op == 52 && arg_b != 0);
+            ctx.set_return(errno_ret(if invalid { EINVAL } else { ENODEV }));
+        }
+        0x53564d41 /* PR_SET_VMA */ => {
             ctx.set_return(SyscallReturn::ok(0));
         }
         29 /* PR_SET_TIMERSLACK */ => {

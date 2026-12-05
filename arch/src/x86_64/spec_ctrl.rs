@@ -20,12 +20,13 @@
 //! - CPUID(7, 0).EDX[27] = STIBP supported.
 //! - CPUID(7, 0).EDX[31] = SSBD supported.
 //! - CPUID(7, 0).EDX[28] = L1D_FLUSH supported.
+//! - AMD CPUID(0x8000_0008).EBX[12,14,15,24] = IBPB, IBRS, STIBP,
+//!   architectural SSBD respectively.
 //! - CPUID(0x8000_0021, 0).EAX[8] = AMD Automatic IBRS supported.
 //!
 //! Stage cut: feature detection + per-CPU enable for Automatic IBRS (falling
 //! back to legacy IBRS), STIBP, and SSBD, plus `ibpb()` and `l1d_flush()`
-//! standalone barriers. The latter two are issued at context-switch points
-//! and on entry to a sensitive critical section by the caller.
+//! standalone barriers. The baseline does not issue an IBPB on task switches.
 
 #![cfg(target_arch = "x86_64")]
 #![allow(dead_code)]
@@ -61,6 +62,7 @@ pub enum ApplyResult {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SpecCtrlFeatures {
     pub ibrs: bool,
+    pub ibpb: bool,
     pub stibp: bool,
     pub ssbd: bool,
     pub l1d_flush: bool,
@@ -70,32 +72,51 @@ pub struct SpecCtrlFeatures {
 impl SpecCtrlFeatures {
     /// Probe via CPUID.
     pub fn probe() -> Self {
-        // SAFETY: leaf 7 is always defined.
-        let (_, _, _, edx) = unsafe { cpuid(7, 0) };
-        // SAFETY: the maximum extended leaf is always defined; leaf 0x8000_0021
-        // is queried only when the CPU reports it.
+        use super::ident::{read, Vendor};
+        // SAFETY: leaf 0 and the extended maximum are always defined.
+        let max_basic = unsafe { cpuid(0, 0).0 };
         let max_ext = unsafe { cpuid(0x8000_0000, 0).0 };
-        let auto_ibrs = if max_ext >= 0x8000_0021 {
-            // SAFETY: guarded by the maximum extended-leaf value above.
-            unsafe { cpuid(0x8000_0021, 0).0 & (1 << 8) != 0 }
-        } else {
-            false
-        };
+        let amd = matches!(read().vendor, Vendor::Amd | Vendor::Hygon);
+        // SAFETY: query only leaves enumerated for the current CPU/vendor.
+        unsafe {
+            Self::from_leaves(
+                if max_basic >= 7 { cpuid(7, 0).3 } else { 0 },
+                if amd && max_ext >= 0x8000_0008 {
+                    cpuid(0x8000_0008, 0).1
+                } else {
+                    0
+                },
+                if amd && max_ext >= 0x8000_0021 {
+                    cpuid(0x8000_0021, 0).0
+                } else {
+                    0
+                },
+            )
+        }
+    }
+
+    pub(crate) fn from_leaves(edx: u32, amd_ebx: u32, amd_eax: u32) -> Self {
         Self {
-            ibrs: edx & (1 << 26) != 0,
-            stibp: edx & (1 << 27) != 0,
-            ssbd: edx & (1 << 31) != 0,
+            ibrs: edx & (1 << 26) != 0 || amd_ebx & (1 << 14) != 0,
+            ibpb: edx & (1 << 26) != 0 || amd_ebx & (1 << 12) != 0,
+            stibp: edx & (1 << 27) != 0 || amd_ebx & (1 << 15) != 0,
+            // VIRT_SSBD (bit 25) uses a different MSR.
+            ssbd: edx & (1 << 31) != 0 || amd_ebx & (1 << 24) != 0,
             l1d_flush: edx & (1 << 28) != 0,
-            auto_ibrs,
+            auto_ibrs: amd_eax & (1 << 8) != 0,
         }
     }
 }
 
-static FEATURES_RAW: AtomicU8 = AtomicU8::new(0xFF);
+static FEATURES_RAW: [AtomicU8; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU8::new(0xFF) }; narf_lib::percpu::MAX_CPUS];
 
 /// Cached features. Probes on first call.
 pub fn features() -> SpecCtrlFeatures {
-    let cached = FEATURES_RAW.load(Ordering::Acquire);
+    let Some(slot) = FEATURES_RAW.get(crate::narf_arch_cpu_id()) else {
+        return SpecCtrlFeatures::probe();
+    };
+    let cached = slot.load(Ordering::Acquire);
     if cached != 0xFF {
         return SpecCtrlFeatures {
             ibrs: cached & 1 != 0,
@@ -103,6 +124,7 @@ pub fn features() -> SpecCtrlFeatures {
             ssbd: cached & 4 != 0,
             l1d_flush: cached & 8 != 0,
             auto_ibrs: cached & 16 != 0,
+            ibpb: cached & 32 != 0,
         };
     }
     let f = SpecCtrlFeatures::probe();
@@ -110,8 +132,9 @@ pub fn features() -> SpecCtrlFeatures {
         | ((f.stibp as u8) << 1)
         | ((f.ssbd as u8) << 2)
         | ((f.l1d_flush as u8) << 3)
-        | ((f.auto_ibrs as u8) << 4);
-    FEATURES_RAW.store(bits, Ordering::Release);
+        | ((f.auto_ibrs as u8) << 4)
+        | ((f.ibpb as u8) << 5);
+    slot.store(bits, Ordering::Release);
     f
 }
 
@@ -120,27 +143,27 @@ pub fn features() -> SpecCtrlFeatures {
 /// # Safety
 /// CPL = 0.
 pub unsafe fn read() -> u64 {
-    if !features().ibrs && !features().stibp && !features().ssbd {
+    let f = features();
+    if !f.ibrs && !f.stibp && !f.ssbd {
         return 0;
     }
     rdmsr_or_gp(MSR_IA32_SPEC_CTRL).unwrap_or(0)
 }
 
-/// Set `IA32_SPEC_CTRL`. No-ops on hosts that don't support any
-/// of the SPEC_CTRL bits.
+/// Set `IA32_SPEC_CTRL` outside the baseline policy and invalidate its
+/// readback. No-op when the CPU exposes no architectural SPEC_CTRL bits.
 ///
 /// # Safety
-/// CPL = 0.
+/// CPL = 0, pinned on the current CPU, serialized with policy transitions.
+/// The caller owns the safety of each weakened trust boundary.
 pub unsafe fn write(bits: u64) {
-    if !features().ibrs && !features().stibp && !features().ssbd {
+    let f = features();
+    if !f.ibrs && !f.stibp && !f.ssbd {
         return;
     }
-    // wrmsr_or_gp: some AMD parts report the IBRS CPUID bit
-    // but ship a microcode that rejects writes (paper-spec
-    // bit, no microarchitectural backing). Treat as best-
-    // effort — failure means the mitigation isn't actually in
-    // effect, which the boot-time spec_ctrl status surface
-    // already reflects via the IBRS-active probe.
+    // A raw write bypasses policy readback. Reapply the policy before
+    // advertising a verified state for this CPU again.
+    crate::speculation::invalidate_current_cpu();
     let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, bits);
 }
 
@@ -171,82 +194,87 @@ pub(crate) fn desired_value(
 ///
 /// # Safety
 ///
-/// CPL = 0 and the caller has serialised policy changes on this CPU.
+/// CPL = 0, and the caller satisfies the pinning and trust-boundary
+/// requirements of [`crate::speculation::configure_current_cpu`].
 pub unsafe fn apply_default_controls(enable: bool) -> ApplyResult {
-    let local_features = SpecCtrlFeatures::probe();
-    if desired_value(0, local_features, enable).is_none() {
-        return ApplyResult::Unsupported;
-    }
-    let old = match rdmsr_or_gp(MSR_IA32_SPEC_CTRL) {
-        Ok(value) => value,
-        Err(_) => return ApplyResult::Fault,
+    let policy = if enable {
+        crate::speculation::Policy::Protected
+    } else {
+        crate::speculation::Policy::Disabled
     };
-    let (mut new, supported) = match desired_value(old, local_features, enable) {
-        Some(values) => values,
-        None => return ApplyResult::Unsupported,
-    };
-    let old_efer = if local_features.auto_ibrs {
-        match rdmsr_or_gp(IA32_EFER) {
-            Ok(value) => value,
-            Err(_) => return ApplyResult::Fault,
+    // SAFETY: caller owns this CPU's privileged policy transition.
+    match unsafe { crate::speculation::configure_current_cpu(policy) } {
+        crate::speculation::State::Protected | crate::speculation::State::Disabled => {
+            ApplyResult::Applied
         }
+        crate::speculation::State::Unsupported => ApplyResult::Unsupported,
+        _ => ApplyResult::Fault,
+    }
+}
+
+/// Packed read-back bits. Low bits have their architectural SPEC_CTRL positions.
+pub(crate) const VERIFIED_AUTO_IBRS: u8 = 1 << 3;
+
+/// Apply locally probed controls. Register access is passed in so tests can
+/// exercise feature combinations and fault/rollback paths without changing CPUs.
+pub(crate) fn apply_controls(
+    features: SpecCtrlFeatures,
+    enable: bool,
+    read: impl Fn(u32) -> Result<u64, super::msr::MsrFault>,
+    write: impl Fn(u32, u64) -> Result<(), super::msr::MsrFault>,
+) -> Result<u8, ApplyResult> {
+    let has_spec_ctrl = features.ibrs || features.stibp || features.ssbd;
+    if !has_spec_ctrl && !features.auto_ibrs {
+        return Err(ApplyResult::Unsupported);
+    }
+
+    // An AutoIBRS-only CPU has EFER but need not provide SPEC_CTRL at all.
+    let old_ctrl = if has_spec_ctrl {
+        read(MSR_IA32_SPEC_CTRL).map_err(|_| ApplyResult::Fault)?
     } else {
         0
     };
-    let mut auto_ibrs_enabled = false;
-    if enable && local_features.auto_ibrs {
-        let requested_efer = old_efer | EFER_AUTOIBRS;
-        auto_ibrs_enabled = wrmsr_or_gp(IA32_EFER, requested_efer).is_ok()
-            && matches!(
-                rdmsr_or_gp(IA32_EFER),
-                Ok(observed) if observed & EFER_AUTOIBRS != 0
-            );
-        if !auto_ibrs_enabled {
-            // A hypervisor can enumerate AutoIBRS but reject the EFER bit.
-            // Restore the entry value and retain legacy IBRS as the secure
-            // fallback instead of failing the CPU bring-up.
-            let _ = wrmsr_or_gp(IA32_EFER, old_efer);
+    let verified_write = |reg, value, mask| {
+        write(reg, value).is_ok()
+            && matches!(read(reg), Ok(observed) if observed & mask == value & mask)
+    };
+    let mut changed_efer = None;
+    let mut auto_ibrs = false;
+    if features.auto_ibrs {
+        let old = read(IA32_EFER).map_err(|_| ApplyResult::Fault)?;
+        let new = if enable {
+            old | EFER_AUTOIBRS
+        } else {
+            old & !EFER_AUTOIBRS
+        };
+        if new == old {
+            auto_ibrs = enable;
+        } else if verified_write(IA32_EFER, new, EFER_AUTOIBRS) {
+            changed_efer = Some(old);
+            auto_ibrs = enable;
+        } else {
+            // Hypervisors can reject AIBRSE. Before falling back, establish
+            // that EFER is back at its entry value and legacy IBRS is available.
+            let restored =
+                read(IA32_EFER) == Ok(old) || verified_write(IA32_EFER, old, EFER_AUTOIBRS);
+            if !restored || !enable || !features.ibrs {
+                return Err(ApplyResult::Fault);
+            }
         }
     }
-    if auto_ibrs_enabled {
-        // Automatic IBRS restricts predictions on the privilege transition,
-        // so leaving legacy IBRS asserted in user mode only adds overhead.
-        new &= !SPEC_CTRL_IBRS;
+
+    let (mut new_ctrl, mask) = desired_value(old_ctrl, features, enable).unwrap_or((old_ctrl, 0));
+    if auto_ibrs && features.ibrs {
+        new_ctrl &= !SPEC_CTRL_IBRS;
     }
-    if wrmsr_or_gp(MSR_IA32_SPEC_CTRL, new).is_err() {
-        let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, old);
-        if auto_ibrs_enabled {
-            let _ = wrmsr_or_gp(IA32_EFER, old_efer);
+    if mask != 0 && !verified_write(MSR_IA32_SPEC_CTRL, new_ctrl, mask) {
+        let _ = write(MSR_IA32_SPEC_CTRL, old_ctrl);
+        if let Some(old) = changed_efer {
+            let _ = write(IA32_EFER, old);
         }
-        return ApplyResult::Fault;
+        return Err(ApplyResult::Fault);
     }
-    if !matches!(
-        rdmsr_or_gp(MSR_IA32_SPEC_CTRL),
-        Ok(observed) if observed & supported == new & supported
-    ) {
-        let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, old);
-        if auto_ibrs_enabled {
-            let _ = wrmsr_or_gp(IA32_EFER, old_efer);
-        }
-        return ApplyResult::Fault;
-    }
-    if !enable && local_features.auto_ibrs {
-        let requested_efer = old_efer & !EFER_AUTOIBRS;
-        if wrmsr_or_gp(IA32_EFER, requested_efer).is_err()
-            || !matches!(
-                rdmsr_or_gp(IA32_EFER),
-                Ok(observed) if observed & EFER_AUTOIBRS == 0
-            )
-        {
-            // Preserve the entry policy if its final AutoIBRS transition did
-            // not complete. Best-effort rollback still reports Fault so the
-            // cross-CPU policy layer cannot publish a partial transition.
-            let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, old);
-            let _ = wrmsr_or_gp(IA32_EFER, old_efer);
-            return ApplyResult::Fault;
-        }
-    }
-    ApplyResult::Applied
+    Ok((new_ctrl & mask) as u8 | if auto_ibrs { VERIFIED_AUTO_IBRS } else { 0 })
 }
 
 /// Enable Automatic IBRS where available, otherwise legacy IBRS, plus the
@@ -268,12 +296,9 @@ pub unsafe fn enable_default_mitigations() {
 /// # Safety
 /// CPL = 0.
 pub unsafe fn ibpb() {
-    if !features().ibrs {
+    if !features().ibpb {
         return;
-    } // IBPB shares the IBRS CPUID bit.
-      // wrmsr_or_gp: IBPB on some AMD parts is microcode-gated
-      // even when CPUID advertises it. Failure means no barrier
-      // is issued — best-effort.
+    }
     let _ = wrmsr_or_gp(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 }
 
@@ -293,5 +318,7 @@ pub unsafe fn l1d_flush() {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    FEATURES_RAW.store(0xFF, Ordering::Release);
+    if let Some(slot) = FEATURES_RAW.get(crate::narf_arch_cpu_id()) {
+        slot.store(0xFF, Ordering::Release);
+    }
 }

@@ -265,6 +265,15 @@ pub unsafe fn speculation::configure_current_cpu(
 ) -> speculation::State;
 pub fn speculation::state(cpu: usize) -> speculation::State;
 
+/// Current baseline bits from the last verified policy transition.
+/// Unconfigured, transitioning, unsupported or failed CPUs yield None.
+#[cfg(target_arch = "x86_64")]
+pub struct speculation::X86Controls {
+    pub auto_ibrs: bool, pub ibrs: bool, pub stibp: bool, pub ssbd: bool,
+}
+#[cfg(target_arch = "x86_64")]
+pub fn speculation::x86_controls(cpu: usize) -> Option<speculation::X86Controls>;
+
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::alloc_counter_filtered(
     event: pmu::PmuEvent,
