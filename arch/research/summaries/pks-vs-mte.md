@@ -1,8 +1,8 @@
 # PKS (x86_64) vs. MTE (aarch64) — cross-arch comparison
 
 **Primary sources:** Intel SDM Vol. 3A §4.6.2 (PKS), Arm ARM §D6 (MTE).
-See also [`../../memory/research/summaries/intel-pks.md`](../../memory/research/summaries/intel-pks.md)
-and [`../../memory/research/summaries/arm-mte.md`](../../memory/research/summaries/arm-mte.md)
+See also [`../../../memory/research/summaries/intel-pks.md`](../../../memory/research/summaries/intel-pks.md)
+and [`../../../memory/research/summaries/arm-mte.md`](../../../memory/research/summaries/arm-mte.md)
 for the individual deep reads.
 
 > Distilled for NARF design. Side-by-side to keep the HAL honest.

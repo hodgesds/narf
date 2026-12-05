@@ -51,7 +51,7 @@ Exactly this, and nothing else:
 
 - NARF version, architecture, install channel (tagged release or
   head), and kernel tip/commit when known — never guessed.
-- NARF kernel release (the UTS string, e.g. `6.1.0-narf`) when
+- NARF kernel release (the UTS string, e.g. `7.0.0-narf`) when
   known. This is separate from the release version: the release
   version is what was installed, the kernel release is what
   `uname -r` reports under NARF.

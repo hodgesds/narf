@@ -110,7 +110,7 @@ subcommand:
 ```sh
 cargo install --path build/cargo-narf
 cargo narf pkg detect
-cargo narf pkg package --version 0.5.0 --formats auto
+cargo narf pkg package --version 7.0.0 --formats auto
 ```
 
 `auto` reads `/etc/os-release`. The wrapper locates the checkout and calls the
@@ -121,11 +121,11 @@ For a local installation, build one native artifact and delegate installation
 to the host package manager:
 
 ```sh
-cargo narf pkg install --version 0.5.0
+cargo narf pkg install --version 7.0.0
 # Inspect the final privileged command without executing it:
-cargo narf pkg install --version 0.5.0 --dry-run
+cargo narf pkg install --version 7.0.0 --dry-run
 # Embed an installed-root policy in the image being packaged:
-cargo narf pkg package --version 0.5.0 --formats tar \
+cargo narf pkg package --version 7.0.0 --formats tar \
   --cmdline 'root=UUID=YOUR-ROOT-UUID narf.disks=root-ro'
 ```
 
@@ -144,8 +144,8 @@ with the native distribution database. End users installing release `.deb`,
 Build every format available on the current host:
 
 ```sh
-packaging/build-release.sh --version 0.5.0 --formats all
-cargo narf pkg package --version 0.5.0 --formats all
+packaging/build-release.sh --version 7.0.0 --formats all
+cargo narf pkg package --version 7.0.0 --formats all
 ```
 
 For aarch64, `--arch aarch64` builds and binds NARF's own UEFI loader. An
@@ -153,7 +153,7 @@ already-built loader can be supplied explicitly:
 
 ```sh
 cargo narf build image --arch=aarch64
-cargo narf pkg package --version 0.5.0 --arch aarch64 --formats all \
+cargo narf pkg package --version 7.0.0 --arch aarch64 --formats all \
   --uefi-loader target/narf-uefi-aarch64/narf.efi
 ```
 
@@ -179,15 +179,15 @@ inputs only and are never copied into staging or release assets.
 To package an existing complete image without compiling:
 
 ```sh
-packaging/build-release.sh --version 0.5.0 --skip-build \
+packaging/build-release.sh --version 7.0.0 --skip-build \
   --uefi-loader target/narf-x86_64.efi
 ```
 
 ## Tagging
 
-`prepare-tag.sh 0.5.0` validates the version, clean tree, current branch, and
+`prepare-tag.sh 7.0.0` validates the version, clean tree, current branch, and
 release commit. It prints the signed-tag command by default. A human maintainer
-may pass `--create` to create the signed `v0.5.0` tag locally, then push it
+may pass `--create` to create the signed `v7.0.0` tag locally, then push it
 after review. The tool never pushes and AI agents must never create or sign a
 release tag.
 

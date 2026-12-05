@@ -1,5 +1,25 @@
 # NARF status
 
+**2026-12-05 — Catch-up since 2026-11-10:** merged work since the last
+entry, listed by PR; see each PR for its validation. Hardware acceptance is
+not claimed here.
+
+- **Native AMD desktop:** CachyOS desktop bring-up with a writable encrypted
+  root (#2899), Phoenix native display on by default (#2914), and a
+  one-shot native update boot from Btrfs with EFI GRUB (#2893).
+- **Modules:** `narf_driver!` emits `narf_module_exit` by default (#2872),
+  `narf_netif_unregister` plus e1000 exit and igc/e1000 unload/reload e2e
+  (#2871), `/sys/module/<name>/` on real loads (#2867), per-symbol CRC
+  enforcement (#2873) and parse-time `depends=` validation (#2874).
+- **Kernel/userspace:** per-CPU speculation mitigations (#2892), per-thread
+  Linux capability sets (#2898), thread exe/cwd/root magic links (#2922),
+  default wake-preemption on (#2930), and x86 L3 cache allocation sysfs
+  reporting (#2903).
+- **Docs/licensing:** SPDX and Linux source attribution (#2884, #2925) and a
+  rewritten `docs/BOOTING_ON_CACHYOS.md` (#2912, #2913).
+- **Open:** Linux-parity audits (wifi, touchpad, GPE, AML) are tracked as
+  issues; the first release (v7.0.0) is not yet tagged.
+
 **2026-11-10 — Intel display ARM stack regression:** native 4K60 HDMI and
 external HDMI beside a lit panel exhausted AArch64's 64 KiB bootstrap stack
 while nested route planning and layout proofs copied large resource

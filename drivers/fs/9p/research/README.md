@@ -25,6 +25,3 @@ Clean-room implementation references for the 9P2000 network filesystem protocol.
 - **9P2000.L (Linux Extensions)**
   - Role: Further enhancements for Linux VFS compatibility.
 
-## Summaries
-
-- [summaries/message-wire-format.md](summaries/message-wire-format.md) - Analysis of the 9P binary message envelope and common fields.

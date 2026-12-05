@@ -23,6 +23,3 @@ Clean-room implementation references for the ISO 9660 filesystem standard.
 - **Rock Ridge (IEEE P1282)**
   - Role: POSIX semantics (permissions, symlinks, owners).
 
-## Summaries
-
-- [summaries/volume-descriptors.md](summaries/volume-descriptors.md) - Analysis of VVD, PVD, and SVD sequences.

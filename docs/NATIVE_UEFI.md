@@ -174,8 +174,8 @@ such as `i915/adlp_dmc.bin`. The root search directory is fixed in this build.
 ## Package installation
 
 ```sh
-cargo narf pkg package --version 0.5.0 --formats auto
-cargo narf pkg install --version 0.5.0 --dry-run
+cargo narf pkg package --version 7.0.0 --formats auto
+cargo narf pkg install --version 7.0.0 --dry-run
 # After installing a distribution package, check the mounted ESP:
 sudo narf-uefi status
 ```

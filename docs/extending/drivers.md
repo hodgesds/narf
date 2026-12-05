@@ -249,7 +249,7 @@ it runs (and re-runs pick up late registrations).
 ### 2.3 Worked reference: `virtio-blk-pci`
 
 The smallest complete PCI driver in-tree. Registration
-(`drivers/virtio/src/blk_pci.rs:1225`):
+(`drivers/virtio/src/blk_pci.rs:948`):
 
 ```rust
 pub fn register_pci_driver() {
@@ -264,7 +264,7 @@ pub fn register_pci_driver() {
 }
 ```
 
-Probe (`drivers/virtio/src/blk_pci.rs:1185`), abridged — note the shape every
+Probe (`drivers/virtio/src/blk_pci.rs:891`), abridged — note the shape every
 PCI probe follows:
 
 ```rust

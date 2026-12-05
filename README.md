@@ -121,8 +121,8 @@ Cargo frontend and let it detect the host package manager:
 ```sh
 cargo install --path build/cargo-narf
 cargo narf pkg detect
-cargo narf pkg install --version 0.1.0 --dry-run
-cargo narf pkg install --version 0.1.0
+cargo narf pkg install --version 7.0.0 --dry-run
+cargo narf pkg install --version 7.0.0
 ```
 
 If NARF fails on your hardware, file a report with
