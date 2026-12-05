@@ -176,7 +176,7 @@ pub fn __reset_for_test() {
 /// One PNP0C0A battery device. Cheap to clone (just a path string).
 #[derive(Clone, Debug)]
 pub struct BatteryDevice {
-    /// Fully-qualified namespace path, e.g. `"\\_SB.PCI0.LPCB.EC0.BAT0"`.
+    /// Fully-qualified namespace path, e.g. `"\\_SB.PCI0.LPC0.EC0.BAT0"`.
     /// `_BIX` / `_BIF` / `_BST` are evaluated against
     /// `<path>._BIX` / `<path>._BIF` / `<path>._BST`.
     pub path: String,

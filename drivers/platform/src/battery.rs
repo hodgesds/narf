@@ -46,7 +46,7 @@ use narf_power::{register_source, PowerSource, PowerSourceType};
 #[derive(Debug)]
 pub struct AcpiBattery {
     /// Fully-qualified namespace path of the battery device, e.g.
-    /// `"\\_SB.PCI0.LPCB.EC0.BAT0"`. `_BST` / `_BIX` / `_BIF` are
+    /// `"\\_SB.PCI0.LPC0.EC0.BAT0"`. `_BST` / `_BIX` / `_BIF` are
     /// evaluated against `<path>._BST` / `<path>._BIX` /
     /// `<path>._BIF`.
     path: String,

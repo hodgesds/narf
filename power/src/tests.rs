@@ -4565,6 +4565,71 @@ kernel_test_in!(
     smoke_power_service_critical_battery_warning_edge
 );
 
+fn smoke_power_service_transient_battery_failure_keeps_latch() -> TestResult {
+    use crate::bootstrap_power_authority;
+    use crate::service::{self, StateProviders};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_acpi::ac_adapter::AcAdapterState;
+
+    // A transient `_BST`/`_BIF` failure must not clear the latched
+    // critical warning, or the next good read re-fires it (#2763).
+    service::__reset_for_test();
+    let cap = bootstrap_power_authority();
+    let failing = Arc::new(AtomicBool::new(false));
+    let fail = failing.clone();
+    let providers = StateProviders {
+        ac_adapter: Some(Arc::new(|| Some(AcAdapterState::Offline))),
+        battery: Some(Arc::new(move || {
+            if fail.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(service_test_battery(true))
+            }
+        })),
+        ..Default::default()
+    };
+    if service::register_state_providers(&cap, providers).is_err() {
+        return TestResult::Fail("register_state_providers rejected the bootstrap cap");
+    }
+    let warnings = Arc::new(AtomicU64::new(0));
+    let w = warnings.clone();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        w.fetch_add(1, Ordering::AcqRel);
+    });
+    if service::install_warning_hook(&cap, hook).is_err() {
+        return TestResult::Fail("install_warning_hook rejected the bootstrap cap");
+    }
+    let _ = service::snapshot();
+    if warnings.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("critical battery did not fire the warning hook");
+    }
+    // Two failed reads, then recovery: still the same critical episode.
+    failing.store(true, Ordering::Release);
+    let _ = service::snapshot();
+    let _ = service::snapshot();
+    failing.store(false, Ordering::Release);
+    let _ = service::snapshot();
+    if warnings.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a transient battery read failure re-fired the warning");
+    }
+    // A persistent failure (battery gone) releases the latch.
+    failing.store(true, Ordering::Release);
+    for _ in 0..3 {
+        let _ = service::snapshot();
+    }
+    failing.store(false, Ordering::Release);
+    let _ = service::snapshot();
+    if warnings.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("a persistent battery failure did not release the latch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/service",
+    smoke_power_service_transient_battery_failure_keeps_latch
+);
+
 fn smoke_power_monitor_poll_feeds_lid_close_to_policy() -> TestResult {
     use crate::bootstrap_power_authority;
     use crate::monitor;

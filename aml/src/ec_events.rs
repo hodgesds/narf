@@ -14,9 +14,10 @@
 //!
 //! AML evaluation can register its own dispatchers (so platform-
 //! supplied `_Qxx` methods in the EC scope run on the host); Rust
-//! drivers can register directly (e.g., the AC adapter driver
-//! claims `_Q41` if that's its standard event code per ACPI 6.5
-//! Appendix E recommended naming).
+//! drivers can register directly. No in-tree driver claims a `_Qxx`
+//! index today: the AC adapter follows `Notify(adapter, 0x80)` from
+//! the DSDT's own `_Qxx` method, as Linux does, rather than owning a
+//! fixed query code.
 //!
 //! Reference: ACPI 6.5 §12.3 (Embedded Controller Interface).
 
