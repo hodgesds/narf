@@ -43,14 +43,20 @@
 
 ## 3. Public interface
 
-The read-only scheduler debugfs choice files (`sched/policy`,
+The scheduler debugfs choice files (`sched/policy`,
 `sched/quantum_unit`, `sched/steal_strategy`) print the live value
 bracketed first among the fixed option set, Linux block-scheduler style
 (e.g. `sched/quantum_unit` reads `[nanos] cycles instructions`), and
 `sched/classes` lists the classes the installed policy dispatches
 (`[realtime] interactive default batch idle` under the class scheduler,
-`(none)` under any other policy). Instruction-mode admission and limits
-are defined in `scheduler/specification/spec.md` §3.1.1.
+`(none)` under any other policy). `sched/policy` is writable: writing one
+of the four built-in names (`eevdf`, `class`, `fifo`, `priority`) installs
+that policy (Linux `sched_features` is likewise a writable name list that
+rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
+input fails with `EINVAL` and leaves the installed policy unchanged.
+`quantum_unit` and `steal_strategy` stay read-only reflectors.
+Instruction-mode admission and limits are defined in
+`scheduler/specification/spec.md` §3.1.1.
 
 Drivers add top-level debugfs directories with
 `debugfs::register_dir(name: &'static str, dir: Arc<dyn DirOps>)` (Linux

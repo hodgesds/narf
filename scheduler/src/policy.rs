@@ -73,6 +73,9 @@ pub enum SchedulerError {
     /// Instruction quanta are not compiled in, or at least one online CPU
     /// lacks a prepared, advancing, dedicated retired-instruction counter.
     InstructionModeUnavailable,
+    /// The named policy is not one of the four built-ins (`eevdf`, `class`,
+    /// `fifo`, `priority`) — returned by [`install_builtin_policy`].
+    UnknownPolicy,
 }
 
 impl From<CapError> for SchedulerError {
@@ -1156,22 +1159,27 @@ pub fn __test_set_cpu_state(cpu: CpuId, state: CpuState) {
 
 /// Install a scheduler policy. Cap-gated on `Cap<SchedPolicy, Grant>`.
 /// Replaces the previous active policy; the displaced `Arc` is
-/// dropped.
+/// dropped. Kernel code without a cap installs a built-in by name via
+/// [`install_builtin_policy`] instead.
 pub fn install_scheduler<S: Scheduler>(
     cap: &Cap<SchedPolicy, Grant>,
     s: S,
 ) -> Result<(), SchedulerError> {
     cap.check_live()?;
+    install_boxed_policy(Box::new(s))
+}
+
+/// Install a boxed policy through the rolling-swap publication path shared
+/// by [`install_scheduler`] and [`install_builtin_policy`].
+fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError> {
     // Resolve + validate the policy's declared time base BEFORE publishing it to
     // any CPU: a `Cycles` policy with no usable backend is refused here, so there
     // is no partial install. Publishing the base right before the policy goes
     // live keeps dispatch's (policy, base) pair consistent.
-    let base = resolve_quantum_unit(s.quantum_unit())?;
-    // Compute the tick gate before `s` is moved into the published instance.
-    let wants_tick = policy_uses_tick(&s);
-    let replacement = Arc::new(PolicyInstance {
-        policy: Box::new(s),
-    });
+    let base = resolve_quantum_unit(policy.quantum_unit())?;
+    // Compute the tick gate before `policy` is moved into the published instance.
+    let wants_tick = policy_uses_tick(policy.as_ref());
+    let replacement = Arc::new(PolicyInstance { policy });
     replacement.policy.on_install();
     let generation = publish_policy(replacement, false);
     // This acquire load is the install operation's linearization point. If no
@@ -1190,6 +1198,31 @@ pub fn install_scheduler<S: Scheduler>(
     } else {
         Err(SchedulerError::Superseded)
     }
+}
+
+/// Install one of the four built-in policies by name, for kernel code that
+/// holds no userspace capability (the debugfs `sched/policy` knob;
+/// `scheduler/specification/scheduling-policies.md` §6). Unknown names are
+/// refused with [`SchedulerError::UnknownPolicy`] before any state changes.
+///
+/// This deliberately does NOT mint a fresh `Cap::bootstrap()` per call:
+/// each mint consumes a fresh object-table entry
+/// (`capabilities/src/object_table.rs::register`, which panics on
+/// exhaustion), so a write loop could panic the kernel. Instead the swap
+/// goes through the same internal publication path as the boot default
+/// (`install_default_if_unset`); access control is the debugfs file's mode,
+/// as for the `wake_next` / `wake_preempt` knobs, which likewise mutate
+/// scheduler state without presenting a cap. A cap-gated debugfs path
+/// remains the open design point noted in #2683.
+pub fn install_builtin_policy(name: &str) -> Result<(), SchedulerError> {
+    let policy: Box<dyn Scheduler> = match name {
+        "eevdf" => Box::new(crate::eevdf::EevdfScheduler),
+        "class" => Box::new(ClassScheduler),
+        "fifo" => Box::new(FifoScheduler),
+        "priority" => Box::new(PriorityScheduler),
+        _ => return Err(SchedulerError::UnknownPolicy),
+    };
+    install_boxed_policy(policy)
 }
 
 /// Snapshot this CPU's active scheduler name. During a rolling replacement,

@@ -22,10 +22,12 @@
 //!   fair quantum. On by default (Linux parity: `SCHED_FEAT(WAKEUP_PREEMPTION,
 //!   true)` at torvalds/linux v7.4-rc5). Collapses producer/consumer handoff
 //!   latency (stress-ng `--futex`) at some cost to batching.
-//! - `policy` (ro) — the installed [`Scheduler`] name, bracketed first among
+//! - `policy` (rw) — the installed [`Scheduler`] name, bracketed first among
 //!   the four built-ins, Linux block-scheduler style
 //!   (`[class] eevdf fifo priority`), so the file is both the value and the
-//!   option list.
+//!   option list. Writing one of the four names installs that built-in
+//!   (`scheduling-policies.md` §6; Linux `sched_features` likewise takes a
+//!   name and rejects unknown ones); anything else is `EINVAL`.
 //! - `quantum_unit` (ro) — the installed policy's scheduling unit, same
 //!   bracketed treatment (`[nanos] cycles instructions`).
 //! - `steal_strategy` (ro) — the installed `StealStrategy` name, same
@@ -50,14 +52,21 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
+/// A `sched/` knob's write handler: takes the written bytes and reports
+/// its own errors (`policy` rejects an unknown name with `EINVAL`).
+type SchedKnobWrite = fn(&[u8]) -> Result<(), FsError>;
+
 /// One observable/tunable exposed under `sched/`. `read` renders the current
 /// value (freshly, from live kernel state); `write` is `None` for read-only
-/// knobs (the file is then mode 0444 and writes fail EPERM).
+/// knobs (the file is then mode 0444 and writes fail EPERM). A writable
+/// knob's `write` reports its own errors (`policy` rejects an unknown name
+/// with `EINVAL`); the boolean flags are infallible and keep a lenient
+/// no-op for unknown values.
 #[derive(Debug)]
 struct SchedKnob {
     name: &'static str,
     read: fn() -> String,
-    write: Option<fn(&[u8])>,
+    write: Option<SchedKnobWrite>,
 }
 
 /// Render a choice reflector, Linux block-scheduler style: the current
@@ -100,6 +109,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
                     _ => {}
                 }
             }
+            Ok(())
         }),
     },
     SchedKnob {
@@ -119,6 +129,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
                     _ => {}
                 }
             }
+            Ok(())
         }),
     },
     SchedKnob {
@@ -127,7 +138,33 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             let name = narf_scheduler::current_scheduler_name().unwrap_or("(none)");
             bracketed(name, &["eevdf", "class", "fifo", "priority"])
         },
-        write: None,
+        // Linux `sched_feat_write` (`kernel/sched/debug.c`): the whole
+        // stripped input must name one known feature; unknown names fail.
+        // Same here: the trimmed input must be exactly one of the four
+        // built-in names the read path reports — no lenient no-op.
+        write: Some(|buf| {
+            let mut text = buf;
+            while text.first().is_some_and(|b| b.is_ascii_whitespace()) {
+                text = &text[1..];
+            }
+            while text.last().is_some_and(|b| b.is_ascii_whitespace()) {
+                text = &text[..text.len() - 1];
+            }
+            let name = match text {
+                b"eevdf" => "eevdf",
+                b"class" => "class",
+                b"fifo" => "fifo",
+                b"priority" => "priority",
+                _ => return Err(FsError::InvalidData),
+            };
+            narf_scheduler::install_builtin_policy(name).map_err(|err| match err {
+                // A lost install race: the write did not take effect; retry.
+                narf_scheduler::SchedulerError::Superseded => FsError::Busy,
+                // Unknown names and the (unreachable for the Nanos
+                // built-ins) mode errors are EINVAL.
+                _ => FsError::InvalidData,
+            })
+        }),
     },
     SchedKnob {
         name: "quantum_unit",
@@ -347,12 +384,11 @@ impl FileOps for KnobFile {
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         let result = match self.knob.write {
-            // Consume the whole write regardless of content, so a `> file`
-            // redirect completes; unknown values are a lenient no-op.
-            Some(apply) => {
-                apply(buf);
-                Ok(buf.len())
-            }
+            // A writable knob reports its own errors (`policy` rejects an
+            // unknown name with EINVAL); the boolean flags below are
+            // infallible and keep the old lenient no-op for unknown values,
+            // consuming the whole write so a `> file` redirect completes.
+            Some(apply) => apply(buf).map(|()| buf.len()),
             None => Err(FsError::PermissionDenied),
         };
         Box::pin(async move { result })

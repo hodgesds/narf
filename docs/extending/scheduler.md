@@ -84,6 +84,17 @@ cycle source is unavailable. `ClassScheduler` is the current default;
 Use `current_scheduler_name()` and `current_scheduler_quantum_unit()` for
 diagnostics.
 
+Kernel code without a capability (the debugfs `sched/policy` knob) installs
+a built-in by name instead:
+
+```rust
+pub fn install_builtin_policy(name: &str) -> Result<(), SchedulerError>;
+```
+
+Unknown names are refused with `SchedulerError::UnknownPolicy` before any
+state changes; the swap itself is the same generation-stamped rolling
+replacement.
+
 The compile-proof example in `scheduler/policy-example/` is the best starting
 point for an external linked policy because it intentionally has no private
 scheduler dependency.
