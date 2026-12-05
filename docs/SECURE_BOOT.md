@@ -65,7 +65,7 @@ required, and `sbsign` plus `sbverify` must be installed:
 
 ```sh
 packaging/build-release.sh \
-  --version 0.5.0 \
+  --version 7.0.0 \
   --arch x86_64 \
   --limine-efi /usr/share/limine/BOOTX64.EFI \
   --secure-boot-key /secure/db.key \
@@ -77,7 +77,7 @@ For aarch64, first build the UEFI image/payload, then package its loader:
 ```sh
 cargo narf build image --arch=aarch64
 packaging/build-release.sh \
-  --version 0.5.0 \
+  --version 7.0.0 \
   --arch aarch64 \
   --uefi-loader target/narf-uefi-aarch64/narf.efi \
   --secure-boot-key /secure/db.key \

@@ -261,7 +261,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cargo-narf"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "narf-abi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-ipc",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "narf-accel"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "narf-acpi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-kernel-test",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "narf-aml"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "narf-arch"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "narf-audio"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "narf-block"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bluetooth"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-audio",
  "narf-boot",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "narf-boot"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-efi",
  "narf-firmware-fdt",
@@ -976,11 +976,11 @@ dependencies = [
 
 [[package]]
 name = "narf-boot-protocol"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-bpf"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-boot",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-bench"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-boot",
  "narf-console",
@@ -1016,11 +1016,11 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-btf"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-bpf-idle"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bpf",
  "narf-bpf-isa",
@@ -1034,14 +1034,14 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-isa"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-bpf-jit"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bpf-isa",
  "narf-bpf-verifier",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-leds"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bpf",
  "narf-bpf-isa",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-structops"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bpf",
  "narf-bpf-isa",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bpf-verifier"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bpf-isa",
  "narf-kernel-test",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "narf-btrfs-host"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "libc",
  "narf-block",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "narf-bus"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -1117,11 +1117,11 @@ dependencies = [
 
 [[package]]
 name = "narf-busybox"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-capabilities"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-kernel-test",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "narf-compat-relibc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-libc",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "narf-compat-win"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -1150,14 +1150,14 @@ dependencies = [
 
 [[package]]
 name = "narf-compat-win-rt"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-user-runtime",
 ]
 
 [[package]]
 name = "narf-console"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-kernel-test",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "narf-crypto"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "narf-ctap2"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "aes",
  "narf-crypto",
@@ -1203,11 +1203,11 @@ dependencies = [
 
 [[package]]
 name = "narf-driver-macros"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-driver-runtime"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-arch",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-audio-acp"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-audio-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-audio-hda"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-bus",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-backlight"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-aml",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-bluetooth-btintel-pcie"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bluetooth",
  "narf-bus",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-bluetooth-btusb"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bluetooth",
  "narf-capabilities",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-crypto"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-extcon"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-filesystem",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fingerprint"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-console",
  "narf-init",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-9p"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-arch",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-btrfs"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "blake2",
  "miniz_oxide",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-exfat"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-ext2"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-ext4"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-fat"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-iso9660"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-minix"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-squashfs"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "miniz_oxide",
  "narf-block",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-fs-udf"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-gpio"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-gpu"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-gpu-intel"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
  "narf-drivers-gpu",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-hwmon"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-aml",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-i2c"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-acpi",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-i3c"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-leds"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-drivers-gpio",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-leds-audio-micmute"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
  "narf-kernel-test",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-media"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-console",
@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-aqc1xx"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-atheros"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-bnxt"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-io",
  "narf-ipc",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-cxgb4"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-e1000"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-enic"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-forcedeth"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-i40e"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-igb"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-igc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-ixgbe"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-mlx4"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-mlx5"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-realtek"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-rtl8139"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-tg3"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-net-vmxnet3"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-nfc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-console",
  "narf-init",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-nvidia"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-nvme"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-platform"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-acpi",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-platform-thinkpad-led"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-driver-macros",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-psp"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-pwm-lpss"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-qcom-soc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-firmware-fdt",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-sdio"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-bus",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-serial"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-sound"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-bus",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-spi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-ahci"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2480,14 +2480,14 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-lib",
 ]
 
 [[package]]
 name = "narf-drivers-storage-megaraid"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-mpt3sas"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-rtsx"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-sdhci"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-smartpqi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-storage-vmd"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-thunderbolt"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-bus",
@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-tpm"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-block",
  "narf-filesystem",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-acpi",
@@ -2703,21 +2703,21 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-usb-ftdi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
 ]
 
 [[package]]
 name = "narf-drivers-usb-storage"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-driver-macros",
 ]
 
 [[package]]
 name = "narf-drivers-usbpd"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-capabilities",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-video"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-virtio"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-watchdog"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-aml",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-ath-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-ath10k"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -2883,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-ath11k"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-boot",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-ath9k"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-brcm"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-crypto",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-iwlmei"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-drivers-platform",
  "narf-kernel-test",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-iwlwifi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-aml",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-mt76"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-arch",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-rtl"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -3106,11 +3106,11 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-rtl-chip"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-drivers-wireless-rtl-usb"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-drivers-usb",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wireless-rtw"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-bus",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wwan"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-console",
  "narf-drivers-usb",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wwan-cdc-mbim"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-console",
  "narf-driver-macros",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "narf-drivers-wwan-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-drivers-usb",
  "narf-lib",
@@ -3189,21 +3189,21 @@ dependencies = [
 
 [[package]]
 name = "narf-edid"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-efi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-event-bus"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-kernel-test",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "narf-ext4-host"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "libc",
  "narf-block",
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "narf-fb"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-arch",
@@ -3258,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "narf-filesystem"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-arch",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "narf-firmware"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-console",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "narf-firmware-fdt"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "narf-firmware-fw-cfg"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-init",
@@ -3324,14 +3324,14 @@ dependencies = [
 
 [[package]]
 name = "narf-firmware-lookup"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "ruzstd 0.9.1",
 ]
 
 [[package]]
 name = "narf-firmware-smbios"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-boot",
  "narf-console",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "narf-frame"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-accel",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "narf-graphics"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-console",
  "narf-drivers",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "narf-graphics-driver"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-bus",
  "narf-capabilities",
@@ -3471,14 +3471,14 @@ dependencies = [
 
 [[package]]
 name = "narf-hid"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-i3c"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "narf-init"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "narf-initramfs"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-block",
  "narf-boot",
@@ -3520,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "narf-input"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-drivers",
@@ -3533,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "narf-input-driver"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-acpi",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "narf-interrupts"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -3578,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "narf-io"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-boot",
@@ -3592,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "narf-ipc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3605,33 +3605,33 @@ dependencies = [
 
 [[package]]
 name = "narf-kallsyms"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-kernel-test"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-lib"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-libc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-user-runtime",
 ]
 
 [[package]]
 name = "narf-linux-perf-uapi"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-memory"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3641,18 +3641,18 @@ dependencies = [
 
 [[package]]
 name = "narf-module-rt"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-module-rt-smoke"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-module-rt",
 ]
 
 [[package]]
 name = "narf-modules"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-aml",
  "narf-arch",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "narf-net"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "aes-gcm",
  "narf-boot",
@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "narf-observability"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3718,14 +3718,14 @@ dependencies = [
 
 [[package]]
 name = "narf-pinctrl"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
 ]
 
 [[package]]
 name = "narf-pmbus"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-capabilities",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "narf-power"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "argon2",
  "narf-abi",
@@ -3767,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "narf-power-core"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3778,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "narf-pwm"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-capabilities",
@@ -3789,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "narf-rcu"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "narf-scheduler"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-arch",
@@ -3816,14 +3816,14 @@ dependencies = [
 
 [[package]]
 name = "narf-scheduler-policy-example"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-scheduler",
 ]
 
 [[package]]
 name = "narf-scmi"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-capabilities",
@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "narf-security"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-kernel-test",
  "narf-lib",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "narf-shmem"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-init",
@@ -3855,7 +3855,7 @@ dependencies = [
 
 [[package]]
 name = "narf-spdm"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-capabilities",
@@ -3867,11 +3867,11 @@ dependencies = [
 
 [[package]]
 name = "narf-test-module"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-time"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3882,7 +3882,7 @@ dependencies = [
 
 [[package]]
 name = "narf-tpm"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3895,7 +3895,7 @@ dependencies = [
 
 [[package]]
 name = "narf-tracing"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-capabilities",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "narf-usbpd"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-capabilities",
  "narf-kernel-test",
@@ -3915,11 +3915,11 @@ dependencies = [
 
 [[package]]
 name = "narf-user-runtime"
-version = "0.0.0"
+version = "7.0.0"
 
 [[package]]
 name = "narf-userspace"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-abi",
@@ -3963,7 +3963,7 @@ dependencies = [
 
 [[package]]
 name = "narf-verification"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-abi",
  "narf-accel",
@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "narf-wifi-fixtures"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-crypto",
  "narf-kernel-test",
@@ -4040,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "narf-wireless"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "bitflags",

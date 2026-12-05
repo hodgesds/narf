@@ -12,7 +12,7 @@
 # root workspace's member list stays untouched.
 [package]
 name = "narf-fuzz"
-version = "0.0.0"
+version = "7.0.0"
 edition = "2021"
 publish = false
 license = "GPL-2.0-or-later"

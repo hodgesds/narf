@@ -4,7 +4,7 @@
 #   cargo run --release --manifest-path drivers/gpu/tools/atom-trace/Cargo.toml -- navi22.rom
 [package]
 name = "atom-trace"
-version = "0.1.0"
+version = "7.0.0"
 edition = "2021"
 publish = false
 
