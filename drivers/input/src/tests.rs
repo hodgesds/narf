@@ -4798,14 +4798,38 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            // Descriptor-based classification + validation
+            // (issue #2791): the RMI fixture descriptor carries
+            // the group signals, so the Synaptics VID
+            // classifies; an empty descriptor carries none, so
+            // an unknown VID does not — the old SYNA-prefix /
+            // VID heuristic is gone. The session is built from
+            // the validated report sizes (32/32 here — the size
+            // this test used to pass as a raw number).
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
+            let quirks = match classify_device(&report_desc, desc.w_vendor_id, desc.w_product_id) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
-            if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
-                return TestResult::Fail("non-Synaptics device classified as RMI4");
+            let empty_desc = match narf_hid::parse(&[]) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("empty descriptor must parse"),
+            };
+            if classify_device(&empty_desc, 0x1234, 0x5678).is_some() {
+                return TestResult::Fail("device without RMI group signals classified as RMI4");
             }
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            if sizes.input_report_size != 32 || sizes.output_report_size != 32 {
+                return TestResult::Fail("fixture must validate to 32-byte reports");
+            }
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             let probe = match session.probe().await {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("RMI4 probe failed"),
@@ -5270,11 +5294,24 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            // Descriptor-based classification + validation
+            // (issue #2791) — see the F$12 end-to-end test for
+            // the shape: fixture descriptor → classify →
+            // validate → session from validated sizes.
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
+            let quirks = match classify_device(&report_desc, desc.w_vendor_id, desc.w_product_id) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             let probe = match session.probe().await {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("RMI4 probe failed"),
@@ -7559,6 +7596,134 @@ kernel_test_in!(
 
 // ─── hid-rmi (RMI4 over HID transport) smoke tests ─────────────────
 
+/// Knobs for the minimal Synaptics-style RMI report
+/// descriptor built by `rmi_fixture_descriptor` (issue
+/// #2791): a Generic Desktop Pointer collection (mouse
+/// emulation, report 0x01) plus a vendor-page (0xFF00)
+/// application collection carrying the RMI reports —
+/// Feature 0x0F (2-byte body), Input 0x0C (`attn_count`
+/// bytes), Output 0x09 (`write_count` bytes) and Output
+/// 0x0A (5-byte read-addr request). The default is the
+/// valid shape (32-byte input/output reports — the size the
+/// session tests used to pass as a raw number).
+#[derive(Clone, Copy)]
+struct RmiFixture {
+    include_set_mode: bool,
+    include_attn: bool,
+    include_write: bool,
+    attn_count: u8,
+    write_count: u8,
+    vendor_page: bool,
+    include_pointer: bool,
+    include_contact_id: bool,
+}
+
+impl Default for RmiFixture {
+    fn default() -> Self {
+        Self {
+            include_set_mode: true,
+            include_attn: true,
+            include_write: true,
+            attn_count: 31,
+            write_count: 31,
+            vendor_page: true,
+            include_pointer: true,
+            include_contact_id: false,
+        }
+    }
+}
+
+fn rmi_fixture_descriptor(fx: &RmiFixture) -> alloc::vec::Vec<u8> {
+    let mut d = alloc::vec::Vec::new();
+    if fx.include_pointer {
+        // Generic Desktop Pointer collection (mouse emulation).
+        d.extend_from_slice(&[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x01, // Usage (Pointer)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x01, //   Report ID (1)
+            0x09, 0x02, //   Usage (Mouse)
+            0xA1, 0x00, //   Collection (Physical)
+            0x09, 0x01, //     Usage (Pointer)
+            0x75, 0x08, //     Report Size (8)
+            0x95, 0x03, //     Report Count (3)
+            0x81, 0x02, //     Input (Data,Var,Abs)
+            0xC0, //   End Collection
+            0xC0, // End Collection
+        ]);
+    }
+    if fx.include_contact_id {
+        // Digitizer Contact-ID input field: a PTP-shaped
+        // descriptor must NOT classify as RMI.
+        d.extend_from_slice(&[
+            0x05, 0x0D, // Usage Page (Digitizer)
+            0x09, 0x51, // Usage (Contact ID)
+            0x75, 0x08, // Report Size (8)
+            0x95, 0x01, // Report Count (1)
+            0x81, 0x02, // Input (Data,Var,Abs)
+        ]);
+    }
+    // RMI vendor collection (or Generic Desktop when
+    // `vendor_page` is false — the non-vendor negative).
+    if fx.vendor_page {
+        d.extend_from_slice(&[0x06, 0x00, 0xFF]); // Usage Page (Vendor 0xFF00)
+    } else {
+        d.extend_from_slice(&[0x05, 0x01]); // Usage Page (Generic Desktop)
+    }
+    d.extend_from_slice(&[
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x01, // Collection (Application)
+    ]);
+    if fx.include_set_mode {
+        d.extend_from_slice(&[
+            0x85, 0x0F, //   Report ID (15)
+            0x09, 0x01, //   Usage (0x01)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x02, //   Report Count (2)
+            0xB1, 0x02, //   Feature (Data,Var,Abs)
+        ]);
+    }
+    if fx.include_attn {
+        d.extend_from_slice(&[
+            0x85,
+            0x0C, //   Report ID (12)
+            0x09,
+            0x01, //   Usage (0x01)
+            0x75,
+            0x08, //   Report Size (8)
+            0x95,
+            fx.attn_count, //   Report Count (ATTN body)
+            0x81,
+            0x02, //   Input (Data,Var,Abs)
+        ]);
+    }
+    if fx.include_write {
+        d.extend_from_slice(&[
+            0x85,
+            0x09, //   Report ID (9)
+            0x09,
+            0x01, //   Usage (0x01)
+            0x75,
+            0x08, //   Report Size (8)
+            0x95,
+            fx.write_count, //   Report Count (write body)
+            0x91,
+            0x02, //   Output (Data,Var,Abs)
+        ]);
+    }
+    // Read-addr request report (0x0A, 5-byte body) — the
+    // session sends it on every register read.
+    d.extend_from_slice(&[
+        0x85, 0x0A, //   Report ID (10)
+        0x09, 0x01, //   Usage (0x01)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x05, //   Report Count (5)
+        0x91, 0x02, //   Output (Data,Var,Abs)
+    ]);
+    d.extend_from_slice(&[0xC0]); // End Collection
+    d
+}
+
 fn smoke_hid_rmi_set_rmi_mode_feature_encode() -> TestResult {
     use crate::hid_rmi::{encode_set_rmi_mode, RMI_MODE_ATTN_REPORTS, RMI_SET_RMI_MODE_REPORT_ID};
     let buf = encode_set_rmi_mode(RMI_MODE_ATTN_REPORTS);
@@ -7608,6 +7773,21 @@ fn smoke_hid_rmi_transport_write_register_via_output_report() -> TestResult {
         if b != 0 {
             return TestResult::Fail("trailing pad bytes must be 0");
         }
+    }
+    // Undersized reports error instead of emitting a
+    // truncated buffer (issue #2791; Linux `-EINVAL` when
+    // `len + 4 > output_report_size`): 3 payload bytes need
+    // 7 report bytes, and no report holds a 4-byte header.
+    if encode_write_block(0x0142, &payload, 6).is_ok() {
+        return TestResult::Fail("write encode must fail when the payload does not fit");
+    }
+    if encode_write_block(0x0142, &payload, 3).is_ok() {
+        return TestResult::Fail("write encode must fail when the header does not fit");
+    }
+    // Exactly 7 bytes fits: header + payload, no padding.
+    match encode_write_block(0x0142, &payload, 7) {
+        Ok(b) if b.len() == 7 => {}
+        _ => return TestResult::Fail("write encode must succeed at the exact fit"),
     }
     TestResult::Pass
 }
@@ -7688,39 +7868,75 @@ kernel_test_in!(
     smoke_hid_rmi_device_id_table_covers_canonical_vids
 );
 
-fn smoke_hid_rmi_classify_synaptics_prefix_and_reject() -> TestResult {
-    use crate::hid_rmi::{classify_device, USB_VENDOR_ID_SYNAPTICS};
+fn smoke_hid_rmi_classify_descriptor_group() -> TestResult {
+    use crate::hid_rmi::{classify_device, DeviceQuirks, USB_VENDOR_ID_SYNAPTICS};
+    let desc = match narf_hid::parse(&rmi_fixture_descriptor(&RmiFixture::default())) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+    };
     // Table hit (Acer Switch 5) classifies with its quirks.
-    match classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x81A7) {
+    match classify_device(&desc, USB_VENDOR_ID_SYNAPTICS, 0x81A7) {
         Some(q) => {
-            use crate::hid_rmi::DeviceQuirks;
             if !q.contains(DeviceQuirks::OUTPUT_SET_REPORT) {
                 return TestResult::Fail("table-hit quirks lost in classify");
             }
         }
         None => return TestResult::Fail("table hit must classify"),
     }
-    // SYNA ACPI prefix classifies even with an unlisted PID.
-    if classify_device("SYNA8002", USB_VENDOR_ID_SYNAPTICS, 0x8002).is_none() {
-        return TestResult::Fail("SYNA prefix must classify as RMI4");
+    // Group route: an unlisted Synaptics PID classifies on the
+    // descriptor signals, with no quirks.
+    match classify_device(&desc, USB_VENDOR_ID_SYNAPTICS, 0x8002) {
+        Some(q) if q == DeviceQuirks::empty() => {}
+        _ => return TestResult::Fail("group-route device must classify with no quirks"),
     }
-    // Synaptics VID classifies even under a generic PNP0C50 _HID.
-    if classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x0000).is_none() {
-        return TestResult::Fail("Synaptics VID must classify as RMI4");
+    // Catch-all direction (issue #2791): a non-Synaptics VID
+    // carrying the RMI group classifies too — Linux's
+    // HID_GROUP_RMI row binds any VID.
+    if classify_device(&desc, 0x1234, 0x5678).is_none() {
+        return TestResult::Fail("non-Synaptics VID with RMI group must classify");
     }
-    // Anything else is rejected — an Elan device must never be
-    // claimed as RMI4, and neither must an unknown VID/PID.
-    if classify_device("ELAN09BD", 0x04F3, 0x09BD).is_some() {
+    // A PTP-shaped descriptor (Digitizer Contact ID) never
+    // classifies, even for a Synaptics VID.
+    let ptp_desc = match narf_hid::parse(&rmi_fixture_descriptor(&RmiFixture {
+        include_contact_id: true,
+        ..RmiFixture::default()
+    })) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("PTP fixture descriptor must parse"),
+    };
+    if classify_device(&ptp_desc, USB_VENDOR_ID_SYNAPTICS, 0x8002).is_some() {
+        return TestResult::Fail("PTP-shaped descriptor must not classify as RMI4");
+    }
+    // No GD Pointer collection → no group, even with the RMI
+    // reports present.
+    let no_pointer = match narf_hid::parse(&rmi_fixture_descriptor(&RmiFixture {
+        include_pointer: false,
+        ..RmiFixture::default()
+    })) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("no-pointer fixture descriptor must parse"),
+    };
+    if classify_device(&no_pointer, USB_VENDOR_ID_SYNAPTICS, 0x8002).is_some() {
+        return TestResult::Fail("descriptor without GD Pointer must not classify as RMI4");
+    }
+    // No descriptor signals at all → rejected. The old
+    // SYNA-prefix / Synaptics-VID heuristic would have bound
+    // the Synaptics VID below; the descriptor route must not.
+    let empty_desc = match narf_hid::parse(&[]) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("empty descriptor must parse"),
+    };
+    if classify_device(&empty_desc, USB_VENDOR_ID_SYNAPTICS, 0x8002).is_some() {
+        return TestResult::Fail("Synaptics VID without RMI group must not classify");
+    }
+    if classify_device(&empty_desc, 0x04F3, 0x09BD).is_some() {
         return TestResult::Fail("Elan device must not classify as RMI4");
-    }
-    if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
-        return TestResult::Fail("unknown device must not classify as RMI4");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-rmi",
-    smoke_hid_rmi_classify_synaptics_prefix_and_reject
+    smoke_hid_rmi_classify_descriptor_group
 );
 
 fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
@@ -7731,7 +7947,10 @@ fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
     if rmi_page(0xFFFF) != 0xFF {
         return TestResult::Fail("rmi_page edge case");
     }
-    let buf = encode_set_page(2, 19);
+    let buf = match encode_set_page(2, 19) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("set_page encode must succeed at size 19"),
+    };
     if buf[0] != RMI_WRITE_REPORT_ID {
         return TestResult::Fail("set_page must use WRITE_REPORT_ID");
     }
@@ -7744,12 +7963,178 @@ fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
     if buf[4] != 2 {
         return TestResult::Fail("set_page must carry the page byte at offset 4");
     }
+    // Undersized reports error instead of emitting a zero
+    // buffer (issue #2791): the request is 5 bytes.
+    if encode_set_page(2, 4).is_ok() {
+        return TestResult::Fail("set_page encode must fail below 5 bytes");
+    }
+    match encode_set_page(2, 5) {
+        Ok(b) if b.len() == 5 => {}
+        _ => return TestResult::Fail("set_page encode must succeed at the exact fit"),
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-rmi",
     smoke_hid_rmi_set_page_output_report_layout
 );
+
+fn smoke_hid_rmi_validate_reports() -> TestResult {
+    use crate::hid_rmi::validate_rmi_reports;
+    fn parsed(fx: &RmiFixture) -> Option<narf_hid::ReportDescriptor> {
+        narf_hid::parse(&rmi_fixture_descriptor(fx)).ok()
+    }
+    // The valid fixture derives its sizes from the
+    // descriptor: ATTN body 31 → input 32, write body 31 →
+    // output 32 (report-id byte included, Linux
+    // `hid_report_len`).
+    let desc = match parsed(&RmiFixture::default()) {
+        Some(d) => d,
+        None => return TestResult::Fail("RMI fixture descriptor must parse"),
+    };
+    match validate_rmi_reports(&desc) {
+        Ok(s) if s.input_report_size == 32 && s.output_report_size == 32 => {}
+        _ => return TestResult::Fail("valid fixture must validate to 32-byte reports"),
+    }
+    // Sizes track the descriptor, not wMaxOutputLength: a
+    // 19-byte write report and a 23-byte ATTN report
+    // validate to exactly those lengths.
+    let small = match parsed(&RmiFixture {
+        attn_count: 22,
+        write_count: 18,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("small fixture descriptor must parse"),
+    };
+    match validate_rmi_reports(&small) {
+        Ok(s) if s.input_report_size == 23 && s.output_report_size == 19 => {}
+        _ => return TestResult::Fail("validated sizes must follow the descriptor"),
+    }
+    // Each missing report fails validation: no mode-set may
+    // reach a device without the full set.
+    let no_mode = match parsed(&RmiFixture {
+        include_set_mode: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-mode fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_mode).is_ok() {
+        return TestResult::Fail("missing set-mode report must fail validation");
+    }
+    let no_attn = match parsed(&RmiFixture {
+        include_attn: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-attn fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_attn).is_ok() {
+        return TestResult::Fail("missing ATTN report must fail validation");
+    }
+    let no_write = match parsed(&RmiFixture {
+        include_write: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-write fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_write).is_ok() {
+        return TestResult::Fail("missing write report must fail validation");
+    }
+    // The reports must carry a vendor-page application: the
+    // same IDs under Generic Desktop do not validate.
+    let plain = match parsed(&RmiFixture {
+        vendor_page: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("non-vendor fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&plain).is_ok() {
+        return TestResult::Fail("non-vendor reports must fail validation");
+    }
+    // Size gate (Linux `rmi_probe`: out < 6 || in < 3
+    // refuses to drive), with the exact boundaries passing.
+    let out_small = match parsed(&RmiFixture {
+        write_count: 4,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("undersized-output fixture must parse"),
+    };
+    if validate_rmi_reports(&out_small).is_ok() {
+        return TestResult::Fail("5-byte output report must fail validation");
+    }
+    let out_edge = match parsed(&RmiFixture {
+        write_count: 5,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("edge-output fixture must parse"),
+    };
+    if validate_rmi_reports(&out_edge).is_err() {
+        return TestResult::Fail("6-byte output report must validate");
+    }
+    let in_small = match parsed(&RmiFixture {
+        attn_count: 1,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("undersized-input fixture must parse"),
+    };
+    if validate_rmi_reports(&in_small).is_ok() {
+        return TestResult::Fail("2-byte input report must fail validation");
+    }
+    let in_edge = match parsed(&RmiFixture {
+        attn_count: 2,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("edge-input fixture must parse"),
+    };
+    if validate_rmi_reports(&in_edge).is_err() {
+        return TestResult::Fail("3-byte input report must validate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_validate_reports);
+
+fn smoke_hid_rmi_encode_read_addr() -> TestResult {
+    use crate::hid_rmi::{encode_read_addr, RMI_READ_ADDR_REPORT_ID};
+    // Read 6 bytes from RMI register 0x0142 at size 19.
+    let buf = match encode_read_addr(0x0142, 6, 19) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("read-addr encode must succeed at size 19"),
+    };
+    if buf.len() != 19 {
+        return TestResult::Fail("read-addr report not padded to declared size");
+    }
+    if buf[0] != RMI_READ_ADDR_REPORT_ID {
+        return TestResult::Fail("leading byte not READ_ADDR_REPORT_ID (0x0A)");
+    }
+    if buf[1] != 0 {
+        return TestResult::Fail("legacy length count must be 0");
+    }
+    if buf[2] != 0x42 || buf[3] != 0x01 {
+        return TestResult::Fail("addr LE encoding wrong");
+    }
+    if buf[4] != 6 || buf[5] != 0 {
+        return TestResult::Fail("length LE encoding wrong");
+    }
+    // The request is 6 bytes: anything smaller errors
+    // instead of emitting a zero buffer (issue #2791).
+    if encode_read_addr(0x0142, 6, 5).is_ok() {
+        return TestResult::Fail("read-addr encode must fail below 6 bytes");
+    }
+    match encode_read_addr(0x0142, 6, 6) {
+        Ok(b) if b.len() == 6 => {}
+        _ => return TestResult::Fail("read-addr encode must succeed at the exact fit"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_encode_read_addr);
 
 fn smoke_hid_rmi_attn_report_decode() -> TestResult {
     use crate::hid_rmi::{AttnReport, RMI_ATTN_REPORT_ID};

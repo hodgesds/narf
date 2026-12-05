@@ -11,18 +11,30 @@
 //! requests, read data responses, blind writes, and ATTN reports.
 //!
 //! Linux reference (cited per the post-2026-05-20 GPL relicense
-//! window): `linux/drivers/hid/hid-rmi.c`. Specifically:
+//! window): `linux/drivers/hid/hid-rmi.c` at v7.4-rc5.
+//! Specifically:
 //!
-//! - L23-28: report-id assignments (0x01 mouse, 0x09 write,
+//! - L42-52: report-id assignments (0x01 mouse, 0x09 write,
 //!   0x0A read-addr, 0x0B read-data, 0x0C attn, 0x0F set-mode).
-//! - L121-141: `rmi_set_page()` — switch RMI4 page via output
+//! - L223-260: `rmi_set_page()` — switch RMI4 page via output
 //!   report with addr 0xFF.
-//! - L143-163: `rmi_set_mode()` — `HID_REQ_SET_REPORT` of the
+//! - L263-300: `rmi_set_mode()` — `HID_REQ_SET_REPORT` of the
 //!   1-byte Set_RMI_Mode feature report.
-//! - L188-257: `rmi_hid_read_block()` — output report carries the
+//! - L345-505: `rmi_hid_read_block()` — output report carries the
 //!   address+length read request; wait for `RMI_READ_DATA_REPORT`
 //!   to come back via raw-event.
-//! - L753-762: device id table (`rmi_id[]` — USB Razer Blade 14,
+//! - L508-580: `rmi_hid_write_block()` — `-EINVAL` when
+//!   `len + 4 > output_report_size`.
+//! - L1052-1080: `rmi_check_valid_report_id()` — a report counts
+//!   only with a field whose application usage page is
+//!   `>= HID_UP_MSVENDOR` (0xFF00).
+//! - L1199-1405: `rmi_probe()` — validates the 0x0F feature,
+//!   0x0C input and 0x09 output reports + sizes (out >= 6,
+//!   in >= 3) before any mode-set; failures fall through to
+//!   generic HID (`goto start`).
+//! - L934-1011: `rmi_input_configured()` — sets ATTN mode only
+//!   after probe validation.
+//! - L1433-1451: device id table (`rmi_id[]` — USB Razer Blade 14,
 //!   Lenovo X1 Cover, Primax Rezel, Synaptics Acer Switch 5, and
 //!   any HID device on the `HID_GROUP_RMI` bus group).
 //!
@@ -49,6 +61,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use narf_hid::descriptor::{FieldKind, ReportDescriptor};
+use narf_hid::usage::{digitizer, generic_desktop};
+
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
     build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, f30_build_key_map,
@@ -63,12 +78,16 @@ use crate::rmi4_core::{
 
 // ── Device ID table ────────────────────────────────────────────────
 //
-// Mirror of Linux `rmi_id[]` in `hid-rmi.c:753`. Only the
-// numeric IDs are kept — the "any device on HID_GROUP_RMI bus
-// group" catch-all is NOT implemented (issue #1718), so modern
-// Synaptics OEM touchpads (ThinkPad, Yoga, Surface, MSI
-// laptops) that bind through the HID-group route on Linux fall
-// through to the PTP / generic binders here instead.
+// Mirror of Linux `rmi_id[]` in `hid-rmi.c:1433`. The explicit
+// rows are the numeric IDs; the "any device on HID_GROUP_RMI
+// bus group" catch-all row (`hid-rmi.c:1447`) is implemented by
+// `classify_device` below (issue #2791): a device with no row
+// here still binds as RMI when its report descriptor carries
+// the group signals (Generic Desktop Pointer + vendor-page
+// collections, no Digitizer Contact ID) and passes
+// `validate_rmi_reports`. The USB-HID glue has its own copy of
+// the group check (`drivers/usb/src/hid/rmi_elan.rs::
+// classify_group`, issue #1718).
 
 /// USB vendor ID for Synaptics (Linux `USB_VENDOR_ID_SYNAPTICS`,
 /// `hid-ids.h:1350`).
@@ -92,7 +111,7 @@ pub const USB_DEVICE_ID_PRIMAX_REZEL: u16 = 0x4E72;
 pub const USB_DEVICE_ID_SYNAPTICS_ACER_SWITCH5: u16 = 0x81A7;
 
 /// Quirk flags — packed identically to Linux `RMI_DEVICE_*` in
-/// `hid-rmi.c:35-38`.
+/// `hid-rmi.c:64-70`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceQuirks(pub u32);
 impl DeviceQuirks {
@@ -122,13 +141,12 @@ pub struct DeviceMatch {
     pub quirks: DeviceQuirks,
 }
 
-/// The explicit device list (Linux `rmi_id[]:754-759`). The
+/// The explicit device list (Linux `rmi_id[]:1435-1445`). The
 /// "any device in HID_GROUP_RMI" catch-all row (`hid-rmi.c:1447`)
-/// is implemented in the USB-HID glue
-/// (`drivers/usb/src/hid/rmi_elan.rs::classify_group`, issue
-/// #1718): a Synaptics VID with no row here still binds as RMI
-/// when its report descriptor carries the group signals. This
-/// table itself stays explicit-only.
+/// is implemented by `classify_device` below (issue #2791), not
+/// by this table: a Synaptics VID with no row here still binds
+/// as RMI when its report descriptor carries the group signals.
+/// This table itself stays explicit-only.
 pub const RMI_DEVICE_TABLE: &[DeviceMatch] = &[
     DeviceMatch {
         vendor: USB_VENDOR_ID_RAZER,
@@ -161,21 +179,162 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static DeviceMatch> {
         .find(|m| m.vendor == vendor && m.product == product)
 }
 
+/// Vendor usage-page floor (Linux `HID_UP_MSVENDOR`,
+/// `include/linux/hid.h:305`: `0xff000000`, i.e. page
+/// `>= 0xFF00`). The USB RMI glue carries the same constant
+/// (`drivers/usb/src/hid/rmi_elan.rs::HID_VENDOR_USAGE_PAGE_FLOOR`).
+pub const HID_VENDOR_USAGE_PAGE_FLOOR: u16 = 0xFF00;
+
+/// Minimum report sizes Linux refuses to drive below
+/// (`rmi_probe`, `hid-rmi.c:1327`): the write reports occupy
+/// 6 bytes and the read handshake looks at the first 3 bytes
+/// of an input report.
+pub const RMI_MIN_OUTPUT_REPORT_SIZE: usize = 6;
+pub const RMI_MIN_INPUT_REPORT_SIZE: usize = 3;
+
+/// Validated RMI report sizes, derived from the HID report
+/// descriptor the way Linux derives them in `rmi_probe`
+/// (`hid-rmi.c:1298`, `hid-rmi.c:1314`): the input size from the ATTN
+/// report (0x0C), the output size from the write report
+/// (0x09), each including the 1-byte report-id prefix
+/// (`hid_report_len`). The bind layer passes these to
+/// `HidRmiSession::new` — the session never derives sizes
+/// from `wMaxOutputLength` and never falls back to a
+/// hardcoded size.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RmiReportSizes {
+    pub input_report_size: usize,
+    pub output_report_size: usize,
+}
+
+/// Does any field of this report carry a vendor-page
+/// application? Linux `rmi_check_valid_report_id`
+/// (`hid-rmi.c:1052-1080`) requires the report to exist AND
+/// at least one of its fields to have an application usage
+/// page `>= HID_UP_MSVENDOR`. NARF's parser records the
+/// enclosing collections on each field
+/// (`Field::collection_path`) plus the field's own usage page
+/// and usages; any of those on a vendor page is the same
+/// signal (the vendor application collection encloses the
+/// RMI reports).
+fn report_has_vendor_application(desc: &ReportDescriptor, id: u8, kind: FieldKind) -> bool {
+    desc.fields.iter().any(|f| {
+        f.report_id == id
+            && f.kind == kind
+            && (f.usage_page >= HID_VENDOR_USAGE_PAGE_FLOOR
+                || f.usages
+                    .iter()
+                    .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR)
+                || f.collection_path
+                    .iter()
+                    .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR))
+    })
+}
+
+/// Full report length in bytes, including the 1-byte
+/// report-id prefix — Linux `hid_report_len()`. The body
+/// length comes from the descriptor (`report_body_bits`); a
+/// report id with no fields measures 1 byte (id only).
+fn report_len_bytes(desc: &ReportDescriptor, id: u8, kind: FieldKind) -> usize {
+    let body_bytes = (desc.report_body_bits(id, kind) + 7) / 8;
+    1 + body_bytes as usize
+}
+
+/// Validate the three RMI reports against a parsed HID
+/// report descriptor, mirroring Linux `rmi_probe`
+/// (`hid-rmi.c:1276-1335`): the 0x0F set-mode Feature, 0x0C
+/// ATTN Input and 0x09 write Output reports must each exist
+/// with a vendor-page application, and the derived sizes
+/// must satisfy output >= 6 / input >= 3. Returns the
+/// derived sizes on success, `Err(TransportError::Protocol)`
+/// otherwise. Callers fall back to generic HID routing on
+/// error — exactly Linux's `goto start` — and MUST run this
+/// BEFORE constructing the session or calling `probe()`:
+/// `probe()` sends `set_mode` unconditionally, so no RMI
+/// traffic reaches a device that fails this check. Note the
+/// 0x0B read-data report is deliberately not validated here:
+/// Linux v7.4-rc5 does not check it in `rmi_probe` either.
+pub fn validate_rmi_reports(desc: &ReportDescriptor) -> Result<RmiReportSizes, TransportError> {
+    if !report_has_vendor_application(desc, RMI_SET_RMI_MODE_REPORT_ID, FieldKind::Feature) {
+        return Err(TransportError::Protocol);
+    }
+    if !report_has_vendor_application(desc, RMI_ATTN_REPORT_ID, FieldKind::Input) {
+        return Err(TransportError::Protocol);
+    }
+    if !report_has_vendor_application(desc, RMI_WRITE_REPORT_ID, FieldKind::Output) {
+        return Err(TransportError::Protocol);
+    }
+    let sizes = RmiReportSizes {
+        input_report_size: report_len_bytes(desc, RMI_ATTN_REPORT_ID, FieldKind::Input),
+        output_report_size: report_len_bytes(desc, RMI_WRITE_REPORT_ID, FieldKind::Output),
+    };
+    if sizes.output_report_size < RMI_MIN_OUTPUT_REPORT_SIZE
+        || sizes.input_report_size < RMI_MIN_INPUT_REPORT_SIZE
+    {
+        return Err(TransportError::Protocol);
+    }
+    Ok(sizes)
+}
+
+/// Group check mirroring Linux `hid_scan_report`
+/// (`hid-core.c:1787-1803`) and the USB glue's
+/// `classify_group`: a Generic Desktop Pointer collection
+/// AND a vendor-page (>= 0xFF00) collection, with no
+/// Digitizer Contact-ID input field (a multitouch/PTP
+/// device is not RMI — Linux's scan assigns it to the
+/// multitouch group first). Linux's scan additionally gates
+/// on the Synaptics VID; that gate is NOT reproduced here —
+/// Linux's own id-table catch-all
+/// (`{ HID_DEVICE(HID_BUS_ANY, HID_GROUP_RMI, ...) }`,
+/// `hid-rmi.c:1447`) binds any RMI-group device, and the
+/// report validation in `validate_rmi_reports` is the hard
+/// gate: a non-RMI device never carries the 0x0F/0x0C/0x09
+/// vendor reports.
+pub fn is_rmi_group_device(desc: &ReportDescriptor) -> bool {
+    let has_gd_pointer = desc
+        .collections
+        .iter()
+        .any(|&(p, u)| p == generic_desktop::PAGE && u == generic_desktop::POINTER);
+    let has_vendor_collection = desc
+        .collections
+        .iter()
+        .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR);
+    // Contact ID on a non-constant Input field → MULTITOUCH,
+    // not RMI (Linux `hid_scan_input_usage`); same shape as
+    // the USB glue's `classify_group`.
+    let has_contact_id = desc.fields.iter().any(|f| {
+        f.kind == FieldKind::Input
+            && !f.flags.contains(narf_hid::descriptor::FieldFlags::CONSTANT)
+            && f.usages
+                .iter()
+                .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
+    });
+    has_gd_pointer && has_vendor_collection && !has_contact_id
+}
+
 /// Classify a HID device as an RMI4 touchpad for the bind layers.
 ///
-/// A table hit returns that row's quirks. Failing that, a
-/// Synaptics VID (`0x06CB`) or an ACPI `_HID` with the `SYNA`
-/// vendor prefix also classifies as RMI4 with no quirks — modern
-/// Synaptics OEM touchpads (ThinkPad, Yoga, Surface, MSI laptops)
-/// bind through the HID-group route on the wire, not specific USB
-/// VIDs, and their ACPI nodes carry `SYNAxxxx` `_HID`s. Returns
-/// `None` for anything else, so a non-matching device is rejected
-/// by the bind layer instead of being claimed as RMI4.
-pub fn classify_device(acpi_hid: &str, vendor: u16, product: u16) -> Option<DeviceQuirks> {
+/// A table hit returns that row's quirks. Failing that, the
+/// descriptor group route (`is_rmi_group_device`, the Linux
+/// `HID_GROUP_RMI` catch-all) classifies with no quirks.
+/// There is deliberately NO VID or ACPI `_HID` heuristic
+/// here anymore (issue #2791): a Synaptics VID or a `SYNA*`
+/// ACPI HID alone no longer classifies — a non-RMI SYNA PTP
+/// device used to get a full mode-set + PDT probe before
+/// failing — and a non-Synaptics-VID device carrying the RMI
+/// group now binds, matching Linux's catch-all row. Returns
+/// `None` for anything else, so a non-matching device is
+/// rejected by the bind layer instead of being claimed as
+/// RMI4. The caller must still run `validate_rmi_reports`
+/// before constructing the session: classification is the
+/// group signal, validation is the report gate, and only
+/// both together admit the device (mirroring Linux's
+/// scan-then-probe split).
+pub fn classify_device(desc: &ReportDescriptor, vendor: u16, product: u16) -> Option<DeviceQuirks> {
     if let Some(m) = match_device(vendor, product) {
         return Some(m.quirks);
     }
-    if vendor == USB_VENDOR_ID_SYNAPTICS || acpi_hid.starts_with("SYNA") {
+    if is_rmi_group_device(desc) {
         return Some(DeviceQuirks::empty());
     }
     None
@@ -183,7 +342,7 @@ pub fn classify_device(acpi_hid: &str, vendor: u16, product: u16) -> Option<Devi
 
 // ── HID Report IDs ─────────────────────────────────────────────────
 //
-// Direct from `hid-rmi.c:23-28`.
+// Direct from `hid-rmi.c:42-52`.
 
 pub const RMI_MOUSE_REPORT_ID: u8 = 0x01;
 pub const RMI_WRITE_REPORT_ID: u8 = 0x09;
@@ -204,7 +363,7 @@ pub const RMI_MODE_ATTN_REPORTS: u8 = 0x01;
 pub const RMI_MODE_NO_PACKED_ATTN_REPORTS: u8 = 0x02;
 
 /// Encode the 2-byte Set_RMI_Mode Feature report (Linux
-/// `rmi_set_mode()` in `hid-rmi.c:143-163`).
+/// `rmi_set_mode()` in `hid-rmi.c:263-300`).
 ///
 /// Returns the body the transport will hand to
 /// `HID_REQ_SET_REPORT(HID_FEATURE_REPORT)`. The leading byte is
@@ -220,7 +379,7 @@ pub fn encode_set_rmi_mode(mode: u8) -> [u8; 2] {
 // (RMI_READ_DATA_REPORT_ID).
 
 /// Encode the output report for `RMI_WRITE_REPORT_ID` — direct
-/// register write. Mirrors `rmi_hid_write_block()` (`hid-rmi.c:259`).
+/// register write. Mirrors `rmi_hid_write_block()` (`hid-rmi.c:508`).
 ///
 /// `addr` is the full 16-bit RMI4 register address. `data` is the
 /// write payload; the device's output-report size includes the
@@ -239,29 +398,27 @@ pub fn encode_set_rmi_mode(mode: u8) -> [u8; 2] {
 /// Returns `Err(TransportError::Protocol)` when the payload
 /// cannot fit the output report (`data.len() + 4 >
 /// output_report_size`) — Linux returns `-EINVAL` there
-/// (`hid-rmi.c:275`); the pre-#2792 encoder silently truncated
+/// (`hid-rmi.c:535`); the pre-#2792 encoder silently truncated
 /// the payload and reported success.
 pub fn encode_write_block(
     addr: u16,
     data: &[u8],
     output_report_size: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    if data.len() + 4 > output_report_size {
+    if output_report_size < 4 || data.len() + 4 > output_report_size {
         return Err(TransportError::Protocol);
     }
     let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 4 {
-        buf[0] = RMI_WRITE_REPORT_ID;
-        buf[1] = data.len() as u8;
-        buf[2] = (addr & 0xFF) as u8;
-        buf[3] = (addr >> 8) as u8;
-        buf[4..4 + data.len()].copy_from_slice(data);
-    }
+    buf[0] = RMI_WRITE_REPORT_ID;
+    buf[1] = data.len() as u8;
+    buf[2] = (addr & 0xFF) as u8;
+    buf[3] = (addr >> 8) as u8;
+    buf[4..4 + data.len()].copy_from_slice(data);
     Ok(buf)
 }
 
 /// Encode the output report for `RMI_READ_ADDR_REPORT_ID` —
-/// read request. Mirrors `rmi_hid_read_block()` (`hid-rmi.c:188`).
+/// read request. Mirrors `rmi_hid_read_block()` (`hid-rmi.c:345`).
 ///
 /// Buffer layout:
 ///
@@ -274,20 +431,29 @@ pub fn encode_write_block(
 ///   [5] len_hi
 ///   [..output_report_size] zero-padded by the transport
 /// ```
-pub fn encode_read_addr(addr: u16, len: u16, output_report_size: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 6 {
-        buf[0] = RMI_READ_ADDR_REPORT_ID;
-        buf[1] = 0;
-        buf[2] = (addr & 0xFF) as u8;
-        buf[3] = (addr >> 8) as u8;
-        buf[4] = (len & 0xFF) as u8;
-        buf[5] = (len >> 8) as u8;
+///
+/// Returns `Err(TransportError::Protocol)` when the report is
+/// smaller than the 6-byte request (issue #2791); the old code
+/// sent an all-zero buffer of the undersized length instead.
+pub fn encode_read_addr(
+    addr: u16,
+    len: u16,
+    output_report_size: usize,
+) -> Result<Vec<u8>, TransportError> {
+    if output_report_size < 6 {
+        return Err(TransportError::Protocol);
     }
-    buf
+    let mut buf = alloc::vec![0u8; output_report_size];
+    buf[0] = RMI_READ_ADDR_REPORT_ID;
+    buf[1] = 0;
+    buf[2] = (addr & 0xFF) as u8;
+    buf[3] = (addr >> 8) as u8;
+    buf[4] = (len & 0xFF) as u8;
+    buf[5] = (len >> 8) as u8;
+    Ok(buf)
 }
 
-/// Encode the output report for `rmi_set_page()` (`hid-rmi.c:121`)
+/// Encode the output report for `rmi_set_page()` (`hid-rmi.c:223`)
 /// — page switch is a 4-byte write to register `0xFF`.
 ///
 /// ```text
@@ -298,16 +464,21 @@ pub fn encode_read_addr(addr: u16, len: u16, output_report_size: usize) -> Vec<u
 ///   [4] page             ← page number
 ///   [..output_report_size] zero-padded
 /// ```
-pub fn encode_set_page(page: u8, output_report_size: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 5 {
-        buf[0] = RMI_WRITE_REPORT_ID;
-        buf[1] = 1;
-        buf[2] = 0xFF;
-        buf[3] = 0;
-        buf[4] = page;
+///
+/// Returns `Err(TransportError::Protocol)` when the report is
+/// smaller than the 5-byte request (issue #2791); the old code
+/// sent an all-zero buffer of the undersized length instead.
+pub fn encode_set_page(page: u8, output_report_size: usize) -> Result<Vec<u8>, TransportError> {
+    if output_report_size < 5 {
+        return Err(TransportError::Protocol);
     }
-    buf
+    let mut buf = alloc::vec![0u8; output_report_size];
+    buf[0] = RMI_WRITE_REPORT_ID;
+    buf[1] = 1;
+    buf[2] = 0xFF;
+    buf[3] = 0;
+    buf[4] = page;
+    Ok(buf)
 }
 
 /// Extract the page byte from an RMI4 16-bit register address.
@@ -495,7 +666,7 @@ impl<H: HidIo> HidRmiTransport<H> {
         if self.current_page == Some(page) {
             return Ok(());
         }
-        let buf = encode_set_page(page, self.output_report_size);
+        let buf = encode_set_page(page, self.output_report_size)?;
         self.io.output_report(&buf)?;
         self.current_page = Some(page);
         Ok(())
@@ -506,7 +677,7 @@ impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page)?;
-        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
+        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size)?;
         // One shared read state machine (issue #2792, Linux
         // `rmi_hid_read_block`, `hid-rmi.c:188`): up to
         // `RMI_READ_RETRIES` attempts; each attempt re-sends the
@@ -604,7 +775,7 @@ impl<H: HidIo> HidRmiTransport<H> {
 
 /// One decoded ATTN report header. Linux equivalent: the bytes
 /// `data[1]` (intr) and `&data[2..]` (packed data) pulled out of
-/// `rmi_input_event()` (`hid-rmi.c:320`).
+/// `rmi_input_event()` (`hid-rmi.c:627-660`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AttnReport<'a> {
     pub interrupt_sources: u8,
@@ -635,7 +806,7 @@ impl<'a> AttnReport<'a> {
 // uses to fake button zones. Linux turns this on via
 // `INPUT_PROP_BUTTONPAD` in `rmi_2d_sensor.c` (and indirectly when
 // `rmi_hid_pdata.gpio_data.disable = true` is set on the
-// `HAS_PHYS_BUTTONS` quirk in `hid-rmi.c:720-721`).
+// `HAS_PHYS_BUTTONS` quirk in `hid-rmi.c:1374-1376`).
 
 /// Classify a device as a clickpad based on F$30 query + quirks.
 /// Returns `true` when the silicon reports a single mechanical
@@ -659,8 +830,10 @@ pub fn clickpad_btn_left(f30_bitmap: u32) -> bool {
 // (`encode_set_rmi_mode`, `encode_set_page`, `encode_read_addr`,
 // `encode_write_block`) against the async [`I2cHidDriver`]
 // instead of duplicating the wire format. The bind pump owns the
-// session: it probes once (mode-set + PDT walk + F$01 query),
-// then routes ATTN reports through the F$11 / F$12 decoders.
+// session: it validates the report descriptor
+// (`validate_rmi_reports`), probes once (mode-set + PDT walk +
+// F$01 query), then routes ATTN reports through the F$11 /
+// F$12 decoders.
 //
 // Read-drain note: while waiting for a `RMI_READ_DATA_REPORT`
 // the session polls the input register; ATTN reports that arrive
@@ -698,7 +871,14 @@ fn map_hid_error(e: I2cHidError) -> TransportError {
 #[derive(Debug)]
 pub struct HidRmiSession<'d> {
     driver: &'d I2cHidDriver,
+    /// Validated output-report size (from `RmiReportSizes`,
+    /// i.e. the 0x09 write report's descriptor length).
     output_report_size: usize,
+    /// Validated input-report size (from `RmiReportSizes`,
+    /// i.e. the 0x0C ATTN report's descriptor length). Floors
+    /// the read-data buffer; Linux sizes its read buffer from
+    /// the same report (`rmi_probe`, `hid-rmi.c:1298`).
+    input_report_size: usize,
     /// Last page we wrote — `Some(page)` only after `set_page`
     /// succeeded. Mirrors the [`HidRmiTransport`] cache.
     current_page: Option<u8>,
@@ -709,18 +889,20 @@ pub struct HidRmiSession<'d> {
 }
 
 impl<'d> HidRmiSession<'d> {
-    /// Construct a session. `output_report_size` comes from the
-    /// HID descriptor's `wMaxOutputLength`; a zero value falls
-    /// back to 19 (one report-id byte + 3-byte header + payload,
-    /// the typical Synaptics size).
-    pub fn new(driver: &'d I2cHidDriver, output_report_size: usize, quirks: DeviceQuirks) -> Self {
+    /// Construct a session. `sizes` MUST come from
+    /// `validate_rmi_reports` on the device's parsed HID
+    /// report descriptor (issue #2791): the caller validates
+    /// the 0x0F/0x0C/0x09 reports and their sizes BEFORE
+    /// constructing the session, so `probe()`'s `set_mode`
+    /// never reaches an unvalidated device. There is no
+    /// fallback size here anymore — the old silent `0 → 19`
+    /// for a zero `wMaxOutputLength` let an undersized
+    /// descriptor drive with a guessed report length.
+    pub fn new(driver: &'d I2cHidDriver, sizes: RmiReportSizes, quirks: DeviceQuirks) -> Self {
         Self {
             driver,
-            output_report_size: if output_report_size == 0 {
-                19
-            } else {
-                output_report_size
-            },
+            output_report_size: sizes.output_report_size,
+            input_report_size: sizes.input_report_size,
             current_page: None,
             read_request_pending: false,
             quirks,
@@ -756,8 +938,17 @@ impl<'d> HidRmiSession<'d> {
             .map_err(map_hid_error)
     }
 
+    /// The validated report sizes this session was built
+    /// with (descriptor-derived, not `wMax*Length`).
+    pub fn report_sizes(&self) -> RmiReportSizes {
+        RmiReportSizes {
+            input_report_size: self.input_report_size,
+            output_report_size: self.output_report_size,
+        }
+    }
+
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
-    /// report (Linux `rmi_set_mode()`, `hid-rmi.c:143-163`).
+    /// report (Linux `rmi_set_mode()`, `hid-rmi.c:263-300`).
     pub async fn set_mode(&mut self, mode: u8) -> Result<(), TransportError> {
         self.driver
             .set_feature_report(RMI_SET_RMI_MODE_REPORT_ID, &[mode])
@@ -766,12 +957,12 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Switch RMI page; cached so repeated reads in the same page
-    /// don't re-issue (Linux `rmi_set_page()`, `hid-rmi.c:121`).
+    /// don't re-issue (Linux `rmi_set_page()`, `hid-rmi.c:223-260`).
     pub async fn set_page(&mut self, page: u8) -> Result<(), TransportError> {
         if self.current_page == Some(page) {
             return Ok(());
         }
-        let buf = encode_set_page(page, self.output_report_size);
+        let buf = encode_set_page(page, self.output_report_size)?;
         self.send_output_report(&buf).await?;
         self.current_page = Some(page);
         Ok(())
@@ -789,7 +980,7 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Read `dst.len()` bytes from RMI4 register `addr`.
-    /// Mirrors `rmi_hid_read_block()` (`hid-rmi.c:188-257`): the
+    /// Mirrors `rmi_hid_read_block()` (`hid-rmi.c:345-505`): the
     /// output report carries the address+length request; the
     /// device echoes data back via `RMI_READ_DATA_REPORT` input
     /// reports, chunked at the input-report size (body starts at
@@ -805,7 +996,7 @@ impl<'d> HidRmiSession<'d> {
     pub async fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page).await?;
-        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
+        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size)?;
         self.read_request_pending = true;
         let result = self.read_block_attempts(&req, dst).await;
         self.read_request_pending = false;
@@ -823,7 +1014,16 @@ impl<'d> HidRmiSession<'d> {
         req: &[u8],
         dst: &mut [u8],
     ) -> Result<(), TransportError> {
-        let max_input = self.driver.max_input_length().max(2);
+        // Floor the buffer at the validated ATTN-report size
+        // (Linux sizes its read buffer from that report) while
+        // never shrinking below the transport's declared
+        // `wMaxInputLength`, which bounds every input report
+        // including the 0x0B read-data replies consumed here.
+        let max_input = self
+            .driver
+            .max_input_length()
+            .max(self.input_report_size)
+            .max(2);
         let mut buf = alloc::vec![0u8; max_input];
         let mut last_err = TransportError::Timeout;
         for _attempt in 0..RMI_READ_RETRIES {
@@ -871,7 +1071,7 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Write `src` bytes to RMI4 register `addr`. Mirrors
-    /// `rmi_hid_write_block()` (`hid-rmi.c:259`).
+    /// `rmi_hid_write_block()` (`hid-rmi.c:508-580`).
     pub async fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
         // Oversize is rejected before any bus traffic — see the
         // sync `write_block`.
@@ -996,6 +1196,11 @@ impl<'d> HidRmiSession<'d> {
     /// the SMBus transport both consume. Fails when the device
     /// does not answer in RMI mode or has no F$01 function — the
     /// caller then falls back to generic HID routing.
+    /// The caller MUST have run `validate_rmi_reports` before
+    /// constructing the session: this sets ATTN mode before any
+    /// descriptor check of its own, exactly as Linux only sets
+    /// the mode after `rmi_probe` validated the reports
+    /// (`rmi_input_configured`, `hid-rmi.c:967`).
     pub async fn probe(&mut self) -> Result<Rmi4DeviceProbe, TransportError> {
         use core::fmt::Write as _;
         self.set_mode(RMI_MODE_ATTN_REPORTS).await?;
@@ -1108,7 +1313,7 @@ impl<'d> HidRmiSession<'d> {
         // `rmi_f01_probe` reads the status at `rmi_f01.c:553`):
         // a device that reset before probe finished reports
         // UNCONFIGURED here. Recover the same way the ATTN path
-        // does (Linux `rmi_hid_reset`, `hid-rmi.c:507`): drop
+        // does (Linux `rmi_hid_reset`, `hid-rmi.c:920-931`): drop
         // the stale page cache, re-set ATTN mode, and re-apply
         // the F$01 control byte. A failed status read proceeds
         // as before — the first F$01-source ATTN runs the full
@@ -1147,8 +1352,9 @@ impl<'d> HidRmiSession<'d> {
 /// transport layer owns probing). This initcall prints the "loaded"
 /// banner so the FB panel + boot smoke can confirm the driver is
 /// linked, mirroring how Linux logs `module_hid_driver(rmi_driver)`.
-/// The HID_GROUP_RMI catch-all is not implemented (issue #1718),
-/// so the banner counts explicit table rows only.
+/// The HID_GROUP_RMI group route is implemented in
+/// `classify_device` (issue #2791), so the banner counts
+/// explicit table rows only.
 pub fn register_initcalls() {
     use core::fmt::Write as _;
     let _ = writeln!(

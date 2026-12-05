@@ -3078,7 +3078,10 @@ pub(crate) mod tests {
         }
         // An output report is captured for assertion, and a
         // page-select write updates the fake's current page.
-        let page1 = rmi::encode_set_page(1, 19);
+        let page1 = match rmi::encode_set_page(1, 19) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("page-select encode must succeed at size 19"),
+        };
         if fake.output_report(&page1).is_err() {
             return TestResult::Fail("page-select output report failed");
         }

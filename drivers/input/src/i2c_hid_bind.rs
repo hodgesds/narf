@@ -978,9 +978,13 @@ async fn pump_task_inner(
     // or Elan device in vendor format presents no PTP collection,
     // so the generic branches below would never fire for it —
     // without this step the pad binds as a silent generic device.
-    // Detection keys off the ACPI _HID prefix and the HID
-    // descriptor VID/PID; a failed vendor probe falls back to
-    // the generic routing instead of dropping the device.
+    // Classification is descriptor-based (issue #2791): the RMI
+    // group signals in the parsed report descriptor, not the
+    // ACPI _HID prefix or VID — and the three RMI reports are
+    // validated (`validate_rmi_reports`) BEFORE the session is
+    // built, so no mode-set traffic reaches an unvalidated
+    // device. A failed vendor probe falls back to the generic
+    // routing instead of dropping the device.
     //
     // Goodix GT7868Q is a Win8 PTP device, so it needs no vendor
     // session here — it rides the generic PTP branch below. The
@@ -1008,45 +1012,58 @@ async fn pump_task_inner(
     let mut elan_mute_led: Option<crate::hid_elan::ElanMuteLed> = None;
     let mut elan_state = crate::rmi4_core::Rmi4PumpState::new();
     let standard_multitouch = ptp.is_some() || touchscreen.is_some();
-    if let Some(quirks) = crate::hid_rmi::classify_device(
-        &identity.acpi_hid,
-        hid_desc.w_vendor_id,
-        hid_desc.w_product_id,
-    )
-    .filter(|_| !standard_multitouch)
+    if let Some(quirks) =
+        crate::hid_rmi::classify_device(&parsed, hid_desc.w_vendor_id, hid_desc.w_product_id)
+            .filter(|_| !standard_multitouch)
     {
-        let mut session = crate::hid_rmi::HidRmiSession::new(
-            &driver,
-            hid_desc.w_max_output_length as usize,
-            quirks,
-        );
-        match session.probe().await {
-            Ok(probe) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  i2c-hid-pump: {}: RMI4-over-HID bound (manufacturer={}, f11={}, f12={}, f30={}, max={}x{}, slots={})",
-                    path,
-                    probe.product.manufacturer_id,
-                    probe.f11.is_some(),
-                    probe.f12.is_some(),
-                    probe.f30.is_some(),
-                    probe.sensor_axis_maxima().0,
-                    probe.sensor_axis_maxima().1,
-                    probe.sensor_slots(),
-                );
-                let caps = crate::i2c_hid_touch::build_rmi_caps(
-                    &probe,
-                    &identity.caps("Touchpad", &hid_desc),
-                );
-                let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
-                rmi_node = Some(node);
-                rmi_probe = Some(probe);
-                rmi_session = Some(session);
+        // Report validation BEFORE the session exists (issue
+        // #2791; Linux `rmi_probe` validates the 0x0F/0x0C/0x09
+        // reports + sizes before `rmi_input_configured` sets
+        // ATTN mode). A failure falls back to generic HID —
+        // exactly Linux's `goto start` — and no RMI traffic
+        // is sent to the device.
+        match crate::hid_rmi::validate_rmi_reports(&parsed) {
+            Ok(rmi_sizes) => {
+                let mut session = crate::hid_rmi::HidRmiSession::new(&driver, rmi_sizes, quirks);
+                match session.probe().await {
+                    Ok(probe) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  i2c-hid-pump: {}: RMI4-over-HID bound (manufacturer={}, f11={}, f12={}, f30={}, max={}x{}, slots={}, out={}B in={}B)",
+                            path,
+                            probe.product.manufacturer_id,
+                            probe.f11.is_some(),
+                            probe.f12.is_some(),
+                            probe.f30.is_some(),
+                            probe.sensor_axis_maxima().0,
+                            probe.sensor_axis_maxima().1,
+                            probe.sensor_slots(),
+                            rmi_sizes.output_report_size,
+                            rmi_sizes.input_report_size,
+                        );
+                        let caps = crate::i2c_hid_touch::build_rmi_caps(
+                            &probe,
+                            &identity.caps("Touchpad", &hid_desc),
+                        );
+                        let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+                        rmi_node = Some(node);
+                        rmi_probe = Some(probe);
+                        rmi_session = Some(session);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  i2c-hid-pump: {}: RMI4 probe failed ({:?}); falling back to generic HID",
+                            path,
+                            e
+                        );
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  i2c-hid-pump: {}: RMI4 probe failed ({:?}); falling back to generic HID",
+                    "  i2c-hid-pump: {}: RMI report validation failed ({:?}); falling back to generic HID",
                     path,
                     e
                 );
