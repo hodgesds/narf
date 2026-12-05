@@ -109,7 +109,7 @@ fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
         parse(blob).expect("parse").has_sensor_collection
     }
     // Sensor Application collection: flag set.
-    let sensor_app: [u8; 8] = [
+    let sensor_app: [u8; 7] = [
         0x05, 0x20, // Usage Page (Sensor)
         0x09, 0x01, // Usage (0x01)
         0xA1, 0x01, // Collection (Application)
@@ -119,7 +119,7 @@ fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
         return TestResult::Fail("Sensor Application collection must set has_sensor_collection");
     }
     // Sensor Physical collection: flag set.
-    let sensor_phys: [u8; 8] = [
+    let sensor_phys: [u8; 7] = [
         0x05, 0x20, // Usage Page (Sensor)
         0x09, 0x01, // Usage (0x01)
         0xA1, 0x00, // Collection (Physical)
@@ -129,7 +129,7 @@ fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
         return TestResult::Fail("Sensor Physical collection must set has_sensor_collection");
     }
     // Sensor Logical collection: flag clear (kind not counted).
-    let sensor_logical: [u8; 8] = [
+    let sensor_logical: [u8; 7] = [
         0x05, 0x20, // Usage Page (Sensor)
         0x09, 0x01, // Usage (0x01)
         0xA1, 0x02, // Collection (Logical)
@@ -141,7 +141,7 @@ fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
     // Sensor usage (4-byte extended form) inside a Generic Desktop
     // Application collection: flag clear — the global page in
     // force is Generic Desktop, not Sensor.
-    let sensor_usage_gd: [u8; 14] = [
+    let sensor_usage_gd: [u8; 10] = [
         0x05, 0x01, // Usage Page (Generic Desktop)
         0x0B, 0x01, 0x00, 0x20, 0x00, // Usage (Sensor page, id 0x01)
         0xA1, 0x01, // Collection (Application)
@@ -153,7 +153,7 @@ fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
         );
     }
     // Plain Generic Desktop collection: flag clear.
-    let gd_app: [u8; 8] = [
+    let gd_app: [u8; 7] = [
         0x05, 0x01, // Usage Page (Generic Desktop)
         0x09, 0x01, // Usage (Pointer)
         0xA1, 0x01, // Collection (Application)
