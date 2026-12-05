@@ -98,7 +98,7 @@ an `Arc<dyn BlockDevice>` → the FS mounts on that.
 
 ### 1.4 Worked reference: virtio-blk
 
-From the probe (`drivers/virtio/src/blk_pci.rs:1209`):
+From the probe (`drivers/virtio/src/blk_pci.rs:930`):
 
 ```rust
 narf_block::register_block_device(
@@ -109,7 +109,7 @@ narf_block::register_block_device(
 ```
 
 with `impl narf_block::BlockDeviceSync for VirtioBlkBlockSync` at
-`drivers/virtio/src/blk_pci.rs:1111`. That's the whole publish step — call it
+`drivers/virtio/src/blk_pci.rs:634`. That's the whole publish step — call it
 from your PCI probe after bring-up.
 
 ### 1.5 Notes
