@@ -1039,6 +1039,11 @@ async fn pump_task_inner(
                     &identity.caps("Touchpad", &hid_desc),
                 );
                 let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+                // Size the pump's slot table to the advertised
+                // object/finger count (issue #2787): the old
+                // fixed 10-slot table silently dropped contacts
+                // past the 10th on >10-object parts.
+                rmi_state = crate::rmi4_core::Rmi4PumpState::new_with_slots(probe.sensor_slots());
                 rmi_node = Some(node);
                 rmi_probe = Some(probe);
                 rmi_session = Some(session);

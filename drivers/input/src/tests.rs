@@ -6209,9 +6209,68 @@ fn smoke_rmi4_probe_drops_f11_on_query_read_failure() -> TestResult {
     }
     TestResult::Pass
 }
+
+/// Issue #2787: the F$12 Data-1 descriptor's advertised object
+/// count must reach the sensor info unclamped. The old
+/// `f12_sensor_from_descriptors` clamped `max_objects` to the
+/// pump's fixed 10 slots, so a part advertising 11+ objects
+/// silently lost the extra contacts; Linux `rmi_f12_probe`
+/// (`rmi_f12.c:897-910`) allocates `nbr_fingers` slots and
+/// fails the probe only above 255. A 12-subpacket Data-1
+/// descriptor must decode to `max_objects == 12`; a
+/// 260-subpacket one must fail the decode (`Data1Invalid`) —
+/// the probe drops the sensor there instead of truncating
+/// (issue #2778's strict-decode direction).
+fn smoke_rmi4_f12_sensor_object_count_unclamped() -> TestResult {
+    use crate::rmi4_core::{
+        f12_sensor_from_descriptors, parse_register_descriptor, F12SensorInfo, SensorDecodeError,
+    };
+    let desc = |presence: &[u8], structure: &[u8]| {
+        parse_register_descriptor(presence, structure)
+            .map_err(|_| TestResult::Fail("fixture descriptor must parse"))
+    };
+    // Valid pair: control regs {0, 8} (reg 8 is the 15-byte
+    // tuning, subpackets 0–4), data reg 1 (80 bytes, 12
+    // subpackets → 12 objects).
+    let Ok(ctrl_ok) = desc(&[4, 0x01, 0x01], &[0x01, 0x01, 0x0F, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let Ok(data_12) = desc(&[3, 0x02], &[0x50, 0xFF, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let tuning = [0x34, 0x12, 0x45, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_12, &tuning)
+        != Ok(F12SensorInfo {
+            max_x: 0x1234,
+            max_y: 0x2345,
+            max_objects: 12,
+        })
+    {
+        return TestResult::Fail("12-object F$12 must decode max_objects == 12");
+    }
+    // Data 1 with 260 subpackets (Linux: -EINVAL over 255):
+    // 37 map bytes of 0xFF (7 bits each, continuing) + 0x01
+    // (1 bit, terminating) = 260 set bits.
+    let mut struct_260 = alloc::vec![0x50u8];
+    struct_260.extend_from_slice(&[0xFF; 37]);
+    struct_260.push(0x01);
+    let Ok(data_260) = desc(&[39, 0x02], &struct_260) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_260, &tuning)
+        != Err(SensorDecodeError::Data1Invalid)
+    {
+        return TestResult::Fail("260-subpacket Data 1 must be Data1Invalid");
+    }
+    TestResult::Pass
+}
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_probe_drops_f11_on_query_read_failure
+);
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_f12_sensor_object_count_unclamped
 );
 
 /// Issue #2782: exactly one mapped F$30 button is a clickpad —
@@ -6482,6 +6541,65 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_emits_mapped_buttons);
+
+/// Issue #2787: a pump sized to the advertised count must track
+/// every contact. The old fixed 10-slot table dropped the 11th
+/// and 12th contacts of a 12-object frame; drive twelve
+/// simultaneous contacts through a 12-slot pump and assert all
+/// twelve surface as `Down`, then that `release_all` surfaces
+/// all twelve as `Up`.
+fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
+    use crate::rmi4_core::{Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut pump = Rmi4PumpState::new_with_slots(12);
+    if pump.slot_count() != 12 {
+        return TestResult::Fail("pump must hold 12 slots");
+    }
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contacts = core::array::from_fn(|i| Rmi4Contact {
+        present: true,
+        x: 100 + i as i32 * 10,
+        y: 200,
+        pressure: 10,
+    });
+    if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
+        return TestResult::Fail("12-contact frame must push 12 TouchEvents");
+    }
+    let mut seen = [false; 12];
+    for _ in 0..12 {
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {
+                let slot = t.slot as usize;
+                if slot >= 12 || seen[slot] {
+                    return TestResult::Fail("duplicate or out-of-range slot in 12-contact frame");
+                }
+                seen[slot] = true;
+            }
+            Some(_) => return TestResult::Fail("expected Down for every contact"),
+            None => return TestResult::Fail("missing TouchEvent in 12-contact frame"),
+        }
+    }
+    // Release: all twelve slots surface an Up.
+    if pump.release_all(None, bounds) != 12 {
+        return TestResult::Fail("release_all must push 12 Up events");
+    }
+    for _ in 0..12 {
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up => {}
+            Some(_) => return TestResult::Fail("expected Up for every slot on release"),
+            None => return TestResult::Fail("missing Up event on release"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_twelve_contacts);
 
 // ── HID multi-touch class driver smokes ──────────────────────────
 //

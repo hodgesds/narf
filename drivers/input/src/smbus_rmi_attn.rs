@@ -615,7 +615,10 @@ async fn pump_task(
         }
     }
 
-    let mut pump_state = Rmi4PumpState::new();
+    // Slot table sized to the advertised object/finger count
+    // (issue #2787): the old fixed 10-slot table silently
+    // dropped contacts past the 10th on >10-object parts.
+    let mut pump_state = Rmi4PumpState::new_with_slots(probe.sensor_slots());
     let mut consec_errors: u32 = 0;
     loop {
         // Service first, then wait: the line may already be

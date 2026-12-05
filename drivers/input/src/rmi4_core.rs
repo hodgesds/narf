@@ -573,6 +573,13 @@ pub const F12_CTRL_SENSOR_TUNING: u8 = 8;
 /// `sensor->nbr_fingers = item->num_subpackets`).
 pub const F12_DATA_OBJECT_DATA: u8 = 1;
 
+/// Largest F$12 object count the pump supports — Linux's
+/// ceiling (`rmi_f12_probe`, `rmi_f12.c:897`: `num_subpackets >
+/// 255` fails the probe). A descriptor advertising more fails
+/// the decode (`Data1Invalid`) and the probe drops the sensor
+/// instead of truncating (issues #2778, #2787).
+pub const RMI4_F12_MAX_OBJECTS: usize = 255;
+
 /// Largest presence register a descriptor may carry (Linux
 /// `rmi_read_register_desc`: `size_presence_reg > 35` → -EIO).
 pub const RMI_REG_DESC_PRESENCE_MAX: usize = 35;
@@ -942,17 +949,19 @@ pub fn f12_sensor_from_descriptors(
     let data1 = data_desc
         .item(F12_DATA_OBJECT_DATA)
         .ok_or(SensorDecodeError::Data1Invalid)?;
-    if data1.num_subpackets == 0 || data1.num_subpackets > 255 {
+    if data1.num_subpackets == 0 || data1.num_subpackets as usize > RMI4_F12_MAX_OBJECTS {
         return Err(SensorDecodeError::Data1Invalid);
     }
     Ok(F12SensorInfo {
         max_x,
         max_y,
-        // Clamped to the pump's fixed slot table (Linux
-        // allocates `nbr_fingers` slots dynamically; our
-        // `Rmi4PumpState` holds `RMI4_PUMP_MAX_SLOTS`). The
-        // >10-object clamp is issue #2787's, not this one.
-        max_objects: (data1.num_subpackets as usize).min(RMI4_PUMP_MAX_SLOTS),
+        // The advertised count, up to Linux's 255-object
+        // ceiling (issue #2787): the pump sizes its slot
+        // table to this, so no contact is dropped. Above the
+        // ceiling the decode fails (Data1Invalid) — Linux
+        // fails the probe there, and the probe drops the
+        // sensor instead of truncating (issue #2778).
+        max_objects: data1.num_subpackets as usize,
     })
 }
 
@@ -1542,9 +1551,12 @@ pub fn probe_device(transport: &mut dyn Rmi4Transport) -> Result<Rmi4DeviceProbe
 // these devices is a consumer-side derivation from the absolute
 // contacts (the way libinput does it), not a synthesised feed.
 
-/// Maximum simultaneously tracked contacts in the shared RMI4
-/// pump. Matches the F$11/F$12 five-finger panels with room for
-/// the ten-object F$12 parts.
+/// Default slot-table size for the shared RMI4 pump
+/// ([`Rmi4PumpState::new`]): ten slots cover the F$11/F$12
+/// five-finger panels with room for the ten-object F$12 parts.
+/// Transports that know the advertised object/finger count
+/// size the table to it instead
+/// ([`Rmi4PumpState::new_with_slots`], issue #2787).
 pub const RMI4_PUMP_MAX_SLOTS: usize = 10;
 
 /// One normalised 2D contact for the shared pump. Coordinates
@@ -1572,27 +1584,47 @@ pub struct Rmi4PumpBounds {
 }
 
 /// Per-device pump state shared by the HID, SMBus, and Elan
-/// transports.
+/// transports. The slot table is sized at construction —
+/// `new_with_slots` with the probe's advertised count (issue
+/// #2787); the `new` default covers callers that never see a
+/// probe (Elan, tests).
 #[derive(Debug)]
 pub struct Rmi4PumpState {
-    slots: [bool; RMI4_PUMP_MAX_SLOTS],
-    last_pos: [(i32, i32); RMI4_PUMP_MAX_SLOTS],
+    slots: Vec<bool>,
+    last_pos: Vec<(i32, i32)>,
     evdev: MtEvdevState,
     last_buttons: (bool, bool, bool),
 }
 
 impl Rmi4PumpState {
+    /// Pump with the default [`RMI4_PUMP_MAX_SLOTS`] slots.
     pub fn new() -> Self {
+        Self::new_with_slots(RMI4_PUMP_MAX_SLOTS)
+    }
+
+    /// Pump with `slots` slots — the probe's advertised
+    /// object/finger count ([`Rmi4DeviceProbe::sensor_slots`]).
+    /// `0` is clamped to 1 so a malformed probe cannot produce
+    /// a permanently-dead pump.
+    pub fn new_with_slots(slots: usize) -> Self {
+        let slots = slots.max(1);
         Self {
-            slots: [false; RMI4_PUMP_MAX_SLOTS],
-            last_pos: [(0, 0); RMI4_PUMP_MAX_SLOTS],
-            evdev: MtEvdevState::new(RMI4_PUMP_MAX_SLOTS),
+            slots: alloc::vec![false; slots],
+            last_pos: alloc::vec![(0, 0); slots],
+            evdev: MtEvdevState::new(slots),
             last_buttons: (false, false, false),
         }
     }
 
+    /// Number of slots this pump tracks.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Pump one frame. `contacts` is positional (index = slot);
-    /// entries past [`RMI4_PUMP_MAX_SLOTS`] are dropped.
+    /// entries past the table are dropped — the table is sized
+    /// from the probe, so that bound only bites when a caller
+    /// hands the pump more contacts than the device advertised.
     /// `buttons` is the (left, right, middle) state from the
     /// probe-time F$30 key map (`None` when the button state is
     /// unknown this frame — no F$30 source fired — the pump then
@@ -1608,7 +1640,7 @@ impl Rmi4PumpState {
     ) -> usize {
         let mut pushed = 0usize;
         let mut updates: Vec<MtContactUpdate> = Vec::new();
-        for (i, c) in contacts.iter().enumerate().take(RMI4_PUMP_MAX_SLOTS) {
+        for (i, c) in contacts.iter().enumerate().take(self.slots.len()) {
             let slot = i as u8;
             if c.present {
                 let state = if self.slots[i] {
@@ -1689,7 +1721,7 @@ impl Rmi4PumpState {
         // `pump_contacts` only visits the slots the slice
         // covers, so `&[]` would leave every active slot
         // tracked (and silent) instead of releasing it.
-        let absent = [Rmi4Contact::default(); RMI4_PUMP_MAX_SLOTS];
+        let absent = alloc::vec![Rmi4Contact::default(); self.slots.len()];
         self.pump_contacts(node, &absent, Some((false, false, false)), bounds)
     }
 }
