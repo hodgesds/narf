@@ -250,6 +250,9 @@ struct ServiceState {
     sleep_presses_undrained: u64,
     /// Edge latch for the critical-battery warning.
     low_battery_alerted: bool,
+    /// Consecutive snapshots in which a registered battery provider
+    /// returned nothing; see [`BATTERY_FAILURES_BEFORE_CLEAR`].
+    battery_failures: u8,
     stats: ServiceStats,
 }
 
@@ -274,6 +277,7 @@ static STATE: IrqSafeSpinLock<ServiceState> = IrqSafeSpinLock::new(ServiceState 
     power_presses_undrained: 0,
     sleep_presses_undrained: 0,
     low_battery_alerted: false,
+    battery_failures: 0,
     stats: ServiceStats {
         lid_closes: 0,
         lid_opens: 0,
@@ -542,6 +546,13 @@ pub fn start_worker() {
     });
 }
 
+/// Consecutive empty battery reads before the critical-battery latch is
+/// released. A single `_BST`/`_BIF` failure (an EC timeout) is transient:
+/// Linux keeps the old state and only drops the supply when the battery
+/// is confirmed absent (`acpi_battery_update`, drivers/acpi/battery.c).
+/// At the 5 s monitor cadence this is about 15 s of failures.
+const BATTERY_FAILURES_BEFORE_CLEAR: u8 = 3;
+
 // ── Snapshot production ─────────────────────────────────────────────
 
 /// Produce the fused laptop power-state snapshot. Providers are
@@ -567,7 +578,9 @@ pub fn snapshot() -> LaptopStateSnapshot {
         .and_then(|p| p())
         .or(cached_ac);
     let lid = providers.lid.as_ref().and_then(|p| p()).or(cached_lid);
-    let (battery_info, battery_state) = match providers.battery.as_ref().and_then(|p| p()) {
+    let battery_read = providers.battery.as_ref().and_then(|p| p());
+    let battery_provider_failed = providers.battery.is_some() && battery_read.is_none();
+    let (battery_info, battery_state) = match battery_read {
         Some((info, state)) => (Some(info), Some(state)),
         None => (None, None),
     };
@@ -594,8 +607,20 @@ pub fn snapshot() -> LaptopStateSnapshot {
             core::mem::take(&mut state.sleep_presses_undrained).min(u8::MAX as u64) as u8;
 
         let low = snap.is_running_low_on_battery();
+        if battery_provider_failed {
+            state.battery_failures = state.battery_failures.saturating_add(1);
+        } else {
+            state.battery_failures = 0;
+        }
+        // A transient battery read failure must not clear the latch
+        // (the next good read would re-fire the warning). Hold it until
+        // the failure persists, which reads as the battery being gone.
+        let hold_latch =
+            battery_provider_failed && state.battery_failures < BATTERY_FAILURES_BEFORE_CLEAR;
         let fire = low && !state.low_battery_alerted && state.policy.warn_on_critical_battery;
-        state.low_battery_alerted = low;
+        if !hold_latch {
+            state.low_battery_alerted = low;
+        }
         if fire {
             state.stats.warnings_fired += 1;
             state.warning_hook.clone()

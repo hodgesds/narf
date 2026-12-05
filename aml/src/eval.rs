@@ -548,7 +548,7 @@ pub fn notify_reg_handlers() {
     use alloc::string::String;
     let mut work: alloc::vec::Vec<(String, u64)> = alloc::vec::Vec::new();
     crate::oregion::for_each_region(|r| {
-        // Region path looks like `\\_SB.PCI0.LPCB.EC0.RAM` —
+        // Region path looks like `\\_SB.PCI0.LPC0.EC0.RAM` —
         // the parent device path is everything up to the last
         // dot.
         let device_path = match r.path.rfind('.') {
