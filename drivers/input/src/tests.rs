@@ -2772,20 +2772,24 @@ mod i2c_hid_smokes {
             if !drv.is_started() {
                 return TestResult::Fail("reset_transport must mark the transport Started");
             }
-            // Writes: [desc pointer][RESET][input poll][desc
-            // pointer (re-read)][SET_POWER(ON)] — the re-read
-            // pointer is the proof init re-ran.
+            // Writes: [desc pointer][SET_POWER(ON) preamble]
+            // [RESET][desc pointer (re-read)] — the re-read
+            // pointer is the proof init re-ran. The sentinel poll
+            // is a receive-only read (no input-pointer write) and
+            // the trailing SET_POWER(ON) is a no-op once the
+            // preamble has set the power state.
             let writes = bus_for_check.writes();
-            if writes.len() != 5 {
-                return TestResult::Fail(
-                    "expected desc + RESET + poll + re-read + SET_POWER writes",
-                );
+            if writes.len() != 4 {
+                return TestResult::Fail("expected desc + POWER_ON + RESET + re-read writes");
+            }
+            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
+            }
+            if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+                return TestResult::Fail("RESET frame bytes wrong");
             }
             if writes[3] != alloc::vec![0x01, 0x00] {
                 return TestResult::Fail("descriptor re-read pointer wrong");
-            }
-            if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-                return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
             }
             let mut buf = [0u8; 16];
             match drv.read_input_report(&mut buf).await {
@@ -8876,8 +8880,10 @@ mod psmouse_smokes {
             return TestResult::Fail("Elantech v2 info (ranges/flags) wrong");
         }
         let mut want = probe_prefix_sent();
-        // The probe prefix ends with the magic knock + reset; the
-        // Elantech path returns before the reset, so drop it.
+        // The probe prefix ends with the magic knock, the TrackPoint
+        // secondary-ID probe (0xE1), then the reset; the Elantech
+        // path returns before both, so drop them.
+        want.pop();
         want.pop();
         // FW version / capabilities / samples: sliced queries.
         want.extend_from_slice(&sliced_cmd(0x01));
@@ -9032,7 +9038,9 @@ mod psmouse_smokes {
             return TestResult::Fail("Elantech v4 info (ranges/width/flags) wrong");
         }
         let mut want = probe_prefix_sent();
-        want.pop(); // Elantech returns before the reset.
+        // Elantech returns before the TrackPoint probe and the reset.
+        want.pop();
+        want.pop();
         want.extend_from_slice(&sliced_cmd(0x01));
         want.push(0xE9);
         // Fast queries (hw v3+): F8, cmd, GETINFO.
@@ -9083,7 +9091,9 @@ mod psmouse_smokes {
             return TestResult::Fail("Elantech v1 info (ranges/jumpy) wrong");
         }
         let mut want = probe_prefix_sent();
-        want.pop(); // Elantech returns before the reset.
+        // Elantech returns before the TrackPoint probe and the reset.
+        want.pop();
+        want.pop();
         want.extend_from_slice(&sliced_cmd(0x01));
         want.push(0xE9);
         want.extend_from_slice(&sliced_cmd(0x02));

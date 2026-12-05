@@ -464,29 +464,28 @@ pub mod tests {
         }
         let writes = bus.writes();
         // writes[0] = desc-pointer (setup). Then:
-        // [1] RESET [05 00 00 01]; [2] input-reg pointer [03 00];
-        // [3] descriptor re-read pointer [01 00] (reset_transport
-        // re-runs init); [4] SET_POWER(ON) [05 00 00 08];
-        // [5] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
+        // [1] SET_POWER(ON) [05 00 00 08] — the reset preamble
+        // (reset() powers the device before RESET, and the
+        // trailing SET_POWER(ON) in reset_transport is a no-op
+        // once the preamble has set the state); [2] RESET
+        // [05 00 00 01]; the sentinel poll is a receive-only read
+        // with no input-register pointer write; [3] descriptor
+        // re-read pointer [01 00] (reset_transport re-runs init);
+        // [4] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
         //     [0x03][06 00][len 2+1+1=4 LE][07][03].
-        if writes.len() != 6 {
-            return TestResult::Fail(
-                "expected desc + RESET + input + re-read + ON + SET_FEATURE writes",
-            );
+        if writes.len() != 5 {
+            return TestResult::Fail("expected desc + ON + RESET + re-read + SET_FEATURE writes");
         }
-        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+            return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
+        }
+        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
             return TestResult::Fail("RESET frame bytes wrong");
-        }
-        if writes[2] != alloc::vec![0x03, 0x00] {
-            return TestResult::Fail("RESET sentinel input-register pointer wrong");
         }
         if writes[3] != alloc::vec![0x01, 0x00] {
             return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
         }
-        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
-        }
-        if writes[5] != alloc::vec![0x05, 0x00, 0x37, 0x03, 0x06, 0x00, 0x04, 0x00, 0x07, 0x03] {
+        if writes[4] != alloc::vec![0x05, 0x00, 0x37, 0x03, 0x06, 0x00, 0x04, 0x00, 0x07, 0x03] {
             return TestResult::Fail("PTP SET_FEATURE(Device Mode) frame bytes wrong");
         }
         TestResult::Pass
@@ -507,14 +506,20 @@ pub mod tests {
             return TestResult::Fail("resume_one errored on a healthy mock bus");
         }
         let writes = bus.writes();
-        if writes.len() != 5 {
+        // desc-pointer + ON preamble + RESET + re-read; the
+        // trailing SET_POWER(ON) is a no-op after the preamble,
+        // and no SET_FEATURE follows without a PTP mode.
+        if writes.len() != 4 {
             return TestResult::Fail("non-PTP resume must not emit a SET_FEATURE write");
+        }
+        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+            return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
+        }
+        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+            return TestResult::Fail("RESET frame bytes wrong");
         }
         if writes[3] != alloc::vec![0x01, 0x00] {
             return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
-        }
-        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
     }
@@ -537,7 +542,9 @@ pub mod tests {
     fn smoke_i2c_hid_pm_resume_powers_on_with_settle_delay() -> TestResult {
         // `set_power(POWER_ON)` sleeps POWER_ON_SETTLE_MS (60 ms,
         // Linux `i2c_hid_set_power`): a plain resume must take at
-        // least that long and still emit RESET + SET_POWER(ON).
+        // least that long and still emit the SET_POWER(ON) preamble
+        // + RESET. The settle now happens in the reset preamble
+        // rather than in a trailing SET_POWER(ON).
         let Some(bus) = record_mock_device(None) else {
             return TestResult::Fail("setup descriptor read failed");
         };
@@ -552,7 +559,7 @@ pub mod tests {
             return TestResult::Fail("resume did not wait out the 60 ms PWR_ON settle");
         }
         let writes = bus.writes();
-        if writes.len() != 5 || writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+        if writes.len() != 4 || writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("resume wire sequence wrong");
         }
         TestResult::Pass
@@ -590,16 +597,14 @@ pub mod tests {
             return TestResult::Fail("0d42 resume did not wait out the 1500 ms wakeup delay");
         }
         let writes = bus.writes();
-        if writes.len() != 5 {
-            return TestResult::Fail(
-                "0d42 resume must emit RESET + input + re-read + SET_POWER(ON)",
-            );
+        if writes.len() != 4 {
+            return TestResult::Fail("0d42 resume must emit ON + RESET + re-read");
         }
-        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+        if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+            return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
+        }
+        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
             return TestResult::Fail("RESET frame bytes wrong");
-        }
-        if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
-            return TestResult::Fail("SET_POWER(ON) frame bytes wrong");
         }
         TestResult::Pass
     }
@@ -665,11 +670,12 @@ pub mod tests {
             return TestResult::Fail("resume transition reported failures");
         }
         let writes = bus.writes();
-        if writes.len() != 6 {
-            return TestResult::Fail("resume did not emit RESET + re-read + ON after prepare");
+        if writes.len() != 5 {
+            return TestResult::Fail("resume did not emit ON + RESET + re-read after prepare");
         }
-        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x01]
-            || writes[5] != alloc::vec![0x05, 0x00, 0x00, 0x08]
+        if writes[2] != alloc::vec![0x05, 0x00, 0x00, 0x08]
+            || writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x01]
+            || writes[4] != alloc::vec![0x01, 0x00]
         {
             return TestResult::Fail("resume wire sequence wrong");
         }
