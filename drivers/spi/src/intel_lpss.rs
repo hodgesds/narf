@@ -2,6 +2,8 @@
 // Copyright (C) 2016 - 2022, Intel Corporation
 // Linux sources for portions of this file:
 // - drivers/spi/spi-intel-pci.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/spi/spi-intel-pci.c
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Intel LPSS SPI controller — SSP / DW APB SSI core.

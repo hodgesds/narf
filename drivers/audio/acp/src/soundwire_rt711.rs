@@ -2,8 +2,14 @@
 // Copyright(c) 2019 Realtek Semiconductor Corp.
 // Linux sources for portions of this file:
 // - sound/soc/codecs/rt711.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/sound/soc/codecs/rt711.c
+//   Original authors: Realtek Semiconductor Corp
 // - sound/soc/codecs/rt711-sdw.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/sound/soc/codecs/rt711-sdw.c
+//   Original authors: Realtek Semiconductor Corp
 // - sound/soc/codecs/rt711.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/sound/soc/codecs/rt711.h
+//   Original authors: Realtek Semiconductor Corp
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Realtek RT711 SoundWire headset codec: HDA-verb transport,

@@ -5,6 +5,8 @@
 // Copyright (c) 2006-2012 Jiri Kosina
 // Linux sources for portions of this file:
 // - drivers/hid/hid-core.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hid/hid-core.c
+//   Original authors: Andreas Gal, Vojtech Pavlik, Michael Haboustak for Concept2, Inc, Jiri Kosina
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! HID Report Descriptor parser — USB HID driver layer.

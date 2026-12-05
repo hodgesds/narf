@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - net/9p/protocol.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/net/9p/protocol.c
 // - include/net/9p/9p.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/include/net/9p/9p.h
 
 //! 9P2000.L wire-protocol encoders / decoders.
 //!
