@@ -510,15 +510,15 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
         let mut listed = 0usize;
         let mut blocks = [[0usize; BUDDY_ORDER_COUNT]; buddy::NUM_MIGRATE_TYPES];
         let mut busy = false;
-        for z in 0..buddy::NUM_ZONES {
-            let Some(zone) = ZONES[node][z].0.try_lock() else {
+        for zone_entry in ZONES[node].iter() {
+            let Some(zone) = zone_entry.0.try_lock() else {
                 busy = true;
                 break;
             };
             listed += zone.free_frame_count();
-            for mt in 0..buddy::NUM_MIGRATE_TYPES {
+            for (mt, blocks_mt) in blocks.iter_mut().enumerate() {
                 for order in 0..=MAX_ORDER {
-                    blocks[mt][order as usize] +=
+                    blocks_mt[order as usize] +=
                         zone.free_block_count_mt(order, buddy::MigrateType::from_index(mt));
                 }
             }
@@ -528,11 +528,11 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
             continue;
         }
         write!(out, "; listed {listed}")?;
-        for mt in 0..buddy::NUM_MIGRATE_TYPES {
+        for (mt, blocks_mt) in blocks.iter().enumerate() {
             let kind = buddy::MigrateType::from_index(mt);
             write!(out, "\nframe: node {node} {kind:?} blocks/order:")?;
             for order in 0..=MAX_ORDER {
-                write!(out, " {}", blocks[mt][order as usize])?;
+                write!(out, " {}", blocks_mt[order as usize])?;
             }
         }
     }
@@ -2808,7 +2808,7 @@ fn free_order0_chunk_to_zone(node: usize, frames: &[u64]) -> usize {
     let mut direct = [0u64; FRAME_RETURN_CHUNK];
     let mut direct_len = 0usize;
     let mut cached = 0usize;
-    for z in 0..buddy::NUM_ZONES {
+    for (z, local) in cache.nodes[node].iter_mut().enumerate() {
         let zone = buddy::Zone::from_index(z);
         let zone_count = frames
             .iter()
@@ -2817,7 +2817,6 @@ fn free_order0_chunk_to_zone(node: usize, frames: &[u64]) -> usize {
         if zone_count == 0 {
             continue;
         }
-        let local = &mut cache.nodes[node][z];
         // Room for this zone's frames first (see `cache_make_room`); a
         // chunk that turns out to hold uncacheable frames merely trimmed
         // a little early.
@@ -7144,9 +7143,11 @@ mod scale_tests {
             Err(skip) => return skip,
         };
         let lists_agree = || {
-            ZONES
-                .iter()
-                .all(|zone| zone.0.lock().validate_index().is_ok())
+            ZONES.iter().all(|node_zones| {
+                node_zones
+                    .iter()
+                    .all(|zone| zone.0.lock().validate_index().is_ok())
+            })
         };
         if !lists_agree() {
             return TestResult::Fail("a zone's state words disagree with its free lists");
