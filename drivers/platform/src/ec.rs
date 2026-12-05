@@ -63,7 +63,6 @@ const EC_CMD_QUERY: u8 = 0x84; // Query SCI event
 // ── Status Bits ─────────────────────────────────────────────────────
 const EC_STS_OBF: u8 = 1 << 0; // Output buffer full
 const EC_STS_IBF: u8 = 1 << 1; // Input buffer full
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const EC_STS_SCI: u8 = 1 << 5; // SCI event pending
 
 #[derive(Debug)]
@@ -420,6 +419,29 @@ static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::
 /// SCI dispatch counters. Useful for tests + diagnostics.
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);
 static EC_QUERIES: AtomicU64 = AtomicU64::new(0);
+/// Drain passes that hit [`EC_EVENTS_PER_PASS`] while the EC still
+/// reported `SCI_EVT` and were re-armed for another pass.
+static EC_DRAIN_REARMS: AtomicU64 = AtomicU64::new(0);
+/// `EC_QUERY` transactions that timed out (IBF/OBF never settled).
+static EC_QUERY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Events processed per drain pass before yielding back to the
+/// executor; a pass that fills this while `SCI_EVT` is still set
+/// re-arms itself rather than relying on another SCI.
+const EC_EVENTS_PER_PASS: usize = 16;
+
+/// Times a drain pass was cut off at the per-pass bound with events
+/// still pending, and re-armed (diagnostics).
+pub fn ec_drain_rearms() -> u64 {
+    EC_DRAIN_REARMS.load(Ordering::Acquire)
+}
+
+/// `EC_QUERY` timeouts seen so far (diagnostics). A timeout means an
+/// event may have been lost; Linux logs these and keeps polling
+/// (drivers/acpi/ec.c).
+pub fn ec_query_timeouts() -> u64 {
+    EC_QUERY_TIMEOUTS.load(Ordering::Acquire)
+}
 
 // ── Deferred SCI dispatch ───────────────────────────────────────────
 //
@@ -644,22 +666,34 @@ fn handle_gpe(gpe_num: u32) {
     }
 }
 
-fn handle_ec_gpe() {
+fn handle_ec_gpe(gpe_num: u32) {
     // Drain every queued event — EC firmware can stack a burst of
     // them between SCI deliveries (e.g. user mashes Fn-volume).
-    // Bound at 16 per pass to keep each drain pass bounded; if more
-    // pile up, the next SCI will pick them up.
+    // Each pass is bounded at `EC_EVENTS_PER_PASS`. The ISR has
+    // already W1C-cleared the GPE status bit, so no further SCI
+    // arrives for events still queued: a pass that fills its bound
+    // while the EC still reports `SCI_EVT` re-arms itself instead of
+    // leaving them stranded (Linux loops while events remain,
+    // `acpi_ec_event_processor`, drivers/acpi/ec.c).
     //
     // Runs from `sci_drain_task` (task context, never the SCI ISR), so
     // it is safe — and the point of `probed_ec` — that the up-to-200 ms
     // IBF/OBF waits inside `query` happen with interrupts enabled and
     // no `GLOBAL_EC` lock held.
     let ec_node = narf_aml::find_device_by_hid("PNP0C09");
-    for _ in 0..16 {
-        let query = probed_ec().and_then(|ec| ec.query());
-        let query = match query {
+    for processed in 0..=EC_EVENTS_PER_PASS {
+        if processed == EC_EVENTS_PER_PASS {
+            rearm_if_sci_pending(gpe_num);
+            break;
+        }
+        let Some(ec) = probed_ec() else { break };
+        let query = match ec.query() {
             Some(q) if q != 0 => q,
-            _ => break,
+            Some(_) => break,
+            None => {
+                EC_QUERY_TIMEOUTS.fetch_add(1, Ordering::Release);
+                break;
+            }
         };
         EC_QUERIES.fetch_add(1, Ordering::Release);
         notify(PlatformEvent::EcQuery(query));
@@ -680,6 +714,21 @@ fn handle_ec_gpe() {
     }
 }
 
+/// After a full drain pass: if the EC still asserts `SCI_EVT`, mark the
+/// EC's GPE pending again and wake the drain task for another pass.
+fn rearm_if_sci_pending(gpe_num: u32) {
+    let Some(ec) = probed_ec() else { return };
+    if !ec.sci_pending() || gpe_num >= 128 {
+        return;
+    }
+    EC_DRAIN_REARMS.fetch_add(1, Ordering::Release);
+    PENDING_GPES[(gpe_num / 64) as usize].fetch_or(1 << (gpe_num % 64), Ordering::Release);
+    let w = SCI_DRAIN_WAKER.lock().clone();
+    if let Some(w) = w {
+        w.wake_by_ref();
+    }
+}
+
 /// Native GPE handler for the EC's GPE bit, registered with
 /// `narf_aml::gpe` by `init_sci`. Linux analogue:
 /// `drivers/acpi/ec.c::install_gpe_event_handler` (v7.4-rc5) installs
@@ -688,11 +737,19 @@ fn handle_ec_gpe() {
 /// `gpe::dispatch` runs this handler *instead of* any `_Lxx`/`_Exx`
 /// method for the EC bit, and the EC_QUERY drain below is exactly
 /// what the old `handle_gpe` EC special-case did.
-fn ec_gpe_native_handler(_gpe_num: u32) {
-    handle_ec_gpe();
+fn ec_gpe_native_handler(gpe_num: u32) {
+    handle_ec_gpe(gpe_num);
 }
 
 impl AcpiEc {
+    /// True when the EC status register has `SCI_EVT` (bit 5) set —
+    /// at least one query event is still queued.
+    pub fn sci_pending(&self) -> bool {
+        // SAFETY: validated EC control port from ECDT or AML.
+        let status = unsafe { narf_arch::x86_64::io_port::inb(self.control_port) };
+        status & EC_STS_SCI != 0
+    }
+
     /// Issue `EC_QUERY` and read the returned query byte. `Ok(None)`
     /// means SCI fired but the EC reported no event (query byte 0).
     pub fn query(&self) -> Option<u8> {
