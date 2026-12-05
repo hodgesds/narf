@@ -5704,9 +5704,7 @@ fn smoke_rmi4_f12_sensor_from_descriptors_rejects() -> TestResult {
     // 36 map bytes of 0xFF (7 bits each, continuing) + 0x0F
     // (4 bits, terminating) = 256 set bits.
     let mut struct_256 = alloc::vec![0x50u8];
-    for _ in 0..36 {
-        struct_256.push(0xFF);
-    }
+    struct_256.extend_from_slice(&[0xFF; 36]);
     struct_256.push(0x0F);
     let Ok(data_256) = desc(&[38, 0x02], &struct_256) else {
         return TestResult::Fail("fixture descriptor must parse");
