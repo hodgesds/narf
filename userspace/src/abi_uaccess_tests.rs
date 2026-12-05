@@ -32,15 +32,24 @@
 
 use crate::abi_test_support::*;
 
-/// Last addressable byte of the user half on both supported
-/// architectures (48-bit canonical VAs, split at bit 47).
+/// Last addressable byte of the user half, per architecture: Linux's
+/// `__access_ok` admits `addr + size <= TASK_SIZE_MAX`, so the last
+/// byte of a one-byte range is `TASK_SIZE_MAX - 1` — `(1 << 47) - 4096`
+/// on x86_64, `1 << 48` on aarch64.
 ///
-/// Spelled out rather than derived from `handlers::USER_VA_LIMIT`: a test
-/// that imported the constant would agree with the implementation by
-/// construction and could never catch it moving.
-const USER_TOP: u64 = 0x0000_7FFF_FFFF_FFFF;
-/// First address above the user half.
+/// Spelled out rather than derived from `handlers::ACCESS_OK_LIMIT`: a
+/// test that imported the constant would agree with the implementation
+/// by construction and could never catch it moving.
+#[cfg(not(target_arch = "aarch64"))]
+const USER_TOP: u64 = 0x0000_7FFF_FFFF_EFFF;
+#[cfg(target_arch = "aarch64")]
+const USER_TOP: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// First address above the user half (canonicality boundary, not the
+/// `access_ok` limit): `1 << 47` on x86_64, `1 << 48` on aarch64.
+#[cfg(not(target_arch = "aarch64"))]
 const KERNEL_FIRST_NONCANON: u64 = 0x0000_8000_0000_0000;
+#[cfg(target_arch = "aarch64")]
+const KERNEL_FIRST_NONCANON: u64 = 0x0001_0000_0000_0000;
 /// First *canonical* kernel-half address.
 const KERNEL_FIRST_CANON: u64 = 0xFFFF_8000_0000_0000;
 /// 16 MiB — the per-call transfer cap, restated for the same reason.
@@ -136,7 +145,7 @@ fn canary_intact() -> bool {
 
 fn smoke_abi_uaccess_user_half_pos() -> TestResult {
     with_setup_strict(|| {
-        // Lowest addressable user byte (0 is null, rejected separately).
+        // Lowest addressable user byte (null passes the predicate; see below).
         if vur(1, 1).is_err() {
             return Err("validate_user_range rejected the first user byte");
         }
@@ -146,6 +155,13 @@ fn smoke_abi_uaccess_user_half_pos() -> TestResult {
         // Zero-length is legal — several syscalls copy nothing.
         if vur(0x1000, 0).is_err() {
             return Err("validate_user_range rejected a zero-length range");
+        }
+        // Null passes the predicate, as in Linux: `__access_ok(NULL,
+        // size)` is true, and the EFAULT for a nonzero null copy comes
+        // from the fault-guarded copy, not the range check (see the
+        // `sys_write` null smoke in `tests/mem_uaccess.rs`).
+        if vur(0, 1).is_err() || vur(0, 0).is_err() || vur(0, MAX_COPY).is_err() {
+            return Err("validate_user_range rejected a null pointer");
         }
         // Highest addressable user byte, as a one-byte range.
         if vur(USER_TOP, 1).is_err() {
@@ -197,7 +213,7 @@ fn smoke_abi_uaccess_kernel_half_neg() -> TestResult {
         // every one of these and then copy almost the whole transfer out of
         // the user half.
         if vur(USER_TOP, 2) != Err(EFAULT_E) {
-            return Err("a range whose last byte leaves the user half was not EFAULT");
+            return Err("a range ending past TASK_SIZE_MAX was not EFAULT");
         }
         if vur(USER_TOP - 15, 17) != Err(EFAULT_E) {
             return Err("a range overrunning the last user byte by one was not EFAULT");
@@ -205,10 +221,9 @@ fn smoke_abi_uaccess_kernel_half_neg() -> TestResult {
         if vur(USER_TOP, MAX_COPY) != Err(EFAULT_E) {
             return Err("a user-half base with a kernel-half tail was not EFAULT");
         }
-        // The pre-existing rules must survive the rewrite.
-        if vur(0, 1) != Err(EFAULT_E) {
-            return Err("a null pointer was not EFAULT");
-        }
+        // The pre-existing rules must survive the rewrite. (Null is no
+        // longer one of them: it passes the predicate now, as in Linux —
+        // see the positive test — and fails at the copy instead.)
         if vur(u64::MAX, 1) != Err(EFAULT_E) {
             return Err("an end-overflowing range was not EFAULT");
         }
@@ -243,7 +258,9 @@ fn smoke_abi_uaccess_kernel_scope_is_scoped() -> TestResult {
         }
         // Even inside the scope a range that straddles the canonical hole
         // stays rejected: the opt-in relaxes the half, not canonicality.
-        let straddle = crate::handlers::with_kernel_buffers(|| vur(USER_TOP, 2));
+        // (USER_TOP + 1 is still canonical on x86_64 — it only passes
+        // the `access_ok` limit — so straddle the user-half ceiling.)
+        let straddle = crate::handlers::with_kernel_buffers(|| vur(KERNEL_FIRST_NONCANON - 1, 2));
         if straddle != Err(EFAULT_E) {
             return Err("the kernel-buffer scope admitted a hole-spanning range");
         }

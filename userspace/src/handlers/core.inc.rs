@@ -5963,27 +5963,28 @@ unsafe fn write_pipe_user(
 /// 16-MiB single-copy allocation cap. Large I/O is staged in bounded chunks;
 /// range validation must still cover the caller's original count before fd
 /// state or a destructive stream is touched.
+///
+/// The same end-based `__access_ok` check as `validate_user_range`,
+/// against `ACCESS_OK_LIMIT`: null passes (a zero-length null range
+/// succeeds, a nonzero one faults at the copy), and a zero-length
+/// address above the limit still fails.
 fn validate_rw_user_range(ptr: u64, len: usize) -> Result<(), u64> {
-    // access_ok(NULL, 0) succeeds, while a zero-length address outside the
-    // user half still fails. The generic helper deliberately rejects NULL for
-    // pointer-bearing structures, so preserve this syscall-specific rule.
-    if len == 0 && ptr == 0 {
-        return Ok(());
-    }
     let Some(end) = ptr.checked_add(len as u64) else {
         return Err(EFAULT as u64);
     };
-    let last = if len == 0 { ptr } else { end - 1 };
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        if !in_user_half(ptr) || !in_user_half(last) {
+        if end > crate::handlers::ACCESS_OK_LIMIT {
             #[cfg(feature = "kernel-test")]
-            if kernel_buf_scope::active()
-                && canonical(ptr)
-                && canonical(last)
-                && (ptr >> 63) == (last >> 63)
             {
-                return Ok(());
+                let last = if len == 0 { ptr } else { end - 1 };
+                if kernel_buf_scope::active()
+                    && canonical(ptr)
+                    && canonical(last)
+                    && (ptr >> 63) == (last >> 63)
+                {
+                    return Ok(());
+                }
             }
             return Err(EFAULT as u64);
         }

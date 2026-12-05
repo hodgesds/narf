@@ -1908,12 +1908,18 @@ pub(crate) unsafe fn copy_out(uptr: usize, bytes: &[u8]) -> Result<(), FsError> 
     unsafe { guarded_copy(uptr as *mut u8, bytes.as_ptr(), bytes.len()) }
 }
 
-/// First address above the user half of the canonical VA space on
-/// supported architectures ((1 << 47) - 4096 on x86_64, (1 << 48) - 4096 on aarch64).
+/// Highest `addr + len` [`access_ok`] admits: Linux `__access_ok`'s
+/// `TASK_SIZE_MAX` — `(1 << 47) - 4096` on x86_64 (4-level paging;
+/// `arch/x86/include/asm/page_64.h::task_size_max`,
+/// `arch/x86/include/asm/uaccess_64.h::__access_ok`) and `1 << 48` on
+/// aarch64 (`arch/arm64/include/asm/processor.h::TASK_SIZE_MAX`,
+/// `include/asm-generic/access_ok.h::__access_ok`, 48-bit VA). The
+/// aarch64 value has no `- 4096`: Linux's arm64 limit is `1 << VA_BITS`
+/// exactly, unlike x86_64's `(1 << 47) - PAGE_SIZE`.
 #[cfg(not(target_arch = "aarch64"))]
 const USER_VA_LIMIT: u64 = (1 << 47) - 4096;
 #[cfg(target_arch = "aarch64")]
-const USER_VA_LIMIT: u64 = (1 << 48) - 4096;
+const USER_VA_LIMIT: u64 = 1 << 48;
 
 /// Linux `__access_ok` (`arch/x86/include/asm/uaccess_64.h`): the sum
 /// `addr + size` must not wrap and must stay inside the user half.
@@ -1938,6 +1944,42 @@ fn access_ok(addr: u64, len: usize) -> bool {
     }
     false
 }
+
+/// `access_ok` at Linux's per-arch boundary: the highest admitted end
+/// is `TASK_SIZE_MAX` — `(1 << 47) - 4096` on x86_64, `1 << 48` on
+/// aarch64 — and null passes for any in-limit length, faulting only at
+/// the copy. Spelled out rather than derived from `USER_VA_LIMIT`, so
+/// the test cannot agree with the implementation by construction.
+#[cfg(feature = "kernel-test")]
+fn smoke_drm_ioctl_access_ok_linux_limits() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    #[cfg(not(target_arch = "aarch64"))]
+    const LIMIT: u64 = (1 << 47) - 4096;
+    #[cfg(target_arch = "aarch64")]
+    const LIMIT: u64 = 1 << 48;
+    // Null passes, for length 0 and for an in-limit length.
+    if !access_ok(0, 0) || !access_ok(0, 4096) {
+        return TestResult::Fail("access_ok rejected null");
+    }
+    // A range ending exactly on the limit passes; one byte past it fails.
+    if !access_ok(LIMIT - 4096, 4096) {
+        return TestResult::Fail("access_ok rejected a range ending on TASK_SIZE_MAX");
+    }
+    if access_ok(LIMIT - 4095, 4096) {
+        return TestResult::Fail("access_ok admitted a range past TASK_SIZE_MAX");
+    }
+    // A zero-length range at the limit passes (Linux `addr <= limit`);
+    // one byte above it, or a wrapping end, fails.
+    if !access_ok(LIMIT, 0) || access_ok(LIMIT + 1, 0) || access_ok(u64::MAX, 1) {
+        return TestResult::Fail("access_ok boundary or overflow wrong");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_ioctl_access_ok_linux_limits
+);
 
 /// Fault-guarded copy; a caught fault is `EFAULT`.
 ///
