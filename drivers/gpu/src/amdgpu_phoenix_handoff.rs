@@ -4,13 +4,14 @@
 //! Phoenix1 (PCI `1002:15BF`), Phoenix2 (`15C8`) and HawkPoint1 (`1900`)
 //! are one `Family::Phoenix`: GC 11.0.1, DCN 3.1.4, PSP (MP0) 13.0.4. NARF's
 //! native handoff for that family (`amdgpu_platform::start`: PSP TOC
-//! session, DMCUB reload, VRAM pool, native modeset) has not run on the
-//! silicon, so it is off unless the command line carries
-//! `amdgpu.phoenix_native_display` (bare, `=1`, `on`, `y`, `yes`, `true`).
+//! session, DMCUB reload, VRAM pool, native modeset) is on by default
+//! since the 2026-12-04 Radeon 780M checkpoint (six native pixel checks,
+//! SDDM login, Plasma Wayland); the command line opts out with
+//! `amdgpu.phoenix_native_display=0` (or `=off`, `=n`, `=no`, `=false`).
 //!
-//! * **Off (the default).** `amdgpu_platform::prepare` refuses the handoff
+//! * **Off (opted out).** `amdgpu_platform::prepare` refuses the handoff
 //!   at its first step, before any firmware is opened. That is the path a
-//!   boot takes today when the firmware is absent: `amdgpu-usbc` attaches
+//!   boot takes when the firmware is absent: `amdgpu-usbc` attaches
 //!   to the running DAL firmware's mailbox and the boot framebuffer keeps
 //!   the display. Staging the Phoenix firmware changes nothing.
 //! * **On, firmware in the registry** (the initramfs carried it, or a
@@ -32,7 +33,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::amdgpu::{AmdGpu, Family};
 use crate::amdgpu_dmub_boot::Error;
 
-/// The command-line switch. Off by default.
+/// The command-line switch. On by default; `=0` opts out.
 pub const OPTION: &str = "amdgpu.phoenix_native_display";
 
 /// The `Stage::Late` initcall that runs a deferred handoff.
@@ -53,7 +54,8 @@ pub const INITRAMFS_GLOBS: [&str; 5] = [
 /// Set by `amdgpu-usbc` when it leaves the start to [`INITCALL`].
 static DEFERRED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `cmdline` opts in to the native handoff.
+/// Whether `cmdline` leaves the native handoff on (the default;
+/// `amdgpu.phoenix_native_display=0` opts out).
 // Out of line: the parsed options stay out of `prepare`'s frame.
 #[inline(never)]
 pub fn enabled(cmdline: &str) -> bool {
@@ -86,7 +88,7 @@ pub(crate) fn firmware(gpu: &AmdGpu) -> Option<[&'static str; 2]> {
 pub(crate) enum Plan {
     /// Not Phoenix: this gate does not apply.
     Other,
-    /// Phoenix with the gate off: refused before any firmware is opened.
+    /// Phoenix with the gate off (opted out): refused before any firmware is opened.
     Refused,
     /// Start now: the gate is on and the firmware is in the registry (or
     /// discovery names none, which the handoff refuses by itself).
@@ -117,7 +119,7 @@ pub(crate) fn plan(
 }
 
 /// `amdgpu_platform::prepare`'s first step: refuse a Phoenix handoff the
-/// command line did not opt in to.
+/// command line opted out of.
 pub(crate) fn gate(family: Family, enabled: bool) -> Result<(), Error> {
     if plan(family, enabled, None, |_| true) != Plan::Refused {
         return Ok(());

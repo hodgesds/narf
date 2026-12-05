@@ -1001,8 +1001,9 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
 // across the controller-lock bridge rather than multiplying boot-stack copies.
 #[inline(never)]
 fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
-    // Phoenix / HawkPoint: the native handoff is opt-in
-    // (`amdgpu.phoenix_native_display`) until it has run on silicon.
+    // Phoenix / HawkPoint: the native handoff is on by default since the
+    // 2026-12-04 Radeon 780M checkpoint (six native pixel checks, SDDM
+    // login, Plasma Wayland); `amdgpu.phoenix_native_display=0` opts out.
     // Refused here, before any firmware is opened, the machine takes exactly
     // the path it takes when the firmware is absent: the caller attaches to
     // the running DAL firmware and the boot framebuffer stays in charge.

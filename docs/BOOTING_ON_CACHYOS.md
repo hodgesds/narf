@@ -769,9 +769,10 @@ serial console when the platform exposes one.
 One EFI image for a desktop with an AMD Phoenix/HawkPoint-class
 integrated GPU (GC 11.0.1, DCN 3.1.4, PSP 13.0.4, SDMA 6.0.1, VCN
 4.0.2), a LUKS-encrypted root, and a Plasma session. Native display is
-opt-in: without `amdgpu.phoenix_native_display` on the command line,
-the boot framebuffer keeps the display and the driver only attaches to
-the display firmware the platform already runs.
+on by default for Phoenix/HawkPoint (validated on a physical Radeon
+780M, 2026-12-04). `amdgpu.phoenix_native_display=0` opts out: the boot
+framebuffer keeps the display and the driver only attaches to the
+display firmware the platform already runs.
 
 ```sh
 cargo narf firmware import-firmware --source /usr/lib/firmware --vendor amdgpu
@@ -784,7 +785,7 @@ cargo narf build efi-image --arch=x86_64 \
   --initramfs-firmware 'amdgpu/dcn_3_1_4_dmcub.bin' \
   --cmdline "narf.disks=root-rw root=UUID=<LUKS_UUID> rd.luks.uuid=<LUKS_UUID> \
 rd.luks.prompt=console init=/usr/lib/systemd/systemd systemd.zram=0 \
-amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=1 systemd.unit=graphical.target"
+amdgpu.rdna2_accel=1 systemd.unit=graphical.target"
 ```
 
 The five firmware patterns select the 13 files the driver lists for
@@ -800,12 +801,12 @@ compositor must be using AMD/radeonsi with GPU jobs completing. See
 The native desktop checkpoint (2026-12-04) requires the same.
 
 To check graphics bring-up alone first, build a console-only image
-with the opt-in embedded and no desktop:
+with native display on (the default) and no desktop:
 
 ```sh
 cargo narf build efi-image --arch=x86_64 \
   --output target/narf-gpu-test.efi \
-  --cmdline 'console=tty0 narf.disks=boot-only amdgpu.phoenix_native_display=1 amdgpu.rdna2_accel=1 narf.bootlog=<token> log_buf_len=8M' \
+  --cmdline 'console=tty0 narf.disks=boot-only amdgpu.rdna2_accel=1 narf.bootlog=<token> log_buf_len=8M' \
   --initramfs-firmware 'amdgpu/psp_13_0_4_*' \
   --initramfs-firmware 'amdgpu/gc_11_0_1_*' \
   --initramfs-firmware 'amdgpu/sdma_6_0_1.bin' \
@@ -986,10 +987,10 @@ proving NARF's cross-domain security properties. See
   `cargo narf build build-module`.
 - **Wi-Fi download throughput on ath11k is under investigation**
   (issue #2900). Use wired Ethernet for first boots.
-- **Native AMDGPU display is opt-in** (`amdgpu.phoenix_native_display=1
-  amdgpu.rdna2_accel=1`) and silicon desktop acceptance is still open;
-  the QEMU simpledrm greeter uses llvmpipe and does not qualify native
-  rendering.
+- **Native AMDGPU display is on by default** for Phoenix/HawkPoint
+  (`amdgpu.phoenix_native_display=0` opts out); broader desktop
+  qualification is still open. The QEMU simpledrm greeter uses llvmpipe
+  and does not qualify native rendering.
 - **Suspend/resume is not a first-boot test.** Avoid it during initial
   hardware testing.
 - **A driver in the tree is not a validated device.** Match the exact
