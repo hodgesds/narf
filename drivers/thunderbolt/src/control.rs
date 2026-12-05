@@ -79,6 +79,20 @@ impl<R> Control<R> {
             bound_data: Vec::new(),
         }
     }
+
+    /// Clear the poisoned-channel flag after the controller has been
+    /// re-initialized (resume recovery, #2033): `bring_up` restarts
+    /// ring zero, so no reply can be in flight and no sequence is
+    /// outstanding — the channel is fresh, exactly as Linux's
+    /// `tb_ctl_start` (ctl.c:729-739) restarts the control channel at
+    /// domain add. Only valid once the rings have been restarted;
+    /// clearing it while a transaction is outstanding would let a
+    /// stale reply match a later attempt. The transaction sequence
+    /// is deliberately left alone: Linux does not reset it at
+    /// control-channel start either.
+    pub(crate) fn clear_failed(&mut self) {
+        self.failed = false;
+    }
 }
 impl<R: Link> Control<R> {
     fn event(&mut self, packet: &Packet) -> Result<bool, Error> {
@@ -1030,5 +1044,30 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/control",
         usb4_cfg_late_reply_to_earlier_attempt_is_ignored
+    );
+
+    /// Clearing the poisoned flag after re-initialization makes the
+    /// channel usable again; while poisoned, transactions fail at
+    /// once without touching the ring (#2033).
+    fn usb4_control_clear_failed_revives_poisoned_channel() -> TestResult {
+        let mut ctl = Control::new(ScriptedRouter::new(&[Act::Answer(0x42)]));
+        ctl.failed = true;
+        if narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 3, 1))
+            != Err(Error::Failed)
+            || !ctl.ring.sent.is_empty()
+        {
+            return TestResult::Fail("poisoned channel touched the ring or answered");
+        }
+        ctl.clear_failed();
+        if narf_scheduler::block_on_spin(ctl.read(0, 0, CfgSpace::Switch, 3, 1))
+            != Ok(alloc::vec![0x42])
+        {
+            return TestResult::Fail("cleared channel did not answer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/control",
+        usb4_control_clear_failed_revives_poisoned_channel
     );
 }

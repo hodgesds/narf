@@ -6,9 +6,9 @@
 //! router identities are scoped by NHI domain, never by a global last device.
 use super::{
     cm::{compose_downstream, route_depth, CfgSpace, TB_HOP_MASK, TB_ROUTE_SHIFT},
-    control::{Config, Control},
+    control::{Config, Control, Link},
     retimer::{self, Retimer},
-    ring::Error,
+    ring::{Error, Ring},
 };
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -874,7 +874,62 @@ pub(crate) async fn scan(
     }
     Ok(result)
 }
-pub(crate) async fn run(id: u32, controls: u32, ctl: &mut Control) -> Result<(), Error> {
+/// Re-establish a dead NHI control channel at resume (#2033).
+/// Implemented by the runtime worker that owns the PCI handles
+/// (`runtime::ResumeHardware`); tests substitute a fake. The
+/// implementation re-initializes the controller (`bring_up`, Linux
+/// `nhi_probe` order) against the live channel; the caller clears
+/// the poisoned flag afterwards, once no reply can be in flight.
+/// Never called on a healthy channel — the recovery is
+/// failure-gated (see `resume_scan`).
+#[allow(async_fn_in_trait)]
+pub(crate) trait ResumeRecovery<R: Link> {
+    async fn recover(&mut self, ctl: &mut Control<R>) -> Result<(), Error>;
+}
+
+/// Resume scan with one controller-recovery attempt, in Linux's
+/// `tb_resume_noirq` shape (tb.c:3173): the resume path
+/// re-establishes the control channel before replaying tunnels.
+/// NARF's `service_pm_resume` already replays against a fresh scan,
+/// but a controller that reset across suspend made the scan itself
+/// fail, so the replay had nothing to replay against (#2033).
+///
+/// The recovery is failure-gated, not unconditional: Linux does not
+/// re-run `nhi_probe` on resume either — `tb_resume_noirq` only
+/// resets the switch (non-USB4 hosts) and re-configures it
+/// (`tb_switch_resume`, switch.c:3545) — and a healthy channel must
+/// never be re-initialized. No per-controller list is needed: the
+/// trigger is an observed dead channel, not a device ID, which is
+/// what answers the issue's hardware-evidence caveat. On recovery
+/// failure the recovery error is returned — the controller is
+/// unusable — and the scan is not retried; on a second scan failure
+/// the scan error is returned.
+async fn resume_scan<R: Link>(
+    ctl: &mut Control<R>,
+    id: u32,
+    controls: u32,
+    current: &Domain,
+    recover: &mut impl ResumeRecovery<R>,
+) -> Result<Domain, Error> {
+    match scan(ctl, id, controls, current).await {
+        Ok(next) => Ok(next),
+        Err(scan_err) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "usb4: domain {id}: resume scan failed: {scan_err:?}; re-initializing controller"
+            );
+            recover.recover(ctl).await?;
+            ctl.clear_failed();
+            scan(ctl, id, controls, current).await
+        }
+    }
+}
+pub(crate) async fn run(
+    id: u32,
+    controls: u32,
+    ctl: &mut Control,
+    recover: &mut impl ResumeRecovery<Ring>,
+) -> Result<(), Error> {
     let mut current = Domain {
         id,
         routers: Vec::new(),
@@ -899,8 +954,11 @@ pub(crate) async fn run(id: u32, controls: u32, ctl: &mut Control) -> Result<(),
             }
             if super::tunnel::pm_phase(id) == super::tunnel::PmPhase::ResumeRequested {
                 // Replay against the re-scanned topology, never
-                // the pre-sleep snapshot.
-                let next = scan(ctl, id, controls, &current).await?;
+                // the pre-sleep snapshot. A controller that reset
+                // across suspend is recovered first (`resume_scan`,
+                // #2033); this hooks into the existing resume path
+                // — no second resume path is invented.
+                let next = resume_scan(ctl, id, controls, &current, recover).await?;
                 let changed = next != current;
                 current = next;
                 if changed {
@@ -1542,5 +1600,219 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_link_bonding_bonds_dual_capable_link
+    );
+
+    /// A control-channel link for `resume_scan` tests: a scripted
+    /// single-router config space (route 0, two lane adapters, no
+    /// capabilities — so the scan never looks for children or
+    /// retimers) that answers reads from a table and acks writes.
+    /// While `dead` it answers the next read with a short reply,
+    /// which the transaction machinery treats as a malformed
+    /// terminal reply (`Invalid`) and poisons the channel with —
+    /// the dead channel a controller reset across suspend leaves
+    /// behind. Unseeded reads answer zeros.
+    struct DeadLink {
+        dead: bool,
+        pending: Option<(u8, alloc::vec::Vec<u32>)>,
+        table: alloc::vec::Vec<((u32, u8, u16), alloc::vec::Vec<u32>)>,
+        reads: usize,
+    }
+    impl DeadLink {
+        fn table() -> alloc::vec::Vec<((u32, u8, u16), alloc::vec::Vec<u32>)> {
+            alloc::vec![
+                (
+                    (2, 0, 0),
+                    alloc::vec![0x1234_1022, 2 << 14, 0, 1 << 31, 1 << 29]
+                ),
+                (
+                    (1, 1, 0),
+                    alloc::vec![0, 0, 1, 0, (64 << 20) | (1 << 31), 15 | (15 << 11), 0, 0]
+                ),
+                ((1, 1, 5), alloc::vec![15 | (15 << 11) | (1 << 31)]),
+                ((1, 1, 4), alloc::vec![(64 << 20) | (1 << 31)]),
+                (
+                    (1, 2, 0),
+                    alloc::vec![0, 0, 1, 0, (64 << 20) | (1 << 31), 15 | (15 << 11), 0, 0]
+                ),
+                ((1, 2, 5), alloc::vec![15 | (15 << 11) | (1 << 31)]),
+            ]
+        }
+        fn dead() -> Self {
+            Self {
+                dead: true,
+                pending: None,
+                table: Self::table(),
+                reads: 0,
+            }
+        }
+        fn live() -> Self {
+            Self {
+                dead: false,
+                pending: None,
+                table: Self::table(),
+                reads: 0,
+            }
+        }
+    }
+    impl Link for DeadLink {
+        fn send(&mut self, kind: u8, words: &[u32]) -> Result<(), Error> {
+            if words.len() < 3 {
+                return Err(Error::Invalid);
+            }
+            let Some(addr) = super::super::cm::Address::decode(words[2]) else {
+                return Err(Error::Invalid);
+            };
+            if kind == 1 {
+                self.reads += 1;
+                if self.dead {
+                    self.pending = Some((1, alloc::vec::Vec::from(&words[..3])));
+                    return Ok(());
+                }
+                let key = (addr.space as u32, addr.port, addr.offset);
+                let values = self
+                    .table
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let mut reply = alloc::vec::Vec::from(&words[..3]);
+                reply.extend(values.iter().take(addr.length as usize));
+                while reply.len() < 3 + addr.length as usize {
+                    reply.push(0);
+                }
+                self.pending = Some((1, reply));
+            } else {
+                self.pending = Some((kind, alloc::vec::Vec::from(&words[..3])));
+            }
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<super::super::ring::Packet>, Error> {
+            Ok(self
+                .pending
+                .take()
+                .map(|(kind, words)| super::super::ring::Packet { kind, words }))
+        }
+        async fn wait(&self, _millis: u64) {}
+    }
+
+    /// Counts recoveries; optionally fails them, and revives the
+    /// link when it succeeds — the fixture analogue of `bring_up`.
+    struct FakeRecovery {
+        calls: usize,
+        fail: bool,
+    }
+    impl ResumeRecovery<DeadLink> for FakeRecovery {
+        async fn recover(&mut self, ctl: &mut Control<DeadLink>) -> Result<(), Error> {
+            self.calls += 1;
+            if self.fail {
+                return Err(Error::Failed);
+            }
+            ctl.ring.dead = false;
+            Ok(())
+        }
+    }
+
+    fn resume_scan_domain() -> (Control<DeadLink>, Domain) {
+        (
+            Control::new(DeadLink::dead()),
+            Domain {
+                id: 99,
+                routers: Vec::new(),
+            },
+        )
+    }
+
+    /// The dead channel fails the first scan on its first read; the
+    /// recovery revives it and the retry enumerates the host router
+    /// — one recovery, seven reads (one dead, six live).
+    fn usb4_resume_scan_recovers_dead_control_channel() -> TestResult {
+        let (mut ctl, previous) = resume_scan_domain();
+        let mut recovery = FakeRecovery {
+            calls: 0,
+            fail: false,
+        };
+        let found = match narf_scheduler::block_on_spin(resume_scan(
+            &mut ctl,
+            99,
+            3,
+            &previous,
+            &mut recovery,
+        )) {
+            Ok(d) => d,
+            Err(_) => return TestResult::Fail("resume scan did not recover the dead channel"),
+        };
+        if recovery.calls != 1 || ctl.ring.reads != 7 {
+            return TestResult::Fail("recovery ran the wrong number of times");
+        }
+        if found.routers.len() != 1
+            || found.routers[0].route != 0
+            || found.routers[0].ports.len() != 2
+            || found.routers[0].ports[0].kind != 1
+            || found.routers[0].ports[0].secondary
+            || found.routers[0].ports[1].kind != 1
+            || !found.routers[0].ports[1].secondary
+        {
+            return TestResult::Fail("retried scan did not enumerate the host router");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_resume_scan_recovers_dead_control_channel
+    );
+
+    /// A failed recovery propagates its own error and the scan is
+    /// not retried — the controller is unusable.
+    fn usb4_resume_scan_propagates_recovery_failure() -> TestResult {
+        let (mut ctl, previous) = resume_scan_domain();
+        let mut recovery = FakeRecovery {
+            calls: 0,
+            fail: true,
+        };
+        if narf_scheduler::block_on_spin(resume_scan(&mut ctl, 99, 3, &previous, &mut recovery))
+            != Err(Error::Failed)
+        {
+            return TestResult::Fail("failed recovery did not propagate its error");
+        }
+        if recovery.calls != 1 || ctl.ring.reads != 1 {
+            return TestResult::Fail("failed recovery retried the scan or ran twice");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_resume_scan_propagates_recovery_failure
+    );
+
+    /// A healthy channel is never re-initialized: no recovery call,
+    /// six reads, one router.
+    fn usb4_resume_scan_leaves_healthy_channel_alone() -> TestResult {
+        let mut ctl = Control::new(DeadLink::live());
+        let mut recovery = FakeRecovery {
+            calls: 0,
+            fail: false,
+        };
+        let previous = Domain {
+            id: 99,
+            routers: Vec::new(),
+        };
+        let found = match narf_scheduler::block_on_spin(resume_scan(
+            &mut ctl,
+            99,
+            3,
+            &previous,
+            &mut recovery,
+        )) {
+            Ok(d) => d,
+            Err(_) => return TestResult::Fail("healthy resume scan failed"),
+        };
+        if recovery.calls != 0 || ctl.ring.reads != 6 || found.routers.len() != 1 {
+            return TestResult::Fail("healthy channel was re-initialized or mis-scanned");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_resume_scan_leaves_healthy_channel_alone
     );
 }
