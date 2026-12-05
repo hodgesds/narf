@@ -21,6 +21,7 @@ pub mod goodix;
 pub mod goodix_berlin;
 pub mod hid_elan;
 pub mod hid_goodix;
+pub mod hid_mt_devices;
 pub mod hid_mt_features;
 pub mod hid_multitouch;
 pub mod hid_rmi;

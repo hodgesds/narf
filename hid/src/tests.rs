@@ -890,6 +890,51 @@ fn smoke_ptp_detect_rejects_non_touchpad() -> TestResult {
 }
 kernel_test_in!("hid/ptp", smoke_ptp_detect_rejects_non_touchpad);
 
+fn smoke_ptp_detect_touchbar_shape() -> TestResult {
+    // Apple Touch Bar shape (issue #2800): no Tip Switch, no
+    // Contact ID, no Contact Count — tip state in Touch (0x33),
+    // contact IDs in Transducer Index (0x38). Detection must
+    // still succeed, and decode must map them.
+    let d = parse(crate::ptp::__touchbar_descriptor_blob()).expect("parse");
+    let p = match detect(&d) {
+        Some(p) => p,
+        None => return TestResult::Fail("Touch Bar descriptor rejected by PTP detect"),
+    };
+    if p.contacts.len() != 2 {
+        return TestResult::Fail("expected 2 Touch Bar contacts");
+    }
+    if p.contact_count.is_some() {
+        return TestResult::Fail("Touch Bar must have no Contact Count field");
+    }
+    // Finger 0: Touch=1, Transducer Index=3, X=1000, Y=2000.
+    // Finger 1: Touch=0, Transducer Index=5, X=3000, Y=4000.
+    // One contact occupies 6 bytes: Touch bit + 7 pad bits,
+    // Transducer Index byte, X LE, Y LE.
+    let report = [
+        0x01, // Report ID 1
+        0x01, 0x03, 0xe8, 0x03, 0xd0, 0x07, // Finger 0
+        0x00, 0x05, 0xb8, 0x0b, 0xa0, 0x0f, // Finger 1
+    ];
+    let r = match decode_input(&p, &report) {
+        Ok(r) => r,
+        Err(_) => return TestResult::Fail("decode_input failed on Touch Bar report"),
+    };
+    // No Contact Count field: the count is the live-tip count.
+    if r.contact_count != 1 {
+        return TestResult::Fail("Touch Bar contact_count must count live tips");
+    }
+    let c0 = &r.contacts[0];
+    if !(c0.tip_switch && c0.contact_id == 3 && c0.x == 1000 && c0.y == 2000) {
+        return TestResult::Fail("Touch Bar contact 0 wrong");
+    }
+    let c1 = &r.contacts[1];
+    if c1.tip_switch || c1.contact_id != 5 || c1.x != 3000 || c1.y != 4000 {
+        return TestResult::Fail("Touch Bar contact 1 wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid/ptp", smoke_ptp_detect_touchbar_shape);
+
 // ── HID Pen profile ───────────────────────────────────────────────
 
 /// Synthetic Pen descriptor. One Pen Application Collection, Report

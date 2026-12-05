@@ -888,7 +888,30 @@ async fn pump_task_inner(
             );
         }
     }
-    let parsed = match narf_hid::parse(&report_desc_blob) {
+    // Yoga Book 9i report-descriptor fixup (Linux
+    // `mt_report_fixup` / `mt_yogabook9_fixup`, issue #2800):
+    // drop the Touch Pad collection and neutralise the Win8 blob
+    // / ContactMax / Surface+Button Switch usages on the raw blob
+    // before parsing. Non-Yoga-Book devices pass through
+    // untouched.
+    match crate::hid_mt_devices::fixup_yogabook9i_report_descriptor(
+        hid_desc.w_vendor_id,
+        hid_desc.w_product_id,
+        &mut report_desc_blob,
+    ) {
+        crate::hid_mt_devices::YogabookFixup::NotApplicable => {}
+        crate::hid_mt_devices::YogabookFixup::Applied {
+            dropped_touchpad_collection,
+        } => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pump: {}: Yoga Book 9i report descriptor fixup is applied (touchpad collection dropped: {}).",
+                path,
+                dropped_touchpad_collection
+            );
+        }
+    }
+    let mut parsed = match narf_hid::parse(&report_desc_blob) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(
@@ -900,6 +923,32 @@ async fn pump_task_inner(
             return;
         }
     };
+    // Constant-Contact-ID fixup (Linux `mt_fix_const_fields`,
+    // issue #2800): a table-listed class carrying
+    // FIX_CONST_CONTACT_ID (LG) needs the CONSTANT flag cleared
+    // on Contact ID fields before detection — the PTP probe
+    // rejects constant fields. The class is resolved from the
+    // VID/PID table; unlisted devices never carry the quirk.
+    if let Some(class) = crate::hid_mt_devices::lookup_device(
+        crate::hid_mt_devices::HidBus::I2c,
+        hid_desc.w_vendor_id,
+        hid_desc.w_product_id,
+    ) {
+        if crate::hid_multitouch::lookup_class(class)
+            .quirks
+            .contains(crate::hid_multitouch::MtQuirks::FIX_CONST_CONTACT_ID)
+        {
+            let cleared = crate::hid_mt_devices::fix_const_contact_id_fields(&mut parsed);
+            if cleared > 0 {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i2c-hid-pump: {}: cleared CONSTANT on {} Contact ID field(s) (LG fixup)",
+                    path,
+                    cleared
+                );
+            }
+        }
+    }
     // `i2c_hid_start`: size the transfer buffer for the longest report,
     // then `hid_add_device` — the device joins the HID registry with the
     // identity `__i2c_hid_core_probe` gives it. The transport drives its
@@ -1177,17 +1226,15 @@ async fn pump_task_inner(
     // ran; attach here, one `MtDevice` per digitizer shape the
     // descriptor exposes, and register each so the report loop
     // below can route reports through `pump_ptp` / `pump_screen`.
-    // Class: the Goodix table row when the VID:PID matches, else
-    // the generic Win8 PTP class for touchpads and Default for
-    // touchscreens.
+    // Class: the VID/PID device table (issue #2800) when the
+    // VID:PID matches, else the generic Win8 PTP class for
+    // touchpads and Default for touchscreens.
     let mt_pad = ptp.as_ref().and_then(|_| {
         attach_mt_device(
             &parsed,
-            mt_class_for_ptp(
-                &identity.acpi_hid,
-                hid_desc.w_vendor_id,
-                hid_desc.w_product_id,
-            ),
+            crate::hid_mt_devices::HidBus::I2c,
+            hid_desc.w_vendor_id,
+            hid_desc.w_product_id,
             crate::hid_multitouch::MtShape::TouchPad,
             &path,
         )
@@ -1195,7 +1242,9 @@ async fn pump_task_inner(
     let mt_screen = touchscreen.as_ref().and_then(|_| {
         attach_mt_device(
             &parsed,
-            crate::hid_multitouch::MtClass::Default,
+            crate::hid_mt_devices::HidBus::I2c,
+            hid_desc.w_vendor_id,
+            hid_desc.w_product_id,
             crate::hid_multitouch::MtShape::TouchScreen,
             &path,
         )
@@ -1977,33 +2026,22 @@ async fn read_rmi_buttons(
     }
 }
 
-/// Resolve the MT class Linux binds to a PTP touchpad on this
-/// transport (issue #2799). A Goodix GT7868Q VID:PID hit returns
-/// its table class (`Win8ForceMultiInputNsmu`); everything else
-/// falls back to the generic Win8 PTP class — the Linux generic
-/// fallback for unlisted Precision Touchpads. The full VID/PID
-/// class table is a separate issue; this lane wires the attach,
-/// it does not build the table.
-pub fn mt_class_for_ptp(
-    acpi_hid: &str,
-    vendor: u16,
-    product: u16,
-) -> crate::hid_multitouch::MtClass {
-    crate::hid_goodix::classify_device(acpi_hid, vendor, product)
-        .unwrap_or(crate::hid_multitouch::MtClass::Win8)
-}
-
 /// Attach one MT class device for `shape` and register it (issue
-/// #2799). Returns `None` (with a log line) when the descriptor
-/// carries no profile for the shape — the transport keeps its own
-/// pump for that shape, exactly as before the wiring.
+/// #2799). The class comes from the VID/PID device table
+/// ([`crate::hid_mt_devices`], issue #2800) with the shape
+/// fallback for unlisted devices. Returns `None` (with a log
+/// line) when the descriptor carries no profile for the shape —
+/// the transport keeps its own pump for that shape, exactly as
+/// before the wiring.
 fn attach_mt_device(
     parsed: &narf_hid::descriptor::ReportDescriptor,
-    class: crate::hid_multitouch::MtClass,
+    bus: crate::hid_mt_devices::HidBus,
+    vendor: u16,
+    product: u16,
     shape: crate::hid_multitouch::MtShape,
     path: &str,
 ) -> Option<Arc<crate::hid_multitouch::MtDevice>> {
-    match crate::hid_multitouch::MtDevice::attach_shape(parsed, class, shape) {
+    match crate::hid_multitouch::MtDevice::attach_shape(parsed, bus, vendor, product, shape) {
         Some(dev) => {
             crate::hid_multitouch::register_device(dev.clone());
             let _ = writeln!(
@@ -2011,7 +2049,7 @@ fn attach_mt_device(
                 "  i2c-hid-pump: {}: multitouch {:?} bound (class {:?}, max_contacts={})",
                 path,
                 shape,
-                class,
+                dev.class,
                 dev.max_contacts,
             );
             Some(dev)
@@ -2352,30 +2390,52 @@ pub mod tests {
     // the attach + register sequence itself, driven with the real
     // PTP blob and no bus.
 
-    fn smoke_mt_class_for_ptp_goodix_and_generic() -> TestResult {
-        use crate::hid_multitouch::MtClass;
-        // Goodix GT7868Q rows bind the NSMU class.
-        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e8) != MtClass::Win8ForceMultiInputNsmu {
+    fn smoke_mt_class_for_device_goodix_and_generic() -> TestResult {
+        use crate::hid_mt_devices::{class_for_device, HidBus};
+        use crate::hid_multitouch::{MtClass, MtShape};
+        // Goodix GT7868Q rows bind the NSMU class (table hit).
+        if class_for_device(HidBus::I2c, 0x27c6, 0x01e8, MtShape::TouchPad)
+            != (MtClass::Win8ForceMultiInputNsmu, true)
+        {
             return TestResult::Fail("27c6:01e8 must resolve to Win8ForceMultiInputNsmu");
         }
-        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e9) != MtClass::Win8ForceMultiInputNsmu {
+        if class_for_device(HidBus::I2c, 0x27c6, 0x01e9, MtShape::TouchPad)
+            != (MtClass::Win8ForceMultiInputNsmu, true)
+        {
             return TestResult::Fail("27c6:01e9 must resolve to Win8ForceMultiInputNsmu");
         }
         // 0d42 carries only the resume quirk — no table row, so it
         // falls back to the generic class, never the GT7868Q one.
-        if mt_class_for_ptp("PNP0C50", 0x27c6, 0x0d42) != MtClass::Win8 {
+        if class_for_device(HidBus::I2c, 0x27c6, 0x0d42, MtShape::TouchPad)
+            != (MtClass::Win8, false)
+        {
             return TestResult::Fail("27c6:0d42 must fall back to Win8");
         }
-        // Unlisted vendors / generic PTP hardware: Win8 fallback.
-        if mt_class_for_ptp("PNP0C50", 0x04f3, 0x3045) != MtClass::Win8 {
+        // Unlisted vendors / generic PTP hardware: Win8 fallback
+        // for touchpads, Default for touchscreens.
+        if class_for_device(HidBus::I2c, 0x04f3, 0x3045, MtShape::TouchPad)
+            != (MtClass::Win8, false)
+        {
             return TestResult::Fail("unlisted Elan VID:PID must fall back to Win8");
         }
-        if mt_class_for_ptp("ELAN09BD", 0x04f3, 0x0000) != MtClass::Win8 {
-            return TestResult::Fail("vendor _HID alone must not select a vendor class");
+        if class_for_device(HidBus::I2c, 0x04f3, 0x3045, MtShape::TouchScreen)
+            != (MtClass::Default, false)
+        {
+            return TestResult::Fail("unlisted touchscreen must fall back to Default");
+        }
+        // A table-listed Elan touchpad resolves to its row's
+        // class, not the generic fallback.
+        if class_for_device(HidBus::I2c, 0x04f3, 0x32ae, MtShape::TouchPad)
+            != (MtClass::Win8ForceMultiInputNsmu, true)
+        {
+            return TestResult::Fail("04f3:32ae must resolve to Win8ForceMultiInputNsmu");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/input", smoke_mt_class_for_ptp_goodix_and_generic);
+    kernel_test_in!(
+        "drivers/input",
+        smoke_mt_class_for_device_goodix_and_generic
+    );
 
     fn smoke_i2c_hid_mt_attach_binds_goodix_class() -> TestResult {
         use crate::hid_multitouch::{
@@ -2392,11 +2452,23 @@ pub mod tests {
         if narf_hid::ptp::detect(&parsed).is_none() {
             return TestResult::Fail("PTP detect rejected the blob");
         }
-        let class = mt_class_for_ptp("PNP0C50", 0x27c6, 0x01e8);
-        if class != MtClass::Win8ForceMultiInputNsmu {
+        let class = crate::hid_mt_devices::class_for_device(
+            crate::hid_mt_devices::HidBus::I2c,
+            0x27c6,
+            0x01e8,
+            MtShape::TouchPad,
+        );
+        if class != (MtClass::Win8ForceMultiInputNsmu, true) {
             return TestResult::Fail("Goodix class resolution wrong");
         }
-        let dev = match attach_mt_device(&parsed, class, MtShape::TouchPad, "test-GDIX") {
+        let dev = match attach_mt_device(
+            &parsed,
+            crate::hid_mt_devices::HidBus::I2c,
+            0x27c6,
+            0x01e8,
+            MtShape::TouchPad,
+            "test-GDIX",
+        ) {
             Some(d) => d,
             None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
         };

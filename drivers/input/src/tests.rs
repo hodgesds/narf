@@ -5998,19 +5998,19 @@ kernel_test_in!(
     smoke_mt_apple_class_lookup_carries_apple_quirks
 );
 
-fn smoke_mt_win8_class_defaults_to_five_contacts() -> TestResult {
+fn smoke_mt_win8_class_defaults_to_ten_contacts() -> TestResult {
     use crate::hid_mt_features::DEFAULT_MAX_CONTACTS;
     use crate::hid_multitouch::{MtClass, __attach_synth_pad_for_test};
     let dev = __attach_synth_pad_for_test(MtClass::Win8, 0);
     if dev.max_contacts != DEFAULT_MAX_CONTACTS {
-        return TestResult::Fail("Win8 attach should default max_contacts to 5");
+        return TestResult::Fail("Win8 attach should default max_contacts to 10");
     }
     Ok::<(), ()>(()).err().ok_or(()).err();
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-multitouch",
-    smoke_mt_win8_class_defaults_to_five_contacts
+    smoke_mt_win8_class_defaults_to_ten_contacts
 );
 
 fn smoke_mt_touchscreen_emits_abs_x_y_without_slot_first() -> TestResult {
@@ -6587,7 +6587,9 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
     };
     let pad = match crate::hid_multitouch::MtDevice::attach_shape(
         &pad_parsed,
-        MtClass::Win8,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
         MtShape::TouchPad,
     ) {
         Some(d) => d,
@@ -6599,7 +6601,9 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
     // The PTP blob carries no touchscreen collection.
     if crate::hid_multitouch::MtDevice::attach_shape(
         &pad_parsed,
-        MtClass::Default,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
         MtShape::TouchScreen,
     )
     .is_some()
@@ -6607,7 +6611,12 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
         return TestResult::Fail("attach_shape(TouchScreen) accepted a touchpad descriptor");
     }
     // Plain attach() on the same blob picks the TouchPad shape.
-    match crate::hid_multitouch::MtDevice::attach(&pad_parsed, MtClass::Win8) {
+    match crate::hid_multitouch::MtDevice::attach(
+        &pad_parsed,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
+    ) {
         Some(d) if d.shape == MtShape::TouchPad => {}
         _ => return TestResult::Fail("attach() did not pick TouchPad on the PTP blob"),
     }
@@ -6620,7 +6629,9 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
     };
     let screen = match crate::hid_multitouch::MtDevice::attach_shape(
         &screen_parsed,
-        MtClass::Default,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
         MtShape::TouchScreen,
     ) {
         Some(d) => d,
@@ -6637,7 +6648,9 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
     // The touchscreen blob carries no touchpad collection.
     if crate::hid_multitouch::MtDevice::attach_shape(
         &screen_parsed,
-        MtClass::Win8,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
         MtShape::TouchPad,
     )
     .is_some()
@@ -6654,7 +6667,6 @@ kernel_test_in!(
 fn smoke_mt_attach_registers_device_in_registry() -> TestResult {
     use crate::hid_multitouch::{
         __reset_registry_for_test, attached_device_count, devices_snapshot, register_device,
-        MtClass,
     };
     use narf_hid::descriptor::parse;
     __reset_registry_for_test();
@@ -6666,7 +6678,12 @@ fn smoke_mt_attach_registers_device_in_registry() -> TestResult {
         Ok(p) => p,
         Err(_) => return TestResult::Fail("PTP blob parse"),
     };
-    let dev = match crate::hid_multitouch::MtDevice::attach(&parsed, MtClass::Win8) {
+    let dev = match crate::hid_multitouch::MtDevice::attach(
+        &parsed,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
+    ) {
         Some(d) => d,
         None => return TestResult::Fail("attach rejected the PTP blob"),
     };
@@ -6683,7 +6700,7 @@ kernel_test_in!(
 );
 
 fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
-    use crate::hid_multitouch::{MtClass, MtShape, __reset_registry_for_test};
+    use crate::hid_multitouch::{MtShape, __reset_registry_for_test};
     use crate::i2c_hid_touch::{__build_decoded_for_test, __new_state_for_test, pump_report};
     use narf_hid::descriptor::parse;
     use narf_input::{
@@ -6725,7 +6742,9 @@ fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
     __reset_global_ring_for_test();
     let dev = match crate::hid_multitouch::MtDevice::attach_shape(
         &parsed,
-        MtClass::Default,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
         MtShape::TouchScreen,
     ) {
         Some(d) => d,
@@ -14417,3 +14436,497 @@ fn smoke_i8042_keys_go_to_secret_entry() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input", smoke_i8042_keys_go_to_secret_entry);
+
+// ── Issue #2800: HID multitouch class + device tables ────────────
+
+fn smoke_mt_class_table_matches_linux_bundles() -> TestResult {
+    // Every Linux `mt_classes[]` entry (hid-multitouch.c:267-458,
+    // v7.4-rc5 fe6ff8d5), checked as raw quirk bits so a wrong
+    // bit value in the `MtQuirks` table cannot hide behind the
+    // symbolic names: (class, quirks bits, max_contacts, sn_move,
+    // sn_width, sn_height, sn_pressure, export_all_inputs).
+    use crate::hid_multitouch::{class_table_len, lookup_class, MtClass};
+    if class_table_len() != 35 {
+        return TestResult::Fail("class table must carry all 35 Linux classes");
+    }
+    let rows: [(MtClass, u32, u8, i32, i32, i32, i32, bool); 35] = [
+        (MtClass::Default, 0x1010, 0, 0, 0, 0, 0, false),
+        (MtClass::Nsmu, 0x1, 0, 0, 0, 0, 0, false),
+        (MtClass::Serial, 0x10, 0, 0, 0, 0, 0, false),
+        (MtClass::Confidence, 0x40, 0, 0, 0, 0, 0, false),
+        (MtClass::ConfidenceContactId, 0x42, 0, 0, 0, 0, 0, false),
+        (MtClass::ConfidenceMinusOne, 0x140, 0, 0, 0, 0, 0, false),
+        (MtClass::DualInrangeContactId, 0x22, 2, 0, 0, 0, 0, false),
+        (
+            MtClass::DualInrangeContactNumber,
+            0x28,
+            2,
+            0,
+            0,
+            0,
+            0,
+            false,
+        ),
+        (MtClass::InrangeContactNumber, 0x28, 0, 0, 0, 0, 0, false),
+        (MtClass::Win8, 0x51c10, 0, 0, 0, 0, 0, true),
+        (MtClass::ExportAllInputs, 0x1010, 0, 0, 0, 0, 0, true),
+        (MtClass::Win8ForceMultiInput, 0x151c10, 0, 0, 0, 0, 0, true),
+        (MtClass::Win8DisableWakeup, 0x251c10, 0, 0, 0, 0, 0, true),
+        (MtClass::Win8NoStickyFingers, 0x41c10, 0, 0, 0, 0, 0, true),
+        (
+            MtClass::Win8ForceMultiInputNsmu,
+            0x151c01,
+            0,
+            0,
+            0,
+            0,
+            0,
+            true,
+        ),
+        (
+            MtClass::Win8KeepLatencyOnClose,
+            0x2051c10,
+            0,
+            0,
+            0,
+            0,
+            0,
+            true,
+        ),
+        (MtClass::ThreeM, 0x8042, 60, 2048, 128, 128, 0, false),
+        (MtClass::Egalax, 0x22, 0, 4096, 0, 0, 32, false),
+        (MtClass::EgalaxSerial, 0x12, 0, 4096, 0, 0, 32, false),
+        (MtClass::Topseed, 0x10, 2, 0, 0, 0, 0, false),
+        (MtClass::Panasonic, 0x1, 4, 0, 0, 0, 0, false),
+        (MtClass::GeneralTouchTwoFingers, 0x23, 2, 0, 0, 0, 0, false),
+        (
+            MtClass::GeneralTouchPwtTenFingers,
+            0x3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            false,
+        ),
+        (MtClass::Flatfrog, 0x201, 40, 2048, 0, 0, 0, false),
+        (MtClass::Lg, 0x5c10, 0, 0, 0, 0, 0, false),
+        (MtClass::Asus, 0x21010, 0, 0, 0, 0, 0, false),
+        (MtClass::AsusRogZ13Folio, 0x4051c90, 0, 0, 0, 0, 0, true),
+        (MtClass::Vtl, 0x13010, 0, 0, 0, 0, 0, false),
+        (MtClass::Google, 0x1812, 0, 0, 0, 0, 0, false),
+        (MtClass::RazerBladeStealth, 0x41c10, 0, 0, 0, 0, 0, false),
+        (MtClass::SmartTech, 0x81410, 0, 0, 0, 0, 0, false),
+        (MtClass::Apple, 0x800900, 11, 0, 0, 0, 0, false),
+        (MtClass::Sis, 0x1011, 0, 0, 0, 0, 0, false),
+        (MtClass::Yogabook9I, 0x1181811, 10, 0, 0, 0, 0, true),
+        (MtClass::EgalaxP80H84, 0x1410, 0, 0, 0, 0, 0, false),
+    ];
+    for (class, bits, max, sn_move, sn_width, sn_height, sn_pressure, export) in rows {
+        let e = lookup_class(class);
+        if e.class != class {
+            return TestResult::Fail("lookup_class returned the wrong entry");
+        }
+        if e.quirks.bits() != bits {
+            return TestResult::Fail("class quirks differ from the Linux bundle");
+        }
+        if e.max_contacts != max {
+            return TestResult::Fail("class max_contacts differs from Linux");
+        }
+        if e.sn_move != sn_move || e.sn_width != sn_width || e.sn_height != sn_height {
+            return TestResult::Fail("class sn_* fuzz differs from Linux");
+        }
+        if e.sn_pressure != sn_pressure {
+            return TestResult::Fail("class sn_pressure differs from Linux");
+        }
+        if e.export_all_inputs != export {
+            return TestResult::Fail("class export_all_inputs differs from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_class_table_matches_linux_bundles
+);
+
+fn smoke_mt_device_table_lookup() -> TestResult {
+    use crate::hid_mt_devices::{class_for_device, device_table_len, lookup_device, HidBus};
+    use crate::hid_multitouch::{MtClass, MtShape};
+    if device_table_len() != 110 {
+        return TestResult::Fail("device table must carry all 110 Linux rows");
+    }
+    // Representative table hits across buses and classes.
+    let hits: [(HidBus, u16, u16, MtClass); 14] = [
+        (HidBus::Usb, 0x0596, 0x0500, MtClass::ThreeM),
+        (HidBus::Usb, 0x0eef, 0x7207, MtClass::EgalaxSerial),
+        (HidBus::Usb, 0x0eef, 0x720c, MtClass::Egalax),
+        (HidBus::Usb, 0x1fd2, 0x6007, MtClass::Lg),
+        (HidBus::I2c, 0x1fd2, 0x7010, MtClass::Lg),
+        (
+            HidBus::I2c,
+            0x04f3,
+            0x32ae,
+            MtClass::Win8ForceMultiInputNsmu,
+        ),
+        (HidBus::I2c, 0x06cb, 0xcd7e, MtClass::Win8ForceMultiInput),
+        (HidBus::Usb, 0x0416, 0xc168, MtClass::Win8NoStickyFingers),
+        (HidBus::I2c, 0x0416, 0xc168, MtClass::Win8NoStickyFingers),
+        (HidBus::Usb, 0x0457, 0x1234, MtClass::Sis),
+        (HidBus::Usb, 0x05ac, 0x8302, MtClass::Apple),
+        (HidBus::Usb, 0x0b05, 0x1a30, MtClass::AsusRogZ13Folio),
+        (HidBus::Usb, 0x17ef, 0x6161, MtClass::Yogabook9I),
+        (
+            HidBus::I2c,
+            0x0911,
+            0x5288,
+            MtClass::Win8ForceMultiInputNsmu,
+        ),
+    ];
+    for (bus, vid, pid, class) in hits {
+        if lookup_device(bus, vid, pid) != Some(class) {
+            return TestResult::Fail("device table missed a listed VID:PID");
+        }
+    }
+    // Misses: unlisted PIDs and VID-only matches must not claim.
+    if lookup_device(HidBus::I2c, 0x27c6, 0x0d42).is_some() {
+        return TestResult::Fail("27c6:0d42 must not match any table row");
+    }
+    if lookup_device(HidBus::Usb, 0x1234, 0x5678).is_some() {
+        return TestResult::Fail("unlisted VID:PID must not match any table row");
+    }
+    // Bus matters: a USB-only row must not match on I2C.
+    if lookup_device(HidBus::I2c, 0x0596, 0x0500).is_some() {
+        return TestResult::Fail("USB-only row must not match on the I2C bus");
+    }
+    // Shape fallbacks for unlisted devices, with the hit flag.
+    if class_for_device(HidBus::Usb, 0x1234, 0x5678, MtShape::TouchPad) != (MtClass::Win8, false) {
+        return TestResult::Fail("unlisted touchpad must fall back to Win8");
+    }
+    if class_for_device(HidBus::I2c, 0x1234, 0x5678, MtShape::TouchScreen)
+        != (MtClass::Default, false)
+    {
+        return TestResult::Fail("unlisted touchscreen must fall back to Default");
+    }
+    if class_for_device(HidBus::I2c, 0x04f3, 0x32ae, MtShape::TouchPad)
+        != (MtClass::Win8ForceMultiInputNsmu, true)
+    {
+        return TestResult::Fail("listed touchpad must report a table hit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-multitouch", smoke_mt_device_table_lookup);
+
+fn smoke_mt_serial_quirks() -> TestResult {
+    // Linux `mt_post_parse_default_settings`: a singular-usage
+    // (single-contact-per-report) device on the generic fallback
+    // is always valid, and the NSMU / in-range / confidence /
+    // contact-count rules do not apply to it.
+    use crate::hid_mt_devices::{apply_serial_quirks, is_serial_shape};
+    use crate::hid_multitouch::{lookup_class, MtClass, MtQuirks, MtShape};
+    use narf_hid::descriptor::parse;
+    if !is_serial_shape(1) || is_serial_shape(2) {
+        return TestResult::Fail("serial shape is exactly one contact slot");
+    }
+    let adjusted = apply_serial_quirks(lookup_class(MtClass::Default).quirks);
+    if !adjusted.contains(MtQuirks::ALWAYS_VALID) {
+        return TestResult::Fail("serial adjustment must set ALWAYS_VALID");
+    }
+    if adjusted.contains(MtQuirks::CONTACT_CNT_ACCURATE) {
+        return TestResult::Fail("serial adjustment must clear CONTACT_CNT_ACCURATE");
+    }
+    let nsmu = apply_serial_quirks(MtQuirks::from_bits_truncate(
+        MtQuirks::NOT_SEEN_MEANS_UP.bits()
+            | MtQuirks::VALID_IS_CONFIDENCE.bits()
+            | MtQuirks::VALID_IS_INRANGE.bits(),
+    ));
+    if nsmu.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+        || nsmu.contains(MtQuirks::VALID_IS_CONFIDENCE)
+        || nsmu.contains(MtQuirks::VALID_IS_INRANGE)
+    {
+        return TestResult::Fail("serial adjustment must clear NSMU/in-range/confidence");
+    }
+    // Attach integration: a 1-contact PTP descriptor on the
+    // generic fallback gets the adjustment; the 2-contact synth
+    // blob does not.
+    let blob: &[u8] = &[
+        0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, // Touch Pad app, Report ID 1
+        0x09, 0x22, 0xA1, 0x02, // Finger, Logical
+        0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Tip Switch
+        0x09, 0x51, 0x25, 0x07, 0x75, 0x03, 0x81, 0x02, // Contact ID
+        0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x81, 0x02, // X
+        0x09, 0x31, 0x81, 0x02, // Y
+        0xC0, // End Finger
+        0x05, 0x0D, 0x09, 0x54, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81,
+        0x02, // Contact Count
+        0xC0, // End app
+    ];
+    let parsed = match parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("1-contact blob parse"),
+    };
+    let dev = match crate::hid_multitouch::MtDevice::attach_shape(
+        &parsed,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
+        MtShape::TouchPad,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("1-contact blob attach rejected"),
+    };
+    if dev.class != MtClass::Win8 {
+        return TestResult::Fail("1-contact generic attach must stay Win8");
+    }
+    if !dev.quirks.contains(MtQuirks::ALWAYS_VALID)
+        || dev.quirks.contains(MtQuirks::CONTACT_CNT_ACCURATE)
+    {
+        return TestResult::Fail("1-contact generic attach must carry the serial adjustment");
+    }
+    let pad_blob = narf_hid::ptp::__ptp_descriptor_blob();
+    let pad_parsed = match parse(pad_blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("PTP blob parse"),
+    };
+    let pad = match crate::hid_multitouch::MtDevice::attach_shape(
+        &pad_parsed,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
+        MtShape::TouchPad,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("2-contact blob attach rejected"),
+    };
+    if !pad.quirks.contains(MtQuirks::CONTACT_CNT_ACCURATE) {
+        return TestResult::Fail("2-contact generic attach must keep CONTACT_CNT_ACCURATE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-multitouch", smoke_mt_serial_quirks);
+
+fn smoke_mt_yogabook9i_fixup() -> TestResult {
+    use crate::hid_mt_devices::{fixup_yogabook9i_report_descriptor, YogabookFixup};
+    // Touch Pad app (16 bytes) + Win8 blob page + ContactMax +
+    // Surface Switch + Button Switch + Input Mode usages.
+    let mut blob: alloc::vec::Vec<u8> = alloc::vec![
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, // Touch Pad app header
+        0x09, 0x22, 0xa1, 0x02, // Finger logical collection
+        0x09, 0x42, 0x81, 0x02, // Tip Switch input
+        0xc0, // End Finger
+        0xc0, // End Touch Pad app
+        0x06, 0x00, 0xff, 0x09, 0xc5, 0xb1, 0x02, // Win8 blob feature
+        0x09, 0x55, 0xb1, 0x02, // ContactMax feature
+        0x09, 0x57, 0xb1, 0x02, // Surface Switch feature
+        0x09, 0x58, 0xb1, 0x02, // Button Switch feature
+        0x09, 0x52, 0xb1, 0x02, // Input Mode feature — must survive
+    ];
+    if blob.len() != 39 {
+        return TestResult::Fail("fixup fixture has the wrong length");
+    }
+    match fixup_yogabook9i_report_descriptor(0x17ef, 0x6161, &mut blob) {
+        YogabookFixup::Applied {
+            dropped_touchpad_collection: true,
+        } => {}
+        _ => return TestResult::Fail("Yoga Book 9i fixup must apply and drop the collection"),
+    }
+    if blob.len() != 23 {
+        return TestResult::Fail("fixup must drop exactly the 16-byte Touch Pad collection");
+    }
+    if blob[0..3] != [0x06, 0x00, 0x0f] {
+        return TestResult::Fail("Win8 blob page must be neutralised to 0x0f00");
+    }
+    if blob
+        .windows(2)
+        .any(|w| w == [0x09, 0x55] || w == [0x09, 0x57] || w == [0x09, 0x58])
+    {
+        return TestResult::Fail("ContactMax/Surface/Button usages must be neutralised");
+    }
+    if !blob.windows(2).any(|w| w == [0x09, 0x52]) {
+        return TestResult::Fail("Input Mode usage must be left intact");
+    }
+    // Wrong VID/PID: untouched.
+    let mut foreign = blob.clone();
+    if fixup_yogabook9i_report_descriptor(0x04f3, 0x3045, &mut foreign)
+        != YogabookFixup::NotApplicable
+    {
+        return TestResult::Fail("non-Lenovo device must not be fixed up");
+    }
+    if fixup_yogabook9i_report_descriptor(0x17ef, 0x60a3, &mut foreign)
+        != YogabookFixup::NotApplicable
+    {
+        return TestResult::Fail("non-Yoga-Book Lenovo device must not be fixed up");
+    }
+    // No Touch Pad collection: steps 2–4 still run.
+    let mut no_collection: alloc::vec::Vec<u8> =
+        alloc::vec![0x06, 0x00, 0xff, 0x09, 0xc5, 0x09, 0x55, 0xb1, 0x02];
+    match fixup_yogabook9i_report_descriptor(0x17ef, 0x6161, &mut no_collection) {
+        YogabookFixup::Applied {
+            dropped_touchpad_collection: false,
+        } => {}
+        _ => return TestResult::Fail("fixup without a collection must still apply steps 2-4"),
+    }
+    if no_collection[2] != 0x0f || no_collection[5] != 0x00 {
+        return TestResult::Fail("fixup without a collection must still neutralise usages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-multitouch", smoke_mt_yogabook9i_fixup);
+
+fn smoke_mt_fix_const_contact_id_fields() -> TestResult {
+    use crate::hid_mt_devices::fix_const_contact_id_fields;
+    use narf_hid::descriptor::parse;
+    // Minimal PTP blob whose Contact ID input item is marked
+    // CONSTANT (0x81, 0x03). Detection still succeeds — the ID
+    // is optional in the profile — but the contact carries no
+    // ID field, so every contact decodes as id 0 until the
+    // fixup clears the flag.
+    let blob: &[u8] = &[
+        0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, // Touch Pad app, Report ID 1
+        0x09, 0x22, 0xA1, 0x02, // Finger, Logical
+        0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Tip Switch
+        0x09, 0x51, 0x25, 0x07, 0x75, 0x03, 0x81, 0x03, // Contact ID, CONSTANT
+        0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x81, 0x02, // X
+        0x09, 0x31, 0x81, 0x02, // Y
+        0xC0, // End Finger
+        0x05, 0x0D, 0x09, 0x54, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81,
+        0x02, // Contact Count
+        0xC0, // End app
+    ];
+    let mut parsed = match parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("const Contact ID blob parse"),
+    };
+    let before = match narf_hid::ptp::detect(&parsed) {
+        Some(p) => p,
+        None => return TestResult::Fail("const Contact ID blob must still detect"),
+    };
+    if before.contacts.len() != 1 || before.contacts[0].contact_id.is_some() {
+        return TestResult::Fail("constant Contact ID must be invisible to the probe");
+    }
+    if fix_const_contact_id_fields(&mut parsed) != 1 {
+        return TestResult::Fail("fixup must clear exactly one Contact ID field");
+    }
+    if fix_const_contact_id_fields(&mut parsed) != 0 {
+        return TestResult::Fail("fixup must be idempotent");
+    }
+    let after = match narf_hid::ptp::detect(&parsed) {
+        Some(p) => p,
+        None => return TestResult::Fail("fixed blob must still detect"),
+    };
+    if after.contacts[0].contact_id.is_none() {
+        return TestResult::Fail("fixed Contact ID must be visible to the probe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_fix_const_contact_id_fields
+);
+
+fn smoke_mt_touchbar_attach_and_pump() -> TestResult {
+    // Apple Touch Bar (issue #2800): USB 05ac:8302 resolves to
+    // the Apple class (max 11) through the device table, the
+    // Touch Bar descriptor detects, and the pump emits slot-B
+    // events keyed by Transducer Index.
+    use crate::hid_multitouch::{
+        MtClass, MtShape, __build_ptp_decoded_for_test, __reset_registry_for_test,
+    };
+    use narf_hid::descriptor::parse;
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    let blob = narf_hid::ptp::__touchbar_descriptor_blob();
+    let parsed = match parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("Touch Bar blob parse"),
+    };
+    let dev = match crate::hid_multitouch::MtDevice::attach_shape(
+        &parsed,
+        crate::hid_mt_devices::HidBus::Usb,
+        0x05ac,
+        0x8302,
+        MtShape::TouchPad,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("Touch Bar attach rejected"),
+    };
+    if dev.class != MtClass::Apple {
+        return TestResult::Fail("Touch Bar attach must resolve the Apple class");
+    }
+    if dev.max_contacts != 11 {
+        return TestResult::Fail("Touch Bar max_contacts must come from the Apple class");
+    }
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let down = __build_ptp_decoded_for_test(&[(3, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&down);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expected Touch Bar Down event"),
+    };
+    if t.state != TouchState::Down || t.tracking_id != Some(3) || t.slot != 0 {
+        return TestResult::Fail("Touch Bar Down must carry the Transducer Index id");
+    }
+    // Detection is class-independent: the same descriptor also
+    // attaches on the generic fallback.
+    let generic = match crate::hid_multitouch::MtDevice::attach_shape(
+        &parsed,
+        crate::hid_mt_devices::HidBus::Any,
+        0xffff,
+        0xffff,
+        MtShape::TouchPad,
+    ) {
+        Some(d) => d,
+        None => return TestResult::Fail("Touch Bar generic attach rejected"),
+    };
+    if generic.class != MtClass::Win8 {
+        return TestResult::Fail("Touch Bar generic attach must fall back to Win8");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_touchbar_attach_and_pump
+);
+
+fn smoke_mt_slot_table_fits_admitted_max() -> TestResult {
+    // The slot table is sized to the admitted max (issue #2800):
+    // a device admitted with max_contacts 32 can track 20
+    // simultaneous contacts on distinct slots. Before the fix
+    // MAX_SLOTS was 16 and contacts 17+ were dropped.
+    use crate::hid_multitouch::{__attach_synth_pad_for_test, __build_ptp_decoded_for_test};
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(64);
+    __reset_global_ring_for_test();
+    let dev = __attach_synth_pad_for_test(crate::hid_multitouch::MtClass::Default, 32);
+    if dev.max_contacts != 32 {
+        return TestResult::Fail("synth attach must honour max_contacts 32");
+    }
+    let mut contacts: alloc::vec::Vec<(u8, bool, i32, i32)> = alloc::vec::Vec::new();
+    for i in 0..20u8 {
+        contacts.push((i, true, 100 + i32::from(i) * 10, 200));
+    }
+    let decoded = __build_ptp_decoded_for_test(&contacts, false);
+    if dev.pump_ptp(&decoded) != 20 {
+        return TestResult::Fail("20-contact frame must emit 20 events");
+    }
+    let mut seen: [bool; 32] = [false; 32];
+    for _ in 0..20 {
+        let t = match pop_touch() {
+            Some(t) => t,
+            None => return TestResult::Fail("expected 20 TouchEvents"),
+        };
+        if t.state != TouchState::Down {
+            return TestResult::Fail("expected Down for every contact");
+        }
+        if (t.slot as usize) >= 32 || seen[t.slot as usize] {
+            return TestResult::Fail("contacts must bind distinct slots");
+        }
+        seen[t.slot as usize] = true;
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_slot_table_fits_admitted_max
+);

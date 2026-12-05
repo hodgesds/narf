@@ -130,13 +130,15 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid_mt_features as mt_features;
 
-/// Maximum simultaneously tracked contacts. Matches
-/// `i2c_hid_touch::MAX_TOUCH_SLOTS` so a per-device slot table
-/// drops in without re-walking sizes. Real-world touchpads ship
-/// 5; high-end stylus-aware panels do 10; we cap at
-/// [`mt_features::HARD_MAX_CONTACTS`] (32) for defense vs buggy
-/// firmware advertising silly Contact Count Maximums.
-pub const MAX_SLOTS: usize = 16;
+/// Maximum simultaneously tracked contacts. Sized to
+/// [`mt_features::HARD_MAX_CONTACTS`] (32) so every admitted
+/// max-contact value has a slot: Linux sizes its `active_slots`
+/// bitmap to `maxcontacts`, and a device admitted with
+/// `max_contacts` 17–32 previously had no slots for contacts
+/// 17–32 (`map_contact` dropped them). Real-world touchpads ship
+/// 5; high-end stylus-aware panels do 10; the 32 cap is defense
+/// vs buggy firmware advertising silly Contact Count Maximums.
+pub const MAX_SLOTS: usize = 32;
 
 // ── Class + quirk tables ──────────────────────────────────────────
 
@@ -170,6 +172,9 @@ crate::__mt_quirk_bitflags! {
         const DISABLE_WAKEUP           = 1 << 21;
         const ORIENTATION_INVERT       = 1 << 22;
         const APPLE_TOUCHBAR           = 1 << 23;
+        const YOGABOOK9I               = 1 << 24;
+        const KEEP_LATENCY_ON_CLOSE    = 1 << 25;
+        const IGNORE_FEATURE_ID_MISMATCH = 1 << 26;
     }
 }
 
@@ -183,23 +188,47 @@ pub enum MtClass {
     Confidence = 0x0003,
     ConfidenceContactId = 0x0004,
     ConfidenceMinusOne = 0x0005,
+    DualInrangeContactId = 0x0006,
+    DualInrangeContactNumber = 0x0007,
+    InrangeContactNumber = 0x0009,
     Nsmu = 0x000a,
     Win8 = 0x0012,
     ExportAllInputs = 0x0013,
+    Win8ForceMultiInput = 0x0015,
+    Win8DisableWakeup = 0x0016,
+    Win8NoStickyFingers = 0x0017,
     /// Win8 PTP, force multi-input, not-seen-means-up — Goodix
     /// GT7868Q (Linux `MT_CLS_WIN_8_FORCE_MULTI_INPUT_NSMU`).
     Win8ForceMultiInputNsmu = 0x0018,
+    Win8KeepLatencyOnClose = 0x0019,
+    ThreeM = 0x0101,
+    Egalax = 0x0103,
+    EgalaxSerial = 0x0104,
+    Topseed = 0x0105,
+    Panasonic = 0x0106,
+    Flatfrog = 0x0107,
+    GeneralTouchTwoFingers = 0x0108,
+    GeneralTouchPwtTenFingers = 0x0109,
+    Lg = 0x010a,
+    Asus = 0x010b,
+    Vtl = 0x0110,
+    Google = 0x0111,
+    RazerBladeStealth = 0x0112,
+    SmartTech = 0x0113,
     Apple = 0x0114,
+    Yogabook9I = 0x0115,
+    EgalaxP80H84 = 0x0116,
+    AsusRogZ13Folio = 0x0117,
+    Sis = 0x0457,
 }
 
-/// Per-class quirk bundle. Subset of `mt_classes[]` entries from
-/// `linux/drivers/hid/hid-multitouch.c:267-458`, covering the four
-/// classes the task spec calls out: Elan (Default), Synaptics
-/// (Default), Apple Magic Trackpad 2 (Apple), Generic Win8 PTP
-/// (Win8) — plus the Goodix GT7868Q class
-/// (`Win8ForceMultiInputNsmu`, Linux `hid-multitouch.c:592-608`).
-/// Adding more entries is mechanical — copy the Linux
-/// `MT_QUIRK_*` set into [`MtQuirks`] flags.
+/// Per-class quirk bundle. A full port of `mt_classes[]` from
+/// `linux/drivers/hid/hid-multitouch.c:267-458` (v7.4-rc5
+/// `fe6ff8d5`): every Linux class has an entry here with its exact
+/// quirk set, `maxcontacts`, `sn_*` fuzz and `export_all_inputs`.
+/// Adding a class Linux adds later is mechanical — copy the Linux
+/// `MT_QUIRK_*` set into [`MtQuirks`] flags and the `sn_*` /
+/// `maxcontacts` numbers into the fields below.
 #[derive(Copy, Clone, Debug)]
 pub struct MtClassEntry {
     pub class: MtClass,
@@ -211,7 +240,31 @@ pub struct MtClassEntry {
     /// `true` for touchpads (Touch Pad collection); `false` for
     /// touchscreens. Mirrors `mt_class::is_indirect`
     /// (`hid-multitouch.c:161`).
+    ///
+    /// NARF-local note: Linux sets this only for Topseed; every
+    /// NARF entry carries `true`, the convention the existing
+    /// entries and their tests already pin. No runtime code reads
+    /// the field — it is table metadata only — so the Linux-literal
+    /// value is not load-bearing here.
     pub is_indirect: bool,
+    /// Fuzz the class applies to move / width / height / pressure
+    /// (`mt_class::sn_move` / `sn_width` / `sn_height` /
+    /// `sn_pressure`, `hid-multitouch.c:158-159`). Linux feeds
+    /// these into the MT axes' `input_set_abs_params` fuzz; NARF
+    /// carries them in the bundle but no evdev-cap path consumes
+    /// fuzz yet (reporting issue #2808), so they are table data
+    /// for now, asserted by the class-table tests.
+    pub sn_move: i32,
+    pub sn_width: i32,
+    pub sn_height: i32,
+    pub sn_pressure: i32,
+    /// Emit the device's mouse + keyboard inputs alongside MT
+    /// (`mt_class::export_all_inputs`, `hid-multitouch.c:162`).
+    /// NARF needs no separate flag for the behaviour — the
+    /// i2c-HID pump already registers keyboard + PTP + touchscreen
+    /// evdev nodes additively for one device — but the bundle
+    /// carries the Linux value for completeness.
+    pub export_all_inputs: bool,
 }
 
 /// Table of recognised classes. Indexed by [`MtClass`] enum order;
@@ -224,6 +277,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::ALWAYS_VALID.bits() | MtQuirks::CONTACT_CNT_ACCURATE.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_NSMU — "not seen means up".
     // Linux: hid-multitouch.c:271-272.
@@ -232,6 +290,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::NOT_SEEN_MEANS_UP.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_SERIAL — single contact per report, time-multiplexed.
     // Linux: hid-multitouch.c:273-274.
@@ -240,6 +303,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::ALWAYS_VALID.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_CONFIDENCE.
     // Linux: hid-multitouch.c:275-276.
@@ -248,6 +316,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::VALID_IS_CONFIDENCE.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_CONFIDENCE_CONTACT_ID.
     // Linux: hid-multitouch.c:277-279.
@@ -256,6 +329,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::VALID_IS_CONFIDENCE.bits() | MtQuirks::SLOT_IS_CONTACTID.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_CONFIDENCE_MINUS_ONE.
     // Linux: hid-multitouch.c:280-282.
@@ -266,6 +344,54 @@ const MT_CLASSES: &[MtClassEntry] = &[
         ),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_DUAL_INRANGE_CONTACTID.
+    // Linux: hid-multitouch.c:283-286.
+    MtClassEntry {
+        class: MtClass::DualInrangeContactId,
+        quirks: MtQuirks(MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTID.bits()),
+        max_contacts: 2,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_DUAL_INRANGE_CONTACTNUMBER.
+    // Linux: hid-multitouch.c:287-290.
+    MtClassEntry {
+        class: MtClass::DualInrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 2,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_INRANGE_CONTACTNUMBER.
+    // Linux: hid-multitouch.c:291-293.
+    MtClassEntry {
+        class: MtClass::InrangeContactNumber,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_INRANGE.bits() | MtQuirks::SLOT_IS_CONTACTNUMBER.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_WIN_8 — generic Microsoft Precision Touchpad.
     // Linux: hid-multitouch.c:294-301.
@@ -281,6 +407,11 @@ const MT_CLASSES: &[MtClassEntry] = &[
         ),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
     },
     // MT_CLS_EXPORT_ALL_INPUTS — emit mouse + keyboard from the
     // same combo device alongside MT (we treat this identically
@@ -292,9 +423,75 @@ const MT_CLASSES: &[MtClassEntry] = &[
         quirks: MtQuirks(MtQuirks::ALWAYS_VALID.bits() | MtQuirks::CONTACT_CNT_ACCURATE.bits()),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_WIN_8_FORCE_MULTI_INPUT.
+    // Linux: hid-multitouch.c:306-313.
+    MtClassEntry {
+        class: MtClass::Win8ForceMultiInput,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::FORCE_MULTI_INPUT.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_WIN_8_DISABLE_WAKEUP.
+    // Linux: hid-multitouch.c:314-321.
+    MtClassEntry {
+        class: MtClass::Win8DisableWakeup,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::DISABLE_WAKEUP.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_WIN_8_NO_STICKY_FINGERS.
+    // Linux: hid-multitouch.c:322-329.
+    MtClassEntry {
+        class: MtClass::Win8NoStickyFingers,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
     },
     // MT_CLS_WIN_8_FORCE_MULTI_INPUT_NSMU — Goodix GT7868Q
-    // (27c6:01e8/01e9). Linux: hid-multitouch.c:592-608. Note the
+    // (27c6:01e8/01e9). Linux: hid-multitouch.c:330-341. Note the
     // bundle has NO ALWAYS_VALID, unlike Win8 (0x0012) and
     // Win8ForceMultiInput (0x0015): a contact the device stops
     // reporting is a release (NOT_SEEN_MEANS_UP), so validity
@@ -316,9 +513,279 @@ const MT_CLASSES: &[MtClassEntry] = &[
         ),
         max_contacts: 0,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_WIN_8_KEEP_LATENCY_ON_CLOSE.
+    // Linux: hid-multitouch.c:342-349.
+    MtClassEntry {
+        class: MtClass::Win8KeepLatencyOnClose,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::KEEP_LATENCY_ON_CLOSE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_3M.
+    // Linux: hid-multitouch.c:353-359.
+    MtClassEntry {
+        class: MtClass::ThreeM,
+        quirks: MtQuirks(
+            MtQuirks::VALID_IS_CONFIDENCE.bits()
+                | MtQuirks::SLOT_IS_CONTACTID.bits()
+                | MtQuirks::TOUCH_SIZE_SCALING.bits(),
+        ),
+        max_contacts: 60,
+        is_indirect: true,
+        sn_move: 2048,
+        sn_width: 128,
+        sn_height: 128,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_EGALAX.
+    // Linux: hid-multitouch.c:360-365.
+    MtClassEntry {
+        class: MtClass::Egalax,
+        quirks: MtQuirks(MtQuirks::SLOT_IS_CONTACTID.bits() | MtQuirks::VALID_IS_INRANGE.bits()),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 4096,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 32,
+        export_all_inputs: false,
+    },
+    // MT_CLS_EGALAX_SERIAL.
+    // Linux: hid-multitouch.c:366-371.
+    MtClassEntry {
+        class: MtClass::EgalaxSerial,
+        quirks: MtQuirks(MtQuirks::SLOT_IS_CONTACTID.bits() | MtQuirks::ALWAYS_VALID.bits()),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 4096,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 32,
+        export_all_inputs: false,
+    },
+    // MT_CLS_TOPSEED — the one Linux class with `is_indirect`
+    // set in the Linux table itself.
+    // Linux: hid-multitouch.c:372-376.
+    MtClassEntry {
+        class: MtClass::Topseed,
+        quirks: MtQuirks(MtQuirks::ALWAYS_VALID.bits()),
+        max_contacts: 2,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_PANASONIC.
+    // Linux: hid-multitouch.c:377-379.
+    MtClassEntry {
+        class: MtClass::Panasonic,
+        quirks: MtQuirks(MtQuirks::NOT_SEEN_MEANS_UP.bits()),
+        max_contacts: 4,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_GENERALTOUCH_TWOFINGERS.
+    // Linux: hid-multitouch.c:380-385.
+    MtClassEntry {
+        class: MtClass::GeneralTouchTwoFingers,
+        quirks: MtQuirks(
+            MtQuirks::NOT_SEEN_MEANS_UP.bits()
+                | MtQuirks::VALID_IS_INRANGE.bits()
+                | MtQuirks::SLOT_IS_CONTACTID.bits(),
+        ),
+        max_contacts: 2,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_GENERALTOUCH_PWT_TENFINGERS.
+    // Linux: hid-multitouch.c:386-389.
+    MtClassEntry {
+        class: MtClass::GeneralTouchPwtTenFingers,
+        quirks: MtQuirks(MtQuirks::NOT_SEEN_MEANS_UP.bits() | MtQuirks::SLOT_IS_CONTACTID.bits()),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_FLATFROG.
+    // Linux: hid-multitouch.c:391-396.
+    MtClassEntry {
+        class: MtClass::Flatfrog,
+        quirks: MtQuirks(MtQuirks::NOT_SEEN_MEANS_UP.bits() | MtQuirks::NO_AREA.bits()),
+        max_contacts: 40,
+        is_indirect: true,
+        sn_move: 2048,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_LG.
+    // Linux: hid-multitouch.c:397-402.
+    MtClassEntry {
+        class: MtClass::Lg,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::FIX_CONST_CONTACT_ID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_ASUS.
+    // Linux: hid-multitouch.c:403-406.
+    MtClassEntry {
+        class: MtClass::Asus,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::ASUS_CUSTOM_UP.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_ASUS_ROG_Z13_FOLIO.
+    // Linux: hid-multitouch.c:407-415.
+    MtClassEntry {
+        class: MtClass::AsusRogZ13Folio,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits()
+                | MtQuirks::CONFIDENCE.bits()
+                | MtQuirks::IGNORE_FEATURE_ID_MISMATCH.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_VTL.
+    // Linux: hid-multitouch.c:416-420.
+    MtClassEntry {
+        class: MtClass::Vtl,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::STICKY_FINGERS.bits()
+                | MtQuirks::FORCE_GET_FEATURE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_GOOGLE.
+    // Linux: hid-multitouch.c:421-426.
+    MtClassEntry {
+        class: MtClass::Google,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::SLOT_IS_CONTACTID.bits()
+                | MtQuirks::HOVERING.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_RAZER_BLADE_STEALTH.
+    // Linux: hid-multitouch.c:427-432.
+    MtClassEntry {
+        class: MtClass::RazerBladeStealth,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::WIN8_PTP_BUTTONS.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_SMART_TECH.
+    // Linux: hid-multitouch.c:433-438.
+    MtClassEntry {
+        class: MtClass::SmartTech,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::SEPARATE_APP_REPORT.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
     // MT_CLS_APPLE_TOUCHBAR — Apple Magic Trackpad 2 / Touch Bar.
-    // Linux: hid-multitouch.c:434-439.
+    // Linux: hid-multitouch.c:439-444.
     MtClassEntry {
         class: MtClass::Apple,
         quirks: MtQuirks(
@@ -328,6 +795,66 @@ const MT_CLASSES: &[MtClassEntry] = &[
         ),
         max_contacts: 11,
         is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_SIS.
+    // Linux: hid-multitouch.c:445-449.
+    MtClassEntry {
+        class: MtClass::Sis,
+        quirks: MtQuirks(
+            MtQuirks::NOT_SEEN_MEANS_UP.bits()
+                | MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
+    },
+    // MT_CLS_YOGABOOK9I.
+    // Linux: hid-multitouch.c:450-459.
+    MtClassEntry {
+        class: MtClass::Yogabook9I,
+        quirks: MtQuirks(
+            MtQuirks::NOT_SEEN_MEANS_UP.bits()
+                | MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits()
+                | MtQuirks::FORCE_MULTI_INPUT.bits()
+                | MtQuirks::SEPARATE_APP_REPORT.bits()
+                | MtQuirks::HOVERING.bits()
+                | MtQuirks::YOGABOOK9I.bits(),
+        ),
+        max_contacts: 10,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: true,
+    },
+    // MT_CLS_EGALAX_P80H84.
+    // Linux: hid-multitouch.c:460-464.
+    MtClassEntry {
+        class: MtClass::EgalaxP80H84,
+        quirks: MtQuirks(
+            MtQuirks::ALWAYS_VALID.bits()
+                | MtQuirks::IGNORE_DUPLICATES.bits()
+                | MtQuirks::CONTACT_CNT_ACCURATE.bits(),
+        ),
+        max_contacts: 0,
+        is_indirect: true,
+        sn_move: 0,
+        sn_width: 0,
+        sn_height: 0,
+        sn_pressure: 0,
+        export_all_inputs: false,
     },
 ];
 
@@ -343,6 +870,24 @@ pub fn lookup_class(class: MtClass) -> &'static MtClassEntry {
 /// boot-summary input.
 pub fn class_table_len() -> usize {
     MT_CLASSES.len()
+}
+
+/// Serial-protocol quirk adjustment for one attach: a profile
+/// with a single contact slot per report that resolved via the
+/// generic fallback is a serial (time-multiplexed) device, so
+/// Linux's `mt_post_parse_default_settings` adjustment applies.
+/// A table-listed device keeps its row's bundle untouched (see
+/// [`crate::hid_mt_devices::apply_serial_quirks`]).
+fn serial_adjusted_quirks(
+    entry: &MtClassEntry,
+    table_hit: bool,
+    contacts_per_report: usize,
+) -> MtQuirks {
+    if !table_hit && crate::hid_mt_devices::is_serial_shape(contacts_per_report) {
+        crate::hid_mt_devices::apply_serial_quirks(entry.quirks)
+    } else {
+        entry.quirks
+    }
 }
 
 // ── Slot table ────────────────────────────────────────────────────
@@ -790,10 +1335,18 @@ impl MtDevice {
     /// the legacy single-touch path. The shape is the first one
     /// [`MtShape::detect`] finds (TouchPad wins over TouchScreen);
     /// a device exposing both collections needs one attach per
-    /// shape via [`MtDevice::attach_shape`].
-    pub fn attach(d: &ReportDescriptor, class: MtClass) -> Option<Arc<Self>> {
+    /// shape via [`MtDevice::attach_shape`]. The class comes from
+    /// the VID/PID device table ([`crate::hid_mt_devices`]) with
+    /// the shape fallback for unlisted devices — callers never
+    /// pick a class themselves.
+    pub fn attach(
+        d: &ReportDescriptor,
+        bus: crate::hid_mt_devices::HidBus,
+        vendor: u16,
+        product: u16,
+    ) -> Option<Arc<Self>> {
         let shape = MtShape::detect(d)?;
-        Self::attach_shape(d, class, shape)
+        Self::attach_shape(d, bus, vendor, product, shape)
     }
 
     /// Construct an [`MtDevice`] for an explicitly requested shape.
@@ -801,12 +1354,22 @@ impl MtDevice {
     /// that shape (no PTP profile for `TouchPad`, no touchscreen
     /// profile for `TouchScreen`). Lets one device bind one
     /// `MtDevice` per digitizer collection it exposes instead of
-    /// only the first shape [`MtShape::detect`] finds.
-    pub fn attach_shape(d: &ReportDescriptor, class: MtClass, shape: MtShape) -> Option<Arc<Self>> {
+    /// only the first shape [`MtShape::detect`] finds. Class
+    /// resolution is the same table lookup as [`MtDevice::attach`].
+    pub fn attach_shape(
+        d: &ReportDescriptor,
+        bus: crate::hid_mt_devices::HidBus,
+        vendor: u16,
+        product: u16,
+        shape: MtShape,
+    ) -> Option<Arc<Self>> {
+        let (class, table_hit) =
+            crate::hid_mt_devices::class_for_device(bus, vendor, product, shape);
         let entry = lookup_class(class);
         match shape {
             MtShape::TouchPad => {
                 let p = ptp::detect(d)?;
+                let quirks = serial_adjusted_quirks(entry, table_hit, p.contacts.len());
                 let max_contacts = mt_features::resolve_max_contacts(
                     &p,
                     d,
@@ -819,7 +1382,7 @@ impl MtDevice {
                 Some(Arc::new(MtDevice {
                     shape,
                     class,
-                    quirks: entry.quirks,
+                    quirks,
                     max_contacts,
                     profile: MtProfile::Pad(p),
                     state: IrqSafeSpinLock::new(MtPumpState::new()),
@@ -827,6 +1390,7 @@ impl MtDevice {
             }
             MtShape::TouchScreen => {
                 let p = touchscreen::detect(d)?;
+                let quirks = serial_adjusted_quirks(entry, table_hit, p.contacts.len());
                 let max_contacts = if entry.max_contacts > 0 {
                     entry.max_contacts.min(mt_features::HARD_MAX_CONTACTS)
                 } else if p.contacts_max > 0 {
@@ -837,7 +1401,7 @@ impl MtDevice {
                 Some(Arc::new(MtDevice {
                     shape,
                     class,
-                    quirks: entry.quirks,
+                    quirks,
                     max_contacts,
                     profile: MtProfile::Screen(p),
                     state: IrqSafeSpinLock::new(MtPumpState::new()),
@@ -1269,8 +1833,9 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Device, "hid-multitouch", || {
         let _ = writeln!(
             narf_console::Writer,
-            "  hid-multitouch: class table loaded ({} entries, MAX_SLOTS={})",
+            "  hid-multitouch: class table loaded ({} classes, {} device IDs, MAX_SLOTS={})",
             class_table_len(),
+            crate::hid_mt_devices::device_table_len(),
             MAX_SLOTS,
         );
         InitResult::Ok

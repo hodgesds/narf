@@ -120,6 +120,16 @@ pub struct PtpProfile {
 /// declares a Touch Pad Application Collection (Digitizer page,
 /// usage 0x05) with at least one Tip Switch field and the
 /// Contact Count field that PTP requires.
+///
+/// Apple Touch Bar exception (Linux `mt_probe`,
+/// `hid-multitouch.c:2186-2190`, + `mt_touch_input_mapping`,
+/// `:910-937`): a Touch Bar descriptor carries no Tip Switch /
+/// Contact ID / Contact Count — tip state lives in the Touch
+/// usage (0x33) and the contact ID in Transducer Index (0x38).
+/// When no Tip Switch field is present, the probe accepts Touch
+/// as the tip source and Transducer Index as the ID source, and
+/// Contact Count is optional (the decoder counts live tips).
+/// Contact Count stays mandatory for every other shape.
 pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     let has_touchpad = d
         .top_level_apps
@@ -131,11 +141,23 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
 
     // Select a Tip Switch belonging to the Touch Pad application, including
     // one packed after another usage in a Variable Main item.
-    let tip_switch_field = d.fields.iter().find_map(|f| {
-        (f.kind == FieldKind::Input && in_touchpad(f))
-            .then(|| usage_field(f, digitizer::PAGE, digitizer::TIP_SWITCH))
-            .flatten()
-    })?;
+    // Apple Touch Bar fallback: Touch (0x33) carries tip state
+    // when the descriptor has no Tip Switch at all.
+    let tip_switch_field = d
+        .fields
+        .iter()
+        .find_map(|f| {
+            (f.kind == FieldKind::Input && in_touchpad(f))
+                .then(|| usage_field(f, digitizer::PAGE, digitizer::TIP_SWITCH))
+                .flatten()
+        })
+        .or_else(|| {
+            d.fields.iter().find_map(|f| {
+                (f.kind == FieldKind::Input && in_touchpad(f))
+                    .then(|| usage_field(f, digitizer::PAGE, digitizer::TOUCH))
+                    .flatten()
+            })
+        })?;
     let input_report_id = tip_switch_field.report_id;
     let mut contacts = Vec::new();
     let mut current: [Option<Field>; 7] = core::array::from_fn(|_| None);
@@ -147,16 +169,22 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
+        // Per-contact members. The tip slot prefers Tip Switch
+        // and falls back to Touch; the ID slot prefers Contact ID
+        // and falls back to Transducer Index (Apple Touch Bar).
+        let tip = usage_field(f, digitizer::PAGE, digitizer::TIP_SWITCH)
+            .or_else(|| usage_field(f, digitizer::PAGE, digitizer::TOUCH));
+        let cid = usage_field(f, digitizer::PAGE, digitizer::CONTACT_ID)
+            .or_else(|| usage_field(f, digitizer::PAGE, digitizer::TRANSDUCER_INDEX));
         let members = [
-            (digitizer::PAGE, digitizer::TIP_SWITCH),
-            (digitizer::PAGE, digitizer::CONTACT_ID),
-            (generic_desktop::PAGE, generic_desktop::X),
-            (generic_desktop::PAGE, generic_desktop::Y),
-            (digitizer::PAGE, digitizer::TIP_PRESSURE),
-            (digitizer::PAGE, digitizer::IN_RANGE),
-            (digitizer::PAGE, digitizer::CONFIDENCE),
-        ]
-        .map(|(page, usage)| usage_field(f, page, usage));
+            tip,
+            cid,
+            usage_field(f, generic_desktop::PAGE, generic_desktop::X),
+            usage_field(f, generic_desktop::PAGE, generic_desktop::Y),
+            usage_field(f, digitizer::PAGE, digitizer::TIP_PRESSURE),
+            usage_field(f, digitizer::PAGE, digitizer::IN_RANGE),
+            usage_field(f, digitizer::PAGE, digitizer::CONFIDENCE),
+        ];
         // Sibling Finger collections share a usage path in the parser. A
         // repeated contact member starts the next slot, even when Confidence
         // precedes Tip Switch or both occupy the same packed Main item.
@@ -190,7 +218,20 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     if contacts.is_empty() {
         return None;
     }
-    contact_count.as_ref()?;
+    // Apple Touch Bar shape: tip state from Touch and/or IDs
+    // from Transducer Index — Contact Count is optional there
+    // (Linux has no CONTACTMAX field on Touch Bars; the class
+    // `maxcontacts` carries the cap). Every other shape still
+    // requires Contact Count.
+    let touchbar = contacts.iter().any(|c| {
+        field_has_usage(&c.tip_switch, digitizer::PAGE, digitizer::TOUCH)
+            || c.contact_id
+                .as_ref()
+                .is_some_and(|f| field_has_usage(f, digitizer::PAGE, digitizer::TRANSDUCER_INDEX))
+    });
+    if contact_count.is_none() && !touchbar {
+        return None;
+    }
 
     // Configuration TLC: locate Device Mode Feature (Digitizer page,
     // usage 0x52). Distinct report id from the input report — that's
@@ -306,7 +347,10 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
 
     let contact_count = match &p.contact_count {
         Some(f) => first_value(f, body)? as u8,
-        None => 0,
+        // No Contact Count field (Apple Touch Bar shape): count
+        // the live tips, as the touchscreen decoder does for
+        // single-contact screens that omit the field.
+        None => contacts.iter().filter(|c| c.tip_switch).count() as u8,
     };
     let scan_time = match &p.scan_time {
         Some(f) => first_value(f, body)? as u32,
@@ -347,6 +391,20 @@ pub fn build_mode_feature_report(p: &PtpProfile, mode: u8) -> Option<Vec<u8>> {
 
 fn in_touchpad(f: &Field) -> bool {
     f.collection_path.first() == Some(&(digitizer::PAGE, digitizer::TOUCH_PAD))
+}
+
+/// Whether a parsed field carries `(page, usage)` — via its
+/// explicit usage list or its Usage Minimum … Maximum range.
+/// Used to tell a Touch Bar contact (Touch / Transducer Index)
+/// from a standard one (Tip Switch / Contact ID) after the
+/// probe has scalarised the field.
+fn field_has_usage(f: &Field, page: u16, usage: u16) -> bool {
+    f.usages.iter().any(|&u| u == (page, usage))
+        || f.usage_min
+            .zip(f.usage_max)
+            .is_some_and(|((min_page, min), (max_page, max))| {
+                min_page == page && max_page == page && (min..=max).contains(&usage)
+            })
 }
 
 /// Resolve a Variable field's usage to one scalar at its actual bit offset.
@@ -471,5 +529,67 @@ static PTP_DESCRIPTOR_BLOB: &[u8] = &[
     0x15, 0x00, 0x25, 0x0A, //     Logical Max (10)
     0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, //     Feature
     0xC0, //   End Collection
+    0xC0, // End Collection
+];
+
+/// Test-only: a synthetic Apple Touch Bar Report Descriptor blob
+/// (2 contacts, Touch Pad Application Collection, Input report
+/// ID 1). Each Finger collection carries Touch (0x33, 1 bit) +
+/// 7 pad bits, Transducer Index (0x38, 8 bits), X and Y (16 bits
+/// each) — no Tip Switch, no Contact ID, no Contact Count, no
+/// Scan Time — mirroring the shape Linux's Touch Bar support
+/// keys on (`mt_probe` requires the Transducer Index field;
+/// `mt_touch_input_mapping` reads tip state from Touch).
+/// One contact occupies 6 report bytes: Touch in bit 0, pad
+/// bits 1–7, Transducer Index in byte 1, X little-endian in
+/// bytes 2–3, Y in bytes 4–5. Used by sibling crates' smoke
+/// tests to exercise Touch Bar detection / decoding end to end.
+#[doc(hidden)]
+pub fn __touchbar_descriptor_blob() -> &'static [u8] {
+    TOUCHBAR_DESCRIPTOR_BLOB
+}
+
+/// The Touch Bar blob; kept in a `static` like
+/// [`PTP_DESCRIPTOR_BLOB`] so the helper can return a
+/// `&'static` slice.
+static TOUCHBAR_DESCRIPTOR_BLOB: &[u8] = &[
+    // ── Touch Pad Application Collection (Input report ID 1) ────
+    0x05, 0x0D, // Usage Page (Digitizer)
+    0x09, 0x05, // Usage (Touch Pad)
+    0xA1, 0x01, //   Collection (Application)
+    0x85, 0x01, //     Report ID (1)
+    // Finger 0
+    0x09, 0x22, //     Usage (Finger)
+    0xA1, 0x02, //     Collection (Logical)
+    0x09, 0x33, //       Usage (Touch)
+    0x15, 0x00, //       Logical Min (0)
+    0x25, 0x01, //       Logical Max (1)
+    0x75, 0x01, //       Report Size (1)
+    0x95, 0x01, //       Report Count (1)
+    0x81, 0x02, //       Input (Data,Var,Abs)
+    0x75, 0x07, //       Report Size (7) — padding
+    0x95, 0x01, //       Report Count (1)
+    0x81, 0x03, //       Input (Cnst,Var,Abs)
+    0x09, 0x38, //       Usage (Transducer Index)
+    0x25, 0x0A, //       Logical Max (10)
+    0x75, 0x08, //       Report Size (8)
+    0x81, 0x02, //       Input
+    0x05, 0x01, //       Usage Page (Generic Desktop)
+    0x09, 0x30, //       Usage (X)
+    0x26, 0xFF, 0x7F, //       Logical Max (0x7FFF)
+    0x75, 0x10, //       Report Size (16)
+    0x95, 0x01, //       Report Count (1)
+    0x81, 0x02, //       Input
+    0x09, 0x31, //       Usage (Y)
+    0x81, 0x02, //       Input
+    0xC0, //     End Collection
+    // Finger 1 — same shape
+    0x05, 0x0D, //     Usage Page (Digitizer)
+    0x09, 0x22, //     Usage (Finger)
+    0xA1, 0x02, //     Collection (Logical)
+    0x09, 0x33, //       Usage (Touch)
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+    0x09, 0x38, 0x25, 0x0A, 0x75, 0x08, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x7F, 0x75,
+    0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02, 0xC0, //     End Collection
     0xC0, // End Collection
 ];

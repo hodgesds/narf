@@ -210,14 +210,18 @@ pub fn report_descriptor_length(cfg: &[u8], hid_desc_off: usize) -> Option<u16> 
 
 /// Attach the MT class driver to a parsed PTP descriptor (issue
 /// #2799): Linux `mt_probe` binds the class driver at probe and
-/// every report flows through `mt_report`. Class is the generic
-/// Win8 PTP class — USB carries no VID/PID class table in-tree
-/// (same gap as the i2c side; the full table is a separate
-/// issue), and a generic Precision Touchpad is a Win8 device.
-/// Returns `None` when the descriptor has no MT shape; the bind
-/// proceeds with the relative-motion path alone.
-pub fn attach_mt_device(parsed: &ReportDescriptor) -> Option<Arc<MtDevice>> {
-    let dev = MtDevice::attach(parsed, MtClass::Win8)?;
+/// every report flows through `mt_report`. The class comes from
+/// the VID/PID device table (`narf_input_driver::hid_mt_devices`,
+/// issue #2800) with the generic Win8 PTP fallback for unlisted
+/// devices. Returns `None` when the descriptor has no MT shape;
+/// the bind proceeds with the relative-motion path alone.
+pub fn attach_mt_device(
+    parsed: &ReportDescriptor,
+    vendor: u16,
+    product: u16,
+) -> Option<Arc<MtDevice>> {
+    use narf_input_driver::hid_mt_devices::HidBus;
+    let dev = MtDevice::attach(parsed, HidBus::Usb, vendor, product)?;
     hid_multitouch::register_device(dev.clone());
     Some(dev)
 }
@@ -227,6 +231,10 @@ pub fn attach_mt_device(parsed: &ReportDescriptor) -> Option<Arc<MtDevice>> {
 ///   `Err(HidError::NotBootKeyboard)` when the device's report
 ///   descriptor doesn't shape like a PTP touchpad — caller's
 ///   cleanup_guard handles disable_slot.
+///
+/// `vendor` / `product` are the device descriptor's idVendor /
+/// idProduct, used for the multitouch class lookup and the
+/// report-descriptor fixups (issue #2800).
 pub async fn try_bind_touchpad_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
@@ -235,6 +243,8 @@ pub async fn try_bind_touchpad_already_addressed(
     cfg: &[u8],
     ep: EndpointConfig,
     topo: BindTopology,
+    vendor: u16,
+    product: u16,
 ) -> Result<(), HidError> {
     let report_len = report_descriptor_length(cfg, hid_desc_off).ok_or(HidError::NoInterruptIn)?;
     if report_len == 0 || report_len > 4096 {
@@ -253,13 +263,40 @@ pub async fn try_bind_touchpad_already_addressed(
         .await
         .map_err(HidError::Xhci)?;
 
-    let parsed: ReportDescriptor = descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
+    // Report-descriptor fixup (Linux `mt_report_fixup`, issue
+    // #2800): patch the blob in hand before parsing, as Linux
+    // does before `hid_parse_report`. The Yoga Book 9i fixup is
+    // the live one on this transport (the Goodix GT7868Q fixup
+    // is I2C-only and lives in the i2c-HID bind).
+    let _ = narf_input_driver::hid_mt_devices::fixup_yogabook9i_report_descriptor(
+        vendor, product, &mut blob,
+    );
+
+    let mut parsed: ReportDescriptor =
+        descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
+    // Constant-Contact-ID fixup (Linux `mt_fix_const_fields`,
+    // issue #2800): a table-listed class carrying
+    // FIX_CONST_CONTACT_ID (LG) needs the CONSTANT flag cleared
+    // on Contact ID fields before detection — the PTP probe
+    // rejects constant fields.
+    if let Some(class) = narf_input_driver::hid_mt_devices::lookup_device(
+        narf_input_driver::hid_mt_devices::HidBus::Usb,
+        vendor,
+        product,
+    ) {
+        if narf_input_driver::hid_multitouch::lookup_class(class)
+            .quirks
+            .contains(narf_input_driver::hid_multitouch::MtQuirks::FIX_CONST_CONTACT_ID)
+        {
+            let _ = narf_input_driver::hid_mt_devices::fix_const_contact_id_fields(&mut parsed);
+        }
+    }
     let profile = ptp::detect(&parsed).ok_or(HidError::NoInterruptIn)?;
 
     // MT class driver attach (issue #2799). Non-fatal: a
     // descriptor `ptp::detect` accepted but `attach` rejects
     // keeps the relative-motion bind below.
-    let mt = attach_mt_device(&parsed);
+    let mt = attach_mt_device(&parsed, vendor, product);
 
     // Configure xHC-side endpoint context.
     xhci_dev
@@ -581,7 +618,7 @@ pub(crate) mod tests {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("PTP blob parse"),
         };
-        let dev = match attach_mt_device(&parsed) {
+        let dev = match attach_mt_device(&parsed, 0xffff, 0xffff) {
             Some(d) => d,
             None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
         };

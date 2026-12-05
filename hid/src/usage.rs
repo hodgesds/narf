@@ -52,6 +52,18 @@ pub mod digitizer {
     pub const TIP_PRESSURE: u16 = 0x30;
     pub const IN_RANGE: u16 = 0x32;
     pub const TOUCH_VALID: u16 = 0x33;
+    /// Touch (HID Usage Tables 1.4 §16; Linux `HID_DG_TOUCH`).
+    /// Same usage value as [`TOUCH_VALID`]: the touchscreen probe
+    /// reads it as a confidence bit, while the Apple Touch Bar
+    /// carries tip state in it (Linux `mt_touch_input_mapping`,
+    /// `hid-multitouch.c:910-924`) — the PTP probe accepts it as
+    /// the tip source when no Tip Switch field is present.
+    pub const TOUCH: u16 = 0x33;
+    /// Transducer Index (HID Usage Tables 1.4 §16; Linux
+    /// `HID_DG_TRANSDUCER_INDEX`). Apple Touch Bars carry the
+    /// contact ID in this usage instead of Contact ID
+    /// (`mt_touch_input_mapping`, `:927-937`).
+    pub const TRANSDUCER_INDEX: u16 = 0x38;
     pub const TIP_SWITCH: u16 = 0x42;
     pub const CONFIDENCE: u16 = 0x47;
     /// Width of the contact bounding box (HID Usage Tables 1.4

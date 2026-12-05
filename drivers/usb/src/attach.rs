@@ -1448,6 +1448,8 @@ async fn class_cascade(
                     port,
                     hub_port: parent_hub_slot.map(|slot| (slot, port)),
                 },
+                dev_vid,
+                dev_pid,
             )
             .await
             .is_ok()
