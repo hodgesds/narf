@@ -461,8 +461,8 @@ const GEN11_VDBOX_VEBOX_DISABLE: u64 = 0x9140;
 /// `INTEL_KBL_GT4_IDS`, `INTEL_CFL_U_GT3_IDS` and `INTEL_WHL_U_GT3_IDS`
 /// (`include/drm/intel/pciids.h`).
 const GEN9_GT3_GT4: [u16; 19] = [
-    0x1923, 0x1926, 0x1927, 0x192a, 0x192b, 0x192d, 0x1932, 0x193a, 0x193b, 0x193d,
-    0x5923, 0x5926, 0x5927, 0x593b, 0x3ea2, 0x3ea5, 0x3ea6, 0x3ea7, 0x3ea8,
+    0x1923, 0x1926, 0x1927, 0x192a, 0x192b, 0x192d, 0x1932, 0x193a, 0x193b, 0x193d, 0x5923, 0x5926,
+    0x5927, 0x593b, 0x3ea2, 0x3ea5, 0x3ea6, 0x3ea7, 0x3ea8,
 ];
 
 /// The copy and media engines run beside RCS0 (`intel_engines_init_mmio`):
@@ -1918,8 +1918,7 @@ pub mod tests {
             ]
             || bases(LegacyGt::Gen11, 0x8a52, 1)
                 != alloc::vec![(HwEngine::Bcs0, 0x22000), (HwEngine::Vecs0, 0x1c8000)]
-            || bases(LegacyGt::Gen11, 0x8a52, u32::MAX)
-                != alloc::vec![(HwEngine::Bcs0, 0x22000)]
+            || bases(LegacyGt::Gen11, 0x8a52, u32::MAX) != alloc::vec![(HwEngine::Bcs0, 0x22000)]
         {
             return TestResult::Fail("Gen11 engines follow GEN11_GT_VEBOX_VDBOX_DISABLE");
         }
