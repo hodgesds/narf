@@ -695,6 +695,74 @@ kernel_test_in!(
     smoke_rtw8822ce_native_packet_policy_failure_and_dma_bytes
 );
 
+/// #2947 D2: a host-index/tag mismatch used to hard-fail the poll, which
+/// `with_packet` turned into a Terminal core. Linux only warns and
+/// continues (`pci.c:684` `rtw_pci_dma_check`, `pci.c:1024`
+/// `rtw_pci_get_hw_rx_ring_nr`). A mismatch now counts as a warning,
+/// drops at most one frame, and the core keeps receiving.
+fn check_rx_index_and_tag_mismatch_warns_and_continues() -> Result<(), &'static str> {
+    let mut model = Model::new();
+    let mut core = Core::prepare(&mut model, OWN, 0).map_err(|_| "prepare")?;
+    core.start(&mut model).map_err(|_| "start")?;
+    // Host index disagrees with the published read index: no frame, no
+    // failure, one warning.
+    model.indices[2] = (model.indices[2] & 0xffff_0000) | 7;
+    let step = core
+        .poll(&mut model)
+        .map_err(|_| "index mismatch killed core")?;
+    if step.frame.is_some() || step.consumed_rx || core.rx_index_mismatches != 1 {
+        return Err("index mismatch not counted as warn-only");
+    }
+    if !core.ready() {
+        return Err("index mismatch left core unready");
+    }
+    // Out-of-range device index: the same warn-only path.
+    model.indices[2] = 600 << 16;
+    let step = core
+        .poll(&mut model)
+        .map_err(|_| "device index killed core")?;
+    if step.frame.is_some() || step.consumed_rx || core.rx_index_mismatches != 2 {
+        return Err("device index not counted as warn-only");
+    }
+    // Restore the published index, then a tag mismatch drops exactly one
+    // frame and the core resyncs on the next good frame.
+    model.indices[2] = 0;
+    let bytes = frame();
+    model.receive(&bytes, false, false);
+    let queued = model.rx.front_mut().ok_or("no queued frame")?;
+    let tag = u16::from_le_bytes([queued.descriptor[2], queued.descriptor[3]]);
+    queued.descriptor[2..4].copy_from_slice(&tag.wrapping_add(1).to_le_bytes());
+    let step = core
+        .poll(&mut model)
+        .map_err(|_| "tag mismatch killed core")?;
+    if step.frame.is_some() || !step.consumed_rx || core.rx_tag_mismatches != 1 {
+        return Err("tag mismatch not dropped warn-only");
+    }
+    if !model.rx.is_empty() {
+        return Err("dropped frame not reposted");
+    }
+    model.receive(&bytes, false, false);
+    let step = core.poll(&mut model).map_err(|_| "resync poll failed")?;
+    if step.frame.is_none()
+        || core.rx_tag_mismatches != 1
+        || core.rx_index_mismatches != 2
+        || !core.ready()
+    {
+        return Err("core did not resync after tag mismatch");
+    }
+    Ok(())
+}
+fn smoke_rtw8822ce_native_packet_rx_mismatch_warns_and_continues() -> TestResult {
+    match check_rx_index_and_tag_mismatch_warns_and_continues() {
+        Ok(()) => TestResult::Pass,
+        Err(error) => TestResult::Fail(error),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/packet",
+    smoke_rtw8822ce_native_packet_rx_mismatch_warns_and_continues
+);
+
 fn qos_frames() -> Vec<Vec<u8>> {
     (0..4)
         .map(|i| {
