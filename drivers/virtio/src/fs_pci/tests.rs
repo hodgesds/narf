@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): fs/fuse/virtio_fs.c.
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/fs/fuse/virtio_fs.c
 
 //! virtio-fs-pci smokes — clean-room, sourced from VirtIO 1.2 §5.11
 //! (transport + device-specific config) and the public FUSE

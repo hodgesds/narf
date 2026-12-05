@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): drivers/hid/hid-input.c.
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/hid/hid-input.c
 
 //! HID Usage Page 0x07 (Keyboard / Keypad) → `narf_input::KeyCode`.
 //!

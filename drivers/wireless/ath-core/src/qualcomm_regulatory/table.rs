@@ -16,6 +16,12 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/regd_common.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/regd_common.h
+//   Original authors: Atheros Communications Inc.
+// Modified for NARF. Attribution updated 2026-12-04.
+
 //! Factory pair/country data transcribed from Linux ath/regd_common.h.
 
 pub(super) const PAIRS: &[(u16, u16, u16)] = &[

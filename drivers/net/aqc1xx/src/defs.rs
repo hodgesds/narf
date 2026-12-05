@@ -6,6 +6,39 @@
 // Copyright (C) 2014-2017 aQuantia Corporation. All rights reserved
 // Copyright (C) 2020 Marvell International Ltd.
 // Linux sources are the Atlantic headers named below in drivers/net/ethernet/aquantia/atlantic/
+// - drivers/net/ethernet/aquantia/atlantic/aq_common.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_common.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_cfg.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_cfg.h
+//   Original authors: aQuantia Corporation
+// - drivers/net/ethernet/aquantia/atlantic/aq_hw.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_hw.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_nic.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_nic.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_ring.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_ring.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_filters.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_filters.h
+//   Original authors: aQuantia Corporation
+// - drivers/net/ethernet/aquantia/atlantic/aq_ptp.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_ptp.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_vec.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_vec.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_rss.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_rss.h
+//   Original authors: aQuantia Corporation
+// - drivers/net/ethernet/aquantia/atlantic/aq_macsec.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_macsec.h
+//   Original authors: Marvell International Ltd
+// - drivers/net/ethernet/aquantia/atlantic/aq_hw_utils.h (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/aq_hw_utils.h
+//   Original authors: aQuantia Corporation, Marvell International Ltd
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Atlantic driver-wide constants: a complete, mechanical port of every

@@ -1,6 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Linux sources for portions of this file:
+// - drivers/net/wireless/ath/ath11k/dp.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/dp.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/dp_tx.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/dp_tx.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/dp_rx.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/dp_rx.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hal.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hal.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hal_tx.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hal_tx.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hal_rx.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hal_rx.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hw.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hw.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/dp.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/dp.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/hal_desc.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/hal_desc.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// - drivers/net/wireless/ath/ath11k/rx_desc.h (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/rx_desc.h
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// Modified for NARF. Attribution updated 2026-12-04.
 // Modified 2026-12-05: per-frame TX ownership follows Linux ath11k
 // dp_tx.c::ath11k_dp_tx_completion_handler and mac80211/status.c skb free,
 // Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad. Reuses NARF's owned-frame

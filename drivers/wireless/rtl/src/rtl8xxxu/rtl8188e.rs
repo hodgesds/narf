@@ -4,6 +4,8 @@
 // Copyright(c) 2007 - 2011 Realtek Corporation. All rights reserved.
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtl8xxxu/8188e.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtl8xxxu/8188e.c
+//   Original authors: Jes Sorensen, Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! RTL8188EU chip-specific init, PHY tables, RF tables, IQ/LC cal.

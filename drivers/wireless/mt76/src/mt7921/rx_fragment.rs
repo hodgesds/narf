@@ -8,6 +8,8 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // Linux sources for portions of this file:
 // - net/mac80211/rx.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/net/mac80211/rx.c
+//   Original authors: Instant802 Networks, Inc, Devicescape Software, Inc, Jiri Benc, Johannes Berg, Intel Mobile Communications GmbH, Intel Deutschland GmbH, Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Bounded native station RX defragmentation.

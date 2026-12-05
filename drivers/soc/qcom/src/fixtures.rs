@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Linux sources for portions of this file:
+// - arch/arm64/boot/dts/qcom/ipq6018.dtsi ((GPL-2.0+ OR BSD-3-Clause))
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/arm64/boot/dts/qcom/ipq6018.dtsi
+//   Original authors: The Linux Foundation
+// - arch/arm64/boot/dts/qcom/kodiak.dtsi (BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/arch/arm64/boot/dts/qcom/kodiak.dtsi
+//   Original authors: The Linux Foundation
+// - drivers/net/wireless/ath/ath11k/ahb.c (BSD-3-Clause-Clear)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/ath/ath11k/ahb.c
+//   Original authors: The Linux Foundation, Qualcomm Technologies, Inc. and/or its subsidiaries
+// Modified for NARF. Attribution updated 2026-12-04.
 
 //! RAM/MMIO fixtures for the Qualcomm SoC layer (kernel-test only).
 //!

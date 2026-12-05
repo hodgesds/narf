@@ -5,6 +5,8 @@
 // Copyright (c) 2004,2005,2006,2007,2008,2009 NVIDIA Corporation
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/nvidia/forcedeth.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/nvidia/forcedeth.c
+//   Original authors: Manfred Spraul, Andrew de Quincey (wol support), Carl-Daniel Hailfinger (invalid MAC handling, insane IRQ rate fixes, bigendian fixes, cleanups, verification), NVIDIA Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! NVIDIA nForce ("forcedeth") Gigabit Ethernet controller.

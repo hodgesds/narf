@@ -6,10 +6,20 @@
 // Copyright 2018-2024 Advanced Micro Devices, Inc. All rights reserved.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/vcn_v4_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/vcn_v4_0_3.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/vcn_v4_0_3.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/vcn_v3_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/vcn_v3_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c (MIT)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

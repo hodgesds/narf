@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - arch/arm64/tools/sysreg
+//   https://github.com/torvalds/linux/tree/v7.4-rc5/arch/arm64/tools/sysreg
 // - arch/arm64/include/asm/lse.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/arch/arm64/include/asm/lse.h
 
 //! aarch64 LSE / LSE128 + RCPC / RCPC2 / RCPC3 caps.
 //!

@@ -4,10 +4,20 @@
 // Copyright (C) 2020 MediaTek Inc.
 // Linux sources for portions of this file:
 // - drivers/net/wireless/mediatek/mt76/mt792x_regs.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt792x_regs.h
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7921/pci.c
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt792x.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt792x.h
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
+//   Original authors: MediaTek Inc.
 // - drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+//   Original authors: MediaTek Inc.
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! MediaTek MT7921 / MT7922 / MT7961 (CONNAC 2.0) register map.

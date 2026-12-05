@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux source (v7.4-rc5): include/uapi/linux/virtio_scsi.h.
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/virtio_scsi.h
 
 //! virtio-scsi wire format — pure-data encode/decode (VirtIO 1.2
 //! §5.6.6).

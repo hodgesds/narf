@@ -5,7 +5,11 @@
 // Copyright (C) 2019-2020 Marvell International Ltd.
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0_internal.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0_internal.h
+//   Original authors: aQuantia Corporation
 // - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_b0.c
+//   Original authors: aQuantia Corporation, Marvell International Ltd
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Atlantic B0/B1 chip constants: a complete, mechanical port of Linux

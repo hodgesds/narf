@@ -2,6 +2,8 @@
 // Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
 // Linux sources for portions of this file:
 // - drivers/mmc/host/sdhci-pci-core.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mmc/host/sdhci-pci-core.c
+//   Original authors: Pierre Ossman
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! PCI probe for SDHCI controllers: class 0x080500, BAR0 MMIO map.

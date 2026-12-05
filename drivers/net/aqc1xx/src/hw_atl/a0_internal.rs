@@ -3,6 +3,8 @@
 // Copyright (C) 2014-2017 aQuantia Corporation. All rights reserved
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_a0_internal.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/aquantia/atlantic/hw_atl/hw_atl_a0_internal.h
+//   Original authors: aQuantia Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! Atlantic A0 chip constants: a complete, mechanical port of Linux

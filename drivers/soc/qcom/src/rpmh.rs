@@ -3,7 +3,11 @@
 // Copyright (c) 2023-2024, Qualcomm Innovation Center, Inc. All rights reserved.
 // Linux sources for portions of this file:
 // - drivers/soc/qcom/rpmh-rsc.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/soc/qcom/rpmh-rsc.c
+//   Original authors: The Linux Foundation, Qualcomm Innovation Center, Inc
 // - drivers/soc/qcom/rpmh.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/soc/qcom/rpmh.c
+//   Original authors: The Linux Foundation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! RPMh resource state coordinator (RSC) + the proxy-vote layer on top.

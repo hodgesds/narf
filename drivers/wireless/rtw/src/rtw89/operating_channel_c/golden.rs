@@ -2,6 +2,8 @@
 // Copyright(c) 2019-2022 Realtek Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c (GPL-2.0-only OR BSD-3-Clause)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 // Generated from Linux 7.3-rc4 rtw8852c_rfk.c TSSI group switch tables.

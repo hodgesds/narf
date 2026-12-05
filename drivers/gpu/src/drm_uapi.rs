@@ -9,7 +9,11 @@
 // Copyright (c) 2007-2008 Intel Corporation
 // Linux sources for portions of this file:
 // - include/uapi/drm/drm.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/drm/drm.h
+//   Original authors: Precision Insight, Inc., Cedar Park, Texas, VA Linux Systems, Inc., Sunnyvale, California
 // - include/uapi/drm/drm_mode.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/drm/drm_mode.h
+//   Original authors: Dave Airlie, Jakob Bornecrantz, Red Hat Inc, Tungsten Graphics, Inc., Cedar Park, TX., USA, Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! DRM UAPI — ioctl number encoding + struct sizes ported from

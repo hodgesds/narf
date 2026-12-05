@@ -2,6 +2,8 @@
 // Copyright (c) 2022 Intel Corporation.
 // Linux sources for portions of this file:
 // - drivers/media/i2c/ov02c10.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/media/i2c/ov02c10.c
+//   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! OV02C10 MIPI-CSI2 image sensor driver.

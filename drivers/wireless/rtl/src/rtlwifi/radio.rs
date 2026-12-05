@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Linux sources for portions of this file:
 // - drivers/net/wireless/realtek/rtlwifi/rtl8188ee/phy.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi/rtl8188ee/phy.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtlwifi/rtl8188ee/rf.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi/rtl8188ee/rf.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtlwifi/rtl8188ee/hw.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi/rtl8188ee/hw.c
+//   Original authors: Realtek Corporation
 // - drivers/net/wireless/realtek/rtlwifi/rtl8188ee/table.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi/rtl8188ee/table.c
+//   Original authors: Realtek Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 
 // Copyright(c) 2009-2013 Realtek Corporation.

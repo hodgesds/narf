@@ -4,7 +4,11 @@
 // Copyright 2014 Advanced Micro Devices, Inc.
 // Linux sources for portions of this file:
 // - drivers/gpu/drm/amd/amdgpu/nvd.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/gpu/drm/amd/amdgpu/nvd.h
+//   Original authors: Advanced Micro Devices, Inc
 // - drivers/gpu/drm/amd/amdgpu/soc15d.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/gpu/drm/amd/amdgpu/soc15d.h
+//   Original authors: Advanced Micro Devices, Inc
 // Modified for NARF. Attribution updated 2026-12-04.
 
 //! PM4 packet definitions for AMD RDNA GPU command processor.

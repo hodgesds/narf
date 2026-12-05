@@ -2,6 +2,8 @@
 // Copyright (c) 2012 Broadcom Corporation
 // Linux sources for portions of this file:
 // - drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h (ISC)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.6/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h
+//   Original authors: Broadcom Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 

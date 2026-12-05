@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Daniel Hodges
 // Related Linux sources (v7.4-rc5):
 // - drivers/gpu/drm/i915/display/intel_psr.c
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/gpu/drm/i915/display/intel_psr.c
 // - include/drm/display/drm_dp.h
+//   https://github.com/torvalds/linux/blob/v7.4-rc5/include/drm/display/drm_dp.h
 
 //! Panel Self-Refresh + Adaptive-Sync DPCD registers — clean-room.
 //!
