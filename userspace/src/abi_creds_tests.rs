@@ -211,6 +211,47 @@ fn smoke_abi_creds_setuid_pos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_creds_setuid_pos);
 
+fn smoke_abi_creds_setuid_threaded_drop() -> TestResult {
+    with_setup(|| {
+        const WORKER: u64 = FAKE_TASK + 1;
+        const UID: u64 = 1000;
+        set_caps(CAP_SETUID_BIT, CAP_SETUID_BIT);
+        crate::handlers::__test_register_thread(FAKE_TASK + 2, WORKER, FAKE_TASK);
+        crate::handlers::__test_cap_fork(FAKE_TASK, WORKER);
+        crate::handlers::uidgid_fork(FAKE_TASK, WORKER);
+
+        // glibc's SIGSETXID handler runs the syscall in the worker before
+        // the initiating thread runs it locally.
+        set_task(WORKER);
+        let inherited = do_capget();
+        let worker_ret = call(Syscall::SetUid.raw(), a0(UID));
+        let worker_uid = call(Syscall::Geteuid.raw(), a0(0));
+        let worker_caps = do_capget();
+        set_task(FAKE_TASK);
+        let leader_ret = call(Syscall::SetUid.raw(), a0(UID));
+        let leader_uid = call(Syscall::Geteuid.raw(), a0(0));
+        let leader_caps = do_capget();
+        crate::handlers::__test_forget_thread(WORKER);
+
+        if inherited? != (CAP_SETUID_BIT, CAP_SETUID_BIT, 0) {
+            return Err("worker did not inherit the caller's capability sets");
+        }
+        match (worker_ret, leader_ret) {
+            (Some(0), Some(0)) => {}
+            (Some(0), Some(EPERM)) => return Err("setuid returned 0 in worker, -EPERM in leader"),
+            _ => return Err("setuid failed in the worker or leader"),
+        }
+        if worker_uid != Some(UID as i64) || leader_uid != Some(UID as i64) {
+            return Err("setuid did not install the requested uid in both threads");
+        }
+        if worker_caps? != (0, 0, 0) || leader_caps? != (0, 0, 0) {
+            return Err("setuid left capabilities in the worker or leader");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/creds", smoke_abi_creds_setuid_threaded_drop);
+
 fn smoke_abi_creds_setuid_neg() -> TestResult {
     with_setup(|| {
         // `kernel/sys.c::__sys_setuid`: the privileged branch moves all the

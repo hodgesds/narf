@@ -6701,7 +6701,9 @@ pub(crate) fn mdwe_denies(task: u64, old: narf_memory::RegionPerms, new: narf_me
     !old.contains(narf_memory::RegionPerms::EXEC)
 }
 
-/// Per-task capability credential.
+/// Linux capability sets are keyed by scheduler TaskId, like the UID/GID rows.
+/// During glibc's setxid broadcast, each thread needs its own credential until
+/// it has run the syscall and dropped its capabilities.
 static CAP_TABLE: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<u64, Caps>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -6723,14 +6725,14 @@ static CAP_TABLE: narf_lib::sync::IrqSafeSpinLock<
 fn read_caps(task: u64) -> Caps {
     let g = CAP_TABLE.lock();
     g.as_ref()
-        .and_then(|m| m.get(&process_state_key(task)).copied())
+        .and_then(|m| m.get(&task).copied())
         .unwrap_or_else(Caps::boot)
 }
 
 fn write_caps(task: u64, caps: Caps) {
     let mut g = CAP_TABLE.lock();
     let m = g.get_or_insert_with(BTreeMap::new);
-    m.insert(process_state_key(task), caps);
+    m.insert(task, caps);
 }
 
 /// `kernel/capability.c::capable(cap)` — does the CURRENT task hold `cap`
@@ -8131,10 +8133,9 @@ fn cap_fork(parent: u64, child: u64) {
     let mut g = CAP_TABLE.lock();
     let inherited = g
         .as_ref()
-        .and_then(|m| m.get(&process_state_key(parent)).copied())
+        .and_then(|m| m.get(&parent).copied())
         .unwrap_or_else(Caps::boot);
-    g.get_or_insert_with(BTreeMap::new)
-        .insert(process_state_key(child), inherited);
+    g.get_or_insert_with(BTreeMap::new).insert(child, inherited);
 }
 
 /// `security/commoncap.c::cap_capset` — the rules that make a capability
