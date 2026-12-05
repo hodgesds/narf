@@ -652,6 +652,50 @@ asserts:
     call `__reset_for_test` between loads get fresh IDs — adequate for
     in-kernel test isolation, but counter exhaustion at 2^64 is theoretical.
 
+## §6.1 Mount-held module references (unload vs mount)
+
+Linux holds a module two ways while it is in use by a mount, and NARF now
+mirrors both:
+
+1. **The filesystem's own module** — Linux takes `__module_get(fs->owner)`
+   when a superblock is created (`fs/super.c:875`, via `sget_fc`) and drops
+   it on the last `put_super` (`fs/super.c:427` → `put_filesystem` →
+   `module_put`, `fs/filesystems.c:71`). The mount lookup itself takes only
+   a transient reference: `get_fs_type` → `try_module_get(fs->owner)`
+   (`fs/filesystems.c:388`), released once the mount context exists
+   (`fs/namespace.c:3967`). NARF: `FsInstance::owner_module` (default
+   `None`; a module filesystem overrides it with its owner's id) is pinned
+   when the `Mount` is attached and released when the mount goes away.
+   No filesystem module exists yet (G13), so this half is the hook the
+   first one will use — built-ins pin nothing.
+2. **The block device's owning module** — Linux pins `disk->fops->owner`
+   while the device is open (`block/bdev.c:994`, released on close at
+   `:1040`/`:1192`). NARF has no block open/close, so the mount takes the
+   pin instead: the mount source (`/dev/<name>`) is resolved to the
+   module disk's owner (`module_block::owner_of_disk`) at attach and
+   released on unmount. A mounted root on a module disk therefore refuses
+   `delete_module` with `-EBUSY` until the mount goes away — which, for
+   root, is never, and that is the correct answer: Linux cannot `rmmod`
+   the driver of its root disk while root is mounted either.
+
+The pin lives on the `Mount` as an `Arc<ModuleMountPins>` guard, so
+namespace clones, bind mounts, `pivot_root` reattachments and the
+`attach_old_root` copy share the hold and the last one out releases it.
+The hooks live in the filesystem crate as function pointers installed by
+the modules crate's `modules-abi` initcall (the filesystem crate cannot
+depend on the modules crate); with no hooks installed mounts proceed
+unpinned, which is correct because no module can be loaded yet then.
+
+Known gap: a LUKS root (`/dev/mapper/<name>`) names the device-mapper
+mapping, not the disk, so the mount source resolves to no owner and the
+underlying module disk is unpinned. The pin needs the dm mapping's
+backing device resolved before the mount, which is follow-up work — a
+root-disk `.ko` behind LUKS must not ship as unloadable-safe until it
+lands. (Driver bind itself pins nothing in Linux either —
+`drivers/base/dd.c` holds no module reference on probe; the driver's
+`exit` unregisters it — so NARF's bus retire sweep on unload is the
+faithful shape there.)
+
 ## Open questions / future phases
 
   * **modprobe userspace daemon.** A userspace tool that walks

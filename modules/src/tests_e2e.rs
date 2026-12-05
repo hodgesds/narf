@@ -787,6 +787,83 @@ fn e2e_failed_consumer_load_drops_provider_pin() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_failed_consumer_load_drops_provider_pin);
 
+/// No-op block request for the mount-pin provider disk: the mount
+/// itself performs no I/O, so the request callback is never driven.
+extern "C" fn pin_disk_request(
+    _cookie: u64,
+    _request: u64,
+    _op: u32,
+    _lba: u64,
+    _count: u32,
+) -> i32 {
+    0
+}
+
+fn e2e_mount_pin_blocks_provider_unload() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    // Install the real mount-pin hooks (the boot initcall does this in
+    // production; the harness may not have run it).
+    crate::install_module_mount_pin_hooks();
+
+    let provider_elf = standard_test_elf("e2e_mount_provider", abi);
+    let provider = match sys_init_module(&provider_elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("provider load failed"),
+    };
+
+    // A module disk owned by the provider.
+    let spec = crate::module_block::DiskSpec {
+        lba_size: 512,
+        capacity: 64,
+        max_blocks: 8,
+        flags: 0,
+        request: pin_disk_request,
+        cookie: 0,
+    };
+    if crate::module_block::register_unchecked(provider.id.0, 0, b"e2e_pin_disk", spec) != 0 {
+        return TestResult::Fail("module disk register failed");
+    }
+    if crate::module_block::owner_of_disk("e2e_pin_disk") != Some(provider.id.0) {
+        return TestResult::Fail("owner_of_disk did not report the provider");
+    }
+
+    // Mount a MemFs over it: the mount source resolves to the disk's
+    // owner, and the mount pins it — Linux `block/bdev.c:994`.
+    let auth = narf_filesystem::bootstrap_mount_authority();
+    let handle = match narf_filesystem::registry().mount_arc_with_source(
+        &auth,
+        "/e2e_pin_mnt",
+        alloc::sync::Arc::new(narf_filesystem::MemFs::new("e2e-pin-fs")),
+        0,
+        Some("/dev/e2e_pin_disk"),
+    ) {
+        Ok(h) => h,
+        Err(_) => return TestResult::Fail("mount over module disk failed"),
+    };
+
+    // Unload refused while mounted: exactly one reference, the mount's.
+    match sys_delete_module("e2e_mount_provider") {
+        Err(ModuleSyscallError::ExitFailed(crate::lifecycle::LifecycleError::Busy(1))) => {}
+        _ => return TestResult::Fail("delete of mount-pinned provider should fail Busy(1)"),
+    }
+    if *provider.state.lock() != crate::lifecycle::ModuleState::Live {
+        return TestResult::Fail("provider dropped out of Live on failed delete");
+    }
+
+    if narf_filesystem::registry()
+        .unmount(&handle, "/e2e_pin_mnt")
+        .is_err()
+    {
+        return TestResult::Fail("unmount failed");
+    }
+    if sys_delete_module("e2e_mount_provider").is_err() {
+        return TestResult::Fail("provider delete failed after unmount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_mount_pin_blocks_provider_unload);
+
 // ── Smoke 4: unload → /proc/modules + /sys/module + KSYMTAB cleanup ──
 //
 // Verifies the full unload sequence including the KSYMTAB sweep

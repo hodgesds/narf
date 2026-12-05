@@ -484,6 +484,14 @@ impl BlockDeviceSync for ModuleDisk {
     }
 }
 
+/// The module that owns the disk named `name`, if one is registered.
+/// The mount layer resolves a mount source (`/dev/<name>`) through
+/// this to pin the owner while the mount holds the disk — Linux
+/// `bdev.c:994` (`try_module_get(disk->fops->owner)` on open).
+pub fn owner_of_disk(name: &str) -> Option<u64> {
+    DISKS.lock().iter().find(|d| d.name == name).map(|d| d.owner)
+}
+
 /// Disks `owner` has registered (test introspection).
 pub fn __disk_count_for_test(owner: u64) -> usize {
     DISKS.lock().iter().filter(|d| d.owner == owner).count()

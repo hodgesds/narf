@@ -133,9 +133,11 @@ Unload needs no SMP text-unmap grace period: module text is entered only
 through the call gate (which holds a reference for the whole call), `init` /
 `exit`, and a provider's symbols are pinned at resolve time, so
 `delete_module` refuses with `-EBUSY` while any call or consumer holds the
-module and unmaps only after the last one leaves (DESIGN.md §6). See the
-design document's live limitations before depending on unload in an
-availability-sensitive system.
+module and unmaps only after the last one leaves (DESIGN.md §6). A mount
+holds its own reference too: a module that owns a mounted filesystem, or
+the disk a mount sits on, cannot unload until the mount goes away
+(DESIGN.md §6.1). See the design document's live limitations before
+depending on unload in an availability-sensitive system.
 
 Boot-time loading is available for drivers that must register a match before
 the ordinary device probe. Put ABI-stamped images in the initramfs and select
