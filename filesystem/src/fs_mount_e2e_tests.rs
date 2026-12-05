@@ -58,6 +58,7 @@
 //!   8. `smoke_vfs_multi_mount`               — two mounts; unmount one; other still live
 //!   9. `smoke_vfs_busy_on_dup_mountpoint`    — double mount on same path → FsError::Busy
 //!  10. `smoke_vfs_stat_size_and_mode`        — stat reports correct size + FileType::File
+//!  11. `smoke_mount_pin_hooks_pin_and_release` — mount pins the FS/disk owner; unmount releases it
 //!
 //! GPL-2.0-or-later — NARF is GPL-2.0-or-later as of 2026-05-20.
 
@@ -261,6 +262,118 @@ fn make_initramfs(name: &'static str, entries: &[CpioEntry<'_>]) -> Option<Initr
 //
 // This is the canonical end-to-end path. All other smokes assume this
 // path works and focus on a specific slice of functionality.
+
+// ── Mount-held module references ────────────────────────────────────
+//
+// Linux `fs/super.c:875` / `fs/filesystems.c:388` / `block/bdev.c:994`:
+// a mount pins the module owning its filesystem or its block device.
+// The hooks are stubs here (this crate cannot depend on the modules
+// crate); the modules crate installs the real ones at boot and covers
+// the end-to-end refusal in its own e2e smoke.
+
+static STUB_PINNED_OWNER: AtomicUsize = AtomicUsize::new(0);
+static STUB_UNPINNED_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+fn stub_resolve_disk_owner(devname: &str) -> Option<u64> {
+    if devname == "/dev/stub_disk" {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn stub_pin(owner: u64) -> bool {
+    STUB_PINNED_OWNER.store(owner as usize, Ordering::Release);
+    true
+}
+
+fn stub_unpin(owner: u64) {
+    STUB_UNPINNED_OWNER.store(owner as usize, Ordering::Release);
+}
+
+/// `FsInstance` wrapper reporting a module owner, standing in for a
+/// module filesystem (G13) until one exists.
+struct OwnerFs {
+    inner: MemFs,
+    owner: u64,
+}
+
+impl FsInstance for OwnerFs {
+    fn root(&self) -> Arc<dyn DirOps> {
+        self.inner.root()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn owner_module(&self) -> Option<u64> {
+        Some(self.owner)
+    }
+}
+
+fn smoke_mount_pin_hooks_pin_and_release() -> TestResult {
+    let result = smoke_mount_pin_hooks_pin_and_release_inner();
+    crate::__reset_module_mount_pin_hooks_for_test();
+    result
+}
+
+fn smoke_mount_pin_hooks_pin_and_release_inner() -> TestResult {
+    crate::set_module_mount_pin_hooks(stub_resolve_disk_owner, stub_pin, stub_unpin);
+    STUB_PINNED_OWNER.store(0, Ordering::Release);
+    STUB_UNPINNED_OWNER.store(0, Ordering::Release);
+
+    let auth = bootstrap_mount_authority();
+
+    // Disk-owner half: the mount source resolves to module 7.
+    let handle = match registry().mount_arc_with_source(
+        &auth,
+        "/fme-pin-disk",
+        Arc::new(MemFs::new("pin-disk-fs")),
+        0,
+        Some("/dev/stub_disk"),
+    ) {
+        Ok(h) => h,
+        Err(_) => return TestResult::Fail("mount over stub disk failed"),
+    };
+    if STUB_PINNED_OWNER.load(Ordering::Acquire) != 7 {
+        return TestResult::Fail("mount did not pin the disk owner");
+    }
+    if registry().unmount(&handle, "/fme-pin-disk").is_err() {
+        return TestResult::Fail("unmount of stub-disk mount failed");
+    }
+    if STUB_UNPINNED_OWNER.load(Ordering::Acquire) != 7 {
+        return TestResult::Fail("unmount did not release the disk owner");
+    }
+
+    // Filesystem-owner half: the instance reports module 9.
+    let handle = match registry().mount(
+        &auth,
+        "/fme-pin-fs",
+        OwnerFs {
+            inner: MemFs::new("pin-owner-fs"),
+            owner: 9,
+        },
+    ) {
+        Ok(h) => h,
+        Err(_) => return TestResult::Fail("mount of owner FS failed"),
+    };
+    if STUB_PINNED_OWNER.load(Ordering::Acquire) != 9 {
+        return TestResult::Fail("mount did not pin the FS owner");
+    }
+    if registry().unmount(&handle, "/fme-pin-fs").is_err() {
+        return TestResult::Fail("unmount of owner FS failed");
+    }
+    if STUB_UNPINNED_OWNER.load(Ordering::Acquire) != 9 {
+        return TestResult::Fail("unmount did not release the FS owner");
+    }
+
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/e2e/mount",
+    smoke_mount_pin_hooks_pin_and_release
+);
 
 fn smoke_vfs_mount_read_unmount() -> TestResult {
     const CONTENT: &[u8] = b"hello from narf";

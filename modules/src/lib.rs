@@ -244,6 +244,41 @@ pub fn pin_module(id: crate::symbols::ModuleId) -> bool {
     true
 }
 
+/// Resolve the module that owns the block device named by a mount
+/// source (`/dev/<name>`), if any: Linux `bdev.c:994` pins
+/// `disk->fops->owner` while the device is open; NARF has no block
+/// open/close, so the mount takes the pin instead. A `/dev/mapper/`
+/// source (LUKS) names the device-mapper mapping, not the disk, and
+/// resolves to no owner — the dm backing-device pin is follow-up
+/// work, recorded in DESIGN.md §6.1.
+fn resolve_module_disk_owner(devname: &str) -> Option<u64> {
+    let name = devname.strip_prefix("/dev/")?;
+    if name.contains('/') {
+        return None;
+    }
+    crate::module_block::owner_of_disk(name)
+}
+
+fn pin_owner_hook(owner: u64) -> bool {
+    pin_module(crate::symbols::ModuleId(owner))
+}
+
+fn unpin_owner_hook(owner: u64) {
+    unpin_module(crate::symbols::ModuleId(owner));
+}
+
+/// Install the mount-pin hooks in the filesystem crate: mounts take
+/// a reference on the module owning their filesystem or their block
+/// device, and drop it on unmount. Called once at boot from the
+/// `modules-abi` initcall; idempotent, so tests may call it directly.
+pub fn install_module_mount_pin_hooks() {
+    narf_filesystem::set_module_mount_pin_hooks(
+        resolve_module_disk_owner,
+        pin_owner_hook,
+        unpin_owner_hook,
+    );
+}
+
 /// Drop one reference [`pin_module`] took. A no-op when the provider
 /// has already left the registry, which cannot happen while a pin is
 /// held (leaving the registry requires a zero refcount) but keeps the
@@ -444,6 +479,7 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "modules-abi", || {
         domain::install_standard_domains();
         install_bus_call_gate();
+        install_module_mount_pin_hooks();
         kabi::register_all();
         symbols::set_kernel_abi(symbols::compute_abi_hash());
         sign::install_build_trusted_signers();

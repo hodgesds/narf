@@ -3101,6 +3101,18 @@ pub trait FsInstance: Send + Sync + 'static {
     /// stable across the FS's lifetime.
     fn name(&self) -> &str;
 
+    /// The module that owns this filesystem instance, if it was
+    /// registered by a loadable module — Linux `s_type->owner`. The
+    /// default is `None`: every built-in filesystem. A module
+    /// filesystem (G13) overrides this with its owner's id, so a
+    /// mount pins it for as long as the filesystem is mounted,
+    /// exactly as Linux's superblock holds
+    /// `__module_get(fs->owner)` (`fs/super.c:875`) until the last
+    /// `put_super` (`fs/super.c:427`).
+    fn owner_module(&self) -> Option<u64> {
+        None
+    }
+
     /// Stable identity of the backing filesystem object.  This is distinct
     /// from an individual mount attachment: bind mounts must return the
     /// source filesystem's identity so VFS users can recognise two paths to
@@ -4028,6 +4040,127 @@ pub enum MntPropagation {
     Unbindable,
 }
 
+/// Hooks the modules crate installs at boot so a mount can pin the
+/// module that owns what it mounts. The filesystem crate cannot
+/// depend on the modules crate (the modules crate depends on this
+/// one), so the direction is a function-pointer hook, the same shape
+/// as the bus call gate the modules crate installs into `narf_bus`.
+///
+/// Defaults are inert: with no hooks installed (filesystem tests,
+/// boot before the `modules-abi` initcall) mounts proceed unpinned —
+/// correct, because no module can be loaded yet in either case.
+struct ModuleMountPinHooks {
+    /// Map a mount source (`/dev/<name>`) to the module owning that
+    /// block device, if any.
+    resolve_disk_owner: fn(&str) -> Option<u64>,
+    /// Take one reference on a module id; false when the module is
+    /// going away, in which case the mount is refused.
+    pin: fn(u64) -> bool,
+    /// Drop one reference taken by `pin`.
+    unpin: fn(u64),
+}
+
+fn default_resolve_disk_owner(_devname: &str) -> Option<u64> {
+    None
+}
+
+fn default_pin(_owner: u64) -> bool {
+    true
+}
+
+fn default_unpin(_owner: u64) {}
+
+static MODULE_MOUNT_PIN_HOOKS: IrqSafeSpinLock<ModuleMountPinHooks> =
+    IrqSafeSpinLock::new(ModuleMountPinHooks {
+        resolve_disk_owner: default_resolve_disk_owner,
+        pin: default_pin,
+        unpin: default_unpin,
+    });
+
+/// Install the mount-pin hooks. Called once at boot by the modules
+/// crate's `modules-abi` initcall; idempotent, so tests may call it
+/// directly with stubs.
+pub fn set_module_mount_pin_hooks(
+    resolve_disk_owner: fn(&str) -> Option<u64>,
+    pin: fn(u64) -> bool,
+    unpin: fn(u64),
+) {
+    *MODULE_MOUNT_PIN_HOOKS.lock() = ModuleMountPinHooks {
+        resolve_disk_owner,
+        pin,
+        unpin,
+    };
+}
+
+/// Test helper: restore the inert default hooks.
+#[doc(hidden)]
+pub fn __reset_module_mount_pin_hooks_for_test() {
+    *MODULE_MOUNT_PIN_HOOKS.lock() = ModuleMountPinHooks {
+        resolve_disk_owner: default_resolve_disk_owner,
+        pin: default_pin,
+        unpin: default_unpin,
+    };
+}
+
+/// One mount's hold on the module(s) that own what it mounts. The
+/// owners are pinned when the mount is created and released when the
+/// last `Mount` carrying this guard is dropped — Linux's superblock
+/// reference (`fs/super.c:875` take, `:427` release), one guard per
+/// attachment rather than per superblock, which refuses unload the
+/// same way (unload is refused while ANY mount holds the owner).
+struct ModuleMountPins {
+    owners: Vec<u64>,
+}
+
+impl Drop for ModuleMountPins {
+    fn drop(&mut self) {
+        let unpin = MODULE_MOUNT_PIN_HOOKS.lock().unpin;
+        for owner in &self.owners {
+            unpin(*owner);
+        }
+    }
+}
+
+/// Pin every module that owns what this mount mounts: the
+/// filesystem's own owner, if any, and the owner of the block device
+/// named by the mount source, if any. Returns the guard the new
+/// `Mount` carries, or an error refusing the mount when an owner is
+/// going away. The pins are taken before the mount-table lock, so no
+/// lock order is introduced with the module registry.
+fn mount_module_pins(
+    fs: &Arc<dyn FsInstance>,
+    devname: Option<&str>,
+) -> Result<Option<Arc<ModuleMountPins>>, FsError> {
+    let mut owners: Vec<u64> = Vec::new();
+    if let Some(owner) = fs.owner_module() {
+        owners.push(owner);
+    }
+    let (resolve_disk_owner, pin, unpin) = {
+        let hooks = MODULE_MOUNT_PIN_HOOKS.lock();
+        (hooks.resolve_disk_owner, hooks.pin, hooks.unpin)
+    };
+    if let Some(name) = devname {
+        if let Some(owner) = resolve_disk_owner(name) {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+    for (i, owner) in owners.iter().enumerate() {
+        if !pin(*owner) {
+            for taken in &owners[..i] {
+                unpin(*taken);
+            }
+            return Err(FsError::Busy);
+        }
+    }
+    if owners.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Arc::new(ModuleMountPins { owners })))
+    }
+}
+
 pub struct Mount {
     pub path: alloc::string::String,
     pub fs: Arc<dyn FsInstance>,
@@ -4055,6 +4188,11 @@ pub struct Mount {
     /// mount the kernel made without one, which reports its filesystem's
     /// name. A filesystem with `show_devname` reports that instead.
     devname: Option<Arc<str>>,
+    /// Hold on the module(s) owning this mount's filesystem or block
+    /// device, taken at attach and released when this mount goes away
+    /// (see [`mount_module_pins`]). `None` for mounts over built-in
+    /// filesystems and devices.
+    module_pins: Option<Arc<ModuleMountPins>>,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -4309,6 +4447,10 @@ impl Mount {
             flags: core::sync::atomic::AtomicU64::new(self.flags()),
             group_id: core::sync::atomic::AtomicU64::new(self.group_id()),
             devname: self.devname.clone(),
+            // A reattachment shares the source mount's hold on its
+            // owning module(s): the pin is per attachment, and this
+            // is a new attachment over the same filesystem.
+            module_pins: self.module_pins.clone(),
         }
     }
 
@@ -5290,6 +5432,9 @@ impl MountNamespace {
                 group_id: core::sync::atomic::AtomicU64::new(m.group_id()),
                 // `clone_mnt`: `mnt->mnt_devname = old->mnt_devname`.
                 devname: m.devname.clone(),
+                // A namespace clone is a new attachment over the same
+                // filesystem, so it shares the source mount's hold.
+                module_pins: m.module_pins.clone(),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -6315,6 +6460,9 @@ impl VfsRegistry {
             flags
         };
         let root = pathwalk::Dentry::root(arc.root());
+        // Pins are taken before the mount-table lock, so no lock order
+        // is introduced with the module registry.
+        let module_pins = mount_module_pins(&arc, None)?;
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6331,6 +6479,7 @@ impl VfsRegistry {
                 // already-shared parent is handled by the attach path, not here.
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: None,
+                module_pins,
             },
             Placement::Beneath,
         );
@@ -6420,6 +6569,9 @@ impl VfsRegistry {
         };
         let handle: Cap<MountPoint, Write> = Cap::<MountPoint, Write>::bootstrap();
         let root = pathwalk::Dentry::root(fs.root());
+        // Pins are taken before the mount-table lock, so no lock order
+        // is introduced with the module registry.
+        let module_pins = mount_module_pins(&fs, devname)?;
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6436,6 +6588,7 @@ impl VfsRegistry {
                 // already-shared parent is handled by the attach path, not here.
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: devname.map(Arc::from),
+                module_pins,
             },
             placement,
         );
@@ -6795,6 +6948,9 @@ impl VfsRegistry {
                 ),
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname,
+                // The reattached old root shares the covering mount's
+                // hold on its owning module(s).
+                module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
             },
             None => {
                 let top = q
