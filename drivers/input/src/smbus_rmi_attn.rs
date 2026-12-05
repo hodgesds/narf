@@ -148,10 +148,10 @@ use narf_input::rmi4::TouchpadReport;
 use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
-    apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
-    read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe, Rmi4PumpState,
-    Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
-    F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
+    apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, flip_y_axis,
+    issue_f01_reset, read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe,
+    Rmi4PumpState, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
+    F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
 };
 use crate::smbus_rmi::{
     probe_smbus_rmi_with_state, SmbusRmiSessionState, SmbusRmiTransport, SMBUS_RMI_DEFAULT_ADDR,
@@ -387,6 +387,14 @@ pub fn service_attn(
     }
     let buttons = read_smbus_rmi_buttons(transport, probe, sources);
 
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum — the same bounds the pump normalises
+    // against. Flipped here, at contact construction, not in the
+    // shared pump: the Elan caller shares that pump and its
+    // contacts arrive already flipped from the Elan decoder.
+    let bounds = probe.sensor_bounds();
+    let max_y = bounds.y_max;
+
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
     if f12_mask != 0 && sources & f12_mask != 0 {
@@ -410,7 +418,7 @@ pub fn service_attn(
                     .map(|o| Rmi4Contact {
                         present: o.present && o.is_touching_finger(),
                         x: o.x as i32,
-                        y: o.y as i32,
+                        y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
                     })
                     .collect();
@@ -451,7 +459,7 @@ pub fn service_attn(
                         .map(|f| Rmi4Contact {
                             present: f.present,
                             x: f.x as i32,
-                            y: f.y as i32,
+                            y: flip_y_axis(f.y as i32, max_y),
                             pressure: 0,
                         })
                         .collect();

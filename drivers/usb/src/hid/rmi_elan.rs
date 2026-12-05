@@ -131,9 +131,10 @@ use narf_input_driver::{
     },
     hid_rmi::{self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport},
     rmi4_core::{
-        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function, walk_pdt_page,
-        F01ProductInfo, F12SensorInfo, F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL,
-        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED,
+        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
+        flip_y_axis, walk_pdt_page, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30Query,
+        Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+        F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
         RMI4_FALLBACK_MAX_COUNT,
     },
 };
@@ -734,8 +735,8 @@ pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u8)> {
 }
 
 /// Probed RMI4 device: the PDT table plus the functions the pump
-/// needs, the F$30 GPIO count, the F$12 sensor limits, and the
-/// interrupt-source map.
+/// needs, the F$30 GPIO count, the F$11/F$12 sensor limits, and
+/// the interrupt-source map.
 #[derive(Debug)]
 pub struct RmiProbe {
     pub table: Vec<PdtEntry>,
@@ -750,6 +751,13 @@ pub struct RmiProbe {
     /// (issue #2778) — the pump never runs on placeholder
     /// maxima — so a `Some` here is always a real decode.
     pub f12_sensor: Option<F12SensorInfo>,
+    /// Decoded F$11 sensor limits (`None` when the device has
+    /// no F$11 function or the query reads failed — the pump
+    /// falls back to the 12-bit field placeholder then). Needed
+    /// for the Y flip (issue #2789): the flip axis is the
+    /// sensor maximum of whichever 2D function the frame came
+    /// from.
+    pub f11_sensor: Option<F11SensorInfo>,
     pub interrupt_map: Vec<(u8, u8)>,
 }
 
@@ -798,10 +806,9 @@ impl RmiProbe {
         // F$12 sensor limits (issue #2778): a failed decode
         // fails the probe — Linux fails the F$12 function probe
         // instead of binding it on placeholder maxima, and
-        // this probe never decodes F$11, so a dropped F$12
-        // leaves no usable sensor. (The USB pump's F$11 path
-        // runs on hardcoded 0x0FFF ranges; adding USB F$11
-        // decode is not #2778.)
+        // a dropped F$12 leaves no usable sensor (a device
+        // exposes one touch sensor; the F$11 decode below is
+        // for F$11-only parts).
         let f12_sensor = match f12.as_ref() {
             Some(f) => match decode_f12_sensor(transport, f) {
                 Ok(info) => Some(info),
@@ -816,6 +823,10 @@ impl RmiProbe {
             },
             None => None,
         };
+        // F$11 sensor limits, same best-effort shape: the Y
+        // flip (issue #2789) needs the F$11 maxima on F$11-only
+        // parts.
+        let f11_sensor = f11.as_ref().and_then(|f| decode_f11_sensor(transport, f));
         Ok(Self {
             table,
             product,
@@ -825,8 +836,28 @@ impl RmiProbe {
             f30,
             f30_gpio_count,
             f12_sensor,
+            f11_sensor,
             interrupt_map,
         })
+    }
+
+    /// Sensor-maximum X/Y: F$12 preferred (a device never
+    /// exposes both as its touch sensor); field-width fallbacks
+    /// when nothing decoded. Mirrors
+    /// `rmi4_core::Rmi4DeviceProbe::sensor_axis_maxima` — the
+    /// same axis the shared pump flips Y against (issue #2789).
+    pub fn sensor_axis_maxima(&self) -> (u16, u16) {
+        if let Some(f12) = self.f12_sensor {
+            return (f12.max_x, f12.max_y);
+        }
+        if let Some(f11) = self.f11_sensor {
+            return (f11.max_x, f11.max_y);
+        }
+        if self.f12.is_some() {
+            (RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_F12_MAX)
+        } else {
+            (RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F11_MAX)
+        }
     }
 
     /// Maximum F$12 objects the sensor reports. A probe that
@@ -1045,6 +1076,13 @@ fn pump_rmi_report(
         return 0;
     };
     let sources = attn.interrupt_sources;
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum of whichever 2D function produced the frame
+    // — the same axis the shared pump flips against. The flip
+    // happens at contact construction, not in `emit_contacts`:
+    // the Elan-native path shares that emitter and its contacts
+    // are already flipped in `ElanFinger::decode`.
+    let max_y = probe.sensor_axis_maxima().1 as i32;
     let (contacts, btn) = {
         let mut t = transport.lock();
         let t: &mut dyn Rmi4Transport = &mut **t;
@@ -1075,7 +1113,7 @@ fn pump_rmi_report(
                         .map(|o| PumpContact {
                             present: o.present && o.is_touching_finger(),
                             x: o.x as i32,
-                            y: o.y as i32,
+                            y: flip_y_axis(o.y as i32, max_y),
                             pressure: o.z as i32,
                         })
                         .collect();
@@ -1109,7 +1147,7 @@ fn pump_rmi_report(
                         .map(|f| PumpContact {
                             present: f.present,
                             x: f.x as i32,
-                            y: f.y as i32,
+                            y: flip_y_axis(f.y as i32, max_y),
                             pressure: 0,
                         })
                         .collect();
@@ -2985,6 +3023,80 @@ pub(crate) mod tests {
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_attn_pump_emits_touch_events
     );
+
+    fn smoke_rmi_attn_pump_flips_y() -> TestResult {
+        // Linux `flip_y` (issue #2789): the fixture's F$12
+        // maxima are 0x1234 x 0x2345, so a raw (0x0100, 0x0200)
+        // finger lands at (0x0100, 0x2145) — y = 0x2345 - 0x0200
+        // — on the ring (the pump normalises against the
+        // 0..0xFFFF field range, so the flipped value passes
+        // through unchanged) and the release replays the same
+        // flipped position.
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let probe = match RmiProbe::probe(&mut transport) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        if probe.sensor_axis_maxima() != (0x1234, 0x2345) {
+            return TestResult::Fail("probe must decode the F$12 sensor maxima");
+        }
+        let binding = rmi_binding_for_test(probe, transport);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // ATTN report: F12 sources (bits 1-2 = 0x06) + one F12
+        // finger object at (0x0100, 0x0200), pressure 0x40.
+        let attn: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x01, // object type: FINGER
+            0x00,
+            0x01, // X = 0x0100
+            0x00,
+            0x02, // Y = 0x0200
+            0x40, // Z
+            0x05, // Wx
+            0x06, // Wy
+        ];
+        let pushed = pump_report(&binding, &attn);
+        if pushed < 1 {
+            return TestResult::Fail("ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down && t.x == 0x0100 && t.y == 0x2145 => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x0100/0x2145 (Y flipped)"),
+            None => return TestResult::Fail("no TouchEvent in ring after ATTN pump"),
+        }
+        // An all-absent ATTN (F12 sources set, object type NONE)
+        // releases the slot at the same flipped position.
+        let release: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x00, // object type: NONE
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let pushed2 = pump_report(&binding, &release);
+        if pushed2 < 1 {
+            return TestResult::Fail("release ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up && t.x == 0x0100 && t.y == 0x2145 => {}
+            Some(_) => return TestResult::Fail("expected Up at 0x0100/0x2145 (Y flipped)"),
+            None => return TestResult::Fail("no TouchEvent for release ATTN"),
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_rmi_attn_pump_flips_y);
 
     fn smoke_rmi_attn_pump_multi_source_ten_objects() -> TestResult {
         let fake = FakeUsbHidIo::new(rmi_page_image());

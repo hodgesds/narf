@@ -1804,8 +1804,8 @@ pub(crate) async fn pump_rmi_attn(
 ) {
     use crate::rmi4_core::{
         decode_f12_data1, f01_device_control_byte, f12_packed_object_count, find_function,
-        F01DeviceStatus, Rmi4Contact, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
-        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
+        flip_y_axis, F01DeviceStatus, Rmi4Contact, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
+        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
     };
     use narf_input::rmi4::TouchpadReport;
 
@@ -1848,6 +1848,14 @@ pub(crate) async fn pump_rmi_attn(
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
     let buttons = read_rmi_buttons(session, probe, sources).await;
+
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum — the same bounds the pump normalises
+    // against. Flipped here, at contact construction, not in the
+    // shared pump: the Elan caller shares that pump and its
+    // contacts arrive already flipped from the Elan decoder.
+    let bounds = probe.sensor_bounds();
+    let max_y = bounds.y_max;
 
     // F$12 (modern 2D sensor) takes precedence — a device never
     // exposes both F$11 and F$12 as its touch sensor.
@@ -1897,7 +1905,7 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|o| Rmi4Contact {
                         present: o.present && o.is_touching_finger(),
                         x: o.x as i32,
-                        y: o.y as i32,
+                        y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
                     })
                     .collect();
@@ -1944,7 +1952,7 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|f| Rmi4Contact {
                         present: f.present,
                         x: f.x as i32,
-                        y: f.y as i32,
+                        y: flip_y_axis(f.y as i32, max_y),
                         pressure: 0,
                     })
                     .collect();

@@ -1552,6 +1552,12 @@ pub const RMI4_PUMP_MAX_SLOTS: usize = 10;
 /// caller's axis ranges for the global ring and passes them raw
 /// to the evdev frame (libinput maps them through the caps'
 /// `EVIOCGABS` ranges, as the PTP path does).
+///
+/// Y arrives already flipped into the Linux frame: RMI callers
+/// apply [`flip_y_axis`] at construction (issue #2789 — Linux
+/// `axis_align.flip_y`), and Elan callers pass coordinates the
+/// Elan decoder already flipped. The pump itself flips nothing,
+/// so the two transports cannot double-flip each other.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rmi4Contact {
     pub present: bool,
@@ -1579,6 +1585,24 @@ pub struct Rmi4PumpState {
     last_pos: [(i32, i32); RMI4_PUMP_MAX_SLOTS],
     evdev: MtEvdevState,
     last_buttons: (bool, bool, bool),
+}
+
+/// Flip one raw sensor Y into Linux's `flip_y` frame.
+///
+/// Linux sets `axis_align.flip_y = true` in the RMI platform
+/// data for every laptop transport — hid-rmi
+/// (`drivers/hid/hid-rmi.c::rmi_hid_pdata`) and the PS/2
+/// InterTouch companion that feeds rmi-smbus
+/// (`drivers/input/mouse/synaptics.c::synaptics_create_intertouch`)
+/// — and the shared 2D-sensor core applies it as `y = max_y - y`
+/// (`drivers/input/rmi4/rmi_2d_sensor.c::rmi_2d_sensor_abs_process`)
+/// before tracking, clipping, or reporting. The sensor reports Y
+/// top-down; without the flip the cursor moves inverted on the
+/// vertical axis relative to Linux on the same panel (issue
+/// #2789). `y_max` is the decoded sensor maximum, not the field
+/// width — the callers pass the probe's sensor maxima.
+pub fn flip_y_axis(y: i32, y_max: i32) -> i32 {
+    y_max - y
 }
 
 impl Rmi4PumpState {

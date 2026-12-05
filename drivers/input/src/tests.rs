@@ -4893,12 +4893,15 @@ mod i2c_hid_touch_smokes {
                 };
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
             // Phase 1: single-source ATTN (F$12 only) — fast path.
+            // The finger sits off-centre (raw 0x1000/0x1000) so
+            // the Linux `flip_y` (issue #2789) is visible: raw Y
+            // 0x1000 flips to 0x3000 against the 0x4000 maximum.
             let mut attn1 = [0u8; 10];
             attn1[0] = 0x0C;
             attn1[1] = 0x01;
             attn1[2] = 0x01; // FINGER
             attn1[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
-            attn1[5..7].copy_from_slice(&0x2000u16.to_le_bytes());
+            attn1[5..7].copy_from_slice(&0x1000u16.to_le_bytes());
             attn1[7] = 0x80;
             let attn1 = match AttnReport::decode(&attn1) {
                 Some(a) => a,
@@ -4906,12 +4909,12 @@ mod i2c_hid_touch_smokes {
             };
             crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, &node)
                 .await;
-            // Raw 0x1000/0x2000 scaled through the decoded
-            // sensor maxima (0..0x2000 / 0..0x4000) → 0x7FFF
-            // on both axes.
+            // Raw 0x1000/0x1000 through the decoded sensor
+            // maxima (0..0x2000 / 0..0x4000) with Y flipped
+            // (0x4000 - 0x1000 = 0x3000) → 0x7FFF / 0xBFFF.
             match pop_touch() {
-                Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0x7FFF => {}
-                Some(_) => return TestResult::Fail("phase 1: expected Down at 0x7FFF/0x7FFF"),
+                Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0xBFFF => {}
+                Some(_) => return TestResult::Fail("phase 1: expected Down at 0x7FFF/0xBFFF"),
                 None => return TestResult::Fail("phase 1: no TouchEvent in ring"),
             }
             // Phase 2: multi-source ATTN (F$12 + F$30) — the
@@ -6482,6 +6485,30 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_emits_mapped_buttons);
+
+/// Linux `flip_y` (issue #2789): `y = max_y - y` against the
+/// decoded sensor maximum — the top edge maps to 0, the bottom
+/// edge maps to `max_y`, and a mid-panel contact is mirrored,
+/// not clamped. The RMI pumps apply this at contact
+/// construction; the shared pump itself flips nothing (the Elan
+/// caller shares it with already-flipped coordinates).
+fn smoke_rmi4_flip_y_axis() -> TestResult {
+    use crate::rmi4_core::flip_y_axis;
+    if flip_y_axis(200, 1000) != 800 {
+        return TestResult::Fail("flip_y_axis(200, 1000) must be 800");
+    }
+    if flip_y_axis(0, 1000) != 1000 {
+        return TestResult::Fail("flip_y_axis(0, 1000) must be 1000 (top edge)");
+    }
+    if flip_y_axis(1000, 1000) != 0 {
+        return TestResult::Fail("flip_y_axis(1000, 1000) must be 0 (bottom edge)");
+    }
+    if flip_y_axis(0x2000, 0xFFFF) != 0xDFFF {
+        return TestResult::Fail("flip_y_axis(0x2000, 0xFFFF) must be 0xDFFF");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_flip_y_axis);
 
 // ── HID multi-touch class driver smokes ──────────────────────────
 //
@@ -11771,8 +11798,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("ATTN service pushed 0 events");
         }
         match pop_touch() {
-            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0x2000 => {}
-            Some(_) => return TestResult::Fail("expected Down at 0x1000/0x2000"),
+            // Linux `flip_y` (issue #2789): the fixture's F$12
+            // maxima fall back to 0xFFFF, so the raw
+            // 0x1000/0x2000 finger lands at 0x1000/0xDFFF
+            // (y = 0xFFFF - 0x2000).
+            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0xDFFF => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x1000/0xDFFF"),
             None => return TestResult::Fail("no TouchEvent in ring after ATTN"),
         }
         // The service's first bus read after the probe must be
@@ -12035,16 +12066,22 @@ mod smbus_rmi_smokes {
         if pushed != 5 {
             return TestResult::Fail("F$11 ATTN must push exactly 5 TouchEvents");
         }
-        // Slots 0–4 in order, all Down, positions strictly
-        // increasing (distinct decoded fingers; the exact
-        // scaled values are pinned at the parse level).
+        // Slots 0–4 in order, all Down; X strictly increasing
+        // with slot while Y strictly decreases — the raw
+        // finger Y values increase with slot (0x200 + 16i) and
+        // the pump flips them against the sensor maximum
+        // (Linux `flip_y`, issue #2789), so the reported Y
+        // runs the other way. The exact scaled values are
+        // pinned at the parse level.
         let mut prev_x = -1i32;
-        let mut prev_y = -1i32;
+        let mut prev_y = i32::MAX;
         for slot in 0..5 {
             match pop_touch() {
                 Some(t) if t.state == TouchState::Down && t.slot == slot => {
-                    if t.x <= prev_x || t.y <= prev_y {
-                        return TestResult::Fail("finger positions must increase with slot");
+                    if t.x <= prev_x || t.y >= prev_y {
+                        return TestResult::Fail(
+                            "finger X must increase and Y must decrease with slot",
+                        );
                     }
                     prev_x = t.x;
                     prev_y = t.y;
