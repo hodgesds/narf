@@ -431,15 +431,31 @@ pub(super) fn tcp_send_all(
     tcb: u32,
     user_ptr: u64,
     len: usize,
+    resumed_timeo: Option<u64>,
+) -> SendAll {
+    tcp_send_all_with(ctx, sock, tcb, len, resumed_timeo, |done, want| {
+        // SAFETY: the caller validated the whole user range; the guarded
+        // copy still reports a racing unmap.
+        unsafe { copy_from_user_vec(user_ptr + done as u64, want) }
+    })
+}
+
+/// The same progress, timeout and signal handling for a scalar buffer or an
+/// imported iovec iterator. `copy` stages only the next bounded byte range;
+/// a parked retry resumes after the prefix already accepted by TCP.
+pub(super) fn tcp_send_all_with(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    tcb: u32,
+    len: usize,
     mut resumed_timeo: Option<u64>,
+    mut copy: impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
 ) -> SendAll {
     const CHUNK: usize = 1 << 20;
     let mut done = sock_progress_take(ctx, sock).min(len);
     while done < len {
         let want = core::cmp::min(CHUNK, len - done);
-        // SAFETY: the caller validated the whole user range; the guarded
-        // copy still reports a racing unmap.
-        let payload = match unsafe { copy_from_user_vec(user_ptr + done as u64, want) } {
+        let payload = match copy(done, want) {
             Ok(p) => p,
             Err(_) if done > 0 => return SendAll::Done(done),
             Err(e) => return SendAll::Err(crate::socket::SockError::Stack(e as i32)),

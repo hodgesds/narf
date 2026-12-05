@@ -88,6 +88,36 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     }
 
+    // The blocking TCP path above already preserves protocol errnos.
+    // Nonblocking write must do so too: FileOps::write cannot carry a TCP
+    // reset/timeout and would otherwise collapse it into EINVAL.
+    if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
+        if sock.kernel_tcb_id().is_some() {
+            // SAFETY: the complete source range was validated above; this
+            // bounded guarded copy still catches a racing unmap.
+            let payload = match unsafe { copy_from_user_vec(user_ptr, count.min(1 << 20)) } {
+                Ok(payload) => payload,
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno as i64));
+                    return;
+                }
+            };
+            match sock.dispatch_op(crate::socket::SocketOp::Send {
+                buf: &payload, flags: 0, addr: None,
+            }) {
+                crate::socket::SocketOpResult::Ok(n) => ctx.set_return(SyscallReturn::ok(n)),
+                crate::socket::SocketOpResult::Err(error) => {
+                    if error == crate::socket::SockError::Pipe {
+                        raise_signal_pending(task, 13);
+                    }
+                    ctx.set_return(errno_ret(error.errno() as i64));
+                }
+                _ => ctx.set_return(errno_ret(EINVAL)),
+            }
+            return;
+        }
+    }
+
     // Linux `fdget_pos`: only FMODE_ATOMIC_POS files lock their position.
     let _position_guard = if !endpoint.description.locks_position(endpoint.ops.as_ref()) {
         None

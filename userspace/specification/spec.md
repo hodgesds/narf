@@ -955,6 +955,13 @@ preserve exact filesystem errors before progress, return an accepted prefix
 after progress, and distinguish blocking, `O_NONBLOCK`/`EAGAIN`, interrupting
 signals/`EINTR`, and broken-pipe `SIGPIPE`/`EPIPE`. A writev no larger than
 `PIPE_BUF` reaches a pipe as one write transaction across iovec boundaries.
+Kernel-TCP `readv` and `writev`, and nonblocking scalar `write`, preserve
+the protocol errno directly, matching Linux `sock_read_iter` and
+`sock_write_iter`: connection reset, timeout and unreachable errors remain
+distinct from `EINVAL`. Vectors use bounded staging across iovec boundaries;
+blocking TCP writes retain their accepted prefix across readiness waits,
+signals and `SO_SNDTIMEO`, while nonblocking writes return a short count or
+`EAGAIN` and an `EPIPE` write raises `SIGPIPE`.
 Scalar and vector reads, including positioned reads, invoke
 `FileOps::read_with_options` with current retained-description `O_NONBLOCK`
 status immediately before each call. Aliased `dup`/`F_SETFL` changes after

@@ -5,6 +5,33 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Stage one byte range of an already imported vector. No user pointer is
+/// retained by TCP; guarded copies still catch an unmap after import.
+fn gather_tcp_iovecs(
+    iovecs: &[ImportedRwIovec],
+    mut offset: usize,
+    len: usize,
+) -> Result<alloc::vec::Vec<u8>, u64> {
+    let mut payload = alloc::vec::Vec::with_capacity(len);
+    for iov in iovecs {
+        if offset >= iov.len {
+            offset -= iov.len;
+            continue;
+        }
+        let n = (iov.len - offset).min(len - payload.len());
+        if n != 0 {
+            // SAFETY: iovec import validated the source range; the guarded
+            // copy reports a racing unmap before these bytes are queued.
+            payload.extend_from_slice(&unsafe { copy_from_user_vec(iov.base + offset as u64, n) }?);
+        }
+        offset = 0;
+        if payload.len() == len {
+            break;
+        }
+    }
+    Ok(payload)
+}
+
 /// Linux writev(2), flattened into bounded kernel chunks. Import validates all
 /// iovecs before the first write; a small whole vector reaches a pipe as one
 /// FileOps call, preserving PIPE_BUF atomicity across iovec boundaries.
@@ -56,6 +83,45 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;
+    }
+
+    // sock_write_iter calls TCP directly, preserving its errno rather than
+    // translating it through FileOps. A blocking vector shares the scalar
+    // TCP send loop, including progress across waits and SO_SNDTIMEO.
+    if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
+        if let Some(tcb) = sock.kernel_tcb_id() {
+            use handler_sys_socket_recv::SendAll;
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+            let result = if nonblock {
+                match gather_tcp_iovecs(&iovecs, 0, count.min(1 << 20)) {
+                    Ok(payload) => match narf_net::tcp_stack::send_errno(tcb, &payload) {
+                        Ok(n) => SendAll::Done(n),
+                        Err(errno) if errno == EAGAIN as i32 => SendAll::WouldBlock,
+                        Err(errno) => SendAll::Err(crate::socket::SockError::from_stack(errno)),
+                    },
+                    Err(errno) => SendAll::Err(crate::socket::SockError::Stack(errno as i32)),
+                }
+            } else {
+                handler_sys_socket_recv::tcp_send_all_with(
+                    ctx, &sock, tcb, count, resumed,
+                    |done, want| gather_tcp_iovecs(&iovecs, done, want),
+                )
+            };
+            match result {
+                SendAll::Done(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
+                SendAll::WouldBlock => handler_sys_socket_send::socket_send_would_block(
+                    ctx, fd_num, 0, sock.as_ref(), resumed,
+                ),
+                SendAll::Err(error) => {
+                    if error == crate::socket::SockError::Pipe {
+                        raise_signal_pending(task, 13);
+                    }
+                    ctx.set_return(errno_ret(error.errno() as i64));
+                }
+            }
+            return;
+        }
     }
 
     if let Some(pipe) = crate::pipe::Endpoint::from_file(endpoint.ops.as_ref()) {
