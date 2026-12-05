@@ -25,6 +25,7 @@
 //! Registration is idempotent by name: a second probe replaces the
 //! hook instead of registering a duplicate resume pass.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 
