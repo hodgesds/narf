@@ -9,7 +9,15 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-const BASE: u64 = 0x0000_0084_0000_0000;
+// PML4[1] PDPT[0]: the private user-binary subtree of a fresh user PML4.
+// The old base (0x84_0000_0000, PDPT[16]) sat on a kernel high-MMIO 1 GiB
+// huge page that `new_user_pml4` copies into every user AS (PDPT[1..512]),
+// and `map_4kb_demand` refuses a 4 KiB leaf under a live huge page
+// (`EncounteredHugePage`) — so any test here that installed a leaf at the
+// old base failed on x86_64 even with a real root (#2887; #2678 fixed only
+// the earlier empty-root failure). PDPT[0] is the one entry left private
+// for user mappings; `guard_tests` uses the same base for faulted spaces.
+const BASE: u64 = 0x0000_0080_0010_0000;
 
 #[derive(Default)]
 struct Count(AtomicUsize);
