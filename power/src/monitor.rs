@@ -145,6 +145,76 @@ pub fn poll_once() -> LaptopStateSnapshot {
     snap
 }
 
+/// Invalidate the cached snapshot — the `update_time = 0`
+/// equivalent: after this call [`latest`] returns `None` until the
+/// next poll re-reads the providers live, so nothing serves
+/// pre-suspend battery / AC data. The AC / lid baselines and the
+/// poll counter are deliberately kept: the resume re-poll diffs
+/// against the pre-suspend baseline, so a plug / unplug or lid
+/// transition that happened while asleep is still caught and fed
+/// to the service intake instead of being re-seeded away.
+/// (Refs #2737; Linux `battery.c:1531-1545` zeroes `update_time`
+/// on resume and re-reads info + state + alarm on
+/// `PM_POST_SUSPEND`.)
+pub fn invalidate() {
+    MONITOR.lock().latest = None;
+}
+
+/// Compare the battery fields of a pre-suspend snapshot against a
+/// freshly re-read one. Returns `(info_changed, state_changed)`.
+/// `None` on either side (no battery, or a silent provider)
+/// compares unequal only when the other side has a value — a
+/// battery that appears or disappears across suspend is an info
+/// change, not a silent no-op. No pre-suspend baseline at all
+/// (first poll never ran) compares as no change: there is nothing
+/// a transition could be measured against.
+fn diff_battery(old: &Option<LaptopStateSnapshot>, new: &LaptopStateSnapshot) -> (bool, bool) {
+    let Some(old) = old else {
+        return (false, false);
+    };
+    (
+        old.battery_info != new.battery_info,
+        old.battery_state != new.battery_state,
+    )
+}
+
+/// Resume-time re-read — the tree's `PM_POST_SUSPEND` equivalent
+/// (Refs #2737): invalidate the cached snapshot, re-read `_PSR`
+/// (AC) and `_BIX` / `_BST` (battery) live, feed any sleep-time
+/// AC / lid transition into the service intake, and fan out a
+/// battery notify on a genuine info / state change. Returns the
+/// fresh snapshot.
+///
+/// Runs from the [`crate::system_pm`] async resume hook (see
+/// [`crate::resume`]), after the synchronous device fan-out has
+/// restored the transports — the same phase Linux's
+/// `acpi_battery_resume` / `acpi_ac_resume` run in. The AC side
+/// additionally resyncs `power::ac`'s `last_present` cache via
+/// [`crate::ac::resume`], which notifies only on change.
+///
+/// The battery notify goes through the existing
+/// [`crate::battery::notify`] fan-out (0x80 status / 0x81 info);
+/// the uevent push that would carry it to userspace is #2724's
+/// scope, not this lane's — the re-read + state update alone
+/// closes the staleness gap, and the next 5 s poll would have
+/// caught the change anyway.
+pub fn resume_refresh() -> LaptopStateSnapshot {
+    let old = latest();
+    invalidate();
+    let _ = crate::ac::resume();
+    let snap = poll_once();
+    let (info_changed, state_changed) = diff_battery(&old, &snap);
+    if info_changed {
+        crate::battery::notify(0x81);
+        log_transition("power-monitor: battery info changed across resume");
+    }
+    if state_changed {
+        crate::battery::notify(0x80);
+        log_transition("power-monitor: battery status changed across resume");
+    }
+    snap
+}
+
 /// The most recent snapshot the watcher produced, if it has polled at
 /// least once. Cheap (a clone of the cached snapshot); never evaluates
 /// AML, so diagnostics and the UI read this instead of polling the
@@ -192,4 +262,237 @@ fn log_transition(line: &str) {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     *MONITOR.lock() = MonitorState::default();
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn test_info(last_full: u32) -> narf_acpi::battery::BatteryInfo {
+        use narf_acpi::battery::{BatteryTech, PowerUnit};
+        narf_acpi::battery::BatteryInfo {
+            power_unit: PowerUnit::MilliWatt,
+            design_capacity: 50_000,
+            last_full_capacity: last_full,
+            technology: BatteryTech::Secondary,
+            design_voltage_mv: 12_000,
+            design_capacity_warning: 5_000,
+            design_capacity_low: 2_500,
+            model_number: "Model-X".into(),
+            serial_number: "SN-1".into(),
+            battery_type: "LIon".into(),
+            oem_info: "ACME".into(),
+        }
+    }
+
+    fn test_state(remaining: u32, discharging: bool) -> narf_acpi::battery::BatteryState {
+        use narf_acpi::battery::BatteryStatus;
+        narf_acpi::battery::BatteryState {
+            status: BatteryStatus(if discharging {
+                BatteryStatus::DISCHARGING
+            } else {
+                BatteryStatus::CHARGING
+            }),
+            present_rate: 1_000,
+            remaining_capacity: remaining,
+            present_voltage_mv: 11_200,
+        }
+    }
+
+    fn smoke_monitor_resume_diff_battery() -> TestResult {
+        // Pure old-vs-new comparison over synthetic snapshots — no
+        // globals, no AML. (Refs #2737.)
+        let snap_with = |info: Option<narf_acpi::battery::BatteryInfo>,
+                         state: Option<narf_acpi::battery::BatteryState>| {
+            LaptopStateSnapshot {
+                battery_info: info,
+                battery_state: state,
+                ..Default::default()
+            }
+        };
+
+        // No pre-suspend baseline: nothing to measure a change
+        // against, so no notify either way.
+        let new = snap_with(Some(test_info(47_000)), Some(test_state(23_500, true)));
+        if diff_battery(&None, &new) != (false, false) {
+            return TestResult::Fail("missing baseline must compare as no change");
+        }
+        // Identical snapshots: no change.
+        let old = Some(new.clone());
+        if diff_battery(&old, &new) != (false, false) {
+            return TestResult::Fail("identical snapshots must compare as no change");
+        }
+        // State-only change (drained further): status, not info.
+        let drained = snap_with(Some(test_info(47_000)), Some(test_state(20_000, true)));
+        if diff_battery(&old, &drained) != (false, true) {
+            return TestResult::Fail("remaining-capacity change must be a state change only");
+        }
+        // Info-only change (last-full recalibrated): info, not state.
+        let recalibrated = snap_with(Some(test_info(46_000)), Some(test_state(23_500, true)));
+        if diff_battery(&old, &recalibrated) != (true, false) {
+            return TestResult::Fail("last-full change must be an info change only");
+        }
+        // Battery appears / disappears across suspend: both change.
+        let empty = snap_with(None, None);
+        if diff_battery(&Some(empty.clone()), &new) != (true, true) {
+            return TestResult::Fail("battery appearing must change info and state");
+        }
+        if diff_battery(&old, &empty) != (true, true) {
+            return TestResult::Fail("battery disappearing must change info and state");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/monitor", smoke_monitor_resume_diff_battery);
+
+    fn smoke_monitor_invalidate_keeps_baseline() -> TestResult {
+        // `invalidate` clears the cached snapshot (the
+        // `update_time = 0` equivalent) without resetting the
+        // monitor's poll state — the resume re-poll must diff
+        // against the pre-suspend baseline, not re-seed it.
+        // (Refs #2737.)
+        crate::service::__reset_for_test();
+        __reset_for_test();
+
+        // No cached snapshot yet; invalidate is a no-op, not a panic.
+        invalidate();
+        if latest().is_some() {
+            return TestResult::Fail("invalidate must not fabricate a snapshot");
+        }
+        // One poll caches; invalidate clears the cache but keeps
+        // the poll counter (the observable proxy for "monitor
+        // state was not reset wholesale").
+        let polls_before = poll_count();
+        let _ = poll_once();
+        if latest().is_none() {
+            return TestResult::Fail("poll_once must cache a snapshot");
+        }
+        if poll_count() != polls_before + 1 {
+            return TestResult::Fail("poll_once must advance the poll counter by one");
+        }
+        let polls_after_poll = poll_count();
+        invalidate();
+        if latest().is_some() {
+            return TestResult::Fail("invalidate must clear the cached snapshot");
+        }
+        if poll_count() != polls_after_poll {
+            return TestResult::Fail("invalidate must keep the poll counter");
+        }
+        crate::service::__reset_for_test();
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("power/monitor", smoke_monitor_invalidate_keeps_baseline);
+
+    fn smoke_monitor_resume_refresh_rereads_battery() -> TestResult {
+        // End-to-end resume re-read over fake providers: seed a
+        // pre-suspend baseline, change the readings as if the
+        // battery drained and the AC was plugged in while asleep,
+        // then `resume_refresh` must return the fresh values and
+        // fan out exactly one status notify. (Refs #2737.)
+        use alloc::sync::Arc;
+        use alloc::vec::Vec;
+        use narf_acpi::ac_adapter::AcAdapterState;
+
+        crate::service::__reset_for_test();
+        __reset_for_test();
+        crate::battery::__reset_for_test();
+        crate::ac::__reset_for_test();
+
+        let battery_reading = Arc::new(IrqSafeSpinLock::new((
+            test_info(47_000),
+            test_state(23_500, true),
+        )));
+        let ac_reading = Arc::new(IrqSafeSpinLock::new(AcAdapterState::Offline));
+        let bat = battery_reading.clone();
+        let acr = ac_reading.clone();
+        let cap = crate::bootstrap_power_authority();
+        let providers = crate::service::StateProviders {
+            battery: Some(Arc::new(move || {
+                let (info, state) = bat.lock().clone();
+                Some((info, state))
+            })),
+            ac_adapter: Some(Arc::new(move || Some(*acr.lock()))),
+            ..Default::default()
+        };
+        if crate::service::register_state_providers(&cap, providers).is_err() {
+            return TestResult::Fail("register_state_providers rejected the bootstrap cap");
+        }
+
+        let events: Arc<IrqSafeSpinLock<Vec<crate::battery::BatteryTripEvent>>> =
+            Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let ev = events.clone();
+        crate::battery::subscribe(move |e| {
+            ev.lock().push(*e);
+        });
+
+        // First poll seeds the pre-suspend baseline and feeds nothing.
+        let first = poll_once();
+        if first.battery_state.map(|s| s.remaining_capacity) != Some(23_500) {
+            return TestResult::Fail("seeding poll must read the initial _BST");
+        }
+        if latest().is_none() {
+            return TestResult::Fail("seeding poll must cache a snapshot");
+        }
+        if !events.lock().is_empty() {
+            return TestResult::Fail("seeding poll must not notify");
+        }
+
+        // Sleep-time change: battery drained, AC plugged in.
+        *battery_reading.lock() = (test_info(47_000), test_state(20_000, true));
+        *ac_reading.lock() = AcAdapterState::Online;
+
+        let snap = resume_refresh();
+        if snap.battery_state.map(|s| s.remaining_capacity) != Some(20_000) {
+            return TestResult::Fail("resume_refresh must re-read _BST");
+        }
+        if snap.ac_adapter != Some(AcAdapterState::Online) {
+            return TestResult::Fail("resume_refresh must re-read _PSR");
+        }
+        if latest().is_none() {
+            return TestResult::Fail("resume_refresh must re-cache the fresh snapshot");
+        }
+        {
+            let evs = events.lock();
+            if evs.len() != 1 || evs[0] != crate::battery::BatteryTripEvent::StatusChanged {
+                return TestResult::Fail(
+                    "state-only change across resume must fan out exactly one StatusChanged",
+                );
+            }
+        }
+
+        // Second resume: info change (last-full recalibrated) plus
+        // a further state change — InfoChanged first, then
+        // StatusChanged.
+        *battery_reading.lock() = (test_info(46_000), test_state(19_000, true));
+        let _ = resume_refresh();
+        {
+            let evs = events.lock();
+            if evs.len() != 3
+                || evs[1] != crate::battery::BatteryTripEvent::InfoChanged
+                || evs[2] != crate::battery::BatteryTripEvent::StatusChanged
+            {
+                return TestResult::Fail(
+                    "info+state change must fan out InfoChanged then StatusChanged",
+                );
+            }
+        }
+
+        // Third resume: nothing changed — no further notify.
+        let _ = resume_refresh();
+        if events.lock().len() != 3 {
+            return TestResult::Fail("unchanged resume must not notify");
+        }
+
+        crate::service::__reset_for_test();
+        __reset_for_test();
+        crate::battery::__reset_for_test();
+        crate::ac::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/monitor",
+        smoke_monitor_resume_refresh_rereads_battery
+    );
 }

@@ -52,7 +52,11 @@ pub enum BatteryTech {
 }
 
 /// Decoded battery info (static).
-#[derive(Clone, Debug)]
+///
+/// `PartialEq` lets the resume re-read compare a freshly read
+/// `_BIX` / `_BIF` against the pre-suspend snapshot and notify
+/// only on a genuine info change (Refs #2737).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatteryInfo {
     pub power_unit: PowerUnit,
     /// Design capacity in `power_unit` × mAh (or mWh). 0xFFFFFFFF

@@ -47,6 +47,7 @@ pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;
 pub mod psci;
+pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod s2idle;
@@ -354,6 +355,14 @@ pub fn register_initcalls() {
         // the boot path — the slow / hangy EC evaluation that earned
         // the old BISECT-DISABLED stub cannot wedge boot.
         monitor::start_watcher();
+        InitResult::Ok
+    });
+    // Battery / AC resume re-read (Refs #2737): register the
+    // `PM_POST_SUSPEND` hook that invalidates the monitor's cached
+    // snapshot and re-reads `_BIX` / `_BST` + `_PSR` on every S3 /
+    // s2idle resume. Registration only — no AML is evaluated here.
+    narf_init::register(Stage::Late, "power-battery-ac-resume", || {
+        resume::install_resume_hook();
         InitResult::Ok
     });
     // ACPI battery / thermal-zone / AC adapter discovery. These walk
