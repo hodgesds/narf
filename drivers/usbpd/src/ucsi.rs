@@ -177,6 +177,12 @@ fn publish(connector: &Connector) {
                 // both registries at creation. The sysfs bridge reads only
                 // TYPEC_REGISTRY, so without this UCSI connectors were
                 // invisible in /sys/class/typec despite live firmware state.
+                //
+                // Deliberately no mux binding here (#1213): firmware owns
+                // PD policy and the mux on ACPI laptops, and Linux UCSI
+                // never touches a mux (zero `mux` matches in
+                // `drivers/usb/typec/ucsi/ucsi.c`). Only the TCPC path
+                // binds, via `typec_class::bind_mux`.
                 narf_drivers_extcon::class::register(c.clone());
                 narf_drivers_extcon::typec_class::typec_register(c.clone());
                 list.push((connector.ppm.clone(), connector.number, c.clone()));

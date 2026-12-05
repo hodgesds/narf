@@ -24,6 +24,15 @@ Creation sites publish a `TypecConnector` through BOTH `class::register` and
 `populate_typec_class` reads only `TYPEC_REGISTRY`. `typec_register` has no
 dedup, so the exactly-once creation rule is what keeps one `port<N>` per
 connector.
+Board muxes register under their connector's stable name via
+`typec_class::register_mux` (Linux `typec_mux_register`, mux.c:435) and
+are looked up by `typec_class::lookup_mux` (Linux
+`fwnode_typec_mux_get`, mux.c:320); `typec_class::bind_mux` binds the
+registered mux at TCPC publication (`publish_tcpc_connector`, Linux
+`tcpm_mux_set`, tcpm.c:1219). A connector with no registered mux keeps
+`mux: None` — no mux is invented, and no board wiring is assumed. The
+UCSI path never binds: firmware owns the mux there, and Linux UCSI
+never touches one (zero `mux` matches in `drivers/usb/typec/ucsi/ucsi.c`).
 
 ## 4. Invariants
 
