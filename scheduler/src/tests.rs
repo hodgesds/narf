@@ -3913,6 +3913,33 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_pluggable_scheduler_policy);
 
+// The debugfs `sched/policy` knob installs built-ins by name
+// (`install_builtin_policy`, scheduling-policies.md §6): an unknown name is
+// refused with `UnknownPolicy` before any state changes, a known name
+// installs, and the default is restored so later smokes start clean.
+fn smoke_install_builtin_policy_by_name() -> TestResult {
+    use crate::{current_scheduler_name, install_builtin_policy, SchedulerError};
+
+    if current_scheduler_name() != Some("class") {
+        return TestResult::Fail("default scheduler is not 'class'");
+    }
+    if install_builtin_policy("bogus") != Err(SchedulerError::UnknownPolicy) {
+        return TestResult::Fail("install_builtin_policy accepted an unknown name");
+    }
+    if current_scheduler_name() != Some("class") {
+        return TestResult::Fail("rejected install changed the installed policy");
+    }
+    if install_builtin_policy("fifo").is_err() || current_scheduler_name() != Some("fifo") {
+        let _ = install_builtin_policy("class");
+        return TestResult::Fail("install_builtin_policy(fifo) did not install");
+    }
+    if install_builtin_policy("class").is_err() || current_scheduler_name() != Some("class") {
+        return TestResult::Fail("install_builtin_policy did not restore class");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_install_builtin_policy_by_name);
+
 fn smoke_scheduler_strict_class_order() -> TestResult {
     use crate::{
         install_scheduler, spawn_with_spec, ClassScheduler, SchedClass, SchedPolicy, TaskSpec,

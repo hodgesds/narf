@@ -6,8 +6,9 @@
 //!
 //! Drives the [`crate::debugfs::DebugFs`] `FsInstance`/`DirOps`/`FileOps`
 //! surface directly (no VFS): the `wake_next` / `wake_preempt` feature flags
-//! round-trip through write→state→read, and the read-only reflectors
-//! (`policy`, `steal_strategy`) render a value yet reject writes.
+//! and the `policy` selector round-trip through write→state→read, and the
+//! read-only reflectors (`quantum_unit`, `steal_strategy`, `classes`)
+//! render a value yet reject writes.
 
 extern crate alloc;
 
@@ -105,7 +106,7 @@ fn smoke_debugfs_wake_next_toggle() -> TestResult {
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_wake_next_toggle);
 
 fn smoke_debugfs_reflectors_are_read_only() -> TestResult {
-    for name in ["policy", "quantum_unit", "steal_strategy", "classes"] {
+    for name in ["quantum_unit", "steal_strategy", "classes"] {
         let file = match sched_knob(name) {
             Some(f) => f,
             None => return TestResult::Fail("reflector knob missing"),
@@ -196,6 +197,64 @@ fn smoke_debugfs_policy_lists_options() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_policy_lists_options);
+
+// The `policy` selector is writable (scheduling-policies.md §6): writing one
+// of the four built-in names installs it (the read-back brackets it first),
+// an unknown name fails with EINVAL and leaves the installed policy
+// untouched, and the file reports mode 0644. Restores the previously
+// installed policy so later smokes start clean.
+fn smoke_debugfs_policy_write_selects() -> TestResult {
+    let file = match sched_knob("policy") {
+        Some(f) => f,
+        None => return TestResult::Fail("sched/policy knob missing"),
+    };
+    if file.stat().mode.perms != 0o644 {
+        return TestResult::Fail("sched/policy mode is not 0644");
+    }
+    let initial = match narf_scheduler::current_scheduler_name() {
+        Some(name) => name,
+        None => return TestResult::Fail("no scheduler installed"),
+    };
+    // Pick a built-in that is not the installed one, so the swap is observable.
+    let other = if initial == "fifo" {
+        "priority"
+    } else {
+        "fifo"
+    };
+    if poll_once(file.write(0, other.as_bytes())).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("write of a built-in name failed");
+    }
+    if narf_scheduler::current_scheduler_name() != Some(other) {
+        let _ = narf_scheduler::install_builtin_policy(initial);
+        return TestResult::Fail("policy write did not install the named policy");
+    }
+    let mut expected = String::from("[");
+    expected.push_str(other);
+    expected.push(']');
+    if !read_str(&file).starts_with(&expected) {
+        let _ = narf_scheduler::install_builtin_policy(initial);
+        return TestResult::Fail("policy read did not bracket the newly installed policy");
+    }
+    // Unknown names fail with EINVAL and change nothing.
+    match poll_once(file.write(0, b"bogus")) {
+        Some(Err(FsError::InvalidData)) => {}
+        _ => {
+            let _ = narf_scheduler::install_builtin_policy(initial);
+            return TestResult::Fail("policy write accepted an unknown name");
+        }
+    }
+    if narf_scheduler::current_scheduler_name() != Some(other) {
+        let _ = narf_scheduler::install_builtin_policy(initial);
+        return TestResult::Fail("rejected policy write changed the installed policy");
+    }
+    if narf_scheduler::install_builtin_policy(initial).is_err()
+        || narf_scheduler::current_scheduler_name() != Some(initial)
+    {
+        return TestResult::Fail("policy write test did not restore the initial policy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/debugfs", smoke_debugfs_policy_write_selects);
 
 // The `classes` file tracks the `policy` file: under the ClassScheduler it
 // lists the dispatched classes in rank order; under any other policy it

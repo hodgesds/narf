@@ -182,7 +182,11 @@ class, affinity and safe context-switch checks remain authoritative.
 `install_scheduler(&cap, impl)` performs a cap-gated rolling swap;
 `current_scheduler_name()` reflects the active policy. Boot arg
 `sched_policy=<fifo|priority|class|eevdf>` and the writable debugfs
-`sched/policy` knob select among the built-ins. The default (installed by
+`sched/policy` knob select among the built-ins. The debugfs knob writes
+through `install_builtin_policy(name)` — the same rolling swap, restricted
+to the four built-ins, with unknown names refused (`UnknownPolicy`) before
+any state changes; it mints no capability (see #2683 for the open
+cap-gated-path design point). The default (installed by
 `install_default_if_unset`) is `class`; `fifo` remains available as the naive,
 zero-accounting reference and for A/B measurement.
 
