@@ -1700,14 +1700,6 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         result
     }
 
-    /// OA on the media GT's OAM unit (Linux `xe_oa` per-unit streams):
-    /// passthroughs to the inner GuCGt, whose `prepare_oa` selected the
-    /// OAM register map for this GuC's media role. Unit-1 sessions route
-    /// here from `gt_runtime::oa_control` / `oa_read`.
-    pub(crate) fn prepare_oa(&mut self) -> Result<(), narf_filesystem::FsError> {
-        self.gt.prepare_oa()
-    }
-
     pub(crate) fn oa_begin(
         &mut self,
         session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
