@@ -1959,11 +1959,24 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_filesystem::page_cache::set_default_capacity_pages(s.total / 2);
             narf_filesystem::page_cache::set_low_watermark_pages(s.total / 32);
 
-            // Install the central reclaim watermarks (min/low/high) from total
-            // RAM — the single free-memory pressure signal the reclaim
-            // subsystem (direct reclaim, future kswapd) keys off. See
-            // memory/src/reclaim.rs. Sized here for the same reason as above.
-            narf_memory::reclaim::init_watermarks(s.total);
+            // Install the central reclaim watermarks (min/low/high) — the
+            // single free-memory pressure signal the reclaim subsystem
+            // (direct reclaim, future kswapd) keys off. See
+            // memory/src/reclaim.rs. The watermarks are per address zone
+            // (Dma32/Normal) since Phase 1; `init_watermarks_from_allocator`
+            // also installs the auto-sized lowmem reserve
+            // (max(64 MiB, Dma32/256)). Sized from the allocator's live
+            // per-zone totals (managed pages only), not from `s.total`,
+            // which includes reserved frames that are not in any zone.
+            narf_memory::reclaim::init_watermarks_from_allocator();
+            // Lowmem-reserve override: `lowmem_reserve=<MiB>` on the kernel
+            // command line replaces the auto-sized Dma32 reserve; `0` or
+            // absent keeps the auto size. See memory/src/reclaim.rs.
+            if let Some(mib) = narf_boot::args()
+                .parse_value::<u64>(narf_memory::reclaim::LOWMEM_RESERVE_CMDLINE_KEY)
+            {
+                narf_memory::reclaim::set_lowmem_reserve_mib(mib);
+            }
             // Start the kswapd-analogue: proactive background reclaim on the
             // cooperative executor (sleep_pumps), rate-limited to ~100 ms, so
             // memory pressure is relieved BEFORE an allocation fails rather

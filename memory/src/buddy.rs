@@ -1920,6 +1920,11 @@ impl BuddyZone {
         self.free_frames
     }
 
+    /// Number of managed frames in this zone (free + allocated).
+    pub fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
     /// Number of free buddy blocks at `order` (not base pages), summed
     /// across every migratetype partition.
     pub fn free_block_count(&self, order: u8) -> usize {

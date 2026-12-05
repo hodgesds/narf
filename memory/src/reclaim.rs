@@ -100,12 +100,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::buddy::{Zone, NUM_ZONES};
 use crate::{PhysAddr, VirtAddr};
 
-// ── Free-memory watermarks (Linux-shaped) ──────────────────────────
+// ── Free-memory watermarks (Linux-shaped, per zone) ─────────────
 //
-// `min`/`low`/`high`, in pages, sized from total RAM at boot. They are
-// the single pressure signal a real reclaimer keys off:
+// `min`/`low`/`high`, in pages, sized PER ADDRESS ZONE from that
+// zone's own total RAM at boot (Linux `struct zone._watermark[]`,
+// `include/linux/mmzone.h:959`). They are the per-zone pressure
+// signal a real reclaimer keys off:
 //   * free ≥ high  — comfortable; background reclaim (kswapd) stops here.
 //   * free < low   — reclaim should run (foreground/background).
 //   * free < min   — emergency: direct reclaim before an allocation may
@@ -115,14 +118,23 @@ use crate::{PhysAddr, VirtAddr};
 // spuriously reclaims.
 //
 // Sizing mirrors Linux's shape (min scales with √RAM, clamped to a
-// band; low = 5/4·min; high = 3/2·min) without consulting its source.
+// band; low = 5/4·min; high = 3/2·min) without consulting its source —
+// the same `derive_band` math the single global triple used before
+// zoning (Phase 1, Lane B), now applied per zone.
+//
+// The pre-zone global accessors (`watermark_min()` et al.) are kept as
+// cross-zone aggregates — `min_free_kbytes` is the sum of per-zone
+// mins, as in Linux's `setup_per_zone_wmarks` — so `/proc/sys/vm` and
+// the existing tests keep their meaning. Zone-scoped decisions
+// (reserve gates, kswapd wakeups) use the `_zone` variants.
 
-static WMARK_MIN: AtomicU64 = AtomicU64::new(0);
-static WMARK_LOW: AtomicU64 = AtomicU64::new(0);
-static WMARK_HIGH: AtomicU64 = AtomicU64::new(0);
-/// Total usable page count, recorded at `init_watermarks` so the low/high band
-/// can be re-derived whenever `min` or the scale factor changes at runtime.
-static WMARK_TOTAL_PAGES: AtomicU64 = AtomicU64::new(0);
+static WMARK_MIN: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZONES];
+static WMARK_LOW: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZONES];
+static WMARK_HIGH: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZONES];
+/// Usable page count per zone, recorded at `init_watermarks` so the
+/// low/high band can be re-derived whenever `min` or the scale factor
+/// changes at runtime.
+static WMARK_TOTAL_PAGES: [AtomicU64; NUM_ZONES] = [const { AtomicU64::new(0) }; NUM_ZONES];
 
 /// Lower clamp on `min` (pages): keep at least ~2 MiB free even on
 /// tiny memories so an allocation storm always has a little headroom.
@@ -141,32 +153,114 @@ const WMARK_SCALE_MIN: u64 = 1;
 const WMARK_SCALE_MAX: u64 = 3000;
 static WMARK_SCALE_FACTOR: AtomicU64 = AtomicU64::new(WMARK_SCALE_DEFAULT);
 
-/// Compute + install the free-memory watermarks from the total usable
-/// page count. Call once, at boot, after the frame allocator reports
-/// its total. `min = clamp(4·√total, floor, ceil)`, then low/high per
-/// [`derive_band`] at the current scale factor.
-pub fn init_watermarks(total_pages: usize) {
-    WMARK_TOTAL_PAGES.store(total_pages as u64, Ordering::Relaxed);
-    let min = (total_pages as u64)
+/// `min` for a zone of `total_pages` pages: `clamp(4·√total, floor,
+/// ceil)` — the pre-zone boot sizing, per zone. An empty zone (no
+/// managed pages) gets `min` 0: a zone with no RAM has nothing to
+/// protect, and a floored `min` would make every check on it report a
+/// breach.
+fn zone_min_for(total_pages: u64) -> u64 {
+    if total_pages == 0 {
+        return 0;
+    }
+    total_pages
         .isqrt()
         .saturating_mul(4)
-        .clamp(WMARK_MIN_FLOOR_PAGES, WMARK_MIN_CEIL_PAGES);
-    WMARK_MIN.store(min, Ordering::Relaxed);
-    recompute_low_high();
+        .clamp(WMARK_MIN_FLOOR_PAGES, WMARK_MIN_CEIL_PAGES)
+}
+
+/// Boot entry point: install per-zone watermarks + the lowmem reserve
+/// from the frame allocator's live per-zone totals (managed pages
+/// only — reserved/boot frames are not in any zone, so they must not
+/// size the bands). Prefer this at boot; [`init_watermarks`] is the
+/// compat entry that splits a given total by live proportions.
+pub fn init_watermarks_from_allocator() {
+    init_watermarks_zoned(
+        crate::frame::zone_total(Zone::Dma32),
+        crate::frame::zone_total(Zone::Normal),
+    );
+}
+
+/// Compute + install the free-memory watermarks from the total usable
+/// page count. Call once, at boot, after the frame allocator reports
+/// its total. The total is split across zones by the allocator's live
+/// per-zone totals, so each zone's band is sized from its own RAM;
+/// when the allocator reports no zone totals yet (unit-test context)
+/// the whole total is treated as Normal, the pre-zone behaviour.
+/// Boot code should prefer [`init_watermarks_from_allocator`], which
+/// sizes from managed pages exactly instead of splitting a total that
+/// may include reserved frames; this entry stays for callers that only
+/// know a total (and for tests that drive the watermarks with a fake
+/// total to force a pressure state).
+pub fn init_watermarks(total_pages: usize) {
+    let dma32 = crate::frame::zone_total(Zone::Dma32) as u64;
+    let normal = crate::frame::zone_total(Zone::Normal) as u64;
+    let (dma32_pages, normal_pages) = if dma32 + normal == 0 {
+        (0, total_pages as u64)
+    } else {
+        let total = total_pages as u64;
+        let dma32_pages = total.saturating_mul(dma32) / (dma32 + normal);
+        (dma32_pages, total - dma32_pages)
+    };
+    init_watermarks_zoned(dma32_pages as usize, normal_pages as usize);
+}
+
+/// Install per-zone watermarks from explicit per-zone totals.
+/// [`init_watermarks`] is the boot entry point; this is the direct
+/// form for callers that already know the split.
+pub fn init_watermarks_zoned(dma32_pages: usize, normal_pages: usize) {
+    install_zone_watermarks(Zone::Dma32, dma32_pages as u64);
+    install_zone_watermarks(Zone::Normal, normal_pages as u64);
+    // The lowmem reserve is sized from the Dma32 total; install the
+    // auto size here so one boot call arms both the watermarks and the
+    // reserve. The `lowmem_reserve=` cmdline override replaces it after.
+    init_lowmem_reserve(dma32_pages);
+}
+
+/// Install one zone's band from its total: `min` per [`zone_min_for`],
+/// then low/high per [`derive_band`] at the current scale factor.
+fn install_zone_watermarks(zone: Zone, total_pages: u64) {
+    WMARK_TOTAL_PAGES[zone.index()].store(total_pages, Ordering::Relaxed);
+    WMARK_MIN[zone.index()].store(zone_min_for(total_pages), Ordering::Relaxed);
+    recompute_low_high_zone(zone);
 }
 
 /// Runtime override of the `min` free-page reserve — the analogue of
-/// Linux's `vm.min_free_kbytes` sysctl. `low`/`high` are re-derived
-/// from it (see [`derive_band`]), so tuning this one knob shifts the
-/// whole reclaim band. Clamped to the same [floor, ceil] band as the
-/// boot auto-sizing. Intended to back a future
+/// Linux's `vm.min_free_kbytes` sysctl. The total is distributed
+/// across zones in proportion to their totals (remainder to Normal),
+/// mirroring Linux's `setup_per_zone_wmarks`; `low`/`high` are
+/// re-derived per zone (see [`derive_band`]), so tuning this one knob
+/// shifts the whole reclaim band. Each zone's share is clamped to the
+/// same [floor, ceil] band as the boot auto-sizing, except a zone with
+/// no managed pages, which keeps `min` 0. The distributed sum can
+/// exceed the requested total when a tiny zone's share rounds up to the
+/// floor; realistic guests round-trip exactly. Intended to back a future
 /// `/proc/sys/vm/min_free_kbytes` write.
 pub fn set_min_free_pages(min_pages: u64) {
-    WMARK_MIN.store(
-        min_pages.clamp(WMARK_MIN_FLOOR_PAGES, WMARK_MIN_CEIL_PAGES),
-        Ordering::Relaxed,
+    let total = min_pages.clamp(
+        WMARK_MIN_FLOOR_PAGES,
+        WMARK_MIN_CEIL_PAGES * NUM_ZONES as u64,
     );
-    recompute_low_high();
+    let dma32_total = WMARK_TOTAL_PAGES[Zone::Dma32.index()].load(Ordering::Relaxed);
+    let normal_total = WMARK_TOTAL_PAGES[Zone::Normal.index()].load(Ordering::Relaxed);
+    let grand = dma32_total + normal_total;
+    let dma32_share = if grand == 0 {
+        0
+    } else {
+        total.saturating_mul(dma32_total) / grand
+    };
+    set_min_free_pages_zone(Zone::Dma32, dma32_share, dma32_total);
+    set_min_free_pages_zone(Zone::Normal, total - dma32_share, normal_total);
+}
+
+/// Install one zone's share of a [`set_min_free_pages`] total.
+fn set_min_free_pages_zone(zone: Zone, share: u64, zone_total: u64) {
+    let min = if zone_total == 0 {
+        0
+    } else {
+        share.clamp(WMARK_MIN_FLOOR_PAGES, WMARK_MIN_CEIL_PAGES)
+    };
+    WMARK_MIN[zone.index()].store(min, Ordering::Relaxed);
+    recompute_low_high_zone(zone);
 }
 
 /// Runtime override of the watermark scale factor — the analogue of Linux's
@@ -186,16 +280,22 @@ pub fn watermark_scale_factor() -> u64 {
     WMARK_SCALE_FACTOR.load(Ordering::Relaxed)
 }
 
-/// Re-derive and install `low`/`high` from the live `min`, total pages, and
-/// scale factor. Called whenever any input changes.
+/// Re-derive and install `low`/`high` for every zone from the live
+/// `min`, total pages, and scale factor. Called whenever any input changes.
 fn recompute_low_high() {
+    recompute_low_high_zone(Zone::Dma32);
+    recompute_low_high_zone(Zone::Normal);
+}
+
+/// Re-derive and install `low`/`high` for one zone.
+fn recompute_low_high_zone(zone: Zone) {
     let (_, low, high) = derive_band(
-        WMARK_MIN.load(Ordering::Relaxed),
-        WMARK_TOTAL_PAGES.load(Ordering::Relaxed),
+        WMARK_MIN[zone.index()].load(Ordering::Relaxed),
+        WMARK_TOTAL_PAGES[zone.index()].load(Ordering::Relaxed),
         WMARK_SCALE_FACTOR.load(Ordering::Relaxed),
     );
-    WMARK_LOW.store(low, Ordering::Relaxed);
-    WMARK_HIGH.store(high, Ordering::Relaxed);
+    WMARK_LOW[zone.index()].store(low, Ordering::Relaxed);
+    WMARK_HIGH[zone.index()].store(high, Ordering::Relaxed);
 }
 
 /// Pure watermark-band math (no global state), mirroring Linux's
@@ -213,7 +313,7 @@ fn derive_band(min: u64, total_pages: u64, scale: u64) -> (u64, u64, u64) {
 }
 
 /// Full band from total RAM at the default scale factor. Pure; used by the
-/// watermark unit tests and mirrors what [`init_watermarks`] installs.
+/// watermark unit tests. [`init_watermarks`] applies the same math per zone.
 fn compute_watermarks(total_pages: usize) -> (u64, u64, u64) {
     let total = total_pages as u64;
     let min = total
@@ -223,17 +323,32 @@ fn compute_watermarks(total_pages: usize) -> (u64, u64, u64) {
     derive_band(min, total, WMARK_SCALE_DEFAULT)
 }
 
-/// The `min` (emergency) free-page watermark, or 0 if unconfigured.
+/// The `min` (emergency) free-page watermark for `zone`, or 0 if unconfigured.
+pub fn watermark_min_zone(zone: Zone) -> u64 {
+    WMARK_MIN[zone.index()].load(Ordering::Relaxed)
+}
+/// The `low` (start-reclaim) free-page watermark for `zone`, or 0 if unconfigured.
+pub fn watermark_low_zone(zone: Zone) -> u64 {
+    WMARK_LOW[zone.index()].load(Ordering::Relaxed)
+}
+/// The `high` (stop-reclaim) free-page watermark for `zone`, or 0 if unconfigured.
+pub fn watermark_high_zone(zone: Zone) -> u64 {
+    WMARK_HIGH[zone.index()].load(Ordering::Relaxed)
+}
+
+/// The `min` (emergency) free-page watermark summed over zones — the
+/// `min_free_kbytes` view (Linux sums per-zone mins the same way).
+/// 0 when unconfigured.
 pub fn watermark_min() -> u64 {
-    WMARK_MIN.load(Ordering::Relaxed)
+    watermark_min_zone(Zone::Dma32) + watermark_min_zone(Zone::Normal)
 }
-/// The `low` (start-reclaim) free-page watermark, or 0 if unconfigured.
+/// The `low` (start-reclaim) free-page watermark summed over zones, or 0 if unconfigured.
 pub fn watermark_low() -> u64 {
-    WMARK_LOW.load(Ordering::Relaxed)
+    watermark_low_zone(Zone::Dma32) + watermark_low_zone(Zone::Normal)
 }
-/// The `high` (stop-reclaim) free-page watermark, or 0 if unconfigured.
+/// The `high` (stop-reclaim) free-page watermark summed over zones, or 0 if unconfigured.
 pub fn watermark_high() -> u64 {
-    WMARK_HIGH.load(Ordering::Relaxed)
+    watermark_high_zone(Zone::Dma32) + watermark_high_zone(Zone::Normal)
 }
 
 /// A NUMA node's proportional share of a global watermark, sized by its
@@ -247,39 +362,209 @@ fn node_watermark_share(global: u64, node_total: u64, grand_total: u64) -> u64 {
     global.saturating_mul(node_total) / grand_total
 }
 
-/// Node `node`'s share of a live global watermark, from the frame allocator's
-/// per-node totals.
-fn node_share_of(global: u64, node: usize) -> u64 {
+/// Node `node`'s share of a live per-zone watermark, from the frame
+/// allocator's per-node-per-zone totals.
+fn node_share_of_zone(global: u64, node: usize, zone: Zone) -> u64 {
     node_watermark_share(
         global,
-        crate::frame::node_total(node) as u64,
-        WMARK_TOTAL_PAGES.load(Ordering::Relaxed),
+        crate::frame::node_zone_total(node, zone) as u64,
+        crate::frame::zone_total(zone) as u64,
     )
 }
 
-/// NUMA `node`'s share of the `min` watermark (`0` when unset).
+/// NUMA `node`'s share of `zone`'s `min` watermark (`0` when unset).
+pub fn watermark_min_node_zone(node: usize, zone: Zone) -> u64 {
+    node_share_of_zone(watermark_min_zone(zone), node, zone)
+}
+
+/// NUMA `node`'s share of `zone`'s `low` watermark (`0` when unset).
+pub fn watermark_low_node_zone(node: usize, zone: Zone) -> u64 {
+    node_share_of_zone(watermark_low_zone(zone), node, zone)
+}
+
+/// NUMA `node`'s share of `zone`'s `high` watermark (`0` when unset).
+pub fn watermark_high_node_zone(node: usize, zone: Zone) -> u64 {
+    node_share_of_zone(watermark_high_zone(zone), node, zone)
+}
+
+/// NUMA `node`'s share of the `min` watermark, summed over zones (`0` when unset).
 pub fn watermark_min_node(node: usize) -> u64 {
-    node_share_of(WMARK_MIN.load(Ordering::Relaxed), node)
+    watermark_min_node_zone(node, Zone::Dma32) + watermark_min_node_zone(node, Zone::Normal)
 }
 
-/// NUMA `node`'s share of the `low` watermark (`0` when unset).
+/// NUMA `node`'s share of the `low` watermark, summed over zones (`0` when unset).
 pub fn watermark_low_node(node: usize) -> u64 {
-    node_share_of(WMARK_LOW.load(Ordering::Relaxed), node)
+    watermark_low_node_zone(node, Zone::Dma32) + watermark_low_node_zone(node, Zone::Normal)
 }
 
-/// True when NUMA `node`'s free pages have fallen below its share of the `low`
-/// watermark — the per-node signal that its `kswapd<node>` should reclaim.
-/// `false` when watermarks are unset.
+/// True when NUMA `node`'s free pages in ANY zone have fallen below
+/// that zone's share of its `low` watermark — the per-zone signal that
+/// its `kswapd<node>` should reclaim. `false` when watermarks are unset.
 pub fn under_low_watermark_node(node: usize) -> bool {
-    let low = node_share_of(WMARK_LOW.load(Ordering::Relaxed), node);
-    low != 0 && (crate::frame::node_free(node) as u64) < low
+    under_low_watermark_node_zone(node, Zone::Dma32)
+        || under_low_watermark_node_zone(node, Zone::Normal)
 }
 
-/// Pages NUMA `node`'s kswapd should reclaim to lift it back to its share of
-/// the `high` watermark (`0` once it is at/above that share).
+/// True when NUMA `node`'s free pages in `zone` have fallen below that
+/// zone's share of its `low` watermark. `false` when watermarks are unset.
+pub fn under_low_watermark_node_zone(node: usize, zone: Zone) -> bool {
+    let low = watermark_low_node_zone(node, zone);
+    low != 0 && (crate::frame::node_zone_free(node, zone) as u64) < low
+}
+
+/// Pages NUMA `node`'s kswapd should reclaim to lift every zone back
+/// to its share of the `high` watermark (`0` once all zones are
+/// at/above their shares).
 pub fn reclaim_goal_node(node: usize) -> usize {
-    let high = node_share_of(WMARK_HIGH.load(Ordering::Relaxed), node);
-    high.saturating_sub(crate::frame::node_free(node) as u64) as usize
+    reclaim_goal_node_zone(node, Zone::Dma32) + reclaim_goal_node_zone(node, Zone::Normal)
+}
+
+/// Pages NUMA `node`'s kswapd should reclaim to lift `zone` back to
+/// its share of the `high` watermark (`0` once it is at/above that share).
+pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
+    watermark_high_node_zone(node, zone)
+        .saturating_sub(crate::frame::node_zone_free(node, zone) as u64) as usize
+}
+
+// ── Lowmem reserve (Linux `lowmem_reserve` analogue) ─────────────
+//
+// A higher-zone (Normal) allocation must not drain the low zone's
+// headroom: granting it is refused once the zone's free pages would
+// fall to or below `min + reserve` (Linux `mm/page_alloc.c:3653,3715`,
+// `__zone_watermark_ok` with `lowmem_reserve`; `setup_per_zone_lowmem_reserve`,
+// `:6492`). The reserve is what stops ordinary allocations peppering
+// the low region — with zones split, a Normal allocation never takes a
+// Dma32 frame directly, but a masked allocation that could be served
+// from Normal must not take Dma32 frames below the reserve either, and
+// a Normal allocation must not consume Normal down to nothing while
+// the low zone's headroom is what DMA32 consumers will need next.
+//
+// Sizing (Phase 1 decision, design §6 item 1):
+// `reserve = max(64 MiB, Dma32_pages / 256)` — the 1/256 ratio is
+// Linux's `sysctl_lowmem_reserve_ratio` default (`mm/page_alloc.c:232`);
+// the 64 MiB floor is the design's own example for "enough for a wifi
+// card's rings + a QMI session". Sized for the ACTIVE device set
+// (rings + QMI-class sessions for the bound hardware), NOT for every
+// compiled-in module: modules allocate DMA/low memory lazily, only
+// when probed/bound/loaded (Phase 1 record — the lazy-allocation
+// census found 0 eager consumers), so the reserve never has to cover
+// unused compiled-in modules.
+//
+// Tunable via the `lowmem_reserve=<MiB>` boot cmdline (`0` or absent =
+// auto). A zone whose `min + reserve` covers its whole total is never
+// gated — the reserve must not make a tiny zone unusable.
+
+/// Boot cmdline key for the lowmem-reserve override, in MiB
+/// (`lowmem_reserve=<MiB>`; `0` = auto-sized).
+pub const LOWMEM_RESERVE_CMDLINE_KEY: &str = "lowmem_reserve";
+/// Floor on the lowmem reserve: 64 MiB in pages (4 KiB pages).
+pub const LOWMEM_RESERVE_FLOOR_PAGES: u64 = 16_384;
+/// `lowmem_reserve` ratio: reserve is at least `Dma32_pages / 256`
+/// (Linux's `sysctl_lowmem_reserve_ratio` default).
+pub const LOWMEM_RESERVE_RATIO: u64 = 256;
+/// Parse clamp on `lowmem_reserve=<MiB>`: 1 TiB of reserve is already
+/// absurd; the clamp only stops a typo overflowing the page count.
+const LOWMEM_RESERVE_MAX_MIB: u64 = 1_048_576;
+
+/// The lowmem reserve in pages. 0 until [`init_watermarks`] installs
+/// the auto size (or the cmdline override applies); the gates treat an
+/// unset reserve exactly like the unset watermarks — inert.
+static LOWMEM_RESERVE_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// The current lowmem reserve in pages (0 when unconfigured).
+pub fn lowmem_reserve_pages() -> u64 {
+    LOWMEM_RESERVE_PAGES.load(Ordering::Relaxed)
+}
+
+/// Install the auto-sized reserve from the Dma32 total:
+/// `max(64 MiB, Dma32_pages / 256)`. Called by [`init_watermarks`];
+/// the cmdline override ([`set_lowmem_reserve_mib`]) replaces it after.
+pub fn init_lowmem_reserve(dma32_pages: usize) {
+    LOWMEM_RESERVE_PAGES.store(
+        LOWMEM_RESERVE_FLOOR_PAGES.max(dma32_pages as u64 / LOWMEM_RESERVE_RATIO),
+        Ordering::Relaxed,
+    );
+}
+
+/// Boot-cmdline override for the lowmem reserve, in MiB. `0` re-derives
+/// the auto size from the live Dma32 total; any other value installs
+/// exactly that many MiB (clamped to [`LOWMEM_RESERVE_MAX_MIB`]).
+pub fn set_lowmem_reserve_mib(mib: u64) {
+    if mib == 0 {
+        init_lowmem_reserve(crate::frame::zone_total(Zone::Dma32));
+        return;
+    }
+    LOWMEM_RESERVE_PAGES.store(
+        mib.min(LOWMEM_RESERVE_MAX_MIB)
+            .saturating_mul(1024 * 1024 / crate::PAGE_SIZE),
+        Ordering::Relaxed,
+    );
+}
+
+/// Pages still takeable from `zone` before its free pages would breach
+/// `min(zone) + reserve` — the headroom the reserve gates on.
+/// `usize::MAX` when the zone's `min` watermark is unset (gates inert
+/// until [`init_watermarks`] runs), so pre-boot allocations never trip.
+pub fn reserve_headroom(zone: Zone) -> usize {
+    let min = watermark_min_zone(zone);
+    if min == 0 {
+        return usize::MAX;
+    }
+    (crate::frame::zone_free(zone) as u64).saturating_sub(min + lowmem_reserve_pages()) as usize
+}
+
+/// `true` when granting a `2^order`-page allocation from `zone` would
+/// leave its free pages at or below `min(zone) + reserve` — the
+/// lowmem-reserve refusal for higher-zone (Normal) allocations.
+/// Always `false` for Dma32: a DMA32 allocation may consume the
+/// reserve — it is theirs to use, and failing one for the reserve's
+/// sake would be the failure the reserve exists to prevent. Also
+/// `false` when the zone's `min + reserve` covers its whole total (a
+/// degenerate tiny zone the reserve would otherwise make unusable) and
+/// while watermarks are unset.
+pub fn zone_alloc_breaches_reserve(zone: Zone, order: u8) -> bool {
+    if zone != Zone::Normal {
+        return false;
+    }
+    let min = watermark_min_zone(zone);
+    if min == 0 {
+        return false;
+    }
+    // A zone smaller than its own reserve is never gated: blocking
+    // every allocation there would make the zone unusable rather than
+    // protected.
+    if min + lowmem_reserve_pages() >= crate::frame::zone_total(zone) as u64 {
+        return false;
+    }
+    reserve_headroom(zone) <= (1usize << order)
+}
+
+/// `true` when a masked allocation that could be served from Normal
+/// must not take Dma32 frames: granting `2^order` pages from Dma32
+/// would leave its free pages at or below `min(Dma32) + reserve`.
+/// A true 32-bit request (no Normal leg) is never blocked by this —
+/// see [`zone_alloc_breaches_reserve`]: the reserve is the DMA32
+/// consumers' to use. `false` while watermarks are unset and when the
+/// Dma32 zone is degenerate (see above).
+pub fn dma32_leg_blocked_by_reserve(order: u8) -> bool {
+    let min = watermark_min_zone(Zone::Dma32);
+    if min == 0 {
+        return false;
+    }
+    if min + lowmem_reserve_pages() >= crate::frame::zone_total(Zone::Dma32) as u64 {
+        return false;
+    }
+    reserve_headroom(Zone::Dma32) <= (1usize << order)
+}
+
+/// Test-only: install an explicit reserve in pages, bypassing the MiB
+/// cmdline form. Kernel tests drive the reserve to the floor to prove
+/// the gates trip; callers must restore the saved value — the runner
+/// executes tests sequentially, so a leaked test reserve would gate
+/// every later test's Normal allocations.
+#[doc(hidden)]
+pub fn __set_lowmem_reserve_pages_for_test(pages: u64) {
+    LOWMEM_RESERVE_PAGES.store(pages, Ordering::Relaxed);
 }
 
 // ── Swappiness (vm.swappiness analogue) ────────────────────────────
@@ -328,28 +613,56 @@ pub fn split_reclaim_target(target: usize, swappiness: u64) -> (usize, usize) {
     (anon_share, file_share)
 }
 
-/// `true` when free memory has fallen below the `low` watermark — the
-/// signal that reclaim should run. `false` when watermarks are unset.
+/// `true` when free memory in ANY zone has fallen below that zone's
+/// `low` watermark — the signal that reclaim should run. `false` when
+/// watermarks are unset.
 pub fn under_low_watermark() -> bool {
-    let low = WMARK_LOW.load(Ordering::Relaxed);
-    low != 0 && (crate::frame_stats().free as u64) < low
+    under_low_watermark_zone(Zone::Dma32) || under_low_watermark_zone(Zone::Normal)
 }
 
-/// `true` when free memory is below the `min` (emergency) watermark —
-/// the point at which an allocation path should reclaim before failing.
+/// `true` when free memory in `zone` has fallen below its `low` watermark.
+/// `false` when watermarks are unset.
+pub fn under_low_watermark_zone(zone: Zone) -> bool {
+    let low = watermark_low_zone(zone);
+    low != 0 && (crate::frame::zone_free(zone) as u64) < low
+}
+
+/// `true` when free memory in ANY zone is below its `min` (emergency)
+/// watermark — the point at which an allocation path should reclaim
+/// before failing.
 pub fn under_min_watermark() -> bool {
-    let min = WMARK_MIN.load(Ordering::Relaxed);
-    min != 0 && (crate::frame_stats().free as u64) < min
+    under_min_watermark_zone(Zone::Dma32) || under_min_watermark_zone(Zone::Normal)
+}
+
+/// `true` when free memory in `zone` is below its `min` watermark.
+/// `false` when watermarks are unset.
+pub fn under_min_watermark_zone(zone: Zone) -> bool {
+    let min = watermark_min_zone(zone);
+    min != 0 && (crate::frame::zone_free(zone) as u64) < min
 }
 
 /// `true` when a userspace-backing allocation must be refused to keep the
-/// `min` watermark reserve intact for the kernel. Refuse once granting one
-/// more page would drop free below `min` (i.e. `free <= min`), reserving the
-/// `min` band for kernel/atomic allocations so they never fail under userspace
-/// memory pressure. Returns `false` (never blocks) when watermarks are unset.
+/// aggregate `min` watermark reserve intact for the kernel. Refuse once
+/// granting one more page would drop total free below total `min` (i.e.
+/// `free <= min`), reserving the `min` band for kernel/atomic allocations
+/// so they never fail under userspace memory pressure. Returns `false`
+/// (never blocks) when watermarks are unset. This is the cross-zone
+/// aggregate; zone-scoped callers use
+/// [`zone_user_alloc_would_breach_reserve`].
 pub fn user_alloc_would_breach_reserve() -> bool {
-    let min = WMARK_MIN.load(Ordering::Relaxed);
+    let min = watermark_min();
     min != 0 && (crate::frame_stats().free as u64) <= min
+}
+
+/// `true` when a userspace-backing allocation from `zone` must be
+/// refused to keep that zone's `min` reserve intact: granting one more
+/// page would drop the zone's free pages to or below its `min`.
+/// `false` when the zone's watermark is unset. The per-zone form of
+/// [`user_alloc_would_breach_reserve`], used by the zone-aware reserve
+/// gate.
+pub fn zone_user_alloc_would_breach_reserve(zone: Zone) -> bool {
+    let min = watermark_min_zone(zone);
+    min != 0 && (crate::frame::zone_free(zone) as u64) <= min
 }
 
 // ── kswapd/reaper kthread wake hook ────────────────────────────────
@@ -695,13 +1008,16 @@ pub fn wake_all_kswapd() {
 }
 
 /// Pages a reclaim pass should aim to free to reach the `high`
-/// watermark, or 0 if already at/above it (or unconfigured).
+/// watermark in every zone, or 0 if all zones are at/above it (or
+/// unconfigured).
 pub fn reclaim_goal_pages() -> usize {
-    let high = WMARK_HIGH.load(Ordering::Relaxed);
-    if high == 0 {
-        return 0;
-    }
-    high.saturating_sub(crate::frame_stats().free as u64) as usize
+    reclaim_goal_zone(Zone::Dma32) + reclaim_goal_zone(Zone::Normal)
+}
+
+/// Pages a reclaim pass should aim to free to reach `zone`'s `high`
+/// watermark, or 0 if already at/above it (or unconfigured).
+pub fn reclaim_goal_zone(zone: Zone) -> usize {
+    watermark_high_zone(zone).saturating_sub(crate::frame::zone_free(zone) as u64) as usize
 }
 
 // ── PSS-sized range reclaim planning ──────────────────────────────────────

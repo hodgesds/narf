@@ -169,6 +169,28 @@ pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `alloc_pages_zoned` on one NUMA node (cross-node fallback only when the
 /// node cannot supply the zone at all).
 pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// Per-zone free-memory watermarks (Linux `struct zone._watermark[]`,
+/// `include/linux/mmzone.h:959`): each zone sizes its own min/low/high
+/// from its own total RAM with the existing scale machinery
+/// (`min = clamp(4·√total, floor, ceil)`, low/high derived by band).
+/// `reserve_permits` is zone-aware (the requested zone's band, mapped
+/// through the early-phys ceiling); per-zone checks drive kswapd
+/// wakeups. A Normal allocation is refused once granting it would leave
+/// Normal free at or below `min + reserve` (Linux `lowmem_reserve`,
+/// `mm/page_alloc.c:3653,3715`); Dma32 allocations may consume the
+/// reserve. A masked allocation that could be served from Normal skips
+/// the Dma32 leg once it would breach `min(Dma32) + reserve`, and takes
+/// Normal instead. Reserve = max(64 MiB, Dma32_pages/256) — Linux's
+/// `lowmem_reserve_ratio` default (256) with a 64 MiB floor, sized for
+/// the active device set (modules allocate lazily) — tunable via the
+/// `lowmem_reserve=<MiB>` boot cmdline (`0` = auto). A 32-bit request
+/// fails fast when Dma32 is exhausted; no cross-zone fallback.
+pub fn watermark_min_zone(zone: Zone) -> u64;
+pub fn watermark_low_zone(zone: Zone) -> u64;
+pub fn watermark_high_zone(zone: Zone) -> u64;
+pub fn zone_free(zone: Zone) -> usize;
+pub fn zone_total(zone: Zone) -> usize;
+pub fn lowmem_reserve_pages() -> u64;
 /// Return independently owned frames; buddy batches COW shard acquisition and
 /// bounded no-allocation cache/zone publication, while alternative allocators
 /// retain the scalar default.
