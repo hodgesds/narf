@@ -45,6 +45,7 @@ use super::{
 #[derive(Copy, Clone, Debug)]
 pub enum PidExtField {
     Io,
+    ThreadIo(u64),
     Sched,
     Schedstat,
     Stack,
@@ -99,14 +100,30 @@ pub struct PidExtFile {
     /// built directly, which only tests do).
     ino: u64,
     mountinfo_generation: AtomicU64,
+    io_source: Option<Arc<dyn super::IoSource>>,
 }
 
 impl PidExtFile {
+    pub(super) fn thread_io(pid: u64, outer_tid: u64, ino: u64) -> Self {
+        let mut file = Self::new(pid, PidExtField::ThreadIo(outer_tid));
+        file.ino = ino;
+        file
+    }
+
     pub fn new(pid: u64, field: PidExtField) -> Self {
         Self {
             pid,
             field,
             ino: 0,
+            io_source: match field {
+                PidExtField::Io => super::IO_ACCOUNTING_HOOK
+                    .get()
+                    .and_then(|bind| bind(pid, None)),
+                PidExtField::ThreadIo(tid) => super::IO_ACCOUNTING_HOOK
+                    .get()
+                    .and_then(|bind| bind(pid, Some(tid))),
+                _ => None,
+            },
             mountinfo_generation: AtomicU64::new(hook_ns_mountinfo_generation(pid)),
         }
     }
@@ -208,6 +225,14 @@ impl FileOps for PidExtFile {
         let pid = self.pid;
         let field = self.field;
         Box::pin(async move {
+            if matches!(field, PidExtField::Io | PidExtField::ThreadIo(_)) {
+                let io = self
+                    .io_source
+                    .as_ref()
+                    .ok_or(FsError::NoSuchProcess)?
+                    .snapshot()?;
+                return slice_read(format_io(io).as_bytes(), offset, buf);
+            }
             if let PidExtField::TimerslackNs = field {
                 // `timerslack_ns_show` fails the read itself (EPERM), not
                 // with an empty body.
@@ -346,6 +371,17 @@ impl FileOps for PidExtFile {
                 mtime_cycles: 0,
             };
         }
+        if matches!(self.field, PidExtField::Io | PidExtField::ThreadIo(_)) {
+            return Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::File,
+                    perms: 0o400,
+                },
+                mtime_cycles: 0,
+            };
+        }
         let writable = matches!(
             self.field,
             PidExtField::OomScoreAdj
@@ -370,6 +406,9 @@ impl FileOps for PidExtFile {
     /// `Mode::FILE_RW` now means would leave these root-owned, so a task
     /// could not write its own `oom_score_adj` or `loginuid`.
     fn owners(&self) -> (u32, u32) {
+        if matches!(self.field, PidExtField::Io | PidExtField::ThreadIo(_)) {
+            return self.io_source.as_ref().map_or((0, 0), |io| io.owners());
+        }
         super::task_file_owners(self.pid)
     }
 }
@@ -416,7 +455,7 @@ pub fn lookup_pid_ext(pid: u64, name: &str) -> Option<PidExtFile> {
 
 fn render_ext(pid: u64, field: PidExtField) -> Vec<u8> {
     match field {
-        PidExtField::Io => render_io(pid).into_bytes(),
+        PidExtField::Io | PidExtField::ThreadIo(_) => unreachable!("I/O uses a fallible read"),
         PidExtField::Sched => render_sched(pid).into_bytes(),
         PidExtField::Schedstat => render_schedstat(pid).into_bytes(),
         PidExtField::Stack => render_stack(pid).into_bytes(),
@@ -506,8 +545,7 @@ fn render_ext(pid: u64, field: PidExtField) -> Vec<u8> {
 /// `vfs_read`/`vfs_write` do.
 ///
 /// Storage bytes count observed transfers on behalf of the issuing process.
-fn render_io(pid: u64) -> String {
-    let io = crate::procfs::io_accounting_for(pid);
+fn format_io(io: super::ProcessIo) -> String {
     // `proc_pid_io_accounting`: seq_printf of plain decimals.
     let mut s = String::with_capacity(160);
     for (label, value) in [
@@ -1503,6 +1541,11 @@ impl DirOps for ProcTaskTidDir {
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         match name {
+            "io" => Some(Arc::new(PidExtFile::thread_io(
+                self.pid,
+                super::pid_resolve(self.tid)?,
+                proc_pid_ino(self.ino, name),
+            ))),
             "comm" => Some(Arc::new(ProcTaskTidComm {
                 pid: self.pid,
                 tid: self.tid,
@@ -1558,7 +1601,7 @@ impl DirOps for ProcTaskTidDir {
         }
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        let files = ["comm", "mem", "stat", "stack", "syscall", "wchan"]
+        let files = ["comm", "io", "mem", "stat", "stack", "syscall", "wchan"]
             .into_iter()
             .map(|name| (name, FileType::File));
         let dirs = ["fd", "fdinfo", "ns", "net"]
@@ -1690,7 +1733,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// Smoke: `render_io` produces an "rchar:" line and a
 /// "cancelled_write_bytes:" line — the full seven-field Linux shape.
 fn smoke_io_has_rchar_line() -> TestResult {
-    let out = render_io(1);
+    let out = format_io(super::ProcessIo::default());
     if out.contains("rchar:") && out.contains("cancelled_write_bytes:") {
         TestResult::Pass
     } else {

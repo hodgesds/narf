@@ -2347,7 +2347,12 @@ mount dependencies. Partition events with a discovered filesystem UUID carry
 both the existing `DEVLINKS=/dev/disk/by-uuid/<uuid>` path and the matching
 `SYSTEMD_ALIAS`; systemd device units are driven by the udev database rather
 than by probing whether the devfs symlink resolves.
-The task layer supplies `procfs::ProcessIo` for `/proc/<pid>/io`. Read and
+The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
+seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
+use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
+live and released threads plus reaped children. Both views require ptrace
+read access with filesystem credentials and bind to the task instance.
+The task layer supplies `procfs::ProcessIo`. Read and
 write syscall counts include completed errors. Storage bytes count successful
 block transfers issued on behalf of the process, including its threads.
 Cached reads and memory files do not issue disk transfers. Kernel-originated

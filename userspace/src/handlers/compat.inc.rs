@@ -6972,6 +6972,16 @@ pub fn account_reaped_child(parent: u64, child: u64) -> narf_scheduler::TaskTime
     // the zombie leader's Task, found by TaskId. Fork mints the two
     // separately, so translate first, like proc_task_info does.
     let both = rusage_both_of_pid(child);
+    if let (Some(parent), Some(child)) = (
+        crate::task::task_get(parent),
+        pid_to_task_raw(child).and_then(crate::task::task_get),
+    ) {
+        // wait_task_zombie folds the whole reaped group into the waiter's
+        // process-wide I/O, including I/O it inherited from reaped children.
+        if !Arc::ptr_eq(&parent.io_group, &child.io_group) {
+            parent.io_group.add_reaped_child(child.io_group.snapshot());
+        }
+    }
     if let Some(group) = crate::task::process_cputime_of(parent) {
         group.add_children(both);
     }
@@ -8676,7 +8686,7 @@ pub fn proc_comm_of(pid: u64) -> Option<alloc::string::String> {
 /// so the inverse is `accept_pid_from` followed by the tid tables. A thread
 /// group LEADER has no `TASK_TO_LINUX_TID` row — its tid is its pid, which is
 /// exactly how `linux_tid_for_task` resolves it.
-fn task_of_visible_tid(tid: u64) -> Option<u64> {
+pub(crate) fn task_of_visible_tid(tid: u64) -> Option<u64> {
     let outer = accept_pid_from(current_task_id(), tid)?;
     linux_tid_to_task_raw(outer).or_else(|| pid_to_task_raw(outer))
 }

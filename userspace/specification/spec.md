@@ -2945,10 +2945,13 @@ no sampling hook, hot counter or device operation is added.
 
 ### 3.6 Process I/O accounting
 
-`handlers::io_accounting_for_pid` resolves the visible process to its registered
-task and provides `procfs::ProcessIo`. Both syscall dispatch paths contribute
-completed read/write-family calls. Block submission retains the issuing thread
-group's storage counters across asynchronous completion and process exit.
+`handlers::io_accounting_for_pid` binds the outer process and optional thread
+number to a task instance. Thread I/O files sample only that task.
+The process file sums live and released threads and inherits a child's whole
+group totals when the child is reaped. Both views are mode 0400 and read
+with the caller's ptrace filesystem credentials. Both syscall dispatch paths
+account completed read/write-family calls. Block submission retains the
+issuing thread and group storage counters across asynchronous completion.
 
 Character and syscall counters (`rchar`, `wchar`, `syscr`, `syscw`) live on each
 refcounted `Task`, start at zero for a new task (including a thread clone), and

@@ -3064,16 +3064,14 @@ fn with_thread_group(
             _ => return Err("fixture mmap failed"),
         };
 
-        for (task, pid) in [
-            (TG_LEADER_TASK, TG_GROUP),
-            (TG_THREAD_TASK, TG_GROUP),
-            (TG_OTHER_TASK, TG_OTHER_PID),
-        ] {
+        for (task, pid) in [(TG_LEADER_TASK, TG_GROUP), (TG_OTHER_TASK, TG_OTHER_PID)] {
             crate::task::release_task(task);
             let _ = crate::task::Task::new_registered(task, pid);
+            crate::handlers::register_pid_task_mapping(pid, task);
         }
-        crate::handlers::register_pid_task_mapping(TG_GROUP, TG_LEADER_TASK);
-        crate::handlers::register_pid_task_mapping(TG_OTHER_PID, TG_OTHER_TASK);
+        // CLONE_THREAD looks up the existing leader as it joins the group.
+        crate::task::release_task(TG_THREAD_TASK);
+        let _ = crate::task::Task::new_registered(TG_THREAD_TASK, TG_GROUP);
         crate::handlers::__test_register_thread(TG_THREAD_TID, TG_THREAD_TASK, TG_GROUP);
         crate::handlers::set_proc_comm(TG_LEADER_TASK, "tgleader");
 
@@ -3133,6 +3131,116 @@ fn with_thread_group(
         outcome
     })
 }
+
+/// Exercise the two directory walks used by htop, including the reader's PID
+/// namespace, and retain their nodes across a credential change and TID reuse.
+fn check_htop_io_paths(namespaced: bool) -> TestResult {
+    use alloc::string::ToString;
+    use narf_filesystem::procfs::{self, ProcFs};
+    use narf_filesystem::{FileOps, FsError, FsInstance};
+    fn expect(file: &dyn FileOps, r: u64, w: u64, cancelled: u64) -> Result<(), &'static str> {
+        let mut buf = [0; 256];
+        let n = crate::handlers::poll_blocking(file.read(0, &mut buf))
+            .and_then(Result::ok)
+            .ok_or("proc I/O read failed")?;
+        let s = alloc::format!(
+            "rchar: {r}\nwchar: {w}\nsyscr: {}\nsyscw: {}\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: {cancelled}\n",
+            u8::from(r != 0), u8::from(w != 0)
+        );
+        if file.stat().mode.perms != 0o400 || &buf[..n] != s.as_bytes() {
+            return Err("wrong I/O counters or file mode");
+        }
+        Ok(())
+    }
+    with_thread_group(namespaced, |v| {
+        procfs::install_io_accounting_hook(crate::handlers::io_accounting_for_pid);
+        let prev = procfs::__test_thread_stat_hook_swap(Some(crate::handlers::proc_thread_stat));
+        let result = (|| {
+            set_task(TG_THREAD_TASK);
+            let root = ProcFs.root();
+            let group = root.lookup_dir(&v.pid.to_string()).ok_or("missing group")?;
+            let tasks = group.lookup_dir("task").ok_or("missing task")?;
+            let group_io = group.lookup("io").ok_or("missing group I/O")?;
+            let leader = tasks
+                .lookup_dir(&v.pid.to_string())
+                .ok_or("missing leader")?;
+            let leader_io = leader.lookup("io").ok_or("missing leader I/O")?;
+            let worker = tasks
+                .lookup_dir(&v.tid.to_string())
+                .ok_or("missing worker")?;
+            if !worker.iter().any(|entry| entry.name == "io") {
+                return Err("task readdir omitted io");
+            }
+            let worker_io = worker.lookup("io").ok_or("missing worker I/O")?;
+            let alias = root
+                .lookup_dir(&v.tid.to_string())
+                .and_then(|d| d.lookup("io"))
+                .ok_or("missing /proc/TID/io")?;
+            let thread_self = root
+                .lookup_dir("thread-self")
+                .and_then(|d| d.lookup("io"))
+                .ok_or("missing thread-self/io")?;
+            let worker_task = crate::task::task_get(TG_THREAD_TASK).ok_or("missing task owner")?;
+            crate::handlers::io_account_read(TG_LEADER_TASK, 32);
+            crate::handlers::io_account_write(TG_THREAD_TASK, 64);
+            worker_task.storage_io.add_cancelled_write_bytes(4096);
+            expect(&*group_io, 32, 64, 4096)?;
+            expect(&*leader_io, 32, 0, 0)?;
+            for node in [&worker_io, &alias, &thread_self] {
+                expect(node.as_ref(), 0, 64, 4096)?;
+            }
+            if crate::handlers::io_accounting_for_pid(TG_OTHER_PID, Some(TG_THREAD_TID)).is_some() {
+                return Err("thread bound into unrelated process");
+            }
+            set_task(TG_OTHER_TASK);
+            crate::handlers::__test_set_caps(TG_OTHER_TASK, 0, 0);
+            crate::handlers::__test_set_fsids(TG_OTHER_TASK, 1000, 1000);
+            for node in [&worker_io, &group_io] {
+                if crate::handlers::poll_blocking(node.read(0, &mut [0; 128]))
+                    != Some(Err(FsError::PermissionDenied))
+                {
+                    return Err("I/O read bypassed filesystem credential check");
+                }
+            }
+            set_task(TG_LEADER_TASK);
+            crate::task::release_task(TG_THREAD_TASK);
+            // An already-submitted storage operation can finish after exit.
+            worker_task.storage_io.add_cancelled_write_bytes(4096);
+            expect(&*group_io, 32, 64, 8192)?;
+            let _ = crate::task::Task::new_registered(TG_THREAD_TASK, TG_GROUP);
+            if crate::handlers::poll_blocking(worker_io.read(0, &mut [0; 128]))
+                != Some(Err(FsError::NoSuchProcess))
+            {
+                return Err("retained I/O inode followed a recycled task number");
+            }
+            crate::task::task_get(TG_OTHER_TASK)
+                .ok_or("missing child")?
+                .storage_io
+                .add_cancelled_write_bytes(512);
+            crate::handlers::account_reaped_child(TG_LEADER_TASK, TG_OTHER_PID);
+            expect(&*group_io, 32, 64, 8704)?;
+            let body = tg_read(&alloc::format!("{}/{}/task/{}/io", v.base, v.pid, v.pid))?;
+            if !body.starts_with("rchar: 32\nwchar: 0\n") {
+                return Err("htop-style open and read returned the wrong leader counters");
+            }
+            Ok(())
+        })();
+        procfs::__test_thread_stat_hook_restore(prev);
+        result
+    })
+}
+
+fn smoke_htop_io_paths() -> TestResult {
+    check_htop_io_paths(false)
+}
+kernel_test_in!("userspace/io_accounting", smoke_htop_io_paths);
+
+#[cfg(feature = "container")]
+fn smoke_htop_io_in_pid_namespace() -> TestResult {
+    check_htop_io_paths(true)
+}
+#[cfg(feature = "container")]
+kernel_test_in!("userspace/io_accounting", smoke_htop_io_in_pid_namespace);
 
 fn tg_readlink(path: &str) -> Result<alloc::string::String, &'static str> {
     let p = alloc::format!("{}\0", path);

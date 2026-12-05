@@ -4333,7 +4333,7 @@ fn smoke_task_io_accounting_isolation_reissue_and_lifetime() -> TestResult {
         crate::handlers::io_account_read(parent, 16);
         let parent_before = io_accounting_of(parent);
 
-        // A CLONE_THREAD sibling shares a pid and storage-I/O owner, but has
+        // A CLONE_THREAD sibling shares a pid and group totals, but has
         // fresh character/syscall counters. Retaining its Arc also models a
         // procfs reader racing the removal of the task's registry reference.
         let tid = narf_scheduler::alloc_task_id().raw();
