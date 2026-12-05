@@ -45,7 +45,11 @@
 //!    and register it (issue #2799); `pump_all` routes each decoded
 //!    report through `MtDevice::pump_ptp` as well as the
 //!    relative-motion emit, so the class slot table + NSMU sweep
-//!    run on the live path.
+//!    run on the live path. The evdev node gets the same report
+//!    through the MT evdev pump
+//!    (`i2c_hid_touch::pump_ptp_report_to_evdev`, issue #2809),
+//!    so userspace sees the full slot-protocol-B MT frame — not
+//!    just the first contact the relative feed carries.
 //! 6. SET_CONFIGURATION + arm the interrupt-IN endpoint, same as the
 //!    Boot HID path.
 
@@ -61,6 +65,7 @@ use narf_input::{
     push_global, InputEvent, PointerButtons, PointerEvent,
 };
 use narf_input_driver::hid_multitouch::{self, MtClass, MtDevice};
+use narf_input_driver::i2c_hid_touch::{self, PtpPumpState};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid::identity::{apply_identity, resolve_usb_identity, BindTopology};
@@ -114,6 +119,15 @@ pub struct PtpTouchpad {
     /// pump routes each decoded report through `pump_ptp` so the
     /// class slot table + NSMU sweep run on the live path.
     pub mt: Option<Arc<MtDevice>>,
+    /// Per-device evdev MT-pump state (issue #2809): wire
+    /// contact-id → MT slot allocation plus the Scan-Time frame
+    /// accumulator for the evdev node. `pump_all` feeds every
+    /// decoded report through
+    /// `i2c_hid_touch::pump_ptp_report_to_evdev` under this lock,
+    /// so the evdev node carries the full slot-protocol-B frame
+    /// Linux `hid-multitouch` emits — every contact, not just the
+    /// first one the relative feed below tracks.
+    ptp_evdev: IrqSafeSpinLock<PtpPumpState>,
     /// Last seen primary contact's absolute position. Used to emit
     /// relative motion. `None` until the first in-range contact.
     last_xy: IrqSafeSpinLock<Option<(i32, i32)>>,
@@ -359,15 +373,24 @@ pub async fn try_bind_touchpad_already_addressed(
         .arm_interrupt_in(slot_id, dci, buf_len as u32)
         .map_err(HidError::Xhci)?;
 
-    // Register with the evdev ROUTER as a relative-motion pointer device.
-    // The PTP driver emits relative (dx, dy) via the first-contact diff,
-    // so REL_X/REL_Y is the right evdev type. Mirrors i8042_mouse.rs::init().
-    // Identity (#874) is best-effort: on descriptor-fetch failure
-    // the synthetic caps below stand and the bind proceeds.
+    // Register with the evdev ROUTER as a relative-motion pointer device
+    // with the full MT frame (issue #2809). The PTP driver emits
+    // relative (dx, dy) via the first-contact diff, so REL_X/REL_Y
+    // stays advertised for the in-kernel cursor feed — mirrors
+    // i8042_mouse.rs::init(). Identity (#874) is best-effort: on
+    // descriptor-fetch failure the synthetic caps below stand and
+    // the bind proceeds. On top of the REL base, `build_ptp_caps`
+    // layers the slot-protocol-B MT axes (ABS_MT_SLOT /
+    // TRACKING_ID / POSITION_X/Y), BTN_TOUCH, the clickpad button
+    // and the POINTER + BUTTONPAD props — the same node shape the
+    // i2c-HID PTP bind builds — so userspace (libinput) sees every
+    // contact, matching Linux `hid-multitouch`
+    // (`mt_touch_input_configured`: `input_mt_init_slots` +
+    // `INPUT_MT_POINTER`, buttonpad prop for clickpads).
     // The MT class driver (issue #2799) also receives each report
     // (`pump_ptp` in `pump_all`) as slot-B `TouchEvent`s on the
-    // global ring; the evdev node stays relative-motion because
-    // the class driver emits no evdev events.
+    // global ring, and the evdev MT pump (`pump_ptp_report_to_evdev`
+    // in `pump_all`) publishes the same frame to this node.
     let mut caps = DeviceCaps::new();
     caps.add_rel(rel::REL_X);
     caps.add_rel(rel::REL_Y);
@@ -382,7 +405,10 @@ pub async fn try_bind_touchpad_already_addressed(
     {
         apply_identity(&mut caps, &id);
     }
+    let caps = i2c_hid_touch::build_ptp_caps(&profile, &caps);
     let (evdev_id, evdev_node) = ROUTER.register_device(caps);
+    // Read before `profile` moves into the struct below.
+    let contacts_max = profile.contacts_max;
 
     let pad = Arc::new(PtpTouchpad {
         slot_id,
@@ -393,6 +419,7 @@ pub async fn try_bind_touchpad_already_addressed(
         mt,
         last_xy: IrqSafeSpinLock::new(None),
         last_button: IrqSafeSpinLock::new(false),
+        ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(contacts_max)),
         evdev_id,
         evdev_node,
     });
@@ -434,12 +461,13 @@ pub fn hub_ports(controller: u8) -> alloc::vec::Vec<(u8, u8)> {
 
 /// Drain reports from every bound touchpad. Each successful poll
 /// drives `ptp::decode_input` over the report bytes and pushes a
-/// `PointerEvent` (relative dx/dy + button state) onto the global
-/// input ring for the FIRST in-range contact. Multi-finger gestures
-/// (two-finger scroll, three-finger swipe) are a follow-up — the
-/// first-contact translation here matches what a Boot Mouse would
-/// produce, just sourced from the PTP report instead of a 3-byte
-/// Boot blob.
+/// `PointerEvent` (relative dx/dy + button state, first contact
+/// only — see `emit_events`) onto the global input ring, the full
+/// MT frame as slot-B `TouchEvent`s via the class driver, and the
+/// same frame as slot-protocol-B to the evdev node (issue #2809).
+/// The relative feed stays first-contact-only by design: the
+/// cursor is a single pointer, and multi-finger state reaches
+/// every consumer through the MT streams, not the REL one.
 pub fn pump_all(xhci_dev: &Xhci) -> usize {
     let pads: Vec<Arc<PtpTouchpad>> = {
         let g = TOUCHPADS.of(xhci_dev.id()).lock();
@@ -464,6 +492,24 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                         // the cursor or the REL node.
                         if let Some(mt) = &pad.mt {
                             mt.pump_ptp(&decoded);
+                        }
+                        // MT evdev frame (issue #2809): the same
+                        // decoded report flows through the evdev MT
+                        // pump — every contact as slot-protocol-B
+                        // on the evdev node, with Scan-Time frame
+                        // assembly (Linux `mt_touch_report`). This
+                        // is what the REL-only node dropped: the
+                        // second and later fingers never reached
+                        // userspace. Independent of the class
+                        // driver above, like the i2c-HID pump.
+                        {
+                            let mut st = pad.ptp_evdev.lock();
+                            i2c_hid_touch::pump_ptp_report_to_evdev(
+                                &pad.profile,
+                                &mut st,
+                                &pad.evdev_node,
+                                &decoded,
+                            );
                         }
                         total += emit_events(pad, decoded);
                     }
@@ -493,6 +539,22 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
 ///   the cached pointer position (dx=dy=0).
 /// - All-fingers-up clears the cached position so the next contact
 ///   doesn't teleport.
+///
+/// First-contact-only is intentional, not a gap (issue #2809): the
+/// in-kernel cursor is a single pointer, and the full contact set
+/// reaches every consumer through the MT streams — slot-B
+/// `TouchEvent`s on the global ring (`MtDevice::pump_ptp`) and the
+/// slot-protocol-B frame on the evdev node
+/// (`pump_ptp_report_to_evdev`). Linux `hid-multitouch` likewise
+/// emits no relative pointer feed at all; the pointer is userspace's
+/// job (libinput from the MT frame).
+///
+/// Scan Time is deliberately not consumed here: the relative feed is
+/// scan-time-independent. Scan Time drives frame assembly in the MT
+/// pumps (`MtDevice::pump_ptp` and `pump_ptp_report_to_evdev`,
+/// mirroring Linux `mt_touch_report`'s scantime / num_received /
+/// num_expected framing) — it is read from the same `DecodedReport`
+/// before this function takes ownership of it.
 fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
     let primary = r
         .contacts
@@ -548,7 +610,6 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
     }
 
     let _ = pad.profile.input_report_id; // silences if unused at any future cut
-    let _ = r.scan_time;
     emitted
 }
 
@@ -569,7 +630,9 @@ pub fn attached_touchpad_count() -> usize {
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod tests {
     use super::*;
-    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
+    };
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_usb_touchpad_mt_attach_and_pump() -> TestResult {
@@ -668,5 +731,215 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/touchpad",
         smoke_usb_touchpad_mode_feature_report_is_mode_3
+    );
+
+    // Evdev MT frame (issue #2809): the USB evdev node must carry
+    // the full slot-protocol-B frame — the second contact is exactly
+    // what the old REL-only node dropped. Caps are built exactly as
+    // the bind builds them (REL base + `build_ptp_caps`), and the
+    // frame goes through the same evdev MT pump `pump_all` calls.
+    fn smoke_usb_touchpad_evdev_mt_frame() -> TestResult {
+        use narf_input::abs;
+        use narf_input::btn::BTN_TOOL_DOUBLETAP;
+        use narf_input::evdev::{key, prop, rel, DeviceCaps, EventType, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let profile = match ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the blob"),
+        };
+
+        // Caps exactly as the bind builds them: REL base + MT frame.
+        let mut base = DeviceCaps::new();
+        base.add_rel(rel::REL_X);
+        base.add_rel(rel::REL_Y);
+        let caps = i2c_hid_touch::build_ptp_caps(&profile, &base);
+        if !caps.has(EventType::Rel, rel::REL_X) || !caps.has(EventType::Rel, rel::REL_Y) {
+            return TestResult::Fail("USB PTP caps must keep REL_X/REL_Y for the cursor feed");
+        }
+        if !caps.has(EventType::Abs, abs::ABS_MT_SLOT)
+            || !caps.has(EventType::Abs, abs::ABS_MT_TRACKING_ID)
+            || !caps.has(EventType::Abs, abs::ABS_MT_POSITION_X)
+        {
+            return TestResult::Fail("USB PTP caps must carry the MT axes");
+        }
+        if !caps.has_prop(prop::POINTER) || !caps.has_prop(prop::BUTTONPAD) {
+            return TestResult::Fail("USB PTP caps must carry POINTER+BUTTONPAD props");
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = match ROUTER.open_reader(id) {
+            Some(r) => r,
+            None => {
+                ROUTER.unregister_device(id);
+                return TestResult::Fail("could not open reader on USB PTP node");
+            }
+        };
+        let mut state = PtpPumpState::new(profile.contacts_max);
+
+        let down = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 100, 200), (9, true, 300, 400)],
+            true,
+        );
+        let n = i2c_hid_touch::__pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        if n == 0 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("PTP down frame emitted no evdev events");
+        }
+        let mut events = Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+            && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
+            && has(EventType::Abs, abs::ABS_X, 100)
+            && has(EventType::Key, key::BTN_TOUCH, 1)
+            && has(EventType::Key, key::BTN_LEFT, 1)
+            && has(EventType::Key, BTN_TOOL_DOUBLETAP, 1)
+            && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
+        if !ok {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("USB PTP evdev frame missing second contact / click / SYN");
+        }
+
+        // Release both contacts + the clickpad button in one frame.
+        let up = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, false, 100, 200), (9, false, 300, 400)],
+            false,
+        );
+        let _ = i2c_hid_touch::__pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &up);
+        let mut events = Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
+            && has(EventType::Key, key::BTN_TOUCH, 0)
+            && has(EventType::Key, key::BTN_LEFT, 0)
+            && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0);
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("USB PTP release frame missing tracking -1 / releases");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_evdev_mt_frame
+    );
+
+    // Lock-in: the relative feed is first-contact-only by design
+    // (issue #2809). A two-contact frame anchors on contact 7; the
+    // next frame moves both contacts, and only contact 7's delta
+    // reaches the ring as a PointerEvent — contact 9's larger move
+    // must not leak into the cursor.
+    fn smoke_usb_touchpad_relative_feed_is_first_contact_only() -> TestResult {
+        use narf_input::evdev::{DeviceCaps, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let profile = match ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the blob"),
+        };
+        let contacts_max = profile.contacts_max;
+        let (evdev_id, evdev_node) = ROUTER.register_device(DeviceCaps::new());
+        let pad = Arc::new(PtpTouchpad {
+            slot_id: 0,
+            interrupt_in_dci: 1,
+            interface_num: 0,
+            hub_port: None,
+            profile,
+            mt: None,
+            last_xy: IrqSafeSpinLock::new(None),
+            last_button: IrqSafeSpinLock::new(false),
+            ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(contacts_max)),
+            evdev_id,
+            evdev_node,
+        });
+
+        init_global_ring(64);
+        __reset_global_ring_for_test();
+
+        // Anchor frame: no motion yet, no button edge.
+        let f1 = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 100, 200), (9, true, 300, 400)],
+            false,
+        );
+        if emit_events(&pad, f1) != 0 {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("anchor frame must emit no PointerEvent");
+        }
+        if pop_pointer().is_some() {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("anchor frame leaked a PointerEvent to the ring");
+        }
+
+        // Both contacts move; only contact 7's delta (+10, +10)
+        // may reach the ring — contact 9 moved (+200, +200).
+        let f2 = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 110, 210), (9, true, 500, 600)],
+            false,
+        );
+        if emit_events(&pad, f2) != 1 {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("move frame must emit exactly one PointerEvent");
+        }
+        let p = match pop_pointer() {
+            Some(p) => p,
+            None => {
+                ROUTER.unregister_device(evdev_id);
+                return TestResult::Fail("expected one PointerEvent on the ring");
+            }
+        };
+        if p.dx != 10 || p.dy != 10 {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("PointerEvent must carry contact 7's delta only");
+        }
+        if pop_pointer().is_some() {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("move frame emitted a second PointerEvent");
+        }
+
+        // Button edge with no motion: one event, LEFT pressed.
+        let f3 = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 110, 210), (9, true, 500, 600)],
+            true,
+        );
+        if emit_events(&pad, f3) != 1 {
+            ROUTER.unregister_device(evdev_id);
+            return TestResult::Fail("button frame must emit exactly one PointerEvent");
+        }
+        let p = match pop_pointer() {
+            Some(p) => p,
+            None => {
+                ROUTER.unregister_device(evdev_id);
+                return TestResult::Fail("expected button PointerEvent on the ring");
+            }
+        };
+        ROUTER.unregister_device(evdev_id);
+        if p.dx != 0 || p.dy != 0 || p.buttons != PointerButtons::LEFT {
+            return TestResult::Fail("button event must be dx=0 dy=0 LEFT");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_relative_feed_is_first_contact_only
     );
 }

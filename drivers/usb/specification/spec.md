@@ -465,11 +465,22 @@ also consult upstream Linux GPL sources.
   synthetic caps and the bind proceeds, so identity can never
   regress a working bind. Deliberately out of
   scope: the live boot-keyboard path feeds the shared input ring
-  and owns no evdev node by design, and the USB touchpad's evdev
-  node stays relative-motion by design — the MT class driver
-  (`MtDevice::pump_ptp`, issue #2799) emits slot-B `TouchEvent`s
-  to the global ring only and no evdev events, so the REL node
-  cannot carry MT state.
+  and owns no evdev node by design. The USB touchpad's evdev node
+  (issue #2809) carries REL_X/REL_Y for the legacy first-contact
+  relative cursor feed AND the slot-protocol-B MT frame
+  (ABS_MT_SLOT / TRACKING_ID / POSITION_X/Y, BTN_TOUCH, clickpad
+  BTN_LEFT, POINTER + BUTTONPAD props) via
+  `i2c_hid_touch::build_ptp_caps` at bind and
+  `i2c_hid_touch::pump_ptp_report_to_evdev` in `pump_all` — the
+  same pumps the i2c-HID PTP path uses — matching Linux
+  `hid-multitouch` (`mt_touch_report` / `mt_touch_input_configured`,
+  torvalds/linux v7.4-rc5), which reports every contact on the one
+  input device. The relative feed stays first-contact-only by
+  design: the cursor is a single pointer, and multi-finger state
+  reaches consumers through the MT streams (slot-B `TouchEvent`s
+  on the global ring via `MtDevice::pump_ptp`, issue #2799, plus
+  the evdev MT frame). Scan Time drives frame assembly in the MT
+  pumps, not the relative feed.
 - `Xhci::control_in` and `Xhci::control_out` identify Data and Status Stage
   completion events by their originating control-ring TRB and drain both before
   returning. A queued Status completion may never satisfy the next control TD.

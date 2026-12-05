@@ -1226,8 +1226,11 @@ async fn pump_task_inner(
     let mut last_y: Option<i32> = None;
     let mut last_button = false;
     // Per-device PTP evdev slot tracker (the evdev node gets every
-    // contact; the global-ring feed above it keeps first-contact
-    // relative-pointer semantics for in-kernel consumers).
+    // contact; the global-ring feed keeps first-contact
+    // relative-pointer semantics for in-kernel consumers — that is
+    // intentional, issue #2809: the cursor is a single pointer, and
+    // the full contact set reaches the ring as slot-B TouchEvents
+    // via the class driver, not through this feed).
     let mut ptp_state =
         crate::i2c_hid_touch::PtpPumpState::new(ptp.as_ref().map(|p| p.contacts_max).unwrap_or(1));
     // Per-device touchscreen slot tracker (touchscreen path emits
@@ -1604,6 +1607,15 @@ async fn pump_task_inner(
 /// push it to the global input ring. First active contact (or
 /// contact 0 when no contact is active) drives the cursor — relative
 /// motion derived from the previous position.
+///
+/// First-contact-only is intentional, not a gap (issue #2809): the
+/// in-kernel cursor is a single pointer, and the full contact set
+/// reaches every consumer through the MT streams — slot-B
+/// `TouchEvent`s on the global ring (`MtDevice::pump_ptp`, called
+/// just above this feed in the report loop) and the slot-protocol-B
+/// frame on the evdev node (`pump_ptp_report_to_evdev`). Linux
+/// `hid-multitouch` likewise emits no relative pointer feed at all;
+/// the pointer is userspace's job (libinput from the MT frame).
 fn push_ptp_pointer(
     decoded: &narf_hid::ptp::DecodedReport,
     last_x: &mut Option<i32>,
