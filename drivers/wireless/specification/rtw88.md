@@ -2849,7 +2849,7 @@ tests: `smoke_rtw88_channel_policy_linux_groups_bb_rf_and_probe_ds`,
 C21 RF18 expectations come from one helper, `radio8821c::rf18_for(channel,
 bw)` (`rtw8821c_set_channel_rf`: band, RFSI, BW and channel byte under mask
 0x70fff). The post-program operating readbacks
-(`station_profile_readback` -> `radio8821c::operating_readback{,_ht}`, used
+(`station_profile_readback` -> `radio::c21::operating_readback{,_ht}`, used
 after the legacy/HT20 programs and by `ht::Grant::readback`) take the
 committed primary (`Gate::channel` / `ht::Grant::channel`), so an HT20 or
 legacy program on a noninitial primary checks that primary's RF18, not
@@ -3323,7 +3323,7 @@ association response's legacy intersection the same way and commits a
 `rtw_aifsn_to_aifs` SIFS16 and the forced short slot on 5GHz.
 `wmm::readback5` checks a C22 5GHz retained program (CCK references zero,
 N2xO OFDM references, 0x3a04/0x3a08 differences) where 2.4GHz checks the
-CCK references; C21 keeps `operating_readback` at the 5GHz RF18.
+CCK references; C21 keeps `radio::c21::operating_readback` at the 5GHz RF18.
 `Gate::allows_profile` without an extension admits the band's own base
 (`LEGACY5` on 5GHz). Kernel tests: the 5GHz rows of
 `smoke_rtw8822ce_legacy12_descriptor_rate_order_and_wmm_register_units`.
@@ -3462,7 +3462,7 @@ SGI80, DATARATE `get_highest_vht_tx_rate` (0x2c + highest stream/MCS); RX
 admits VHT rates 0x2c.. within the advertised RX set and MPDUs up to 3895
 bytes (`receive_rates`). Readback at 80MHz (`ht::Wide::Eighty`): C22
 `vht::check_power` over the CCK/2SS checks, C21
-`operating_readback_vht` (legacy + HT20 words unchanged, VHT words
+`radio::c21::operating_readback_vht` (legacy + HT20 words unchanged, VHT words
 0x1d2c..0x1d34 from the record, RF18 BW80 bit10 on the center). A beacon/
 probe VHT Operation leaving the block (width 0, other CCFS0) or an HT
 Operation on another primary drops the connection; CSA cannot carry N2xV.

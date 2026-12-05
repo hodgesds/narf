@@ -4,7 +4,7 @@
 
 //! C21 ch1/20 IQK and separately qualified awake radio continuations.
 //! Linux rtw8821c.c/fw.c/mac.c/ps.c; the IQK envelope alone grants no packets.
-use super::chip_bridge::bridge;
+use super::chip_bridge::{bridge, read32_reg};
 use super::{
     band5::Width,
     calibration8821c::Envelope,
@@ -42,85 +42,58 @@ const TXAGC: [u16; 8] = [
 /// 100..=140, bit18 above 140) and BW (20MHz bits 11:10 = 3, 40MHz bit11,
 /// 80MHz bit10). `channel` is the RF center; `bw_mhz` other than 40/80 is 20.
 // `rf18_for` is re-exported from `radio::c21` at the top of the module.
-/// `channel` is the committed 20MHz primary whose RF18 the retune (or the
-/// channel-1 base program) left in place.
+/// Operating readback of the legacy program; delegates to
+/// [`c21::operating_readback`]. `channel` is the committed 20MHz primary
+/// whose RF18 the retune (or the channel-1 base program) left in place.
 pub(super) async fn operating_readback(
-    read: impl super::firmware_transport::Read32,
+    mut read: impl super::firmware_transport::Read32,
     indices: [u8; 12],
     channel: u8,
 ) -> Result<(), Error> {
-    operating_readback_ht(read, indices, [0; 8], channel).await
+    let mut reg = read32_reg(&mut read);
+    c21::operating_readback(&mut reg, indices, channel)
+        .await
+        .map_err(|e| reg.err(e))
 }
+/// Operating readback of the HT20 program; delegates to
+/// [`c21::operating_readback_ht`].
 pub(super) async fn operating_readback_ht(
-    read: impl super::firmware_transport::Read32,
+    mut read: impl super::firmware_transport::Read32,
     indices: [u8; 12],
     mcs: [u8; 8],
     channel: u8,
 ) -> Result<(), Error> {
-    operating_readback_rf18(read, indices, mcs, [0; 12], rf18_for(channel, 20)).await
+    let mut reg = read32_reg(&mut read);
+    c21::operating_readback_ht(&mut reg, indices, mcs, channel)
+        .await
+        .map_err(|e| reg.err(e))
 }
-/// [`operating_readback_ht`] at the N2xB 40MHz pair: HT words are the HT40
-/// selection and RF18 is BW40 (bit11) on the center channel.
+/// [`operating_readback_ht`] at the N2xB 40MHz pair; delegates to
+/// [`c21::operating_readback_wide`].
 pub(super) async fn operating_readback_wide(
-    read: impl super::firmware_transport::Read32,
+    mut read: impl super::firmware_transport::Read32,
     indices: [u8; 12],
     mcs: [u8; 8],
     center: u8,
 ) -> Result<(), Error> {
-    operating_readback_rf18(read, indices, mcs, [0; 12], rf18_for(center, 40)).await
+    let mut reg = read32_reg(&mut read);
+    c21::operating_readback_wide(&mut reg, indices, mcs, center)
+        .await
+        .map_err(|e| reg.err(e))
 }
-/// [`operating_readback_ht`] at the N2xV 80MHz block: HT words keep the HT20
-/// selection, the VHT words 0x1d2c..0x1d34 carry the record's VHT1SS
-/// MCS0..9 (`vht::write_power`) and RF18 is BW80 (bit10) on the center.
+/// [`operating_readback_ht`] at the N2xV 80MHz block; delegates to
+/// [`c21::operating_readback_vht`].
 pub(super) async fn operating_readback_vht(
-    read: impl super::firmware_transport::Read32,
-    indices: [u8; 12],
-    mcs: [u8; 8],
-    vht: [u8; 12],
-    center: u8,
-) -> Result<(), Error> {
-    operating_readback_rf18(read, indices, mcs, vht, rf18_for(center, 80)).await
-}
-async fn operating_readback_rf18(
     mut read: impl super::firmware_transport::Read32,
     indices: [u8; 12],
     mcs: [u8; 8],
     vht: [u8; 12],
-    rf18: u32,
+    center: u8,
 ) -> Result<(), Error> {
-    for (slot, reg) in TXAGC.into_iter().enumerate() {
-        let expected = if slot < 3 {
-            u32::from_le_bytes(
-                indices[slot * 4..slot * 4 + 4]
-                    .try_into()
-                    .map_err(|_| Error::State)?,
-            )
-        } else if slot < 5 {
-            u32::from_le_bytes(
-                mcs[(slot - 3) * 4..(slot - 3) * 4 + 4]
-                    .try_into()
-                    .map_err(|_| Error::State)?,
-            )
-        } else {
-            u32::from_le_bytes(
-                vht[(slot - 5) * 4..(slot - 5) * 4 + 4]
-                    .try_into()
-                    .map_err(|_| Error::State)?,
-            )
-        };
-        if read.read32(reg).await? != expected {
-            return Err(Error::Prerequisite);
-        }
-    }
-    if read.read32(0x2860).await? & 0x70fff != rf18
-        || read.read32(0x2820).await? & 0xfffff != 0
-        || read.read32(0x1bf0).await? & 0x100ff != 0
-        || read.read32(0x100).await? & 0x200 != 0
-        || read.read32(0x680).await? & 0xcf != 0
-    {
-        return Err(Error::Prerequisite);
-    }
-    Ok(())
+    let mut reg = read32_reg(&mut read);
+    c21::operating_readback_vht(&mut reg, indices, mcs, vht, center)
+        .await
+        .map_err(|e| reg.err(e))
 }
 const BB_2G: [(u16, u32, u32); 6] = [
     (0x808, 1 << 28, 1),

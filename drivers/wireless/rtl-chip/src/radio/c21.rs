@@ -7,9 +7,11 @@
 //! direct-read 0x2800 (distinct from the C22 0x1808/0x3c00), and every SIPI
 //! write is read back for confirmation.
 //!
-//! The channel/band programming (factory swing + `BandFacts`), the `Read32`
-//! operating readbacks, and the envelope/command/grant calibration and station
-//! steps stay in the consuming crate and call these over the bridge.
+//! The channel/band programming (factory swing + `BandFacts`) and the `Read32`
+//! operating readbacks live here now (the readbacks moved from the consuming
+//! crate's `radio8821c`, which keeps thin delegating wrappers); the
+//! envelope/command/grant calibration and station steps stay in the
+//! consuming crate and call these over the bridge.
 use crate::band5::{self, Width};
 use crate::{ChipError as Error, RegIo as Io};
 
@@ -89,10 +91,10 @@ pub async fn retune_channel(io: &mut impl Io, ch: u8) -> Result<(), Error> {
     rf(io, 0xb8, 1 << 19, 0).await?;
     rf(io, 0xb8, 1 << 19, 1).await
 }
-/// A 32-bit little-endian field of `indices`, defensive against a non-4 slice
-/// that the `slot < 3` bound makes unreachable.
-fn word(indices: &[u8; 12], slot: usize) -> Result<u32, Error> {
-    indices[slot * 4..slot * 4 + 4]
+/// A 32-bit little-endian field of `bytes`, defensive against a non-4 slice
+/// that the `slot` bounds below make unreachable.
+fn word(bytes: &[u8], slot: usize) -> Result<u32, Error> {
+    bytes[slot * 4..slot * 4 + 4]
         .try_into()
         .map(u32::from_le_bytes)
         .map_err(|_| Error::Unsupported)
@@ -124,6 +126,89 @@ pub async fn verify_txagc(io: &mut impl Io, indices: [u8; 12], rrsr: u32) -> Res
         }
     }
     if read(io, 0x440).await? != rrsr || read(io, 0x1bf0).await? & 0x100ff != 0 {
+        return Err(Error::Prerequisite);
+    }
+    Ok(())
+}
+
+// ── operating readbacks ────────────────────────────────────────────────────
+
+/// Operating readback of the legacy program: the TXAGC words of
+/// [`write_txagc`] with the HT/VHT words zero, RF18 on `channel` at 20MHz,
+/// and the clean status registers. `channel` is the committed 20MHz primary
+/// whose RF18 the retune (or the channel-1 base program) left in place.
+pub async fn operating_readback(
+    io: &mut impl Io,
+    indices: [u8; 12],
+    channel: u8,
+) -> Result<(), Error> {
+    operating_readback_ht(io, indices, [0; 8], channel).await
+}
+/// Operating readback of the HT20 program: the legacy words plus the HT
+/// (MCS) words, RF18 BW20 on `channel`.
+pub async fn operating_readback_ht(
+    io: &mut impl Io,
+    indices: [u8; 12],
+    mcs: [u8; 8],
+    channel: u8,
+) -> Result<(), Error> {
+    operating_readback_rf18(io, indices, mcs, [0; 12], rf18_for(channel, 20)).await
+}
+/// [`operating_readback_ht`] at the N2xB 40MHz pair: HT words are the HT40
+/// selection and RF18 is BW40 (bit11) on the center channel.
+pub async fn operating_readback_wide(
+    io: &mut impl Io,
+    indices: [u8; 12],
+    mcs: [u8; 8],
+    center: u8,
+) -> Result<(), Error> {
+    operating_readback_rf18(io, indices, mcs, [0; 12], rf18_for(center, 40)).await
+}
+/// [`operating_readback_ht`] at the N2xV 80MHz block: HT words keep the HT20
+/// selection, the VHT words 0x1d2c..0x1d34 carry the record's VHT1SS
+/// MCS0..9 (`vht::write_power`) and RF18 is BW80 (bit10) on the center.
+pub async fn operating_readback_vht(
+    io: &mut impl Io,
+    indices: [u8; 12],
+    mcs: [u8; 8],
+    vht: [u8; 12],
+    center: u8,
+) -> Result<(), Error> {
+    operating_readback_rf18(io, indices, mcs, vht, rf18_for(center, 80)).await
+}
+/// The eight TXAGC words Linux `rtw8821c_set_tx_power_index_by_rate`
+/// programs (`rtw8821c.c`: `offset_txagc` 0x1d00, four rate indices per
+/// word): slots 0..3 legacy (`indices`), slots 3..5 HT MCS (`mcs`), slots
+/// 5..8 VHT (`vht`); RF18 at 0x2860 (the direct-read aperture 0x2800 +
+/// RF 0x18 * 4) under mask 0x70fff per `rtw8821c_set_channel_rf`
+/// (`rtw8821c.h`: `RF18_BAND/RFSI/BW`); RF 0x08 at 0x2820 clear, the IQK
+/// fail mask `REG_IQKFAILMSK` 0x1bf0 clear, `REG_CR` 0x100 bit9 clear and
+/// 0x680 clear.
+async fn operating_readback_rf18(
+    io: &mut impl Io,
+    indices: [u8; 12],
+    mcs: [u8; 8],
+    vht: [u8; 12],
+    rf18: u32,
+) -> Result<(), Error> {
+    for (slot, reg) in TXAGC.into_iter().enumerate() {
+        let expected = if slot < 3 {
+            word(&indices, slot)?
+        } else if slot < 5 {
+            word(&mcs, slot - 3)?
+        } else {
+            word(&vht, slot - 5)?
+        };
+        if read(io, reg).await? != expected {
+            return Err(Error::Prerequisite);
+        }
+    }
+    if read(io, 0x2860).await? & 0x70fff != rf18
+        || read(io, 0x2820).await? & 0xfffff != 0
+        || read(io, 0x1bf0).await? & 0x100ff != 0
+        || read(io, 0x100).await? & 0x200 != 0
+        || read(io, 0x680).await? & 0xcf != 0
+    {
         return Err(Error::Prerequisite);
     }
     Ok(())
@@ -505,4 +590,229 @@ async fn verify_channel(io: &mut impl Io, swing: u16, btg: bool) -> Result<(), E
 }
 async fn verify_geometry(io: &mut impl Io, swing: u16, btg: bool) -> Result<(), Error> {
     verify_geometry_at(io, 1, swing, btg).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    /// Drive a future to completion. Every future under test awaits only
+    /// immediately-ready register futures, so the first poll finishes.
+    fn block_on<F: Future>(mut fut: F) -> F::Output {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, |_| {}, |_| {}, |_| {});
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Sampled register map: unmapped reads are 0, matching the golden
+    /// `Sampled` fake in the consuming crate's VHT80 smoke test.
+    struct Fake {
+        regs: [(u16, u32); 24],
+        len: usize,
+    }
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                regs: [(0, 0); 24],
+                len: 0,
+            }
+        }
+        fn set(&mut self, reg: u16, value: u32) {
+            for entry in self.regs[..self.len].iter_mut() {
+                if entry.0 == reg {
+                    entry.1 = value;
+                    return;
+                }
+            }
+            self.regs[self.len] = (reg, value);
+            self.len += 1;
+        }
+        fn get(&self, reg: u16) -> u32 {
+            self.regs[..self.len]
+                .iter()
+                .find(|entry| entry.0 == reg)
+                .map(|entry| entry.1)
+                .unwrap_or(0)
+        }
+    }
+    impl Io for Fake {
+        fn read8(&mut self, reg: u16) -> impl Future<Output = Result<u8, Error>> + Send {
+            core::future::ready(Ok(self.get(reg) as u8))
+        }
+        fn read16(&mut self, reg: u16) -> impl Future<Output = Result<u16, Error>> + Send {
+            core::future::ready(Ok(self.get(reg) as u16))
+        }
+        fn read32(&mut self, reg: u16) -> impl Future<Output = Result<u32, Error>> + Send {
+            core::future::ready(Ok(self.get(reg)))
+        }
+        fn write8(
+            &mut self,
+            reg: u16,
+            value: u8,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.set(reg, u32::from(value));
+            core::future::ready(Ok(()))
+        }
+        fn write16(
+            &mut self,
+            reg: u16,
+            value: u16,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.set(reg, u32::from(value));
+            core::future::ready(Ok(()))
+        }
+        fn write32(
+            &mut self,
+            reg: u16,
+            value: u32,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.set(reg, value);
+            core::future::ready(Ok(()))
+        }
+        fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + Send {
+            core::future::ready(())
+        }
+    }
+
+    /// The committed VHT80 program from the consuming crate's golden smoke
+    /// (`ht40_tests.rs`): legacy words 30, HT words 28, VHT words 26,
+    /// RF18 BW80 on center 42 (`rf18_for(42, 80)` = 0x1052a), status
+    /// registers clear.
+    fn vht80() -> (Fake, [u8; 12], [u8; 8], [u8; 12]) {
+        let legacy = [30; 12];
+        let mcs = [28; 8];
+        let vht = [26; 12];
+        let mut fake = Fake::new();
+        for (slot, reg) in TXAGC.into_iter().enumerate() {
+            let bytes = if slot < 3 {
+                &legacy[..]
+            } else if slot < 5 {
+                &mcs[..]
+            } else {
+                &vht[..]
+            };
+            let at = if slot < 3 {
+                slot
+            } else if slot < 5 {
+                slot - 3
+            } else {
+                slot - 5
+            };
+            fake.set(reg, word(bytes, at).unwrap());
+        }
+        fake.set(0x2860, rf18_for(42, 80));
+        (fake, legacy, mcs, vht)
+    }
+
+    #[test]
+    fn operating_readback_vht_accepts_committed_vht80() {
+        let (mut fake, legacy, mcs, vht) = vht80();
+        assert_eq!(rf18_for(42, 80), 0x1052a);
+        assert!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, vht, 42)).is_ok(),
+            "VHT80 readback refused the committed program"
+        );
+    }
+
+    #[test]
+    fn operating_readback_refuses_wrong_words_rf18_and_status() {
+        let (mut fake, legacy, mcs, vht) = vht80();
+        // One TXAGC word wrong.
+        fake.set(0x1d0c, u32::from_le_bytes([27; 4]));
+        assert_eq!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, vht, 42)),
+            Err(Error::Prerequisite)
+        );
+        let (mut fake, legacy, mcs, vht) = vht80();
+        // RF18 BW bit wrong (40MHz center on an 80MHz program).
+        fake.set(0x2860, rf18_for(42, 40));
+        assert_eq!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, vht, 42)),
+            Err(Error::Prerequisite)
+        );
+        let (mut fake, legacy, mcs, vht) = vht80();
+        // Nonzero RF 0x08 (0x2820) status.
+        fake.set(0x2820, 1);
+        assert_eq!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, vht, 42)),
+            Err(Error::Prerequisite)
+        );
+        let (mut fake, legacy, mcs, _vht) = vht80();
+        // Zero VHT words against a nonzero VHT expectation.
+        assert_eq!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, [0; 12], 42)),
+            Err(Error::Prerequisite)
+        );
+        let (mut fake, legacy, mcs, _vht) = vht80();
+        // A wide (40MHz) readback on the 80MHz map fails.
+        assert_eq!(
+            block_on(operating_readback_wide(&mut fake, legacy, mcs, 42)),
+            Err(Error::Prerequisite)
+        );
+    }
+
+    #[test]
+    fn operating_readback_ht_and_legacy_accept_committed_programs() {
+        let indices = [30, 30, 30, 30, 28, 28, 28, 28, 26, 26, 26, 26];
+        let mcs = [24; 8];
+        let mut fake = Fake::new();
+        for (slot, reg) in TXAGC.into_iter().enumerate() {
+            let value = if slot < 3 {
+                word(&indices, slot).unwrap()
+            } else if slot < 5 {
+                word(&mcs, slot - 3).unwrap()
+            } else {
+                0
+            };
+            fake.set(reg, value);
+        }
+        fake.set(0x2860, rf18_for(6, 20));
+        assert_eq!(rf18_for(6, 20), 0xc06);
+        assert!(
+            block_on(operating_readback_ht(&mut fake, indices, mcs, 6)).is_ok(),
+            "HT20 readback refused the committed noninitial primary"
+        );
+        // The same map read back at channel 1 fails: RF18 tracks the primary.
+        assert_eq!(
+            block_on(operating_readback_ht(&mut fake, indices, mcs, 1)),
+            Err(Error::Prerequisite)
+        );
+        let mut fake = Fake::new();
+        for (slot, reg) in TXAGC.into_iter().enumerate() {
+            let value = if slot < 3 {
+                word(&indices, slot).unwrap()
+            } else {
+                0
+            };
+            fake.set(reg, value);
+        }
+        fake.set(0x2860, rf18_for(1, 20));
+        assert!(
+            block_on(operating_readback(&mut fake, indices, 1)).is_ok(),
+            "legacy readback refused the committed channel-1 program"
+        );
+    }
+
+    #[test]
+    fn operating_readback_maps_device_gone() {
+        let (mut fake, legacy, mcs, vht) = vht80();
+        fake.set(0x1d00, u32::MAX);
+        assert_eq!(
+            block_on(operating_readback_vht(&mut fake, legacy, mcs, vht, 42)),
+            Err(Error::Gone)
+        );
+    }
 }
