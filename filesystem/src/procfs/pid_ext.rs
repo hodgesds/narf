@@ -1574,6 +1574,16 @@ impl DirOps for ProcTaskTidDir {
                 ino: proc_pid_ino(self.ino, name),
                 wchan: name == "wchan",
             })),
+            // Magic symlinks (`tid_base_stuff`): every thread shares the
+            // group's mm, so a thread's exe/cwd/root are the group's — the
+            // same retained objects `/proc/<pid>/exe` names. Without these
+            // the walk fails NotFound and `/proc/thread-self/exe` cannot be
+            // stat'd after chroot/unlink.
+            "exe" | "cwd" | "root" => {
+                let mut file = lookup_pid_ext(self.pid, name)?;
+                file.ino = proc_pid_ino(self.ino, name);
+                Some(Arc::new(file))
+            }
             "fd" | "fdinfo" | "ns" | "net" => Some(Arc::new(ProcDirMarker::for_task(
                 proc_pid_ino(self.ino, name),
                 self.pid,

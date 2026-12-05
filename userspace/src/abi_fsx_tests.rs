@@ -4367,7 +4367,10 @@ fn smoke_abi_fsx_open_tree_mount_fd_relative() -> TestResult {
         if mode & 0o170000 != 0o040000 {
             return Err("an open_tree mount fd must report S_IFDIR");
         }
-        let relative = b"abi\0";
+        // "f" is the one entry below the detached /abi root; the mount
+        // point's own name is not an entry below it, so resolving "abi"
+        // here is ENOENT under Linux semantics.
+        let relative = b"f\0";
         match call(
             Syscall::OpenTree.raw(),
             a2(mount_fd, relative.as_ptr() as u64, 0),
