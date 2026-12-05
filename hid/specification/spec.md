@@ -87,8 +87,12 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   the ordered Field list, top-level Application Collection
   identifiers, every Usage pending at each Collection open
   (`collections` — the set Linux's `hid_scan_report()` inspects
-  for device-group assignment, issue #1718), and a flag
-  indicating whether any `Report ID` global item appeared.
+  for device-group assignment, issue #1718), a flag indicating
+  whether any `Report ID` global item appeared, and a flag
+  indicating whether any Sensor-page Physical/Application
+  Collection opened (`has_sensor_collection` — the
+  `HID_GROUP_SENSOR_HUB` signal Linux's `hid_scan_collection()`
+  assigns, issue #2794).
 - `report::extract(field, body) -> Vec<i32>` — runtime report value
   decoder. Accepts the body *after* the optional report-id byte;
   applies sign-extension iff `logical_min < 0`.
@@ -98,7 +102,8 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   array-style Input fields (boot keyboard, simple gamepad): maps
   each non-zero array slot back to its `(usage_page, usage_id)`.
 - `usage::*` — selected page/usage constants from HID Usage Tables
-  1.4 (Generic Desktop, Keyboard, Button, Digitizer, Consumer).
+  1.4 (Generic Desktop, Keyboard, Button, Digitizer, Consumer,
+  Sensor).
 
 ## Out of scope
 

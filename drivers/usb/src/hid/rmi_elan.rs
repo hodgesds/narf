@@ -50,9 +50,14 @@
 //!    SET_PROTOCOL(Report) + SET_IDLE run, and the interrupt-IN
 //!    endpoint is armed — the same sequence as `hid::touchpad`.
 //! 4. The vendor probe runs synchronously through
-//!    [`UsbHidIo`]: RMI sets ATTN-report mode and walks the PDT
-//!    (F$01 + F$11/F$12 required); Elan reads max-X / max-Y /
-//!    resolution and enables absolute mode.
+//!    [`UsbHidIo`]: RMI validates the report IDs and sizes
+//!    against the descriptor first, then sets ATTN-report mode,
+//!    sets page 0, and walks the PDT (F$01 + F$11/F$12
+//!    required) — Linux `rmi_probe` + `rmi_input_configured`
+//!    order; a failed probe restores mouse-emulation mode so the
+//!    generic-HID fallback never inherits a device left in ATTN
+//!    mode (issue #2794). Elan reads max-X / max-Y / resolution
+//!    and enables absolute mode.
 //! 5. On probe success the binding is registered with MT evdev caps
 //!    and the supervisor's pump cycle drains ATTN / Elan reports
 //!    into `TouchEvent`s. On probe failure the binder falls back to
@@ -85,10 +90,11 @@
 //!   carries a Generic Desktop Pointer collection and a
 //!   vendor-page (≥ 0xFF00) collection, per Linux
 //!   `hid_scan_report()` — unless a Digitizer Contact ID input
-//!   assigns it to MULTITOUCH (PTP owns it then). Group-route
-//!   devices fall through to the PTP / generic binders below
-//!   only when the descriptor lacks the group signals, never
-//!   dropped.
+//!   assigns it to MULTITOUCH (PTP owns it then) or a Sensor-page
+//!   Physical/Application Collection assigns it to SENSOR_HUB
+//!   (issue #2794). Group-route devices fall through to the PTP /
+//!   generic binders below only when the descriptor lacks the
+//!   group signals, never dropped.
 //! - F$12 multi-source ATTN reads fetch the object count decoded
 //!   at probe time from the F$12 Data-1 register descriptor
 //!   ([`RmiProbe::f12_max_objects`], issue #1719), falling back
@@ -254,14 +260,19 @@ pub const HID_VENDOR_USAGE_PAGE_FLOOR: u16 = 0xFF00;
 ///   4-byte extended-form usages.
 /// - Linux also assigns `HID_GROUP_SENSOR_HUB` when a Sensor-page
 ///   (0x20) Physical/Application Collection opens, which would
-///   equally block the RMI assignment; that case is not mirrored
-///   here (it needs collection *kinds*, which the parser does not
-///   record, and no Synaptics touchpad descriptor carries a
-///   sensor collection). A device that hits it would fail the
-///   vendor PDT probe and fall back to generic HID, never be
-///   dropped.
+///   equally block the RMI assignment; that case is mirrored here
+///   via [`ReportDescriptor::has_sensor_collection`] (issue
+///   #2794). A Sensor-page collection on a table-matched device
+///   does not block it — Linux's VID/PID rows match with
+///   `HID_GROUP_ANY`, so only the group route consults the flag.
 pub fn classify_group(vendor: u16, desc: &ReportDescriptor) -> Option<VendorKind> {
     if vendor != rmi::USB_VENDOR_ID_SYNAPTICS {
+        return None;
+    }
+    // Sensor-page Physical/Application Collection → Linux assigns
+    // HID_GROUP_SENSOR_HUB, which never promotes to RMI (the
+    // Synaptics rule only promotes a still-Generic group).
+    if desc.has_sensor_collection {
         return None;
     }
     // Contact ID on a non-constant Input field → MULTITOUCH, not
@@ -432,6 +443,105 @@ pub fn output_report_size(
         return (out.max_packet as usize).min(MAX_OUTPUT_REPORT_SIZE);
     }
     (in_ep.max_packet as usize).min(MAX_OUTPUT_REPORT_SIZE)
+}
+
+/// Minimum RMI report sizes (Linux `rmi_probe`,
+/// `drivers/hid/hid-rmi.c:728-735`, torvalds/linux v7.4-rc5): the
+/// write reports occupy 6 bytes and the read handshake looks at
+/// the first 3 bytes of an input report, so Linux refuses to drive
+/// a device whose reports cannot hold them.
+pub const RMI_MIN_OUTPUT_REPORT_SIZE: usize = 6;
+pub const RMI_MIN_INPUT_REPORT_SIZE: usize = 3;
+
+/// Validate the RMI report IDs against the parsed Report
+/// Descriptor — Linux `rmi_probe`'s `rmi_check_valid_report_id`
+/// calls plus the size gate (`drivers/hid/hid-rmi.c:705-735`,
+/// torvalds/linux v7.4-rc5) — BEFORE any mode-set traffic. The
+/// descriptor must declare all three RMI reports: the set-mode
+/// Feature report (0x0F, any size — Linux checks existence only),
+/// the write Output report (0x09, at least 6 bytes), and the ATTN
+/// Input report (0x0C, at least 3 bytes). Lengths are Linux-style
+/// (`hid_report_len`): the declared body plus the 1-byte
+/// report-id prefix.
+///
+/// Returns `Some((output_report_size, input_report_size))` on
+/// success, `None` when a required report is missing or
+/// undersized. A `None` here must fail the bind *without* touching
+/// the device mode — that is the whole point: the old code set
+/// ATTN mode first and only then discovered the device was not a
+/// usable RMI part (issue #2794).
+pub fn validate_rmi_reports(parsed: &ReportDescriptor) -> Option<(usize, usize)> {
+    /// Length of the report with the given ID and kind, including
+    /// the 1-byte report-id prefix; `None` when the descriptor
+    /// declares no field of that ID + kind.
+    fn report_len(parsed: &ReportDescriptor, id: u8, kind: FieldKind) -> Option<usize> {
+        if !parsed
+            .fields
+            .iter()
+            .any(|f| f.report_id == id && f.kind == kind)
+        {
+            return None;
+        }
+        let body = parsed.report_body_bits(id, kind);
+        Some((body.div_ceil(8) as usize) + 1)
+    }
+    // Set-mode Feature report: existence only, like Linux.
+    report_len(parsed, rmi::RMI_SET_RMI_MODE_REPORT_ID, FieldKind::Feature)?;
+    let out_size = report_len(parsed, rmi::RMI_WRITE_REPORT_ID, FieldKind::Output)?;
+    if out_size < RMI_MIN_OUTPUT_REPORT_SIZE {
+        return None;
+    }
+    let in_size = report_len(parsed, rmi::RMI_ATTN_REPORT_ID, FieldKind::Input)?;
+    if in_size < RMI_MIN_INPUT_REPORT_SIZE {
+        return None;
+    }
+    Some((out_size, in_size))
+}
+
+/// Bring up an RMI transport in Linux's order
+/// (`rmi_input_configured`, `drivers/hid/hid-rmi.c:515-552`,
+/// torvalds/linux v7.4-rc5): validate the RMI reports against the
+/// descriptor, set ATTN mode, set page 0, then walk the PDT.
+/// Every failure *before* the mode-set leaves the device
+/// untouched; every failure *after* it restores `RMI_MODE_OFF`
+/// first, so the caller can fall back to generic HID with the
+/// device back in mouse-emulation mode instead of stranded in
+/// ATTN mode under a dispatcher that cannot decode its reports
+/// (issue #2794).
+///
+/// The PDT walk itself still runs before the binding is
+/// registered — deliberately, not as Linux does it
+/// (`rmi_register_transport_device` runs first there and the core
+/// fails later). NARF's pump needs the probe result at bind time,
+/// and registering a probeless binding would race the pump: ATTN
+/// reports arriving between registration and probe completion
+/// would compete with the probe's `poll_input_report` for the
+/// same interrupt-IN stream. Linux's outcome on a broken PDT is
+/// a dead device bound to `hid-rmi`; NARF fails closed to generic
+/// HID with the mode restored, which is strictly better, and the
+/// failure signal is the same.
+pub fn bring_up_rmi_transport<H: HidIo>(
+    transport: &mut HidRmiTransport<H>,
+    parsed: &ReportDescriptor,
+) -> Result<RmiProbe, TransportError> {
+    if validate_rmi_reports(parsed).is_none() {
+        return Err(TransportError::Protocol);
+    }
+    if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+        return Err(TransportError::Protocol);
+    }
+    // From here the device is in ATTN mode: every failure restores
+    // OFF before returning.
+    match transport
+        .set_page(0)
+        .and_then(|()| RmiProbe::probe(transport))
+    {
+        Ok(probe) => Ok(probe),
+        Err(e) => {
+            let _ = transport.set_mode(rmi::RMI_MODE_OFF);
+            Err(e)
+        }
+    }
 }
 
 // ── UsbHidIo: HidIo + ElanHidIo over xHCI ───────────────────────────
@@ -1375,10 +1485,12 @@ fn elan_caps(params: &ElanDeviceParams, has_led: bool) -> DeviceCaps {
 /// any error as "try the next binder". A probe failure is NOT
 /// returned to the dispatcher directly: this function falls back
 /// to generic HID for the same interface first, so the device
-/// stays bound (possibly in RMI mode if the mode-set already
-/// landed — the generic dispatcher then sees vendor reports it
-/// cannot decode, which is still strictly better than a freed
-/// slot; a device that answers nothing is broken either way).
+/// stays bound. The RMI bring-up validates the reports before
+/// setting ATTN mode and restores mouse-emulation mode on any
+/// later probe failure (issue #2794), so the generic dispatcher
+/// sees the device in its power-on mode, never stranded in ATTN
+/// mode with vendor reports it cannot decode; a device that
+/// answers nothing is broken either way.
 pub async fn try_bind_rmi_elan_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
@@ -1516,6 +1628,7 @@ pub async fn try_bind_rmi_elan_already_addressed(
             out_dci,
             out_size,
         },
+        &parsed,
         topo,
     )
     .await
@@ -1564,6 +1677,7 @@ async fn probe_and_register(
     slot_id: u8,
     kind: VendorKind,
     params: VendorProbeParams,
+    parsed: &ReportDescriptor,
     topo: BindTopology,
 ) -> Result<AttachOutcome, HidError> {
     const NOT_BOUND: HidError = HidError::NotBootKeyboard;
@@ -1584,10 +1698,13 @@ async fn probe_and_register(
                 quirks,
             );
             let mut transport = HidRmiTransport::new(io, out_size, quirks);
-            transport
-                .set_mode(rmi::RMI_MODE_ATTN_REPORTS)
-                .map_err(|_| NOT_BOUND)?;
-            let probe = RmiProbe::probe(&mut transport).map_err(|_| NOT_BOUND)?;
+            // Report-ID validation, ATTN mode-set, page 0, then the
+            // PDT walk — in that order (Linux `rmi_probe` +
+            // `rmi_input_configured`). A failed probe restores
+            // mouse-emulation mode inside, so the generic-HID
+            // fallback in the caller never inherits a device left
+            // in ATTN mode (issue #2794).
+            let probe = bring_up_rmi_transport(&mut transport, parsed).map_err(|_| NOT_BOUND)?;
             let mut caps = rmi_caps();
             if let Some(id) = resolve_usb_identity(
                 xhci_dev,
@@ -2431,6 +2548,102 @@ pub(crate) mod tests {
         smoke_classify_group_rmi_catchall
     );
 
+    fn smoke_classify_group_sensor_hub_excluded() -> TestResult {
+        use narf_hid::descriptor::parse;
+        use narf_input_driver::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
+
+        // The group fixture plus a top-level Sensor-page
+        // Application Collection: Linux assigns HID_GROUP_SENSOR_HUB
+        // in `hid_scan_collection()`, which never promotes to RMI,
+        // so the group route must refuse (issue #2794).
+        let mut sensor_app: Vec<u8> = Vec::from(group_rmi_descriptor());
+        sensor_app.extend_from_slice(&[
+            0x05, 0x20, // Usage Page (Sensor)
+            0x09, 0x01, // Usage (0x01)
+            0xA1, 0x01, // Collection (Application)
+            0xC0, // End Collection
+        ]);
+        let sensor_app = match parse(&sensor_app) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("sensor-app fixture must parse"),
+        };
+        if !sensor_app.has_sensor_collection {
+            return TestResult::Fail("sensor-app fixture must set has_sensor_collection");
+        }
+        if classify_group(USB_VENDOR_ID_SYNAPTICS, &sensor_app).is_some() {
+            return TestResult::Fail(
+                "Sensor Application collection must exclude the RMI group route",
+            );
+        }
+        // A Sensor Physical Collection excludes too.
+        let mut sensor_phys: Vec<u8> = Vec::from(group_rmi_descriptor());
+        sensor_phys.extend_from_slice(&[
+            0x05, 0x20, // Usage Page (Sensor)
+            0x09, 0x01, // Usage (0x01)
+            0xA1, 0x00, // Collection (Physical)
+            0xC0, // End Collection
+        ]);
+        let sensor_phys = match parse(&sensor_phys) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("sensor-phys fixture must parse"),
+        };
+        if classify_group(USB_VENDOR_ID_SYNAPTICS, &sensor_phys).is_some() {
+            return TestResult::Fail("Sensor Physical collection must exclude the RMI group route");
+        }
+        // A Sensor Logical Collection does NOT exclude (Linux only
+        // counts Physical / Application kinds).
+        let mut sensor_logical: Vec<u8> = Vec::from(group_rmi_descriptor());
+        sensor_logical.extend_from_slice(&[
+            0x05, 0x20, // Usage Page (Sensor)
+            0x09, 0x01, // Usage (0x01)
+            0xA1, 0x02, // Collection (Logical)
+            0xC0, // End Collection
+        ]);
+        let sensor_logical = match parse(&sensor_logical) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("sensor-logical fixture must parse"),
+        };
+        if sensor_logical.has_sensor_collection {
+            return TestResult::Fail(
+                "Sensor Logical collection must not set has_sensor_collection",
+            );
+        }
+        if classify_group(USB_VENDOR_ID_SYNAPTICS, &sensor_logical).is_none() {
+            return TestResult::Fail(
+                "Sensor Logical collection must not exclude the RMI group route",
+            );
+        }
+        // A Sensor usage carried inside a Generic Desktop
+        // collection does NOT exclude — Linux keys on the global
+        // page in force at the Collection open, not the usage.
+        let mut sensor_usage_gd: Vec<u8> = Vec::from(group_rmi_descriptor());
+        sensor_usage_gd.extend_from_slice(&[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x0B, 0x01, 0x00, 0x20, 0x00, // Usage (Sensor page, id 0x01)
+            0xA1, 0x01, // Collection (Application)
+            0xC0, // End Collection
+        ]);
+        let sensor_usage_gd = match parse(&sensor_usage_gd) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("sensor-usage-gd fixture must parse"),
+        };
+        if sensor_usage_gd.has_sensor_collection {
+            return TestResult::Fail(
+                "Sensor usage inside a Generic Desktop collection must not set has_sensor_collection",
+            );
+        }
+        if classify_group(USB_VENDOR_ID_SYNAPTICS, &sensor_usage_gd).is_none() {
+            return TestResult::Fail(
+                "Sensor usage inside a Generic Desktop collection must not exclude the group route",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_classify_group_sensor_hub_excluded
+    );
+
     fn smoke_find_rmi_elan_interface() -> TestResult {
         // Config blob: iface 0 (HID, 1 IN ep) + iface 1 (HID, IN +
         // OUT eps). Total length 0x30 = 48 bytes... recomputed
@@ -2900,6 +3113,268 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_probe_failure_is_protocol
+    );
+
+    /// Minimal RMI report descriptor: ATTN Input (0x0C, `in_body`
+    /// bytes), write Output (0x09, `out_body` bytes), and — unless
+    /// `with_feature` is false — the set-mode Feature (0x0F, 2
+    /// bytes). Report Size is 8 throughout, so the body length in
+    /// bytes is the Report Count.
+    fn rmi_reports_descriptor(out_body: u8, in_body: u8, with_feature: bool) -> Vec<u8> {
+        let mut desc: Vec<u8> = alloc::vec![
+            0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+            0x09, 0x01, // Usage (0x01)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x0C, //   Report ID (12) — RMI ATTN
+            0x75, 0x08, //   Report Size (8)
+            0x95, in_body, //   Report Count
+            0x81, 0x02, //   Input (Data, Variable, Absolute)
+            0x85, 0x09, //   Report ID (9) — RMI write
+            0x95, out_body, //   Report Count
+            0x91, 0x02, //   Output (Data, Variable, Absolute)
+        ];
+        if with_feature {
+            desc.extend_from_slice(&[
+                0x85, 0x0F, //   Report ID (15) — RMI set-mode
+                0x95, 0x02, //   Report Count (2)
+                0xB1, 0x02, //   Feature (Data, Variable, Absolute)
+            ]);
+        }
+        desc.extend_from_slice(&[0xC0]); // End Collection
+        desc
+    }
+
+    fn smoke_validate_rmi_reports_gate() -> TestResult {
+        use narf_hid::descriptor::parse;
+
+        // The group fixture carries all three RMI reports with room
+        // to spare: 0x09 Output 19 body bytes (20 with the ID
+        // prefix), 0x0C Input 32 body bytes (33 with the prefix).
+        let parsed = match parse(group_rmi_descriptor()) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+        };
+        if validate_rmi_reports(&parsed) != Some((20, 33)) {
+            return TestResult::Fail("group fixture reports must validate as (20, 33)");
+        }
+        // Missing set-mode Feature report: no validation, no
+        // matter how roomy the other two are.
+        let no_feature = match parse(&rmi_reports_descriptor(19, 32, false)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("no-feature fixture must parse"),
+        };
+        if validate_rmi_reports(&no_feature).is_some() {
+            return TestResult::Fail("missing set-mode Feature report must fail validation");
+        }
+        // Missing ATTN Input report.
+        let no_attn: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x09, 0x75, 0x08, 0x95, 0x13, 0x91,
+            0x02, 0x85, 0x0F, 0x95, 0x02, 0xB1, 0x02, 0xC0,
+        ];
+        let no_attn = match parse(no_attn) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("no-attn fixture must parse"),
+        };
+        if validate_rmi_reports(&no_attn).is_some() {
+            return TestResult::Fail("missing ATTN Input report must fail validation");
+        }
+        // Undersized write Output: 4 body bytes + ID = 5 < 6.
+        let small_out = match parse(&rmi_reports_descriptor(4, 32, true)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("small-out fixture must parse"),
+        };
+        if validate_rmi_reports(&small_out).is_some() {
+            return TestResult::Fail("4-byte write Output report must fail validation");
+        }
+        // Undersized ATTN Input: 1 body byte + ID = 2 < 3.
+        let small_in = match parse(&rmi_reports_descriptor(19, 1, true)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("small-in fixture must parse"),
+        };
+        if validate_rmi_reports(&small_in).is_some() {
+            return TestResult::Fail("1-byte ATTN Input report must fail validation");
+        }
+        // Boundary sizes pass: exactly 6 out / 3 in.
+        let boundary = match parse(&rmi_reports_descriptor(5, 2, true)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("boundary fixture must parse"),
+        };
+        if validate_rmi_reports(&boundary) != Some((6, 3)) {
+            return TestResult::Fail("boundary reports (6 out / 3 in) must validate");
+        }
+        // No Report ID items at all: nothing validates.
+        let no_ids: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xC0,
+        ];
+        let no_ids = match parse(no_ids) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("no-ids fixture must parse"),
+        };
+        if validate_rmi_reports(&no_ids).is_some() {
+            return TestResult::Fail("descriptor without Report IDs must fail validation");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_validate_rmi_reports_gate);
+
+    /// Test-only `HidIo` wrapper that records every Feature SET and
+    /// Output report through shared logs, so the test can assert on
+    /// the mode-set / mode-restore traffic after
+    /// `bring_up_rmi_transport` consumes the transport.
+    struct RecordingIo {
+        inner: FakeUsbHidIo,
+        feature_sets: Arc<IrqSafeSpinLock<Vec<Vec<u8>>>>,
+        out_reports: Arc<IrqSafeSpinLock<Vec<Vec<u8>>>>,
+    }
+
+    impl RecordingIo {
+        fn new(
+            page: [u8; 256],
+            feature_sets: Arc<IrqSafeSpinLock<Vec<Vec<u8>>>>,
+            out_reports: Arc<IrqSafeSpinLock<Vec<Vec<u8>>>>,
+        ) -> Self {
+            Self {
+                inner: FakeUsbHidIo::new(page),
+                feature_sets,
+                out_reports,
+            }
+        }
+    }
+
+    impl HidIo for RecordingIo {
+        fn output_report(&mut self, report: &[u8]) -> Result<(), TransportError> {
+            self.out_reports.lock().push(report.to_vec());
+            self.inner.output_report(report)
+        }
+
+        fn set_feature_report(&mut self, report: &[u8]) -> Result<(), TransportError> {
+            self.feature_sets.lock().push(report.to_vec());
+            self.inner.set_feature_report(report)
+        }
+
+        fn poll_input_report(&mut self, dst: &mut [u8]) -> Result<usize, TransportError> {
+            self.inner.poll_input_report(dst)
+        }
+    }
+
+    fn smoke_rmi_bring_up_validates_before_mode_set() -> TestResult {
+        use narf_hid::descriptor::parse;
+
+        // A descriptor missing the set-mode Feature report must fail
+        // bring-up WITHOUT any mode-set traffic: the device is never
+        // taken out of mouse-emulation mode (issue #2794).
+        let parsed = match parse(&rmi_reports_descriptor(19, 32, false)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("no-feature fixture must parse"),
+        };
+        let feature_sets = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let out_reports = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let io = RecordingIo::new(rmi_page_image(), feature_sets.clone(), out_reports.clone());
+        let mut transport = HidRmiTransport::new(io, 19, DeviceQuirks::empty());
+        if bring_up_rmi_transport(&mut transport, &parsed).is_ok() {
+            return TestResult::Fail("bring-up must fail without the set-mode Feature report");
+        }
+        if !feature_sets.lock().is_empty() {
+            return TestResult::Fail("failed validation must send no Feature SET at all");
+        }
+        // Same for an undersized write Output report.
+        let parsed = match parse(&rmi_reports_descriptor(4, 32, true)) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("small-out fixture must parse"),
+        };
+        let io = RecordingIo::new(rmi_page_image(), feature_sets.clone(), out_reports.clone());
+        let mut transport = HidRmiTransport::new(io, 19, DeviceQuirks::empty());
+        if bring_up_rmi_transport(&mut transport, &parsed).is_ok() {
+            return TestResult::Fail("bring-up must fail with an undersized write report");
+        }
+        if !feature_sets.lock().is_empty() {
+            return TestResult::Fail("undersized write report must send no Feature SET at all");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_bring_up_validates_before_mode_set
+    );
+
+    fn smoke_rmi_bring_up_restores_mode_on_probe_failure() -> TestResult {
+        use narf_hid::descriptor::parse;
+
+        // Valid reports, empty register image: the mode-set lands,
+        // the PDT walk fails, and bring-up must restore
+        // mouse-emulation mode before returning the error — the
+        // exact sequence the old code got wrong (issue #2794).
+        let parsed = match parse(group_rmi_descriptor()) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+        };
+        let feature_sets = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let out_reports = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let io = RecordingIo::new([0u8; 256], feature_sets.clone(), out_reports.clone());
+        let mut transport = HidRmiTransport::new(io, 19, DeviceQuirks::empty());
+        if bring_up_rmi_transport(&mut transport, &parsed).is_ok() {
+            return TestResult::Fail("bring-up must fail on an empty PDT");
+        }
+        let sets = feature_sets.lock();
+        if sets.len() != 2
+            || sets[0].as_slice() != [0x0F, rmi::RMI_MODE_ATTN_REPORTS].as_slice()
+            || sets[1].as_slice() != [0x0F, rmi::RMI_MODE_OFF].as_slice()
+        {
+            return TestResult::Fail(
+                "failed probe must set ATTN mode then restore OFF, in that order",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_bring_up_restores_mode_on_probe_failure
+    );
+
+    fn smoke_rmi_bring_up_success_sets_page_zero() -> TestResult {
+        use narf_hid::descriptor::parse;
+
+        // Valid reports + valid PDT: bring-up succeeds, exactly one
+        // mode-set lands (ATTN, no restore), and a page-0 select
+        // write goes out before the PDT reads (Linux
+        // `rmi_input_configured` order).
+        let parsed = match parse(group_rmi_descriptor()) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+        };
+        let feature_sets = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let out_reports = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let io = RecordingIo::new(rmi_page_image(), feature_sets.clone(), out_reports.clone());
+        let mut transport = HidRmiTransport::new(io, 19, DeviceQuirks::empty());
+        let probe = match bring_up_rmi_transport(&mut transport, &parsed) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("bring-up must succeed on the valid fixture"),
+        };
+        if !probe.product.is_synaptics() || probe.f12.is_none() {
+            return TestResult::Fail("bring-up probe must decode the fixture PDT");
+        }
+        let sets = feature_sets.lock();
+        if sets.len() != 1 || sets[0].as_slice() != [0x0F, rmi::RMI_MODE_ATTN_REPORTS].as_slice() {
+            return TestResult::Fail("successful bring-up must set ATTN mode exactly once");
+        }
+        // Page-select write: [0x09 write, count 1, addr 0x00FF,
+        // page 0] (Linux `rmi_set_page(hdev, 0)`).
+        let page_zero = out_reports.lock().iter().any(|r| {
+            r.len() >= 5
+                && r[0] == rmi::RMI_WRITE_REPORT_ID
+                && r[1] == 1
+                && r[2] == 0xFF
+                && r[3] == 0x00
+                && r[4] == 0x00
+        });
+        if !page_zero {
+            return TestResult::Fail("successful bring-up must issue a page-0 select write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_bring_up_success_sets_page_zero
     );
 
     fn smoke_elan_param_and_absolute_mode_over_fake_hid() -> TestResult {

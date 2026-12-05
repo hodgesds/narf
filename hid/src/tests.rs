@@ -97,6 +97,75 @@ fn smoke_hid_descriptor_collections_recorded() -> TestResult {
 }
 kernel_test_in!("hid", smoke_hid_descriptor_collections_recorded);
 
+fn smoke_hid_descriptor_sensor_collection_recorded() -> TestResult {
+    // Linux `hid_scan_collection()` (`drivers/hid/hid-core.c:862-870`,
+    // torvalds/linux v7.4-rc5) assigns HID_GROUP_SENSOR_HUB when a
+    // Collection opens with the global Usage Page in force equal to
+    // the Sensor page (0x20) and a Physical (0x00) or Application
+    // (0x01) kind. Only the global page counts — a Sensor usage
+    // carried inside a Generic Desktop collection must not trip
+    // the flag — and only Physical / Application kinds count.
+    fn sensor_flag(blob: &[u8]) -> bool {
+        parse(blob).expect("parse").has_sensor_collection
+    }
+    // Sensor Application collection: flag set.
+    let sensor_app: [u8; 7] = [
+        0x05, 0x20, // Usage Page (Sensor)
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x01, // Collection (Application)
+        0xC0, // End Collection
+    ];
+    if !sensor_flag(&sensor_app) {
+        return TestResult::Fail("Sensor Application collection must set has_sensor_collection");
+    }
+    // Sensor Physical collection: flag set.
+    let sensor_phys: [u8; 7] = [
+        0x05, 0x20, // Usage Page (Sensor)
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x00, // Collection (Physical)
+        0xC0, // End Collection
+    ];
+    if !sensor_flag(&sensor_phys) {
+        return TestResult::Fail("Sensor Physical collection must set has_sensor_collection");
+    }
+    // Sensor Logical collection: flag clear (kind not counted).
+    let sensor_logical: [u8; 7] = [
+        0x05, 0x20, // Usage Page (Sensor)
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x02, // Collection (Logical)
+        0xC0, // End Collection
+    ];
+    if sensor_flag(&sensor_logical) {
+        return TestResult::Fail("Sensor Logical collection must not set has_sensor_collection");
+    }
+    // Sensor usage (4-byte extended form) inside a Generic Desktop
+    // Application collection: flag clear — the global page in
+    // force is Generic Desktop, not Sensor.
+    let sensor_usage_gd: [u8; 10] = [
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x0B, 0x01, 0x00, 0x20, 0x00, // Usage (Sensor page, id 0x01)
+        0xA1, 0x01, // Collection (Application)
+        0xC0, // End Collection
+    ];
+    if sensor_flag(&sensor_usage_gd) {
+        return TestResult::Fail(
+            "Sensor usage inside a Generic Desktop collection must not set has_sensor_collection",
+        );
+    }
+    // Plain Generic Desktop collection: flag clear.
+    let gd_app: [u8; 7] = [
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x01, // Usage (Pointer)
+        0xA1, 0x01, // Collection (Application)
+        0xC0, // End Collection
+    ];
+    if sensor_flag(&gd_app) {
+        return TestResult::Fail("Generic Desktop collection must not set has_sensor_collection");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_descriptor_sensor_collection_recorded);
+
 fn smoke_hid_descriptor_unit_exponent_encodings() -> TestResult {
     // One Input field under a Unit Exponent item with the given
     // encoding; returns the field's decoded exponent.
