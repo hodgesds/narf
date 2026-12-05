@@ -4470,6 +4470,7 @@ fn smoke_power_service_snapshot_fusion_and_drain() -> TestResult {
         lid: Some(Arc::new(|| Some(LidState::Open))),
         battery: Some(Arc::new(|| Some(service_test_battery(false)))),
         cpu_temp_mc: Some(Arc::new(|| Some(55_000))),
+        extra_batteries: None,
         gpu_temp_mc: None,
     };
     if service::register_state_providers(&cap, providers).is_err() {
