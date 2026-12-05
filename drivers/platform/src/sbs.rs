@@ -70,7 +70,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_acpi::battery::{BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit};
+use narf_acpi::battery::{
+    canonical_technology_name, BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit,
+};
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -380,6 +382,12 @@ impl SbsInfo {
     /// method battery publishes, so power-service consumers see
     /// one shape. SBS has a single alarm threshold where `_BIF`
     /// has separate warning/low fields; it is reported in both.
+    /// The chemistry string is mapped through the same canonical
+    /// technology table Linux's SBS driver uses
+    /// (`sbs_get_chemistry`, `drivers/power/supply/sbs-battery.c:841-875`,
+    /// pinned v7.4-rc5 `fe6ff8d5`), so the shared surface carries
+    /// Linux's vocabulary, not the raw firmware string (Refs #2733).
+    /// The raw string stays available as `device_chemistry`.
     pub fn to_battery_info(&self) -> BatteryInfo {
         BatteryInfo {
             power_unit: self.power_unit(),
@@ -393,7 +401,7 @@ impl SbsInfo {
             design_capacity_low: self.capacity_alarm,
             model_number: self.device_name.clone(),
             serial_number: alloc::format!("{}", self.serial_number),
-            battery_type: self.device_chemistry.clone(),
+            battery_type: String::from(canonical_technology_name(&self.device_chemistry)),
             oem_info: self.manufacturer_name.clone(),
         }
     }
@@ -1424,7 +1432,7 @@ mod tests {
         );
         check!(binfo.model_number == "NARFBOOK-1", "mapped model");
         check!(binfo.serial_number == "4660", "mapped serial");
-        check!(binfo.battery_type == "LION", "mapped chemistry");
+        check!(binfo.battery_type == "Li-ion", "mapped chemistry");
         check!(binfo.oem_info == "SBS-IF", "mapped oem");
         check!(
             bstate.status.contains(BatteryStatus::DISCHARGING),

@@ -51,6 +51,36 @@ pub enum BatteryTech {
     Secondary,
 }
 
+/// Map a battery chemistry string to Linux's canonical
+/// technology text (`POWER_SUPPLY_TECHNOLOGY_TEXT`).
+///
+/// Linux maps the string in two places: the control-method
+/// driver maps the `_BIX` type string (`acpi_battery_technology`,
+/// `drivers/acpi/battery.c:147-161`, pinned v7.4-rc5 `fe6ff8d5`)
+/// and the SBS driver maps the `DeviceChemistry()` block string
+/// (`sbs_get_chemistry`, `drivers/power/supply/sbs-battery.c:841-875`).
+/// Both tables agree on the shared chemistries; this is their
+/// union, plus the LiFe/LiMn entries the NARF sysfs bridge
+/// already emitted. Case-insensitive, matching Linux's
+/// `strcasecmp` in the ACPI table. Unrecognized strings read
+/// `"Unknown"`, as Linux's `POWER_SUPPLY_TECHNOLOGY_UNKNOWN`
+/// renders.
+pub fn canonical_technology_name(chemistry: &str) -> &'static str {
+    match chemistry.to_ascii_lowercase().as_str() {
+        "lion" | "li-ion" => "Li-ion",
+        "lip" | "li-poly" => "Li-poly",
+        "nicd" => "NiCd",
+        "nimh" => "NiMH",
+        "pbac" | "pb-ac" => "PbAc",
+        "nizn" => "NiZn",
+        "ram" => "RAM",
+        "znar" => "ZnAr",
+        "lif" | "life" => "LiFe",
+        "limn" => "LiMn",
+        _ => "Unknown",
+    }
+}
+
 /// Decoded battery info (static).
 ///
 /// `PartialEq` lets the resume re-read compare a freshly read
