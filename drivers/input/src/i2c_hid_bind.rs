@@ -1748,11 +1748,48 @@ pub(crate) async fn pump_rmi_attn(
     node: &narf_input::evdev::DeviceNode,
 ) {
     use crate::rmi4_core::{
-        decode_f12_data1, Rmi4Contact, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
+        decode_f12_data1, f01_device_control_byte, find_function, F01DeviceStatus, Rmi4Contact,
+        F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+        F12_OBJECT_SIZE,
     };
     use narf_input::rmi4::TouchpadReport;
 
     let sources = attn.interrupt_sources;
+
+    // F$01-source ATTN: the device's own status changed — read
+    // the device-status byte (issue #2774, Linux
+    // `rmi_f01_attention`, `rmi_f01.c:682`). On a reset, recover
+    // the way Linux `rmi_hid_reset` (`hid-rmi.c:507`) does:
+    // re-set ATTN mode + the core reset handler — here: drop the
+    // stale page cache, re-set ATTN mode, release stale
+    // contacts, and re-apply the F$01 control byte. The pass
+    // ends here: any packed data in this ATTN is pre-reset
+    // state. A failed status read falls through to normal
+    // pumping — a wedged status byte must not wedge the pump.
+    let f01_mask = probe.source_mask_for(F01_DEVICE_CONTROL);
+    if f01_mask != 0 && sources & f01_mask != 0 {
+        if let Some(f01) = find_function(&probe.table, F01_DEVICE_CONTROL) {
+            let mut status = [0u8; 1];
+            if session
+                .read_block(f01.data_base as u16, &mut status)
+                .await
+                .is_ok()
+            {
+                let dev_status = F01DeviceStatus::decode(status[0]);
+                if dev_status.reset_detected() {
+                    session.invalidate_page_cache();
+                    let _ = session
+                        .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
+                        .await;
+                    state.release_all(Some(node), probe.sensor_bounds());
+                    let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
+                    let _ = session.write_block(f01.control_base as u16, &[ctrl]).await;
+                    return;
+                }
+            }
+        }
+    }
+
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
     let btn_left = read_rmi_buttons(session, probe, sources).await;

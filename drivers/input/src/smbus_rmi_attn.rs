@@ -46,6 +46,13 @@
 //!    reads `f01->data_base_addr + 1`). The read also
 //!    acknowledges the interrupt at the device, so a status
 //!    byte of zero means "spurious wake, nothing to do".
+//!    When the F$01 source bit is set, the device-status byte
+//!    itself is read too (issue #2774, Linux `rmi_f01_attention`,
+//!    `rmi_f01.c:682`): a reset is recovered inline — the
+//!    host-side transport state is dropped, stale contacts are
+//!    released, and the F$01 control byte is re-applied — and
+//!    the pass ends there, since any F$12/F$30 data in the same
+//!    ATTN is pre-reset state.
 //! 2. Dispatch on the source bitmap via the probe's
 //!    interrupt map (the same `source_mask_for` the HID pump
 //!    uses): F$12 (or F$11) data is read back through the
@@ -77,21 +84,45 @@
 //!
 //! ## Bring-up
 //!
-//! The pump task first writes the F$01 device-control byte
-//! (sleep normal, `CONFIGURED`) via the in-tree
-//! [`f01_device_control_byte`] helper — the standard
-//! "host has configured the device" handshake Linux's
-//! `rmi_f01` config performs during probe, without which the
-//! silicon is not required to assert ATTN. A failed write is
-//! logged, not fatal: the pump still runs and services
+//! The pump task first reads the F$01 device-status byte
+//! (issue #2774): a device that reset before the pump started
+//! reports it here, and the pump answers with an explicit reset
+//! command (Linux `rmi_initial_reset`, `rmi_driver.c:837`),
+//! drops the host-side transport state the reset flushed, and
+//! sleeps the 100 ms reset delay before writing the F$01
+//! device-control byte (sleep normal, `CONFIGURED`) via the
+//! in-tree [`apply_f01_config`] helper — the standard "host has
+//! configured the device" handshake Linux's `rmi_f01` config
+//! performs during probe, without which the silicon is not
+//! required to assert ATTN. A failed status read or control
+//! write is logged, not fatal: the pump still runs and services
 //! whatever ATTNs arrive.
+//!
+//! ## Teardown
+//!
+//! NARF has no hot-unbind event for the touchpad, so teardown
+//! is the pump's exit: when the SMBus controller goes away the
+//! pump releases every tracked contact (`Rmi4PumpState::
+//! release_all`, so no ghost finger stays down in userspace)
+//! and the ATTN GPIO registration drops with `AttnIrqLine`.
+//! The session state itself lives only in the pump task, so
+//! nothing stale survives the exit.
 //!
 //! ## Remainders
 //!
-//! - F$01-only ATTNs (device-status changes, e.g. "reset
-//!   occurred") are acknowledged by the status read and
-//!   otherwise ignored; reset recovery (re-probe) is a
-//!   follow-up, not part of this pump.
+//! - NARF holds no host-side IRQ mask (the interrupt map is
+//!   derived from the PDT, which survives a reset, and NARF
+//!   never programs the F$01 IRQ-enable mask at
+//!   `control_base + 1`), so Linux's "re-read the IRQ mask"
+//!   step in `rmi_driver_reset_handler` has no NARF
+//!   counterpart; the re-applied config is the F$01 control
+//!   byte. If silicon defaults the mask to all-disabled after
+//!   a reset, ATTNs stop — that needs a hardware observation,
+//!   not a guessed write.
+//! - A device stuck unconfigured that keeps asserting the F$01
+//!   source is recovered on every pass (one control-byte write
+//!   per 16 ms poll tick); the recovery itself cannot wedge
+//!   the pump, but a wedged device still needs a power cycle.
 //!
 //! The F$12 object count and the axis ranges used to be
 //! placeholders (5 objects, decoder field widths); they now
@@ -112,14 +143,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_input::evdev::{bus, DeviceCaps, DeviceNode, InputId, ROUTER};
-use narf_input::rmi4::{f01_device_control_byte, TouchpadReport};
+use narf_input::rmi4::TouchpadReport;
 
 use crate::hid_rmi::{clickpad_btn_left, USB_VENDOR_ID_SYNAPTICS};
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
-    decode_f12_data1, decode_f30_buttons, find_function, Rmi4Contact, Rmi4DeviceProbe,
-    Rmi4PumpState, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL,
-    F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED,
+    apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
+    read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe, Rmi4PumpState,
+    Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+    F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
 };
 use crate::smbus_rmi::{
     probe_smbus_rmi_with_state, SmbusRmiSessionState, SmbusRmiTransport, SMBUS_RMI_DEFAULT_ADDR,
@@ -306,6 +338,43 @@ pub fn service_attn(
     if sources == 0 {
         return Ok(0);
     }
+    // F$01-source ATTN: the device's own status changed — read
+    // the device-status byte (issue #2774, Linux
+    // `rmi_f01_attention`, `rmi_f01.c:682`). A reset is
+    // recovered inline (transport state cleared, stale contacts
+    // released, F$01 config re-applied) and the pass ends here:
+    // any F$12/F$30 data in this ATTN is pre-reset state, and
+    // the next ATTN carries current state. A failed status read
+    // falls through to normal pumping — a wedged status byte
+    // must not wedge the pump. Bootloader mode and hard-fault
+    // codes are warned about, not recovered (Linux observes
+    // them but recovers only resets).
+    if sources & probe.source_mask_for(F01_DEVICE_CONTROL) != 0 {
+        if let Ok(dev_status) = read_f01_status(transport, probe) {
+            if dev_status.flash_programming_mode {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: device in bootloader mode, please update firmware",
+                );
+            }
+            if dev_status.reset_detected() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: device reset detected (status code {}); recovering",
+                    dev_status.status_code,
+                );
+                let released = recover_from_reset(transport, probe, state, node)?;
+                return Ok(released);
+            }
+            if dev_status.status_is_fault() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: device fault status code {}; no recovery defined",
+                    dev_status.status_code,
+                );
+            }
+        }
+    }
     let btn_left = read_smbus_rmi_buttons(transport, probe, sources);
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
@@ -381,16 +450,39 @@ pub fn service_attn(
 /// F$01 bring-up for the pump: write the device-control byte
 /// (sleep normal, `CONFIGURED`) so the silicon asserts ATTN.
 /// See the module docs; a failure is logged by the caller, not
-/// fatal.
+/// fatal. Delegates to the shared [`apply_f01_config`].
 pub(crate) fn f01_bringup(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
 ) -> Result<(), TransportError> {
-    let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
-        .copied()
-        .ok_or(TransportError::Protocol)?;
-    let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-    transport.write_block(f01.control_base as u16, &[ctrl])
+    apply_f01_config(transport, probe)
+}
+
+/// F$01 status check at pump bring-up (issue #2774): read the
+/// device-status byte before the CONFIGURED write. When the
+/// device reports a reset, put it in a known state with an
+/// explicit reset command (Linux `rmi_initial_reset`,
+/// `rmi_driver.c:837`) and drop the host-side transport state
+/// the reset flushed; returns `Ok(true)` so the caller can
+/// sleep `RMI_DEFAULT_RESET_DELAY_MS` before the CONFIGURED
+/// write. `Ok(false)` when the device reports no reset — the
+/// normal path, unchanged from before.
+pub(crate) fn check_f01_reset_at_bringup(
+    transport: &mut dyn Rmi4Transport,
+    probe: &Rmi4DeviceProbe,
+) -> Result<bool, TransportError> {
+    let status = read_f01_status(transport, probe)?;
+    if !status.reset_detected() {
+        return Ok(false);
+    }
+    let _ = writeln!(
+        narf_console::Writer,
+        "  smbus-rmi-pump: device reset at bring-up (status code {}); resetting",
+        status.status_code,
+    );
+    issue_f01_reset(transport, probe)?;
+    transport.reset_transport();
+    Ok(true)
 }
 
 // ── Pump task + bind ───────────────────────────────────────────────
@@ -435,7 +527,37 @@ async fn pump_task(
     node: Arc<DeviceNode>,
     mut irq_line: Option<AttnIrqLine>,
 ) {
-    // F$01 bring-up first: mark the device configured + awake
+    // F$01 status first: a device that reset before the pump
+    // started reports it here (issue #2774); give it its reset
+    // delay before the CONFIGURED write, or the write lands
+    // while the silicon is still re-initialising. A failed
+    // status read is logged, not fatal — bring-up proceeds as
+    // before.
+    let reset_at_bringup = match with_smbus_rmi(&mut session_state, |t| {
+        check_f01_reset_at_bringup(t, &probe)
+    }) {
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  smbus-rmi-pump: controller gone before bring-up; pump exiting",
+            );
+            return;
+        }
+        Some(Ok(reset)) => reset,
+        Some(Err(e)) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  smbus-rmi-pump: F$01 status read failed ({:?}); bringing up anyway",
+                e
+            );
+            false
+        }
+    };
+    if reset_at_bringup {
+        narf_time::sleep_ms(RMI_DEFAULT_RESET_DELAY_MS).await;
+    }
+
+    // F$01 bring-up next: mark the device configured + awake
     // so it asserts ATTN. A failure is logged, not fatal.
     match with_smbus_rmi(&mut session_state, |t| f01_bringup(t, &probe)) {
         None => {
@@ -467,9 +589,16 @@ async fn pump_task(
             service_attn(t, &probe, &mut pump_state, Some(node.as_ref()))
         }) {
             None => {
+                // Teardown (issue #2774): the transport is
+                // gone — release every tracked contact so
+                // userspace does not keep a ghost finger down
+                // forever. The GPIO registration drops with
+                // `irq_line` on return.
+                let released = pump_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  smbus-rmi-pump: controller gone; pump exiting",
+                    "  smbus-rmi-pump: controller gone ({} contacts released); pump exiting",
+                    released,
                 );
                 return;
             }

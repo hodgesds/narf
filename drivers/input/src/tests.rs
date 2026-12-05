@@ -4608,7 +4608,11 @@ mod i2c_hid_touch_smokes {
         let mut ctrl8 = [0u8; 15];
         ctrl8[0..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x40]);
         bus.stage_read(read_data_report(&ctrl8));
-        // (15)-(16) Phase-2 fallback reads, consumed by the
+        // (15) F$01 device-status read at bring-up (issue
+        // #2774): 0x00 = configured, no reset — probe proceeds
+        // with no recovery.
+        bus.stage_read(read_data_report(&[0x00]));
+        // (16)-(17) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$12 Data 1
         // read): the F$30 data byte (0xFE: GPIO 0 low = clickpad
@@ -4621,6 +4625,10 @@ mod i2c_hid_touch_smokes {
         f12_data[3..5].copy_from_slice(&0x2000u16.to_le_bytes());
         f12_data[5] = 0x80;
         bus.stage_read(read_data_report(&f12_data));
+        // (18) Phase-3 F$01 status read: the reset ATTN's
+        // device-status byte, 0x81 (UNCONFIGURED + "Reset
+        // Occurred").
+        bus.stage_read(read_data_report(&[0x81]));
 
         let bus_dyn: Arc<dyn I2cBus> = bus.clone();
         let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
@@ -4675,13 +4683,13 @@ mod i2c_hid_touch_smokes {
             }
             // The probe issued one read-addr output report per
             // register read (4 PDT + F$01 query + F$30 query +
-            // 8 F$12 sensor-maximum reads) plus one set-page
-            // output report.
+            // 8 F$12 sensor-maximum reads + 1 F$01 status read
+            // at bring-up) plus one set-page output report.
             let writes = bus.writes();
             let is_out =
                 |w: &alloc::vec::Vec<u8>, id: u8| w.len() >= 9 && (w[2] >> 4) == 0x02 && w[8] == id;
-            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 14 {
-                return TestResult::Fail("probe must issue 14 read-addr output reports");
+            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 15 {
+                return TestResult::Fail("probe must issue 15 read-addr output reports");
             }
             if writes.iter().filter(|w| is_out(w, 0x09)).count() != 1 {
                 return TestResult::Fail("probe must issue 1 set-page output report");
@@ -4748,6 +4756,45 @@ mod i2c_hid_touch_smokes {
             // reaches the evdev node via `dispatch_frame`.
             if pop_pointer().is_some() {
                 return TestResult::Fail("phase 2: no PointerEvent for an absolute sensor (#2771)");
+            }
+            // Phase 3: F$01-source ATTN with a reset status
+            // (issue #2774) — the device reset itself; the pump
+            // must release the held contact instead of tracking
+            // a ghost, then keep working.
+            let mut attn3 = [0u8; 2];
+            attn3[0] = 0x0C;
+            attn3[1] = 0x02; // F$01 bit 1 only
+            let attn3 = match AttnReport::decode(&attn3) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 3)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn3, &mut state, &node)
+                .await;
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Up => {}
+                Some(_) => return TestResult::Fail("phase 3: expected Up from reset recovery"),
+                None => return TestResult::Fail("phase 3: no TouchEvent in ring after reset ATTN"),
+            }
+            // Phase 4: single-source F$12 ATTN after the reset
+            // — the finger comes back down (fast path, no
+            // register reads).
+            let mut attn4 = [0u8; 10];
+            attn4[0] = 0x0C;
+            attn4[1] = 0x01;
+            attn4[2] = 0x01; // FINGER
+            attn4[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
+            attn4[5..7].copy_from_slice(&0x2000u16.to_le_bytes());
+            attn4[7] = 0x80;
+            let attn4 = match AttnReport::decode(&attn4) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 4)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn4, &mut state, &node)
+                .await;
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0x7FFF => {}
+                Some(_) => return TestResult::Fail("phase 4: expected Down at 0x7FFF/0x7FFF"),
+                None => return TestResult::Fail("phase 4: no TouchEvent in ring after reset"),
             }
             narf_input::evdev::ROUTER.unregister_device(evdev_id);
             TestResult::Pass
@@ -9519,7 +9566,7 @@ mod smbus_rmi_smokes {
         probe_at, probe_at_with_state, SmbusIo, SmbusRmiTransport, SmbusRmiVersion,
         SMBUS_RMI_DEFAULT_ADDR,
     };
-    use crate::smbus_rmi_attn::{f01_bringup, service_attn};
+    use crate::smbus_rmi_attn::{check_f01_reset_at_bringup, f01_bringup, service_attn};
 
     /// Operation codes for the fake's read/write logs.
     const OP_READ_BYTE: u8 = 0;
@@ -10405,6 +10452,243 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_attn_f01_bringup_writes_configured
+    );
+
+    // ── F$01 reset detection + recovery (issue #2774) ─────────
+    //
+    // The fake plays the reset: the F$01 device-status byte at
+    // 0x13 is the query block's byte 3 in these images (the
+    // fixture packs query and data registers adjacently), so
+    // the tests mutate it after the probe, exactly as a
+    // resetting device would flip it under the driver.
+
+    fn smoke_smbus_rmi_attn_f01_reset_recovers() -> TestResult {
+        // Finger down first, so the recovery has a stale
+        // contact to release.
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("finger-down ATTN service failed");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => return TestResult::Fail("expected Down before the reset"),
+        }
+        // The device resets: device status 0x81 (UNCONFIGURED
+        // + "Reset Occurred") and the F$01 source bit alone in
+        // the interrupt-status byte.
+        fake.mem.lock()[0x13] = 0x81;
+        fake.mem.lock()[0x14] = 0x02;
+        let released = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("reset ATTN service failed"),
+        };
+        if released != 1 {
+            return TestResult::Fail("reset recovery must release the one held contact");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up => {}
+            Some(_) => return TestResult::Fail("expected Up from reset recovery"),
+            None => return TestResult::Fail("no TouchEvent in ring after reset ATTN"),
+        }
+        // The recovery re-applied the F$01 control byte
+        // (CONFIGURED = 0x80 at control base 0x12).
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("reset recovery must re-apply the F$01 control byte");
+        }
+        // And the pump works again after the reset: clear the
+        // device status, re-assert the F$12 source, and the
+        // finger comes back down.
+        fake.mem.lock()[0x13] = 0x00;
+        fake.mem.lock()[0x14] = 0x01;
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("post-reset ATTN service failed");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => return TestResult::Fail("expected Down again after the reset"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f01_reset_recovers
+    );
+
+    fn smoke_smbus_rmi_attn_f01_bootloader_does_not_reset() -> TestResult {
+        // Bootloader mode (bit 6, configured) with the F$01
+        // source set must warn, not recover: the finger stays
+        // down and no CONFIGURED write lands.
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("finger-down ATTN service failed");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => return TestResult::Fail("expected Down before the bootloader ATTN"),
+        }
+        fake.mem.lock()[0x13] = 0x40;
+        fake.mem.lock()[0x14] = 0x03; // F$12 + F$01 sources
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("bootloader ATTN service failed");
+        }
+        // Normal pumping continued: the held finger reports a
+        // Move, not a recovery Up.
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Move => {}
+            Some(_) => return TestResult::Fail("bootloader ATTN must not release the contact"),
+            None => return TestResult::Fail("no TouchEvent in ring after bootloader ATTN"),
+        }
+        // No recovery ran: the F$01 control byte is still the
+        // query byte (0x02), not CONFIGURED (0x80).
+        if fake.mem.lock()[0x12] != 0x02 {
+            return TestResult::Fail("bootloader ATTN must not re-apply the F$01 control byte");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f01_bootloader_does_not_reset
+    );
+
+    fn smoke_smbus_rmi_attn_f01_reset_clears_v2_mapping() -> TestResult {
+        // Linux `rmi_smb_clear_state`: the device flushes its
+        // mapping table on reset, so the host must drop its copy
+        // — the next transfer re-programs the slots instead of
+        // trusting the stale table.
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe, state) = match probe_at_with_state(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let map_writes = || {
+            fake.writes
+                .lock()
+                .iter()
+                .filter(|(op, cmd, _)| *op == OP_WRITE_BLOCK && *cmd >= 0x80)
+                .count()
+        };
+        let mut t = SmbusRmiTransport::from_state(&fake, SMBUS_RMI_DEFAULT_ADDR, state);
+        let mut buf = [0u8; 40];
+        if t.read_block(0x40, &mut buf).is_err() {
+            return TestResult::Fail("v2 F$12 read failed");
+        }
+        let n_after_read = map_writes();
+        // Simulate the reset and service the F$01-source ATTN.
+        fake.mem.lock()[0x13] = 0x81;
+        fake.mem.lock()[0x14] = 0x02;
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut pump = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut pump, None).is_err() {
+            return TestResult::Fail("reset ATTN service failed");
+        }
+        // The recovery's CONFIGURED write already re-programmed
+        // a mapping slot; the repeat F$12 read must program its
+        // slots again instead of reusing the pre-reset table.
+        if map_writes() <= n_after_read {
+            return TestResult::Fail("reset recovery must clear the v2 mapping table");
+        }
+        if t.read_block(0x40, &mut buf).is_err() {
+            return TestResult::Fail("v2 post-reset F$12 read failed");
+        }
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("reset recovery must re-apply the F$01 control byte");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f01_reset_clears_v2_mapping
+    );
+
+    fn smoke_smbus_rmi_bringup_reset_check() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let page_selects = || {
+            fake.writes
+                .lock()
+                .iter()
+                .filter(|(op, cmd, data)| {
+                    *op == OP_WRITE_BYTE && *cmd == 0xFF && data.as_slice() == [0]
+                })
+                .count()
+        };
+        let reset_writes = || {
+            fake.writes
+                .lock()
+                .iter()
+                .filter(|(op, cmd, data)| {
+                    *op == OP_WRITE_BYTE && *cmd == 0x11 && data.as_slice() == [0x01]
+                })
+                .count()
+        };
+        // Device reports a reset at bring-up: the check issues
+        // the reset command (0x01 to command base 0x11) and
+        // clears the transport state — the page cache drops, so
+        // the next read re-selects page 0.
+        fake.mem.lock()[0x13] = 0x81;
+        match check_f01_reset_at_bringup(&mut t, &probe) {
+            Ok(true) => {}
+            _ => return TestResult::Fail("bring-up check must report the reset"),
+        }
+        if reset_writes() != 1 {
+            return TestResult::Fail("bring-up reset must issue exactly one reset command");
+        }
+        if fake.mem.lock()[0x11] != 0x01 {
+            return TestResult::Fail("reset command byte must land at command base 0x11");
+        }
+        let n_selects = page_selects();
+        let mut tmp = [0u8; 1];
+        if t.read_block(0x14, &mut tmp).is_err() {
+            return TestResult::Fail("post-reset read failed");
+        }
+        if page_selects() != n_selects + 1 {
+            return TestResult::Fail("cleared page cache must re-select page 0 on next read");
+        }
+        // Device healthy at bring-up: no reset command, no
+        // state cleared.
+        fake.mem.lock()[0x13] = 0x00;
+        match check_f01_reset_at_bringup(&mut t, &probe) {
+            Ok(false) => {}
+            _ => return TestResult::Fail("bring-up check must report no reset"),
+        }
+        if reset_writes() != 1 {
+            return TestResult::Fail("healthy bring-up must not issue a reset command");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_bringup_reset_check
     );
 }
 

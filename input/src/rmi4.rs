@@ -154,6 +154,16 @@ pub struct F01DeviceStatus {
     pub unconfigured: bool,
 }
 
+/// F$01 Device Status codes (§4.5.5 of the public Synaptics RMI4
+/// app notes; Linux `RMI_F01_STATUS_CODE` in `rmi_f01.c:61`).
+pub const F01_STATUS_OK: u8 = 0;
+pub const F01_STATUS_RESET_OCCURRED: u8 = 1;
+pub const F01_STATUS_INVALID_CONFIG: u8 = 2;
+pub const F01_STATUS_DEVICE_FAILURE: u8 = 4;
+pub const F01_STATUS_CONFIG_CRC_FAILURE: u8 = 5;
+pub const F01_STATUS_FIRMWARE_CRC_FAILURE: u8 = 6;
+pub const F01_STATUS_FIRMWARE_INTEGRITY_FAILURE: u8 = 7;
+
 impl F01DeviceStatus {
     pub fn decode(b: u8) -> Self {
         Self {
@@ -161,6 +171,35 @@ impl F01DeviceStatus {
             flash_programming_mode: (b & (1 << 6)) != 0,
             unconfigured: (b & (1 << 7)) != 0,
         }
+    }
+
+    /// True when the device reports a reset the host must recover
+    /// from: the UNCONFIGURED bit (Linux `rmi_f01_attention`,
+    /// `rmi_f01.c:700`, invokes the reset handler on exactly this
+    /// bit) or status code 1, "Reset Occurred". The code-1 arm is
+    /// a deliberate superset of Linux's trigger: code 1 names a
+    /// reset that already happened, and the recovery (clear
+    /// host-side transport state, release stale contacts,
+    /// re-apply the F$01 control byte) is idempotent, so
+    /// recovering on it cannot wedge a healthy device.
+    pub fn reset_detected(&self) -> bool {
+        self.unconfigured || self.status_code == F01_STATUS_RESET_OCCURRED
+    }
+
+    /// True for the hard-fault status codes (2, 4–7): invalid
+    /// config, device failure, config/firmware CRC failure,
+    /// firmware integrity failure. Linux observes these but does
+    /// not recover from them in `rmi_f01_attention` — the host
+    /// only warns; recovery is defined for resets, not faults.
+    pub fn status_is_fault(&self) -> bool {
+        matches!(
+            self.status_code,
+            F01_STATUS_INVALID_CONFIG
+                | F01_STATUS_DEVICE_FAILURE
+                | F01_STATUS_CONFIG_CRC_FAILURE
+                | F01_STATUS_FIRMWARE_CRC_FAILURE
+                | F01_STATUS_FIRMWARE_INTEGRITY_FAILURE
+        )
     }
 }
 
