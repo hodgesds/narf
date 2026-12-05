@@ -18,8 +18,13 @@
 /// Hardware interface configuration. Encodes the platform's
 /// power-saving + bus-arbitration model. Set early in `apm_init`.
 pub const CSR_HW_IF_CONFIG_REG: u32 = 0x000;
-/// Interrupt coalescing — number of interrupts per ms before
-/// the device starts batching.
+/// Interrupt coalescing timer. An 8-bit register in 32-usec units:
+/// the device batches interrupts for `value * 32` usec before
+/// signalling the host. Linux `iwl-csr.h` (`IWL_HOST_INT_TIMEOUT_*`);
+/// the default `0x40` is 2048 usec. Only byte 0 holds the timeout —
+/// write it with a byte-sized or read-modify-write access, never a
+/// plain 32-bit write of the timeout alone, so the upper bytes
+/// (including the `OPER_MODE` bit at bit 31) are preserved.
 pub const CSR_INT_COALESCING: u32 = 0x004;
 /// Pending interrupt status. Read-and-clear by writing the bits
 /// back to it. Driver's MSI handler reads this first.
@@ -126,6 +131,22 @@ pub const CSR_INI_SET_MASK: u32 = csr_int::HW_ERR
     | csr_int::WAKEUP
     | csr_int::ALIVE
     | csr_int::FH_RX;
+
+/// `CSR_INT_COALESCING` values (Linux `iwl-csr.h`,
+/// `IWL_HOST_INT_TIMEOUT_*`, `IWL_HOST_INT_OPER_MODE`).
+///
+/// The timeout is the low byte only, in 32-usec units; the Linux
+/// default `0x40` is 2048 usec. `OPER_MODE` is the 7260/3160
+/// interrupt-coalescing-bug workaround bit, set only when the
+/// device config selects `host_interrupt_operation_mode` — none of
+/// NARF's families (22000, AX210, Bz, Sc) does, so the driver
+/// programs the timeout and leaves the upper bytes untouched.
+pub mod csr_int_coalescing {
+    pub const TIMEOUT_DEF: u8 = 0x40;
+    pub const TIMEOUT_MAX: u8 = 0xFF;
+    pub const TIMEOUT_MIN: u8 = 0x0;
+    pub const OPER_MODE: u32 = 1 << 31;
+}
 
 // ── gen2 (AX200/AX201) — flow-handler DMA paths ────────────────────
 

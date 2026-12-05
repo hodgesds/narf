@@ -129,6 +129,30 @@ pub fn prph_write_ax210<M: IwlMmio>(mmio: &mut M, addr: u32, value: u32) {
     mmio.write(regs::HBUS_TARG_PRPH_WDAT, value);
 }
 
+// ── Interrupt coalescing ──────────────────────────────────────────
+
+/// Program the host interrupt-coalescing timer to Linux's default
+/// (`IWL_HOST_INT_TIMEOUT_DEF`, 0x40 = 2048 usec). Mirrors
+/// `iwl_pcie_gen2_rx_init` (`pcie/rx.c:1190-1193`): the write happens
+/// at RX init, before the RX queue is published, so the device
+/// batches interrupts from the first completion.
+///
+/// Linux writes the timeout with a byte access
+/// (`iwl_trans_pcie_write8`); NARF's MMIO surface is dword-only,
+/// so this reads the register first and replaces only the low byte,
+/// preserving the upper bytes (including `OPER_MODE`, bit 31) and
+/// whatever reset default the device came up with. Returns the
+/// pre-write register value so the reset default is observable to
+/// the caller instead of assumed.
+pub fn program_int_coalescing<M: IwlMmio>(mmio: &mut M) -> u32 {
+    let current = mmio.read(regs::CSR_INT_COALESCING);
+    mmio.write(
+        regs::CSR_INT_COALESCING,
+        (current & !0xff) | u32::from(regs::csr_int_coalescing::TIMEOUT_DEF),
+    );
+    current
+}
+
 // ── APM init — common prologue ─────────────────────────────────────
 
 /// Bring the device out of low-power, request the MAC clock, and
@@ -906,6 +930,50 @@ pub mod tests {
         TestResult::Pass
     }
 
+    fn smoke_iwlwifi_int_coalescing_programs_linux_default() -> TestResult {
+        // Reset default 0 (no coalescing): the low byte becomes the
+        // Linux default and the write reports the observed default.
+        let mut m = MockMmio::new();
+        m.stage_read(regs::CSR_INT_COALESCING, 0);
+        if program_int_coalescing(&mut m) != 0 {
+            return TestResult::Fail("coalescing did not report reset default 0");
+        }
+        if m.count_writes_to(regs::CSR_INT_COALESCING) != 1
+            || m.last_write_to(regs::CSR_INT_COALESCING)
+                != Some(u32::from(regs::csr_int_coalescing::TIMEOUT_DEF))
+        {
+            return TestResult::Fail("coalescing default 0x40 not written from reset 0");
+        }
+        // Reset default with OPER_MODE (bit 31) set: the byte-sized
+        // Linux write must not clear the upper bytes.
+        let mut m = MockMmio::new();
+        m.stage_read(
+            regs::CSR_INT_COALESCING,
+            regs::csr_int_coalescing::OPER_MODE,
+        );
+        if program_int_coalescing(&mut m) != regs::csr_int_coalescing::OPER_MODE {
+            return TestResult::Fail("coalescing did not report OPER_MODE reset default");
+        }
+        if m.last_write_to(regs::CSR_INT_COALESCING)
+            != Some(
+                regs::csr_int_coalescing::OPER_MODE
+                    | u32::from(regs::csr_int_coalescing::TIMEOUT_DEF),
+            )
+        {
+            return TestResult::Fail("coalescing write clobbered upper register bytes");
+        }
+        // Stale non-default timeout: replaced, not ORed in.
+        let mut m = MockMmio::new();
+        m.stage_read(regs::CSR_INT_COALESCING, 0x0000_00ff);
+        program_int_coalescing(&mut m);
+        if m.last_write_to(regs::CSR_INT_COALESCING)
+            != Some(u32::from(regs::csr_int_coalescing::TIMEOUT_DEF))
+        {
+            return TestResult::Fail("coalescing did not replace stale timeout byte");
+        }
+        TestResult::Pass
+    }
+
     kernel_test_in!(
         "drivers/wireless/iwlwifi/transport",
         smoke_iwlwifi_apm_init_clock_ready_succeeds
@@ -957,5 +1025,9 @@ pub mod tests {
     kernel_test_in!(
         "drivers/wireless/iwlwifi/transport",
         smoke_iwlwifi_stage_sections_skips_separators
+    );
+    kernel_test_in!(
+        "drivers/wireless/iwlwifi/transport",
+        smoke_iwlwifi_int_coalescing_programs_linux_default
     );
 }
