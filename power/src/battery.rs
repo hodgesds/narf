@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2007 Alexey Starikovskiy <astarikovskiy@suse.de>
+// Copyright (C) 2004-2007 Vladimir Lebedev <vladimir.p.lebedev@intel.com>
+// Copyright (C) 2001, 2002 Andy Grover <andrew.grover@intel.com>
+// Copyright (C) 2001, 2002 Paul Diefenbaugh <paul.s.diefenbaugh@intel.com>
+// Linux sources for portions of this file:
+// - drivers/acpi/battery.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/battery.c
+//   Original authors: Alexey Starikovskiy, Vladimir Lebedev, Andy Grover, Paul Diefenbaugh
+// - drivers/acpi/ac.c (battery -> AC re-read, see `battery_notify`)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/ac.c
+//   Original authors: Andy Grover, Paul Diefenbaugh
 // Linux kernel credits: see LICENSES.md.
 
 //! ACPI Control Method Battery (`PNP0C0A`) — typed `_BIX` + `_BST` view.
@@ -113,6 +124,37 @@ pub fn notify(code: u8) {
     for cb in subs.iter() {
         cb(&ev);
     }
+}
+
+/// AML `Notify(<battery>, value)` — typically raised from an EC `_Qxx`
+/// query method — lands here. Adapted from Linux `acpi_battery_notify` /
+/// `acpi_battery_notify_work` (drivers/acpi/battery.c, v7.4-rc5): every
+/// notify refreshes `_BST`, and only `ACPI_BATTERY_NOTIFY_INFO` (0x81)
+/// also re-reads `_BIX`. Linux's 10 ms notification merging is not
+/// reproduced; subscribers see one event per notify. For a status
+/// notify (0x80) the AC adapter is re-read and notified on a genuine
+/// change, as `acpi_ac_battery_notify` (drivers/acpi/ac.c) does.
+fn battery_notify(_target: &str, value: u64) {
+    if value == 0x81 {
+        notify(0x81);
+    } else {
+        notify(0x80);
+    }
+    if value == 0x80 {
+        crate::ac::battery_notified();
+    }
+}
+
+/// Route ACPI `Notify` on every `PNP0C0A` battery to the battery
+/// fan-out, so EC `_Qxx` events reach the sysfs bridge's uevent path and
+/// every other [`subscribe`]r. Returns how many batteries were wired.
+/// Call once, after the namespace is loaded.
+pub fn install_notify_handlers() -> usize {
+    let batteries = enumerate();
+    for battery in &batteries {
+        narf_aml::sync::register_notify_handler(&battery.path, battery_notify);
+    }
+    batteries.len()
 }
 
 /// Convenience: directly signal a capacity-low trip (from `_BTP`
@@ -1119,4 +1161,39 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/battery", smoke_battery_btp_trip_notify_fanout);
+
+    /// AML `Notify` codes map onto the battery fan-out the way Linux's
+    /// `acpi_battery_notify_work` treats them: only 0x81 re-reads info (#2724).
+    fn smoke_battery_aml_notify_codes_fan_out() -> TestResult {
+        use super::{
+            __reset_for_test, battery_notify, subscribe, BatteryTripEvent,
+        };
+        use alloc::sync::Arc;
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        __reset_for_test();
+        let events: Arc<IrqSafeSpinLock<Vec<BatteryTripEvent>>> =
+            Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        subscribe(move |e| sink.lock().push(*e));
+
+        for (code, want) in [
+            (0x80, BatteryTripEvent::StatusChanged),
+            (0x81, BatteryTripEvent::InfoChanged),
+            (0x00, BatteryTripEvent::StatusChanged),
+            (0x01, BatteryTripEvent::StatusChanged),
+            (0x82, BatteryTripEvent::StatusChanged),
+        ] {
+            let before = events.lock().len();
+            battery_notify("\\_SB.BAT0", code);
+            let evs = events.lock();
+            if evs.len() != before + 1 || evs[before] != want {
+                __reset_for_test();
+                return TestResult::Fail("AML battery Notify code mapped to the wrong event");
+            }
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("power/battery", smoke_battery_aml_notify_codes_fan_out);
 }

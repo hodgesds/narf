@@ -419,6 +419,18 @@ pub fn register_initcalls() {
             InitResult::Ok
         }
     });
+    narf_init::register(Stage::Late, "acpi-battery-notify", || {
+        // EC `_Qxx` methods raise `Notify(<battery>, 0x80/0x81)`; route
+        // them to `battery::notify` so the sysfs bridge emits Change
+        // uevents (and AC is re-read), as Linux's battery driver does.
+        let n = battery::install_notify_handlers();
+        let _ = writeln!(narf_console::Writer, "  acpi-battery-notify: {} battery(ies)", n);
+        if n == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
     // Wire ACPI battery, AC adapter, and thermal-zone objects to
     // /sys/class/power_supply/ and /sys/class/thermal/.
     // Runs after the acpi-*-enum initcalls so the device lists are
