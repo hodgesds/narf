@@ -37,6 +37,14 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   `INVALID_CONFIG_SPACE`) is listed as a `Port` of kind
   `topology::TB_TYPE_INACTIVE` (0), with no capabilities, hop ranges or
   credits. It does not fail the router, as in Linux `tb_init_port`.
+- The scan bonds a link that came up as two single lanes when both ends
+  support it, as Linux `tb_configure_link` does (`tb.c:1249-1250`):
+  target width DUAL on both lane adapters and their secondaries, the LB
+  bit on the downstream port only, and a 100 ms wait for the bonded
+  state. A Gen4 link is left single-width (the asymmetric path is not
+  implemented); a failed attempt leaves a working single-width link and
+  is retried on the next scan pass. The outcome is published as
+  `Port::bonded` on both lane-0 ports and their secondaries.
 - `tunnel::displays()`, `tunnel::usb3_tunnels()` and `tunnel::pcie_tunnels()`
   return `TunnelInfo` snapshots with domain, protocol and input/output
   `(route, port)` endpoints. A DP `dprx_done` flag is reported separately from

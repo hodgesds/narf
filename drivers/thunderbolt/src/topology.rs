@@ -5,7 +5,7 @@
 //! Live USB4 router enumeration. Bounded capability chains and topology depth;
 //! router identities are scoped by NHI domain, never by a global last device.
 use super::{
-    cm::{compose_downstream, route_depth, CfgSpace},
+    cm::{compose_downstream, route_depth, CfgSpace, TB_HOP_MASK, TB_ROUTE_SHIFT},
     control::{Config, Control},
     retimer::{self, Retimer},
     ring::Error,
@@ -25,6 +25,13 @@ pub struct Port {
     pub max_out_hop: u16,
     pub total_credits: u16,
     pub secondary: bool,
+    /// Whether this lane adapter's link is bonded (dual-lane), as
+    /// Linux tracks in `tb_port.bonded`: `tb_switch_link_init`
+    /// (switch.c:2935-2965) sets it from the current link width, and
+    /// `tb_port_lane_bonding_enable` (switch.c:1139) sets it when
+    /// bonding is enabled. Set by the scan's bonding attempt
+    /// (#2032); a single-width link leaves it false.
+    pub bonded: bool,
     /// Retimers enumerated on this port's link (lane adapters
     /// only), in index order from this router. Empty when the link
     /// carries no retimers — or when enumeration faulted, in which
@@ -58,6 +65,7 @@ impl Port {
             max_out_hop: 0,
             total_credits: 0,
             secondary: false,
+            bonded: false,
             retimers: Vec::new(),
             retimer_fault: None,
         }
@@ -90,6 +98,40 @@ pub(crate) const ROUTER_CS_4_PLUG_EVENTS_DELAY: u32 = 0x0a;
 /// `tb_switch_configure` (switch.c:2631-2634).
 pub(crate) const ROUTER_CS_4_CMUV_V1: u32 = 0x10;
 pub(crate) const ROUTER_CS_4_CMUV_V2: u32 = 0x20;
+
+/// Lane adapter capability constants. Linux `tb_regs.h:339-371`
+/// (LANE_ADP_CS_0/1) and `include/linux/thunderbolt.h:186-197`
+/// (`enum tb_link_width`: SINGLE = BIT(0), DUAL = BIT(1),
+/// ASYM_TX = BIT(2), ASYM_RX = BIT(3)).
+pub(crate) const LANE_ADP_CS_0: u16 = 0x00;
+pub(crate) const LANE_ADP_CS_0_SUPPORTED_WIDTH_MASK: u32 = 0x03f0_0000; // GENMASK(25, 20)
+pub(crate) const LANE_ADP_CS_0_SUPPORTED_WIDTH_SHIFT: u32 = 20;
+pub(crate) const LANE_ADP_CS_0_SUPPORTED_WIDTH_DUAL: u32 = 0x2;
+pub(crate) const LANE_ADP_CS_1: u16 = 0x01;
+pub(crate) const LANE_ADP_CS_1_TARGET_WIDTH_MASK: u32 = 0x30; // GENMASK(5, 4)
+pub(crate) const LANE_ADP_CS_1_TARGET_WIDTH_SHIFT: u32 = 4;
+pub(crate) const LANE_ADP_CS_1_TARGET_WIDTH_SINGLE: u32 = 0x1;
+pub(crate) const LANE_ADP_CS_1_TARGET_WIDTH_DUAL: u32 = 0x3;
+pub(crate) const LANE_ADP_CS_1_LB: u32 = 1 << 15;
+pub(crate) const LANE_ADP_CS_1_CURRENT_WIDTH_MASK: u32 = 0x03f0_0000; // GENMASK(25, 20)
+pub(crate) const LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT: u32 = 20;
+pub(crate) const LANE_ADP_CS_1_CURRENT_SPEED_MASK: u32 = 0x000f_0000; // GENMASK(19, 16)
+pub(crate) const LANE_ADP_CS_1_CURRENT_SPEED_SHIFT: u32 = 16;
+pub(crate) const LANE_ADP_CS_1_CURRENT_SPEED_GEN3: u32 = 0x4;
+pub(crate) const LANE_ADP_CS_1_CURRENT_SPEED_GEN4: u32 = 0x2;
+/// USB4 adapter capability PORT_CS_18 bonding-enabled bit. Linux
+/// `tb_regs.h:384-385`; `usb4_switch_lane_bonding_possible`
+/// (usb4.c:402-414) requires it on the upstream port.
+pub(crate) const PORT_CS_18: u16 = 0x12;
+pub(crate) const PORT_CS_18_BE: u32 = 1 << 8;
+/// `enum tb_link_width` values (include/linux/thunderbolt.h:192-197).
+pub(crate) const LINK_WIDTH_SINGLE: u32 = 1;
+pub(crate) const LINK_WIDTH_DUAL: u32 = 2;
+pub(crate) const LINK_WIDTH_ASYM_TX: u32 = 4;
+pub(crate) const LINK_WIDTH_ASYM_RX: u32 = 8;
+/// `tb_port_wait_for_link_width` timeout in the bonding path
+/// (switch.c:3010: `tb_port_wait_for_link_width(down, width, 100)`).
+pub(crate) const BOND_WAIT_TIMEOUT_MS: u64 = 100;
 
 pub(crate) async fn wait_bit(
     ctl: &mut impl Config,
@@ -147,6 +189,7 @@ async fn port(ctl: &mut impl Config, route: u64, number: u8) -> Result<Port, Err
         max_out_hop: ((hdr[5] >> 11) & 2047) as u16,
         total_credits: ((hdr[4] >> 20) & 1023) as u16,
         secondary: false,
+        bonded: false,
         retimers: Vec::new(),
         retimer_fault: None,
     };
@@ -269,6 +312,474 @@ async fn router(
         ports,
     })
 }
+/// Read a lane adapter's LANE_ADP_CS_1 word.
+async fn lane_cs1(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+) -> Result<u32, Error> {
+    Ok(ctl
+        .read(route, number, CfgSpace::Port, phy_cap + LANE_ADP_CS_1, 1)
+        .await?[0])
+}
+
+/// The link generation implied by a LANE_ADP_CS_1 word's
+/// CURRENT_SPEED field (Gen4 40 Gb/s, Gen3 20 Gb/s, anything else
+/// Gen2), as Linux `tb_port_get_link_generation` (switch.c:961)
+/// derives it from `tb_port_get_link_speed`.
+fn link_generation_from_cs1(val: u32) -> u32 {
+    match (val & LANE_ADP_CS_1_CURRENT_SPEED_MASK) >> LANE_ADP_CS_1_CURRENT_SPEED_SHIFT {
+        LANE_ADP_CS_1_CURRENT_SPEED_GEN4 => 4,
+        LANE_ADP_CS_1_CURRENT_SPEED_GEN3 => 3,
+        _ => 2,
+    }
+}
+
+/// `tb_port_width_supported` (switch.c:1014): the lane adapter
+/// advertises the width in LANE_ADP_CS_0 SUPPORTED_WIDTH. Only
+/// DUAL is ever asked here, so the Gen4/asymmetric checks in the
+/// Linux helper do not apply.
+pub(crate) async fn port_width_supported(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+) -> Result<bool, Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    let val = ctl
+        .read(route, number, CfgSpace::Port, phy_cap + LANE_ADP_CS_0, 1)
+        .await?[0];
+    Ok(
+        ((val & LANE_ADP_CS_0_SUPPORTED_WIDTH_MASK) >> LANE_ADP_CS_0_SUPPORTED_WIDTH_SHIFT)
+            & LANE_ADP_CS_0_SUPPORTED_WIDTH_DUAL
+            != 0,
+    )
+}
+
+/// `tb_port_get_link_width` (switch.c:986): CURRENT_WIDTH from
+/// LANE_ADP_CS_1, in `enum tb_link_width` values.
+pub(crate) async fn port_link_width(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+) -> Result<u32, Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(
+        (lane_cs1(ctl, route, number, phy_cap).await? & LANE_ADP_CS_1_CURRENT_WIDTH_MASK)
+            >> LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT,
+    )
+}
+
+/// `tb_port_get_link_generation` (switch.c:961): from CURRENT_SPEED.
+pub(crate) async fn port_link_generation(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+) -> Result<u32, Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(link_generation_from_cs1(
+        lane_cs1(ctl, route, number, phy_cap).await?,
+    ))
+}
+
+/// `tb_port_set_link_width` (switch.c:1051-1090), SINGLE/DUAL only.
+/// Gen4 is refused: Linux routes a Gen4 DUAL request through
+/// `usb4_port_asym_set_link_width` and a Gen4 SINGLE request is
+/// -EOPNOTSUPP; the asymmetric path is not implemented in NARF, so
+/// callers skip Gen4 links before calling this. (NARF has no
+/// EOPNOTSUPP error variant; Invalid is the closest.)
+pub(crate) async fn port_set_link_width(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+    width: u32,
+) -> Result<(), Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    let target = match width {
+        LINK_WIDTH_SINGLE => LANE_ADP_CS_1_TARGET_WIDTH_SINGLE,
+        LINK_WIDTH_DUAL => LANE_ADP_CS_1_TARGET_WIDTH_DUAL,
+        _ => return Err(Error::Invalid),
+    };
+    let val = lane_cs1(ctl, route, number, phy_cap).await?;
+    if link_generation_from_cs1(val) >= 4 {
+        return Err(Error::Invalid);
+    }
+    let val =
+        (val & !LANE_ADP_CS_1_TARGET_WIDTH_MASK) | (target << LANE_ADP_CS_1_TARGET_WIDTH_SHIFT);
+    ctl.write(
+        route,
+        number,
+        CfgSpace::Port,
+        phy_cap + LANE_ADP_CS_1,
+        &[val],
+    )
+    .await
+}
+
+/// `tb_port_set_lane_bonding` (switch.c:1105): set or clear the LB
+/// bit in LANE_ADP_CS_1. Called after the target width is set.
+pub(crate) async fn port_set_lane_bonding(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+    bonding: bool,
+) -> Result<(), Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    let mut val = lane_cs1(ctl, route, number, phy_cap).await?;
+    if bonding {
+        val |= LANE_ADP_CS_1_LB;
+    } else {
+        val &= !LANE_ADP_CS_1_LB;
+    }
+    ctl.write(
+        route,
+        number,
+        CfgSpace::Port,
+        phy_cap + LANE_ADP_CS_1,
+        &[val],
+    )
+    .await
+}
+
+/// The second lane adapter of a dual-link pair: the lane port that
+/// immediately follows `port` in the router's port list and is
+/// marked secondary (USB4 default lane pairing, as in `router()`).
+fn secondary_of<'a>(ports: &'a [Port], port: &Port) -> Option<&'a Port> {
+    let pos = ports.iter().position(|p| p.number == port.number)?;
+    ports.get(pos + 1).filter(|p| p.secondary && p.kind == 1)
+}
+
+/// `tb_port_lane_bonding_enable` (switch.c:1139-1200): bond one end
+/// of a link. Lane 0 SINGLE -> DUAL, then the secondary SINGLE ->
+/// DUAL; the LB bit is set only when the secondary was SINGLE and
+/// this end is not the upstream port. On a secondary or LB failure
+/// both adapters are rolled back to SINGLE. `port` must be a lane-0
+/// adapter with a secondary; without one there is no dual-link pair
+/// to bond. (Deviation: on a lane-0 set failure Linux rewrites
+/// SINGLE onto lane 0 — a no-op, since the set already failed — so
+/// this returns the error directly.)
+pub(crate) async fn port_lane_bonding_enable(
+    ctl: &mut impl Config,
+    route: u64,
+    ports: &[Port],
+    port: &Port,
+    is_upstream: bool,
+) -> Result<(), Error> {
+    let Some(secondary) = secondary_of(ports, port) else {
+        return Err(Error::Invalid);
+    };
+    if port.phy_cap == 0 || secondary.phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    if port_link_width(ctl, route, port.number, port.phy_cap).await? == LINK_WIDTH_SINGLE {
+        port_set_link_width(ctl, route, port.number, port.phy_cap, LINK_WIDTH_DUAL).await?;
+    }
+    let secondary_width = port_link_width(ctl, route, secondary.number, secondary.phy_cap).await?;
+    if secondary_width == LINK_WIDTH_SINGLE {
+        if let Err(e) = port_set_link_width(
+            ctl,
+            route,
+            secondary.number,
+            secondary.phy_cap,
+            LINK_WIDTH_DUAL,
+        )
+        .await
+        {
+            // err_lane1: roll both adapters back to SINGLE.
+            let _ = port_set_link_width(
+                ctl,
+                route,
+                secondary.number,
+                secondary.phy_cap,
+                LINK_WIDTH_SINGLE,
+            )
+            .await;
+            let _ =
+                port_set_link_width(ctl, route, port.number, port.phy_cap, LINK_WIDTH_SINGLE).await;
+            return Err(e);
+        }
+    }
+    // Only set bonding if the link was not already bonded. This
+    // avoids the lane adapter re-entering bonding state.
+    if secondary_width == LINK_WIDTH_SINGLE && !is_upstream {
+        if let Err(e) = port_set_lane_bonding(ctl, route, port.number, port.phy_cap, true).await {
+            let _ = port_set_link_width(
+                ctl,
+                route,
+                secondary.number,
+                secondary.phy_cap,
+                LINK_WIDTH_SINGLE,
+            )
+            .await;
+            let _ =
+                port_set_link_width(ctl, route, port.number, port.phy_cap, LINK_WIDTH_SINGLE).await;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `tb_port_lane_bonding_disable` (switch.c:1202-1216): clear LB,
+/// then SINGLE on the secondary and on lane 0. Best-effort: errors
+/// are ignored, as in Linux (void return).
+pub(crate) async fn port_lane_bonding_disable(
+    ctl: &mut impl Config,
+    route: u64,
+    ports: &[Port],
+    port: &Port,
+) {
+    let _ = port_set_lane_bonding(ctl, route, port.number, port.phy_cap, false).await;
+    if let Some(secondary) = secondary_of(ports, port) {
+        let _ = port_set_link_width(
+            ctl,
+            route,
+            secondary.number,
+            secondary.phy_cap,
+            LINK_WIDTH_SINGLE,
+        )
+        .await;
+    }
+    let _ = port_set_link_width(ctl, route, port.number, port.phy_cap, LINK_WIDTH_SINGLE).await;
+}
+
+/// `tb_port_wait_for_link_width` (switch.c:1223-1250): poll until
+/// the current width matches any bit in `mask`, or the timeout
+/// elapses. A Gen4 link never reports SINGLE, so a mask containing
+/// SINGLE on Gen4 is refused (Linux -EOPNOTSUPP; Invalid here).
+/// (Deviation: Linux ignores -EACCES, the port-locked error, while
+/// polling; NARF's control channel surfaces no port-locked code,
+/// so a transport error fails the wait.)
+pub(crate) async fn port_wait_for_link_width(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+    mask: u32,
+    timeout_ms: u64,
+) -> Result<(), Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    if mask & LINK_WIDTH_SINGLE != 0
+        && port_link_generation(ctl, route, number, phy_cap).await? >= 4
+    {
+        return Err(Error::Invalid);
+    }
+    let deadline = narf_time::Deadline::after_ms(timeout_ms);
+    loop {
+        if port_link_width(ctl, route, number, phy_cap).await? & mask != 0 {
+            return Ok(());
+        }
+        if deadline.expired() {
+            return Err(Error::Timeout);
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(2).as_instant()).await;
+    }
+}
+
+/// Whether this lane's link is trained, using the same link-state
+/// evidence the scan's child discovery uses (CS_1 bits 29:26 in
+/// 2..=6). Linux `tb_switch_lane_bonding_enable` waits for the
+/// secondary lane in CL0 (`tb_wait_for_port`); by the time a child
+/// router is enumerated its lane 0 is trained, so a single read of
+/// lane 1 is the equivalent check here — a not-yet-trained lane 1
+/// defers the bond to the next scan pass.
+pub(crate) async fn port_link_trained(
+    ctl: &mut impl Config,
+    route: u64,
+    number: u8,
+    phy_cap: u16,
+) -> Result<bool, Error> {
+    if phy_cap == 0 {
+        return Err(Error::Invalid);
+    }
+    let state = lane_cs1(ctl, route, number, phy_cap).await?;
+    Ok(matches!((state >> 26) & 15, 2..=6))
+}
+
+/// `tb_switch_lane_bonding_possible` (switch.c:2871) plus the USB4
+/// half, `usb4_switch_lane_bonding_possible` (usb4.c:402-414): the
+/// upstream port must carry the USB4 capability with the BE bit set
+/// in PORT_CS_18. (The dual-link-port-with-remote half is checked by
+/// the caller via the secondary's trained state.)
+pub(crate) async fn bonding_possible(
+    ctl: &mut impl Config,
+    route: u64,
+    up: &Port,
+) -> Result<bool, Error> {
+    if up.usb4_cap == 0 {
+        return Ok(false);
+    }
+    let val = ctl
+        .read(
+            route,
+            up.number,
+            CfgSpace::Port,
+            up.usb4_cap + PORT_CS_18,
+            1,
+        )
+        .await?[0];
+    Ok(val & PORT_CS_18_BE != 0)
+}
+
+/// The parent route of `route`: the route with its deepest hop byte
+/// stripped (the host, route 0, has no parent). Inverse of
+/// `compose_downstream` for one hop.
+fn parent_route(route: u64) -> u64 {
+    let depth = route_depth(route);
+    if depth == 0 {
+        0
+    } else {
+        route & ((1u64 << ((depth - 1) * TB_ROUTE_SHIFT)) - 1)
+    }
+}
+
+/// The hop byte that leads from the parent router to `route` — the
+/// parent's downstream port number for this link.
+fn parent_port_number(route: u64) -> u8 {
+    let depth = route_depth(route);
+    if depth == 0 {
+        0
+    } else {
+        ((route >> ((depth - 1) * TB_ROUTE_SHIFT)) & TB_HOP_MASK) as u8
+    }
+}
+
+/// Mark a lane-0 port and its secondary bonded on a router.
+fn mark_bonded(router: &mut Router, port: &Port, secondary: &Port) {
+    for p in router.ports.iter_mut() {
+        if p.number == port.number || p.number == secondary.number {
+            p.bonded = true;
+        }
+    }
+}
+
+/// Bond the link between `child` (just enumerated) and its parent
+/// router. Linux `tb_configure_link` (tb.c:1235-1255) bonds a link
+/// that came up as two single lanes when both ends support it, via
+/// `tb_switch_set_link_width` -> `tb_switch_lane_bonding_enable`
+/// (switch.c:2970-3010).
+///
+/// Returns Ok(true) and marks both ends bonded when the link is
+/// bonded — or already was: `tb_switch_link_init` (switch.c:2935)
+/// marks Gen4 and firmware-bonded links bonded from the current
+/// width with no enable call. Returns Ok(false) when bonding does
+/// not apply (no dual-link pair, no DUAL support, no BE bit,
+/// untrained second lane, Gen4 — the asymmetric path is not
+/// implemented in NARF). Returns Err when the enable or the 100 ms
+/// wait fails; the link stays usable single-width, so the scan
+/// treats that as best-effort and retries on the next pass.
+pub(crate) async fn try_bond_link(
+    ctl: &mut impl Config,
+    parent: &mut Router,
+    parent_port_number: u8,
+    child: &mut Router,
+) -> Result<bool, Error> {
+    let Some(up) = child
+        .ports
+        .iter()
+        .find(|p| p.number == child.upstream && p.kind == 1)
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    let Some(up_secondary) = secondary_of(&child.ports, &up).cloned() else {
+        return Ok(false);
+    };
+    let Some(down) = parent
+        .ports
+        .iter()
+        .find(|p| p.number == parent_port_number && p.kind == 1)
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    let Some(down_secondary) = secondary_of(&parent.ports, &down).cloned() else {
+        return Ok(false);
+    };
+    if up.phy_cap == 0
+        || up_secondary.phy_cap == 0
+        || down.phy_cap == 0
+        || down_secondary.phy_cap == 0
+    {
+        return Ok(false);
+    }
+    // Already bonded (firmware or a previous pass, incl. Gen4):
+    // mark it and return, with no enable call.
+    let up_width = port_link_width(ctl, child.route, up.number, up.phy_cap).await?;
+    let down_width = port_link_width(ctl, parent.route, down.number, down.phy_cap).await?;
+    if up_width >= LINK_WIDTH_DUAL && down_width >= LINK_WIDTH_DUAL {
+        mark_bonded(child, &up, &up_secondary);
+        mark_bonded(parent, &down, &down_secondary);
+        return Ok(true);
+    }
+    // tb_switch_lane_bonding_possible + usb4_switch_lane_bonding_possible.
+    if !bonding_possible(ctl, child.route, &up).await? {
+        return Ok(false);
+    }
+    // DUAL supported on both ends.
+    if !port_width_supported(ctl, child.route, up.number, up.phy_cap).await?
+        || !port_width_supported(ctl, parent.route, down.number, down.phy_cap).await?
+    {
+        return Ok(false);
+    }
+    // Gen4 needs the asymmetric path (usb4_port_asym_set_link_width),
+    // not implemented in NARF: leave the link single-width.
+    if port_link_generation(ctl, child.route, up.number, up.phy_cap).await? >= 4
+        || port_link_generation(ctl, parent.route, down.number, down.phy_cap).await? >= 4
+    {
+        return Ok(false);
+    }
+    // Both lanes in CL0: lane 0 is known trained (the child was
+    // discovered through it); check lane 1 on both ends.
+    if !port_link_trained(ctl, child.route, up_secondary.number, up_secondary.phy_cap).await?
+        || !port_link_trained(
+            ctl,
+            parent.route,
+            down_secondary.number,
+            down_secondary.phy_cap,
+        )
+        .await?
+    {
+        return Ok(false);
+    }
+    // Enable the upstream end first, then the downstream end; a
+    // downstream failure disables the upstream end again.
+    port_lane_bonding_enable(ctl, child.route, &child.ports, &up, true).await?;
+    if let Err(e) = port_lane_bonding_enable(ctl, parent.route, &parent.ports, &down, false).await {
+        port_lane_bonding_disable(ctl, child.route, &child.ports, &up).await;
+        return Err(e);
+    }
+    // Wait for the link to actually reach the bonded state.
+    port_wait_for_link_width(
+        ctl,
+        parent.route,
+        down.number,
+        down.phy_cap,
+        LINK_WIDTH_DUAL | LINK_WIDTH_ASYM_TX | LINK_WIDTH_ASYM_RX,
+        BOND_WAIT_TIMEOUT_MS,
+    )
+    .await?;
+    mark_bonded(child, &up, &up_secondary);
+    mark_bonded(parent, &down, &down_secondary);
+    Ok(true)
+}
+
 pub(crate) async fn scan(
     ctl: &mut impl Config,
     id: u32,
@@ -345,6 +856,18 @@ pub(crate) async fn scan(
                     p.retimers = Vec::new();
                     p.retimer_fault = Some(fault);
                 }
+            }
+        }
+        // Lane bonding (#2032): a link that came up as two single
+        // lanes is bonded when both ends support it, as Linux
+        // `tb_configure_link` does (tb.c:1249-1250). Best-effort: a
+        // failed attempt leaves a working single-width link, so the
+        // error is ignored and the next scan pass retries.
+        if router.route != 0 {
+            let parent_route = parent_route(router.route);
+            let parent_port = parent_port_number(router.route);
+            if let Some(parent) = result.routers.iter_mut().find(|r| r.route == parent_route) {
+                let _ = try_bond_link(ctl, parent, parent_port, &mut router).await;
             }
         }
         result.routers.push(router);
@@ -799,5 +1322,225 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_unimplemented_adapter_is_inactive_not_fatal
+    );
+
+    /// A `Model` that mirrors a lane adapter's TARGET_WIDTH into its
+    /// CURRENT_WIDTH on LANE_ADP_CS_1 reads (offset 9: phy_cap is 8
+    /// in this fixture), modelling the link retraining to the
+    /// programmed target width. Without it the bonding wait would
+    /// always time out, because the plain model never moves
+    /// CURRENT_WIDTH.
+    struct BondingModel {
+        inner: Model,
+    }
+    impl BondingModel {
+        fn get(&self, route: u64, port: u8, space: CfgSpace, offset: u16) -> u32 {
+            self.inner.get(route, port, space, offset)
+        }
+    }
+    impl Config for BondingModel {
+        async fn read(
+            &mut self,
+            route: u64,
+            port: u8,
+            space: CfgSpace,
+            offset: u16,
+            len: u8,
+        ) -> Result<Vec<u32>, Error> {
+            let mut values = self.inner.read(route, port, space, offset, len).await?;
+            if space == CfgSpace::Port && offset == 9 && len == 1 {
+                let val = values[0];
+                let current = match (val >> LANE_ADP_CS_1_TARGET_WIDTH_SHIFT) & 0x3 {
+                    LANE_ADP_CS_1_TARGET_WIDTH_SINGLE => LINK_WIDTH_SINGLE,
+                    LANE_ADP_CS_1_TARGET_WIDTH_DUAL => LINK_WIDTH_DUAL,
+                    _ => {
+                        (val & LANE_ADP_CS_1_CURRENT_WIDTH_MASK)
+                            >> LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT
+                    }
+                };
+                values[0] = (val & !LANE_ADP_CS_1_CURRENT_WIDTH_MASK)
+                    | (current << LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT);
+            }
+            Ok(values)
+        }
+        async fn write(
+            &mut self,
+            route: u64,
+            port: u8,
+            space: CfgSpace,
+            offset: u16,
+            data: &[u32],
+        ) -> Result<(), Error> {
+            self.inner.write(route, port, space, offset, data).await
+        }
+    }
+
+    /// Bonding fixture variants: which precondition to break.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BondFixture {
+        /// Everything supports bonding: the link bonds.
+        Bonds,
+        /// The child's upstream port does not advertise DUAL width.
+        NoDualSupport,
+        /// Gen4 link: the asymmetric path is not implemented.
+        Gen4,
+        /// The child's second lane is not trained.
+        SecondaryDown,
+        /// The BE bit is clear on the upstream port's USB4 cap.
+        NoBondingEnabled,
+        /// The link already came up bonded (firmware).
+        AlreadyBonded,
+    }
+
+    /// Host (route 0, 2 lane ports) + child (route 1, 3 ports,
+    /// upstream 1), with lane registers programmed for the variant:
+    /// CS_0 advertises DUAL width, CS_1 is trained Gen3 SINGLE
+    /// (Gen4 / already-DUAL per variant), and the child's upstream
+    /// port carries a USB4 capability with the BE bit set.
+    fn bonding_model(variant: BondFixture) -> BondingModel {
+        let mut m = Model::default();
+        for (route, count, upstream) in [(0u64, 2u32, 0u32), (1, 3, 1)] {
+            m.put(route, 0, CfgSpace::Switch, 0, 0x1234_1022);
+            m.put(
+                route,
+                0,
+                CfgSpace::Switch,
+                1,
+                (count << 14) | (upstream << 8),
+            );
+            m.put(route, 0, CfgSpace::Switch, 4, 1 << 29);
+            m.put(route, 0, CfgSpace::Switch, 6, (1 << 24) | (1 << 25));
+            for number in 1..=count as u8 {
+                let is_child_up = route == 1 && number == 1;
+                let is_child_secondary = route == 1 && number == 2;
+                let kind = if route == 1 && number == 3 {
+                    0x0e0102
+                } else {
+                    1
+                };
+                // First capability at 8; the child's upstream port
+                // chains on to a USB4 capability at 10.
+                m.put(route, number, CfgSpace::Port, 1, 8);
+                m.put(route, number, CfgSpace::Port, 2, kind);
+                m.put(route, number, CfgSpace::Port, 4, (64 << 20) | (1 << 31));
+                m.put(
+                    route,
+                    number,
+                    CfgSpace::Port,
+                    5,
+                    15 | (15 << 11) | (1 << 31),
+                );
+                if kind == 1 {
+                    let dual = variant != BondFixture::NoDualSupport || !is_child_up;
+                    let cap = (1 << 8)
+                        | if is_child_up { 10 } else { 0 }
+                        | if dual {
+                            LANE_ADP_CS_0_SUPPORTED_WIDTH_DUAL
+                                << LANE_ADP_CS_0_SUPPORTED_WIDTH_SHIFT
+                        } else {
+                            0
+                        };
+                    m.put(route, number, CfgSpace::Port, 8, cap);
+                    let speed = if variant == BondFixture::Gen4 {
+                        LANE_ADP_CS_1_CURRENT_SPEED_GEN4
+                    } else {
+                        LANE_ADP_CS_1_CURRENT_SPEED_GEN3
+                    };
+                    let width = if variant == BondFixture::AlreadyBonded {
+                        LINK_WIDTH_DUAL
+                    } else {
+                        LINK_WIDTH_SINGLE
+                    };
+                    let trained = !(variant == BondFixture::SecondaryDown && is_child_secondary);
+                    let state = if trained { 2 } else { 0 };
+                    m.put(
+                        route,
+                        number,
+                        CfgSpace::Port,
+                        9,
+                        (state << 26)
+                            | (speed << LANE_ADP_CS_1_CURRENT_SPEED_SHIFT)
+                            | (width << LANE_ADP_CS_1_CURRENT_WIDTH_SHIFT),
+                    );
+                } else {
+                    m.put(route, number, CfgSpace::Port, 8, 4 << 8);
+                    m.put(route, number, CfgSpace::Port, 9, 2 << 26);
+                }
+            }
+        }
+        // USB4 capability on the child's upstream port: type 6 at
+        // 10, BE bit in PORT_CS_18 at 10 + 0x12 — unless the variant
+        // is the clear-BE case.
+        m.put(1, 1, CfgSpace::Port, 10, 6 << 8);
+        if variant != BondFixture::NoBondingEnabled {
+            m.put(1, 1, CfgSpace::Port, 10 + PORT_CS_18, PORT_CS_18_BE);
+        }
+        BondingModel { inner: m }
+    }
+
+    /// The scan bonds a dual-capable Gen3 link (Linux
+    /// `tb_configure_link`, tb.c:1249-1250): TARGET_WIDTH DUAL on
+    /// both lane 0s and both secondaries, LB only on the downstream
+    /// (parent) port, and `bonded` set on all four ports. Negative:
+    /// no DUAL support, Gen4, an untrained second lane, or a clear
+    /// BE bit leaves the link single-width with no writes; an
+    /// already-bonded link is marked bonded with no writes.
+    fn usb4_link_bonding_bonds_dual_capable_link() -> TestResult {
+        for variant in [
+            BondFixture::Bonds,
+            BondFixture::NoDualSupport,
+            BondFixture::Gen4,
+            BondFixture::SecondaryDown,
+            BondFixture::NoBondingEnabled,
+            BondFixture::AlreadyBonded,
+        ] {
+            let mut m = bonding_model(variant);
+            let previous = Domain {
+                id: 99,
+                routers: Vec::new(),
+            };
+            let found = match narf_scheduler::block_on_spin(scan(&mut m, 99, 3, &previous)) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("bonding-fixture scan failed"),
+            };
+            if found.routers.len() != 2 {
+                return TestResult::Fail("bonding fixture did not enumerate two routers");
+            }
+            let host = &found.routers[0];
+            let child = &found.routers[1];
+            let bonded = variant == BondFixture::Bonds || variant == BondFixture::AlreadyBonded;
+            if host.ports[0].bonded != bonded
+                || host.ports[1].bonded != bonded
+                || child.ports[0].bonded != bonded
+                || child.ports[1].bonded != bonded
+            {
+                return TestResult::Fail("bonded flags do not match the fixture variant");
+            }
+            // Stored (unmirrored) CS_1 words: TARGET_WIDTH DUAL was
+            // written exactly when the link was bonded by this scan.
+            let wrote = variant == BondFixture::Bonds;
+            for (route, port) in [(0u64, 1u8), (0, 2), (1, 1), (1, 2)] {
+                let cs1 = m.get(route, port, CfgSpace::Port, 9);
+                let target_dual = (cs1 & LANE_ADP_CS_1_TARGET_WIDTH_MASK)
+                    >> LANE_ADP_CS_1_TARGET_WIDTH_SHIFT
+                    == LANE_ADP_CS_1_TARGET_WIDTH_DUAL;
+                if target_dual != wrote {
+                    return TestResult::Fail(
+                        "TARGET_WIDTH writes do not match the fixture variant",
+                    );
+                }
+            }
+            // LB is set only on the downstream (parent) lane 0.
+            let host_cs1 = m.get(0, 1, CfgSpace::Port, 9);
+            let child_cs1 = m.get(1, 1, CfgSpace::Port, 9);
+            if (host_cs1 & LANE_ADP_CS_1_LB != 0) != wrote || child_cs1 & LANE_ADP_CS_1_LB != 0 {
+                return TestResult::Fail("LB bit is not set exactly on the downstream port");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_link_bonding_bonds_dual_capable_link
     );
 }
