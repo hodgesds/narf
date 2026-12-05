@@ -6477,6 +6477,8 @@ fn smoke_ixgbe_tx_timeout_recovery_fixture() -> TestResult {
     }
     TestResult::Pass
 }
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_timeout_recovery_fixture);
+
 /// ATR fixture: two TX queues + two RX queues (the RSS>1 gate needs
 /// `num_rx > 1`), fake MMIO + DMA rings, descriptors completed by the
 /// shared `fixture_pump` once `FIXTURE_COMPLETE_TX` is set. Modeled on
