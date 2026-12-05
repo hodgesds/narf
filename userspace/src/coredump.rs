@@ -805,7 +805,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
     // the crashing task's credentials: without write permission on the
     // directory there is no core, and nothing of anyone else's is removed
     // from it.
-    if let Some((victim_uid, victim_gid)) = crate::handlers::entry_owner(&*parent, &leaf) {
+    if let Some((victim_uid, victim_gid, _)) = crate::handlers::entry_owner(&*parent, &leaf) {
         if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err() {
             return;
         }
