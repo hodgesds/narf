@@ -141,6 +141,17 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   allow the restart to settle first — Linux advises five seconds or more
   (`retimer::AUTH_RESTART_SETTLE_MS`) — and the re-enumeration returns a
   typed error when the retimer has not come back yet.
+  `retimer::update_retimer_firmware` is the image-supply
+  orchestration: it validates a caller-supplied Intel image (Linux
+  `intel_retimer_nvm_validate`), writes its digital section at NVM
+  offset 0, authenticates, waits the restart settle, and re-enumerates
+  with retries, returning the fresh chain; a nonzero `auth_status` on
+  the updated retimer is a typed `AuthenticationFailed`, and non-Intel
+  retimers are refused (`UnsupportedVendor`) because no other vendor
+  has a validated image layout. There is no in-kernel image store or
+  provenance policy — the image comes from the caller, as Linux takes
+  it from userspace (fwupd) through the `tb_nvm` sysfs binary
+  attribute, and the hardware authenticates the signature.
 - `retimer::scan_link_down(ctl, route, port)` is the link-down scan for
   a link with no trained link (Linux `tb_retimer_scan` as driven by the
   offline/rescan flow): `retimer::router_offline_mode` takes the port
@@ -430,9 +441,12 @@ DP remainders: UHBR (128b/132b) tunnel envelopes, Gen 4 asymmetric link
 transitions, and renegotiating the programmed REMOTE_CAP envelope itself
 in response to allocation changes (today the source re-trains within the
 granted envelope).
-Retimer remainders: no caller yet supplies a firmware image to the NVM
-surface (image provenance and update policy are unbuilt — issue #1122
-item 1, awaiting Daniel's call); the link-down scan is orchestrated as
+Retimer remainders: the firmware-update orchestration exists
+(`retimer::update_retimer_firmware`: caller-supplied Intel image,
+format validation, write, authenticate, rescan with retries — issue
+#1122 item 1), but no userspace ABI yet hands it an image (NARF has
+no sysfs surface to attach Linux's `tb_nvm` binary attribute to); the
+link-down scan is orchestrated as
 an explicit maintenance operation (`retimer::scan_link_down`: router
 offline mode plus `SET_INBOUND_SBTX`/`UNSET_INBOUND_SBTX` session
 management around a scan before training, port restored online on
