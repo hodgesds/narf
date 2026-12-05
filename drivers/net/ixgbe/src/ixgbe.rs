@@ -8,7 +8,7 @@
 //! layout sourced from the public Intel 82599 / X540 / X550
 //! datasheets. No GPL Linux source consulted.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -535,6 +535,11 @@ pub(crate) struct TxQueueState {
     /// `tx_on_queue` / `tx_frame_on_queue` after the TDT doorbell,
     /// cleared when the slot's DD bit sets.
     pub(crate) tx_posted_at: IrqSafeSpinLock<Vec<u64>>,
+    /// ATR sample counter (Linux `ring->atr_count`): incremented on
+    /// every TX frame while ATR sampling is enabled, reset when a
+    /// sample is taken. Per queue — the sample decision and the
+    /// filter's queue binding both belong to the transmitting queue.
+    pub(crate) atr_count: AtomicU32,
 }
 
 impl core::fmt::Debug for TxQueueState {
@@ -679,6 +684,12 @@ pub struct Ixgbe {
     /// reset / resume. Recorded by the `configure_fdir*` / add
     /// methods; replayed by `fdir_restore` and `fdir_reinit`.
     pub fdir_state: IrqSafeSpinLock<fdir::FdirState>,
+    /// ATR sample rate (Linux `adapter->atr_sample_rate`, default 20):
+    /// sample a SYN, or every Nth TX frame. Copied per ring at
+    /// configure time in Linux; here the adapter value is read
+    /// directly. Zero disables sampling. No ethtool tunable — as in
+    /// Linux.
+    pub(crate) atr_sample_rate: AtomicU32,
     /// Armed WoL config, if `configure_wol` ran and was not disarmed.
     pub wol_armed: IrqSafeSpinLock<Option<wol::WolConfig>>,
     /// Programmed EEE state, if `configure_eee` ran. Always `None`
@@ -984,6 +995,7 @@ impl Ixgbe {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                atr_count: AtomicU32::new(0),
             });
         }
 
@@ -1085,6 +1097,7 @@ impl Ixgbe {
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
             fcoe_queues: IrqSafeSpinLock::new(Vec::new()),
             fdir_state: IrqSafeSpinLock::new(fdir::FdirState::default()),
+            atr_sample_rate: AtomicU32::new(fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(wol_board_cap),
@@ -1242,6 +1255,7 @@ impl Ixgbe {
             tx_note_completed(&mut posted, data_slot, stamped);
         }
         // (no scratch drop — buffer is persistent in tx_pool)
+        self.atr_sample(q, frame, meta.vlan_tag);
         Ok(())
     }
 
@@ -1375,6 +1389,10 @@ impl Ixgbe {
             let mut posted = queue.tx_posted_at.lock();
             tx_note_completed(&mut posted, data_slot, stamped);
         }
+        // ATR sampling sees the copied header region (at most 134
+        // bytes: Ethernet + IPv6 + TCP); frames whose extension
+        // headers run past it simply do not sample.
+        self.atr_sample(q, &head[..head_len], meta.vlan_tag);
         Ok(())
     }
 
@@ -1815,6 +1833,45 @@ impl Ixgbe {
             .lock()
             .record_signature(input, common, flow_type, queue);
         Ok(())
+    }
+
+    /// ATR TX sampling hook (Linux `ixgbe_atr`, called from xmit after
+    /// TSO/checksum setup). Best-effort and void, like Linux: a filter
+    /// that fails to program is dropped, never fails the transmit.
+    /// The queue binding is the TX queue the packet went out on (Linux:
+    /// "This assumes the Rx queue and Tx queue are bound to the same
+    /// CPU"). The count increments for every TX frame while sampling
+    /// is enabled — before parsing, as in Linux — so non-TCP frames
+    /// still consume a sample slot.
+    ///
+    /// Gates mirror Linux's enablement (`ixgbe_main.c`): no SR-IOV,
+    /// FDIR initialized in Signature mode, a nonzero sample rate, and
+    /// more than one RX queue (ATR steering is pointless with a single
+    /// RSS queue). DCB traffic classes are not modeled: NARF never
+    /// steers ATR flows across classes.
+    fn atr_sample(&self, q: usize, frame: &[u8], vlan_tag: Option<u16>) {
+        let rate = self.atr_sample_rate.load(Ordering::Relaxed);
+        if rate == 0 || self.queue_config.num_rx <= 1 || self.sriov.lock().is_some() {
+            return;
+        }
+        let signature = matches!(
+            self.fdir_state.lock().config,
+            Some(cfg) if cfg.mode == fdir::FdirMode::Signature
+        );
+        if !signature {
+            return;
+        }
+        let Some(queue) = self.tx_queues.get(q) else {
+            return;
+        };
+        let count = queue.atr_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(sample) = fdir::atr_parse(frame, vlan_tag) else {
+            return;
+        };
+        if sample.syn || count >= rate {
+            queue.atr_count.store(0, Ordering::Relaxed);
+            let _ = self.fdir_add_signature(sample.input, sample.common, sample.flow_type, q as u8);
+        }
     }
 
     /// Reinitialize the Flow Director tables and re-program the

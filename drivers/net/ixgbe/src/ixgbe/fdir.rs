@@ -90,12 +90,14 @@
 //!   compare (§8.2.3.21.8). The bucket hash DOES cover the full
 //!   destination address (Table 7.8), so `dst_ip` is still part of
 //!   the hashed tuple even though the match compares it via IP6AT.
-//! - The TX sampling hook (Linux `ixgbe_atr`: parse a TX frame, sample
-//!   SYN / every Nth packet, add a signature filter) is NOT here: the
-//!   driver has no TX packet-parse point, and the sample rate + queue
-//!   binding are policy decisions for a follow-up. What IS here is the
-//!   ATR primitive itself: signature-hash computation + signature-filter
-//!   add, callable once a TX hook exists.
+//! - The TX sampling hook (Linux `ixgbe_atr`) lives here as
+//!   [`atr_parse`] plus `Ixgbe::atr_sample` in `ixgbe.rs`: parse a TX
+//!   frame, sample SYN / every Nth packet, add a signature filter on
+//!   the TX queue the packet went out on. The sample rate defaults
+//!   to 20 (Linux `adapter->atr_sample_rate`), per TX queue, with no
+//!   ethtool tunable — as in Linux. No VXLAN/GENEVE decap: no tunnel
+//!   port is configured, matching Linux with `vxlan_port ==
+//!   geneve_port == 0`, so the TUNNEL bit is never set by ATR.
 //! - Persistent filter state IS kept (`FdirState`): `configure_fdir`
 //!   / `configure_fdir_mask` / the add methods record what was
 //!   programmed, and `restore` replays it (init + masks + IP6AT +
@@ -209,6 +211,11 @@ pub const FDIRCTRL_RESERVED_MASK: u32 = 0x00E0_0000;
 /// Polls for INIT_DONE / command completion (Linux `FDIRCMD_CMD_POLL`
 /// and `FDIR_INIT_DONE_POLL` are both 10).
 pub const FDIR_POLL: u32 = 10;
+/// ATR default sample rate (Linux `adapter->atr_sample_rate = 20`,
+/// `ixgbe_main.c`): sample a SYN, or every 20th TX frame. Zero
+/// disables sampling; there is no ethtool tunable.
+pub const ATR_SAMPLE_RATE: u32 = 20;
+
 /// Queue index used for drop filters (Linux `FDIR_DROP_QUEUE`).
 pub const FDIR_DROP_QUEUE: u8 = 127;
 
@@ -671,6 +678,174 @@ pub fn sig_hash(input: u32, common: u32) -> u32 {
     sig ^= com << 16;
     sig &= ATR_HASH_MASK << 16;
     sig ^ buck
+}
+
+/// What Linux `ixgbe_atr` hands to the signature-filter add: the
+/// flow/vm/VLAN word, the compressed dword, and the flow type, plus
+/// whether the TCP SYN flag is set (SYN packets are always sampled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtrSample {
+    /// Flow/vm/VLAN word (`vm_pool << 24 | flow_type << 16 | vlan_id`,
+    /// host order; vm_pool is 0 — no SR-IOV pools).
+    pub input: u32,
+    /// Compressed dword (port XOR in both halves, folded with the IP
+    /// XOR across the whole dword — see [`atr_parse`]).
+    pub common: u32,
+    /// `FLOW_TYPE_TCPV4` / `FLOW_TYPE_TCPV6` (no tunnel bit: no VXLAN /
+    /// GENEVE port is configured).
+    pub flow_type: u8,
+    /// TCP SYN set.
+    pub syn: bool,
+}
+
+/// Parse a TX frame the way Linux `ixgbe_atr` does
+/// (`drivers/net/ethernet/intel/ixgbe/ixgbe_main.c`), returning the
+/// signature-filter arguments, or `None` when the frame carries no
+/// samplable TCP segment. Ethernet, one 802.1Q tag, IPv4, IPv6 with a
+/// bounded extension-header walk (at most four headers), TCP. FIN
+/// segments are skipped (the socket is closing). `vlan_tag` is the
+/// `TxMeta` insertion tag when the frame carries no in-band tag.
+///
+/// Length rules follow Linux: the network header plus 40 bytes must be
+/// present, then the network header plus the L4 offset plus a full TCP
+/// header. The compressed dword is the receiver's view: the port half
+/// is `th->dest ^ (VLAN ? ETH_P_8021Q : protocol)` over `th->source`,
+/// and the IP XOR (`saddr ^ daddr`, or the XOR of all eight IPv6
+/// words) is folded across the whole dword — XOR is byte-order
+/// invariant, so the wire-order numerics compose directly.
+pub fn atr_parse(frame: &[u8], vlan_tag: Option<u16>) -> Option<AtrSample> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut vlan_id = 0u16;
+    let mut vlan_present = false;
+    let mut l3 = 14usize;
+    if ethertype == 0x8100 {
+        if frame.len() < 18 {
+            return None;
+        }
+        vlan_id = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
+        vlan_present = true;
+        ethertype = u16::from_be_bytes([frame[16], frame[17]]);
+        l3 = 18;
+    } else if let Some(tag) = vlan_tag {
+        vlan_id = tag & 0x0fff;
+        vlan_present = true;
+    }
+    if ethertype != 0x0800 && ethertype != 0x86dd {
+        return None;
+    }
+    // Linux: network header + 40 bytes (minimum IPv4 header + TCP,
+    // or the IPv6 fixed header) must be present.
+    if frame.len() < l3 + 40 {
+        return None;
+    }
+    let (flow_type, l4, ip_xor) = match ethertype {
+        0x0800 => {
+            if frame[l3] >> 4 != 4 {
+                return None;
+            }
+            let ihl = ((frame[l3] & 0x0f) as usize) << 2;
+            if ihl < 20 || frame[l3 + 9] != 6 {
+                return None;
+            }
+            let saddr = u32::from_be_bytes([
+                frame[l3 + 12],
+                frame[l3 + 13],
+                frame[l3 + 14],
+                frame[l3 + 15],
+            ]);
+            let daddr = u32::from_be_bytes([
+                frame[l3 + 16],
+                frame[l3 + 17],
+                frame[l3 + 18],
+                frame[l3 + 19],
+            ]);
+            (FLOW_TYPE_TCPV4, l3 + ihl, saddr ^ daddr)
+        }
+        _ => {
+            if frame[l3] >> 4 != 6 {
+                return None;
+            }
+            // Linux `ipv6_find_hdr(..., IPPROTO_TCP, ...)`: walk
+            // extension headers to the TCP header, bounded.
+            let mut next = frame[l3 + 6];
+            let mut at = l3 + 40;
+            let mut ip_xor = 0u32;
+            // XOR of all eight address words (saddr + daddr).
+            for w in 0..8 {
+                ip_xor ^= u32::from_be_bytes([
+                    frame[l3 + 8 + w * 4],
+                    frame[l3 + 9 + w * 4],
+                    frame[l3 + 10 + w * 4],
+                    frame[l3 + 11 + w * 4],
+                ]);
+            }
+            for _ in 0..4 {
+                match next {
+                    6 => break,
+                    // Hop-by-hop (0), routing (43), destination (60):
+                    // length is (hdr_ext_len + 1) * 8.
+                    0 | 43 | 60 => {
+                        if frame.len() < at + 2 {
+                            return None;
+                        }
+                        let len = ((frame[at + 1] as usize) + 1) * 8;
+                        next = frame[at];
+                        at += len;
+                    }
+                    // Fragment (44): 8 bytes; only the first
+                    // fragment carries a TCP header.
+                    44 => {
+                        if frame.len() < at + 4
+                            || (u16::from_be_bytes([frame[at + 2], frame[at + 3]]) & 0xfff8) != 0
+                        {
+                            return None;
+                        }
+                        next = frame[at];
+                        at += 8;
+                    }
+                    // Authentication (51): length is (payload_len + 2) * 4.
+                    51 => {
+                        if frame.len() < at + 2 {
+                            return None;
+                        }
+                        let len = ((frame[at + 1] as usize) + 2) * 4;
+                        next = frame[at];
+                        at += len;
+                    }
+                    _ => return None,
+                }
+                if frame.len() < at {
+                    return None;
+                }
+            }
+            if next != 6 {
+                return None;
+            }
+            (FLOW_TYPE_TCPV6, at, ip_xor)
+        }
+    };
+    if frame.len() < l4 + 20 {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+    let dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+    let flags = frame[l4 + 13];
+    if flags & 0x01 != 0 {
+        return None;
+    }
+    let proto_or_tag = if vlan_present { 0x8100 } else { ethertype };
+    let port_src = (dst_port ^ proto_or_tag) as u32;
+    let port_dst = src_port as u32;
+    let common = ((port_src << 16) | port_dst) ^ ip_xor;
+    Some(AtrSample {
+        input: (u32::from(flow_type) << 16) | u32::from(vlan_id),
+        common,
+        flow_type,
+        syn: flags & 0x02 != 0,
+    })
 }
 
 /// Perfect-filter bucket hash (Linux

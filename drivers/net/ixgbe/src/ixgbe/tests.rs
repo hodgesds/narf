@@ -5468,6 +5468,7 @@ impl SriovFixture {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                atr_count: core::sync::atomic::AtomicU32::new(0),
             }],
             rx_queues: alloc::vec![RxQueueState {
                 rx_ring,
@@ -5488,6 +5489,7 @@ impl SriovFixture {
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
+            atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
@@ -6215,20 +6217,28 @@ fn fixture_pump() {
             core::ptr::write_volatile((base + REG_CTRL) as *mut u32, ctrl & !CTRL_RST_MASK);
         }
         if FIXTURE_COMPLETE_TX.load(Ordering::Acquire) {
-            let txq = super::queues::tx_queue_regs(0).expect("queue 0 registers resolve");
-            let tdbal = core::ptr::read_volatile((base + txq.tdbal) as *const u32) as u64;
-            let tdbah = core::ptr::read_volatile((base + txq.tdbah) as *const u32) as u64;
-            let ring = (tdbah << 32) | tdbal;
-            let tdlen = core::ptr::read_volatile((base + txq.tdlen) as *const u32) as usize;
-            if ring != 0 && tdlen >= 16 {
-                for slot in 0..(tdlen / 16) {
-                    let status = narf_memory::PhysAddr::new(ring + (slot * 16) as u64 + 12)
-                        .kernel_mut_ptr::<u32>();
-                    // SAFETY: fixture-owned DMA ring; slot bounded
-                    // by the programmed TDLEN.
-                    let v = core::ptr::read_volatile(status);
-                    if v & ADVTXD_STAT_DD == 0 {
-                        core::ptr::write_volatile(status, v | ADVTXD_STAT_DD);
+            // Complete every programmed TX ring, not just queue 0:
+            // multi-queue fixtures (ATR queue binding) post on
+            // queue 1 too. Unprogrammed queues read TDBAL 0 and are
+            // skipped.
+            for q in 0..super::queues::MAX_LIVE_QUEUES {
+                let Some(txq) = super::queues::tx_queue_regs(q) else {
+                    continue;
+                };
+                let tdbal = core::ptr::read_volatile((base + txq.tdbal) as *const u32) as u64;
+                let tdbah = core::ptr::read_volatile((base + txq.tdbah) as *const u32) as u64;
+                let ring = (tdbah << 32) | tdbal;
+                let tdlen = core::ptr::read_volatile((base + txq.tdlen) as *const u32) as usize;
+                if ring != 0 && tdlen >= 16 {
+                    for slot in 0..(tdlen / 16) {
+                        let status = narf_memory::PhysAddr::new(ring + (slot * 16) as u64 + 12)
+                            .kernel_mut_ptr::<u32>();
+                        // SAFETY: fixture-owned DMA ring; slot bounded
+                        // by the programmed TDLEN.
+                        let v = core::ptr::read_volatile(status);
+                        if v & ADVTXD_STAT_DD == 0 {
+                            core::ptr::write_volatile(status, v | ADVTXD_STAT_DD);
+                        }
                     }
                 }
             }
@@ -6287,6 +6297,7 @@ impl TxTimeoutFixture {
                 tx_pool,
                 tx_tail: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                atr_count: core::sync::atomic::AtomicU32::new(0),
             }],
             rx_queues: alloc::vec![RxQueueState {
                 rx_ring,
@@ -6307,6 +6318,7 @@ impl TxTimeoutFixture {
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
+            atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
@@ -6466,6 +6478,465 @@ fn smoke_ixgbe_tx_timeout_recovery_fixture() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_timeout_recovery_fixture);
+
+/// ATR fixture: two TX queues + two RX queues (the RSS>1 gate needs
+/// `num_rx > 1`), fake MMIO + DMA rings, descriptors completed by the
+/// shared `fixture_pump` once `FIXTURE_COMPLETE_TX` is set. Modeled on
+/// `TxTimeoutFixture`; the queue-1 ring is programmed and primed the
+/// same way as queue 0 so `tx_on_queue(1, ..)` completes.
+struct AtrFixture {
+    device: Ixgbe,
+    _mmio_mem: DmaBuffer,
+}
+
+impl AtrFixture {
+    fn new() -> Self {
+        // 128 KiB fake BAR0 (82599 BAR0 window).
+        let mut mem = alloc_coherent(128 * 1024, DomainId::DRIVER_0).unwrap();
+        mem.as_mut_slice().fill(0);
+        let csr = MmioRegion {
+            phys: mem.phys_addr(),
+            virt: mem.as_mut_ptr() as u64,
+            len: mem.len() as u64,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        };
+        // SAFETY: fixture-owned MMIO backing.
+        unsafe {
+            csr.write32(REG_LINKS, LINKS_UP);
+        }
+        FIXTURE_MMIO.store(csr.virt, Ordering::Release);
+        if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
+            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+        }
+        let queue_config = super::queues::QueueConfig {
+            num_tx: 2,
+            num_rx: 2,
+            ring_len: 32,
+        };
+        let ring_len = queue_config.ring_len;
+        let ring_bytes = ring_len * 16;
+        let mut tx_queues = alloc::vec::Vec::with_capacity(2);
+        let mut rx_queues = alloc::vec::Vec::with_capacity(2);
+        let mut tx_rings = alloc::vec::Vec::with_capacity(2);
+        let mut rx_rings = alloc::vec::Vec::with_capacity(2);
+        for _ in 0..2 {
+            let tx_ring = alloc_coherent(ring_bytes, DomainId::DRIVER_0).unwrap();
+            let mut tx_pool = alloc::vec::Vec::with_capacity(ring_len);
+            for _ in 0..ring_len {
+                tx_pool.push(alloc_coherent(4096, DomainId::DRIVER_0).unwrap());
+            }
+            tx_rings.push(tx_ring.dma_addr().raw());
+            tx_queues.push(TxQueueState {
+                tx_ring,
+                tx_pool,
+                tx_tail: IrqSafeSpinLock::new(0),
+                tx_posted_at: IrqSafeSpinLock::new(alloc::vec![0u64; ring_len]),
+                atr_count: core::sync::atomic::AtomicU32::new(0),
+            });
+            let rx_ring = alloc_coherent(ring_bytes, DomainId::DRIVER_0).unwrap();
+            let mut rx_pool = alloc::vec::Vec::with_capacity(ring_len);
+            for _ in 0..ring_len {
+                rx_pool.push(alloc_coherent(4096, DomainId::DRIVER_0).unwrap());
+            }
+            rx_rings.push(rx_ring.dma_addr().raw());
+            rx_queues.push(RxQueueState {
+                rx_ring,
+                rx_slots: IrqSafeSpinLock::new(rx_pool),
+                rx_head: IrqSafeSpinLock::new(0),
+            });
+        }
+        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
+        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let device = Ixgbe {
+            mmio: csr,
+            tx_queues,
+            rx_queues,
+            rx_mirror: IrqSafeSpinLock::new(rx_prod),
+            mac,
+            link_up: IrqSafeSpinLock::new(true),
+            did: IXGBE_DEV_82599EB,
+            mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
+            lan_id: 0,
+            queue_config,
+            rss_cfg: IrqSafeSpinLock::new(None),
+            dcb_cfg: IrqSafeSpinLock::new(None),
+            vlan_filter: IrqSafeSpinLock::new(None),
+            vmdq_cfg: IrqSafeSpinLock::new(None),
+            vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
+            fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
+            atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
+            wol_armed: IrqSafeSpinLock::new(None),
+            eee_state: IrqSafeSpinLock::new(None),
+            wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
+            quiesced: IrqSafeSpinLock::new(false),
+            tx_timeouts: AtomicU64::new(0),
+            tx_resets: AtomicU64::new(0),
+            recovering: AtomicBool::new(false),
+            tx_epoch: AtomicU64::new(0),
+            addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
+            ifname: crate::publish::IfName::new(),
+            msix: None,
+            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
+            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            sriov: IrqSafeSpinLock::new(None),
+            sriov_auth: IrqSafeSpinLock::new(None),
+        };
+        {
+            let mut bank = super::queues::MmioBank::new(&device.mmio);
+            for (q, phys) in tx_rings.iter().enumerate() {
+                program_tx_queue(&mut bank, q, *phys, ring_len);
+            }
+            for (q, phys) in rx_rings.iter().enumerate() {
+                program_rx_queue(&mut bank, q, *phys, ring_len, SRRCTL_BSIZE_2K);
+            }
+        }
+        // Prime the RX descriptors from the pools.
+        for (q, phys) in rx_rings.iter().enumerate() {
+            let slots = device.rx_queues[q].rx_slots.lock();
+            for (i, buf) in slots.iter().enumerate() {
+                let desc = super::rxdesc::AdvRxDescRead::new(buf.dma_addr().raw());
+                // SAFETY: identity-mapped DMA ring page.
+                unsafe {
+                    core::ptr::write_volatile(
+                        narf_memory::PhysAddr::new(*phys + (i * 16) as u64)
+                            .kernel_mut_ptr::<super::rxdesc::AdvRxDescRead>(),
+                        desc,
+                    );
+                }
+            }
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device
+                .mmio
+                .write32(REG_FCTRL, FCTRL_BAM | FCTRL_UPE | FCTRL_MPE);
+            device.mmio.write32(REG_RXCTRL, RXCTRL_RXEN);
+        }
+        core::mem::drop(tx_cons);
+        Self {
+            device,
+            _mmio_mem: mem,
+        }
+    }
+}
+
+impl Drop for AtrFixture {
+    fn drop(&mut self) {
+        FIXTURE_COMPLETE_TX.store(false, Ordering::Release);
+        FIXTURE_MMIO.store(0, Ordering::Release);
+    }
+}
+
+/// IPv4/TCP frame (54 bytes): Ethernet + IPv4 (192.168.1.10 ->
+/// 10.0.0.5, protocol TCP) + TCP (sport 1234, dport 80, `flags`).
+/// Expected ATR sample: input 0x00020000, common 0xC2F805DD.
+fn atr_ipv4_frame(flags: u8) -> alloc::vec::Vec<u8> {
+    let f = alloc::vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x02, // dst MAC
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x01, // src MAC
+        0x08, 0x00, // IPv4
+        0x45, 0x00, 0x00, 0x28, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, // IPv4
+        0xc0, 0xa8, 0x01, 0x0a, // 192.168.1.10
+        0x0a, 0x00, 0x00, 0x05, // 10.0.0.5
+        0x04, 0xd2, 0x00, 0x50, // sport 1234, dport 80
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // seq/ack
+        0x50, flags, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // data offset, flags, window/checksum/urgent
+    ];
+    debug_assert_eq!(f.len(), 54);
+    f
+}
+
+/// 802.1Q-tagged IPv4/TCP SYN (VID 100): expected ATR sample input
+/// 0x00020064, common 0x4BF805DD.
+fn atr_vlan_ipv4_frame() -> alloc::vec::Vec<u8> {
+    let f = alloc::vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x81, 0x00, 0x00,
+        0x64, 0x08, 0x00, 0x45, 0x00, 0x00, 0x28, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00,
+        0xc0, 0xa8, 0x01, 0x0a, 0x0a, 0x00, 0x00, 0x05, 0x04, 0xd2, 0x00, 0x50, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    debug_assert_eq!(f.len(), 58);
+    f
+}
+
+/// IPv6/TCP SYN (74 bytes): 2001:db8::1 -> 2001:db8::2, sport 1234,
+/// dport 80. Expected ATR sample: input 0x00060000, common 0x868D04D1.
+fn atr_ipv6_frame() -> alloc::vec::Vec<u8> {
+    let f = alloc::vec![
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xdd, 0x60,
+        0x00, 0x00, 0x00, 0x00, 0x14, 0x06, 0x40, // version, payload len 20, TCP, hop limit
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, // 2001:db8::1
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, // 2001:db8::2
+        0x04, 0xd2, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    debug_assert_eq!(f.len(), 74);
+    f
+}
+
+/// IPv4/UDP frame (60 bytes, protocol 17): passes the length rule but
+/// is not TCP, so ATR skips it while still consuming a sample slot.
+fn atr_udp_frame() -> alloc::vec::Vec<u8> {
+    let mut f = atr_ipv4_frame(0x10);
+    f[23] = 17; // IPv4 protocol: UDP
+    f.extend_from_slice(&[0u8; 6]);
+    debug_assert_eq!(f.len(), 60);
+    f
+}
+
+/// Recorded signature filters on a fixture device.
+fn atr_signatures(device: &Ixgbe) -> alloc::vec::Vec<super::fdir::RecordedFilter> {
+    device.fdir_state.lock().filters.clone()
+}
+
+fn smoke_ixgbe_atr_parse_vectors() -> TestResult {
+    use super::fdir::{atr_parse, FLOW_TYPE_TCPV4, FLOW_TYPE_TCPV6};
+    let syn = atr_parse(&atr_ipv4_frame(0x02), None).unwrap();
+    if syn.input != 0x0002_0000
+        || syn.common != 0xC2F8_05DD
+        || syn.flow_type != FLOW_TYPE_TCPV4
+        || !syn.syn
+    {
+        return TestResult::Fail("ixgbe ATR IPv4 SYN sample mismatch");
+    }
+    let vlan = atr_parse(&atr_vlan_ipv4_frame(), None).unwrap();
+    if vlan.input != 0x0002_0064 || vlan.common != 0x4BF8_05DD || vlan.flow_type != FLOW_TYPE_TCPV4
+    {
+        return TestResult::Fail("ixgbe ATR VLAN SYN sample mismatch");
+    }
+    // TxMeta insertion tag when the frame carries no in-band tag.
+    let inserted = atr_parse(&atr_ipv4_frame(0x02), Some(0x0064)).unwrap();
+    if inserted.input != 0x0002_0064 || inserted.common != 0x4BF8_05DD {
+        return TestResult::Fail("ixgbe ATR inserted-VLAN sample mismatch");
+    }
+    let v6 = atr_parse(&atr_ipv6_frame(), None).unwrap();
+    if v6.input != 0x0006_0000
+        || v6.common != 0x868D_04D1
+        || v6.flow_type != FLOW_TYPE_TCPV6
+        || !v6.syn
+    {
+        return TestResult::Fail("ixgbe ATR IPv6 SYN sample mismatch");
+    }
+    // FIN is skipped, UDP is skipped, a runt is skipped.
+    if atr_parse(&atr_ipv4_frame(0x01), None).is_some()
+        || atr_parse(&atr_udp_frame(), None).is_some()
+        || atr_parse(&atr_ipv4_frame(0x02)[..30], None).is_some()
+    {
+        return TestResult::Fail("ixgbe ATR accepted a FIN, UDP or runt frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_parse_vectors);
+
+fn smoke_ixgbe_atr_syn_adds_signature() -> TestResult {
+    let fixture = AtrFixture::new();
+    let device = &fixture.device;
+    if device
+        .configure_fdir(super::fdir::FdirConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir");
+    }
+    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+    if device.tx(&atr_ipv4_frame(0x02), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR SYN transmit failed");
+    }
+    let filters = atr_signatures(device);
+    if filters.len() != 1 {
+        return TestResult::Fail("ixgbe ATR SYN added no signature filter");
+    }
+    if filters[0]
+        != (super::fdir::RecordedFilter::Signature {
+            input: 0x0002_0000,
+            common: 0xC2F8_05DD,
+            flow_type: super::fdir::FLOW_TYPE_TCPV4,
+            queue: 0,
+        })
+    {
+        return TestResult::Fail("ixgbe ATR SYN filter tuple mismatch");
+    }
+    // The hash register carries the signature hash of the same tuple.
+    // SAFETY: fixture-owned fake MMIO.
+    let hash = unsafe { device.mmio.read32(super::fdir::REG_FDIRHASH) };
+    if hash != super::fdir::sig_hash(0x0002_0000, 0xC2F8_05DD) {
+        return TestResult::Fail("ixgbe ATR FDIRHASH mismatch");
+    }
+    if device.tx_queues[0]
+        .atr_count
+        .load(core::sync::atomic::Ordering::Relaxed)
+        != 0
+    {
+        return TestResult::Fail("ixgbe ATR sample did not reset the count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_syn_adds_signature);
+
+fn smoke_ixgbe_atr_samples_every_nth() -> TestResult {
+    let fixture = AtrFixture::new();
+    let device = &fixture.device;
+    if device
+        .configure_fdir(super::fdir::FdirConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir");
+    }
+    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+    // 19 non-SYN frames: counted, none sampled.
+    for _ in 0..19 {
+        if device.tx(&atr_ipv4_frame(0x10), &TxMeta::plain()).is_err() {
+            return TestResult::Fail("ixgbe ATR ACK transmit failed");
+        }
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled before the 20th frame");
+    }
+    if device.tx_queues[0]
+        .atr_count
+        .load(core::sync::atomic::Ordering::Relaxed)
+        != 19
+    {
+        return TestResult::Fail("ixgbe ATR count is not 19 after 19 frames");
+    }
+    // The 20th non-SYN frame samples.
+    if device.tx(&atr_ipv4_frame(0x10), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR 20th transmit failed");
+    }
+    if atr_signatures(device).len() != 1 {
+        return TestResult::Fail("ixgbe ATR did not sample the 20th frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_samples_every_nth);
+
+fn smoke_ixgbe_atr_skips_fin_udp() -> TestResult {
+    let fixture = AtrFixture::new();
+    let device = &fixture.device;
+    if device
+        .configure_fdir(super::fdir::FdirConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir");
+    }
+    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+    // 19 ACKs, then a FIN as the 20th frame: the count increments
+    // before parsing (Linux order), but the FIN is skipped, so no
+    // filter — and the next ACK (count 21) samples.
+    for _ in 0..19 {
+        if device.tx(&atr_ipv4_frame(0x10), &TxMeta::plain()).is_err() {
+            return TestResult::Fail("ixgbe ATR ACK transmit failed");
+        }
+    }
+    if device.tx(&atr_ipv4_frame(0x01), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR FIN transmit failed");
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled a FIN");
+    }
+    if device.tx(&atr_udp_frame(), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR UDP transmit failed");
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled a UDP frame");
+    }
+    // Count is 21 (19 ACK + FIN + UDP); the next ACK samples.
+    if device.tx(&atr_ipv4_frame(0x10), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR post-skip transmit failed");
+    }
+    if atr_signatures(device).len() != 1 {
+        return TestResult::Fail("ixgbe ATR did not sample after skipped frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_skips_fin_udp);
+
+fn smoke_ixgbe_atr_queue_binding() -> TestResult {
+    let fixture = AtrFixture::new();
+    let device = &fixture.device;
+    if device
+        .configure_fdir(super::fdir::FdirConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir");
+    }
+    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+    if device
+        .tx_on_queue(1, &atr_ipv4_frame(0x02), &TxMeta::plain())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR queue-1 transmit failed");
+    }
+    let filters = atr_signatures(device);
+    if filters.len() != 1 {
+        return TestResult::Fail("ixgbe ATR queue-1 SYN added no filter");
+    }
+    if filters[0]
+        != (super::fdir::RecordedFilter::Signature {
+            input: 0x0002_0000,
+            common: 0xC2F8_05DD,
+            flow_type: super::fdir::FLOW_TYPE_TCPV4,
+            queue: 1,
+        })
+    {
+        return TestResult::Fail("ixgbe ATR queue-1 filter bound to the wrong queue");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_queue_binding);
+
+fn smoke_ixgbe_atr_gated() -> TestResult {
+    // No FDIR config: a SYN samples nothing.
+    let fixture = AtrFixture::new();
+    let device = &fixture.device;
+    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+    if device.tx(&atr_ipv4_frame(0x02), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR unconfigured transmit failed");
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled without FDIR configured");
+    }
+    // Perfect mode: a SYN samples nothing.
+    if device
+        .configure_fdir(super::fdir::FdirConfig {
+            mode: super::fdir::FdirMode::Perfect,
+            pballoc: super::fdir::FdirPballoc::K64,
+        })
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir perfect");
+    }
+    if device.tx(&atr_ipv4_frame(0x02), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR perfect-mode transmit failed");
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled in perfect mode");
+    }
+    // Rate zero disables sampling even in signature mode.
+    if device
+        .configure_fdir(super::fdir::FdirConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe ATR configure_fdir signature");
+    }
+    device
+        .atr_sample_rate
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+    if device.tx(&atr_ipv4_frame(0x02), &TxMeta::plain()).is_err() {
+        return TestResult::Fail("ixgbe ATR rate-0 transmit failed");
+    }
+    if !atr_signatures(device).is_empty() {
+        return TestResult::Fail("ixgbe ATR sampled with rate 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_atr_gated);
 
 /// LINKS decode + register-offset fixture (issue #791). The words
 /// are built from the 82599 datasheet §8.2.3.22.20 (LINKS at
