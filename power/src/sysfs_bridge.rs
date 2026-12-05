@@ -283,6 +283,13 @@ impl BatteryReading {
         {
             return false;
         }
+        // Linux `acpi_battery_is_charged` (drivers/acpi/battery.c): any
+        // non-zero state word (charging, discharging, critical, charge
+        // limit) is not "charged". Charging/discharging/limit are
+        // handled by earlier branches; critical-only must not read Full.
+        if status.state.contains(BatteryStateBits::CRITICAL) {
+            return false;
+        }
         (known_battery_value(info.last_full_charge).is_ok()
             && info.last_full_charge == status.remaining_capacity)
             || (known_battery_value(info.design_capacity).is_ok()
@@ -1412,6 +1419,34 @@ mod tests {
         smoke_real_battery_units_unknown_and_events
     );
 
+    /// A critical-only state at full capacity is not "Full" (Linux
+    /// `acpi_battery_is_charged` requires a zero state word; #2727).
+    fn smoke_sysfs_bat_critical_at_full_is_not_full() -> TestResult {
+        let mut reading = battery_reading_fixture(0);
+        reading.status = Ok(crate::battery::BatteryStatus {
+            state: BatteryStateBits::from_bits_truncate(0),
+            present_rate: 0,
+            remaining_capacity: 47_000,
+            present_voltage: 12_000,
+        });
+        if reading.property("status").ok().as_deref() != Some("Full\n") {
+            return TestResult::Fail("zero state at last-full capacity must read Full");
+        }
+        reading.status = Ok(crate::battery::BatteryStatus {
+            state: BatteryStateBits::CRITICAL,
+            present_rate: 0,
+            remaining_capacity: 47_000,
+            present_voltage: 12_000,
+        });
+        if reading.property("status").ok().as_deref() != Some("Not charging\n") {
+            return TestResult::Fail("critical-only state at full capacity must not read Full");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_bat_critical_at_full_is_not_full
+    );
     fn smoke_alarm_store_parses_microwatt_hours() -> TestResult {
         // Linux alarm_store: kstrtoul, then alarm = x / 1000.
         if parse_alarm_store(b"5000000\n").ok() != Some(5000) {
