@@ -1583,7 +1583,7 @@ impl DirOps for ProcTaskTidDir {
                 let mut file = lookup_pid_ext(self.pid, name)?;
                 file.ino = proc_pid_ino(self.ino, name);
                 Some(Arc::new(file))
-            },
+            }
             "fd" | "fdinfo" | "ns" | "net" => Some(Arc::new(ProcDirMarker::for_task(
                 proc_pid_ino(self.ino, name),
                 self.pid,
