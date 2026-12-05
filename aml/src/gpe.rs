@@ -21,8 +21,12 @@ use crate::NodeKind;
 // ── GpeHandler ────────────────────────────────────────────────────────────────
 
 /// A registered GPE handler. Holds either an AML method path, a native
-/// function pointer, or both. On `dispatch`, the native handler runs
-/// first (when present) followed by the AML method (when present).
+/// function pointer, or both. On `dispatch`, a registered native handler
+/// handles the GPE *instead of* the AML method — Linux
+/// `acpi_ev_gpe_dispatch` (drivers/acpi/acpica/evgpe.c, v7.4-rc5):
+/// "If a handler exists, we invoke it and do not attempt to run the
+/// method." The AML method runs only when no native handler is
+/// registered.
 pub struct GpeHandler {
     pub gpe_num: u32,
     /// Fully-qualified AML path of the `_Lxx` or `_Exx` method, if any.
@@ -56,7 +60,11 @@ type HandlerSnapshot = (Option<fn(u32)>, Option<String>);
 /// Looks for `Method` nodes whose path is under `\\_GPE` and whose
 /// last segment matches `_L<hex><hex>` (level) or `_E<hex><hex>` (edge),
 /// case-insensitive. Parses the two hex chars to obtain the GPE number
-/// and registers or replaces the handler entry.
+/// and registers the handler entry. When both `_Lxx` and `_Exx` exist
+/// for the same GPE number, the first one found wins and the later one
+/// is ignored — Linux `acpi_ev_match_gpe_method`
+/// (drivers/acpi/acpica/evgpeinit.c, v7.4-rc5): "If there is already a
+/// method, ignore this method."
 ///
 /// Returns the number of AML handlers installed.
 pub fn install_aml_handlers() -> u32 {
@@ -126,10 +134,15 @@ pub fn install_aml_handlers() -> u32 {
         }
         let gpe_num = (hex_val(seg[2]) << 4) | hex_val(seg[3]);
 
-        // Register / replace entry.
+        // Register the entry. First method wins for a GPE number:
+        // a later _Exx for a GPE that already has a _Lxx (or vice
+        // versa) is ignored, matching Linux `acpi_ev_match_gpe_method`.
+        // A native handler registered earlier is preserved.
         let mut g = HANDLERS.lock();
         if let Some(existing) = g.iter_mut().find(|h| h.gpe_num == gpe_num) {
-            existing.aml_path = Some(node.path.clone());
+            if existing.aml_path.is_none() {
+                existing.aml_path = Some(node.path.clone());
+            }
         } else {
             g.push(GpeHandler {
                 gpe_num,
@@ -161,24 +174,35 @@ pub fn register_native_handler(gpe_num: u32, handler: fn(u32)) {
 
 /// Dispatch a GPE event. Snapshot the registered handler under lock
 /// (to avoid holding the lock across potentially slow AML evaluation),
-/// then call the native handler (if present) and/or evaluate the AML
-/// method (if present). No-op when no handler is registered.
-pub fn dispatch(gpe_num: u32) {
+/// then run the native handler (if present) *instead of* the AML
+/// method, or evaluate the AML method (if present and no native
+/// handler is registered). This is Linux `acpi_ev_gpe_dispatch`
+/// (drivers/acpi/acpica/evgpe.c, v7.4-rc5): handler and method are
+/// alternatives, never both.
+///
+/// Returns `true` when the GPE was handled — the native handler ran,
+/// or the AML method evaluated successfully. Returns `false` when
+/// nothing claimed the GPE (no entry, or the registered AML method
+/// failed to evaluate), so the caller can fall through to the
+/// implicit-notify / unclaimed path.
+pub fn dispatch(gpe_num: u32) -> bool {
     // Snapshot under lock.
     let (native, aml_path): HandlerSnapshot = {
         let g = HANDLERS.lock();
         match g.iter().find(|h| h.gpe_num == gpe_num) {
             Some(h) => (h.native, h.aml_path.clone()),
-            None => return,
+            None => return false,
         }
     };
 
     if let Some(f) = native {
         f(gpe_num);
+        return true;
     }
     if let Some(ref path) = aml_path {
-        let _ = crate::eval::evaluate_method(path, &[]);
+        return crate::eval::evaluate_method(path, &[]).is_ok();
     }
+    false
 }
 
 /// Return the total number of registered handlers (AML + native).

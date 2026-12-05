@@ -890,6 +890,55 @@ kernel_test_in!(
 );
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_ec_handle_gpe_routes_through_dispatch() -> TestResult {
+    // `handle_gpe` routes every GPE through `narf_aml::gpe::dispatch`:
+    // a native handler registered for the GPE runs and no
+    // `UnclaimedGpe` notification fires. The shared handler table is
+    // reset before and after so no other smoke sees this registration.
+    use crate::ec;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    static HITS: AtomicU32 = AtomicU32::new(0);
+
+    fn native_handler(gpe: u32) {
+        if gpe == 0x42 {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    ec::__test_reset_sci();
+    narf_aml::gpe::__reset_for_test();
+    HITS.store(0, Ordering::Relaxed);
+    let unclaimed = Arc::new(AtomicU32::new(0));
+    let u = unclaimed.clone();
+    ec::subscribe_platform_event(move |ev| {
+        if let ec::PlatformEvent::UnclaimedGpe(n) = ev {
+            u.store(n, Ordering::Release);
+        }
+    });
+
+    narf_aml::gpe::register_native_handler(0x42, native_handler);
+    ec::__test_handle_gpe(0x42);
+
+    let hits = HITS.load(Ordering::Acquire);
+    let unclaimed = unclaimed.load(Ordering::Acquire);
+    narf_aml::gpe::__reset_for_test();
+    if hits != 1 {
+        return TestResult::Fail("native GPE handler not called exactly once via handle_gpe");
+    }
+    if unclaimed != 0 {
+        return TestResult::Fail("UnclaimedGpe fired despite a registered native handler");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "drivers/platform/ec",
+    smoke_ec_handle_gpe_routes_through_dispatch
+);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_ec_synthetic_gpe_block_walk() -> TestResult {
     // Verify the bit-walk arithmetic in dispatch_gpe_block by
     // injecting a synthetic status-byte array. base_gsi=0,
