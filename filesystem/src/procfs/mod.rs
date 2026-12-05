@@ -692,6 +692,7 @@ pub struct ProcSchedSnapshot {
 }
 
 type SchedSnapshotFn = fn(u64) -> ProcSchedSnapshot;
+type ThreadSchedSnapshotFn = fn(u64) -> Option<ProcSchedSnapshot>;
 /// `/proc/sysvipc/{sem,msg,shm}` rows (0 = sem, 1 = msg, 2 = shm).
 type SysvipcFn = fn(u8) -> String;
 type EnvironFn = fn(u64) -> Vec<u8>;
@@ -829,6 +830,7 @@ static OOM_SCORE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static THREAD_COMM_GET_HOOK: AtomicUsize = AtomicUsize::new(0);
 static THREAD_COMM_SET_HOOK: AtomicUsize = AtomicUsize::new(0);
 static THREAD_STAT_HOOK: AtomicUsize = AtomicUsize::new(0);
+static THREAD_SCHED_SNAPSHOT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Wire `/proc/<pid>/task/<tid>/stat` to per-THREAD identity and CPU time.
 ///
@@ -848,6 +850,24 @@ pub(crate) fn hook_thread_stat(tid: u64) -> Option<ThreadStat> {
     // SAFETY: only `set_thread_stat_hook` writes this cell, always from a
     // `ThreadStatFn` fn-pointer; non-zero confirms it was stored.
     let f: ThreadStatFn = unsafe { core::mem::transmute(v) };
+    f(tid)
+}
+
+/// Wire the thread stack diagnostic to this reader's visible TID. The
+/// process snapshot hook accepts a process ID and therefore cannot substitute
+/// for this hook: resolving a non-leader there selects its group leader.
+pub fn set_thread_sched_snapshot_hook(f: ThreadSchedSnapshotFn) {
+    THREAD_SCHED_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
+}
+
+pub(crate) fn hook_thread_sched_snapshot(tid: u64) -> Option<ProcSchedSnapshot> {
+    let v = THREAD_SCHED_SNAPSHOT_HOOK.load(Ordering::Acquire);
+    if v == 0 {
+        return None;
+    }
+    // SAFETY: only the setter above writes a ThreadSchedSnapshotFn pointer;
+    // acquire pairs with its release publication.
+    let f: ThreadSchedSnapshotFn = unsafe { core::mem::transmute(v) };
     f(tid)
 }
 
@@ -947,6 +967,18 @@ pub fn __test_thread_stat_hook_swap(f: Option<ThreadStatFn>) -> usize {
 #[doc(hidden)]
 pub fn __test_thread_stat_hook_restore(prev: usize) {
     THREAD_STAT_HOOK.store(prev, Ordering::Release);
+}
+
+/// Test-only: swap the thread scheduler hook, restoring it after the read.
+#[doc(hidden)]
+pub fn __test_thread_sched_snapshot_hook_swap(f: Option<ThreadSchedSnapshotFn>) -> usize {
+    THREAD_SCHED_SNAPSHOT_HOOK.swap(f.map_or(0, |f| f as usize), Ordering::AcqRel)
+}
+
+/// Test-only counterpart to the thread scheduler hook swap.
+#[doc(hidden)]
+pub fn __test_thread_sched_snapshot_hook_restore(prev: usize) {
+    THREAD_SCHED_SNAPSHOT_HOOK.store(prev, Ordering::Release);
 }
 
 /// Wire the writable per-pid procfs hooks. Called once at boot after

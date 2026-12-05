@@ -251,8 +251,18 @@ pub fn dbg_cpu_in_executor(cpu: usize) -> Option<u64>;   // entry cycle
 pub fn dbg_cpu_current_task(cpu: usize) -> u64;
 pub fn dbg_task_origin(task: u64)
     -> Option<(&'static str, &'static core::panic::Location<'static>)>;
+/// Cold queued/parked snapshot: id, static origin/site, home CPU, runnable,
+/// TaskTimes, completed outer polls and stackful slice-start dispatches.
+pub fn task_diagnostics() -> Vec<TaskDiagnostic>;
 pub fn origin_comm(origin: &'static str) -> &'static str;
 ```
+
+`task_diagnostics` retains only accounting accumulator owners while holding
+one queue/parked-map lock at a time, then samples them after dropping all
+queue locks. It returns scalar snapshots and static source metadata, never
+mutable task references. Migration duplicates are deduplicated by TaskId;
+currently polled or inbox-staged tasks may be absent. No dispatch counter,
+policy change, logging, or periodic sampler is installed by this API.
 
 Executor internals are per-CPU queues plus global stealing. The dispatch
 contract folds pending target-CPU wake activations into READY before

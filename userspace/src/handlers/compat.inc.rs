@@ -8537,7 +8537,18 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
 /// condition, and the saved register state is the same snapshot
 /// `PTRACE_GETREGS` serves.
 pub fn proc_sched_snapshot(pid: u64) -> narf_filesystem::procfs::ProcSchedSnapshot {
-    let task = proc_pid_to_tid(pid);
+    proc_sched_snapshot_for_task(proc_pid_to_tid(pid))
+}
+
+/// A thread stack names the reader-visible TID, including a non-leader in a
+/// nested PID namespace. Do not resolve it through the process-ID helper.
+pub fn proc_thread_sched_snapshot(
+    tid: u64,
+) -> Option<narf_filesystem::procfs::ProcSchedSnapshot> {
+    Some(proc_sched_snapshot_for_task(task_of_visible_tid(tid)?))
+}
+
+fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSchedSnapshot {
     let (timeslices, voluntary_switches, involuntary_switches) = crate::task::switch_counts(task);
     let syscall = proc_task_syscall_frame(task);
     let wchan = proc_wchan_of_frame(syscall);
@@ -8562,7 +8573,7 @@ pub fn proc_sched_snapshot(pid: u64) -> narf_filesystem::procfs::ProcSchedSnapsh
         voluntary_switches,
         involuntary_switches,
         policy: read_sched_state(task).policy as u32,
-        nice: nice_of(pid),
+        nice: nice_of_task(task),
         syscall,
         wchan,
         wait_site,
@@ -8813,6 +8824,16 @@ pub fn proc_pid_report(outer: u64) -> Option<u64> {
     }
 }
 
+#[derive(Default)]
+struct HiddenTaskTotals {
+    count: usize,
+    rss: u64,
+    utime_ns: u64,
+    stime_ns: u64,
+    polls: u64,
+    dispatches: u64,
+}
+
 /// `/proc/narf/tasks`: every scheduler task that `/proc` does not list (no
 /// pid binding), with what it still holds. A task the scheduler keeps after
 /// its process left `/proc` keeps its future, its kernel stack and, if it has
@@ -8821,20 +8842,27 @@ pub fn proc_pid_report(outer: u64) -> Option<u64> {
 /// Header lines count scheduler tasks, `/proc`-visible ones, hidden ones,
 /// hidden ones that still own an address space and those address spaces'
 /// resident pages. Then one `group` line per (registry state, syscall, wait
-/// site) with its count and resident pages, largest first, and up to 64
-/// `task` lines.
+/// site) with its count, resident pages and existing CPU accounting, and up to
+/// 64 `task` lines. Groups and tasks with the most accumulated CPU time come
+/// first; no additional hot-path instrumentation is installed.
 pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     use alloc::collections::BTreeMap;
     use core::fmt::Write as _;
-    let ids = narf_scheduler::task_origins();
+    let mut ids = narf_scheduler::task_diagnostics();
+    ids.sort_unstable_by(|a, b| {
+        b.times.total_ns().cmp(&a.times.total_ns()).then(a.id.cmp(&b.id))
+    });
     let mut visible = 0usize;
     let mut hidden = 0usize;
     let mut hidden_as = 0usize;
     let mut hidden_rss = 0u64;
-    let mut groups: BTreeMap<alloc::string::String, (usize, u64)> = BTreeMap::new();
+    let mut groups: BTreeMap<alloc::string::String, HiddenTaskTotals> = BTreeMap::new();
     let mut lines = alloc::string::String::new();
     let mut listed = 0usize;
-    for (id, origin, spawned_at) in ids.iter() {
+    for diagnostic in ids.iter() {
+        let id = diagnostic.id;
+        let origin = diagnostic.origin;
+        let spawned_at = diagnostic.site;
         let tid = id.raw();
         if task_to_pid_raw(tid).is_some() {
             visible += 1;
@@ -8857,7 +8885,7 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
         let site = crate::handlers::parked_wait_site(tid)
             .or_else(|| crate::handlers::parked_park_site(tid))
             .or_else(|| crate::handlers::yielded_site(tid));
-        let space = narf_scheduler::address_space_of(*id);
+        let space = narf_scheduler::address_space_of(id);
         let rss = space.as_ref().map_or(0, |s| s.memory_stats().resident_pages);
         let as_refs = space.as_ref().map_or(0, |s| Arc::strong_count(s).saturating_sub(1));
         if space.is_some() {
@@ -8877,7 +8905,7 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
                 }
             }
             if cut == 0 {
-                *origin
+                origin
             } else {
                 &origin[cut + 2..]
             }
@@ -8892,20 +8920,30 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
             sys.as_deref().unwrap_or("-"),
             site.as_deref().unwrap_or("-"),
         );
-        let e = groups.entry(key).or_insert((0, 0));
-        e.0 += 1;
-        e.1 = e.1.saturating_add(rss);
+        let totals = groups.entry(key).or_default();
+        totals.count += 1;
+        totals.rss = totals.rss.saturating_add(rss);
+        totals.utime_ns = totals.utime_ns.saturating_add(diagnostic.times.utime_ns);
+        totals.stime_ns = totals.stime_ns.saturating_add(diagnostic.times.stime_ns);
+        totals.polls = totals.polls.saturating_add(diagnostic.polls);
+        totals.dispatches = totals.dispatches.saturating_add(diagnostic.dispatches);
         if listed < 64 {
             listed += 1;
             let _ = writeln!(
                 lines,
-                "task tid={} pid={} comm={} {} as_rss={} as_refs={} sys={} at={} origin={}",
+                "task tid={} pid={} comm={} {} as_rss={} as_refs={} cpu={} runnable={} utime_ns={} stime_ns={} polls={} dispatches={} sys={} at={} origin={}",
                 tid,
                 last_pid,
                 proc_comm_of_task(tid).unwrap_or_default(),
                 state,
                 rss,
                 as_refs,
+                diagnostic.home_cpu,
+                u8::from(diagnostic.runnable),
+                diagnostic.times.utime_ns,
+                diagnostic.times.stime_ns,
+                diagnostic.polls,
+                diagnostic.dispatches,
                 sys.as_deref().unwrap_or("-"),
                 site.as_deref().unwrap_or("-"),
                 origin,
@@ -8919,9 +8957,22 @@ pub fn narf_tasks_report() -> alloc::vec::Vec<u8> {
     let _ = writeln!(s, "hidden_with_as {}", hidden_as);
     let _ = writeln!(s, "hidden_as_rss_pages {}", hidden_rss);
     let mut sorted: alloc::vec::Vec<_> = groups.into_iter().collect();
-    sorted.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    for (key, (count, rss)) in sorted.iter().take(40) {
-        let _ = writeln!(s, "group n={} rss_pages={} {}", count, rss, key);
+    sorted.sort_unstable_by(|a, b| {
+        let runtime = |v: &HiddenTaskTotals| v.utime_ns.saturating_add(v.stime_ns);
+        runtime(&b.1).cmp(&runtime(&a.1)).then(b.1.count.cmp(&a.1.count))
+    });
+    for (key, totals) in sorted.iter().take(40) {
+        let _ = writeln!(
+            s,
+            "group n={} rss_pages={} utime_ns={} stime_ns={} polls={} dispatches={} {}",
+            totals.count,
+            totals.rss,
+            totals.utime_ns,
+            totals.stime_ns,
+            totals.polls,
+            totals.dispatches,
+            key
+        );
     }
     s.push_str(&lines);
     s.into_bytes()

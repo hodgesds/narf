@@ -647,7 +647,10 @@ fn render_schedstat(pid: u64) -> String {
 /// yielded at, if any, then `<syscall> (running)`. Linux prints the frames
 /// of a running task's stack too; this is the part NARF can name.
 fn render_stack(pid: u64) -> String {
-    let snapshot = super::hook_sched_snapshot(pid);
+    format_stack(super::hook_sched_snapshot(pid))
+}
+
+fn format_stack(snapshot: super::ProcSchedSnapshot) -> String {
     let mut out = String::new();
     if let Some(wchan) = snapshot.wchan {
         if let Some(site) = snapshot.wait_site {
@@ -1428,6 +1431,58 @@ impl FileOps for ProcTaskTidSyscall {
     }
 }
 
+/// `tid_base_stuff`'s `ONE("stack", S_IRUSR, proc_pid_stack)`. Share the
+/// process renderer, but fetch the named thread rather than its leader. This
+/// reads existing accounting only; it never interrupts or unwinds the task.
+#[derive(Debug)]
+struct ProcTaskTidStack {
+    pid: u64,
+    tid: u64,
+    ino: u64,
+}
+
+impl FileOps for ProcTaskTidStack {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        super::proc_attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        super::task_file_owners(self.pid)
+    }
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            // The directory checked membership at lookup. Check it again for
+            // a task that exited after open or a visible TID that was reused.
+            let Some(thread) = super::hook_thread_stat(self.tid) else {
+                return Ok(0);
+            };
+            if thread.tgid != Some(self.pid) {
+                return Ok(0);
+            }
+            let Some(snapshot) = super::hook_thread_sched_snapshot(self.tid) else {
+                return Ok(0);
+            };
+            slice_read(format_stack(snapshot).as_bytes(), offset, buf)
+        })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::ReadOnly) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: 0o400,
+            },
+            mtime_cycles: 0,
+        }
+    }
+}
+
 impl DirOps for ProcTaskTidDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
@@ -1455,6 +1510,11 @@ impl DirOps for ProcTaskTidDir {
             // the open binds the same address space `/proc/<pid>/mem` does.
             "mem" => Some(Arc::new(super::mem::ProcMemNode {
                 pid: self.pid,
+                ino: proc_pid_ino(self.ino, name),
+            })),
+            "stack" => Some(Arc::new(ProcTaskTidStack {
+                pid: self.pid,
+                tid: self.tid,
                 ino: proc_pid_ino(self.ino, name),
             })),
             "syscall" | "wchan" => Some(Arc::new(ProcTaskTidSyscall {
@@ -1490,7 +1550,7 @@ impl DirOps for ProcTaskTidDir {
         }
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        let files = ["comm", "mem", "stat", "syscall", "wchan"]
+        let files = ["comm", "mem", "stat", "stack", "syscall", "wchan"]
             .into_iter()
             .map(|name| (name, FileType::File));
         let dirs = ["fd", "fdinfo", "ns", "net"]
@@ -1902,6 +1962,72 @@ fn smoke_task_tid_syscall_and_wchan_describe_the_thread() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/pid_ext",
     smoke_task_tid_syscall_and_wchan_describe_the_thread
+);
+
+fn test_thread_sched_snapshot(tid: u64) -> Option<super::ProcSchedSnapshot> {
+    match tid {
+        7 => Some(test_sched_snapshot_parked_off_lock(tid)),
+        8 => Some(test_sched_snapshot_running_in_syscall(tid)),
+        10 => Some(super::ProcSchedSnapshot::default()),
+        _ => None,
+    }
+}
+
+/// Exercise the real thread directory/node rather than only the shared
+/// formatter. The hook recognizes only the non-leader TIDs: substituting
+/// pid1 would produce an empty read. Also check owner-only permissions,
+/// exit/membership races and an ordinary read at an interior offset.
+fn smoke_task_tid_stack_describes_its_own_running_or_parked_syscall() -> TestResult {
+    use super::poll_once;
+    let prev_stat = super::__test_thread_stat_hook_swap(Some(test_thread_stat));
+    let prev_sched =
+        super::__test_thread_sched_snapshot_hook_swap(Some(test_thread_sched_snapshot));
+    let read = |pid: u64, tid: u64, offset: u64| -> Option<String> {
+        let node = ProcTaskTidDir { pid, tid, ino: 99 }.lookup("stack")?;
+        let mut buf = [0u8; 256];
+        match poll_once(node.read(offset, &mut buf)) {
+            Some(Ok(n)) => Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
+            _ => None,
+        }
+    };
+    let dir = ProcTaskTidDir {
+        pid: 1,
+        tid: 7,
+        ino: 99,
+    };
+    let node = dir.lookup("stack");
+    let listed = dir.iter().any(|entry| entry.name == "stack");
+    let mode = node.as_ref().map(|node| node.stat().mode.perms);
+    let parked = read(1, 7, 0);
+    let running = read(1, 8, 0);
+    let suffix = read(1, 8, 7);
+    let outside = read(1, 10, 0);
+    let gone = read(1, 9, 0);
+    let wrong_group = read(2, 7, 0);
+    super::__test_thread_sched_snapshot_hook_restore(prev_sched);
+    super::__test_thread_stat_hook_restore(prev_stat);
+    if !listed || mode != Some(0o400) {
+        return TestResult::Fail("thread stack must be listed and owner-readable only");
+    }
+    if parked.as_deref() != Some("[<0>] wait at userspace/src/killable_wait.rs:7\n[<0>] fsync\n") {
+        return TestResult::Fail("thread stack lost its own parked syscall/site");
+    }
+    let expected =
+        "[<0>] yield at userspace/src/mapped_file/writeback.rs:9\n[<0>] msync (running)\n";
+    if running.as_deref() != Some(expected) || suffix.as_deref() != Some(&expected[7..]) {
+        return TestResult::Fail("thread stack lost its running syscall or read offset");
+    }
+    if outside.as_deref() != Some("[<0000000000000000>] 0x0\n") {
+        return TestResult::Fail("outside-syscall thread stack must retain the unnamed shape");
+    }
+    if gone.as_deref() != Some("") || wrong_group.as_deref() != Some("") {
+        return TestResult::Fail("vanished or unrelated thread stack must read empty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/pid_ext",
+    smoke_task_tid_stack_describes_its_own_running_or_parked_syscall
 );
 
 /// Smoke: `render_limits` has exactly 17 lines (header + 16 resources).

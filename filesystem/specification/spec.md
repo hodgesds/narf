@@ -860,10 +860,17 @@ wrapping SEEK_CUR, `EINVAL` otherwise). `unsigned_offsets()` (default
 `false`) is Linux `FOP_UNSIGNED_OFFSET`: `rw_verify_area` then admits a
 position at or past `LLONG_MAX` (`EOVERFLOW` only when the count would
 wrap), as `/proc/<pid>/mem` addresses kernel-half virtual addresses.
-`/proc/<pid>/task/<tid>/` serves `comm`, `mem`, `stat`, `syscall` and
-`wchan`; the last two describe that thread, from the `syscall` frame and
+`/proc/<pid>/task/<tid>/` serves `comm`, `mem`, `stat`, `stack`, `syscall`
+and `wchan`; the last two describe that thread, from the `syscall` frame and
 `wchan` name the thread-stat hook's `ThreadStat` carries. `wchan` has no
-trailing newline, as Linux `proc_pid_wchan`. It also serves the `fd` and
+trailing newline, as Linux `proc_pid_wchan`. `stack` is owner-readable 0400
+(`tid_base_stuff`, `proc_pid_stack`) and shares the process stack formatter:
+it names an existing parked lock/site or running syscall/yield site, without
+unwinding or interrupting execution.
+`set_thread_sched_snapshot_hook(fn(visible_tid) -> Option<ProcSchedSnapshot>)`
+resolves that thread through the reader's PID namespace; it never substitutes
+the process leader. A thread that exited or no longer belongs to the named
+process reads empty. It also serves the `fd` and
 `fdinfo` directories (`tid_base_stuff`), which are the process's — a thread's
 descriptor table is its process's — so `/proc/thread-self/fd/<n>` is the link
 `/proc/self/fd/<n>` is.
@@ -2729,6 +2736,14 @@ one row per online CPU: reschedule IPIs received, sent, and avoided (target
 already notified, target polling in idle, kick already in flight), whether it
 is polling in idle now, and TLB-shootdown IPIs received, requests published
 (kernel and tagged), peers targeted and IPIs sent.
+
+`/proc/narf/tasks` adds the existing scheduler accounting to hidden-task
+diagnostics: `utime_ns`, `stime_ns`, completed outer `polls` and stackful
+`dispatches` on each group/task, plus each task's home `cpu` and `runnable`
+flag. At most 40 group and 64 task rows are emitted, ordered by accumulated
+CPU time. These are best-effort queued/parked snapshots, not a global
+stop-the-world view; running or wake-inbox tasks can be absent. Reads add no
+hot-path instrumentation, and the fields are cumulative counters, not rates.
 
 ### 3.16 Interrupt descriptors (`/proc/irq`)
 

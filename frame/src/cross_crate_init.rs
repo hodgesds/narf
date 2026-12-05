@@ -162,6 +162,9 @@ fn install_proc_hooks() {
         narf_userspace::handlers::proc_set_thread_comm,
     );
     narf_filesystem::procfs::set_thread_stat_hook(narf_userspace::handlers::proc_thread_stat);
+    narf_filesystem::procfs::set_thread_sched_snapshot_hook(
+        narf_userspace::handlers::proc_thread_sched_snapshot,
+    );
 }
 
 fn install_proc_ext_hooks() {

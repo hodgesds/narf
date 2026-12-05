@@ -2868,6 +2868,22 @@ stime), CPU itimers, RLIMIT_CPU (thread-group total) and the perf task clock
 all read these. Off-CPU time of a parked or preempted task, interrupt time and
 idle are never charged.
 
+`handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
+reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
+process scheduler files, using the thread's own TaskId. The cold
+`/proc/<pid>/task/<tid>/stack` renderer can therefore name a running non-leader
+syscall instead of reporting the group leader's wait. It reads existing
+park/yield sites and in-syscall tracking; an operation already in flight before
+on-demand tracking was armed may remain unnamed until the next syscall.
+
+`handlers::narf_tasks_report` uses `scheduler::task_diagnostics` for all
+queued/parked kernel tasks, including tasks without a userspace `Task`
+registration. The read-only report aggregates existing utime/stime, outer
+polls and stackful dispatches by origin/state, and prints home CPU/runnable
+metadata for at most 64 tasks. Up to 40 groups and the task rows are ordered
+by accumulated CPU time. Snapshot races may omit a currently running task;
+no sampling hook, hot counter or device operation is added.
+
 ### 3.6 Process I/O accounting
 
 `handlers::io_accounting_for_pid` resolves the visible process to its registered
