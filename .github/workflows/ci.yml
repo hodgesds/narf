@@ -492,7 +492,15 @@ jobs:
 
       - name: Enumerate subsystem groups
         id: groups
-        run: echo "groups=$(cargo run -q -p cargo-narf -- musl-demo --list-groups)" >> "$GITHUB_OUTPUT"
+        # Fail loudly on an empty or malformed result: the old step invoked
+        # a top-level `musl-demo` subcommand that does not exist (the CLI is
+        # `cargo narf smoke musl-demo` since the #2601 refactor), and the
+        # `$(...)` swallowed the clap error, so the matrix silently ran zero
+        # jobs. A future CLI move must break this job, not drop coverage.
+        run: |
+          groups="$(cargo narf smoke musl-demo --list-groups)"
+          python3 -c 'import json, sys; g = json.loads(sys.argv[1]); assert isinstance(g, list) and g and all(isinstance(x, str) and x for x in g), "empty or malformed group list"' "$groups"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
   musl-demo:
     name: musl-demo / ${{ matrix.group }}
