@@ -6007,6 +6007,22 @@ fn build_clone_fs(
     build_bind_fs(source_fs, source_root, rel)
 }
 
+/// Clone a selected node within an already-owned filesystem reference.
+/// Detached mount fds have no pathname in a namespace registry. Retain their
+/// selected inode with the same directory/file adapters used by ordinary bind
+/// cloning, without publishing a mount or minting mount authority.
+///
+/// Linux semantic reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+/// fs/namespace.c::vfs_open_tree/copy_tree/clone_mnt. NARF implementation reuses
+/// its own build_clone_fs adapters; no Linux C is copied. The caller resolves
+/// mount crossings and symlinks; `rel` is inside this filesystem attachment.
+pub fn clone_filesystem_subtree(
+    source: &Arc<dyn FsInstance>,
+    rel: &str,
+) -> Result<Arc<dyn FsInstance>, FsError> {
+    build_clone_fs(source, pathwalk::Dentry::detached_root(source.root()), rel)
+}
+
 /// Build the `FsInstance` for binding the node at relative path `rel` within
 /// `source_fs`: a directory leaf becomes a [`BindMount`], a FILE leaf a
 /// [`FileMount`] (so `mount --bind <file> <target>` works, which systemd relies

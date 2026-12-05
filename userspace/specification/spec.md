@@ -438,7 +438,18 @@ descriptor's file. `f_fsid` is the filesystem's own where it derives one
 (ext2 and btrfs from their UUIDs, FUSE none), otherwise the encoded device
 `st_dev` reports (`simple_statfs`, the block filesystems).
 `open_tree(OPEN_TREE_CLONE)` clones the selected mount. Adding `AT_RECURSIVE`
-includes its child mounts. A plain bind of the installed root therefore exposes
+includes its child mounts. A relative lookup from a detached mount fd clones
+the selected inode, reroots its directory/file adapter, and retains only
+recursive descendants below it with paths rebased to the new root. Detached
+lookup follows ordinary symlinks with the 40-link limit, honors final nofollow,
+clamps dot-dot at the detached root, and rejects traversal through a file.
+An absolute symlink restarts at the caller's filesystem root, retaining the
+same symlink-hop budget; a detached dirfd does not create a chroot.
+The descriptor reports the selected file type, inode and owner; an empty
+AT_EMPTY_PATH lookup can retain a file root. This follows Linux
+`b90c984d615e8ce2af96f5b1411a962d83fed2ad`, `fs/namespace.c::vfs_open_tree`,
+`copy_tree` and `clone_mnt`. It does not establish the cause of the captured
+Polkit namespace failure. A plain bind of the installed root therefore exposes
 the on-disk directory beneath a mounted `/run`.
 
 The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
@@ -1394,6 +1405,23 @@ The resolved inode's mount supplies the read-only check.
 `openat2` with `RESOLVE_IN_ROOT` walks from the dirfd as its root — a leading
 `/` and a `..` at the top both stay at the dirfd — whatever the caller's own
 (chroot or pivoted) root.
+The optional `pressure_ns_diag` boot token admits at most 32 cold kernel-log
+records per boot for an already-failed `ENOENT` whose final pathname component
+is exactly `memory.pressure`. Open/scoped-open, statx/component lookup, mount
+target, bind and remount failure sites identify their stage, existing flags,
+normalized path and already-decoded related anchor; the record also marks the
+default `/run/systemd/mount-rootfs/` staging prefix. Paths are capped at 384
+bytes on a UTF-8 boundary. The helper performs no additional filesystem walk,
+changes no errno or namespace, and decodes no arguments, environment, mount
+options or file contents. Successes and syscall dispatch have no diagnostic
+hook; without the token no record is emitted. Normal console `Writer` stores
+records in kmsg for the existing persistent host/journal capture. This is
+failure evidence, not a claimed repair for the unresolved Polkit namespace
+failure. Linux semantic references: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+`fs/namei.c::path_openat`, `fs/stat.c::vfs_statx`, and
+`fs/namespace.c::{do_mount,path_mount,__do_loopback,do_reconfigure_mnt}`;
+NARF implements the bounded diagnostic itself, without copying Linux code.
+
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that

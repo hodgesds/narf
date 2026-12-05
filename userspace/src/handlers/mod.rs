@@ -33,6 +33,9 @@ use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 mod futex_queue;
 mod message_buffer;
+// Cold failure evidence follows Linux fs/namei.c and fs/namespace.c lookup
+// ordering at b90c984d615e8ce2af96f5b1411a962d83fed2ad; no dispatch hook.
+mod pressure_ns_diag;
 use message_buffer::MessageBuffer;
 
 use narf_memory::{AddressSpace, HugeRegion, Region, RegionPerms, VirtAddr};

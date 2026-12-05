@@ -5,6 +5,7 @@
 // FD mount-root identity checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 // fs/stat.c::vfs_statx_fd and include/linux/fs.h::file::f_path. Pin the
 // inode operations and retained description in the same fd-table lookup.
+// Cold pressure diagnostics only observe already-failed vfs_statx lookups.
 // Followed executable magic links use the retained target mount facts, as
 // fs/proc/base.c::proc_exe_link and fs/stat.c::vfs_statx use the jumped path.
 #[allow(unused_imports)]
@@ -217,6 +218,13 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let dir_named = match literal_walk_check(task, &effective) {
             Ok(dir) => dir,
             Err(errno) => {
+                pressure_ns_diag::report(
+                    "statx-components",
+                    errno,
+                    &effective,
+                    u64::from(flags),
+                    None,
+                );
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -289,7 +297,9 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             // filename_lookup also yields -ENOTDIR, -ELOOP and -EACCES.
             // The resolver reports no reason, so the walk is re-classified
             // after the fact — see `path_lookup_errno`.
-            ctx.set_return(errno_ret(path_lookup_errno(&walked_path, Some(error))));
+            let errno = path_lookup_errno(&walked_path, Some(error));
+            pressure_ns_diag::report("statx-lookup", errno, &walked_path, u64::from(flags), None);
+            ctx.set_return(errno_ret(errno));
             return;
         }
     };

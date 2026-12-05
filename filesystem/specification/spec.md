@@ -1774,6 +1774,10 @@ the source file and its backing inode instead of exposing a directory.
 This identity rule follows Linux `b90c984d615e8ce2af96f5b1411a962d83fed2ad`,
 `fs/namespace.c::clone_mnt` / `__do_loopback`; NARF retains its own
 capability-gated mount registry and filesystem adapters.
+`clone_filesystem_subtree(source: &Arc<dyn FsInstance>, rel: &str) ->
+Result<Arc<dyn FsInstance>, FsError>` retains a file or directory inside an
+already-owned filesystem attachment without publishing a mount. Its caller
+resolves symlinks and mount crossings; it uses the existing clone adapters.
 `clone_tree_at` retains either a file or a directory subtree as a detached
 filesystem root for Linux `open_tree(2)` / `open_tree_attr(2)` and later
 `move_mount(2)`. `open_tree_attr(2)` validates the extensible Linux

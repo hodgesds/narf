@@ -5,6 +5,7 @@
 // File-mount root classification checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 // fs/namespace.c::clone_mnt/__do_loopback/graft_tree. NARF keeps the
 // source inode through its own FileMount adapter; this repair copies no C.
+// Cold pressure diagnostics also preserve do_mount/path_mount failure ordering.
 #[allow(unused_imports)]
 use super::*;
 
@@ -349,6 +350,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // path it has not created — the "probe, then mkdir" idiom systemd and
     // every container runtime use — never learned it had to create it.
     if !mount_target_exists(target.as_str()) {
+        pressure_ns_diag::report(
+            "mount-target",
+            ENOENT,
+            &target,
+            args.arg3,
+            Some(&target_path),
+        );
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
@@ -490,7 +498,16 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     if (flags & MS_REMOUNT) != 0 {
         ctx.set_return(match remount(&target, flags, mnt_flags, &data) {
             Ok(()) => SyscallReturn::ok(0),
-            Err(errno) => errno_ret(errno),
+            Err(errno) => {
+                pressure_ns_diag::report(
+                    "mount-remount",
+                    errno,
+                    &target,
+                    flags,
+                    Some(&target_path),
+                );
+                errno_ret(errno)
+            }
         });
         return;
     }
@@ -621,7 +638,17 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
                 }
                 ctx.set_return(SyscallReturn::ok(0));
             }
-            Err(e) => ctx.set_return(SyscallReturn::ok(bind_errno(e))),
+            Err(e) => {
+                let result = bind_errno(e);
+                pressure_ns_diag::report(
+                    "mount-bind",
+                    result as i64,
+                    &target,
+                    flags,
+                    Some(&source_resolved),
+                );
+                ctx.set_return(SyscallReturn::ok(result));
+            }
         };
     }
 
