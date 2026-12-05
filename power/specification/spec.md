@@ -1,5 +1,10 @@
 # power — Specification
 
+<!-- Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+drivers/acpi/{battery.c,ac.c} and drivers/power/supply/power_supply_sysfs.c
+for real battery/AC data, units, absent/unknown properties and uevents.
+The shared snapshot cache and its lifetime are NARF policy. -->
+
 > Status: **v1.0** (Stage 4 design lock). v0.1 outlined
 > CPU/device PM + governors; v1.0 locks the tickless idle
 > policy, the energy model coupling with `scheduler/`, the
@@ -42,6 +47,28 @@
 - `tracing/` can log power transitions (with sufficient budget).
 
 ## 3. Public interface
+
+`battery::BatteryDevice::present()` reads `_STA` bit 4; firmware evaluation
+and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
+fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
+AC `_PSR` likewise requires an integer and preserves evaluation failure.
+
+The power-supply sysfs bridge publishes only enumerated batteries/adapters.
+Each battery/adapter shares a one-second, reference-counted firmware snapshot;
+refresh evaluates AML outside every cache lock, and concurrent readers retain
+the preceding owned snapshot while one reader refreshes. Notifications
+invalidate the cache and defer `change` uevents to scheduler context. Failed
+initial reads are retried lazily; successful battery info selects energy/power
+(`power_unit=0`, microWh/microW) or charge/current (`power_unit=1`, microAh/
+microA). Unit-specific files appear only after that selection and change when
+the reported unit changes. Current and power are unsigned Linux magnitudes.
+Unknown ACPI DWORDs, invalid full capacity and absent-battery measurements
+return `ENODEV`; evaluation failures return `EIO`. Percent capacity uses a valid
+last-full value, then valid design capacity, with rounded division and a 100%
+ceiling. Attributes and writable `uevent` use the same snapshot and renderer;
+unavailable event properties are omitted. `present`, `_BST` state, chemistry,
+and capacity level come from firmware, never fixed healthy readings. Existing
+synthetic UUID/store and netlink event handling is retained.
 
 `driver_pm::DriverPm::access` wraps synchronous device controls with a runtime
 usage reference, a nonwaiting resume and last-busy/autosuspend accounting.

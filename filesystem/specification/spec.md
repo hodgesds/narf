@@ -319,6 +319,11 @@ its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
 and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
 
+`sysfs::populate_power_supply()` creates the class without inventing an AC
+adapter or BAT0. Driver-owned supplies, their live attributes and writable
+uevents survive provider refresh. The power bridge owns hardware enumeration,
+units, cached firmware snapshots and unavailable-value errors.
+
 `sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
 attribute whose callback returns `Result<String, FsError>`. A nonempty file
 read propagates the callback error to the caller. Kernel callers can use

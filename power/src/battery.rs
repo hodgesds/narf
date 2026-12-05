@@ -46,6 +46,11 @@
 //!   in EC space; if the sibling `narf_aml::ec` module isn't ready,
 //!   `status()` may surface `MethodMissing` until the EC opregion
 //!   is wired in. Tests don't depend on the live EC.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/battery.c::{acpi_battery_get_info,acpi_battery_get_state,
+//! acpi_battery_get_property} for package fields, unknown sentinels and units.
+//! Existing Linux adaptation attribution above is retained.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -148,9 +153,9 @@ pub struct BatteryDevice {
 /// `mWh` / `mW` when `power_unit == 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatteryInfo {
-    /// Revision (field 0). ACPI 6.5 mandates revision 0; future
-    /// revisions append fields — readers should tolerate longer
-    /// packages and ignore extras.
+    /// Revision (field 0). Revision 0 has 20 fields; revision 1
+    /// appends battery-swapping capability. Preserve the revision
+    /// and tolerate trailing fields beyond the shared 20-field prefix.
     pub revision: u64,
     /// Field 1: 0 = mW / mWh (default), 1 = mA / mAh.
     pub power_unit: u64,
@@ -200,8 +205,8 @@ pub struct BatteryInfo {
 
 /// `_BST` field 0: Battery State bits per ACPI 6.5 §10.2.2.6.
 /// `discharging | charging` is mutually exclusive (per spec), but
-/// some firmware mis-reports both during a transition — callers
-/// MUST tolerate that and prefer `charging` over `discharging`.
+/// some firmware mis-reports both during a transition. The Linux sysfs
+/// bridge follows Linux's discharge-first status selection.
 ///
 /// Hand-rolled rather than via `bitflags!` because the workspace
 /// doesn't pull `bitflags` and one tiny u8 isn't worth a new crate
@@ -218,10 +223,13 @@ impl BatteryStateBits {
     /// signalling the OS to suspend or shut down.
     pub const CRITICAL: BatteryStateBits = BatteryStateBits(1 << 2);
 
-    /// Mask of bits we model. ACPI 6.5 reserves bit 3..7; truncate so
+    /// Bit 3: firmware is limiting charging (ACPI revision 6+).
+    pub const CHARGE_LIMITING: BatteryStateBits = BatteryStateBits(1 << 3);
+
+    /// Mask of bits we model. Higher bits are reserved; truncate so
     /// buggy firmware that scribbles in the upper bits doesn't leak
     /// into our state.
-    pub const KNOWN_MASK: u8 = 0b111;
+    pub const KNOWN_MASK: u8 = 0b1111;
 
     /// Construct from raw `_BST` field 0, masking off reserved bits.
     #[inline]
@@ -268,6 +276,8 @@ pub enum BatteryError {
     /// (Refs #2725; the old code collapsed every AML error into
     /// `MethodMissing`, which also hid the fallback trigger).
     EvalFailed,
+    /// A mandatory integer has the wrong type or an unsupported unit.
+    InvalidField,
 }
 
 /// Which ACPI method supplied a [`BatteryInfo`].
@@ -342,13 +352,24 @@ impl BatteryDevice {
         self.info_with_source().map(|(info, _)| info)
     }
 
+    /// ACPI battery presence is `_STA` bit 4, distinct from device presence
+    /// (bit 0). An evaluation error must not fabricate an installed battery.
+    pub fn present(&self) -> Result<bool, BatteryError> {
+        narf_aml::device_status(&self.path)
+            .map(|status| status & 0x10 != 0)
+            .map_err(|_| BatteryError::EvalFailed)
+    }
+
     /// Evaluate `<path>._BST` and decode the 4-tuple.
     pub fn status(&self) -> Result<BatteryStatus, BatteryError> {
         let mut method = self.path.clone();
         method.push_str("._BST");
         // `_BST` must return a 4-tuple: a void method fails closed
         // instead of reading as a fabricated zero (dead battery).
-        let v = evaluate_method_value(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
+        let v = evaluate_method_value(&method, &[]).map_err(|error| match error {
+            AmlError::MethodNotFound => BatteryError::MethodMissing,
+            _ => BatteryError::EvalFailed,
+        })?;
         decode_bst(&v)
     }
 
@@ -422,6 +443,15 @@ fn package_string(pkg: &[Value], idx: usize) -> String {
     }
 }
 
+/// ACPI battery values are DWORDs; AML Ones is the same unknown marker.
+fn package_integer(pkg: &[Value], index: usize) -> Result<u64, BatteryError> {
+    match pkg[index] {
+        Value::Integer(u64::MAX) => Ok(0xffff_ffff),
+        Value::Integer(value) if value <= u32::MAX as u64 => Ok(value),
+        _ => Err(BatteryError::InvalidField),
+    }
+}
+
 /// Decode a `_BIX` return Value. Public so tests can exercise the
 /// decode against a synthetic package without touching the live
 /// AML namespace.
@@ -435,23 +465,26 @@ pub fn decode_bix(v: &Value) -> Result<BatteryInfo, BatteryError> {
     if pkg.len() < 20 {
         return Err(BatteryError::PackageTooShort);
     }
+    if package_integer(pkg, 1)? > 1 {
+        return Err(BatteryError::InvalidField);
+    }
     Ok(BatteryInfo {
-        revision: pkg[0].as_integer(),
-        power_unit: pkg[1].as_integer(),
-        design_capacity: pkg[2].as_integer(),
-        last_full_charge: pkg[3].as_integer(),
-        technology: pkg[4].as_integer(),
-        design_voltage: pkg[5].as_integer(),
-        design_capacity_warning: pkg[6].as_integer(),
-        design_capacity_low: pkg[7].as_integer(),
-        cycle_count: pkg[8].as_integer(),
-        measurement_accuracy: pkg[9].as_integer(),
-        max_sampling_time_ms: pkg[10].as_integer(),
-        min_sampling_time_ms: pkg[11].as_integer(),
-        max_averaging_interval_ms: pkg[12].as_integer(),
-        min_averaging_interval_ms: pkg[13].as_integer(),
-        capacity_granularity_1: pkg[14].as_integer(),
-        capacity_granularity_2: pkg[15].as_integer(),
+        revision: package_integer(pkg, 0)?,
+        power_unit: package_integer(pkg, 1)?,
+        design_capacity: package_integer(pkg, 2)?,
+        last_full_charge: package_integer(pkg, 3)?,
+        technology: package_integer(pkg, 4)?,
+        design_voltage: package_integer(pkg, 5)?,
+        design_capacity_warning: package_integer(pkg, 6)?,
+        design_capacity_low: package_integer(pkg, 7)?,
+        cycle_count: package_integer(pkg, 8)?,
+        measurement_accuracy: package_integer(pkg, 9)?,
+        max_sampling_time_ms: package_integer(pkg, 10)?,
+        min_sampling_time_ms: package_integer(pkg, 11)?,
+        max_averaging_interval_ms: package_integer(pkg, 12)?,
+        min_averaging_interval_ms: package_integer(pkg, 13)?,
+        capacity_granularity_1: package_integer(pkg, 14)?,
+        capacity_granularity_2: package_integer(pkg, 15)?,
         model_number: package_string(pkg, 16),
         serial_number: package_string(pkg, 17),
         battery_type: package_string(pkg, 18),
@@ -473,9 +506,8 @@ pub fn decode_bix(v: &Value) -> Result<BatteryInfo, BatteryError> {
 /// Fields `_BIF` does not carry are marked unknown exactly as
 /// Linux does in `acpi_battery_get_info()`: `revision` 0,
 /// `cycle_count` / measurement accuracy / sampling and averaging
-/// times `0xFFFF_FFFF` (`ACPI_BATTERY_VALUE_UNKNOWN`). No range
-/// validation of `power_unit` / `technology` here — same leniency
-/// as `decode_bix`; range validation is #2735's scope.
+/// times `0xFFFF_FFFF` (`ACPI_BATTERY_VALUE_UNKNOWN`). Numeric fields
+/// must be DWORD integers; the supported units are 0 (energy) and 1 (charge).
 ///
 /// Twin decoder: `narf_acpi::battery::decode_bif` decodes the
 /// same method into the `narf_acpi` shape (dropping the
@@ -489,25 +521,28 @@ pub fn decode_bif(v: &Value) -> Result<BatteryInfo, BatteryError> {
     if pkg.len() < 13 {
         return Err(BatteryError::PackageTooShort);
     }
+    if package_integer(pkg, 0)? > 1 {
+        return Err(BatteryError::InvalidField);
+    }
     // 0xFFFF_FFFF = "unknown" for the _BIX-only numeric fields.
     const UNKNOWN: u64 = 0xFFFF_FFFF;
     Ok(BatteryInfo {
         revision: 0,
-        power_unit: pkg[0].as_integer(),
-        design_capacity: pkg[1].as_integer(),
-        last_full_charge: pkg[2].as_integer(),
-        technology: pkg[3].as_integer(),
-        design_voltage: pkg[4].as_integer(),
-        design_capacity_warning: pkg[5].as_integer(),
-        design_capacity_low: pkg[6].as_integer(),
+        power_unit: package_integer(pkg, 0)?,
+        design_capacity: package_integer(pkg, 1)?,
+        last_full_charge: package_integer(pkg, 2)?,
+        technology: package_integer(pkg, 3)?,
+        design_voltage: package_integer(pkg, 4)?,
+        design_capacity_warning: package_integer(pkg, 5)?,
+        design_capacity_low: package_integer(pkg, 6)?,
         cycle_count: UNKNOWN,
         measurement_accuracy: UNKNOWN,
         max_sampling_time_ms: UNKNOWN,
         min_sampling_time_ms: UNKNOWN,
         max_averaging_interval_ms: UNKNOWN,
         min_averaging_interval_ms: UNKNOWN,
-        capacity_granularity_1: pkg[7].as_integer(),
-        capacity_granularity_2: pkg[8].as_integer(),
+        capacity_granularity_1: package_integer(pkg, 7)?,
+        capacity_granularity_2: package_integer(pkg, 8)?,
         model_number: package_string(pkg, 9),
         serial_number: package_string(pkg, 10),
         battery_type: package_string(pkg, 11),
@@ -525,15 +560,17 @@ pub fn decode_bst(v: &Value) -> Result<BatteryStatus, BatteryError> {
     if pkg.len() < 4 {
         return Err(BatteryError::PackageTooShort);
     }
-    let raw_state = pkg[0].as_integer();
-    // Mask off bits we don't model; ACPI 6.5 reserves bits 3..63 but
-    // a few buggy firmwares leak garbage there.
-    let state = BatteryStateBits::from_bits_truncate(raw_state & 0b111);
+    let raw_state = package_integer(pkg, 0)?;
+    if raw_state == 0xffff_ffff {
+        return Err(BatteryError::InvalidField);
+    }
+    // Preserve the charge-limiting bit Linux also reports as Not charging.
+    let state = BatteryStateBits::from_bits_truncate(raw_state);
     Ok(BatteryStatus {
         state,
-        present_rate: pkg[1].as_integer(),
-        remaining_capacity: pkg[2].as_integer(),
-        present_voltage: pkg[3].as_integer(),
+        present_rate: package_integer(pkg, 1)?,
+        remaining_capacity: package_integer(pkg, 2)?,
+        present_voltage: package_integer(pkg, 3)?,
     })
 }
 
@@ -544,6 +581,29 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_battery_decoder_rejects_noninteger_telemetry() -> TestResult {
+        let mut status = vec![
+            Value::Integer(0),
+            Value::Integer(100),
+            Value::Integer(50),
+            Value::Integer(12000),
+        ];
+        status[2] = Value::String("50".into());
+        if decode_bst(&Value::Package(status)) != Err(BatteryError::InvalidField) {
+            return TestResult::Fail("string battery telemetry silently became zero");
+        }
+        let mut info = vec![Value::Integer(0); 20];
+        info[1] = Value::Integer(2);
+        if decode_bix(&Value::Package(info)) != Err(BatteryError::InvalidField) {
+            return TestResult::Fail("unknown battery unit was admitted as energy");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/battery",
+        smoke_battery_decoder_rejects_noninteger_telemetry
+    );
 
     fn smoke_battery_bix_decode() -> TestResult {
         // Synthetic _BIX package representing a typical Li-ion laptop

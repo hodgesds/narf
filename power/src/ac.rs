@@ -28,13 +28,18 @@
 //! `Fn(&AcEvent)` callback; the platform/EC IRQ path drives
 //! `notify(0x80)` which fans out to all subscribers. Polling
 //! consumers (e.g. UI status bar) call `present()` instead.
+//!
+//! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+//! drivers/acpi/ac.c::{acpi_ac_get_state,get_ac_property,acpi_ac_notify}
+//! for real _PSR results, error propagation and notifications. Existing Linux
+//! adaptation attribution above is retained.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::eval::evaluate_method_value;
-use narf_aml::find_all_devices_by_hid;
+use narf_aml::{find_all_devices_by_hid, Value};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// One AC adapter device.
@@ -53,6 +58,10 @@ pub enum AcError {
     /// `_PSR` mandatory for an `ACPI0003` device; firmware that
     /// omits it is broken.
     MethodMissing,
+    /// The firmware method exists but could not be evaluated.
+    EvalFailed,
+    /// `_PSR` must return an integer, never a fabricated zero.
+    InvalidValue,
 }
 
 /// AC line transition event. Carried to subscribers via [`notify`].
@@ -78,8 +87,14 @@ impl AcAdapter {
         // `_PSR` must return an Integer: a void method fails closed
         // with `NoReturnValue` instead of reading as a fabricated
         // 0 (off-line).
-        let v = evaluate_method_value(&method, &[]).map_err(|_| AcError::MethodMissing)?;
-        Ok(v.as_integer() != 0)
+        let value = evaluate_method_value(&method, &[]).map_err(|error| match error {
+            narf_aml::AmlError::MethodNotFound => AcError::MethodMissing,
+            _ => AcError::EvalFailed,
+        })?;
+        match value {
+            Value::Integer(value) => Ok(value != 0),
+            _ => Err(AcError::InvalidValue),
+        }
     }
 }
 

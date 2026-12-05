@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 
+//! Laptop power-supply/error semantics checked against Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad:
+//! drivers/power/supply/power_supply_sysfs.c::power_supply_show_property and
+//! fs/sysfs/file.c::sysfs_kf_seq_show/sysfs_kf_read. This is a semantic
+//! reference for NARF-owned kobjects and fallible attributes; no C is copied.
+//!
 //! `SysFs` — Linux-shaped `/sys` kobject hierarchy.
 //!
 //! Implements the kobject tree that gives userspace a structured view of
@@ -5108,61 +5113,11 @@ pub fn populate_leds() {
     }
 }
 
-/// Populate `/sys/class/power_supply/<name>/` for a mains adapter (`AC`) and a
-/// battery (`BAT0`). upower reads exactly these attrs.
-///
-/// Values are realistic fixed laptop readings (microvolt / microwatt-hour).
-/// Each device gets a `subsystem` symlink → `../../../class/power_supply`
-/// (mirroring the input/drm class wiring). Linux ref:
-/// `power_supply_sysfs.c`, Documentation/ABI/testing/sysfs-class-power-supply.
+/// Create the power-supply class. Real power drivers publish enumerated
+/// supplies; a VM or a machine without a battery must not acquire a fake BAT0.
+/// Refresh leaves existing driver-owned attributes and uevents intact.
 pub fn populate_power_supply() {
-    let class = class_register("power_supply");
-
-    // ── AC / mains adapter ────────────────────────────────────────────────
-    {
-        let ac = class_device_register(class.clone(), "AC");
-        kobject_add_attr(&ac, "type", || "Mains\n".to_string());
-        kobject_add_attr(&ac, "online", || "1\n".to_string());
-        // subsystem → /sys/class/power_supply (three levels up from the device).
-        ac.add_symlink("subsystem", "../../../class/power_supply");
-        add_writable_uevent(
-            &ac,
-            "POWER_SUPPLY_NAME=AC\n\
-             POWER_SUPPLY_TYPE=Mains\n\
-             POWER_SUPPLY_ONLINE=1\n"
-                .to_string(),
-        );
-    }
-
-    // ── BAT0 / battery ────────────────────────────────────────────────────
-    {
-        let bat = class_device_register(class.clone(), "BAT0");
-        kobject_add_attr(&bat, "type", || "Battery\n".to_string());
-        kobject_add_attr(&bat, "status", || "Full\n".to_string());
-        kobject_add_attr(&bat, "present", || "1\n".to_string());
-        kobject_add_attr(&bat, "capacity", || "100\n".to_string());
-        kobject_add_attr(&bat, "capacity_level", || "Full\n".to_string());
-        kobject_add_attr(&bat, "technology", || "Li-ion\n".to_string());
-        // Realistic microwatt-hour / microvolt integer readings.
-        kobject_add_attr(&bat, "energy_full", || "50000000\n".to_string());
-        kobject_add_attr(&bat, "energy_now", || "50000000\n".to_string());
-        kobject_add_attr(&bat, "voltage_now", || "12000000\n".to_string());
-        bat.add_symlink("subsystem", "../../../class/power_supply");
-        add_writable_uevent(
-            &bat,
-            "POWER_SUPPLY_NAME=BAT0\n\
-             POWER_SUPPLY_TYPE=Battery\n\
-             POWER_SUPPLY_STATUS=Full\n\
-             POWER_SUPPLY_PRESENT=1\n\
-             POWER_SUPPLY_CAPACITY=100\n\
-             POWER_SUPPLY_CAPACITY_LEVEL=Full\n\
-             POWER_SUPPLY_TECHNOLOGY=Li-ion\n\
-             POWER_SUPPLY_ENERGY_FULL=50000000\n\
-             POWER_SUPPLY_ENERGY_NOW=50000000\n\
-             POWER_SUPPLY_VOLTAGE_NOW=12000000\n"
-                .to_string(),
-        );
-    }
+    class_register("power_supply");
 }
 
 /// Create the thermal class; the power subsystem publishes real thermal
