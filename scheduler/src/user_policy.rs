@@ -58,8 +58,10 @@ impl UserScheduling {
 
     pub(crate) const fn class(self) -> SchedClass {
         match self.policy {
-            UserPolicy::Normal => SchedClass::Default,
-            UserPolicy::Batch => SchedClass::Batch,
+            // Linux puts SCHED_BATCH and SCHED_NORMAL in fair_sched_class.
+            // Native Batch is a strictly lower class; projecting Linux batch
+            // workers there can starve a normal task waiting for their work.
+            UserPolicy::Normal | UserPolicy::Batch => SchedClass::Default,
             UserPolicy::Idle => SchedClass::Idle,
             UserPolicy::Fifo | UserPolicy::RoundRobin => SchedClass::Realtime,
         }
@@ -952,6 +954,49 @@ mod tests {
         smoke_user_rt_shared_throttle_survives_thread_churn
     );
 
+    // A low-nice Linux batch worker must receive fair CPU service when the
+    // normal thread waiting for it has already consumed more virtual time.
+    fn smoke_user_batch_worker_receives_fair_cpu_service() -> TestResult {
+        crate::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        let mut normal = slot();
+        let mut batch = slot();
+        let request = UserScheduling {
+            policy: UserPolicy::Batch,
+            nice: 19,
+            ..Default::default()
+        };
+        set_user_scheduling(batch.id, request, None).unwrap();
+        refresh(&mut batch, cpu);
+        let floor = crate::vfloor(cpu);
+        normal.vruntime = floor + 4 * crate::EEVDF_BASE_SLICE;
+        batch.vruntime = floor;
+        let batch_id = batch.id;
+        let normal_id = normal.id;
+        let mut queue = VecDeque::from([normal, batch]);
+        let policy = crate::EevdfScheduler;
+        let Some((_, mut first)) =
+            crate::policy::pick_next_slot(Some(&policy), CpuId(cpu as u32), &mut queue)
+        else {
+            return TestResult::Fail("fair policy found no runnable worker");
+        };
+        if first.id != batch_id || user_scheduling(batch_id) != Some(request) {
+            return TestResult::Fail("Linux batch worker was hidden below normal fair work");
+        }
+        first.vruntime = floor + 8 * crate::EEVDF_BASE_SLICE;
+        queue.push_back(first);
+        if crate::policy::pick_next_slot(Some(&policy), CpuId(cpu as u32), &mut queue)
+            .is_none_or(|(_, next)| next.id != normal_id)
+        {
+            return TestResult::Fail("batch worker did not share fair service with normal work");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/user_policy",
+        smoke_user_batch_worker_receives_fair_cpu_service
+    );
+
     fn smoke_user_policy_updates_are_live_and_failed_updates_atomic() -> TestResult {
         crate::__reset_queues_for_test();
         let mut a = slot();
@@ -966,8 +1011,11 @@ mod tests {
             return TestResult::Fail("pending policy update allowed direct transfer");
         }
         refresh(&mut a, cpu);
-        if a.spec.class != SchedClass::Batch || a.spec.priority != Priority(7) {
-            return TestResult::Fail("normal policy/nice update did not reach slot");
+        if a.spec.class != SchedClass::Default
+            || a.spec.priority != Priority(7)
+            || user_scheduling(a.id) != Some(ordinary)
+        {
+            return TestResult::Fail("batch fair-class projection lost live policy or nice");
         }
         let rt = UserScheduling {
             policy: UserPolicy::Fifo,

@@ -733,6 +733,55 @@ kernel_test_in!(
     smoke_scheduler_affinity_move_takes_staged_wake_along
 );
 
+/// Mesa's CPU discovery changes the running worker's hard affinity. At poll
+/// return that off-queue slot must enter the destination's virtual-time domain,
+/// in either skew direction; a same-CPU yield must retain its existing debt.
+fn smoke_scheduler_poll_return_affinity_move_rebases_vruntime() -> TestResult {
+    reset_probes();
+    let Some(source) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let slice = crate::EEVDF_BASE_SLICE;
+    crate::bump_vfloor(me, 64 * slice);
+    let floor = crate::vfloor(me);
+    let pinned = Affinity::pinned(CpuId(me as u32));
+    let cases = [
+        (source.0, floor + 16 * slice, floor + slice),
+        (source.0, floor - 16 * slice, floor - slice),
+        (me, floor + 16 * slice, floor + 16 * slice),
+    ];
+    let mut failure = None;
+    for (probe, (old_cpu, vruntime, expected)) in cases.into_iter().enumerate() {
+        let Some(mut task) = take_probe_here(probe, 0, Some(pinned)) else {
+            failure = Some("could not prepare the off-queue affinity probe");
+            break;
+        };
+        let id = task.id;
+        task.awake.cpu.store(old_cpu as u32, Ordering::Release);
+        task.vruntime = vruntime;
+        crate::enqueue_after_poll(old_cpu, task);
+        let queued = crate::READY[me].lock().as_mut().and_then(|queue| {
+            let at = queue.iter().position(|task| task.id == id)?;
+            queue.remove(at)
+        });
+        let Some(queued) = queued else {
+            failure = Some("affinity poll return did not reach its allowed CPU");
+            break;
+        };
+        if queued.vruntime != expected {
+            failure = Some("affinity move skipped destination rebasing or changed local debt");
+            break;
+        }
+    }
+    source.release();
+    failure.map_or(TestResult::Pass, TestResult::Fail)
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_poll_return_affinity_move_rebases_vruntime
+);
+
 /// The tick-side kick fires only when a tick with wakes staged has seen the
 /// same scheduling-pass count before, and aims at the nearest halted online
 /// CPU above the caller, wrapping.

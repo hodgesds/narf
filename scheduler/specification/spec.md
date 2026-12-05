@@ -1068,7 +1068,19 @@ pub struct TaskSpec {
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is
-  moved only after it yields back to the executor.
+  moved only after it yields back to the executor. Every poll-return move
+  to a different CPU, including an affinity-forced move without a synchronous
+  wake hint, uses `TaskEnqueueReason::Migrated`. It applies the existing
+  destination virtual-time rebasing and policy notification; a same-CPU return
+  remains `Requeued` and retains its accumulated scheduling debt. This prevents
+  a runnable affinity-pinned worker from importing an unrelated CPU's virtual
+  time and waiting indefinitely behind the destination's local tasks.
+- The Linux compatibility projection places `UserPolicy::Normal` and
+  `UserPolicy::Batch` in the same native `Default` class. `SCHED_BATCH` remains
+  distinct in the ABI/inherited request and retains nice, but cannot become a
+  strict lower-class dependency beneath a normal waiter. Native `Batch` class
+  callers retain their explicit class. Desktop boot configurations select the
+  existing `sched_policy=eevdf` backend for fair service across nice levels.
 - The infallible spawn API validates that an initial mask contains an online
   CPU. A partly offline mask is retained for future hot-plug; if an internal
   caller supplies a wholly stale/offline mask, creation falls back to the

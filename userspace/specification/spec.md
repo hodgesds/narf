@@ -1426,7 +1426,14 @@ the ABI record. Credential and rlimit validation retains Linux error ordering:
 buffers, and `EPERM` for denied ownership, `CAP_SYS_NICE`, `RLIMIT_RTPRIO` or
 `RLIMIT_NICE` checks. `RLIMIT_RTPRIO` defaults to `{0, 0}`. FIFO and RR use
 priorities 1..99; RR reports and enforces a 100 ms CPU quantum. Normal, batch
-and idle policies and nice changes also affect dispatch. The scheduler core
+and idle policies and nice changes also affect dispatch. Linux `SCHED_BATCH`
+and `SCHED_NORMAL` project to the same normal fair scheduling class, as Linux's
+`__setscheduler_class` selects `fair_sched_class` for both. The stored Linux
+policy remains distinct for getters and inheritance, and nice is retained.
+Linux batch workers do not enter NARF's native strictly lower `Batch` class.
+Desktop builds select the existing `sched_policy=eevdf` backend so fair work is
+ordered by CPU service rather than the legacy Class backend's strict nice
+priority. The scheduler core
 owns queue position, safe preemption and shared bounded RT runtime; boot
 explicitly delegates existing CPU-budget capabilities to this service.
 Fork/clone inherit actual policy, authority and explicit affinity requests
