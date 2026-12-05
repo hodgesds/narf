@@ -681,9 +681,8 @@ fn build_image(
 
     // Resolved before sealing so that every step which can fail is on the
     // writable side of the seal.
-    let (init_addr, exit_addr) = find_lifecycle_symbols(&symbols, &placements).map_err(|e| {
+    let (init_addr, exit_addr) = find_lifecycle_symbols(&symbols, &placements).inspect_err(|_| {
         crate::drop_provider_pins(&mut ctx.deps);
-        e
     })?;
 
     let params = match find_section_by_name(bytes, hdr, SECT_NARF_KPARAMS) {
