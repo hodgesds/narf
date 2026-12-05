@@ -986,12 +986,18 @@ pub enum CapKind {
     Governor = 0x0088,
     PmBus = 0x0089,
 
+    /// CPUFreq driver binding: cpufreq-driver registration, gp-safe
+    /// MSR read/write. Gate for the cpufreq driver `.ko` modules
+    /// (tracker #2932, phase 1): `narf_register_cpufreq_driver` /
+    /// `narf_unregister_cpufreq_driver`, `narf_rdmsr_safe`,
+    /// `narf_wrmsr_safe`. `narf_cpuid` and `narf_cpu_current` are
+    /// ungated (unprivileged reads).
+    CpufreqDriver = 0x008A,
+
     /// Platform / ACPI driver binding: ACPI driver registration, AML
     /// method evaluation, HID discovery, notify handlers, LED
     /// registration, trigger registration. Gate for the ThinkPad LED
     /// driver `.ko` and future ACPI `.ko` (Dell/ASUS/HP WMI).
-    /// Value `0x008B` — `0x008A` belongs to the cpufreq track's
-    /// earlier `CpufreqDriver` claim (unlanded; tracker #2448).
     PlatformDriver = 0x008B,
 
     // RCU

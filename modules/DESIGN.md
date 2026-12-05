@@ -80,6 +80,30 @@ Unload is explicit per family — `unregister_module_acpi_drivers`,
 `unregister_exports_of` only sweeps the module's own KSYMTAB entries
 and cannot drive hardware off or call `remove` callbacks.
 
+The newest cap-gated family after that is `CpufreqDriver`
+(`CapKind::CpufreqDriver`, `0x008A`), phase 1 of the cpufreq-modules
+track (tracker #2932): `narf_register_cpufreq_driver` /
+`narf_unregister_cpufreq_driver`, `narf_rdmsr_safe`,
+`narf_wrmsr_safe` — all gated — plus `narf_cpuid` and
+`narf_cpu_current`, which are ungated (unprivileged reads). All
+arguments are flat C primitives, one per value field, so the
+signature CRC covers every field: the six driver callbacks cross as
+six flat `usize` addresses, not a shared `repr(C)` ops struct (a
+deliberate deviation from the KABI design record's §4.1/§4.7, for
+the same reason as the platform family's §4.9 deviation — a
+struct-pointer argument's CRC covers only the struct's name, not
+its layout). One driver at a time; unload is explicit —
+`unregister_module_cpufreq_drivers` at both retire sites — because
+a dangling callback address on the tick path would be a fatal
+fault. Phase 1 proves the exports resolve and the cap gates; the
+core does not call any driver callback yet. Phase 2 (core refactor)
+owns: the tick-through-the-gate entry path and its accounting, the
+core re-resolve on late registration, the kind-vs-hardware `-ENODEV`
+check (deferred from phase 1 because calling the caching backend
+probe from registration could poison the backend cache on a machine
+whose AML namespace is not built yet), and the `-EBUSY` refusal
+while a tick is in flight.
+
 ### 2. Domain placement
 
 Every NARF module declares a `target_domain=<name>` author hint in its
@@ -675,6 +699,7 @@ narf-modules/
     plt.rs               ← aarch64 long-branch veneers
     got.rs               ← x86_64 GOT slots for GOTPCREL relocations
     kabi.rs              ← the C ABI surface modules may call
+    kabi_cpufreq.rs      ← cpufreq-driver registry + MSR/CPUID shims
     module_pm.rs         ← module device system sleep + shutdown adapter
     symbols.rs           ← KSYMTAB + cap-typed exports
     lifecycle.rs         ← state machine + init/exit ABI

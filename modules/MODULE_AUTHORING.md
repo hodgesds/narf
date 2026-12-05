@@ -431,6 +431,26 @@ every field. A module declares `required_caps=PlatformDriver:Write` in
 build registers through these exports, and `drivers/leds/audio_micmute`
 is a trigger-only module that reads the mic-mute feed with
 `narf_led_audio_mic_muted` (the one export in the family with no cap).
+The cpufreq exports (`narf_register_cpufreq_driver` /
+`narf_unregister_cpufreq_driver`, `narf_rdmsr_safe`,
+`narf_wrmsr_safe`) require `CpufreqDriver` and let a module behave
+like a cpufreq driver: register one driver per module for a backend
+kind (`0` Intel HWP, `1` AMD CPPC, `2` ACPI `_PSS`), with its
+`init_cpu` / `program` callbacks required and `current` / `suspend` /
+`resume` / `exit_cpu` optional (`0` = not implemented). The six
+callbacks cross as flat `usize` addresses — no `repr(C)` struct is
+shared with the separately compiled module, so the signature CRC
+covers every field. `narf_cpuid` and `narf_cpu_current` need no cap
+(unprivileged reads). A module declares
+`required_caps=CpufreqDriver:Write` in `.modinfo`. Phase 1 only
+(registration + accessors; tracker #2932): the core does not call
+any driver callback yet, so a phase-1 module registers and
+unregisters but is never driven — the tick path and the core
+refactor that consumes the registry are phase 2. On aarch64 the
+registration and MSR/CPUID exports answer `-ENODEV` (no cpufreq
+core on this arch); `narf_cpu_current` works on both arches.
+Unload removes the module's cpufreq driver via the loader backstop,
+so a dangling callback address can never survive into the tick path.
 Unload removes the module's ACPI driver, notify shims, LEDs, and
 triggers; an LED that is still registered is driven off first, and a
 trigger that LEDs still use answers `-EBUSY` until the backstop

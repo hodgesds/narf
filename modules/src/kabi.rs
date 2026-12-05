@@ -3521,6 +3521,157 @@ kernel_abi! {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
 
+    // ── CPUFreq driver family (tracker #2932, phase 1) ─────────────
+    //
+    // cpufreq-driver registration + the MSR/CPUID accessors a driver
+    // module needs. The registry lives in `kabi_cpufreq.rs`; these
+    // exports are validation + delegation. All arguments are flat C
+    // primitives (no `repr(C)` struct is shared across the boundary —
+    // see the USB export's comment above and `kabi_platform.rs`):
+    // the six driver callbacks cross as six flat `usize` addresses,
+    // so the signature CRC covers every one. This is a deliberate
+    // deviation from the KABI design record's `*const
+    // NarfCpufreqDriverOps` (§4.1/§4.7); see `kabi_cpufreq.rs`.
+    //
+    // Phase 1 proves the exports resolve and the cap gates. The core
+    // does not call any driver callback yet — the tick-through-the-
+    // gate path, the registration re-resolve, and the kind-vs-
+    // hardware `-ENODEV` check belong to the phase-2 core refactor
+    // (tracker #2932).
+
+    /// Register a cpufreq driver for this module (Linux
+    /// `cpufreq_register_driver`). `kind` is `0` Intel HWP, `1` AMD
+    /// CPPC, `2` ACPI `_PSS` (the generic fallback). `init_cpu` and
+    /// `program` are required `extern "C" fn` addresses (see
+    /// `kabi_cpufreq.rs` for the callback contract); `current`,
+    /// `suspend`, `resume` and `exit_cpu` are optional (`0` = not
+    /// implemented). One driver at a time: a second registration
+    /// fails `-EBUSY`, as Linux's `-EEXIST`. Returns `0`, `-EINVAL`
+    /// for a null/empty/non-UTF-8 name, an unknown kind, or a null
+    /// required callback, `-ENODEV` on aarch64 (no cpufreq core on
+    /// this arch). The kind-vs-hardware match is phase-2 work: until
+    /// then the module self-checks in `narf_module_init` (Linux's
+    /// `x86_match_cpu` pattern).
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes. Every non-zero
+    /// callback must be a valid `extern "C" fn` in the module's text
+    /// that stays mapped for as long as the driver is registered —
+    /// unload removes the registration before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires narf_capabilities::CapKind::CpufreqDriver;
+    fn narf_register_cpufreq_driver(
+        name: *const u8,
+        name_len: usize,
+        kind: u32,
+        init_cpu: usize,
+        program: usize,
+        current: usize,
+        suspend: usize,
+        resume: usize,
+        exit_cpu: usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || init_cpu == 0 || program == 0 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(bytes) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_cpufreq::register_cpufreq_driver(
+            owner, name, kind, init_cpu, program, current, suspend, resume, exit_cpu,
+        )
+    }
+
+    /// Unregister this module's cpufreq driver. Called from the
+    /// module's `narf_module_exit`, before its text is unmapped.
+    /// Returns `0`, or `-ENODEV` when this module has no driver
+    /// registered.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header): it mutates
+    /// module-owned registration state on the caller's behalf.
+    requires narf_capabilities::CapKind::CpufreqDriver;
+    fn narf_unregister_cpufreq_driver() -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_cpufreq::unregister_cpufreq_driver(owner)
+    }
+
+    /// Read an MSR with the `#GP`-safe probe (Linux `rdmsrl_safe`).
+    /// Returns `0` and writes `*out` on success, `-EIO` when the
+    /// access faults (BIOS-locked MSR), `-EINVAL` for a null `out`,
+    /// `-ENODEV` on aarch64 (no MSRs on this arch). The read executes
+    /// on the calling CPU — callers must already be on the CPU whose
+    /// MSR they mean (the core guarantees this for driver callbacks).
+    ///
+    /// # Safety
+    /// `out` must name writable, aligned `u64` storage.
+    requires narf_capabilities::CapKind::CpufreqDriver;
+    fn narf_rdmsr_safe(msr: u32, out: *mut u64) -> i32 {
+        // SAFETY: `out` is validated inside the helper (null → -EINVAL)
+        // before any dereference; the contract above is the caller's.
+        unsafe { crate::kabi_cpufreq::rdmsr_safe(msr, out) }
+    }
+
+    /// Write an MSR with the `#GP`-safe probe (Linux `wrmsrl_safe`).
+    /// The most dangerous export in this family — a wrong MSR write
+    /// can wedge the machine. Containment is threefold: the link-time
+    /// cap gate, the gp-safe accessor (a locked MSR faults into an
+    /// error, not a hang), and the on-CPU invariant (the driver is
+    /// only ever called on the CPU it names). Returns `0`, `-EIO`
+    /// when the access faults, `-ENODEV` on aarch64.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header): it writes a
+    /// privileged register on the calling CPU.
+    requires narf_capabilities::CapKind::CpufreqDriver;
+    fn narf_wrmsr_safe(msr: u32, value: u64) -> i32 {
+        crate::kabi_cpufreq::wrmsr_safe(msr, value)
+    }
+
+    /// CPUID leaf read (Linux `cpuid()` / `native_cpuid()`). CPUID is
+    /// unprivileged and cannot fault, so no cap gates it. The export
+    /// bounds-checks the leaf (`cpuid(0,0)` /
+    /// `cpuid(0x8000_0000,0)`) and returns `-EINVAL` for an
+    /// out-of-range leaf; the subleaf passes through unchecked (an
+    /// out-of-range subleaf returns zeros). Returns `0` and writes
+    /// all four `*out` on success, `-EINVAL` for a null `out` pointer
+    /// or an out-of-range leaf, `-ENODEV` on aarch64.
+    ///
+    /// # Safety
+    /// All four `out` pointers must name writable, aligned `u32`
+    /// storage.
+    fn narf_cpuid(
+        leaf: u32,
+        subleaf: u32,
+        out_eax: *mut u32,
+        out_ebx: *mut u32,
+        out_ecx: *mut u32,
+        out_edx: *mut u32,
+    ) -> i32 {
+        // SAFETY: the out pointers are validated inside the helper
+        // (null → -EINVAL) before any dereference.
+        unsafe { crate::kabi_cpufreq::cpuid(leaf, subleaf, out_eax, out_ebx, out_ecx, out_edx) }
+    }
+
+    /// The executing CPU id (Linux `smp_processor_id()`). The driver
+    /// uses it defensively: every callback takes a `cpu: u32`
+    /// argument from the core, and the driver asserts
+    /// `narf_cpu_current() == cpu` before touching an MSR. Infallible,
+    /// no error return, no cap (it reveals only the CPU id). Works on
+    /// both arches.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    fn narf_cpu_current() -> u32 {
+        crate::kabi_cpufreq::cpu_current()
+    }
+
     // ── Control plane: 64-bit MMIO, ethtool, hwmon, shutdown, OF, INTx ─
     //
     // Additive (aqc1xx.ko). The ethtool and hwmon objects are op channels:
@@ -4898,3 +5049,193 @@ kernel_test_in!(
     "modules/kabi",
     smoke_kabi_firmware_signer_validates_arguments
 );
+
+// ── CPUFreq driver family (tracker #2932, phase 1) ────────────────────
+
+/// `narf_register_cpufreq_driver` refuses a null/empty/non-UTF-8
+/// name, an unknown kind, and a null required callback — all
+/// `-EINVAL`, before any registry state changes.
+fn smoke_kabi_cpufreq_register_validates_arguments() -> TestResult {
+    let name = b"amd-pstate";
+    let bad_utf8 = [0xffu8, 0xfe];
+    // SAFETY: each pointer names its byte length for the call (or is
+    // null, to prove rejection); the callback addresses are non-zero
+    // only in the arms that must not reach the registry.
+    let ok = unsafe {
+        narf_register_cpufreq_driver(core::ptr::null(), 0, 1, 1, 1, 0, 0, 0, 0) == -22
+            && narf_register_cpufreq_driver(name.as_ptr(), 0, 1, 1, 1, 0, 0, 0, 0) == -22
+            && narf_register_cpufreq_driver(bad_utf8.as_ptr(), bad_utf8.len(), 1, 1, 1, 0, 0, 0, 0)
+                == -22
+            && narf_register_cpufreq_driver(name.as_ptr(), name.len(), 3, 1, 1, 0, 0, 0, 0) == -22
+            && narf_register_cpufreq_driver(name.as_ptr(), name.len(), 1, 0, 1, 0, 0, 0, 0) == -22
+            && narf_register_cpufreq_driver(name.as_ptr(), name.len(), 1, 1, 0, 0, 0, 0, 0) == -22
+    };
+    if !ok {
+        return TestResult::Fail("narf_register_cpufreq_driver accepted a malformed argument");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi",
+    smoke_kabi_cpufreq_register_validates_arguments
+);
+
+/// `narf_rdmsr_safe` / `narf_cpuid` refuse a null `out` pointer
+/// (`-EINVAL`) before touching hardware; `narf_wrmsr_safe` has no
+/// pointer to validate. The `-EIO` fault path is exercised by the
+/// built-in cpufreq stack itself (BIOS-locked MSRs at bring-up),
+/// not by a smoke that would deliberately fault a probe.
+fn smoke_kabi_cpufreq_accessors_validate_arguments() -> TestResult {
+    let mut regs = [0u32; 4];
+    // SAFETY: the pointers are null (to prove rejection) or name
+    // real storage.
+    let ok = unsafe {
+        narf_rdmsr_safe(0x771, core::ptr::null_mut()) == -22
+            && narf_cpuid(
+                6,
+                0,
+                core::ptr::null_mut(),
+                regs.as_mut_ptr().add(1),
+                regs.as_mut_ptr().add(2),
+                regs.as_mut_ptr().add(3),
+            ) == -22
+            && narf_cpuid(
+                6,
+                0,
+                regs.as_mut_ptr(),
+                regs.as_mut_ptr().add(1),
+                regs.as_mut_ptr().add(2),
+                core::ptr::null_mut(),
+            ) == -22
+            && {
+                // A valid leaf-0 read must succeed on x86_64 (vendor
+                // string) and answer -ENODEV on aarch64 (no CPUID).
+                let rc = narf_cpuid(
+                    0,
+                    0,
+                    regs.as_mut_ptr(),
+                    regs.as_mut_ptr().add(1),
+                    regs.as_mut_ptr().add(2),
+                    regs.as_mut_ptr().add(3),
+                );
+                if cfg!(target_arch = "x86_64") {
+                    rc == 0
+                } else {
+                    rc == -19
+                }
+            }
+            && {
+                // The current-CPU read is infallible on both arches.
+                let _ = narf_cpu_current();
+                true
+            }
+    };
+    if !ok {
+        return TestResult::Fail("a cpufreq accessor accepted a malformed argument");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi",
+    smoke_kabi_cpufreq_accessors_validate_arguments
+);
+
+/// Registration is single-driver and owner-tracked: a second
+/// registration is `-EBUSY`, unregistering twice is `-ENODEV` the
+/// second time, and the slot is free again afterwards. On aarch64
+/// there is no cpufreq core, so registration itself is `-ENODEV`
+/// and this test asserts that instead. The test always unregisters
+/// on every exit path — a leaked registration would poison the
+/// single-driver slot for the rest of the boot.
+fn smoke_kabi_cpufreq_register_roundtrip() -> TestResult {
+    let name = b"test-cpufreq";
+    // SAFETY: `name` names its byte length; the callback addresses
+    // are non-zero sentinels that are never called (no core drives
+    // them in phase 1), only stored.
+    let rc =
+        unsafe { narf_register_cpufreq_driver(name.as_ptr(), name.len(), 1, 1, 1, 0, 0, 0, 0) };
+    if cfg!(target_arch = "aarch64") {
+        if rc != -19 {
+            return TestResult::Fail("cpufreq registration succeeded on aarch64");
+        }
+        return TestResult::Pass;
+    }
+    if rc != 0 {
+        return TestResult::Fail("cpufreq registration failed on x86_64");
+    }
+    // SAFETY: as above.
+    let busy =
+        unsafe { narf_register_cpufreq_driver(name.as_ptr(), name.len(), 0, 1, 1, 0, 0, 0, 0) };
+    if busy != -16 {
+        // SAFETY: unregistering restores the slot before failing.
+        unsafe { narf_unregister_cpufreq_driver() };
+        return TestResult::Fail("second cpufreq registration was not -EBUSY");
+    }
+    // SAFETY: the driver was registered above, same owner.
+    let unreg = unsafe { narf_unregister_cpufreq_driver() };
+    if unreg != 0 {
+        return TestResult::Fail("cpufreq unregister failed");
+    }
+    // SAFETY: no driver is registered now.
+    let gone = unsafe { narf_unregister_cpufreq_driver() };
+    if gone != -19 {
+        return TestResult::Fail("second cpufreq unregister was not -ENODEV");
+    }
+    // SAFETY: as above; the slot must be free again.
+    let again =
+        unsafe { narf_register_cpufreq_driver(name.as_ptr(), name.len(), 1, 1, 1, 0, 0, 0, 0) };
+    if again != 0 {
+        return TestResult::Fail("cpufreq re-registration failed after unregister");
+    }
+    // SAFETY: registered just above, same owner.
+    let _ = unsafe { narf_unregister_cpufreq_driver() };
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_cpufreq_register_roundtrip);
+
+/// The four cap-gated cpufreq exports resolve only with
+/// `CpufreqDriver` declared; the two plain reads (`narf_cpuid`,
+/// `narf_cpu_current`) resolve with no caps at all.
+fn smoke_kabi_cpufreq_exports_require_cap() -> TestResult {
+    use narf_capabilities::CapKind;
+    register_all();
+    let denied = crate::manifest::Manifest::default();
+    for name in [
+        "narf_register_cpufreq_driver",
+        "narf_unregister_cpufreq_driver",
+        "narf_rdmsr_safe",
+        "narf_wrmsr_safe",
+    ] {
+        match crate::symbols::resolve(name, None, &denied) {
+            Err(crate::symbols::ResolveError::CapMissing(CapKind::CpufreqDriver)) => {}
+            _ => {
+                return TestResult::Fail(
+                    "cpufreq export resolved without CpufreqDriver cap declaration",
+                );
+            }
+        }
+    }
+    for name in ["narf_cpuid", "narf_cpu_current"] {
+        if crate::symbols::resolve(name, None, &denied).is_err() {
+            return TestResult::Fail("plain cpufreq read stayed hidden with no caps");
+        }
+    }
+
+    let mut allowed = crate::manifest::Manifest::default();
+    allowed.required_caps.push(crate::manifest::RequiredCap {
+        kind: CapKind::CpufreqDriver,
+        right: <narf_capabilities::Write as narf_capabilities::Rights>::BITS,
+    });
+    for name in [
+        "narf_register_cpufreq_driver",
+        "narf_unregister_cpufreq_driver",
+        "narf_rdmsr_safe",
+        "narf_wrmsr_safe",
+    ] {
+        if crate::symbols::resolve(name, None, &allowed).is_err() {
+            return TestResult::Fail("cpufreq export stayed hidden with CpufreqDriver cap");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_cpufreq_exports_require_cap);
