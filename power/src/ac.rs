@@ -230,6 +230,94 @@ pub fn notify_with(event: AcEvent) {
     fanout(&event);
 }
 
+// ── Resume-time re-read ─────────────────────────────────────────────
+//
+// Linux `acpi_ac_resume` (`drivers/acpi/ac.c:243-256`) re-reads
+// `_PSR` on `PM_POST_SUSPEND`, compares against the cached state,
+// and notifies only on a genuine change — a cable plugged or
+// unplugged while the machine slept must not wait for the next
+// Notify or poll to be observed, and an unchanged line must not
+// re-fire the subscribers. (Refs #2737.)
+//
+// The read is fallible on purpose, unlike [`present`]: a `_PSR`
+// evaluation failure is "unknown", not "offline" (the module docs
+// above promise `Unknown` + untouched cache, and Linux reports
+// `ACPI_AC_STATUS_UNKNOWN` + `-ENODEV`). Collapsing the error to
+// offline here would fan out a bogus `Unplugged` on every resume
+// whose EC is slow to answer. The missing-`_PSR`-degrades-to-
+// offline shape is audit item B-16, not this lane — this function
+// only refuses to fabricate a direction.
+
+/// Fallible `_PSR` read across all enumerated adapters: `Some(true)`
+/// if any adapter reports on-line, `Some(false)` if adapters exist
+/// and all report off-line, `None` when there is nothing to read
+/// (no adapters) or any adapter's `_PSR` fails to evaluate.
+fn read_present_from(adapters: &[AcAdapter]) -> Option<bool> {
+    let mut online = false;
+    for adapter in adapters {
+        match adapter.present() {
+            Ok(true) => online = true,
+            Ok(false) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(online)
+}
+
+/// Core of [`resume`]: reconcile one (possibly failed) `_PSR` read
+/// against the cached `last_present`, fanning out only on a genuine
+/// transition. Returns the event fanned out, if any.
+///
+/// - `None` (adapters present but `_PSR` unreadable): leave the
+///   cache untouched and fan out `Unknown`, so subscribers know to
+///   resync by polling [`present`] a few ms later.
+/// - Cache `None` (never primed): prime silently — a first
+///   observation is not a transition.
+/// - Same state: no fan-out (Linux notifies only on change).
+fn resume_from_read(read: Option<bool>) -> Option<AcEvent> {
+    let event = match read {
+        None => AcEvent::Unknown,
+        Some(now) => {
+            let mut g = STATE.lock();
+            match g.last_present {
+                // First observation primes the cache, silently.
+                None => {
+                    g.last_present = Some(now);
+                    return None;
+                }
+                Some(prev) if prev == now => return None,
+                Some(_) => {
+                    g.last_present = Some(now);
+                    if now {
+                        AcEvent::Plugged
+                    } else {
+                        AcEvent::Unplugged
+                    }
+                }
+            }
+        }
+    };
+    fanout(&event);
+    Some(event)
+}
+
+/// Re-read `_PSR` for every enumerated adapter and reconcile it
+/// with the cached state, fanning out only on a genuine plug /
+/// unplug across suspend. Called from the resume hook
+/// ([`crate::monitor::resume_refresh`]); returns the event fanned
+/// out, if any.
+///
+/// No adapters enumerated (desktop / VM): `None`, no fan-out —
+/// there is no AC device to resume, matching Linux (no
+/// `acpi_device`, no resume handler).
+pub fn resume() -> Option<AcEvent> {
+    let adapters = enumerate();
+    if adapters.is_empty() {
+        return None;
+    }
+    resume_from_read(read_present_from(&adapters))
+}
+
 fn fanout(event: &AcEvent) {
     // Snapshot the subscribers and call them with the lock dropped: the
     // lock masks interrupts, and a subscriber may evaluate AML or talk
@@ -348,4 +436,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/ac", smoke_ac_notify_tracks_cached_state);
+
+    fn smoke_ac_resume_change_only_fanout() -> TestResult {
+        // Drives the resume core with injected _PSR reads — no live
+        // AML namespace in unit tests. Mirrors Linux's
+        // `acpi_ac_resume` (drivers/acpi/ac.c:243-256): re-read,
+        // compare, notify only on change. (Refs #2737.)
+        __reset_for_test();
+        let events: alloc::sync::Arc<IrqSafeSpinLock<Vec<AcEvent>>> =
+            alloc::sync::Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let ev = events.clone();
+        subscribe(move |e| {
+            ev.lock().push(*e);
+        });
+
+        // Cache unprimed: the first read primes silently — a first
+        // observation is not a transition.
+        if resume_from_read(Some(true)).is_some() {
+            return TestResult::Fail("resume must prime the cache silently, not fan out");
+        }
+        if !events.lock().is_empty() {
+            return TestResult::Fail("priming resume fanned out an event");
+        }
+        // Same state across resume: no fan-out.
+        if resume_from_read(Some(true)).is_some() {
+            return TestResult::Fail("unchanged resume must not fan out");
+        }
+        // Genuine transition: fan out once, cache updated.
+        if resume_from_read(Some(false)) != Some(AcEvent::Unplugged) {
+            return TestResult::Fail("unplug transition must fan out Unplugged");
+        }
+        if events.lock().len() != 1 {
+            return TestResult::Fail("exactly one event must be fanned out");
+        }
+        // Unreadable _PSR: Unknown, and the cache stays untouched
+        // — the next good read still compares against the
+        // pre-failure state.
+        if resume_from_read(None) != Some(AcEvent::Unknown) {
+            return TestResult::Fail("failed _PSR read must fan out Unknown");
+        }
+        if resume_from_read(Some(false)).is_some() {
+            return TestResult::Fail("cache must be untouched by a failed _PSR read");
+        }
+        // Back on-line: Plugged.
+        if resume_from_read(Some(true)) != Some(AcEvent::Plugged) {
+            return TestResult::Fail("re-plug transition must fan out Plugged");
+        }
+        if events.lock().len() != 3 {
+            return TestResult::Fail("expected exactly three fanned-out events");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_resume_change_only_fanout);
 }
