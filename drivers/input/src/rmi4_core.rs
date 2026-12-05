@@ -1106,14 +1106,20 @@ pub struct Rmi4DeviceProbe {
     /// no F$12 function or no register descriptor parsed).
     pub f12_sensor: Option<F12SensorInfo>,
     /// `(function_number, interrupt-source bitmask)` in PDT scan
-    /// order — see [`build_interrupt_map`].
-    pub interrupt_map: Vec<(u8, u8)>,
+    /// order — see [`build_interrupt_map`]. Masks are `u32` so
+    /// sources past the first status byte are representable
+    /// (Linux `rmi_driver.c` sizes its bitmaps by `irq_count`);
+    /// sources at bit 32 and above are not mapped (no laptop
+    /// RMI4 part comes close — PDT counts are at most 7 per
+    /// function, and the functions NARF knows total under a
+    /// dozen sources).
+    pub interrupt_map: Vec<(u8, u32)>,
 }
 
 impl Rmi4DeviceProbe {
     /// Interrupt-source bitmask owned by `function_number`
     /// (0 when the function is absent or owns no sources).
-    pub fn source_mask_for(&self, function_number: u8) -> u8 {
+    pub fn source_mask_for(&self, function_number: u8) -> u32 {
         self.interrupt_map
             .iter()
             .find(|(f, _)| *f == function_number)
@@ -1123,10 +1129,75 @@ impl Rmi4DeviceProbe {
 
     /// Function owning interrupt-source bit `bit`, if any.
     pub fn function_for_source(&self, bit: u8) -> Option<u8> {
+        if bit >= 32 {
+            return None;
+        }
         self.interrupt_map
             .iter()
-            .find(|(_, m)| m & (1 << bit) != 0)
+            .find(|(_, m)| m & (1u32 << bit) != 0)
             .map(|(f, _)| *f)
+    }
+
+    /// Total interrupt sources assigned by the map — the
+    /// highest assigned source bit plus one (Linux
+    /// `rmi_driver.c` `irq_count`, summed over the PDT).
+    pub fn irq_source_count(&self) -> usize {
+        self.interrupt_map
+            .iter()
+            .map(|(_, m)| 32 - m.leading_zeros() as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Number of F$01 interrupt-status registers the pumps
+    /// must read — `ceil(irq_count / 8)` (Linux
+    /// `rmi_driver.c` `num_of_irq_regs`).
+    pub fn num_irq_status_regs(&self) -> usize {
+        self.irq_source_count().div_ceil(8)
+    }
+
+    /// Host-side enabled-interrupt mask: the union of the
+    /// source masks of the functions the pumps actually
+    /// dispatch, mirroring Linux `fn_irq_bits`
+    /// (`rmi_driver.c:372-393` — each function's config
+    /// callback ORs its mask in, and
+    /// `rmi_process_interrupt_requests` (`:130-152`) ANDs the
+    /// status registers with it before dispatch).
+    ///
+    /// Membership follows the per-function config callbacks:
+    ///   * F$01 — whole mask. NARF's reset detection reads the
+    ///     device status on the F$01 source (issue #2774), so
+    ///     F$01 stays enabled here even though upstream F$01
+    ///     config never calls `set_irq_bits` (`rmi_f01.c:584`).
+    ///   * F$11 / F$12 — the absolute-mode source only (the
+    ///     lowest bit of the function's mask: Linux builds
+    ///     `abs_mask = {irq_pos}`, `rel_mask = {irq_pos + 1}`
+    ///     (`rmi_f11.c:1105-1106`, `rmi_f12.c:418-419`) and
+    ///     enables abs iff `report_abs`, clearing rel when abs
+    ///     is on (`rmi_f11.c:1280-1287`, `rmi_f12.c:357-370`).
+    ///     NARF reports absolute only, so the rel bit stays
+    ///     masked; rel-only parts are issue #2788.
+    ///   * F$30 — whole mask (Linux sets `fn->irq_mask`
+    ///     unless `gpio_data.disable`, `rmi_f30.c:182-194`).
+    ///   * Everything else — masked out. In particular F$54
+    ///     never enables its sources (Linux clears them,
+    ///     `rmi_f54.c:637`), and F$03/F$1A/F$21 have no NARF
+    ///     handlers (issue #2783).
+    ///
+    /// This is the host-side filter only: NARF never programs
+    /// the device-side F$01 interrupt-enable mask at
+    /// `control_base + 1` — that write belongs to issue #2776.
+    /// The silicon may still assert ATTN for a masked-out
+    /// source; the pump then reads the status, finds nothing
+    /// enabled, and returns without dispatching — the same
+    /// observable shape as Linux's AND, minus the
+    /// device-side suppression.
+    pub fn enabled_irq_mask(&self) -> u32 {
+        let mut mask = self.source_mask_for(F01_DEVICE_CONTROL);
+        mask |= lowest_set_bit(self.source_mask_for(F11_2D_TOUCHPAD));
+        mask |= lowest_set_bit(self.source_mask_for(F12_2D_TOUCHPAD_NEXT));
+        mask |= self.source_mask_for(F30_GPIO_LED);
+        mask
     }
 
     /// Maximum F$11 fingers the sensor reports. A function the
@@ -1189,21 +1260,31 @@ impl Rmi4DeviceProbe {
     }
 }
 
+/// Lowest set bit of `mask` (0 when no bit is set) — the
+/// absolute-mode source of an F$11/F$12 function, whose mask
+/// Linux builds as `abs = {irq_pos}`, `rel = {irq_pos + 1}`.
+fn lowest_set_bit(mask: u32) -> u32 {
+    mask & mask.wrapping_neg()
+}
+
 /// Assign interrupt-source bits to PDT entries in scan order:
 /// the first entry's sources take the lowest bits, the next
 /// entry follows, and so on (Linux `rmi_driver.c` assigns
-/// sources in the same scan order). Only the first 8 sources are
-/// mapped — the F$01 interrupt-status registers beyond the first
-/// byte belong to functions no laptop touchpad exposes, and the
-/// ATTN bitmap the HID transport decodes is one byte.
-pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u8)> {
+/// sources in the same scan order, `rmi_create_function`
+/// `:879-899`). Every source is mapped — unlike the old
+/// 8-source cap, sources past the first status byte keep
+/// their bits (issue #2786): a device with more than 8 IRQ
+/// sources no longer loses sources 9+. Masks are `u32`, so
+/// sources at bit 32 and above are not mapped; see the
+/// `interrupt_map` field docs.
+pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u32)> {
     let mut out = Vec::new();
     let mut bit: u32 = 0;
     for e in table {
-        let mut mask = 0u8;
+        let mut mask = 0u32;
         for _ in 0..e.interrupt_source_count {
-            if bit < 8 {
-                mask |= 1 << bit;
+            if bit < 32 {
+                mask |= 1u32 << bit;
             }
             bit += 1;
         }

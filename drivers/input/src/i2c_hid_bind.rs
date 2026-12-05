@@ -1797,7 +1797,14 @@ pub(crate) async fn pump_rmi_attn(
     };
     use narf_input::rmi4::TouchpadReport;
 
-    let sources = attn.interrupt_sources;
+    // The ATTN report carries one interrupt-status byte; AND
+    // it with the probe's host-side enabled mask before
+    // dispatch, the way Linux `rmi_process_interrupt_requests`
+    // ANDs the status registers with `fn_irq_bits`
+    // (`rmi_driver.c:151-152`) — sources Linux disabled (an
+    // F$11/F$12 rel source, F$54) must not dispatch here
+    // either (issue #2786).
+    let sources = attn.interrupt_sources as u32 & probe.enabled_irq_mask();
 
     // F$01-source ATTN: the device's own status changed — read
     // the device-status byte (issue #2774, Linux
@@ -1951,7 +1958,7 @@ pub(crate) async fn pump_rmi_attn(
 async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
-    sources: u8,
+    sources: u32,
 ) -> Option<bool> {
     use crate::hid_rmi::clickpad_btn_left;
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};

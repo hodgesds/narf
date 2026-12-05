@@ -39,13 +39,18 @@
 //! service pass ([`service_attn`]) against the shared SMBus
 //! controller:
 //!
-//! 1. Read the F$01 interrupt-status byte. F$01 data byte 0 is
+//! 1. Read the F$01 interrupt-status registers. F$01 data byte 0 is
 //!    the device status (`F01DeviceStatus`, app notes §4.5.5);
 //!    the interrupt-status bytes follow at `data_base + 1`
 //!    (Linux `rmi_driver.c` `rmi_process_interrupt_requests`
-//!    reads `f01->data_base_addr + 1`). The read also
-//!    acknowledges the interrupt at the device, so a status
-//!    byte of zero means "spurious wake, nothing to do".
+//!    reads `f01->data_base_addr + 1`). Every status register
+//!    the probe maps is read — `ceil(irq_count / 8)` bytes —
+//!    and ANDed with the probe's host-side enabled mask
+//!    (issue #2786) before dispatch, so sources past the first
+//!    byte reach the pump and disabled sources (F$11/F$12 rel,
+//!    F$54) do not. The read also acknowledges the interrupt
+//!    at the device, so a masked status of zero means
+//!    "spurious wake, nothing to do".
 //!    When the F$01 source bit is set, the device-status byte
 //!    itself is read too (issue #2774, Linux `rmi_f01_attention`,
 //!    `rmi_f01.c:682`): a reset is recovered inline — the
@@ -77,10 +82,10 @@
 //! per pass from pump-carried session state (see
 //! [`SmbusRmiSessionState`]), and no pass ever bypasses the
 //! shared ownership to touch the bus. The coordinated-poll
-//! fallback samples only the one F$01 status byte per tick
-//! (16 ms); full F$12/F$30 reads happen only when a source bit
-//! is set, so the steady-state bus cost is one byte-read per
-//! tick — the same order as a hwmon sample.
+//! fallback samples the F$01 interrupt-status registers per tick
+//! (16 ms); full F$12/F$30 reads happen only when an enabled
+//! source bit is set, so the steady-state bus cost is one
+//! short status read per tick — the same order as a hwmon sample.
 //!
 //! ## Bring-up
 //!
@@ -110,11 +115,14 @@
 //!
 //! ## Remainders
 //!
-//! - NARF holds no host-side IRQ mask (the interrupt map is
-//!   derived from the PDT, which survives a reset, and NARF
-//!   never programs the F$01 IRQ-enable mask at
-//!   `control_base + 1`), so Linux's "re-read the IRQ mask"
-//!   step in `rmi_driver_reset_handler` has no NARF
+//! - NARF holds a host-side enabled-interrupt mask (issue
+//!   #2786, `Rmi4DeviceProbe::enabled_irq_mask`, the union of
+//!   the masks of the functions the pumps dispatch) and ANDs
+//!   the status registers with it before dispatch, but NARF
+//!   never programs the device-side F$01 IRQ-enable mask at
+//!   `control_base + 1` — that write belongs to issue #2776.
+//!   Linux's "re-read the IRQ mask" step in
+//!   `rmi_driver_reset_handler` therefore still has no NARF
 //!   counterpart; the re-applied config is the F$01 control
 //!   byte. If silicon defaults the mask to all-disabled after
 //!   a reset, ATTNs stop — that needs a hardware observation,
@@ -279,7 +287,7 @@ pub fn resolve_attn_gpio() -> Option<AttnGpio> {
 fn read_smbus_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
-    sources: u8,
+    sources: u32,
 ) -> Option<bool> {
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
@@ -302,24 +310,31 @@ fn read_smbus_rmi_buttons(
     }
 }
 
-/// Service one attention: read the F$01 interrupt-status byte
-/// and pump whatever it reports through the shared
+/// Service one attention: read the F$01 interrupt-status
+/// registers and pump whatever they report through the shared
 /// [`Rmi4PumpState`].
 ///
-/// The status read acknowledges the interrupt at the device,
-/// so a zero byte means "spurious wake" (`Ok(0)`). A failed
-/// status read is an `Err` — the bus is wedged and the caller
-/// retries on the next wake/poll. A failed data read after a
-/// successful status read is likewise an `Err` (issue #2773):
-/// Linux returns `IRQ_RETVAL(error)` on the failed read
-/// (`rmi_f12.c:256`, `rmi_f11.c:1297`), and NARF logs it here
-/// so the pump task's consecutive-error tally counts it,
-/// instead of swallowing it as `Ok(0)`. The pump loop
-/// continues either way — the next ATTN carries current state
-/// — but the failure is now visible. A failed *decode* of a
-/// successfully-read frame still returns `Ok(0)`: the bytes
-/// arrived, they just do not form a frame, and the next ATTN
-/// supersedes them.
+/// The status read acknowledges the interrupt at the device.
+/// All `ceil(irq_count / 8)` status registers are read
+/// (`data_base + 1`, Linux `rmi_driver.c`
+/// `rmi_process_interrupt_requests` reads `num_of_irq_regs`
+/// bytes there) and ANDed with the probe's host-side enabled
+/// mask ([`Rmi4DeviceProbe::enabled_irq_mask`]) before
+/// dispatch — sources past the first byte now reach the pump,
+/// and sources Linux disabled (an F$11/F$12 rel source, F$54)
+/// no longer dispatch (issue #2786). A zero masked status
+/// means "spurious wake" (`Ok(0)`). A failed status read is an
+/// `Err` — the bus is wedged and the caller retries on the
+/// next wake/poll. A failed data read after a successful status
+/// read is likewise an `Err` (issue #2773): Linux returns
+/// `IRQ_RETVAL(error)` on the failed read (`rmi_f12.c:256`,
+/// `rmi_f11.c:1297`), and NARF logs it here so the pump task's
+/// consecutive-error tally counts it, instead of swallowing it
+/// as `Ok(0)`. The pump loop continues either way — the next
+/// ATTN carries current state — but the failure is now visible.
+/// A failed *decode* of a successfully-read frame still returns
+/// `Ok(0)`: the bytes arrived, they just do not form a frame,
+/// and the next ATTN supersedes them.
 ///
 /// Returns the number of `TouchEvent`s pushed to the global
 /// ring. F$12 takes precedence over F$11 (a device never
@@ -336,11 +351,16 @@ pub fn service_attn(
         .ok_or(TransportError::Protocol)?;
     // F$01 data byte 0 is the device status; the
     // interrupt-status bytes follow at `data_base + 1` (see the
-    // module docs). The probe maps at most 8 sources, so one
-    // status byte covers the whole interrupt map.
-    let mut status = [0u8; 1];
-    transport.read_block(f01.data_base as u16 + 1, &mut status)?;
-    let sources = status[0];
+    // module docs). Read every status register the probe maps
+    // — at most 4, since the interrupt map holds at most 32
+    // sources — and mask with the enabled-function mask before
+    // dispatch, exactly like Linux's `bitmap_and` in
+    // `rmi_process_interrupt_requests`.
+    let nregs = probe.num_irq_status_regs().max(1).min(4);
+    let mut status = [0u8; 4];
+    transport.read_block(f01.data_base as u16 + 1, &mut status[..nregs])?;
+    let raw = u32::from_le_bytes(status);
+    let sources = raw & probe.enabled_irq_mask();
     if sources == 0 {
         return Ok(0);
     }
@@ -665,9 +685,10 @@ async fn pump_task(
                 narf_scheduler::yield_now().await;
             }
         } else {
-            // Coordinated poll: one F$01 status-byte read per
-            // tick through the shared controller (see the module
-            // docs); full report reads only when a source fires.
+            // Coordinated poll: one F$01 status-register read
+            // per tick through the shared controller (see the
+            // module docs); full report reads only when an
+            // enabled source fires.
             narf_time::sleep_ms(SMBUS_RMI_POLL_INTERVAL_MS).await;
         }
     }

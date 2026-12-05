@@ -5229,6 +5229,105 @@ fn smoke_rmi4_pdt_three_function_walk() -> TestResult {
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_three_function_walk);
 
+/// Interrupt-map width + enabled mask (issue #2786): a PDT
+/// with more than 8 sources must keep sources 9+ mapped, and
+/// the enabled mask must admit only the functions the pumps
+/// dispatch — F$01 whole, F$11/F$12 absolute source only,
+/// F$30 whole — while F$54 (and any other unserviced
+/// function) stays masked out. Layout in scan order: F$01 ×1
+/// (bit 0), F$54 ×1 (bit 1), F$34 ×1 (bit 2), F$03 ×1 (bit 3),
+/// F$1A ×1 (bit 4), F$21 ×1 (bit 5), F$11 ×2 (bits 6 abs / 7
+/// rel), F$12 ×2 (bits 8 abs / 9 rel), F$30 ×1 (bit 10) —
+/// 11 sources, 2 status registers.
+fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
+    use crate::rmi4_core::{
+        build_interrupt_map, F01ProductInfo, PdtEntry, Rmi4DeviceProbe, F01_DEVICE_CONTROL,
+        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
+    };
+
+    let entry = |function_number: u8, interrupt_source_count: u8| PdtEntry {
+        function_number,
+        function_version: 0,
+        interrupt_source_count,
+        query_base: 0,
+        command_base: 0,
+        control_base: 0,
+        data_base: 0,
+    };
+    let table = alloc::vec![
+        entry(F01_DEVICE_CONTROL, 1),
+        entry(0x54, 1),
+        entry(0x34, 1),
+        entry(0x03, 1),
+        entry(0x1A, 1),
+        entry(0x21, 1),
+        entry(F11_2D_TOUCHPAD, 2),
+        entry(F12_2D_TOUCHPAD_NEXT, 2),
+        entry(F30_GPIO_LED, 1),
+    ];
+    let map = build_interrupt_map(&table);
+    let mask_for = |f: u8| {
+        map.iter()
+            .find(|(n, _)| *n == f)
+            .map(|(_, m)| *m)
+            .unwrap_or(0)
+    };
+    // Sources past the first byte keep their bits: F$12 abs
+    // is bit 8, F$30 is bit 10.
+    if mask_for(F01_DEVICE_CONTROL) != 0x001 {
+        return TestResult::Fail("F$01 must own bit 0");
+    }
+    if mask_for(F11_2D_TOUCHPAD) != 0x0C0 {
+        return TestResult::Fail("F$11 must own bits 6-7");
+    }
+    if mask_for(F12_2D_TOUCHPAD_NEXT) != 0x300 {
+        return TestResult::Fail("F$12 must own bits 8-9");
+    }
+    if mask_for(F30_GPIO_LED) != 0x400 {
+        return TestResult::Fail("F$30 must own bit 10");
+    }
+    // Rebuild a probe around the map to exercise the probe
+    // helpers end to end (the remaining fields are inert
+    // here: no sensor is decoded).
+    let probe = Rmi4DeviceProbe {
+        table: table.clone(),
+        product: F01ProductInfo::decode(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap(),
+        f11: None,
+        f12: None,
+        f30: None,
+        f30_gpio_count: 0,
+        f11_sensor: None,
+        f12_sensor: None,
+        interrupt_map: map,
+    };
+    if probe.irq_source_count() != 11 {
+        return TestResult::Fail("irq_source_count must be 11");
+    }
+    if probe.num_irq_status_regs() != 2 {
+        return TestResult::Fail("num_irq_status_regs must be 2");
+    }
+    // Enabled: F$01 bit 0, F$11 abs bit 6, F$12 abs bit 8,
+    // F$30 bit 10 — and nothing else (no F$54 bit 1, no
+    // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
+    if probe.enabled_irq_mask() != 0x541 {
+        return TestResult::Fail("enabled_irq_mask must be 0x541");
+    }
+    if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {
+        return TestResult::Fail("function_for_source(8) must be F$12");
+    }
+    if probe.function_for_source(10) != Some(F30_GPIO_LED) {
+        return TestResult::Fail("function_for_source(10) must be F$30");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_interrupt_map_wide_and_enabled_mask
+);
+
 fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     use crate::rmi4_core::{F01ProductInfo, RMI_MANUFACTURER_SYNAPTICS};
     // 11 query bytes: manuf=1, props=0x10, firmware=0x1234 (LE), date 24/05/29,
@@ -11309,6 +11408,174 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_attn_no_sources_is_noop
+    );
+
+    /// ATTN-fixture page-0 image for a wide-interrupt device
+    /// (issue #2786): 11 sources across two status registers,
+    /// so the sensor and button sources live past the first
+    /// byte. PDT entries in scan order — F$01 @ 0xE9 (bit 0),
+    /// F$54 @ 0xE3 (bit 1), F$34 @ 0xDD (bit 2), F$03 @ 0xD7
+    /// (bit 3), F$1A @ 0xD1 (bit 4), F$21 @ 0xCB (bit 5),
+    /// F$11 @ 0xC5 (bits 6 abs / 7 rel), F$12 @ 0xBF (bits 8
+    /// abs / 9 rel), F$30 @ 0xB9 (bit 10), terminator @ 0xB3.
+    /// Register blocks mirror `attn_page0`: F$01 query at
+    /// 0x10, F$01 data (device status 0x13, status regs 0x14 /
+    /// 0x15) at 0x13, F$30 query at 0x20, F$12 Data 1 (5
+    /// objects) at 0x40, F$11 Query 1 at 0x51 (5 fingers,
+    /// has_abs) with maxima at 0x58, F$30 data at 0x70.
+    /// `status_lo` / `status_hi` are the two F$01
+    /// interrupt-status bytes; `f30_data` the F$30 button
+    /// bitmap (active-low).
+    fn attn_wide_page0(status_lo: u8, status_hi: u8, f30_data: u8) -> [u8; 256] {
+        let mut mem = [0u8; 256];
+        // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+        mem[0xE9..0xEF].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
+        mem[0xE3..0xE9].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x54]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x34]);
+        mem[0xD7..0xDD].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03]);
+        mem[0xD1..0xD7].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x1A]);
+        mem[0xCB..0xD1].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x21]);
+        mem[0xC5..0xCB].copy_from_slice(&[0x50, 0x51, 0x52, 0x60, 0x02, 0x11]);
+        mem[0xBF..0xC5].copy_from_slice(&[0x00, 0x01, 0x02, 0x40, 0x02, 0x12]);
+        mem[0xB9..0xBF].copy_from_slice(&[0x20, 0x21, 0x22, 0x70, 0x01, 0x30]);
+        // Terminator at 0xB3 stays zero (function 0x00).
+        mem[0x10..0x1B].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]);
+        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x51] = 0x14; // F$11 Query 1: 5 fingers, has_abs
+        mem[0x58..0x5C].copy_from_slice(&[0x00, 0x10, 0x00, 0x20]);
+        // One F$12 finger object at data base 0x40; the other
+        // four object slots stay zero (no object).
+        mem[0x40..0x48].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
+        mem[0x14] = status_lo;
+        mem[0x15] = status_hi;
+        mem[0x70] = f30_data;
+        mem
+    }
+
+    fn smoke_smbus_rmi_attn_wide_status_f12_second_byte() -> TestResult {
+        // Only the F$12 abs source set — bit 8, in the second
+        // status register. The old one-byte read never saw it.
+        let fake = FakeSmbus::new(attn_wide_page0(0x00, 0x01, 0xFF), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the wide image"),
+        };
+        if probe.num_irq_status_regs() != 2 {
+            return TestResult::Fail("wide probe must map 2 status registers");
+        }
+        if probe.enabled_irq_mask() != 0x541 {
+            return TestResult::Fail("wide probe enabled mask must be 0x541");
+        }
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("wide ATTN service failed"),
+        };
+        if pushed < 1 {
+            return TestResult::Fail("second-byte F$12 ATTN pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0x2000 => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x1000/0x2000"),
+            None => return TestResult::Fail("no TouchEvent in ring after wide ATTN"),
+        }
+        // The service's first bus read after the probe must be
+        // the F$01 interrupt-status registers at data_base + 1
+        // (0x14) — the two-byte read starts there.
+        let reads = fake.reads.lock();
+        let post_probe = &reads[n_reads_before..];
+        if post_probe.first() != Some(&(OP_READ_I2C_BLOCK, 0x14)) {
+            return TestResult::Fail(
+                "wide ATTN service must read the F$01 interrupt status at 0x14 first",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_wide_status_f12_second_byte
+    );
+
+    fn smoke_smbus_rmi_attn_wide_status_disabled_sources_masked() -> TestResult {
+        // F$54 (bit 1) + F$12 rel (bit 9) set: neither is in
+        // the enabled mask, so the pass must dispatch nothing
+        // — no events, and no F$12/F$30 data reads after the
+        // one status read.
+        let fake = FakeSmbus::new(attn_wide_page0(0x02, 0x02, 0xFE), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the wide image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("masked ATTN service failed"),
+        };
+        if pushed != 0 {
+            return TestResult::Fail("disabled-source ATTN must push nothing");
+        }
+        if pop_touch().is_some() || pop_pointer().is_some() {
+            return TestResult::Fail("disabled-source ATTN must leave the ring empty");
+        }
+        let reads = fake.reads.lock();
+        if reads[n_reads_before..] != [(OP_READ_I2C_BLOCK, 0x14)] {
+            return TestResult::Fail("disabled-source ATTN must issue exactly one status read");
+        }
+        drop(reads);
+        // F$11 rel (bit 7) alone: also masked out.
+        fake.mem.lock()[0x14] = 0x80;
+        fake.mem.lock()[0x15] = 0x00;
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("F$11-rel ATTN service failed"),
+        };
+        if pushed != 0 {
+            return TestResult::Fail("F$11-rel ATTN must push nothing");
+        }
+        if pop_touch().is_some() || pop_pointer().is_some() {
+            return TestResult::Fail("F$11-rel ATTN must leave the ring empty");
+        }
+        let reads = fake.reads.lock();
+        if reads[n_reads_before..] != [(OP_READ_I2C_BLOCK, 0x14)] {
+            return TestResult::Fail("F$11-rel ATTN must issue exactly one status read");
+        }
+        drop(reads);
+        // F$30 (bit 10) alone: enabled, so the button bitmap
+        // is read — with node `None` nothing reaches the ring,
+        // but the F$30 data read at 0x70 must happen.
+        fake.mem.lock()[0x14] = 0x00;
+        fake.mem.lock()[0x15] = 0x04;
+        let n_reads_before = fake.reads.lock().len();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("F$30 ATTN service failed");
+        }
+        let reads = fake.reads.lock();
+        let post_probe = &reads[n_reads_before..];
+        if !post_probe.contains(&(OP_READ_I2C_BLOCK, 0x70)) {
+            return TestResult::Fail("second-byte F$30 ATTN must read the button bitmap");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_wide_status_disabled_sources_masked
     );
 
     /// ATTN-fixture page-0 image for an F$11-only 5-finger
