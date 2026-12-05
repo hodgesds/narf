@@ -1660,6 +1660,9 @@ kernel_test_in!(
 /// Test-only; never used outside this module.
 struct DeferredDmaDevice {
     storage: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
+    fat_sector_reads: core::sync::atomic::AtomicUsize,
+    writes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, bool)>>,
+    write_limit: narf_lib::sync::IrqSafeSpinLock<Option<(u32, narf_block::BlockError)>>,
     flushes: core::sync::atomic::AtomicUsize,
     fail_flush: core::sync::atomic::AtomicBool,
     logical_block_size: u32,
@@ -1675,6 +1678,9 @@ impl DeferredDmaDevice {
         let capacity_blocks = (image.len() / lbs as usize) as u64;
         alloc::sync::Arc::new(Self {
             storage: narf_lib::sync::IrqSafeSpinLock::new(image),
+            fat_sector_reads: core::sync::atomic::AtomicUsize::new(0),
+            writes: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            write_limit: narf_lib::sync::IrqSafeSpinLock::new(None),
             flushes: core::sync::atomic::AtomicUsize::new(0),
             fail_flush: core::sync::atomic::AtomicBool::new(false),
             logical_block_size: lbs,
@@ -1709,6 +1715,13 @@ impl DeferredDmaDevice {
         let mut storage = self.storage.lock();
         match req.op {
             BlockOp::Read => {
+                // The deferred FAT12 fixtures have one reserved sector followed by
+                // two one-sector FAT copies. Count only the overlapping sectors.
+                let fat_reads = end.min(3).saturating_sub(req.lba.max(1));
+                if fat_reads != 0 {
+                    self.fat_sector_reads
+                        .fetch_add(fat_reads as usize, core::sync::atomic::Ordering::Relaxed);
+                }
                 let src = &storage[start..start + span];
                 // SAFETY: `buffer.as_mut_ptr()` returns a raw ptr into
                 // the identity-mapped DMA buffer; the cap → registry
@@ -1721,7 +1734,13 @@ impl DeferredDmaDevice {
                 dst.copy_from_slice(src);
                 Ok(())
             }
-            BlockOp::Write { .. } => {
+            BlockOp::Write { fua } => {
+                self.writes.lock().push((req.lba, req.blocks, fua));
+                if let Some((limit, error)) = *self.write_limit.lock() {
+                    if req.blocks > limit {
+                        return Err(error);
+                    }
+                }
                 // SAFETY: same identity-map argument as the read arm.
                 // SAFETY: Valid MMIO bounds or trusted driver environment
                 let src = unsafe { core::slice::from_raw_parts(buffer.as_ptr(), span) };
@@ -1889,18 +1908,245 @@ type DeferredFileFixture = (
 /// (cluster 2, data sector 4). Returns the device (for post-write
 /// snapshots), the mounted volume, and the file node.
 fn mount_deferred_volume_with_file() -> Option<DeferredFileFixture> {
+    mount_deferred_file_image(build_fat12_image(128, b"narf\n"))
+}
+
+fn mount_deferred_file_image(img: alloc::vec::Vec<u8>) -> Option<DeferredFileFixture> {
     use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;
 
     use super::volume::FatVolume;
 
-    let img = build_fat12_image(128, b"narf\n");
     let device = DeferredDmaDevice::from_image(512, img);
     let volume = drive(FatVolume::mount(device.clone(), DomainId::DRIVER_0))?.ok()?;
     let root = volume.root();
     let file = drive(root.lookup_async("NARF.TXT"))?.ok()?;
     Some((device, volume, file))
 }
+
+/// Pre-existing NARF.TXT occupies clusters 2, 4, 6, ...; the intervening
+/// free clusters have recognizable contents. The file starts at sector 4.
+fn mount_fragmented_file(clusters: usize) -> Option<DeferredFileFixture> {
+    let mut image = build_fat12_image(64, b"x");
+    fat12_root_slot(&mut image, 0)[28..32]
+        .copy_from_slice(&((clusters * 512) as u32).to_le_bytes());
+    for (i, sector) in image[4 * 512..].chunks_exact_mut(512).enumerate() {
+        // Tag allocated sectors by physical cluster and leave gaps recognizable.
+        sector.fill(if i % 2 == 0 { (2 + i) as u8 } else { 0xA5 });
+    }
+    for fat_lba in [1, 2] {
+        let fat = &mut image[fat_lba * 512..(fat_lba + 1) * 512];
+        for i in 0..clusters {
+            let cluster = (2 + 2 * i) as u32;
+            let next = if i + 1 == clusters {
+                0xFFF
+            } else {
+                (cluster + 2) as u16
+            };
+            fat12_set(fat, cluster, next);
+        }
+    }
+    mount_deferred_file_image(image)
+}
+
+fn fragmented_overwrite_reads(clusters: usize) -> Result<usize, &'static str> {
+    use core::sync::atomic::Ordering;
+
+    let (device, _volume, file) =
+        mount_fragmented_file(clusters).ok_or("fragmented mount failed")?;
+    let mut expected = alloc::vec![0; clusters * 512];
+    let before = device.fat_sector_reads.load(Ordering::Relaxed);
+    for (i, data) in expected.chunks_exact_mut(512).enumerate() {
+        data.fill((i + 1) as u8);
+        if !matches!(drive(file.write((i * 512) as u64, data)), Some(Ok(512))) {
+            return Err("sequential cluster overwrite failed");
+        }
+    }
+    let reads = device.fat_sector_reads.load(Ordering::Relaxed) - before;
+
+    // Seek backward across a cluster boundary after reaching the tail.
+    let pos = clusters / 2 * 512 - 2;
+    if !matches!(drive(file.write(pos as u64, b"seek")), Some(Ok(4))) {
+        return Err("fragmented offset overwrite failed");
+    }
+    expected[pos..pos + 4].copy_from_slice(b"seek");
+    let disk = device.snapshot();
+    for (i, data) in expected.chunks_exact(512).enumerate() {
+        let start = (4 + i * 2) * 512;
+        if disk[start..start + 512] != *data || disk[start + 512..start + 1024] != [0xA5; 512] {
+            return Err("fragmented overwrite damaged file bytes or an intervening sector");
+        }
+    }
+    Ok(reads)
+}
+
+fn smoke_fat_batched_file_write() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::FsError;
+
+    // Two four-sector clusters (2 -> 4), with an untouched cluster between.
+    let mut image = build_fat12_image(128, b"x");
+    image[13] = 4;
+    fat12_root_slot(&mut image, 0)[28..32].copy_from_slice(&4096u32.to_le_bytes());
+    for fat_lba in [1, 2] {
+        let fat = &mut image[fat_lba * 512..(fat_lba + 1) * 512];
+        fat12_set(fat, 2, 4);
+        fat12_set(fat, 4, 0xFFF);
+    }
+    image[4 * 512..16 * 512].fill(0xA5);
+    let data: alloc::vec::Vec<u8> = (0..4090).map(|i| (i % 251) as u8).collect();
+    let mut expected = image.clone();
+    expected[4 * 512 + 3..8 * 512].copy_from_slice(&data[..2045]);
+    expected[12 * 512..16 * 512 - 3].copy_from_slice(&data[2045..]);
+    for refusal in [
+        None,
+        Some(BlockError::InvalidRange),
+        Some(BlockError::IOError),
+    ] {
+        let Some((device, _, file)) = mount_deferred_file_image(image.clone()) else {
+            return TestResult::Fail("could not mount multi-sector FAT fixture");
+        };
+        *device.write_limit.lock() = refusal.map(|error| (1, error));
+        let result = drive(file.write(3, &data));
+        let writes = device.writes.lock().clone();
+        if refusal == Some(BlockError::IOError) {
+            if !matches!(result, Some(Err(FsError::Io(BlockError::IOError))))
+                || writes.as_slice() != [(4, 1, true), (5, 3, true)]
+            {
+                return TestResult::Fail("grouped write hid or retried a media error");
+            }
+            continue;
+        }
+        if !matches!(result, Some(Ok(4090))) || device.snapshot() != expected {
+            return TestResult::Fail("grouped write damaged data, a partial edge or a gap");
+        }
+        let expected_writes: &[(u64, u32, bool)] = if refusal.is_some() {
+            &[
+                (4, 1, true),
+                (5, 3, true),
+                (5, 1, true),
+                (6, 1, true),
+                (7, 1, true),
+                (12, 1, true),
+                (13, 1, true),
+                (14, 1, true),
+                (15, 1, true),
+            ]
+        } else {
+            &[(4, 1, true), (5, 3, true), (12, 3, true), (15, 1, true)]
+        };
+        if writes.as_slice() != expected_writes {
+            return TestResult::Fail("incorrect FAT write grouping, FUA or fallback");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_batched_file_write);
+
+fn fragmented_read_fat_sectors(clusters: usize) -> Result<usize, &'static str> {
+    use core::sync::atomic::Ordering;
+
+    let (device, _volume, file) =
+        mount_fragmented_file(clusters).ok_or("fragmented mount failed")?;
+    let before = device.fat_sector_reads.load(Ordering::Relaxed);
+    let mut data = [0; 512];
+    for i in 0..clusters {
+        let physical_cluster = (2 + 2 * i) as u8;
+        if !matches!(drive(file.read((i * 512) as u64, &mut data)), Some(Ok(512)))
+            || data != [physical_cluster; 512]
+        {
+            return Err("sequential read missed its physical cluster");
+        }
+    }
+    Ok(device.fat_sector_reads.load(Ordering::Relaxed) - before)
+}
+
+fn check_fragmented_walk(
+    operation: &str,
+    measure: fn(usize) -> Result<usize, &'static str>,
+) -> TestResult {
+    use core::fmt::Write;
+
+    let (small, large) = match (measure(8), measure(16)) {
+        (Ok(small), Ok(large)) => (small, large),
+        (Err(error), _) | (_, Err(error)) => return TestResult::Fail(error),
+    };
+    let _ = writeln!(
+        narf_console::Writer,
+        "  FAT sector reads for {operation}: 8 clusters={small}, 16 clusters={large}"
+    );
+    // Restarting at the head takes 0+...+7 = 28 or 0+...+15 = 120 FAT
+    // reads. Allow two reads per cluster and a constant at the size doubling.
+    if small > 2 * 8 || large > 2 * 16 || large > 2 * small + 2 {
+        return TestResult::Fail("sequential I/O repeatedly walked the FAT prefix");
+    }
+    TestResult::Pass
+}
+fn smoke_fat_fragmented_overwrite_walk_is_linear() -> TestResult {
+    check_fragmented_walk("sequential overwrite", fragmented_overwrite_reads)
+}
+kernel_test_in!(
+    "drivers/fs/fat",
+    smoke_fat_fragmented_overwrite_walk_is_linear
+);
+
+fn smoke_fat_fragmented_read_walk_is_linear() -> TestResult {
+    check_fragmented_walk("sequential read", fragmented_read_fat_sectors)
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_fragmented_read_walk_is_linear);
+
+fn smoke_fat_fragmented_overwrite_after_cluster_reuse() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let Some((device, volume, writer)) = mount_fragmented_file(4) else {
+        return TestResult::Fail("fragmented mount failed");
+    };
+    let root = volume.root();
+    let Some(Ok(resizer)) = drive(root.lookup_async("NARF.TXT")) else {
+        return TestResult::Fail("second lookup failed");
+    };
+    // Prime writer at file cluster index 2 (physical cluster 6). Keep
+    // cluster 2 as the head so both open nodes retain a valid first cluster.
+    if !matches!(drive(writer.write(1024, b"x")), Some(Ok(1)))
+        || !matches!(drive(resizer.truncate(512)), Some(Ok(())))
+    {
+        return TestResult::Fail("failed to prime and shorten fragmented file");
+    }
+    // The FAT12 allocator starts at cluster 2; the new four-cluster file
+    // gets 3..=6, including the physical cluster previously used by writer.
+    let Some(Ok(guard)) = drive(root.create("KEEP.TXT")) else {
+        return TestResult::Fail("could not create guard file");
+    };
+    let sentinel = alloc::vec![0xC7; 2048];
+    if !matches!(drive(guard.write(0, &sentinel)), Some(Ok(2048)))
+        || device.snapshot()[8 * 512..9 * 512] != [0xC7; 512]
+    {
+        return TestResult::Fail("guard file did not reuse the primed physical cluster");
+    }
+    if !matches!(drive(resizer.truncate(2048)), Some(Ok(())))
+        || !matches!(drive(writer.write(1024, b"new")), Some(Ok(3)))
+    {
+        return TestResult::Fail("regrowth or write through original node failed");
+    }
+    let Some(Ok(reopened)) = drive(root.lookup_async("NARF.TXT")) else {
+        return TestResult::Fail("lookup after regrowth failed");
+    };
+    let mut back = alloc::vec![0; 2048];
+    let mut wanted = alloc::vec![0; 2048];
+    wanted[..512].fill(2);
+    wanted[1024..1027].copy_from_slice(b"new");
+    if !matches!(drive(reopened.read(0, &mut back)), Some(Ok(2048))) || back != wanted {
+        return TestResult::Fail("regrown file has stale cluster data");
+    }
+    if !matches!(drive(guard.read(0, &mut back)), Some(Ok(2048))) || back != sentinel {
+        return TestResult::Fail("stale write corrupted the file that reused its cluster");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat",
+    smoke_fat_fragmented_overwrite_after_cluster_reuse
+);
 
 fn smoke_fat_sync_flushes_and_propagates_errors() -> TestResult {
     use core::sync::atomic::Ordering;

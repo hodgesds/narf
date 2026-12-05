@@ -47,11 +47,28 @@ pub struct FatNodeState {
     pub times: FatTimes,
 }
 
+/// One previously traversed link in this open file's chain.
+#[derive(Clone, Copy, Debug)]
+struct ChainPosition {
+    head: u32,
+    index: u64,
+    cluster: u32,
+    generation: u64,
+}
+
+impl ChainPosition {
+    fn advance(&mut self, next: u32) {
+        self.index += 1;
+        self.cluster = next;
+    }
+}
+
 #[derive(Debug)]
 pub struct FatNode<B: BlockDevice> {
     pub volume: Arc<FatVolume<B>>,
     dcache_cluster: u32,
     pub state: IrqSafeSpinLock<FatNodeState>,
+    position: IrqSafeSpinLock<Option<ChainPosition>>,
     /// Shared locator for this file's directory entry — `(LBA,
     /// offset in sector)` as currently keyed on the volume — or
     /// `None` for the root. Shared across every node of the file and
@@ -309,8 +326,55 @@ impl<B: BlockDevice + 'static> FatNode<B> {
                 times,
             }),
             entry_locator,
+            position: IrqSafeSpinLock::new(None),
             mmap_anchor: narf_lib::sync::OnceLock::new(),
         }
+    }
+
+    /// Seek from a known cluster on a forward access. The saved generation
+    /// dates from before the walk, so an overlapping link change also
+    /// invalidates results published by a late-finishing reader or writer.
+    async fn seek_cluster(
+        &self,
+        head: u32,
+        index: u64,
+        grow: bool,
+    ) -> Result<ChainPosition, FsError> {
+        let max_clusters = u64::from(self.volume.total_data_clusters()) + 2;
+        let generation = self.volume.chain_generation();
+        let cached = *self.position.lock();
+        let mut pos = cached
+            .filter(|pos| {
+                pos.generation == generation
+                    && pos.head == head
+                    && pos.index <= index.min(max_clusters)
+            })
+            .unwrap_or(ChainPosition {
+                head,
+                index: 0,
+                cluster: head,
+                generation,
+            });
+        while pos.index < index {
+            let next = match self.volume.next_cluster(pos.cluster).await? {
+                super::fat::FatEntry::Next(next) => next,
+                super::fat::FatEntry::EndOfChain if grow => {
+                    self.append_cluster(pos.cluster).await?
+                }
+                _ => return Err(FsError::Io(narf_block::BlockError::IOError)),
+            };
+            pos.advance(next);
+            if pos.index > max_clusters {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+        }
+        Ok(pos)
+    }
+
+    async fn append_cluster(&self, tail: u32) -> Result<u32, FsError> {
+        let next = self.volume.allocate_cluster().await?;
+        self.volume.update_fat_entry(tail, next).await?;
+        Ok(next)
     }
 
     /// This file's directory-entry position as currently keyed, or
@@ -1000,7 +1064,7 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let (size, mut cluster) = {
+            let (size, cluster) = {
                 let g = self.state.lock();
                 (g.stat.size, g.first_cluster)
             };
@@ -1019,23 +1083,12 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 return Err(FsError::Io(narf_block::BlockError::IOError));
             }
 
-            let max_clusters = self.volume.total_data_clusters() + 2;
-            let mut walked = 0;
-            for _ in 0..cluster_index {
-                match self.volume.next_cluster(cluster).await? {
-                    super::fat::FatEntry::Next(next) => cluster = next,
-                    _ => return Err(FsError::Io(narf_block::BlockError::IOError)),
-                }
-                walked += 1;
-                if walked > max_clusters {
-                    return Err(FsError::Io(narf_block::BlockError::IOError));
-                }
-            }
+            let mut pos = self.seek_cluster(cluster, cluster_index, false).await?;
 
             let lbs_us = lbs as usize;
             let mut sector = vec![0u8; lbs_us];
             while remaining > 0 {
-                let lba_start = self.volume.first_sector_of_cluster(cluster) as u64;
+                let lba_start = self.volume.first_sector_of_cluster(pos.cluster) as u64;
                 let mut sector_in_cluster = (cluster_offset / lbs) as u32;
                 let mut sector_offset = (cluster_offset % lbs) as usize;
                 while sector_in_cluster < self.volume.bpb.sec_per_clus as u32 && remaining > 0 {
@@ -1050,14 +1103,17 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                     sector_offset = 0;
                 }
                 if remaining > 0 {
-                    match self.volume.next_cluster(cluster).await? {
+                    match self.volume.next_cluster(pos.cluster).await? {
                         super::fat::FatEntry::Next(next) => {
-                            cluster = next;
+                            pos.advance(next);
                             cluster_offset = 0;
                         }
                         _ => break,
                     }
                 }
+            }
+            if total_read > 0 {
+                *self.position.lock() = Some(pos);
             }
             Ok(total_read)
         })
@@ -1090,70 +1146,47 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
 
             let cluster_index = offset / bytes_per_cluster;
             let mut cluster_offset = offset % bytes_per_cluster;
-            let max_clusters = self.volume.total_data_clusters() + 2;
-            let mut walked = 0;
-            for _ in 0..cluster_index {
-                match self.volume.next_cluster(cluster).await? {
-                    super::fat::FatEntry::Next(next) => cluster = next,
-                    super::fat::FatEntry::EndOfChain => {
-                        let next = self.volume.allocate_cluster().await?;
-                        self.volume.update_fat_entry(cluster, next).await?;
-                        cluster = next;
-                    }
-                    _ => return Err(FsError::Io(narf_block::BlockError::IOError)),
-                }
-                walked += 1;
-                if walked > max_clusters {
-                    return Err(FsError::Io(narf_block::BlockError::IOError));
-                }
-            }
+            let mut pos = self.seek_cluster(cluster, cluster_index, true).await?;
 
             let lbs_us = lbs as usize;
             let mut sector = vec![0u8; lbs_us];
             while remaining > 0 {
-                let lba_start = self.volume.first_sector_of_cluster(cluster) as u64;
+                let lba_start = self.volume.first_sector_of_cluster(pos.cluster) as u64;
                 let mut sector_in_cluster = (cluster_offset / lbs) as u32;
                 let mut sector_offset = (cluster_offset % lbs) as usize;
                 while sector_in_cluster < self.volume.bpb.sec_per_clus as u32 && remaining > 0 {
                     let lba = lba_start + sector_in_cluster as u64;
-                    let n = core::cmp::min(remaining, lbs_us - sector_offset);
-                    // Partial-sector write — read-modify-write so we
-                    // don't clobber the surrounding bytes. The whole
-                    // sequence is serialised by the per-volume RMW
-                    // mutex (#1996): two concurrent partial writes
-                    // to different offsets of one sector would
-                    // otherwise both read the pre-write sector and
-                    // the second write-back would clobber the
-                    // first's patch. The guard is taken only in
-                    // this branch, never on the whole-sector fast
-                    // path, and is released once the write submits.
-                    let _rmw = if n < lbs_us {
-                        Some(self.volume.rmw.lock().await)
+                    let n = if sector_offset == 0 && remaining >= lbs_us {
+                        let cluster_sectors =
+                            u32::from(self.volume.bpb.sec_per_clus) - sector_in_cluster;
+                        let sectors = (remaining / lbs_us).min(cluster_sectors as usize);
+                        let data = &buf[total_written..total_written + sectors * lbs_us];
+                        self.volume.write_file_sectors(lba, data).await?
                     } else {
-                        None
-                    };
-                    if n < lbs_us {
+                        // Serialize partial-sector read/modify/write with the
+                        // other metadata and data patches on this volume.
+                        let _rmw = self.volume.rmw.lock().await;
+                        let n = remaining.min(lbs_us - sector_offset);
                         self.volume.read_sector(lba, &mut sector).await?;
-                    }
-                    sector[sector_offset..sector_offset + n]
-                        .copy_from_slice(&buf[total_written..total_written + n]);
-                    self.volume.write_sector(lba, &sector).await?;
-                    drop(_rmw);
+                        sector[sector_offset..sector_offset + n]
+                            .copy_from_slice(&buf[total_written..total_written + n]);
+                        self.volume.write_sector(lba, &sector).await?;
+                        n
+                    };
                     total_written += n;
                     remaining -= n;
-                    sector_in_cluster += 1;
+                    sector_in_cluster += n.div_ceil(lbs_us) as u32;
                     sector_offset = 0;
                 }
                 if remaining > 0 {
-                    match self.volume.next_cluster(cluster).await? {
+                    match self.volume.next_cluster(pos.cluster).await? {
                         super::fat::FatEntry::Next(next) => {
-                            cluster = next;
+                            pos.advance(next);
                             cluster_offset = 0;
                         }
                         super::fat::FatEntry::EndOfChain => {
-                            let next = self.volume.allocate_cluster().await?;
-                            self.volume.update_fat_entry(cluster, next).await?;
-                            cluster = next;
+                            let next = self.append_cluster(pos.cluster).await?;
+                            pos.advance(next);
                             cluster_offset = 0;
                         }
                         _ => break,
@@ -1172,6 +1205,9 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                     g.stat.blocks = g.stat.size.div_ceil(self.volume.bpb.bytes_per_sec as u64);
                 }
                 self.sync_metadata().await?;
+            }
+            if total_written > 0 {
+                *self.position.lock() = Some(pos);
             }
             Ok(total_written)
         })
