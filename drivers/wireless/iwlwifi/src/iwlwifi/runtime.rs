@@ -1309,6 +1309,14 @@ impl Hardware {
         }
         super::mmio::set_master(&self.device, &self.cap, true)?;
         self.armed = true;
+        // Linux `iwl_pcie_gen2_rx_init` (`pcie/rx.c:1190-1193`) programs
+        // the interrupt-coalescing timer before RX init: without this
+        // the device interrupts at its reset default (0 = no
+        // coalescing). NARF's families never select the legacy
+        // `host_interrupt_operation_mode` workaround, so only the
+        // timeout is programmed, via a read-modify-write that keeps
+        // the register's upper bytes.
+        super::transport::program_int_coalescing(&mut self.mmio);
         self.resources.rx.publish(&mut self.mmio)?;
         dma_barrier();
         self.debug_early(parsed);
