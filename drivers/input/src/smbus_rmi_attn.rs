@@ -356,7 +356,7 @@ pub fn service_attn(
     // sources — and mask with the enabled-function mask before
     // dispatch, exactly like Linux's `bitmap_and` in
     // `rmi_process_interrupt_requests`.
-    let nregs = probe.num_irq_status_regs().max(1).min(4);
+    let nregs = probe.num_irq_status_regs().clamp(1, 4);
     let mut status = [0u8; 4];
     transport.read_block(f01.data_base as u16 + 1, &mut status[..nregs])?;
     let raw = u32::from_le_bytes(status);
