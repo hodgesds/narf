@@ -34,6 +34,9 @@
 //! authenticate handshake) restricted to on-board retimers, with
 //! the post-authentication re-enumeration that records the new
 //! `auth_status` after an authenticated restart, and the
+//! image-supply orchestration ([`update_retimer_firmware`]) that
+//! validates a caller-supplied Intel image, writes and
+//! authenticates it, and re-enumerates with retries, and the
 //! lane-margining Port Operations (capabilities, hardware and
 //! software runs, software error counters; USB4 v2.0 §8.3.2.4).
 //!
@@ -254,6 +257,27 @@ pub enum Error {
     /// NVM write/authenticate was attempted on a cable retimer;
     /// firmware update is an on-board-retimer operation.
     CableRetimer,
+    /// A retimer firmware update was requested for a retimer whose
+    /// vendor has no known NVM image format: only Intel retimers
+    /// (vendor 0x8087) have a validated image layout (Linux
+    /// `retimer_nvm_vendors[]`, nvm.c:273-274).
+    UnsupportedVendor {
+        /// The retimer's vendor ID.
+        vendor_id: u32,
+    },
+    /// The retimer did not authenticate the new image after an
+    /// update (`update_retimer_firmware`): either it reported a
+    /// nonzero NVM authentication status, or it never came back in
+    /// the re-enumerated chain (or reported no status) within the
+    /// rescan attempts.
+    AuthenticationFailed {
+        /// Retimer index that failed authentication.
+        index: u8,
+        /// The reported authentication status when the retimer
+        /// came back with one; `None` when it never came back or
+        /// reported no status.
+        status: Option<u32>,
+    },
     /// A caller supplied an out-of-range argument (no USB4
     /// capability, empty or oversized transfer).
     InvalidArgument,
@@ -992,6 +1016,162 @@ pub async fn authenticate_and_rescan(
     scan_link(ctl, route, port).await
 }
 
+/// Intel vendor ID for retimer NVM upgrades: the only entry in
+/// Linux's `retimer_nvm_vendors[]` (nvm.c:273-274).
+pub const INTEL_VENDOR_ID: u32 = 0x8087;
+/// Intel NVM digital-section device-ID offset within the header
+/// (Linux `INTEL_NVM_DEVID`, nvm.c:20).
+const INTEL_NVM_DEVID: usize = 0x05;
+/// Intel NVM header alignment: the digital-section start must be
+/// 4K-aligned (Linux `intel_retimer_nvm_validate`, nvm.c:240-242).
+const INTEL_NVM_HDR_ALIGN: usize = 4096;
+/// Retimer re-enumeration attempts after authentication
+/// ([`update_retimer_firmware`]): the retimer restarts on the new
+/// image and is not addressable until it comes back.
+const AUTH_RESCAN_ATTEMPTS: u8 = 3;
+/// Delay between re-enumeration attempts after authentication.
+const AUTH_RESCAN_RETRY_MS: u64 = 1000;
+
+/// Validate an Intel retimer NVM image and return the byte offset
+/// of the digital section — the data to write — as Linux
+/// `intel_retimer_nvm_validate` (nvm.c:223-262) does: the FARB
+/// pointer (u32 at 0, low 24 bits) must point inside the image
+/// with room for the device ID, the digital-section start must be
+/// 4K-aligned, the digital-section size (u16 at the header) must
+/// fit inside the image, and the device ID (u16 at header +
+/// `INTEL_NVM_DEVID`) must match the retimer's product ID.
+/// Failures are [`Error::InvalidArgument`] (Linux -EINVAL).
+/// Non-Intel retimers are refused by the caller before this runs.
+fn intel_nvm_data_start(image: &[u8], product_id: u32) -> Result<usize, Error> {
+    if image.len() < 4 {
+        return Err(Error::InvalidArgument);
+    }
+    let hdr_size =
+        (u32::from_le_bytes([image[0], image[1], image[2], image[3]]) & 0xffffff) as usize;
+    if hdr_size + INTEL_NVM_DEVID + 2 >= image.len() {
+        return Err(Error::InvalidArgument);
+    }
+    if hdr_size % INTEL_NVM_HDR_ALIGN != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let ds_size = u16::from_le_bytes([image[hdr_size], image[hdr_size + 1]]) as usize;
+    if ds_size >= image.len() {
+        return Err(Error::InvalidArgument);
+    }
+    let device = u16::from_le_bytes([
+        image[hdr_size + INTEL_NVM_DEVID],
+        image[hdr_size + INTEL_NVM_DEVID + 1],
+    ]) as u32;
+    if device != product_id {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(hdr_size)
+}
+
+/// Update one on-board retimer's NVM firmware with a
+/// caller-supplied image — the #1122 item 1 orchestration.
+///
+/// Linux's answer to image supply and policy (v7.4-rc5): the image
+/// comes from userspace (fwupd) through the `tb_nvm` sysfs binary
+/// attribute (`tb_retimer_nvm_add`, retimer.c:78-98); there is no
+/// in-kernel image store and no in-kernel provenance or signature
+/// policy — the kernel validates the image format
+/// (`intel_retimer_nvm_validate`, nvm.c:223-262) and the hardware
+/// authenticates the signature. NARF has no sysfs surface, so the
+/// image arrives here as a caller-supplied buffer — the same
+/// boundary, with the same division of labour: this function
+/// validates the format, the retimer authenticates the image.
+///
+/// The sequence mirrors the `nvm_authenticate` sysfs store
+/// (retimer.c:251-310) in its WRITE_AND_AUTHENTICATE form:
+/// validate the image, write the digital section at NVM offset 0
+/// (`tb_retimer_nvm_validate_and_write`, retimer.c:116-135),
+/// trigger authentication (`tb_retimer_nvm_authenticate`,
+/// retimer.c:138-169), wait the restart settle
+/// ([`AUTH_RESTART_SETTLE_MS`]), then re-enumerate the link and
+/// check the authenticated retimer's fresh `auth_status` is 0 —
+/// the post-authentication bookkeeping ([`authenticate_and_rescan`]
+/// documents the same read-back). The re-enumeration is retried up
+/// to [`AUTH_RESCAN_ATTEMPTS`] times, [`AUTH_RESCAN_RETRY_MS`]
+/// apart: a retimer that has not come back yet (absent from the
+/// fresh chain, or reporting no status) is retried, while a
+/// reported nonzero status fails at once — the outcome is known
+/// and retrying cannot change it.
+///
+/// The caller supplies the retimer as enumerated on the link
+/// (typically from the domain snapshot's `Port::retimers`); the
+/// port must be online so the sideband channel is up — for a
+/// link-down update the caller enumerates with [`scan_link_down`]
+/// first and passes that retimer. Cable retimers are refused
+/// ([`Error::CableRetimer`]); non-Intel retimers are refused
+/// ([`Error::UnsupportedVendor`]) because no other vendor has a
+/// validated image layout.
+///
+/// Returns the fresh chain, so the caller can publish it against
+/// the link the way the periodic topology scan does.
+pub async fn update_retimer_firmware(
+    ctl: &mut impl Config,
+    route: u64,
+    port: &super::topology::Port,
+    retimer: &Retimer,
+    image: &[u8],
+) -> Result<Vec<Retimer>, Error> {
+    if retimer.cable {
+        return Err(Error::CableRetimer);
+    }
+    if retimer.vendor_id != INTEL_VENDOR_ID {
+        return Err(Error::UnsupportedVendor {
+            vendor_id: retimer.vendor_id,
+        });
+    }
+    let hdr_size = intel_nvm_data_start(image, retimer.product_id)?;
+    nvm_write(ctl, route, port, retimer, 0, &image[hdr_size..]).await?;
+    nvm_authenticate(ctl, route, port, retimer).await?;
+    narf_time::SleepUntil::new(narf_time::Deadline::after_ms(AUTH_RESTART_SETTLE_MS).as_instant())
+        .await;
+    let mut attempt = 0;
+    loop {
+        match scan_link(ctl, route, port).await {
+            Ok(chain) => {
+                match chain
+                    .iter()
+                    .find(|r| r.index == retimer.index)
+                    .and_then(|r| r.auth_status)
+                {
+                    Some(0) => return Ok(chain),
+                    Some(status) => {
+                        return Err(Error::AuthenticationFailed {
+                            index: retimer.index,
+                            status: Some(status),
+                        });
+                    }
+                    // Not back yet, or no status to confirm: retry
+                    // until the attempts run out.
+                    None => {
+                        attempt += 1;
+                        if attempt >= AUTH_RESCAN_ATTEMPTS {
+                            return Err(Error::AuthenticationFailed {
+                                index: retimer.index,
+                                status: None,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                attempt += 1;
+                if attempt >= AUTH_RESCAN_ATTEMPTS {
+                    return Err(e);
+                }
+            }
+        }
+        narf_time::SleepUntil::new(
+            narf_time::Deadline::after_ms(AUTH_RESCAN_RETRY_MS).as_instant(),
+        )
+        .await;
+    }
+}
+
 /// Which receiver lanes a lane-margining run covers (USB4 §8.3.2.4;
 /// Linux `enum usb4_margining_lane`). The value is the Metadata
 /// lanes field itself: a single receiver lane, or 7 for all lanes
@@ -1616,6 +1796,10 @@ mod tests {
         pending_load: Option<(Load, u8, u8)>,
         window: [u32; SB_DATA_DWORDS],
         stuck_pnd: bool,
+        /// One-shot transient: the next read of the router's Link
+        /// Configuration register answers No Response, so the scan
+        /// in flight fails once and its caller retries.
+        drop_next_link_conf_read: bool,
         cs1_writes: Vec<u32>,
         inbound_attempts: u8,
         /// Every opcode written to an SB Opcode register, in
@@ -1647,6 +1831,7 @@ mod tests {
                 pending_load: None,
                 window: [0; SB_DATA_DWORDS],
                 stuck_pnd: false,
+                drop_next_link_conf_read: false,
                 cs1_writes: Vec::new(),
                 inbound_attempts: 0,
                 op_log: Vec::new(),
@@ -1734,6 +1919,12 @@ mod tests {
                     }
                     _ => {}
                 }
+            } else if load == Load::Router && reg == SB_LINK_CONF && self.drop_next_link_conf_read {
+                // One-shot transient: the router's Link
+                // Configuration read answers No Response once, so
+                // the scan in flight fails and its caller retries.
+                self.drop_next_link_conf_read = false;
+                self.outcome_nr = true;
             } else {
                 let rc = self.device_mut(load).is_some_and(|device| device.rc_reads);
                 if rc {
@@ -2534,4 +2725,202 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/thunderbolt/retimer", usb4_retimer_post_auth_rescan);
+
+    /// A well-formed Intel retimer NVM image for `product`: FARB
+    /// pointer `hdr_size`, digital-section size `data_len`, device
+    /// ID `product`, and a recognisable data pattern after the
+    /// 7-byte digital-section head.
+    fn intel_image(product: u16, hdr_size: usize, data_len: usize) -> Vec<u8> {
+        let mut image = alloc::vec![0u8; hdr_size + data_len];
+        for (i, byte) in image[hdr_size..].iter_mut().enumerate() {
+            *byte = (i as u8) ^ 0x5a;
+        }
+        image[0..4].copy_from_slice(&(hdr_size as u32).to_le_bytes());
+        image[hdr_size..hdr_size + 2].copy_from_slice(&(data_len as u16).to_le_bytes());
+        image[hdr_size + 5..hdr_size + 7].copy_from_slice(&product.to_le_bytes());
+        image
+    }
+
+    /// The #1122 item 1 orchestration end to end (Linux
+    /// `tb_retimer_nvm_validate_and_write` + `nvm_authenticate`
+    /// store, retimer.c:116-135, 251-310): a valid Intel image
+    /// validates, its digital section lands at NVM offset 0,
+    /// authentication succeeds, and the fresh chain records a
+    /// clean `auth_status`.
+    fn usb4_retimer_firmware_update() -> TestResult {
+        let mut m = SbModel::new();
+        let mut on_board = device(0x8087, 0x1111, 0x0001_0000, true, 0x03);
+        on_board.sector_size = 0x1000;
+        on_board.nvm = alloc::vec![0; 0x1000];
+        m.retimers = alloc::vec![on_board];
+        let port = link_port();
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("firmware-update fixture chain did not enumerate"),
+        };
+        let rt = &chain[0];
+        let image = intel_image(0x1111, 0x1000, 64);
+        let chain = match run(update_retimer_firmware(&mut m, 0, &port, rt, &image)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("firmware update failed"),
+        };
+        if chain.len() != 1
+            || chain[0].index != 1
+            || chain[0].product_id != 0x1111
+            || chain[0].auth_status != Some(0)
+        {
+            return TestResult::Fail("fresh chain did not record a clean auth status");
+        }
+        if m.retimers[0].nvm[..64] != image[0x1000..] {
+            return TestResult::Fail("digital section did not land at NVM offset 0");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/thunderbolt/retimer", usb4_retimer_firmware_update);
+
+    /// The image validation refuses every malformed or mismatched
+    /// image before any NVM traffic (Linux
+    /// `intel_retimer_nvm_validate`, nvm.c:223-262), and the vendor
+    /// and cable gates refuse before validation: a non-Intel
+    /// retimer has no validated image layout, a cable retimer takes
+    /// no firmware update.
+    fn usb4_retimer_firmware_update_validation() -> TestResult {
+        let mut m = SbModel::new();
+        let mut on_board = device(0x8087, 0x1111, 0x0001_0000, true, 0x03);
+        on_board.sector_size = 0x1000;
+        on_board.nvm = alloc::vec![0; 0x1000];
+        m.retimers = alloc::vec![on_board];
+        let port = link_port();
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("validation fixture chain did not enumerate"),
+        };
+        let rt = &chain[0];
+        let good = intel_image(0x1111, 0x1000, 64);
+        // Empty, truncated, misaligned, oversized digital section,
+        // and device-mismatched images are all InvalidArgument.
+        let mut truncated = good.clone();
+        truncated.truncate(0x1000);
+        let misaligned = intel_image(0x1111, 0x1001, 64);
+        let mut big_ds = good.clone();
+        big_ds[0x1000..0x1002].copy_from_slice(&(0x1040u16).to_le_bytes());
+        for image in [
+            Vec::new(),
+            truncated,
+            misaligned,
+            big_ds,
+            intel_image(0x2222, 0x1000, 64),
+        ] {
+            if run(update_retimer_firmware(&mut m, 0, &port, rt, &image))
+                != Err(Error::InvalidArgument)
+            {
+                return TestResult::Fail("malformed image was not InvalidArgument");
+            }
+        }
+        if m.retimers[0].nvm.iter().any(|b| *b != 0) {
+            return TestResult::Fail("a refused image still wrote NVM");
+        }
+        // A non-Intel retimer has no validated image layout.
+        let mut m = SbModel::new();
+        m.retimers = alloc::vec![device(0x0451, 0x2222, 0x0002_0000, true, 0x03)];
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("non-Intel fixture chain did not enumerate"),
+        };
+        let image = intel_image(0x2222, 0x1000, 64);
+        if run(update_retimer_firmware(&mut m, 0, &port, &chain[0], &image))
+            != Err(Error::UnsupportedVendor { vendor_id: 0x0451 })
+        {
+            return TestResult::Fail("non-Intel retimer was not UnsupportedVendor");
+        }
+        // A cable retimer refuses before any traffic.
+        let mut m = SbModel::new();
+        let mut cable_dev = device(0x8087, 0x1111, 0x0001_0000, true, 0x03);
+        cable_dev.cable = true;
+        m.retimers = alloc::vec![cable_dev];
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("cable fixture chain did not enumerate"),
+        };
+        if run(update_retimer_firmware(&mut m, 0, &port, &chain[0], &good))
+            != Err(Error::CableRetimer)
+        {
+            return TestResult::Fail("cable retimer was not CableRetimer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/retimer",
+        usb4_retimer_firmware_update_validation
+    );
+
+    /// A retimer that reports a nonzero authentication status after
+    /// the update fails the orchestration with the typed status —
+    /// the write still happened, the image just did not
+    /// authenticate — and the fresh chain is not returned as a
+    /// success.
+    fn usb4_retimer_firmware_update_auth_failure() -> TestResult {
+        let mut m = SbModel::new();
+        let mut on_board = device(0x8087, 0x1111, 0x0001_0000, true, 0x03);
+        on_board.sector_size = 0x1000;
+        on_board.nvm = alloc::vec![0; 0x1000];
+        on_board.auth_code = 0x2a;
+        m.retimers = alloc::vec![on_board];
+        let port = link_port();
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("auth-failure fixture chain did not enumerate"),
+        };
+        let rt = &chain[0];
+        let image = intel_image(0x1111, 0x1000, 64);
+        if run(update_retimer_firmware(&mut m, 0, &port, rt, &image))
+            != Err(Error::AuthenticationFailed {
+                index: 1,
+                status: Some(0x2a),
+            })
+        {
+            return TestResult::Fail("failed authentication was not AuthenticationFailed");
+        }
+        if m.retimers[0].nvm[..64] != image[0x1000..] {
+            return TestResult::Fail("failed-auth image was not written before authenticating");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/retimer",
+        usb4_retimer_firmware_update_auth_failure
+    );
+
+    /// A re-enumeration that fails once (the retimer has not come
+    /// back yet) is retried and the update still succeeds — the
+    /// restart settle plus the retry are what make the update
+    /// robust to a slow restart.
+    fn usb4_retimer_firmware_update_rescan_retries() -> TestResult {
+        let mut m = SbModel::new();
+        let mut on_board = device(0x8087, 0x1111, 0x0001_0000, true, 0x03);
+        on_board.sector_size = 0x1000;
+        on_board.nvm = alloc::vec![0; 0x1000];
+        m.retimers = alloc::vec![on_board];
+        let port = link_port();
+        let chain = match run(scan_link(&mut m, 0, &port)) {
+            Ok(chain) => chain,
+            Err(_) => return TestResult::Fail("retry fixture chain did not enumerate"),
+        };
+        let rt = &chain[0];
+        m.drop_next_link_conf_read = true;
+        let image = intel_image(0x1111, 0x1000, 64);
+        match run(update_retimer_firmware(&mut m, 0, &port, rt, &image)) {
+            Ok(chain) => {
+                if chain.len() != 1 || chain[0].auth_status != Some(0) {
+                    return TestResult::Fail("retried rescan did not record a clean auth status");
+                }
+            }
+            Err(_) => return TestResult::Fail("retried rescan did not recover"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/retimer",
+        usb4_retimer_firmware_update_rescan_retries
+    );
 }
