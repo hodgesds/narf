@@ -6363,6 +6363,8 @@ narf_kernel_test::kernel_test_in!("memory/frame", smoke_lowmem_reserve_sizing);
 /// published reclaim request, the same signal `wake_kswapd` carries.
 #[cfg(feature = "kernel-test")]
 fn smoke_zone_watermark_reserve() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return TestResult::Skip("buddy allocator not initialised");
     }
@@ -6517,6 +6519,8 @@ narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_watermark_reserve);
 /// shape. The saved reserve is restored on every exit path.
 #[cfg(feature = "kernel-test")]
 fn smoke_lowmem_reserve_blocks_wide_mask_dma32_leg() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return TestResult::Skip("buddy allocator not initialised");
     }
