@@ -1790,20 +1790,20 @@ impl AlpsDecoder {
     /// Reconcile one Touchpad frame against the slot table
     /// (Linux `alps_report_mt_data` / `alps_report_semi_mt_data`
     /// + `input_mt_sync_frame`, `drivers/input/mouse/alps.c` /
-    /// `drivers/input/input-mt.c`, v7.4-rc5): assign this
-    /// frame's contacts to slots, give a fresh tracking id to
-    /// every slot that goes live, keep the id of every slot
-    /// that stays live, and record the id of every slot whose
-    /// contact vanished (`released_ids` — Linux
-    /// `input_mt_drop_unused`). Fills `f.tracking_ids` /
-    /// `f.released_ids` and reorders `f.mt` into slot order,
-    /// so `f.mt[slot]` is the contact on that slot; `f.st`
-    /// becomes the pointer-emulation primary for the
-    /// best-match versions (the oldest live contact, Linux
-    /// `input_mt_report_pointer_emulation`). Frames with no
-    /// contacts leave `f.mt` / `f.st` exactly as the version
-    /// decoder set them (the v1/v2 tap-and-drag lift keeps its
-    /// `mt[0] = st` mirror).
+    ///   `drivers/input/input-mt.c`, v7.4-rc5): assign this
+    ///   frame's contacts to slots, give a fresh tracking id to
+    ///   every slot that goes live, keep the id of every slot
+    ///   that stays live, and record the id of every slot whose
+    ///   contact vanished (`released_ids` — Linux
+    ///   `input_mt_drop_unused`). Fills `f.tracking_ids` /
+    ///   `f.released_ids` and reorders `f.mt` into slot order,
+    ///   so `f.mt[slot]` is the contact on that slot; `f.st`
+    ///   becomes the pointer-emulation primary for the
+    ///   best-match versions (the oldest live contact, Linux
+    ///   `input_mt_report_pointer_emulation`). Frames with no
+    ///   contacts leave `f.mt` / `f.st` exactly as the version
+    ///   decoder set them (the v1/v2 tap-and-drag lift keeps its
+    ///   `mt[0] = st` mirror).
     fn track_frame(&mut self, f: &mut AlpsFields) {
         // Live-contact count per version (Linux report counts):
         // v7 reports `alps_get_mt_count(f->mt)` — the non-zero
@@ -1905,11 +1905,11 @@ impl AlpsDecoder {
         if matches!(self.version(), AlpsVersion::V7 | AlpsVersion::V8) {
             let mut oldest: Option<usize> = None;
             let mut oldid = self.next_tracking_id;
-            for s in 0..ALPS_MAX_TOUCHES {
-                if let Some(id) = tracking_ids[s] {
-                    if (id - oldid) & ALPS_TRKID_SGN != 0 {
+            for (s, slot) in tracking_ids.iter().enumerate() {
+                if let Some(id) = slot {
+                    if (*id - oldid) & ALPS_TRKID_SGN != 0 {
                         oldest = Some(s);
-                        oldid = id;
+                        oldid = *id;
                     }
                 }
             }
