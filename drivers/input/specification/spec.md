@@ -72,6 +72,29 @@ between trios. The single-touch axes follow the oldest live contact
 (`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
 packets carry no touchpad frame and leave the slot table untouched.
 
+Delivery gating (issue #2824): a report reaches an evdev node only while a
+reader has that node open — the NARF analogue of Linux `i2c_hid_open` /
+`i2c_hid_close` setting `I2C_HID_STARTED` (`drivers/hid/i2c-hid/i2c-hid-core.c`,
+v7.4-rc5). The transport-level STARTED gate on bus I/O (issue #2814) is
+separate; this gates delivery. The gate is per node and covers only the
+evdev-node dispatch: the global-ring feeds (the fb cursor pump's pointer
+ring) and the hidraw tee stay live — the ring's consumers are always-open
+in-kernel handlers, and the hidraw bridge already drops reports while no fd
+is open. Evdev-only pumps (keyboard, consumer, PTP) skip the call while
+closed, freezing their diff baseline; pumps that take `Option<&DeviceNode>`
+(touchscreen, pen, RMI, Elan) receive `None`, which keeps the shared slot
+bookkeeping and global-ring stream advancing and skips only the node
+dispatch, so the next frame after open re-reports every live contact.
+
+LED output (issue #2824): the pump registers the LED sink
+(`DeviceNode::set_led_sink`) on its keyboard and Elan-mute-LED nodes; an
+LED-state change wakes every live I2C-HID pump, and a wake that produces no
+input report flushes the pending LED output (diffed against the last driven
+state, so an unchanged state touches no bus). LED changes therefore reach
+the device on demand — userspace `EV_LED` write, lock-key press, or LED-class
+brightness write — instead of waiting for the next input report of the
+matching class.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not
