@@ -826,7 +826,9 @@ impl RmiProbe {
         // F$11 sensor limits, same best-effort shape: the Y
         // flip (issue #2789) needs the F$11 maxima on F$11-only
         // parts.
-        let f11_sensor = f11.as_ref().and_then(|f| decode_f11_sensor(transport, f));
+        let f11_sensor = f11
+            .as_ref()
+            .and_then(|f| decode_f11_sensor(transport, f).ok());
         Ok(Self {
             table,
             product,
