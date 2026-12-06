@@ -2022,6 +2022,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
                 y,
                 pressure: hw.z as i32,
                 state,
+                distance: 0,
             }));
         }
     }
@@ -2049,6 +2050,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             y: slots[0].y,
             pressure: None,
             touch_major: None,
+            distance: None,
         },
         MtContactUpdate {
             slot: 1,
@@ -2058,6 +2060,7 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             y: slots[1].y,
             pressure: None,
             touch_major: None,
+            distance: None,
         },
     ];
     mt.dispatch_frame(node_ref, &updates, hw.left, hw.right, false);
@@ -2165,6 +2168,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
         y: 0,
         pressure: None,
         touch_major: None,
+        distance: None,
     };
     let mut updates = [blank; 4];
     let mut n_updates = 0;
@@ -2188,6 +2192,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                             y: slots[i].y,
                             pressure: Some(pressures[i] as i32),
                             touch_major: None,
+                            distance: None,
                         };
                         n_updates += 1;
                         let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -2198,6 +2203,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                             y: slots[i].y,
                             pressure: pressures[i] as i32,
                             state: TouchState::Move,
+                            distance: 0,
                         }));
                         next_slots[s] = slots[i];
                         next_ids[s] = Some(id);
@@ -2216,6 +2222,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    distance: None,
                 };
                 n_updates += 1;
                 updates[n_updates] = MtContactUpdate {
@@ -2226,6 +2233,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: slots[i].y,
                     pressure: Some(pressures[i] as i32),
                     touch_major: None,
+                    distance: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -2236,6 +2244,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: last_y,
                     pressure: 0,
                     state: TouchState::Up,
+                    distance: 0,
                 }));
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot: s as u8,
@@ -2245,6 +2254,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: slots[i].y,
                     pressure: pressures[i] as i32,
                     state: TouchState::Down,
+                    distance: 0,
                 }));
                 next_slots[s] = slots[i];
                 next_ids[s] = Some(id);
@@ -2258,6 +2268,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    distance: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -2268,6 +2279,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                     y: last_y,
                     pressure: 0,
                     state: TouchState::Up,
+                    distance: 0,
                 }));
             }
         } else if let Some(i) = contact {
@@ -2281,6 +2293,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                 y: slots[i].y,
                 pressure: Some(pressures[i] as i32),
                 touch_major: None,
+                distance: None,
             };
             n_updates += 1;
             let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -2291,6 +2304,7 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
                 y: slots[i].y,
                 pressure: pressures[i] as i32,
                 state: TouchState::Down,
+                distance: 0,
             }));
             next_slots[s] = slots[i];
             next_ids[s] = Some(id);
@@ -2811,6 +2825,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
                     0
                 },
                 state,
+                distance: 0,
             }));
         }
     }
@@ -2837,6 +2852,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         y: 0,
         pressure: None,
         touch_major: None,
+        distance: None,
     }; 5];
     for (slot, s) in frame.slots.iter().enumerate() {
         updates[slot] = MtContactUpdate {
@@ -2851,6 +2867,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
                 None
             },
             touch_major: None,
+            distance: None,
         };
     }
     mt.dispatch_frame(node_ref, &updates, frame.left, frame.right, false);
@@ -3534,6 +3551,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         y: 0,
         pressure: None,
         touch_major: None,
+        distance: None,
     }; 8];
     let mut n_updates = 0usize;
     for slot in 0..4 {
@@ -3560,6 +3578,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y,
                 pressure: f.pressure,
                 state,
+                distance: 0,
             }));
             alps.prev_pos[slot] = (x, y);
             updates[n_updates] = MtContactUpdate {
@@ -3570,6 +3589,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y,
                 pressure: Some(f.pressure),
                 touch_major: None,
+                distance: None,
             };
             n_updates += 1;
         } else if was_live {
@@ -3586,6 +3606,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y,
                 pressure: 0,
                 state: TouchState::Up,
+                distance: 0,
             }));
             updates[n_updates] = MtContactUpdate {
                 slot,
@@ -3595,6 +3616,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y: 0,
                 pressure: None,
                 touch_major: None,
+                distance: None,
             };
             n_updates += 1;
         }
