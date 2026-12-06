@@ -127,6 +127,28 @@ pub fn efi_memory_map() -> Option<&'static [narf_efi::runtime::EfiMemoryDescript
     Some(&map[..len])
 }
 
+/// Mutable view of the preserved final EFI memory map, for the
+/// one-shot `SetVirtualAddressMap` transition to fill in
+/// `VirtualStart` for the runtime descriptors. `None` before
+/// `parse_raw` runs and on protocols that carry no map.
+///
+/// # Safety
+/// Single-threaded boot path: called once from `enter_virtual_mode`
+/// before any reader runs, while no other reference to the store
+/// exists. The caller must not retain the slice past the SVAM call.
+pub unsafe fn efi_memory_map_mut() -> Option<&'static mut [narf_efi::runtime::EfiMemoryDescriptor]>
+{
+    // SAFETY: caller contract — single writer before any reader.
+    let len = unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_LEN) };
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `len` is only ever written by `record_efi_memory_map`
+    // after the store was filled; the range is within the static.
+    let map = unsafe { &mut *core::ptr::addr_of_mut!(EFI_MEMORY_MAP) };
+    Some(&mut map[..len])
+}
+
 /// Mutable view of the descriptor store itself, for the per-arch
 /// `parse_raw` to fill directly (avoids a 40 KiB stack copy of the
 /// map). The caller records the result with
