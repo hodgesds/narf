@@ -52,6 +52,26 @@ touchscreen takes the touchscreen path and a Goodix PTP touchpad takes the
 PTP path by descriptor alone (issue #2822). Bind-time matching (which ACPI
 IDs enter the pump at all) is a separate concern; see issue #2813.
 
+ALPS PS/2 touchpad slot tracking (`alps::AlpsDecoder`, Linux
+`drivers/input/mouse/alps.c` + `drivers/input/input-mt.c`, v7.4-rc5): the
+decoder owns a slot table of `ALPS_MAX_TOUCHES` (4) slots, one tracking id per
+live slot, and a monotonic id counter (`input_mt_new_trkid`: `trkid++ &
+TRKID_MAX`, `TRKID_MAX` 0xffff). Every Touchpad frame reports per-slot
+tracking ids (`AlpsFields::tracking_ids`) and the ids released in that frame
+(`released_ids`, Linux `input_mt_drop_unused`); a slot that goes live gets a
+fresh id, a slot that stays live keeps its id, and a re-touch never reuses the
+previous contact's id. v7/v8 assign contacts to slots by best match (Linux
+`input_mt_assign_slots`, dmax 0), so a surviving contact keeps its slot when
+the other finger lifts; v3/v4/v5 use fixed positional slots 0/1 and v1/v2/v6
+the single slot 0 (Linux semi-MT / single-touch reporting). The v7 slot count
+is the non-zero `mt` count (`alps_get_mt_count`), never `fingers` (a MULTI
+packet reports 3–6 fingers but only two positions); v8 clamps to 4. v4
+intermediate packets carry the previous trio's finger count and contact
+positions (Linux `priv->f` persists), so the second touch does not flicker
+between trios. The single-touch axes follow the oldest live contact
+(`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
+packets carry no touchpad frame and leave the slot table untouched.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not

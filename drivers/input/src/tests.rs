@@ -13081,6 +13081,227 @@ mod alps_smokes {
     }
     kernel_test_in!("drivers/input/alps", smoke_alps_decode_v8);
 
+    fn smoke_alps_slot_tracking_v7() -> TestResult {
+        // Slot table + tracking ids + release synthesis, v7
+        // (Linux `alps_report_mt_data` + `input_mt_assign_slots`
+        // + `input_mt_drop_unused`): a surviving contact keeps
+        // its slot and id when the other finger lifts, the
+        // lifted slot is released with its old id, and a
+        // re-touch gets a fresh id.
+        let mut dec = AlpsDecoder::new(ALPS_V7_PROTOCOL);
+        // TWO, two fingers: A=(1000,1047), B=(1504,800).
+        // Bytes hand-computed from `finger_coords_v7` (same
+        // A as `smoke_alps_decode_v7`): mt[0].x = 1000 needs
+        // p2=0x5f (bit 6 set for the packet-byte check) and
+        // p3=0x58; mt[1]=(1504,800) needs p4=0xde (bit 6 set
+        // for the TWO id) and p5=0x8d.
+        let two = [0x48, 0x7d, 0x5f, 0x58, 0xde, 0x8d];
+        let f = match touchpad_fields(dec.decode(&two)) {
+            Some(f) => f,
+            None => return TestResult::Fail("v7 TWO packet produced no report"),
+        };
+        if f.fingers != 2 || f.mt[0].x != 1000 || f.mt[0].y != 1047 {
+            return TestResult::Fail("v7 TWO mt[0]/fingers wrong");
+        }
+        if f.mt[1].x != 1504 || f.mt[1].y != 800 {
+            return TestResult::Fail("v7 TWO mt[1] wrong");
+        }
+        if f.tracking_ids != [Some(0), Some(1), None, None] {
+            return TestResult::Fail("v7 TWO must open slots 0/1 with fresh ids 0/1");
+        }
+        if f.released_ids != [None; 4] {
+            return TestResult::Fail("v7 TWO must release nothing");
+        }
+        // TWO, only A left (same packet as
+        // `smoke_alps_decode_v7`): A keeps slot 0 and id 0;
+        // B's slot is released with id 1.
+        let f = match touchpad_fields(dec.decode(&[0xc8, 0x7d, 0x5f, 0xd8, 0xff, 0xbf])) {
+            Some(f) => f,
+            None => return TestResult::Fail("v7 one-finger TWO produced no report"),
+        };
+        if f.fingers != 1 || f.mt[0].x != 1000 || f.mt[0].y != 1047 {
+            return TestResult::Fail("v7 one-finger TWO mt[0]/fingers wrong");
+        }
+        if f.tracking_ids != [Some(0), None, None, None] {
+            return TestResult::Fail("surviving contact must keep slot 0 and id 0");
+        }
+        if f.released_ids != [None, Some(1), None, None] {
+            return TestResult::Fail("lifted slot must release with its old id 1");
+        }
+        // B returns: slot 1 reopens with a FRESH id, never
+        // the previous contact's id 1.
+        let f = match touchpad_fields(dec.decode(&two)) {
+            Some(f) => f,
+            None => return TestResult::Fail("v7 re-touch TWO produced no report"),
+        };
+        if f.tracking_ids != [Some(0), Some(2), None, None] {
+            return TestResult::Fail("re-touch must get a fresh id on the reused slot");
+        }
+        if f.released_ids != [None; 4] {
+            return TestResult::Fail("v7 re-touch TWO must release nothing");
+        }
+        // IDLE releases every live slot with its id.
+        let f = match touchpad_fields(dec.decode(&[0x48, 0x00, 0x40, 0x48, 0x00, 0x00])) {
+            Some(f) => f,
+            None => return TestResult::Fail("v7 IDLE produced no report"),
+        };
+        if f.fingers != 0 || f.tracking_ids != [None; 4] {
+            return TestResult::Fail("v7 IDLE must report zero live slots");
+        }
+        if f.released_ids != [Some(0), Some(2), None, None] {
+            return TestResult::Fail("v7 IDLE must release both slots with their ids");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_slot_tracking_v7);
+
+    fn smoke_alps_slot_tracking_v8() -> TestResult {
+        // Slot table + best-match assignment, v8 (Linux
+        // `alps_report_mt_data` + `input_mt_assign_slots`):
+        // contacts follow their nearest slot, not their wire
+        // order, and a lifted slot releases with its old id.
+        let mut dec = AlpsDecoder::new(ALPS_V8_PROTOCOL);
+        // ONE: mt[0]=(1000,800) — slot 0, id 0.
+        let f = match touchpad_fields(dec.decode(&[0x38, 0xed, 0x00, 0x88, 0x0c, 0x60])) {
+            Some(f) => f,
+            None => return TestResult::Fail("v8 ONE packet produced no report"),
+        };
+        if f.fingers != 1 || f.mt[0].x != 1000 || f.mt[0].y != 800 {
+            return TestResult::Fail("v8 ONE mt[0]/fingers wrong");
+        }
+        if f.tracking_ids != [Some(0), None, None, None] {
+            return TestResult::Fail("v8 ONE must open slot 0 with id 0");
+        }
+        // TWO (standard macros): wire order (96,192),
+        // (320,384) — but the live slot 0 sits at (1000,800),
+        // nearest (320,384), so that contact takes slot 0
+        // (keeping id 0) and (96,192) takes slot 1 (id 1).
+        let f = match touchpad_fields(dec.decode(&[0x1b, 0x01, 0x06, 0x1a, 0x08, 0x0c])) {
+            Some(f) => f,
+            None => return TestResult::Fail("v8 TWO packet produced no report"),
+        };
+        if f.fingers != 2 || f.mt[0].x != 320 || f.mt[0].y != 384 {
+            return TestResult::Fail("v8 TWO mt[0] must be the contact nearest slot 0");
+        }
+        if f.mt[1].x != 96 || f.mt[1].y != 192 {
+            return TestResult::Fail("v8 TWO mt[1] wrong");
+        }
+        if f.tracking_ids != [Some(0), Some(1), None, None] {
+            return TestResult::Fail("v8 TWO must keep id 0 on slot 0 and open id 1 on slot 1");
+        }
+        // ONE again at (1000,800): nearest slot 0, so slot 0
+        // keeps id 0 and slot 1 releases with id 1.
+        let f = match touchpad_fields(dec.decode(&[0x38, 0xed, 0x00, 0x88, 0x0c, 0x60])) {
+            Some(f) => f,
+            None => return TestResult::Fail("v8 second ONE produced no report"),
+        };
+        if f.fingers != 1 || f.mt[0].x != 1000 || f.mt[0].y != 800 {
+            return TestResult::Fail("v8 second ONE mt[0]/fingers wrong");
+        }
+        if f.tracking_ids != [Some(0), None, None, None] {
+            return TestResult::Fail("v8 second ONE must keep slot 0 and id 0");
+        }
+        if f.released_ids != [None, Some(1), None, None] {
+            return TestResult::Fail("v8 second ONE must release slot 1 with id 1");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_slot_tracking_v8);
+
+    fn smoke_alps_slot_tracking_v4_carry() -> TestResult {
+        // v4 intermediate packets carry the previous trio's
+        // finger count and second-touch corner (Linux `priv->f`
+        // persists): the second touch must not flicker off
+        // between trios, and its slot must keep its id.
+        let mut dec = AlpsDecoder::new(ALPS_V4_PROTOCOL);
+        let p1 = [0x8f, 0x3e, 0x32, 0x20, 0x01, 0x3c, 0x46, 0x18];
+        let p2 = [0x8f, 0x3e, 0x32, 0x20, 0x01, 0x3c, 0x00, 0x78];
+        let p3 = [0x8f, 0x3e, 0x32, 0x20, 0x01, 0x3c, 0x00, 0x00];
+        for p in [&p1, &p2] {
+            if touchpad_fields(dec.decode(p)).is_none() {
+                return TestResult::Fail("v4 fragment produced no report");
+            }
+        }
+        let f = match touchpad_fields(dec.decode(&p3)) {
+            Some(f) => f,
+            None => return TestResult::Fail("v4 third packet produced no report"),
+        };
+        if f.fingers != 2 || f.mt[1].x != 500 || f.mt[1].y != 210 {
+            return TestResult::Fail("v4 third packet must report two fingers");
+        }
+        if f.tracking_ids != [Some(0), Some(1), None, None] {
+            return TestResult::Fail("v4 trio must open slots 0/1 with ids 0/1");
+        }
+        // Next trio's intermediate packets: same count, same
+        // second-touch corner, same ids — no release, no
+        // re-down.
+        for p in [&p1, &p2] {
+            let f = match touchpad_fields(dec.decode(p)) {
+                Some(f) => f,
+                None => return TestResult::Fail("v4 next-trio fragment produced no report"),
+            };
+            if f.fingers != 2 || f.mt[0].x != 1000 || f.mt[0].y != 800 {
+                return TestResult::Fail("v4 fragment must carry the trio's first contact");
+            }
+            if f.mt[1].x != 500 || f.mt[1].y != 210 {
+                return TestResult::Fail("v4 fragment must carry the trio's second contact");
+            }
+            if f.tracking_ids != [Some(0), Some(1), None, None] {
+                return TestResult::Fail("v4 fragment must keep both slots and ids");
+            }
+            if f.released_ids != [None; 4] {
+                return TestResult::Fail("v4 fragment must release nothing");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_slot_tracking_v4_carry);
+
+    fn smoke_alps_slot_tracking_v2_tap_drag() -> TestResult {
+        // v1/v2 tap-and-drag: the synthetic lift releases the
+        // tap's contact with its id, and the drag re-touch
+        // gets a fresh id (the Z>0, Z==0, Z>0 sequence).
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        let mut dec = AlpsDecoder::new(proto);
+        // Tap: ges=1, fin=0 (p2 0x59), x=1500 y=700.
+        let d = dec.decode(&[0xf8, 0x5c, 0x59, 0x56, 0x3c, 0x1e]);
+        let f = match touchpad_fields(d) {
+            Some(f) => f,
+            None => return TestResult::Fail("v2 tap packet produced no report"),
+        };
+        if f.fingers != 1 || f.pressure != 40 {
+            return TestResult::Fail("v2 tap must report one finger at pressure 40");
+        }
+        if f.tracking_ids != [Some(0), None, None, None] {
+            return TestResult::Fail("v2 tap must open slot 0 with id 0");
+        }
+        // Drag: ges=1, fin=1 (p2 0x5b) — lift, then re-touch.
+        let d = dec.decode(&[0xf8, 0x5c, 0x5b, 0x56, 0x3c, 0x1e]);
+        let mut events = d.events.iter().flatten();
+        let lift = match events.next() {
+            Some(AlpsEvent::Touchpad(f)) => *f,
+            _ => return TestResult::Fail("v2 drag must start with a synthetic lift"),
+        };
+        if lift.fingers != 0 || lift.pressure != 0 {
+            return TestResult::Fail("v2 lift must report zero fingers and pressure");
+        }
+        if lift.tracking_ids != [None; 4] || lift.released_ids != [Some(0), None, None, None] {
+            return TestResult::Fail("v2 lift must release slot 0 with id 0");
+        }
+        let f = match events.next() {
+            Some(AlpsEvent::Touchpad(f)) => *f,
+            _ => return TestResult::Fail("v2 drag must follow the lift with a touch"),
+        };
+        if f.fingers != 1 || f.mt[0].x != 1500 || f.mt[0].y != 700 {
+            return TestResult::Fail("v2 drag touch coordinates wrong");
+        }
+        if f.tracking_ids != [Some(1), None, None, None] {
+            return TestResult::Fail("v2 drag re-touch must get a fresh id 1");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_slot_tracking_v2_tap_drag);
+
     fn smoke_alps_decode_v2_interleaved() -> TestResult {
         // 9-byte frame: ALPS head + bare PS/2 + ALPS tail.
         let proto = AlpsProtocol {
@@ -13629,6 +13850,100 @@ mod alps_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_i8042_alps_feed_v6_touchpad);
+
+    fn smoke_i8042_alps_feed_v7_slot_tracking() -> TestResult {
+        // End-to-end slot tracking through the IRQ feed path:
+        // two fingers down (fresh ids 0/1), one lifts (Up
+        // with its old id, the survivor keeps its slot and
+        // id), and the single-touch axes follow the oldest
+        // live contact (Linux `input_mt_report_pointer_emulation`).
+        reset_ring_and_mouse();
+        i8042_mouse::set_alps_protocol(ALPS_V7_PROTOCOL, [0x73, 0x03, 0x14]);
+        // TWO, two fingers: A=(1000,1047), B=(1504,800) (same
+        // packet as `smoke_alps_slot_tracking_v7`).
+        feed(&[0x48, 0x7d, 0x5f, 0x58, 0xde, 0x8d]);
+        match pop_touch() {
+            Some(t) => {
+                if t.slot != 0 || t.x != 1000 || t.y != 1047 || t.pressure != 0x30 {
+                    return TestResult::Fail("ALPS v7 first Touch down shape wrong");
+                }
+                if t.state != TouchState::Down || t.tracking_id != Some(0) || t.id != 0 {
+                    return TestResult::Fail("ALPS v7 slot 0 must go down with id 0");
+                }
+            }
+            None => return TestResult::Fail("no Touch event for ALPS v7 first finger"),
+        }
+        match pop_touch() {
+            Some(t) => {
+                if t.slot != 1 || t.x != 1504 || t.y != 800 || t.pressure != 0x30 {
+                    return TestResult::Fail("ALPS v7 second Touch down shape wrong");
+                }
+                if t.state != TouchState::Down || t.tracking_id != Some(1) || t.id != 1 {
+                    return TestResult::Fail("ALPS v7 slot 1 must go down with id 1");
+                }
+            }
+            None => return TestResult::Fail("no Touch event for ALPS v7 second finger"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_X && a.value == 1000 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_X must follow the oldest contact"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_Y && a.value == 1047 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_Y must follow the oldest contact"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_PRESSURE && a.value == 0x30 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_PRESSURE wrong"),
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("ALPS v7 down packet emitted extra events");
+        }
+        // TWO, only B left, reported in mt[1] (p0 0x4f: the
+        // single touch sits in the second slot; the decoder
+        // moves it to mt[0] and the slot table keeps it on
+        // slot 1): A lifts with id 0, B moves with id 1.
+        feed(&[0x4f, 0xff, 0x40, 0x48, 0xde, 0x8d]);
+        match pop_touch() {
+            Some(t) => {
+                if t.slot != 0 || t.x != 1000 || t.y != 1047 || t.pressure != 0 {
+                    return TestResult::Fail("ALPS v7 Touch up shape wrong");
+                }
+                if t.state != TouchState::Up || t.tracking_id != Some(0) || t.id != 0 {
+                    return TestResult::Fail("ALPS v7 slot 0 must lift with its old id 0");
+                }
+            }
+            None => return TestResult::Fail("no Touch Up for ALPS v7 lift"),
+        }
+        match pop_touch() {
+            Some(t) => {
+                if t.slot != 1 || t.x != 1504 || t.y != 800 || t.pressure != 0x30 {
+                    return TestResult::Fail("ALPS v7 surviving Touch move shape wrong");
+                }
+                if t.state != TouchState::Move || t.tracking_id != Some(1) || t.id != 1 {
+                    return TestResult::Fail("ALPS v7 slot 1 must keep id 1 on the move");
+                }
+            }
+            None => return TestResult::Fail("no Touch Move for ALPS v7 survivor"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_X && a.value == 1504 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_X must follow the surviving contact"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_Y && a.value == 800 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_Y must follow the surviving contact"),
+        }
+        match pop_absolute() {
+            Some(a) if a.axis == abs::ABS_PRESSURE && a.value == 0x30 => {}
+            _ => return TestResult::Fail("ALPS v7 ABS_PRESSURE wrong after lift"),
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("ALPS v7 lift packet emitted extra events");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_i8042_alps_feed_v7_slot_tracking);
 
     fn smoke_i8042_alps_negotiated_feed_v3() -> TestResult {
         use crate::psmouse::{alps_info, negotiate_protocol, PsmouseHardware, PsmouseProtocol};
