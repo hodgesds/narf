@@ -116,8 +116,12 @@
 //!      Touchpad reports ride the global ring as `TouchEvent`s (one
 //!      per live slot, with `Down` / `Move` / `Up` state) plus
 //!      single-touch `AbsoluteEvent`s, and evdev via the
-//!      slot-protocol-B emitter (`MtEvdevState`). Trackstick and
-//!      bare-PS/2 packets ride the relative `PointerEvent` path.
+//!      slot-protocol-B emitter (`MtEvdevState`). Trackstick
+//!      packets report on their own evdev node (dev2, Linux
+//!      `alps_init`); bare pass-through packets report on dev2
+//!      for V2 DUALPOINT pads and on the lazily-registered
+//!      bare-mouse node (dev3) otherwise. The legacy ring still
+//!      carries a single-stream `PointerEvent` for both.
 //!      Activation is explicit (`set_alps_protocol`, called from
 //!      `enable_mouse_channel` with the negotiated info); until
 //!      then the 3-byte path below is byte-for-byte the old
@@ -171,9 +175,10 @@ use narf_input::{
     abs,
     btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP, BTN_TOOL_TRIPLETAP},
     evdev::{
-        dispatch_key_to_node, dispatch_pointer_wheel_to_node, dispatch_synaptics_abs_to_node, key,
-        prop, rel, DeviceCaps, DeviceId, DeviceNode, EvdevEvent, EventType, MtContactUpdate,
-        MtEvdevState, ROUTER,
+        dispatch_abs_to_node, dispatch_key_to_node, dispatch_pointer_to_node,
+        dispatch_pointer_wheel_to_node, dispatch_syn_report_to_node,
+        dispatch_synaptics_abs_to_node, key, prop, rel, DeviceCaps, DeviceId, DeviceNode,
+        EvdevEvent, EventType, MtContactUpdate, MtEvdevState, ROUTER,
     },
     push_global, scanout_dims, set_cursor_abs_px, AbsoluteEvent, AxisInfo, InputEvent,
     PointerButtons, PointerEvent, ScrollEvent, TouchEvent, TouchState,
@@ -470,6 +475,56 @@ static MOUSE_EVDEV_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
 static MOUSE_NODE_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// Linux `enum psmouse_type` (`drivers/input/mouse/psmouse.h`,
+/// v7.4-rc5): `PSMOUSE_PS2 = 1`, `PSMOUSE_ALPS = 8` — the
+/// `id.product` values Linux assigns the bare-mouse (dev3) and
+/// trackstick (dev2) devices in `alps_init` /
+/// `alps_do_register_bare_ps2_mouse`.
+const PSMOUSE_PS2_PRODUCT: u16 = 1;
+const PSMOUSE_ALPS_PRODUCT: u16 = 8;
+
+/// Evdev device node for the ALPS trackstick (dev2). Registered
+/// by `init()` when the negotiated pad is DUALPOINT (Linux
+/// `alps_init`); the IRQ path dispatches stick packets here
+/// instead of the pad node.
+static ALPS_DEV2_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Evdev id of the registered trackstick node, if any (see
+/// [`MOUSE_EVDEV_ID`]: the re-probe hook needs it to unregister
+/// the node).
+static ALPS_DEV2_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Raw pointer cache for lock-free IRQ access to dev2.
+static ALPS_DEV2_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Evdev device node for the ALPS bare PS/2 mouse (dev3).
+/// Lazily registered on the first bare pass-through packet
+/// (Linux `alps_report_bare_ps2_packet` +
+/// `alps_register_bare_ps2_mouse` work); see
+/// [`ALPS_DEV3_PENDING`].
+static ALPS_DEV3_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Evdev id of the registered bare-mouse node, if any.
+static ALPS_DEV3_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Raw pointer cache for lock-free IRQ access to dev3.
+static ALPS_DEV3_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// A bare pass-through packet arrived while dev3 was
+/// unregistered. The packet itself produces no evdev event
+/// (Linux drops it — the workqueue registers dev3
+/// asynchronously), and dev3 is registered once the ALPS lock is
+/// dropped (see `maybe_register_alps_dev3`, which mirrors the
+/// workqueue deferral so no router lock is taken under the ALPS
+/// lock).
+static ALPS_DEV3_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Elantech decode state (v3 head stash, v4 finger slots, v1
 /// jumpy-cursor counter). Only ever taken on the IRQ/test feed
 /// path, so IRQ context is safe.
@@ -566,33 +621,30 @@ struct AlpsState {
     /// Last reported position per slot (Up events reuse it —
     /// Linux reports no position on a lift).
     prev_pos: [(i32, i32); 4],
-    /// Last pad-source button levels (`PointerButtons` bits:
-    /// left/right/middle/forward/back) — the levels the most
-    /// recent touchpad packet carried. Pad and stick buttons
-    /// are the same logical buttons (Linux
-    /// `alps_report_buttons`, v7.4-rc5, shares them across
-    /// dev1/dev2); the reported level is the OR of the two
-    /// sources, so a button pressed on one source is not
-    /// cleared by a packet from the other source that does not
-    /// carry it.
-    pad_buttons: u8,
-    /// Last stick-source button levels (left/right/middle) —
-    /// the levels the most recent trackstick / bare-PS/2
-    /// packet carried, the `ts_*` bits of the most recent
-    /// touchpad packet when they ride the pad (v3/v5,
-    /// `AlpsDecoder::stick_buttons_ride_pad`), or a v6
-    /// touchpad packet's buttons (Linux reports those on
-    /// dev2, `AlpsFields::buttons_on_stick`).
-    stick_buttons: u8,
-    /// Touchpad button bitmask in the previous frame
+    /// Per-device button levels (`PointerButtons` bits:
+    /// left/right/middle/forward/back) last reported on each
+    /// evdev node — dev1 is the pad, dev2 the trackstick, dev3
+    /// the bare mouse. Linux `alps_report_buttons`
+    /// (v7.4-rc5) reports each of left/right/middle on the
+    /// device that last reported that button pressed, so a
+    /// button is pressed on at most one device at a time and a
+    /// press on one stream with its release on the other still
+    /// produces the release — on the holding device. The
+    /// v3/v5 `ts_*` bits and the v6 touchpad buttons are
+    /// reported directly on dev2 instead (Linux direct
+    /// `input_report_key` calls), so they can coexist with a
+    /// pad-held button on dev1. Forward/back live on dev1
+    /// only (Linux reports them directly on the pad device).
+    dev1_buttons: u8,
+    dev2_buttons: u8,
+    dev3_buttons: u8,
+    /// Merged button bitmask in the previous frame
     /// (`PointerButtons` bits: left/right/middle/forward/back)
-    /// — the last REPORTED merged (`pad_buttons |
-    /// stick_buttons`) mask, so the ring PointerEvent is pushed
-    /// on change only and the evdev button edges are derived
-    /// from it. Single edge source for the whole ALPS device:
-    /// a button whose press arrived on the pad stream and whose
-    /// release arrives on the stick stream (or vice versa)
-    /// still produces its release edge here.
+    /// — the OR of the three per-device levels above, so the
+    /// ring PointerEvent is pushed on change only. Single
+    /// merged view for the legacy single-stream ring: a button
+    /// pressed on any device reads as pressed here until every
+    /// device holding it releases it.
     prev_buttons: u8,
     /// Last reported v1/v2 four-direction-button levels
     /// (`AlpsFields::extra_buttons` bits 0..3 →
@@ -650,8 +702,9 @@ impl AlpsState {
             mt: None,
             prev_slots: 0,
             prev_pos: [(0, 0); 4],
-            pad_buttons: 0,
-            stick_buttons: 0,
+            dev1_buttons: 0,
+            dev2_buttons: 0,
+            dev3_buttons: 0,
             prev_buttons: 0,
             prev_extra_buttons: 0,
             pending_interleaved: None,
@@ -738,8 +791,9 @@ impl AlpsState {
         self.mt = None;
         self.prev_slots = 0;
         self.prev_pos = [(0, 0); 4];
-        self.pad_buttons = 0;
-        self.stick_buttons = 0;
+        self.dev1_buttons = 0;
+        self.dev2_buttons = 0;
+        self.dev3_buttons = 0;
         self.prev_buttons = 0;
         self.prev_extra_buttons = 0;
         self.pending_interleaved = None;
@@ -1325,6 +1379,24 @@ pub unsafe fn init() -> Result<(), InitError> {
     *MOUSE_EVDEV_NODE.lock() = Some(node_arc);
     *MOUSE_EVDEV_ID.lock() = Some(dev_id);
 
+    // ALPS trackstick (dev2): a DUALPOINT pad gets its own
+    // evdev node at init (Linux `alps_init` registers dev2
+    // unconditionally for DUALPOINT; allocation failure fails
+    // init there — here registration is infallible, so a
+    // DUALPOINT pad always has a stick node after `init()`).
+    // The bare-mouse node (dev3) is lazy (see
+    // `maybe_register_alps_dev3`): no model-table pad routes
+    // bare packets to it yet, so nothing registers it here.
+    if let Some(info) = psmouse::alps_info() {
+        if info.protocol.flags & alps::FLAG_DUALPOINT != 0 {
+            let caps2 = alps_trackstick_caps(&info);
+            let (dev2_id, node2) = ROUTER.register_device(caps2);
+            ALPS_DEV2_PTR.store(Arc::as_ptr(&node2) as *mut DeviceNode, Ordering::Release);
+            *ALPS_DEV2_NODE.lock() = Some(node2);
+            *ALPS_DEV2_ID.lock() = Some(dev2_id);
+        }
+    }
+
     // The recovery worker (issue #2835): drains the
     // resync/reconnect requests the IRQ feed path raises and
     // runs the port I/O in task context. Spawned once; a failed
@@ -1596,8 +1668,10 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             // `ABS_PRESSURE` (the feed path reports `z` on every
             // frame). The MT emitter itself is created by
             // `set_alps_protocol` in `enable_mouse_channel`.
-            // Separate trackstick / bare-mouse devices stay with
-            // #2831 (evdev registration).
+            // The trackstick gets its own evdev node at init
+            // (Linux `alps_init` dev2, `alps_trackstick_caps`);
+            // the bare-mouse node is lazy (Linux dev3, see
+            // `maybe_register_alps_dev3`).
             if let Some(info) = psmouse::alps_info() {
                 let axis = |max: i32| AxisInfo {
                     min: 0,
@@ -1644,9 +1718,94 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                     caps.add_key(key::BTN_2);
                     caps.add_key(key::BTN_3);
                 }
+                // Clickpad (Linux `alps_init`: `INPUT_PROP_BUTTONPAD`
+                // when `ALPS_BUTTONPAD`; the flag itself is set by
+                // the per-version setup in #2826 — V7 `fw_ver`, V8
+                // OTP — so no negotiated pad carries it yet).
+                if info.protocol.flags & alps::FLAG_BUTTONPAD != 0 {
+                    caps.add_prop(prop::BUTTONPAD);
+                }
             }
         }
     }
+    caps
+}
+
+/// Capability set for the ALPS trackstick device (dev2), also
+/// used by publication fixtures without touching the controller
+/// ports. Linux `alps_init` (`drivers/input/mouse/alps.c`,
+/// v7.4-rc5) for `ALPS_DUALPOINT`: name
+/// `"AlpsPS/2 ALPS DualPoint Stick"`, phys `<serio phys>/input1`
+/// (the pad node is `input0`), id `BUS_I8042 / 0x0002 /
+/// PSMOUSE_ALPS / proto_version`, `REL_X`/`REL_Y` +
+/// `BTN_LEFT/RIGHT/MIDDLE`, `ABS_PRESSURE` 0..127 only when
+/// `ALPS_DUALPOINT_WITH_PRESSURE`, props
+/// `INPUT_PROP_POINTER | INPUT_PROP_POINTING_STICK`.
+pub(crate) fn alps_trackstick_caps(info: &psmouse::AlpsInfo) -> DeviceCaps {
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "AlpsPS/2 ALPS DualPoint Stick",
+        "isa0060/serio1/input1",
+        "",
+        narf_input::evdev::InputId::new(
+            narf_input::evdev::bus::I8042,
+            0x0002,
+            PSMOUSE_ALPS_PRODUCT,
+            info.protocol.version.code(),
+        ),
+    );
+    caps.add_rel(rel::REL_X);
+    caps.add_rel(rel::REL_Y);
+    if info.protocol.flags & alps::FLAG_DUALPOINT_WITH_PRESSURE != 0 {
+        caps.add_abs_info(
+            abs::ABS_PRESSURE,
+            AxisInfo {
+                min: 0,
+                max: 127,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            },
+        );
+    }
+    caps.add_key(key::BTN_LEFT);
+    caps.add_key(key::BTN_RIGHT);
+    caps.add_key(key::BTN_MIDDLE);
+    caps.add_prop(prop::POINTER);
+    caps.add_prop(prop::POINTING_STICK);
+    caps
+}
+
+/// Capability set for the ALPS bare PS/2 mouse device (dev3),
+/// also used by publication fixtures. Linux
+/// `alps_do_register_bare_ps2_mouse` (`alps.c`, v7.4-rc5): name
+/// `"PS/2 ALPS Mouse"`, phys `<serio phys>/input2` when a
+/// trackstick device exists else `input1`, id `BUS_I8042 /
+/// 0x0002 / PSMOUSE_PS2 / 0x0000`, `REL_X`/`REL_Y` +
+/// `BTN_LEFT/RIGHT/MIDDLE`, prop `INPUT_PROP_POINTER`.
+pub(crate) fn alps_bare_mouse_caps(has_trackstick: bool) -> DeviceCaps {
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "PS/2 ALPS Mouse",
+        if has_trackstick {
+            "isa0060/serio1/input2"
+        } else {
+            "isa0060/serio1/input1"
+        },
+        "",
+        narf_input::evdev::InputId::new(
+            narf_input::evdev::bus::I8042,
+            0x0002,
+            PSMOUSE_PS2_PRODUCT,
+            0,
+        ),
+    );
+    caps.add_rel(rel::REL_X);
+    caps.add_rel(rel::REL_Y);
+    caps.add_key(key::BTN_LEFT);
+    caps.add_key(key::BTN_RIGHT);
+    caps.add_key(key::BTN_MIDDLE);
+    caps.add_prop(prop::POINTER);
     caps
 }
 
@@ -1710,6 +1869,21 @@ fn drop_stale_registration() {
     }
     *MOUSE_EVDEV_NODE.lock() = None;
     MOUSE_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    // The ALPS secondary nodes are part of the same
+    // registration: a re-probe that re-negotiates a different
+    // (or no) ALPS pad must not leave a stale stick/bare-mouse
+    // node behind (Linux `alps_disconnect` unregisters dev2/dev3).
+    if let Some(id) = ALPS_DEV2_ID.lock().take() {
+        ROUTER.unregister_device(id);
+    }
+    *ALPS_DEV2_NODE.lock() = None;
+    ALPS_DEV2_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    if let Some(id) = ALPS_DEV3_ID.lock().take() {
+        ROUTER.unregister_device(id);
+    }
+    *ALPS_DEV3_NODE.lock() = None;
+    ALPS_DEV3_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    ALPS_DEV3_PENDING.store(false, Ordering::Release);
     // A power-cycled mouse forgets any half-assembled packet and
     // any accumulated delta; the fresh probe starts clean.
     STATE.phase.store(0, Ordering::Release);
@@ -3175,6 +3349,16 @@ pub fn __reset_for_test() {
     MOUSE_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     *MOUSE_EVDEV_NODE.lock() = None;
     *MOUSE_EVDEV_ID.lock() = None;
+    // Same for the ALPS secondary nodes: a fixture that seeded
+    // a stick/bare-mouse node must not leak its dispatch target
+    // (or a pending lazy registration) into the next test.
+    ALPS_DEV2_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    *ALPS_DEV2_NODE.lock() = None;
+    *ALPS_DEV2_ID.lock() = None;
+    ALPS_DEV3_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    *ALPS_DEV3_NODE.lock() = None;
+    *ALPS_DEV3_ID.lock() = None;
+    ALPS_DEV3_PENDING.store(false, Ordering::Release);
 }
 
 /// Test-only: force the negotiated protocol (lets packet fixtures
@@ -3235,6 +3419,27 @@ pub fn set_synaptics_agm_for_test(hw: &psmouse::SynapticsHw) {
 pub fn __set_evdev_node_for_test(node: &Arc<DeviceNode>) {
     MOUSE_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
     *MOUSE_EVDEV_NODE.lock() = Some(node.clone());
+}
+
+/// Test-only: point the ALPS trackstick dispatch at `node`
+/// (mirrors what `init()` does for a DUALPOINT pad). The node is
+/// kept alive in `ALPS_DEV2_NODE`; call `__reset_for_test`
+/// afterwards to release it. The id is recorded too, so
+/// `__drop_stale_mouse_registration_for_test` unregisters it.
+pub fn __set_alps_dev2_node_for_test(id: DeviceId, node: &Arc<DeviceNode>) {
+    ALPS_DEV2_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *ALPS_DEV2_NODE.lock() = Some(node.clone());
+    *ALPS_DEV2_ID.lock() = Some(id);
+}
+
+/// Test-only: point the ALPS bare-mouse dispatch at `node`
+/// (mirrors what the lazy registration does on the first bare
+/// packet). Same lifetime/ownership rules as
+/// `__set_alps_dev2_node_for_test`.
+pub fn __set_alps_dev3_node_for_test(id: DeviceId, node: &Arc<DeviceNode>) {
+    ALPS_DEV3_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *ALPS_DEV3_NODE.lock() = Some(node.clone());
+    *ALPS_DEV3_ID.lock() = Some(id);
 }
 
 /// Test-only synthetic packet feed: same logic as the IRQ handler
@@ -3325,6 +3530,7 @@ fn feed_byte_alps(byte: u8) {
                     let mut out = AlpsEmit::new();
                     emit_decoded(&mut alps, decoded, &mut out);
                     drop(alps);
+                    maybe_register_alps_dev3();
                     out.push_to_ring();
                     STATE.pkt[0].store(byte, Ordering::Release);
                     STATE.phase.store(1, Ordering::Release);
@@ -3386,6 +3592,7 @@ fn feed_byte_alps(byte: u8) {
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, decoded, &mut out);
         drop(alps);
+        maybe_register_alps_dev3();
         out.push_to_ring();
         return;
     }
@@ -3430,6 +3637,7 @@ fn feed_byte_alps(byte: u8) {
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, AlpsDecode::one(ev), &mut out);
         drop(alps);
+        maybe_register_alps_dev3();
         out.push_to_ring();
         return;
     }
@@ -3511,93 +3719,198 @@ fn feed_byte_alps(byte: u8) {
     let mut out = AlpsEmit::new();
     emit_decoded(&mut alps, decoded, &mut out);
     drop(alps);
+    maybe_register_alps_dev3();
     out.push_to_ring();
+}
+
+/// Resolve a raw-pointer device cache (`MOUSE_NODE_PTR` pattern)
+/// to a borrow, or `None` when the device was never registered.
+/// The `Arc` is held alive in the matching `*_NODE` static, so
+/// the pointee outlives the borrow — same contract as the
+/// existing raw-pointer sites.
+fn node_from_ptr<'a>(raw: *mut DeviceNode) -> Option<&'a DeviceNode> {
+    if raw.is_null() {
+        None
+    } else {
+        // SAFETY: non-null checked just above; the Arc is held
+        // alive in the matching static (see `MOUSE_NODE_PTR`).
+        Some(unsafe { &*raw })
+    }
+}
+
+/// Register the ALPS bare-mouse device (dev3) when a bare packet
+/// asked for it (see [`ALPS_DEV3_PENDING`]). Runs after the ALPS
+/// lock is dropped — the Linux workqueue equivalent — so no
+/// router lock is taken under the ALPS lock. Registration is
+/// infallible here (unlike Linux, where it can fail with
+/// `-ENOMEM` and later packets keep dropping); the pending flag
+/// is consumed either way.
+fn maybe_register_alps_dev3() {
+    if !ALPS_DEV3_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if !ALPS_DEV3_PTR.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    // No negotiated ALPS pad (a fixture arming the decoder
+    // directly, or a re-probe that deactivated ALPS): there is
+    // no pass-through port to publish.
+    if psmouse::alps_info().is_none() {
+        return;
+    }
+    let has_trackstick = !ALPS_DEV2_PTR.load(Ordering::Acquire).is_null();
+    let caps = alps_bare_mouse_caps(has_trackstick);
+    let (dev3_id, node3) = ROUTER.register_device(caps);
+    ALPS_DEV3_PTR.store(Arc::as_ptr(&node3) as *mut DeviceNode, Ordering::Release);
+    *ALPS_DEV3_NODE.lock() = Some(node3);
+    *ALPS_DEV3_ID.lock() = Some(dev3_id);
+}
+
+/// ALPS evdev device indices for the per-device button state:
+/// 0 is the pad (dev1), 1 the trackstick (dev2), 2 the bare
+/// mouse (dev3).
+fn alps_button_node<'a>(dev: usize) -> Option<&'a DeviceNode> {
+    let raw = match dev {
+        0 => MOUSE_NODE_PTR.load(Ordering::Acquire),
+        1 => ALPS_DEV2_PTR.load(Ordering::Acquire),
+        _ => ALPS_DEV3_PTR.load(Ordering::Acquire),
+    };
+    node_from_ptr(raw)
+}
+
+impl AlpsState {
+    /// Button level mask last reported on one evdev node.
+    fn dev_buttons(&self, dev: usize) -> u8 {
+        match dev {
+            0 => self.dev1_buttons,
+            1 => self.dev2_buttons,
+            _ => self.dev3_buttons,
+        }
+    }
+
+    /// Record one button's level on one evdev node.
+    fn set_dev_button(&mut self, dev: usize, bit: u8, pressed: bool) {
+        let slot = match dev {
+            0 => &mut self.dev1_buttons,
+            1 => &mut self.dev2_buttons,
+            _ => &mut self.dev3_buttons,
+        };
+        if pressed {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+}
+
+/// Merged button mask across the three ALPS evdev nodes, for
+/// the legacy single-stream ring PointerEvent.
+fn merged_alps_buttons(alps: &AlpsState) -> PointerButtons {
+    PointerButtons::from_bits_truncate(alps.dev1_buttons | alps.dev2_buttons | alps.dev3_buttons)
 }
 
 /// Report ALPS button edges for one decoded event — Linux
 /// `alps_report_buttons` (`drivers/input/mouse/alps.c`,
-/// v7.4-rc5) collapsed to NARF's single evdev node + single
-/// ring.
+/// v7.4-rc5) plus the direct `input_report_key` calls of the
+/// v3/v5/v6 handlers, over NARF's three evdev nodes.
 ///
-/// Linux routes each of left/right/middle to the device that
-/// last reported that button pressed (dev1 pad / dev2 stick)
-/// and syncs the other device, so a press and its release
-/// always land on the same device and neither device gets
-/// stuck. NARF has one node (a second trackstick device is
-/// #2831's scope), so the collapse is: one level per button,
-/// the OR of the pad source and the stick source, with each
-/// edge reported once.
+/// `levels` carries the new levels for the buttons this event
+/// reports (`PointerButtons` bits). `primary` is the event's
+/// device (0 pad / 1 stick / 2 bare); `other` is the second
+/// device the holder rule consults, or `None` for a direct
+/// report on `primary`.
 ///
-/// `pad` / `stick` are the new levels for the source this
-/// event carries (`None` = the event does not carry that
-/// source — its last level stands). `extra` is the new
-/// `BTN_0..BTN_3` level (`None` = not carried). The merged
-/// mask is returned for the ring PointerEvent.
+/// Left/right/middle follow the holder rule: each is reported
+/// on the device that last reported that button pressed, so a
+/// press on one stream with its release on the other still
+/// produces the release — on the holding device — and neither
+/// device gets stuck. When no device holds the button, the
+/// edge goes to `primary`. When `other` is `None` the report
+/// is direct on `primary` (Linux v3/v5 `ts_*` on dev2, v6
+/// touchpad buttons on dev2, v3+ pad buttons on dev1, bare
+/// packets on dev3). Forward/back are always direct on dev1
+/// (Linux reports them directly on the pad device, never via
+/// `alps_report_buttons`).
 ///
-/// Evdev: `BTN_LEFT` / `BTN_RIGHT` / `BTN_MIDDLE` /
-/// `BTN_FORWARD` / `BTN_BACK` plus `BTN_0..BTN_3`, each on
-/// change only. The MT frame is NOT used for ALPS buttons —
-/// `emit_touchpad` passes `(false, false)` for its
-/// integrated left/right — so this reporter is the single
-/// edge source for the device. `node` is `None` before the
-/// evdev node is registered; the state still advances and
-/// the ring event is still produced.
-fn report_alps_buttons(
-    alps: &mut AlpsState,
-    node: Option<&DeviceNode>,
-    pad: Option<u8>,
-    stick: Option<u8>,
-    extra: Option<u8>,
-) -> PointerButtons {
-    if let Some(p) = pad {
-        alps.pad_buttons = p;
+/// Edges are dispatched on change only, against the
+/// per-device levels in `AlpsState`; a node that is not
+/// registered yet still advances the state, so a later
+/// registration starts from the right levels. The MT frame is
+/// NOT used for ALPS buttons — `emit_touchpad` passes
+/// `(false, false)` for its integrated left/right — so this
+/// reporter is the single edge source for the device.
+fn report_alps_buttons(alps: &mut AlpsState, primary: usize, other: Option<usize>, levels: u8) {
+    // Left/right/middle: holder rule (direct on `primary`
+    // when `other` is None).
+    for (bit, code) in [
+        (PointerButtons::LEFT.bits(), key::BTN_LEFT),
+        (PointerButtons::RIGHT.bits(), key::BTN_RIGHT),
+        (PointerButtons::MIDDLE.bits(), key::BTN_MIDDLE),
+    ] {
+        let pressed = levels & bit != 0;
+        let target = match other {
+            Some(o) if alps.dev_buttons(o) & bit != 0 => o,
+            _ => primary,
+        };
+        let cur = alps.dev_buttons(target) & bit != 0;
+        if pressed != cur {
+            if let Some(node) = alps_button_node(target) {
+                dispatch_key_to_node(node, code, pressed);
+            }
+            alps.set_dev_button(target, bit, pressed);
+        }
     }
-    if let Some(s) = stick {
-        alps.stick_buttons = s;
+    // Forward/back: always direct on dev1.
+    for (bit, code) in [
+        (PointerButtons::FORWARD.bits(), key::BTN_FORWARD),
+        (PointerButtons::BACK.bits(), key::BTN_BACK),
+    ] {
+        let pressed = levels & bit != 0;
+        let cur = alps.dev1_buttons & bit != 0;
+        if pressed != cur {
+            if let Some(node) = alps_button_node(0) {
+                dispatch_key_to_node(node, code, pressed);
+            }
+            alps.set_dev_button(0, bit, pressed);
+        }
     }
-    let merged = alps.pad_buttons | alps.stick_buttons;
-    let prev = alps.prev_buttons;
-    if merged != prev {
-        if let Some(node_ref) = node {
+}
+
+/// Report the v1/v2 extra direction buttons (`BTN_0..BTN_3`,
+/// Linux direct on dev1) — `AlpsFields::extra_buttons` bits
+/// 0..3. Dev1-direct, on change only; the ring has no
+/// representation for them.
+fn report_alps_extra_buttons(alps: &mut AlpsState, extra: u8) {
+    let prev_extra = alps.prev_extra_buttons;
+    if extra != prev_extra {
+        if let Some(node) = alps_button_node(0) {
             for (bit, code) in [
-                (PointerButtons::LEFT.bits(), key::BTN_LEFT),
-                (PointerButtons::RIGHT.bits(), key::BTN_RIGHT),
-                (PointerButtons::MIDDLE.bits(), key::BTN_MIDDLE),
-                (PointerButtons::FORWARD.bits(), key::BTN_FORWARD),
-                (PointerButtons::BACK.bits(), key::BTN_BACK),
+                (0x01u8, key::BTN_0),
+                (0x02u8, key::BTN_1),
+                (0x04u8, key::BTN_2),
+                (0x08u8, key::BTN_3),
             ] {
-                if (merged & bit) != (prev & bit) {
-                    dispatch_key_to_node(node_ref, code, (merged & bit) != 0);
+                if (extra & bit) != (prev_extra & bit) {
+                    dispatch_key_to_node(node, code, (extra & bit) != 0);
                 }
             }
         }
-        alps.prev_buttons = merged;
+        alps.prev_extra_buttons = extra;
     }
-    if let Some(e) = extra {
-        let prev_extra = alps.prev_extra_buttons;
-        if e != prev_extra {
-            if let Some(node_ref) = node {
-                for (bit, code) in [
-                    (0x01u8, key::BTN_0),
-                    (0x02u8, key::BTN_1),
-                    (0x04u8, key::BTN_2),
-                    (0x08u8, key::BTN_3),
-                ] {
-                    if (e & bit) != (prev_extra & bit) {
-                        dispatch_key_to_node(node_ref, code, (e & bit) != 0);
-                    }
-                }
-            }
-            alps.prev_extra_buttons = e;
-        }
-    }
-    PointerButtons::from_bits_truncate(merged)
 }
 
 /// Emit one decoded ALPS packet: evdev dispatch runs here
 /// (under the ALPS lock — the MT emitter state lives in it),
 /// global-ring events accumulate in `out` for the caller to
 /// push after dropping the lock.
+///
+/// Relative reports go to the Linux device: stick packets to
+/// dev2, bare pass-through packets to dev2 on V2 DUALPOINT pads
+/// and to dev3 otherwise (Linux `alps_report_bare_ps2_packet`).
+/// The legacy ring keeps its single-stream PointerEvent for both
+/// (its shape is unchanged); only the evdev side follows the
+/// Linux device split — including the first-bare-packet drop
+/// while dev3 is unregistered.
 fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsEmit) {
     for ev in decoded.events.iter().flatten() {
         match *ev {
@@ -3605,18 +3918,90 @@ fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsE
             AlpsEvent::Trackstick {
                 dx,
                 dy,
+                pressure,
                 left,
                 right,
                 middle,
                 ..
-            } => emit_relative(alps, dx, dy, left, right, middle, out),
+            } => {
+                // Linux reports stick packets on dev2. Pressure
+                // rides `ABS_PRESSURE` only when the pad negotiated
+                // `DUALPOINT_WITH_PRESSURE` (Linux declares that
+                // axis on dev2 only then). Buttons follow the
+                // holder rule on v1/v2 (`alps_report_buttons`,
+                // primary dev2, other dev1) and go directly to
+                // dev2 on v3+ (the v3/v6 trackstick handlers
+                // report them directly once the quirk latches).
+                let with_pressure =
+                    alps.decoder.protocol.flags & alps::FLAG_DUALPOINT_WITH_PRESSURE != 0;
+                let node = node_from_ptr(ALPS_DEV2_PTR.load(Ordering::Acquire));
+                let v1_v2 = matches!(
+                    alps.decoder.version(),
+                    alps::AlpsVersion::V1 | alps::AlpsVersion::V2
+                );
+                emit_alps_relative(
+                    alps,
+                    node,
+                    dx,
+                    dy,
+                    with_pressure.then_some(pressure),
+                    alps_button_levels(left, right, middle),
+                    1,
+                    v1_v2.then_some(0),
+                    out,
+                );
+            }
             AlpsEvent::BarePs2 {
                 dx,
                 dy,
                 left,
                 right,
                 middle,
-            } => emit_relative(alps, dx, dy, left, right, middle, out),
+            } => {
+                // Linux `alps_report_bare_ps2_packet`: on V2
+                // DUALPOINT pads the stick reports bare packets;
+                // otherwise the pass-through mouse does. While
+                // dev3 is unregistered the packet produces no
+                // evdev event and dev3 is registered for the next
+                // one (see `maybe_register_alps_dev3`).
+                let v2_dualpoint = alps.decoder.version() == alps::AlpsVersion::V2
+                    && alps.decoder.protocol.flags & alps::FLAG_DUALPOINT != 0;
+                if v2_dualpoint {
+                    let node = node_from_ptr(ALPS_DEV2_PTR.load(Ordering::Acquire));
+                    emit_alps_relative(
+                        alps,
+                        node,
+                        dx,
+                        dy,
+                        None,
+                        alps_button_levels(left, right, middle),
+                        1,
+                        Some(0),
+                        out,
+                    );
+                } else if let Some(node) = node_from_ptr(ALPS_DEV3_PTR.load(Ordering::Acquire)) {
+                    emit_alps_relative(
+                        alps,
+                        Some(node),
+                        dx,
+                        dy,
+                        None,
+                        alps_button_levels(left, right, middle),
+                        2,
+                        None,
+                        out,
+                    );
+                } else {
+                    ALPS_DEV3_PENDING.store(true, Ordering::Release);
+                    // Ring-only: no evdev event and no button
+                    // state advance, so the next packet's pressed
+                    // buttons still read as fresh edges on the
+                    // new node. The ring still carries the
+                    // packet's buttons (the legacy single-stream
+                    // view cannot represent the per-device split).
+                    emit_alps_relative_ring_only(alps, dx, dy, left, right, middle, out);
+                }
+            }
         }
     }
 }
@@ -3798,11 +4183,8 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         // ride the pad packet while the trackstick-buttons
         // quirk is unlatched (Linux
         // `alps_process_touchpad_packet_v3_v5`).
-        let (pad, stick) = if f.buttons_on_stick {
-            (
-                None,
-                Some(pad & (PointerButtons::LEFT.bits() | PointerButtons::RIGHT.bits())),
-            )
+        let stick = if f.buttons_on_stick {
+            Some(pad & (PointerButtons::LEFT.bits() | PointerButtons::RIGHT.bits()))
         } else if alps.decoder.stick_buttons_ride_pad() {
             let mut ts = 0u8;
             if f.ts_left {
@@ -3814,15 +4196,38 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
             if f.ts_middle {
                 ts |= PointerButtons::MIDDLE.bits();
             }
-            (Some(pad), Some(ts))
+            Some(ts)
         } else {
-            (Some(pad), None)
+            None
         };
+        // Route the buttons (Linux v7.4-rc5): pad
+        // left/right/middle go through the holder rule on v1/v2
+        // (`alps_report_buttons`, primary dev1, other dev2) and
+        // directly to dev1 on v3+ (`alps_report_semi_mt_data`
+        // reports them directly there); forward/back go directly
+        // to dev1 in both cases (the reporter handles them so);
+        // the stick source goes directly to dev2; the v1/v2
+        // direction buttons (`BTN_0..BTN_3`) go directly to
+        // dev1.
+        let v1_v2 = matches!(
+            alps.decoder.version(),
+            alps::AlpsVersion::V1 | alps::AlpsVersion::V2
+        );
+        if v1_v2 {
+            report_alps_buttons(alps, 0, Some(1), pad);
+        } else {
+            report_alps_buttons(alps, 0, None, pad);
+        }
+        if let Some(s) = stick {
+            report_alps_buttons(alps, 1, None, s);
+        }
+        report_alps_extra_buttons(alps, f.extra_buttons);
         let prev_merged = alps.prev_buttons;
-        let merged = report_alps_buttons(alps, node, pad, stick, Some(f.extra_buttons));
+        let merged = merged_alps_buttons(alps);
         // Pointer buttons on change only (the evdev path also
         // emits edges; the ring consumer wants the same).
         if merged.bits() != prev_merged {
+            alps.prev_buttons = merged.bits();
             out.push(InputEvent::Pointer(PointerEvent {
                 dx: 0,
                 dy: 0,
@@ -3839,14 +4244,72 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
     }
 }
 
+/// `PointerButtons` level mask for one event's left/right/middle.
+fn alps_button_levels(left: bool, right: bool, middle: bool) -> u8 {
+    let mut levels = 0u8;
+    if left {
+        levels |= PointerButtons::LEFT.bits();
+    }
+    if right {
+        levels |= PointerButtons::RIGHT.bits();
+    }
+    if middle {
+        levels |= PointerButtons::MIDDLE.bits();
+    }
+    levels
+}
+
 /// Emit relative motion (trackstick / bare-PS/2 packet): the
-/// relative accumulator, the packet count, a PointerEvent
-/// with the merged shared-button mask, and the evdev pointer
-/// frame (motion only — the buttons ride the shared reporter,
-/// Linux `alps_report_buttons`, so a stick packet never
-/// clears a pad-held button and a pad packet never clears a
-/// stick-held one).
-fn emit_relative(
+/// relative accumulator, the packet count, a ring PointerEvent
+/// with the merged button mask, and the evdev pointer frame
+/// (motion + optional `ABS_PRESSURE`) on the owning node.
+/// `primary` is the event's device (1 stick / 2 bare);
+/// `other` is the second device the holder rule consults, or
+/// `None` for a direct report on `primary` (see
+/// [`report_alps_buttons`]). `pressure` is `Some` only for
+/// trackstick packets on a DUALPOINT_WITH_PRESSURE pad (Linux
+/// `ABS_PRESSURE` on dev2). When the owning node is not
+/// registered yet (`node` is `None` — a fixture arming the
+/// decoder without `init()`), the motion has nowhere to go,
+/// but the button state still advances so a later registration
+/// starts from the right levels.
+#[allow(clippy::too_many_arguments)]
+fn emit_alps_relative(
+    alps: &mut AlpsState,
+    node: Option<&DeviceNode>,
+    dx: i32,
+    dy: i32,
+    pressure: Option<i32>,
+    levels: u8,
+    primary: usize,
+    other: Option<usize>,
+    out: &mut AlpsEmit,
+) {
+    STATE.rel_dx_acc.fetch_add(dx, Ordering::Relaxed);
+    STATE.rel_dy_acc.fetch_add(dy, Ordering::Relaxed);
+    narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
+    if let Some(node_ref) = node {
+        dispatch_alps_stick_frame(node_ref, dx, dy, pressure);
+    }
+    report_alps_buttons(alps, primary, other, levels);
+    let merged = merged_alps_buttons(alps);
+    alps.prev_buttons = merged.bits();
+    out.push(InputEvent::Pointer(PointerEvent {
+        dx,
+        dy,
+        buttons: merged,
+    }));
+}
+
+/// Ring-only relative report for a bare packet dropped while
+/// dev3 is unregistered (Linux `alps_report_bare_ps2_packet`
+/// returns before reporting): the accumulators and the legacy
+/// ring PointerEvent still advance — the ring carries the
+/// packet's buttons OR'd into the merged mask — but no evdev
+/// event is produced and no button state advances, so the next
+/// packet's pressed buttons still read as fresh edges on the
+/// new node.
+fn emit_alps_relative_ring_only(
     alps: &mut AlpsState,
     dx: i32,
     dy: i32,
@@ -3855,36 +4318,35 @@ fn emit_relative(
     middle: bool,
     out: &mut AlpsEmit,
 ) {
-    let mut stick = 0u8;
-    if left {
-        stick |= PointerButtons::LEFT.bits();
-    }
-    if right {
-        stick |= PointerButtons::RIGHT.bits();
-    }
-    if middle {
-        stick |= PointerButtons::MIDDLE.bits();
-    }
     STATE.rel_dx_acc.fetch_add(dx, Ordering::Relaxed);
     STATE.rel_dy_acc.fetch_add(dy, Ordering::Relaxed);
     narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
-    let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
-    let node: Option<&DeviceNode> = if raw.is_null() {
-        None
-    } else {
-        // SAFETY: `raw` is the `Arc::as_ptr` of the node stored once in `init()`
-        // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
-        // so the pointee outlives this borrow. Non-null checked in the `if` above.
-        let node_ref: &DeviceNode = unsafe { &*raw };
-        Some(node_ref)
-    };
-    let merged = report_alps_buttons(alps, node, None, Some(stick), None);
+    let merged = merged_alps_buttons(alps).bits() | alps_button_levels(left, right, middle);
+    alps.prev_buttons = merged;
     out.push(InputEvent::Pointer(PointerEvent {
         dx,
         dy,
-        buttons: merged,
+        buttons: PointerButtons::from_bits_truncate(merged),
     }));
-    if let Some(node_ref) = node {
-        dispatch_pointer_wheel_to_node(node_ref, dx, dy, 0, 0, &[]);
+}
+
+/// Dispatch one trackstick / bare-mouse frame — relative motion
+/// and optional `ABS_PRESSURE` — as a single evdev frame (one
+/// `SYN_REPORT`), the Linux `alps_process_*` shape. The pressure
+/// rides only when dev2 declares `ABS_PRESSURE`
+/// (`DUALPOINT_WITH_PRESSURE`); a pressure-only frame still gets
+/// its `SYN_REPORT` (the pointer helper would skip it as empty).
+/// Buttons ride the shared reporter, not this frame.
+fn dispatch_alps_stick_frame(node: &DeviceNode, dx: i32, dy: i32, pressure: Option<i32>) {
+    if dx == 0 && dy == 0 && pressure.is_none() {
+        return;
+    }
+    if let Some(p) = pressure {
+        dispatch_abs_to_node(node, abs::ABS_PRESSURE, p);
+    }
+    if dx == 0 && dy == 0 {
+        dispatch_syn_report_to_node(node);
+    } else {
+        dispatch_pointer_to_node(node, dx, dy, &[]);
     }
 }
