@@ -69,11 +69,14 @@ pub enum EfiRuntimeError {
     /// A runtime region does not fit the firmware window.
     OutOfWindow,
     /// The window slot is already occupied.
+    /// (x86_64 only: aarch64 installs into a fresh L1 range.)
+    #[cfg(target_arch = "x86_64")]
     WindowBusy,
     /// A window mapping failed.
     MapFailed,
     /// A runtime code region is not executable through the
     /// pre-SVAM identity map (aarch64 only).
+    #[cfg(target_arch = "aarch64")]
     CodeNotExecutable,
 }
 
@@ -300,11 +303,13 @@ pub fn install_runtime_window_and_table() -> Result<(), EfiRuntimeError> {
     // SAFETY: CR3 / TTBR1 reads at EL1 are always legal.
     #[cfg(target_arch = "x86_64")]
     let root = unsafe { narf_memory::paging::read_cr3() };
+    // SAFETY: TTBR1 read at EL1 is always legal.
     #[cfg(target_arch = "aarch64")]
     let root = unsafe { narf_memory::paging::read_ttbr1_el1() };
     #[cfg(target_arch = "x86_64")]
     {
         // PML4[383] must be free — the window slot.
+        // SAFETY: root is the live kernel root; its tables are kernel-mapped.
         let pml4 = unsafe { &*root.kernel_ptr::<narf_memory::paging::PageTable>() };
         if pml4.entries[383].is_present() {
             return Err(EfiRuntimeError::WindowBusy);
