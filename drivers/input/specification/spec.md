@@ -78,7 +78,19 @@ the PTP branch. Vendor-format classification is table-only for Elan, and
 for RMI the table plus the descriptor-based `HID_GROUP_RMI` route
 (`hid_rmi::classify_group`: Synaptics VID with a Generic Desktop Pointer
 collection and a vendor-page collection, unless a Digitizer Contact ID
-input assigns the device to multitouch).
+input assigns the device to multitouch). Elan matching keys on
+(bus, vendor, product) together (issue #2847, Linux v7.4-rc5
+`elan_devices[]`, `hid-elan.c:510-517`): the table is exactly Linux's
+four rows — HP X2 and HP X2 10 Cover on USB, both carrying
+`ELAN_HAS_LED`, and Toshiba Click L9W plus SB974D (0x0400,
+`hid-ids.h:475`) on i2c-HID — so a USB-row VID/PID seen on i2c-HID
+never binds as Elan with a mute LED, and vice versa. The 0x301A /
+0x32C1 rows a previous revision carried are removed: Linux binds
+neither (0x301A is a Dell Pixart mouse ID, not an Elan touchpad),
+and those devices ride hid-multitouch or generic HID. No
+i2c-HID Elan row carries `HAS_LED`, so the i2c-HID pump never
+registers a mute LED; the LED-drive machinery is exercised by
+fixture with the LED state staged directly.
 
 Once the report descriptor is parsed, the pump computes the HID device group
 (`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the

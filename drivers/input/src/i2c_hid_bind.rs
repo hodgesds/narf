@@ -1296,6 +1296,7 @@ async fn pump_task_inner(
         }
     } else if let Some(elan_match) = crate::hid_elan::classify_device(
         &identity.acpi_hid,
+        crate::hid_elan::ElanBus::I2cHid,
         hid_desc.w_vendor_id,
         hid_desc.w_product_id,
     )
@@ -1304,9 +1305,11 @@ async fn pump_task_inner(
         match elan_probe(&driver).await {
             Ok(params) => {
                 // HAS_LED comes from the device-id row (Linux
-                // `ELAN_HAS_LED` driver_data); the prefix/VID
-                // fallback rows carry no quirks, so an unlisted
-                // Elan VID never gets an LED it may not have.
+                // `ELAN_HAS_LED` driver_data). Only the two USB HP
+                // X2 rows carry it, and bus-qualified matching
+                // (issue #2847) means those rows can never match
+                // on i2c-HID — so an i2c-HID Elan never gets a
+                // mute LED it may not have, matching Linux.
                 let elan_has_led = elan_match
                     .quirks
                     .contains(crate::hid_elan::ElanQuirks::HAS_LED);

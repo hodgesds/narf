@@ -5371,7 +5371,7 @@ mod i2c_hid_touch_smokes {
 
     fn smoke_fake_i2c_hid_elan_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_elan::{classify_device, ElanReport};
+        use crate::hid_elan::{classify_device, ElanBus, ElanReport};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
@@ -5384,8 +5384,8 @@ mod i2c_hid_touch_smokes {
         };
         put16(&mut hid_desc, 10, 64); // wMaxInputLength
         put16(&mut hid_desc, 14, 32); // wMaxOutputLength
-        put16(&mut hid_desc, 22, 0x301A); // wProductID (table row:
-                                          // Lenovo ThinkBook 13s Elan touchpad, I2cHid bus — issue
+        put16(&mut hid_desc, 22, 0x0401); // wProductID (table row:
+                                          // Toshiba Click L9W Elan touchpad, I2cHid bus — issue
                                           // #2813: classification is table-only now, the bare Elan
                                           // VID fallback is gone)
                                           // (1) HID descriptor. (2) RESET sentinel.
@@ -5441,10 +5441,17 @@ mod i2c_hid_touch_smokes {
                 None => return TestResult::Fail("no descriptor after read"),
             };
             // Classify: Elan VID under a generic PNP0C50 _HID.
-            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+            if classify_device(
+                "PNP0C50",
+                ElanBus::I2cHid,
+                desc.w_vendor_id,
+                desc.w_product_id,
+            )
+            .is_none()
+            {
                 return TestResult::Fail("Elan device did not classify");
             }
-            if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
+            if classify_device("PNP0C50", ElanBus::I2cHid, 0x1234, 0x5678).is_some() {
                 return TestResult::Fail("non-Elan device classified as Elan");
             }
             let params = match crate::i2c_hid_bind::elan_probe(&drv).await {
@@ -5511,16 +5518,22 @@ mod i2c_hid_touch_smokes {
     // ── End-to-end FakeI2cHid Elan mute-LED drive (issue #1684) ──
     //
     // Stages the same Elan descriptor + probe exchange as the bind
-    // test above, but with the HP Pavilion X2 product id (0x074D)
-    // so classification yields the HAS_LED row; then drives the
-    // node's EV_LED LED_MUTE bit through the pump's
-    // `sync_elan_mute_led` and checks the captured SET_FEATURE
-    // wire bytes — the 0xBC mute-LED report Linux's
-    // `elan_mute_led_set_brigtness()` sends — on mute/unmute, and
-    // that repeats and non-LED devices send nothing.
+    // test above, with the Toshiba Click L9W product id (0x0401),
+    // and asserts the USB HP Pavilion X2 row (0x074D) does NOT
+    // classify on i2c-HID (issue #2847); then drives the node's
+    // EV_LED LED_MUTE bit through the pump's `sync_elan_mute_led`
+    // and checks the captured SET_FEATURE wire bytes — the 0xBC
+    // mute-LED report Linux's `elan_mute_led_set_brigtness()`
+    // sends — on mute/unmute, and that repeats and non-LED devices
+    // send nothing. The LED-drive half stages the LED state
+    // directly (see below): no i2c-HID Elan row carries HAS_LED
+    // in Linux, only the two USB HP X2 rows do.
     fn smoke_fake_i2c_hid_elan_mute_led_end_to_end() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_elan::{classify_device, ElanMuteLed, ElanQuirks, ELAN_MUTE_LED_REPORT};
+        use crate::hid_elan::{
+            classify_device, ElanBus, ElanMuteLed, ElanQuirks, ELAN_MUTE_LED_REPORT,
+            USB_VENDOR_ID_ELAN,
+        };
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use crate::i2c_hid_bind::{elan_probe, sync_elan_mute_led};
         use alloc::sync::Arc;
@@ -5534,8 +5547,8 @@ mod i2c_hid_touch_smokes {
         };
         put16(&mut hid_desc, 10, 64); // wMaxInputLength
         put16(&mut hid_desc, 14, 32); // wMaxOutputLength
-        put16(&mut hid_desc, 22, 0x074D);
-        // (1) HID descriptor. (2) RESET sentinel.
+        put16(&mut hid_desc, 22, 0x0401); // Toshiba Click L9W (I2cHid row)
+                                          // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
         // (3)-(5) Parameter GET responses, each the one read of its
@@ -5572,20 +5585,37 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            // Classify: HP X2 product id under a generic PNP0C50
-            // _HID must yield the HAS_LED row.
-            let elan_match = match classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id) {
+            // Classify: the Toshiba Click L9W row binds on
+            // i2c-HID with no LED quirk, and the USB HP X2 row
+            // must NOT classify on i2c-HID at all (issue #2847:
+            // matching is on (bus, vendor, product) together —
+            // a USB-row VID/PID on i2c used to bind as Elan
+            // with HAS_LED).
+            let elan_match = match classify_device(
+                "PNP0C50",
+                ElanBus::I2cHid,
+                desc.w_vendor_id,
+                desc.w_product_id,
+            ) {
                 Some(m) => m,
-                None => return TestResult::Fail("HP X2 did not classify as Elan"),
+                None => return TestResult::Fail("Click L9W did not classify as Elan"),
             };
-            let has_led = elan_match.quirks.contains(ElanQuirks::HAS_LED);
-            if !has_led {
-                return TestResult::Fail("HP X2 row must carry HAS_LED");
+            if elan_match.quirks.contains(ElanQuirks::HAS_LED) {
+                return TestResult::Fail("i2c-HID Elan row must not carry HAS_LED");
+            }
+            if classify_device("PNP0C50", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x074D).is_some() {
+                return TestResult::Fail("HP X2 (USB row) must not classify on i2c-HID");
             }
             let params = match elan_probe(&drv).await {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("Elan probe failed"),
             };
+            // No i2c-HID Elan row carries HAS_LED (Linux: only
+            // the two USB HP X2 rows do), so the LED-drive half
+            // stages the LED state directly: the 0xBC drive
+            // machinery is bus-agnostic, and the USB pump drives
+            // the same code for a real HP X2.
+            let has_led = true;
             let caps = crate::i2c_hid_touch::build_elan_caps(&params, &DeviceCaps::new(), has_led);
             if !caps.ledbit.get(led::LED_MUTE) {
                 return TestResult::Fail("HAS_LED caps must declare LED_MUTE");
@@ -11919,16 +11949,20 @@ kernel_test_in!(
     smoke_hid_elan_absolute_mode_feature_encode
 );
 
-fn smoke_hid_elan_device_id_table_at_least_five() -> TestResult {
+fn smoke_hid_elan_device_id_table_matches_linux() -> TestResult {
     use crate::hid_elan::{
         match_device, ElanBus, ElanQuirks, ELAN_DEVICE_TABLE, USB_DEVICE_ID_HP_X2,
-        USB_DEVICE_ID_HP_X2_10_COVER, USB_DEVICE_ID_TOSHIBA_CLICK_L9W, USB_VENDOR_ID_ELAN,
+        USB_DEVICE_ID_HP_X2_10_COVER, USB_DEVICE_ID_SB974D, USB_DEVICE_ID_TOSHIBA_CLICK_L9W,
+        USB_VENDOR_ID_ELAN,
     };
-    if ELAN_DEVICE_TABLE.len() < 5 {
-        return TestResult::Fail("expected ≥5 entries in ELAN_DEVICE_TABLE");
+    // Exactly Linux's four rows (issue #2847, torvalds/linux
+    // v7.4-rc5 `elan_devices[]:510-517`): the 0x301A / 0x32C1 rows
+    // a previous revision carried are gone — Linux binds neither.
+    if ELAN_DEVICE_TABLE.len() != 4 {
+        return TestResult::Fail("expected exactly 4 entries in ELAN_DEVICE_TABLE");
     }
     // HP Pavilion X2 must carry HAS_LED + USB bus.
-    match match_device(USB_VENDOR_ID_ELAN, USB_DEVICE_ID_HP_X2) {
+    match match_device(ElanBus::Usb, USB_VENDOR_ID_ELAN, USB_DEVICE_ID_HP_X2) {
         Some(m) => {
             if !m.quirks.contains(ElanQuirks::HAS_LED) {
                 return TestResult::Fail("HP X2 missing HAS_LED");
@@ -11939,7 +11973,11 @@ fn smoke_hid_elan_device_id_table_at_least_five() -> TestResult {
         }
         None => return TestResult::Fail("HP X2 not in table"),
     }
-    match match_device(USB_VENDOR_ID_ELAN, USB_DEVICE_ID_HP_X2_10_COVER) {
+    match match_device(
+        ElanBus::Usb,
+        USB_VENDOR_ID_ELAN,
+        USB_DEVICE_ID_HP_X2_10_COVER,
+    ) {
         Some(m) => {
             if !m.quirks.contains(ElanQuirks::HAS_LED) {
                 return TestResult::Fail("HP X2 cover missing HAS_LED");
@@ -11949,7 +11987,11 @@ fn smoke_hid_elan_device_id_table_at_least_five() -> TestResult {
     }
     // Toshiba Click L9W must be I2cHid (Linux marks it
     // HID_I2C_DEVICE explicitly).
-    match match_device(USB_VENDOR_ID_ELAN, USB_DEVICE_ID_TOSHIBA_CLICK_L9W) {
+    match match_device(
+        ElanBus::I2cHid,
+        USB_VENDOR_ID_ELAN,
+        USB_DEVICE_ID_TOSHIBA_CLICK_L9W,
+    ) {
         Some(m) => {
             if m.bus != ElanBus::I2cHid {
                 return TestResult::Fail("Toshiba Click L9W must be on I2cHid bus");
@@ -11957,21 +11999,59 @@ fn smoke_hid_elan_device_id_table_at_least_five() -> TestResult {
         }
         None => return TestResult::Fail("Toshiba Click L9W not in table"),
     }
+    // SB974D must be I2cHid with no quirks (Linux
+    // `HID_I2C_DEVICE(USB_VENDOR_ID_ELAN, USB_DEVICE_ID_SB974D)`).
+    match match_device(ElanBus::I2cHid, USB_VENDOR_ID_ELAN, USB_DEVICE_ID_SB974D) {
+        Some(m) => {
+            if m.bus != ElanBus::I2cHid {
+                return TestResult::Fail("SB974D must be on I2cHid bus");
+            }
+            if m.quirks.contains(ElanQuirks::HAS_LED) {
+                return TestResult::Fail("SB974D must not carry HAS_LED");
+            }
+        }
+        None => return TestResult::Fail("SB974D not in table"),
+    }
+    // Bus is part of the match (issue #2847): a USB-row VID/PID
+    // on the i2c bus — or an i2c-row VID/PID on USB — never
+    // matches, so the cross-bus misbind is closed.
+    if match_device(ElanBus::I2cHid, USB_VENDOR_ID_ELAN, USB_DEVICE_ID_HP_X2).is_some() {
+        return TestResult::Fail("HP X2 (USB row) must not match on I2cHid bus");
+    }
+    if match_device(
+        ElanBus::Usb,
+        USB_VENDOR_ID_ELAN,
+        USB_DEVICE_ID_TOSHIBA_CLICK_L9W,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("Toshiba Click L9W (I2cHid row) must not match on Usb bus");
+    }
+    if match_device(ElanBus::Usb, USB_VENDOR_ID_ELAN, USB_DEVICE_ID_SB974D).is_some() {
+        return TestResult::Fail("SB974D (I2cHid row) must not match on Usb bus");
+    }
+    // The removed rows stay removed.
+    if match_device(ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x301A).is_some() {
+        return TestResult::Fail("0x301A must not be in the table");
+    }
+    if match_device(ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x32C1).is_some() {
+        return TestResult::Fail("0x32C1 must not be in the table");
+    }
     // Unknown VID returns None.
-    if match_device(0xDEAD, 0xBEEF).is_some() {
+    if match_device(ElanBus::Usb, 0xDEAD, 0xBEEF).is_some() {
         return TestResult::Fail("unknown vid/pid must not match");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-elan",
-    smoke_hid_elan_device_id_table_at_least_five
+    smoke_hid_elan_device_id_table_matches_linux
 );
 
 fn smoke_hid_elan_classify_table_only() -> TestResult {
     use crate::hid_elan::{classify_device, ElanBus, USB_VENDOR_ID_ELAN};
     // Table hit (Toshiba Click L9W) keeps its I2cHid bus.
-    match classify_device("PNP0C50", USB_VENDOR_ID_ELAN, 0x0401) {
+    match classify_device("PNP0C50", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x0401) {
         Some(m) => {
             if m.bus != ElanBus::I2cHid {
                 return TestResult::Fail("table-hit bus lost in classify");
@@ -11979,22 +12059,38 @@ fn smoke_hid_elan_classify_table_only() -> TestResult {
         }
         None => return TestResult::Fail("table hit must classify"),
     }
+    // SB974D classifies on i2c-HID (issue #2847).
+    if classify_device("PNP0C50", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x0400).is_none() {
+        return TestResult::Fail("SB974D must classify on i2c-HID");
+    }
+    // Bus is part of the match (issue #2847): the USB HP X2 row
+    // never classifies on i2c-HID, and the i2c rows never
+    // classify on USB — the cross-bus misbind is closed.
+    if classify_device("PNP0C50", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x074D).is_some() {
+        return TestResult::Fail("HP X2 (USB row) must not classify on i2c-HID");
+    }
+    if classify_device("PNP0C50", ElanBus::Usb, USB_VENDOR_ID_ELAN, 0x0401).is_some() {
+        return TestResult::Fail("Click L9W (I2cHid row) must not classify on USB");
+    }
+    if classify_device("PNP0C50", ElanBus::Usb, USB_VENDOR_ID_ELAN, 0x0400).is_some() {
+        return TestResult::Fail("SB974D (I2cHid row) must not classify on USB");
+    }
     // No prefix/VID fallback (issue #2813): an ELAN _HID or an
     // Elan VID with an unlisted PID no longer classifies as
     // vendor-format Elan — unlisted Elan touchpads ride the
     // generic PTP branch (Linux hid-multitouch).
-    if classify_device("ELAN09BD", USB_VENDOR_ID_ELAN, 0x09BD).is_some() {
+    if classify_device("ELAN09BD", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x09BD).is_some() {
         return TestResult::Fail("ELAN prefix must not classify as Elan");
     }
-    if classify_device("PNP0C50", USB_VENDOR_ID_ELAN, 0x0000).is_some() {
+    if classify_device("PNP0C50", ElanBus::I2cHid, USB_VENDOR_ID_ELAN, 0x0000).is_some() {
         return TestResult::Fail("Elan VID must not classify as Elan");
     }
     // Anything else is rejected — a Synaptics device must never
     // be claimed as Elan, and neither must an unknown VID/PID.
-    if classify_device("SYNA8002", 0x06CB, 0x8002).is_some() {
+    if classify_device("SYNA8002", ElanBus::I2cHid, 0x06CB, 0x8002).is_some() {
         return TestResult::Fail("Synaptics device must not classify as Elan");
     }
-    if classify_device("PNP0C50", 0x1234, 0x5678).is_some() {
+    if classify_device("PNP0C50", ElanBus::I2cHid, 0x1234, 0x5678).is_some() {
         return TestResult::Fail("unknown device must not classify as Elan");
     }
     TestResult::Pass

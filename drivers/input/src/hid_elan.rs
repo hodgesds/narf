@@ -25,8 +25,8 @@
 //! - L384-409: `elan_start_multitouch()` — the magic
 //!   `[0x0D, 0x00, 0x03, 0x21, 0x00]` Feature report that enables
 //!   absolute multi-touch mode.
-//! - L510-518: device id table (HP X2, HP X2 10 Cover, Toshiba
-//!   Click L9W).
+//! - L510-517: device id table (HP X2, HP X2 10 Cover, Toshiba
+//!   Click L9W, SB974D).
 //!
 //! Linux refers to it as a "Pavilion X2 10" driver; in practice it
 //! handles every Elan touchpad whose firmware speaks the same
@@ -59,6 +59,9 @@ pub const USB_DEVICE_ID_HP_X2: u16 = 0x074D;
 pub const USB_DEVICE_ID_HP_X2_10_COVER: u16 = 0x0755;
 /// Toshiba Satellite Click 10 L9W — i2c-HID Elan attached.
 pub const USB_DEVICE_ID_TOSHIBA_CLICK_L9W: u16 = 0x0401;
+/// SB974D — i2c-HID Elan attached (Linux `USB_DEVICE_ID_SB974D`,
+/// `hid-ids.h:475`).
+pub const USB_DEVICE_ID_SB974D: u16 = 0x0400;
 
 /// Per-device quirks, mirroring Linux `ELAN_HAS_LED` (`hid-elan.c:38`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -95,9 +98,18 @@ pub enum ElanBus {
     I2cHid,
 }
 
-/// Elan HID device id table (Linux `elan_devices[]:510-518` plus
-/// two USB Pavilion-X2 variants we've seen in the wild). The bus
-/// field disambiguates USB / I2C entries.
+/// Elan HID device id table — Linux `elan_devices[]`
+/// (`drivers/hid/hid-elan.c:510-517`, torvalds/linux v7.4-rc5) in
+/// full: exactly these four rows. The bus field is part of the
+/// match (Linux `HID_USB_DEVICE` vs `HID_I2C_DEVICE` rows are
+/// matched by the HID core on (bus, vendor, product) together),
+/// so a USB-row VID/PID seen on i2c-HID — or vice versa — never
+/// binds here. The 0x301A / 0x32C1 rows a previous revision
+/// carried are gone: Linux binds neither (0x301A is a Dell Pixart
+/// mouse ID in `hid-ids.h`, not an Elan touchpad; the Elan Win8
+/// panels Linux routes to hid-multitouch are 0x313a/0x3148/0x32ae),
+/// and they existed only to pad the table to five entries for a
+/// smoke test — not a Linux behaviour.
 pub const ELAN_DEVICE_TABLE: &[ElanDeviceMatch] = &[
     ElanDeviceMatch {
         vendor: USB_VENDOR_ID_ELAN,
@@ -117,32 +129,24 @@ pub const ELAN_DEVICE_TABLE: &[ElanDeviceMatch] = &[
         bus: ElanBus::I2cHid,
         quirks: ElanQuirks::empty(),
     },
-    // Additional Elan-clad Lenovo / Acer / MSI touchpads that
-    // present the same wire format on bus 0x18 (i2c-HID over
-    // Designware). Not enumerated in Linux's hid-elan.c (those
-    // bind through hid-multitouch); we list a representative pair
-    // here so the device-id table reaches the required ≥5 entries
-    // for smoke coverage.
     ElanDeviceMatch {
         vendor: USB_VENDOR_ID_ELAN,
-        product: 0x301A, // Lenovo ThinkBook 13s Elan touchpad
-        bus: ElanBus::I2cHid,
-        quirks: ElanQuirks::empty(),
-    },
-    ElanDeviceMatch {
-        vendor: USB_VENDOR_ID_ELAN,
-        product: 0x32C1, // Acer Swift 3 Elan touchpad
+        product: USB_DEVICE_ID_SB974D,
         bus: ElanBus::I2cHid,
         quirks: ElanQuirks::empty(),
     },
 ];
 
-/// Look up a device in the table. Returns the matching entry or
-/// `None` when no row matches.
-pub fn match_device(vendor: u16, product: u16) -> Option<&'static ElanDeviceMatch> {
+/// Look up a device in the table. Matches on (bus, vendor,
+/// product) together, like the Linux HID core matching
+/// `elan_devices[]` — a row for the wrong bus never matches, so a
+/// USB-row VID/PID seen on i2c-HID (e.g. HP X2 0x04F3:0x074D)
+/// cannot bind as Elan with `HAS_LED`. Returns the matching entry
+/// or `None` when no row matches.
+pub fn match_device(bus: ElanBus, vendor: u16, product: u16) -> Option<&'static ElanDeviceMatch> {
     ELAN_DEVICE_TABLE
         .iter()
-        .find(|m| m.vendor == vendor && m.product == product)
+        .find(|m| m.bus == bus && m.vendor == vendor && m.product == product)
 }
 
 /// Classify a HID device as an Elan vendor-format touchpad for
@@ -155,12 +159,23 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static ElanDeviceMatc
 /// anything else, so a non-matching device is rejected by the
 /// bind layer instead of being claimed as Elan.
 ///
+/// The match is on (bus, vendor, product) together (issue #2847):
+/// `bus` is the transport the device was seen on, so the i2c-HID
+/// bind layer passes `ElanBus::I2cHid` and a USB-row VID/PID can
+/// never bind there — and the USB classifier passes
+/// `ElanBus::Usb` for the mirror case.
+///
 /// `acpi_hid` is accepted for shape parity with
 /// [`crate::hid_rmi::classify_device`] /
 /// [`crate::hid_goodix::classify_device`] and deliberately
 /// ignored: an ACPI prefix does not identify an Elan device.
-pub fn classify_device(_acpi_hid: &str, vendor: u16, product: u16) -> Option<ElanDeviceMatch> {
-    match_device(vendor, product).copied()
+pub fn classify_device(
+    _acpi_hid: &str,
+    bus: ElanBus,
+    vendor: u16,
+    product: u16,
+) -> Option<ElanDeviceMatch> {
+    match_device(bus, vendor, product).copied()
 }
 
 // ── Report IDs ────────────────────────────────────────────────────
