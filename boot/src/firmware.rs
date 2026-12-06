@@ -394,7 +394,7 @@ mod tests {
                 return TestResult::Fail("stored EFI map is empty");
             }
             let size = efi_memory_map_descriptor_size();
-            if size < 40 || size > MAX_EFI_DESCRIPTOR_SIZE {
+            if !(40..=MAX_EFI_DESCRIPTOR_SIZE).contains(&size) {
                 return TestResult::Fail("stored descriptor size out of range");
             }
             return TestResult::Pass;

@@ -285,12 +285,12 @@ fn store_efi_handoff(dtb: &[u8]) {
     }
     // SAFETY: single-threaded boot, before any reader runs.
     let storage = unsafe { crate::firmware::efi_memory_map_storage_mut() };
-    for i in 0..n {
+    for (i, slot) in storage.iter_mut().enumerate().take(n) {
         let entry_ptr = PhysAddr::new(params.mmap_start + (i * desc_size) as u64)
             .kernel_ptr::<EfiMemoryDescriptor>();
         // SAFETY: bounds-checked above; only the 40-byte prefix is
         // read, so a wider firmware stride is safe.
-        storage[i] = unsafe { entry_ptr.read_unaligned() };
+        *slot = unsafe { entry_ptr.read_unaligned() };
     }
     // SAFETY: single-threaded boot, before any reader runs.
     let recorded = unsafe { crate::firmware::record_efi_memory_map(n, desc_size, params.desc_ver) };

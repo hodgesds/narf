@@ -298,12 +298,12 @@ pub unsafe fn parse_efi_memory_map(
             return Err(BootError::MemoryMapTooLarge);
         }
         let body = payload + 8;
-        for i in 0..n {
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
             let entry_ptr = body + i * descriptor_size;
             // SAFETY: bounds-checked above; only the 40-byte prefix
             // is read, so a wider firmware stride is safe.
             let d = unsafe { (entry_ptr as *const EfiMemoryDescriptor).read_unaligned() };
-            out[i] = d;
+            *slot = d;
         }
         return Ok(Some((n, descriptor_size, descriptor_version)));
     }
