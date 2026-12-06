@@ -848,7 +848,7 @@ pub mod abs {
 
 /// Multi-touch slot-protocol constants (Linux `drivers/input/input-mt.c`
 /// + `include/linux/input/mt.h` + `include/uapi/linux/input-event-codes.h`,
-/// torvalds/linux v7.4-rc5).
+///   torvalds/linux v7.4-rc5).
 pub mod mt {
     /// Largest tracking id (`TRKID_MAX`, `include/linux/input/mt.h`):
     /// `input_mt_new_trkid` issues `trkid++ & TRKID_MAX`, so ids wrap
