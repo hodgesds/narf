@@ -3686,33 +3686,52 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
         None
     };
     // Zone 0 holds everything until `rebalance_to_topology` runs.
-    let mut nodes = online_node_mask() | 1;
-    while nodes != 0 {
-        let node = nodes.trailing_zeros() as usize;
-        nodes &= nodes - 1;
-        if node >= MAX_NUMA_NODES {
-            break;
-        }
-        if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
-            account_allocated_frames(node, 1usize << order);
-            account_numa_allocation(preferred, node, 1u64 << order);
-            return Ok(buddy::frame_from_no(no));
-        }
-        // The slab hoards emptied frames per size class instead of freeing
-        // them to the buddy (see `slab::reclaim_empty_frames_to_buddy`), so
-        // a masked allocation can fail while free memory sits parked in the
-        // slab — the same trap `alloc_pages_on_ctx` and
-        // `alloc_frame_on_inner_ctx` already close with a direct-reclaim
-        // retry. Reclaimed frames land in the per-CPU caches (`free_frame`
-        // routes order-0 frees there), so drain them into the zone before
-        // retrying; without the drain the retry would look in the same
-        // empty zone and fail again.
-        if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
-            if let Some(no) = try_node(node, true) {
+    // The node scan repeats while slab reclaim makes progress: one
+    // bounded reclaim (`SLAB_DIRECT_RECLAIM_PAGES`) can leave
+    // reclaimable frames behind, so a single pass can report
+    // `Exhausted` while a later call — reclaiming the next batch —
+    // succeeds. That made a masked-allocation failure unstable: on
+    // the 1 GiB aarch64 guest (CI run 47671819735) the Dma32
+    // order-8 drain's terminal failure was followed by a successful
+    // order-8 allocation from the next call's fresh reclaim. A failed
+    // call must therefore reclaim to exhaustion — every pass consumes
+    // parked slab frames, so the loop ends when none remain — before
+    // the failure below is reported. Each pass re-checks the buddy
+    // first, so a block freed into place exits immediately.
+    loop {
+        let mut nodes = online_node_mask() | 1;
+        let mut reclaimed = false;
+        while nodes != 0 {
+            let node = nodes.trailing_zeros() as usize;
+            nodes &= nodes - 1;
+            if node >= MAX_NUMA_NODES {
+                break;
+            }
+            if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
                 account_allocated_frames(node, 1usize << order);
                 account_numa_allocation(preferred, node, 1u64 << order);
                 return Ok(buddy::frame_from_no(no));
             }
+            // The slab hoards emptied frames per size class instead of freeing
+            // them to the buddy (see `slab::reclaim_empty_frames_to_buddy`), so
+            // a masked allocation can fail while free memory sits parked in the
+            // slab — the same trap `alloc_pages_on_ctx` and
+            // `alloc_frame_on_inner_ctx` already close with a direct-reclaim
+            // retry. Reclaimed frames land in the per-CPU caches (`free_frame`
+            // routes order-0 frees there), so drain them into the zone before
+            // retrying; without the drain the retry would look in the same
+            // empty zone and fail again.
+            if crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0 {
+                reclaimed = true;
+                if let Some(no) = try_node(node, true) {
+                    account_allocated_frames(node, 1usize << order);
+                    account_numa_allocation(preferred, node, 1u64 << order);
+                    return Ok(buddy::frame_from_no(no));
+                }
+            }
+        }
+        if !reclaimed {
+            break;
         }
     }
     // The request failed after the reserve refused one of its legs: wake
