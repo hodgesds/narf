@@ -165,6 +165,21 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SAFETY: single-threaded boot, before any reader runs.
     unsafe { crate::firmware::store(handoff) };
 
+    // Preserve the final EFI memory map (tag 17) for the
+    // SetVirtualAddressMap step. Absent on non-EFI boots (PVH);
+    // a malformed or oversized tag fails the boot rather than
+    // silently dropping runtime descriptors.
+    if proto == Protocol::Multiboot2 {
+        // SAFETY: single-threaded boot, before any reader runs.
+        let storage = unsafe { crate::firmware::efi_memory_map_storage_mut() };
+        // SAFETY: payload validated above.
+        let parsed = unsafe { multiboot2::parse_efi_memory_map(info_ptr, storage) }?;
+        if let Some((n, desc_size, version)) = parsed {
+            // SAFETY: single-threaded boot, before any reader runs.
+            unsafe { crate::firmware::record_efi_memory_map(n, desc_size, version) }?;
+        }
+    }
+
     Ok(BootInfo {
         memory_map: regions,
         cmdline: cmdline(),
@@ -177,7 +192,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     })
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Protocol {
     Pvh,
     Multiboot2,

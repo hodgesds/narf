@@ -207,6 +207,131 @@ fn smoke_fdt_chosen_bootargs() -> TestResult {
 }
 kernel_test_in!("firmware/fdt", smoke_fdt_chosen_bootargs);
 
+/// The five `/chosen` EFI handoff properties (Linux names) round
+/// trip through the reader; a missing property reports absent.
+fn smoke_fdt_chosen_efi_params() -> TestResult {
+    let system_table = 0x7FE8_1018u64.to_be_bytes();
+    let mmap_start = 0x7F00_0000u64.to_be_bytes();
+    let mmap_size = 0x280u32.to_be_bytes();
+    let desc_size = 40u32.to_be_bytes();
+    let desc_ver = 1u32.to_be_bytes();
+    let nodes = &[(
+        "chosen",
+        &[
+            ("linux,uefi-system-table", system_table.as_slice()),
+            ("linux,uefi-mmap-start", mmap_start.as_slice()),
+            ("linux,uefi-mmap-size", mmap_size.as_slice()),
+            ("linux,uefi-mmap-desc-size", desc_size.as_slice()),
+            ("linux,uefi-mmap-desc-ver", desc_ver.as_slice()),
+        ][..],
+    )];
+    let blob = build_blob(0, &[], &[], nodes);
+    let params = fdt::chosen_efi_params(&blob).expect("efi params");
+    if params.system_table != 0x7FE8_1018
+        || params.mmap_start != 0x7F00_0000
+        || params.mmap_size != 0x280
+        || params.desc_size != 40
+        || params.desc_ver != 1
+    {
+        return TestResult::Fail("efi params mismatch");
+    }
+    // One property missing: absent, not a partial read.
+    let nodes = &[(
+        "chosen",
+        &[
+            ("linux,uefi-system-table", system_table.as_slice()),
+            ("linux,uefi-mmap-start", mmap_start.as_slice()),
+        ][..],
+    )];
+    let blob = build_blob(0, &[], &[], nodes);
+    if fdt::chosen_efi_params(&blob).is_some() {
+        return TestResult::Fail("partial efi params should be absent");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_chosen_efi_params);
+
+/// The writer appends `/chosen` properties into slack and the
+/// reader sees them; a same-length re-insert overwrites in place;
+/// no slack reports `OutOfSpace` without touching the blob.
+fn smoke_fdt_writer_chosen_props() -> TestResult {
+    let nodes = &[("chosen", &[("bootargs", b"narf\0" as &[u8])][..])];
+    let base = build_blob(0, &[], &[], nodes);
+    let mut buf = base.clone();
+    buf.resize(base.len() + 1024, 0);
+    match fdt::writer::insert_chosen_u64_prop(&mut buf, "linux,uefi-system-table", 0x7FE8_1018) {
+        Ok(_) => {}
+        Err(_) => return TestResult::Fail("insert system-table"),
+    }
+    match fdt::writer::insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-size", 0x280) {
+        Ok(t) => {
+            if t as usize > buf.len() {
+                return TestResult::Fail("totalsize past buffer");
+            }
+        }
+        Err(_) => return TestResult::Fail("insert mmap-size"),
+    }
+    let params = fdt::chosen_efi_params(&buf);
+    if params.is_some() {
+        return TestResult::Fail("partial params should be absent");
+    }
+    match fdt::writer::insert_chosen_u64_prop(&mut buf, "linux,uefi-mmap-start", 0x7F00_0000) {
+        Ok(_) => {}
+        Err(_) => return TestResult::Fail("insert mmap-start"),
+    }
+    match fdt::writer::insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-desc-size", 40) {
+        Ok(_) => {}
+        Err(_) => return TestResult::Fail("insert desc-size"),
+    }
+    let totalsize =
+        match fdt::writer::insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-desc-ver", 1) {
+            Ok(t) => t,
+            Err(_) => return TestResult::Fail("insert desc-ver"),
+        };
+    let params = fdt::chosen_efi_params(&buf[..totalsize as usize]).expect("efi params");
+    if params.system_table != 0x7FE8_1018
+        || params.mmap_start != 0x7F00_0000
+        || params.mmap_size != 0x280
+        || params.desc_size != 40
+        || params.desc_ver != 1
+    {
+        return TestResult::Fail("written efi params mismatch");
+    }
+    // The original bootargs survives the struct-block shift.
+    let bargs = fdt::chosen_bootargs(&buf[..totalsize as usize]).expect("bootargs");
+    if bargs.as_str() != "narf" {
+        return TestResult::Fail("bootargs lost after insert");
+    }
+    // Same-name, same-length re-insert overwrites in place and
+    // does not grow the blob.
+    let totalsize2 =
+        match fdt::writer::insert_chosen_u64_prop(&mut buf, "linux,uefi-system-table", 0x7FE8_2000)
+        {
+            Ok(t) => t,
+            Err(_) => return TestResult::Fail("overwrite system-table"),
+        };
+    if totalsize2 != totalsize {
+        return TestResult::Fail("overwrite should not grow totalsize");
+    }
+    let params = fdt::chosen_efi_params(&buf[..totalsize as usize]).expect("efi params");
+    if params.system_table != 0x7FE8_2000 {
+        return TestResult::Fail("overwrite value mismatch");
+    }
+    // No slack: OutOfSpace, blob untouched.
+    let mut tight = base.clone();
+    let before = tight.clone();
+    if fdt::writer::insert_chosen_u64_prop(&mut tight, "linux,uefi-system-table", 1)
+        != Err(fdt::writer::WriterError::OutOfSpace)
+    {
+        return TestResult::Fail("expected OutOfSpace without slack");
+    }
+    if tight != before {
+        return TestResult::Fail("failed insert modified the blob");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_writer_chosen_props);
+
 /// The guest cmdline cargo narf builds on an affected-filter test run
 /// (#960): a ~430-byte `test_subsystem=` include list followed by the
 /// `test_subsystem_exclude=` token. The exclude token starts past

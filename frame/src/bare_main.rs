@@ -2042,6 +2042,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     .map(|r| r.start.raw() + r.len)
                     .max()
                     .unwrap_or(0);
+                // EFI Runtime Services: perform SetVirtualAddressMap
+                // while boot.S's executable 0..4 GiB identity map is
+                // still live. Failure is non-fatal — the runtime
+                // simply stays unavailable, as on a non-EFI boot.
+                if let Err(e) = crate::efi_runtime::enter_virtual_mode() {
+                    crate::efi_runtime::log_fail("enter_virtual_mode", e);
+                }
                 // SAFETY: BSP, interrupts disabled (boot.S CLI + IDT
                 // doesn't unmask), allocator populated above.
                 // SAFETY: Valid memory or trusted environment
@@ -2105,6 +2112,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // hole (QEMU -m ≥ 4G, real 16 GiB laptops) stays
                         // permanently unusable.
                         narf_memory::release_early_ceiling();
+
+                        // EFI Runtime Services: map the firmware's
+                        // runtime regions into the dedicated firmware
+                        // window and install the table at its window
+                        // address, so efivarfs can serve real variables.
+                        if let Err(e) = crate::efi_runtime::install_runtime_window_and_table() {
+                            crate::efi_runtime::log_fail("install_runtime_window_and_table", e);
+                        }
 
                         // Re-stage the initramfs against the direct map.
                         //
@@ -3040,7 +3055,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             console::Writer,
                             "  gic: distributor + redistributor remapped"
                         );
-
                         // The kernel direct map (TTBR1 linear map) is live
                         // and RAM is reachable through `kernel_ptr`, so the
                         // frame allocator may hand out frames above 4 GiB.
@@ -3060,6 +3074,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             "  frames: ceiling released, {} MiB free now allocatable",
                             (s.free as u64) * narf_memory::PAGE_SIZE / (1024 * 1024)
                         );
+
+                        // EFI Runtime Services: perform
+                        // SetVirtualAddressMap through the TTBR0
+                        // identity map, then map the firmware window
+                        // and install the table, so efivarfs can
+                        // serve real variables.
+                        if let Err(e) = crate::efi_runtime::enter_virtual_mode() {
+                            crate::efi_runtime::log_fail("enter_virtual_mode", e);
+                        }
+                        if let Err(e) = crate::efi_runtime::install_runtime_window_and_table() {
+                            crate::efi_runtime::log_fail("install_runtime_window_and_table", e);
+                        }
                     }
                     Err(e) => {
                         let _ = writeln!(console::Writer, "  mmu: init failed: {e:?}");

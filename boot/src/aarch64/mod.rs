@@ -246,6 +246,66 @@ pub unsafe fn locate_dtb(raw: &RawBootInfo) -> Option<PhysAddr> {
     }
 }
 
+/// Copy the EFI memory map handed over in `/chosen` into the
+/// firmware store and record the EFI system table.
+///
+/// The UEFI loader writes Linux's `linux,uefi-*` properties; the
+/// map buffer lives in firmware memory. Reads go through
+/// `PhysAddr::kernel_ptr` (TTBR1 window, PA below
+/// `direct_map_phys_end`): a map outside that window is treated
+/// as absent — the runtime stays unavailable, exactly as on a
+/// device-tree-only boot. Absent properties are not an error, and
+/// a malformed map is skipped rather than failing the boot: the
+/// runtime is an optional service, not a boot requirement.
+fn store_efi_handoff(dtb: &[u8]) {
+    use narf_efi::runtime::EfiMemoryDescriptor;
+    let Some(params) = narf_firmware_fdt::chosen_efi_params(dtb) else {
+        return;
+    };
+    let desc_size = params.desc_size as usize;
+    if desc_size < core::mem::size_of::<EfiMemoryDescriptor>()
+        || desc_size > crate::firmware::MAX_EFI_DESCRIPTOR_SIZE
+    {
+        return;
+    }
+    if params.mmap_size as usize % desc_size != 0 {
+        return;
+    }
+    let Some(n) = (params.mmap_size as usize)
+        .checked_div(desc_size)
+        .filter(|&n| n > 0 && n <= crate::firmware::MAX_EFI_MEMORY_DESCRIPTORS)
+    else {
+        return;
+    };
+    let Some(map_end) = params.mmap_start.checked_add(params.mmap_size as u64) else {
+        return;
+    };
+    if map_end > narf_memory::direct_map_phys_end() {
+        return;
+    }
+    // SAFETY: single-threaded boot, before any reader runs.
+    let storage = unsafe { crate::firmware::efi_memory_map_storage_mut() };
+    for (i, slot) in storage.iter_mut().enumerate().take(n) {
+        let entry_ptr = PhysAddr::new(params.mmap_start + (i * desc_size) as u64)
+            .kernel_ptr::<EfiMemoryDescriptor>();
+        // SAFETY: bounds-checked above; only the 40-byte prefix is
+        // read, so a wider firmware stride is safe.
+        *slot = unsafe { entry_ptr.read_unaligned() };
+    }
+    // SAFETY: single-threaded boot, before any reader runs.
+    let recorded = unsafe { crate::firmware::record_efi_memory_map(n, desc_size, params.desc_ver) };
+    if recorded.is_err() {
+        return;
+    }
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe {
+        crate::firmware::store(crate::firmware::FirmwareHandoff {
+            efi_system_table: Some(params.system_table),
+            ..crate::firmware::FirmwareHandoff::EMPTY
+        });
+    }
+}
+
 /// Parse a Linux-compatible U-Boot-style FDT handoff.
 ///
 /// Tolerates a null or bogus DTB pointer: when QEMU's `-kernel` path
@@ -290,6 +350,13 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         Some(p) => unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) },
         None => None,
     };
+
+    // Preserve the EFI handoff (system table + final memory map)
+    // the UEFI loader wrote into `/chosen`, for the
+    // SetVirtualAddressMap step. Absent on device-tree-only boots.
+    if let Some(blob) = dtb {
+        store_efi_handoff(blob);
+    }
 
     let initramfs = dtb
         .and_then(narf_firmware_fdt::chosen_initrd_range)

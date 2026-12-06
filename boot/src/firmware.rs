@@ -85,6 +85,161 @@ pub fn firmware_handoff() -> FirmwareHandoff {
     unsafe { core::ptr::addr_of!(HANDOFF).read() }
 }
 
+// ── Final EFI memory map (SetVirtualAddressMap input) ─────────────
+
+/// Maximum EFI memory descriptors preserved across the boot
+/// handoff. The UEFI loader caps the map at 1024 entries, so this
+/// bound never truncates a real map.
+pub const MAX_EFI_MEMORY_DESCRIPTORS: usize = 1024;
+
+/// Maximum descriptor stride accepted from the handoff. The
+/// canonical `EFI_MEMORY_DESCRIPTOR` is 40 bytes; firmware may
+/// report a wider stride, but never beyond 64 in practice.
+pub const MAX_EFI_DESCRIPTOR_SIZE: usize = 64;
+
+static mut EFI_MEMORY_MAP: [narf_efi::runtime::EfiMemoryDescriptor; MAX_EFI_MEMORY_DESCRIPTORS] =
+    [narf_efi::runtime::EfiMemoryDescriptor {
+        memory_type: 0,
+        physical_start: 0,
+        virtual_start: 0,
+        number_of_pages: 0,
+        attribute: 0,
+    }; MAX_EFI_MEMORY_DESCRIPTORS];
+static mut EFI_MEMORY_MAP_LEN: usize = 0;
+static mut EFI_MEMORY_MAP_DESC_SIZE: usize = 0;
+static mut EFI_MEMORY_MAP_DESC_VERSION: u32 = 0;
+
+/// The final EFI memory map copied out of the boot handoff
+/// (Multiboot2 tag 17 on x86_64, the `linux,uefi-*` `/chosen`
+/// properties on aarch64). `None` before `parse_raw` runs and on
+/// protocols that carry no map — in that case the runtime stays
+/// unavailable, exactly as on a device-tree-only boot.
+pub fn efi_memory_map() -> Option<&'static [narf_efi::runtime::EfiMemoryDescriptor]> {
+    // SAFETY: written once in `parse_raw` before any other CPU or
+    // task runs; every later access is a read.
+    let len = unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_LEN) };
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `len` is only ever written by `record_efi_memory_map`
+    // after the store was filled; the range is within the static.
+    let map = unsafe { &*core::ptr::addr_of!(EFI_MEMORY_MAP) };
+    Some(&map[..len])
+}
+
+/// Mutable view of the preserved final EFI memory map, for the
+/// one-shot `SetVirtualAddressMap` transition to fill in
+/// `VirtualStart` for the runtime descriptors. `None` before
+/// `parse_raw` runs and on protocols that carry no map.
+///
+/// # Safety
+/// Single-threaded boot path: called once from `enter_virtual_mode`
+/// before any reader runs, while no other reference to the store
+/// exists. The caller must not retain the slice past the SVAM call.
+pub unsafe fn efi_memory_map_mut() -> Option<&'static mut [narf_efi::runtime::EfiMemoryDescriptor]>
+{
+    // SAFETY: caller contract — single writer before any reader.
+    let len = unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_LEN) };
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `len` is only ever written by `record_efi_memory_map`
+    // after the store was filled; the range is within the static.
+    let map = unsafe { &mut *core::ptr::addr_of_mut!(EFI_MEMORY_MAP) };
+    Some(&mut map[..len])
+}
+
+/// Mutable view of the descriptor store itself, for the per-arch
+/// `parse_raw` to fill directly (avoids a 40 KiB stack copy of the
+/// map). The caller records the result with
+/// [`record_efi_memory_map`]; until then the length stays 0 and
+/// [`efi_memory_map`] reports absent.
+///
+/// # Safety
+/// Single-threaded boot path: called once from `parse_raw` before
+/// any reader runs.
+pub(crate) unsafe fn efi_memory_map_storage_mut(
+) -> &'static mut [narf_efi::runtime::EfiMemoryDescriptor] {
+    // SAFETY: caller contract — single writer before any reader.
+    unsafe { &mut *core::ptr::addr_of_mut!(EFI_MEMORY_MAP) }
+}
+
+/// Record that the descriptor store now holds `len` entries copied
+/// from a handoff with the given descriptor size/version. Rejects
+/// a length that would overflow the store or a descriptor stride
+/// outside `[40, MAX_EFI_DESCRIPTOR_SIZE]`; on rejection nothing
+/// is recorded and the runtime stays unavailable.
+///
+/// # Safety
+/// Single-threaded boot path: called once from `parse_raw` after
+/// the store was filled, before any reader runs.
+pub(crate) unsafe fn record_efi_memory_map(
+    len: usize,
+    descriptor_size: usize,
+    descriptor_version: u32,
+) -> Result<(), crate::info::BootError> {
+    if len > MAX_EFI_MEMORY_DESCRIPTORS {
+        return Err(crate::info::BootError::MemoryMapTooLarge);
+    }
+    if descriptor_size < core::mem::size_of::<narf_efi::runtime::EfiMemoryDescriptor>()
+        || descriptor_size > MAX_EFI_DESCRIPTOR_SIZE
+    {
+        return Err(crate::info::BootError::MalformedBootInfo);
+    }
+    // SAFETY: caller contract — single writer before any reader.
+    unsafe {
+        core::ptr::addr_of_mut!(EFI_MEMORY_MAP_LEN).write(len);
+        core::ptr::addr_of_mut!(EFI_MEMORY_MAP_DESC_SIZE).write(descriptor_size);
+        core::ptr::addr_of_mut!(EFI_MEMORY_MAP_DESC_VERSION).write(descriptor_version);
+    }
+    Ok(())
+}
+
+/// Descriptor size the handoff's map was copied with (0 when no
+/// map is stored).
+pub fn efi_memory_map_descriptor_size() -> usize {
+    // SAFETY: written once in `parse_raw`; every later access is a read.
+    unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_DESC_SIZE) }
+}
+
+/// Descriptor version the handoff's map was copied with (0 when no
+/// map is stored).
+pub fn efi_memory_map_descriptor_version() -> u32 {
+    // SAFETY: written once in `parse_raw`; every later access is a read.
+    unsafe { *core::ptr::addr_of!(EFI_MEMORY_MAP_DESC_VERSION) }
+}
+
+/// Offset of `RuntimeServices` in `EFI_SYSTEM_TABLE` (UEFI 2.10
+/// §4): signature @0, `RuntimeServices` is the 12th pointer-sized
+/// field after the 24-byte header + 5 pointers (FirmwareVendor,
+/// FirmwareRevision, ConsoleInHandle, ConIn, ConsoleOutHandle,
+/// ConOut, StandardErrorHandle, StdErr, RuntimeServices... —
+/// 24 + 8×8 = 88).
+pub const EFI_SYSTEM_TABLE_RUNTIME_SERVICES_OFFSET: usize = 88;
+
+/// Read the `RuntimeServices` pointer out of the EFI system table
+/// at `efi_system_table` through `read` (`false` = the range
+/// cannot be read). Same `read` closure contract as
+/// [`find_efi_config_table`].
+pub fn runtime_services_table(
+    efi_system_table: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<u64> {
+    let mut ptr = [0u8; 8];
+    if !read(
+        efi_system_table.wrapping_add(EFI_SYSTEM_TABLE_RUNTIME_SERVICES_OFFSET as u64),
+        &mut ptr,
+    ) {
+        return None;
+    }
+    let rt = u64::from_le_bytes(ptr);
+    if rt == 0 {
+        None
+    } else {
+        Some(rt)
+    }
+}
+
 // ── EFI configuration-table lookup for the TPM event logs (#1071) ──
 
 /// `EFI_SYSTEM_TABLE_SIGNATURE` ("IBI SYST", UEFI 2.10 §4).
@@ -251,4 +406,86 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/firmware", smoke_firmware_tcg2_log_tables_absent);
+
+    fn smoke_firmware_efi_memory_map_store_and_read() -> TestResult {
+        // On a real boot parse_raw already stored the firmware map;
+        // never clobber it — verify the accessors are consistent
+        // and stop.
+        if let Some(map) = efi_memory_map() {
+            if map.is_empty() {
+                return TestResult::Fail("stored EFI map is empty");
+            }
+            let size = efi_memory_map_descriptor_size();
+            if !(40..=MAX_EFI_DESCRIPTOR_SIZE).contains(&size) {
+                return TestResult::Fail("stored descriptor size out of range");
+            }
+            return TestResult::Pass;
+        }
+        // No map stored (host test): exercise the store path.
+        // SAFETY: test context; the store is single-writer by contract.
+        let storage = unsafe { efi_memory_map_storage_mut() };
+        storage[0] = narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: narf_efi::runtime::MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+            physical_start: 0x1000,
+            virtual_start: 0,
+            number_of_pages: 1,
+            attribute: narf_efi::runtime::EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
+        };
+        storage[1] = narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: 7,
+            physical_start: 0x2000,
+            virtual_start: 0,
+            number_of_pages: 4,
+            attribute: 0,
+        };
+        // SAFETY: test context.
+        let recorded = unsafe { record_efi_memory_map(2, 40, 1) };
+        if recorded.is_err() {
+            return TestResult::Fail("record_efi_memory_map rejected a valid map");
+        }
+        let Some(map) = efi_memory_map() else {
+            return TestResult::Fail("efi_memory_map returned None after record");
+        };
+        if map.len() != 2 || map[0].physical_start != 0x1000 || map[1].memory_type != 7 {
+            return TestResult::Fail("efi_memory_map content mismatch");
+        }
+        if efi_memory_map_descriptor_size() != 40 || efi_memory_map_descriptor_version() != 1 {
+            return TestResult::Fail("descriptor size/version mismatch");
+        }
+        // Bad stride: rejected without recording.
+        // SAFETY: test context.
+        if unsafe { record_efi_memory_map(2, 39, 1) }.is_ok() {
+            return TestResult::Fail("descriptor size 39 should be rejected");
+        }
+        // Oversized length: rejected without recording.
+        // SAFETY: test context.
+        if unsafe { record_efi_memory_map(MAX_EFI_MEMORY_DESCRIPTORS + 1, 40, 1) }.is_ok() {
+            return TestResult::Fail("oversized length should be rejected");
+        }
+        // The RuntimeServices pointer is the u64 at systab offset 88.
+        let mut mem = [0u8; 0x3000];
+        mem[0x1000 + 88..0x1000 + 96].copy_from_slice(&0x5000u64.to_le_bytes());
+        let read = |phys: u64, out: &mut [u8]| -> bool {
+            let start = phys as usize;
+            let Some(end) = start.checked_add(out.len()) else {
+                return false;
+            };
+            if end > mem.len() {
+                return false;
+            }
+            out.copy_from_slice(&mem[start..end]);
+            true
+        };
+        if runtime_services_table(0x1000, &read) != Some(0x5000) {
+            return TestResult::Fail("RuntimeServices pointer not read from offset 88");
+        }
+        if runtime_services_table(0x9000, &read).is_some() {
+            return TestResult::Fail("unreadable systab yielded a pointer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "boot/firmware",
+        smoke_firmware_efi_memory_map_store_and_read
+    );
 }

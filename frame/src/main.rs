@@ -38,6 +38,10 @@ mod external_composition {
 #[path = "bare_main.rs"]
 mod bare;
 
+#[cfg(target_os = "none")]
+#[path = "efi_runtime.rs"]
+mod efi_runtime;
+
 // Re-export the per-arch modules at crate root so the existing
 // `crate::x86_64::…` / `crate::aarch64::…` paths inside the
 // kernel keep resolving after the `bare` wrapping.

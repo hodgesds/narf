@@ -7,5 +7,7 @@
 
 #[cfg(any(target_arch = "aarch64", test))]
 mod aarch64;
+#[cfg(test)]
+mod host_test_shims;
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 mod x86_64;

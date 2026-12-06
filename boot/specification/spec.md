@@ -50,6 +50,16 @@ tag 12. EFI loader code/data, the kernel, initramfs, bridge, information block,
 runtime and boot-services regions stay reserved. Boot-services reclamation
 requires an explicit firmware-table lifetime audit.
 
+The kernel parses tag 17 in `boot::x86_64::multiboot2` and stores the
+descriptor map in `boot::firmware` (bounded to 1024 descriptors,
+stride 40–64 bytes). `frame::efi_runtime` then performs
+`SetVirtualAddressMap` before `init_mmu`, maps the firmware runtime
+regions into a dedicated firmware window, and installs the runtime
+table — after which efivarfs serves real variables and the installer
+can create a UEFI boot entry from within NARF. Every failure in that
+path is non-fatal: boot continues with the runtime unavailable, as
+on a non-EFI boot.
+
 The kernel goes to its ELF physical load range when the firmware leaves that
 range free. When firmware owns part of it (the ThinkPad P14s Gen 5 AMD holds
 ACPI NVS, ACPI tables and a reserved block at 0x179ec000-0x1f46bfff, inside
@@ -212,6 +222,13 @@ from turning into a kernel-side memory-corruption primitive.
   address (Linux/U-Boot ABI).
 - Memory map + reserved regions from the FDT `/memory` and
   `/reserved-memory` nodes.
+- The `BOOTAA64.EFI` loader writes the final EFI memory map and the
+  system-table address into `/chosen` as `linux,uefi-mmap-start`,
+  `linux,uefi-mmap-size`, `linux,uefi-mmap-desc-size`,
+  `linux,uefi-mmap-desc-ver`, and `linux,uefi-system-table`; the
+  kernel copies the map in `parse_raw` and performs the same
+  `SetVirtualAddressMap` transition as x86_64 (after `init_mmu`,
+  through the TTBR0 identity map).
 - The early scan accepts FDT v17+, obtains the command line and Linux
   initrd range from `/chosen`, and subtracts both `/memreserve/` and
   static `/reserved-memory/*/reg` ranges before exposing usable RAM.

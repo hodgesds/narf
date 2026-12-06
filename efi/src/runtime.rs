@@ -14,7 +14,9 @@
 //! 1. **Stores** the `EFI_RUNTIME_SERVICES` table pointer passed by the
 //!    bootloader (`install`).
 //! 2. **Wraps** the 14 function pointers with safe-ish Rust surfaces:
-//!    `get_time`, `get_variable`, `set_variable`, `reset_system`.
+//!    `get_time`, `get_variable`, `set_variable`, `reset_system`,
+//!    plus `set_virtual_address_map` for the one-shot transition
+//!    from physical to virtual runtime addresses.
 //! 3. **Validates** the table header (signature + revision ≥ 1.0) on
 //!    install so callers get a clean error if firmware is broken.
 //!
@@ -40,12 +42,15 @@
 //! ## SetVirtualAddressMap
 //!
 //! `SetVirtualAddressMap` is a one-shot transition owned by the OS loader
-//! or kernel after `ExitBootServices`. NARF's current Limine and AA64
-//! removable-media paths do not yet preserve the descriptor map needed
-//! to perform it, so neither path calls `install` and `is_available()`
-//! remains false on production boots. These wrappers are deliberately
-//! dormant until the boot ABI carries the runtime descriptors and the
-//! architecture memory managers can pin their mappings.
+//! or kernel after `ExitBootServices`. The boot path preserves the
+//! final EFI memory map (Multiboot2 tag 17 on x86_64, the
+//! `linux,uefi-*` `/chosen` properties on aarch64), the frame
+//! performs the call through a dedicated firmware window, and
+//! `install` is then called with the table's window address —
+//! after which `is_available()` is true and `get_variable` /
+//! `set_variable` (hence efivarfs) work. On a non-EFI boot no map
+//! is preserved and the runtime stays unavailable, exactly as
+//! before this wiring.
 //!
 //! ## Secure Boot hook
 //!
@@ -232,6 +237,141 @@ type EfiResetSystemFn = unsafe extern "efiapi" fn(
     reset_data: *const u8,
 ) -> !;
 
+// ── EFI_MEMORY_DESCRIPTOR / SetVirtualAddressMap ───────────────────
+
+/// `EFI_MEMORY_TYPE` values for runtime regions (UEFI 2.10 §7.2).
+pub const MEMORY_TYPE_RUNTIME_SERVICES_CODE: u32 = 5;
+/// `EFI_MEMORY_TYPE` values for runtime regions (UEFI 2.10 §7.2).
+pub const MEMORY_TYPE_RUNTIME_SERVICES_DATA: u32 = 6;
+
+/// `EFI_MEMORY_DESCRIPTOR` version (UEFI 2.10 §7.2).
+pub const EFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
+
+/// A 40-byte EFI memory descriptor (version 1), as handed over by
+/// the bootloader (Multiboot2 tag 17 / the UEFI memory map).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EfiMemoryDescriptor {
+    pub memory_type: u32,
+    pub physical_start: u64,
+    pub virtual_start: u64,
+    pub number_of_pages: u64,
+    pub attribute: u64,
+}
+
+impl EfiMemoryDescriptor {
+    /// `EFI_MEMORY_RUNTIME` — the region must be preserved across
+    /// `ExitBootServices` and is callable after
+    /// `SetVirtualAddressMap`.
+    pub const ATTRIBUTE_RUNTIME: u64 = 1u64 << 63;
+
+    /// True iff this is a runtime-services region (code or data).
+    pub fn is_runtime(&self) -> bool {
+        self.attribute & Self::ATTRIBUTE_RUNTIME != 0
+    }
+
+    /// True iff this is runtime-services code.
+    pub fn is_runtime_code(&self) -> bool {
+        self.memory_type == MEMORY_TYPE_RUNTIME_SERVICES_CODE && self.is_runtime()
+    }
+
+    /// True iff this is runtime-services data.
+    pub fn is_runtime_data(&self) -> bool {
+        self.memory_type == MEMORY_TYPE_RUNTIME_SERVICES_DATA && self.is_runtime()
+    }
+
+    /// Byte length of the region.
+    pub fn byte_len(&self) -> u64 {
+        self.number_of_pages.saturating_mul(4096)
+    }
+}
+
+/// `EFI_SET_VIRTUAL_ADDRESS_MAP` — UEFI 2.10 §8.4.1.
+type EfiSetVirtualAddressMapFn = unsafe extern "efiapi" fn(
+    memory_map_size: usize,
+    descriptor_size: usize,
+    descriptor_version: u32,
+    virtual_map: *mut EfiMemoryDescriptor,
+) -> EfiStatus;
+
+/// Perform `SetVirtualAddressMap` on the firmware's runtime
+/// services table.
+///
+/// `descriptors` is the final EFI memory map (mutable: the call
+/// fills `virtual_start` for every runtime descriptor with
+/// `virtual_base + physical_start`); `descriptor_size` must be
+/// the canonical 40 and `descriptor_version` ≥ 1. Every runtime
+/// descriptor must fit inside `[virtual_base, virtual_base +
+/// virtual_window_size)` — otherwise nothing is called and
+/// `EFI_INVALID_PARAMETER` is returned. A zero
+/// `set_virtual_address_map` pointer in the table returns
+/// `EFI_UNSUPPORTED`. This is a one-shot transition: after a
+/// successful call the firmware's runtime code/data is callable
+/// only through the window VAs, so `install` must be called with
+/// the table's window VA afterwards.
+///
+/// # Safety
+/// `rt` must be a valid pointer to an `EFI_RUNTIME_SERVICES`
+/// struct; the caller must have mapped every runtime descriptor
+/// into the window (code executable, data writable) before
+/// calling.
+pub unsafe fn set_virtual_address_map(
+    rt: *const EfiRuntimeServicesTable,
+    descriptors: &mut [EfiMemoryDescriptor],
+    descriptor_size: usize,
+    descriptor_version: u32,
+    virtual_base: u64,
+    virtual_window_size: u64,
+) -> EfiStatus {
+    if rt.is_null() {
+        return EFI_INVALID_PARAMETER;
+    }
+    if descriptor_size != core::mem::size_of::<EfiMemoryDescriptor>() {
+        return EFI_UNSUPPORTED;
+    }
+    if descriptor_version < EFI_MEMORY_DESCRIPTOR_VERSION {
+        return EFI_UNSUPPORTED;
+    }
+    if descriptors.is_empty() {
+        return EFI_INVALID_PARAMETER;
+    }
+    // Fill VirtualStart for runtime descriptors only, and check
+    // every one fits in the window before calling firmware.
+    for d in descriptors.iter_mut() {
+        if !d.is_runtime() {
+            continue;
+        }
+        let fits = d
+            .physical_start
+            .checked_add(d.byte_len())
+            .is_some_and(|end| end <= virtual_window_size);
+        if !fits {
+            return EFI_INVALID_PARAMETER;
+        }
+        let Some(va) = virtual_base.checked_add(d.physical_start) else {
+            return EFI_INVALID_PARAMETER;
+        };
+        d.virtual_start = va;
+    }
+    // SAFETY: caller guarantees `rt` is valid firmware memory.
+    let svam = unsafe { (*rt).set_virtual_address_map };
+    if svam == 0 {
+        return EFI_UNSUPPORTED;
+    }
+    // SAFETY: transmute from validated EFI table entry.
+    let f: EfiSetVirtualAddressMapFn = unsafe { core::mem::transmute(svam) };
+    // SAFETY: descriptors is a valid mutable slice; the window was
+    // mapped by the caller; the call is one-shot by firmware contract.
+    unsafe {
+        f(
+            descriptors.len() * descriptor_size,
+            descriptor_size,
+            descriptor_version,
+            descriptors.as_mut_ptr(),
+        )
+    }
+}
+
 // ── Global table pointer ───────────────────────────────────────────
 
 /// Physical (or remapped-virtual) address of the
@@ -258,19 +398,16 @@ impl From<TableHeaderError> for InstallError {
     }
 }
 
-/// Register the bootloader-supplied `EFI_RUNTIME_SERVICES` table.
-///
-/// Validates the table header against the `RUNTIME_SERVICES`
-/// signature and checks that the revision is ≥ 1.0 (i.e. high
-/// word ≥ 1). Idempotent — subsequent calls are silently ignored
-/// once the pointer is installed.
+/// Validate a Runtime Services table header (signature +
+/// revision ≥ 1.0) without installing it. Shared by `install`
+/// and the SetVirtualAddressMap path, which validates the table
+/// before the transition (after SVAM the physical pointer is
+/// stale, so validation must happen first).
 ///
 /// # Safety
-/// `rt` must be a valid pointer to a `EFI_RUNTIME_SERVICES` struct
-/// in accessible memory, as passed by the bootloader. The pointer
-/// must remain valid for the lifetime of the kernel (firmware
-/// guarantees this for runtime service memory).
-pub unsafe fn install(rt: *const EfiRuntimeServicesTable) -> Result<(), InstallError> {
+/// `rt` must be a valid pointer to an `EFI_RUNTIME_SERVICES`
+/// struct in accessible memory.
+pub unsafe fn validate_table(rt: *const EfiRuntimeServicesTable) -> Result<(), InstallError> {
     if rt.is_null() {
         return Err(InstallError::NullPointer);
     }
@@ -287,6 +424,24 @@ pub unsafe fn install(rt: *const EfiRuntimeServicesTable) -> Result<(), InstallE
     if hdr.major_revision() < 1 {
         return Err(InstallError::RevisionTooOld);
     }
+    Ok(())
+}
+
+/// Register the bootloader-supplied `EFI_RUNTIME_SERVICES` table.
+///
+/// Validates the table header against the `RUNTIME_SERVICES`
+/// signature and checks that the revision is ≥ 1.0 (i.e. high
+/// word ≥ 1). Idempotent — subsequent calls are silently ignored
+/// once the pointer is installed.
+///
+/// # Safety
+/// `rt` must be a valid pointer to a `EFI_RUNTIME_SERVICES` struct
+/// in accessible memory, as passed by the bootloader. The pointer
+/// must remain valid for the lifetime of the kernel (firmware
+/// guarantees this for runtime service memory).
+pub unsafe fn install(rt: *const EfiRuntimeServicesTable) -> Result<(), InstallError> {
+    // SAFETY: caller contract.
+    unsafe { validate_table(rt) }?;
     RT_TABLE_PTR.store(rt as usize, Ordering::Release);
     Ok(())
 }
@@ -986,4 +1141,140 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("efi/runtime", smoke_efi_error_helper);
+
+    // ── SetVirtualAddressMap fake dispatch ─────────────────────────
+
+    /// Fake SetVirtualAddressMap: records the map size, descriptor
+    /// size/version and the first descriptor's VirtualStart, then
+    /// returns EFI_SUCCESS.
+    static FAKE_SVAM_MAP_SIZE: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_SVAM_DESC_SIZE: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_SVAM_DESC_VERSION: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_SVAM_FIRST_VA: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "efiapi" fn fake_set_virtual_address_map(
+        map_size: usize,
+        desc_size: usize,
+        desc_version: u32,
+        map: *mut EfiMemoryDescriptor,
+    ) -> EfiStatus {
+        FAKE_SVAM_MAP_SIZE.store(map_size, Ordering::Release);
+        FAKE_SVAM_DESC_SIZE.store(desc_size, Ordering::Release);
+        FAKE_SVAM_DESC_VERSION.store(desc_version as usize, Ordering::Release);
+        // SAFETY: test context — the caller passes a valid map.
+        let first_va = unsafe { (*map).virtual_start };
+        FAKE_SVAM_FIRST_VA.store(first_va as usize, Ordering::Release);
+        EFI_SUCCESS
+    }
+
+    fn smoke_efi_set_virtual_address_map_fake_rt() -> TestResult {
+        let hdr = make_header(signature::RUNTIME_SERVICES, 1u32 << 16);
+        // SAFETY: Valid memory or trusted environment
+        let mut t: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
+        t.hdr.copy_from_slice(&hdr);
+        t.set_virtual_address_map = fake_set_virtual_address_map as usize;
+        let mut descriptors = [
+            EfiMemoryDescriptor {
+                memory_type: MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+                physical_start: 0x1000,
+                virtual_start: 0,
+                number_of_pages: 1,
+                attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
+            },
+            EfiMemoryDescriptor {
+                memory_type: MEMORY_TYPE_RUNTIME_SERVICES_DATA,
+                physical_start: 0x2000,
+                virtual_start: 0,
+                number_of_pages: 2,
+                attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
+            },
+            EfiMemoryDescriptor {
+                memory_type: 7,
+                physical_start: 0x3000,
+                virtual_start: 0,
+                number_of_pages: 4,
+                attribute: 0,
+            },
+        ];
+        let base = 0xFFFF_BF80_0000_0000u64;
+        // SAFETY: `t` is valid memory for the duration of this test.
+        let status = unsafe {
+            set_virtual_address_map(
+                &t as *const _,
+                &mut descriptors,
+                40,
+                1,
+                base,
+                512 * 1024 * 1024 * 1024,
+            )
+        };
+        if status != EFI_SUCCESS {
+            return TestResult::Fail("fake SVAM did not return EFI_SUCCESS");
+        }
+        if descriptors[0].virtual_start != base + 0x1000
+            || descriptors[1].virtual_start != base + 0x2000
+        {
+            return TestResult::Fail("runtime VirtualStart not filled");
+        }
+        if descriptors[2].virtual_start != 0 {
+            return TestResult::Fail("non-runtime VirtualStart must stay 0");
+        }
+        if FAKE_SVAM_MAP_SIZE.load(Ordering::Acquire) != 3 * 40
+            || FAKE_SVAM_DESC_SIZE.load(Ordering::Acquire) != 40
+            || FAKE_SVAM_DESC_VERSION.load(Ordering::Acquire) != 1
+            || FAKE_SVAM_FIRST_VA.load(Ordering::Acquire) != (base + 0x1000) as usize
+        {
+            return TestResult::Fail("fake SVAM arguments mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_set_virtual_address_map_fake_rt);
+
+    fn smoke_efi_set_virtual_address_map_rejects() -> TestResult {
+        let hdr = make_header(signature::RUNTIME_SERVICES, 1u32 << 16);
+        // SAFETY: Valid memory or trusted environment
+        let mut t: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
+        t.hdr.copy_from_slice(&hdr);
+        t.set_virtual_address_map = fake_set_virtual_address_map as usize;
+        let mut descriptors = [EfiMemoryDescriptor {
+            memory_type: MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+            physical_start: 0x1000,
+            virtual_start: 0,
+            number_of_pages: 1,
+            attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
+        }];
+        // Descriptor size 48: not the canonical 40.
+        // SAFETY: `t` is valid memory for the duration of this test.
+        let status =
+            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 48, 1, 0, 0) };
+        if status != EFI_UNSUPPORTED {
+            return TestResult::Fail("descriptor size 48 should be EFI_UNSUPPORTED");
+        }
+        // Empty map.
+        // SAFETY: `t` is valid memory for the duration of this test.
+        let status = unsafe { set_virtual_address_map(&t as *const _, &mut [], 40, 1, 0, 0) };
+        if status != EFI_INVALID_PARAMETER {
+            return TestResult::Fail("empty map should be EFI_INVALID_PARAMETER");
+        }
+        // Runtime region outside the window.
+        // SAFETY: `t` is valid memory for the duration of this test.
+        let status =
+            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 40, 1, 0, 0x1000) };
+        if status != EFI_INVALID_PARAMETER {
+            return TestResult::Fail("window overflow should be EFI_INVALID_PARAMETER");
+        }
+        // Zero SVAM pointer in the table.
+        // SAFETY: Valid memory or trusted environment
+        let mut t0: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
+        t0.hdr.copy_from_slice(&hdr);
+        // SAFETY: `t0` is valid memory for the duration of this test.
+        let status = unsafe {
+            set_virtual_address_map(&t0 as *const _, &mut descriptors, 40, 1, 0, 0x1000_0000)
+        };
+        if status != EFI_UNSUPPORTED {
+            return TestResult::Fail("zero SVAM pointer should be EFI_UNSUPPORTED");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_set_virtual_address_map_rejects);
 }
