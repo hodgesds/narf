@@ -3040,6 +3040,26 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             console::Writer,
                             "  gic: distributor + redistributor remapped"
                         );
+
+                        // The kernel direct map (TTBR1 linear map) is live
+                        // and RAM is reachable through `kernel_ptr`, so the
+                        // frame allocator may hand out frames above 4 GiB.
+                        // Drop the early phys ceiling that kept pre-MMU
+                        // allocations inside boot.S's identity window;
+                        // without this, the ceiling stays in force for the
+                        // whole boot, `effective_zone` remaps every Normal
+                        // request to Dma32, and explicit Normal requests
+                        // silently serve sub-4 GiB frames
+                        // (`smoke_zone_isolation`). Same release the x86_64
+                        // arm makes after `init_mmu`.
+                        narf_memory::release_early_ceiling();
+
+                        let s = narf_memory::frame_stats();
+                        let _ = writeln!(
+                            console::Writer,
+                            "  frames: ceiling released, {} MiB free now allocatable",
+                            (s.free as u64) * narf_memory::PAGE_SIZE / (1024 * 1024)
+                        );
                     }
                     Err(e) => {
                         let _ = writeln!(console::Writer, "  mmu: init failed: {e:?}");

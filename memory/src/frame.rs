@@ -6355,6 +6355,30 @@ fn smoke_alloc_pages_below_honours_mask() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_alloc_pages_below_honours_mask);
 
+/// Early-phys-ceiling release canary (zone-isolation 3rd sighting, CI run
+/// 47671819735): the aarch64 MMU-handoff path never called
+/// `release_early_ceiling()`, so the ceiling stayed in force for the whole
+/// boot, `effective_zone(Normal)` remapped every Normal request to Dma32,
+/// and explicit Normal requests silently served sub-4 GiB frames, which
+/// `smoke_zone_isolation` caught. The ceiling must be released once the
+/// direct map is live on both arches; assert it directly so a future
+/// handoff regression fails here with the mechanism named, instead of
+/// surfacing as a zone-isolation failure.
+#[cfg(feature = "kernel-test")]
+fn smoke_early_ceiling_released_after_mmu_handoff() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if buddy::early_ceiling_frame() != u64::MAX {
+        return TestResult::Fail("early phys ceiling still in force after MMU handoff");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_early_ceiling_released_after_mmu_handoff
+);
+
 /// Zone isolation (Phase 1 foundation): a Normal allocation under
 /// pressure, while Dma32 has room, must never hand out a Dma32 frame.
 /// The batch interleaves Dma32 cache fills with Normal allocations so
