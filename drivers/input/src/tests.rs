@@ -9981,7 +9981,7 @@ fn smoke_rmi4_probe_drops_f11_on_query_read_failure() -> TestResult {
     use crate::rmi4_core::probe_device;
     let mut t = FailAtTransport {
         inner: mem_transport_with_sensor_maxima(),
-        fail_addr: 0x51,
+        fail_addr: 0x50,
     };
     let probe = match probe_device(&mut t) {
         Ok(p) => p,
