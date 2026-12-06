@@ -1220,6 +1220,12 @@ async fn pump_task_inner(
     let mut elan_node: Option<Arc<narf_input::evdev::DeviceNode>> = None;
     let mut elan_mute_led: Option<crate::hid_elan::ElanMuteLed> = None;
     let mut elan_state = crate::rmi4_core::Rmi4PumpState::new();
+    // USB-format Elan report dispatch (issue #2851): the 0x82
+    // first-finger stash for 8-byte 0x81/0x82/0x83 reports
+    // arriving on i2c. The dispatch itself is shared
+    // (`hid_elan::ElanUsbReportDispatch`); only the stash lives
+    // here because the pump loop owns the report stream.
+    let mut elan_usb_dispatch = crate::hid_elan::ElanUsbReportDispatch::new();
     let standard_multitouch = ptp.is_some() || touchscreen.is_some();
     // RMI binding is group-gated inside `classify_device`
     // (issue #2822): only a descriptor scanning to group RMI
@@ -1879,43 +1885,68 @@ async fn pump_task_inner(
             }
         }
         if let (Some(params), Some(node)) = (&elan_params, &elan_node) {
-            if payload.first() == Some(&crate::hid_elan::ELAN_MT_I2C) {
-                if let Some(report) = crate::hid_elan::ElanReport::decode_i2c(payload, params.max_y)
-                {
-                    let contacts: Vec<crate::rmi4_core::Rmi4Contact> = report
-                        .fingers
-                        .iter()
-                        .map(|f| crate::rmi4_core::Rmi4Contact {
-                            present: f.present,
-                            x: f.x as i32,
-                            y: f.y as i32,
-                            pressure: f.pressure as i32,
-                        })
-                        .collect();
-                    // Delivery gate (issue #2824, G39):
-                    // `None` keeps the slot bookkeeping +
-                    // global-ring stream advancing and skips
-                    // only the evdev dispatch.
-                    let evdev = evdev_open(node).then_some(node.as_ref());
-                    elan_state.pump_contacts(
-                        evdev,
-                        &contacts,
-                        Some((report.btn_left, false, false)),
-                        crate::rmi4_core::Rmi4PumpBounds {
-                            x_min: 0,
-                            x_max: params.max_x as i32,
-                            y_min: 0,
-                            y_max: params.max_y as i32,
-                        },
-                    );
-                    // Mute LED follows the node's LED_MUTE bit
-                    // (issue #1684); a change since the last send
-                    // issues the 0xBC feature report, a failure
-                    // retries on the next Elan report.
-                    if let Some(mute) = elan_mute_led.as_mut() {
-                        sync_elan_mute_led(&driver, node, mute).await;
-                    }
+            // Elan report dispatch (issue #2851): Linux
+            // `elan_raw_event` (`drivers/hid/hid-elan.c`, v7.4-rc5)
+            // dispatches all four Elan report IDs on either bus —
+            // 0x81/0x82/0x83 at 8 bytes via `elan_usb_report_input`
+            // and 0x5D at 32 bytes via `elan_i2c_report_input` —
+            // with no bus check. The 0x5D arm is the pre-existing
+            // i2c path; the 8-byte arm feeds the shared USB-format
+            // dispatch. A wrong-size USB-format report is not
+            // consumed: Linux `raw_event` returns 0 for it, so it
+            // falls through to the generic branches below.
+            let is_usb_elan_id = matches!(
+                payload.first().copied(),
+                Some(crate::hid_elan::ELAN_SINGLE_FINGER)
+                    | Some(crate::hid_elan::ELAN_MT_FIRST_FINGER)
+                    | Some(crate::hid_elan::ELAN_MT_SECOND_FINGER)
+            );
+            let mut consumed = false;
+            let decoded = if payload.first() == Some(&crate::hid_elan::ELAN_MT_I2C) {
+                consumed = true;
+                crate::hid_elan::ElanReport::decode_i2c(payload, params.max_y)
+            } else if is_usb_elan_id && payload.len() == crate::hid_elan::ELAN_INPUT_REPORT_SIZE {
+                consumed = true;
+                elan_usb_dispatch.feed(payload, params.max_y)
+            } else {
+                None
+            };
+            if let Some(report) = decoded {
+                let contacts: Vec<crate::rmi4_core::Rmi4Contact> = report
+                    .fingers
+                    .iter()
+                    .map(|f| crate::rmi4_core::Rmi4Contact {
+                        present: f.present,
+                        x: f.x as i32,
+                        y: f.y as i32,
+                        pressure: f.pressure as i32,
+                    })
+                    .collect();
+                // Delivery gate (issue #2824, G39):
+                // `None` keeps the slot bookkeeping +
+                // global-ring stream advancing and skips
+                // only the evdev dispatch.
+                let evdev = evdev_open(node).then_some(node.as_ref());
+                elan_state.pump_contacts(
+                    evdev,
+                    &contacts,
+                    Some((report.btn_left, false, false)),
+                    crate::rmi4_core::Rmi4PumpBounds {
+                        x_min: 0,
+                        x_max: params.max_x as i32,
+                        y_min: 0,
+                        y_max: params.max_y as i32,
+                    },
+                );
+                // Mute LED follows the node's LED_MUTE bit
+                // (issue #1684); a change since the last send
+                // issues the 0xBC feature report, a failure
+                // retries on the next Elan report.
+                if let Some(mute) = elan_mute_led.as_mut() {
+                    sync_elan_mute_led(&driver, node, mute).await;
                 }
+            }
+            if consumed {
                 continue;
             }
         }
@@ -3049,6 +3080,144 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/i2c-hid", smoke_i2c_hid_led_sink_wakes_pump);
+
+    // ── Issue #2851: USB-format Elan reports on i2c ───────────────
+    //
+    // Linux `elan_raw_event` (`drivers/hid/hid-elan.c`,
+    // v7.4-rc5) dispatches 0x81/0x82/0x83 at 8 bytes on either
+    // bus. The vectors are the USB pump's own fixtures
+    // (`drivers/usb/src/hid/rmi_elan.rs`, same max_y 0x5678),
+    // driven through the shared `ElanUsbReportDispatch` the
+    // i2c pump now feeds: 0x81 decodes x=0x0100,
+    // y = max_y - 0x0478 = 0x5200, pressure 0x80; the 0x82+0x83
+    // pair yields finger 0 from the stash and finger 1
+    // (x=0x0200, y = max_y - 0x0468 = 0x5210, pressure 0x70)
+    // from the 0x83 record at [1..6].
+
+    fn smoke_elan_usb_format_dispatch_on_i2c() -> TestResult {
+        use crate::hid_elan::ElanUsbReportDispatch;
+        let max_y: u16 = 0x5678;
+
+        // 0x81 single-finger down: finger 0 present (bit 3) +
+        // button (bit 0).
+        let mut dispatch = ElanUsbReportDispatch::new();
+        let down = dispatch.feed(&[0x81, 0x00, 0x09, 0x14, 0x00, 0x78, 0x00, 0x80], max_y);
+        let Some(rep) = down else {
+            return TestResult::Fail("0x81 report was not decoded");
+        };
+        if rep.fingers.len() != 5 || !rep.fingers[0].present || !rep.btn_left {
+            return TestResult::Fail("0x81 down frame wrong (finger 0 / button)");
+        }
+        if rep.fingers[0].x != 0x0100
+            || rep.fingers[0].y != 0x5200
+            || rep.fingers[0].pressure != 0x80
+        {
+            return TestResult::Fail("0x81 down contact coordinates / pressure wrong");
+        }
+        if rep.fingers[1..].iter().any(|f| f.present) {
+            return TestResult::Fail("0x81 down frame carried phantom fingers");
+        }
+        // 0x81 lift: no presence bits, no button.
+        let lift = dispatch.feed(&[0x81, 0x00, 0x00, 0x14, 0x00, 0x78, 0x00, 0x80], max_y);
+        let Some(rep) = lift else {
+            return TestResult::Fail("0x81 lift report was not decoded");
+        };
+        if rep.fingers.iter().any(|f| f.present) || rep.btn_left {
+            return TestResult::Fail("0x81 lift frame still carried a contact / button");
+        }
+
+        // 0x82 stashes without emitting; 0x83 completes the pair.
+        let mut dispatch = ElanUsbReportDispatch::new();
+        if dispatch
+            .feed(&[0x82, 0x00, 0x18, 0x14, 0x00, 0x78, 0x00, 0x80], max_y)
+            .is_some()
+        {
+            return TestResult::Fail("0x82 half must stash without emitting");
+        }
+        let second = [0x83, 0x24, 0x00, 0x68, 0x00, 0x70, 0x00, 0x00];
+        let Some(rep) = dispatch.feed(&second, max_y) else {
+            return TestResult::Fail("0x82+0x83 pair did not emit");
+        };
+        if !rep.fingers[0].present || !rep.fingers[1].present || rep.btn_left {
+            return TestResult::Fail("0x82+0x83 pair frame wrong (fingers / button)");
+        }
+        if rep.fingers[0].x != 0x0100
+            || rep.fingers[0].y != 0x5200
+            || rep.fingers[0].pressure != 0x80
+        {
+            return TestResult::Fail("pair finger 0 (from stashed 0x82) wrong");
+        }
+        if rep.fingers[1].x != 0x0200
+            || rep.fingers[1].y != 0x5210
+            || rep.fingers[1].pressure != 0x70
+        {
+            return TestResult::Fail("pair finger 1 (from 0x83 record) wrong");
+        }
+        if rep.fingers[2..].iter().any(|f| f.present) {
+            return TestResult::Fail("pair frame carried phantom fingers");
+        }
+        // Linux never clears `prev_report`: a repeated 0x83
+        // re-emits the same pair.
+        let Some(rep2) = dispatch.feed(&second, max_y) else {
+            return TestResult::Fail(
+                "repeated 0x83 must re-emit the pair (Linux keeps prev_report)",
+            );
+        };
+        if rep2 != rep {
+            return TestResult::Fail("repeated 0x83 re-emitted a different frame");
+        }
+        // A second 0x82 overwrites the stash: the next 0x83
+        // completes from the new half (finger 0 only, x=0x0200,
+        // y = max_y - 0x0568 = 0x5110).
+        if dispatch
+            .feed(&[0x82, 0x00, 0x08, 0x25, 0x00, 0x68, 0x00, 0x80], max_y)
+            .is_some()
+        {
+            return TestResult::Fail("second 0x82 half must stash without emitting");
+        }
+        let Some(rep) = dispatch.feed(&second, max_y) else {
+            return TestResult::Fail("0x83 after second 0x82 did not emit");
+        };
+        if !rep.fingers[0].present
+            || rep.fingers[0].x != 0x0200
+            || rep.fingers[0].y != 0x5110
+            || rep.fingers[1..].iter().any(|f| f.present)
+        {
+            return TestResult::Fail("0x83 completed from the stale 0x82, not the new one");
+        }
+
+        // A lone 0x83 with no stashed 0x82 emits nothing.
+        let mut dispatch = ElanUsbReportDispatch::new();
+        if dispatch.feed(&second, max_y).is_some() {
+            return TestResult::Fail("lone 0x83 must not emit");
+        }
+        // Wrong size: not consumed by this dispatch (Linux
+        // `raw_event` returns 0, so the report falls through).
+        if dispatch
+            .feed(&[0x81, 0x00, 0x09, 0x14, 0x00, 0x78, 0x00], max_y)
+            .is_some()
+        {
+            return TestResult::Fail("7-byte 0x81 must not decode");
+        }
+        // 0x5D is not a USB-format report: the i2c arm owns it.
+        let mut i2c_report = [0u8; 32];
+        i2c_report[0] = 0x5D;
+        if dispatch.feed(&i2c_report, max_y).is_some() {
+            return TestResult::Fail("0x5D must not decode through the USB-format dispatch");
+        }
+        // Unknown ID at 8 bytes: not an Elan report.
+        if dispatch
+            .feed(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], max_y)
+            .is_some()
+        {
+            return TestResult::Fail("unknown report ID must not decode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_elan_usb_format_dispatch_on_i2c
+    );
 }
 
 #[path = "i2c_hid_irq_wait_tests.rs"]

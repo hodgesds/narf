@@ -144,6 +144,15 @@ frees the bound path for a later re-bind — the NARF analogue of Linux
 HID: a failed Elan probe never leaves a live generic device, possibly
 in mouse-emulation mode after the absolute-mode SET already landed.
 
+Elan report dispatch (issue #2851, Linux `elan_raw_event`,
+`drivers/hid/hid-elan.c`, v7.4-rc5) is bus-independent: the i2c-HID
+pump decodes 0x81/0x82/0x83 at 8 bytes through the shared USB-format
+dispatch (`hid_elan::ElanUsbReportDispatch`, mirroring
+`elan_usb_report_input` — 0x82 stashes the first-finger half, 0x83
+completes the pair from the stash, which is never cleared) as well as
+0x5D at 32 bytes (`ElanReport::decode_i2c`); a wrong-size USB-format
+report falls through to the generic branches below.
+
 Once the report descriptor is parsed, the pump computes the HID device group
 (`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the
 descriptor's usages plus the descriptor VID:PID and routes on it, never on
