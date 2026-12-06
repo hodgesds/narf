@@ -2936,7 +2936,7 @@ impl AddressSpace {
 
     /// Linux's default `vm.mmap_min_addr` (`CONFIG_DEFAULT_MMAP_MIN_ADDR`):
     /// the lowest address a user `MAP_FIXED` may name in an IA-32 address
-    /// space, whose whole layout lies below [`Self::USER_FIXED_FLOOR`].
+    /// space, whose whole layout lies below 4 GiB.
     pub const COMPAT32_MMAP_MIN_ADDR: u64 = 0x1_0000;
 
     /// The `[base, top)` mmap window for an address space whose floor is
@@ -2987,18 +2987,28 @@ impl AddressSpace {
     pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
     /// Floor of the window where a *user-directed* fixed mapping may
-    /// land. Everything below 512 GiB decodes to PML4[0], which every
-    /// x86_64 user PML4 shares with the kernel (the low-identity
-    /// window bulk-copied by `new_user_pml4`): a user mapping there
-    /// would either hit a kernel huge page (`EncounteredHugePage`) or
-    /// plant user PTEs inside KERNEL-SHARED page tables, leaking the
-    /// mapping into every address space. NARF's own user layout
-    /// starts at PML4[1] (binary base 0x0000_0080_0000_1000), so no
-    /// legitimate fixed mapping lives below this. Policy is enforced
-    /// at the syscall boundary (`sys_mmap` MAP_FIXED), not in
-    /// `map_region` — kernel-internal callers and unit tests still
-    /// place structural regions at low VAs.
-    pub const USER_FIXED_FLOOR: u64 = 0x0000_0080_0000_0000;
+    /// land: Linux's default `vm.mmap_min_addr`
+    /// (`CONFIG_DEFAULT_MMAP_MIN_ADDR`), the same 64 KiB boundary
+    /// [`Self::COMPAT32_MMAP_MIN_ADDR`] uses for IA-32 address spaces.
+    /// It used to be 512 GiB, guarding PML4[0] while that slot carried
+    /// the kernel low identity map shared into every user PML4: a user
+    /// mapping there would either hit a kernel huge page
+    /// (`EncounteredHugePage`) or plant user PTEs inside KERNEL-SHARED
+    /// page tables, leaking the mapping into every address space. That
+    /// rationale is gone: since e9011c1 PML4[0] is left empty and
+    /// address-space-private in user PML4s (`new_user_pml4_on`), the
+    /// kernel reaches RAM through the high-half direct map instead, and
+    /// the loader already places stock ET_EXEC images at 0x400000
+    /// there; on aarch64 the user TTBR0 root starts empty with the
+    /// kernel in TTBR1, so the rationale never applied. What remains is
+    /// the low-address hardening Linux gets from `mmap_min_addr` — the
+    /// null page and the first 64 KiB stay unmappable so a null
+    /// dereference faults instead of landing in user-controlled memory.
+    /// Policy is enforced at the syscall boundary (`sys_mmap` MAP_FIXED
+    /// and `sys_mremap` MREMAP_FIXED), not in `map_region` —
+    /// kernel-internal callers and unit tests still place structural
+    /// regions at low VAs.
+    pub const USER_FIXED_FLOOR: u64 = 0x1_0000;
 
     /// Fresh address space with no regions. Stage-4 arch backend
     /// must assign `root` to a freshly-allocated page-table frame.

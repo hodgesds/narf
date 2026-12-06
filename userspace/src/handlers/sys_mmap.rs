@@ -26,9 +26,9 @@ fn try_raw_region_backing(
 }
 
 /// The lowest address a user `MAP_FIXED` (or `MREMAP_FIXED`) may name in
-/// `as_ref`: `USER_FIXED_FLOOR` in a 64-bit layout, Linux's default
-/// `vm.mmap_min_addr` in an IA-32 one, whose program, heap, mmap window and
-/// stack all lie below 4 GiB.
+/// `as_ref`: Linux's default `vm.mmap_min_addr` (64 KiB) in both layouts —
+/// `USER_FIXED_FLOOR` in a 64-bit one, `COMPAT32_MMAP_MIN_ADDR` in an IA-32
+/// one, whose program, heap, mmap window and stack all lie below 4 GiB.
 pub(crate) fn user_fixed_floor(as_ref: &AddressSpace) -> u64 {
     if as_ref.is_compat32_layout() {
         AddressSpace::COMPAT32_MMAP_MIN_ADDR
@@ -406,8 +406,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         }
         // security_mmap_addr -> cap_mmap_addr: below mmap_min_addr this needs
         // CAP_SYS_RAWIO, and the denial is EPERM. NARF's USER_FIXED_FLOOR is
-        // that policy boundary for a 64-bit layout; an IA-32 address space
-        // lies wholly below it and uses Linux's default mmap_min_addr.
+        // that policy boundary for a 64-bit layout — Linux's default
+        // mmap_min_addr (64 KiB), the same value an IA-32 address space uses.
         if hint < user_fixed_floor(&as_ref) {
             ctx.set_return(errno_ret(EPERM));
             return;
@@ -2033,6 +2033,77 @@ mod tests {
         "userspace",
         smoke_mmap_fixed_noreplace_is_non_destructive
     );
+
+    /// `USER_FIXED_FLOOR` is Linux's default `mmap_min_addr` (64 KiB), not
+    /// the old 512 GiB PML4[0] guard: a 64-bit process may place a fixed
+    /// mapping at 1 GiB (the shape `df_trap_smoke` needs for its below-4-GiB
+    /// arena, issue #3080), while the first 64 KiB stay EPERM.
+    fn smoke_mmap_fixed_low_arena_allowed() -> TestResult {
+        const ARENA: u64 = 0x4000_0000;
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_FIXED: u64 = 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
+
+        let aspace = Arc::new(AddressSpace::empty());
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+
+        let mut arena = TestCtx {
+            args: SyscallArgs {
+                arg0: ARENA,
+                arg1: 4096,
+                arg2: 3, // PROT_READ | PROT_WRITE
+                arg3: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                arg4: u64::MAX,
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        sys_mmap(&mut arena);
+        let arena_ok = arena
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == ARENA);
+        let arena_registered = aspace.lookup(VirtAddr::new(ARENA)).is_some_and(|region| {
+            region.perms.contains(RegionPerms::READ) && region.perms.contains(RegionPerms::WRITE)
+        });
+
+        // The boundary itself is admitted; anything below 64 KiB is not.
+        let mut at_floor = TestCtx {
+            args: SyscallArgs {
+                arg0: AddressSpace::USER_FIXED_FLOOR,
+                arg1: 4096,
+                arg2: 1, // PROT_READ
+                arg3: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                arg4: u64::MAX,
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        sys_mmap(&mut at_floor);
+        let at_floor_ok = at_floor.ret.is_some_and(|ret| {
+            ret.status == SyscallReturn::OK && ret.value == AddressSpace::USER_FIXED_FLOOR
+        });
+        let below_floor = mmap_errno(SyscallArgs {
+            arg0: AddressSpace::USER_FIXED_FLOOR - 0x1000,
+            arg1: 4096,
+            arg2: 1,
+            arg3: MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            arg4: u64::MAX,
+            ..SyscallArgs::default()
+        });
+        *USER_AS.lock() = None;
+        if !arena_ok || !arena_registered {
+            return TestResult::Fail("MAP_FIXED_NOREPLACE at 1 GiB was refused");
+        }
+        if !at_floor_ok || below_floor != Some(1) {
+            return TestResult::Fail("MAP_FIXED floor is not Linux's mmap_min_addr");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace", smoke_mmap_fixed_low_arena_allowed);
 
     fn smoke_nonfixed_file_mmap_stale_completion_is_success() -> TestResult {
         const BASE: u64 = 0x0000_3f00_0000_0000;

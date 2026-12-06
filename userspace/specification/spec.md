@@ -3047,6 +3047,11 @@ an address space of its own class (`load_elf_into_at_file` answers
   from `start_brk` up to the mmap floor.
 - `MAP_FIXED`/`MREMAP_FIXED` in an IA-32 address space may name any address
   from `COMPAT32_MMAP_MIN_ADDR` (64 KiB, Linux's default `mmap_min_addr`).
+- `MAP_FIXED`/`MREMAP_FIXED` in a 64-bit address space may name any address
+  from `USER_FIXED_FLOOR` (64 KiB, Linux's default `mmap_min_addr`). The floor
+  was 512 GiB while PML4[0] carried the kernel low identity map; e9011c1 left
+  PML4[0] empty and address-space-private, so the floor is now the same
+  low-address hardening Linux gets from `mmap_min_addr` (issue #3080).
 
 ```rust
 pub const process::COMPAT32_USER_STACK_TOP: u64;  // 0xFFFF_E000
