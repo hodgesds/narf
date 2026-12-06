@@ -233,6 +233,39 @@ pub const KERNEL_DIRECT_MAP_PML4_BASE: usize = 384;
 #[cfg(target_arch = "x86_64")]
 pub const KERNEL_DIRECT_MAP_PML4_SLOTS: usize = 127;
 
+/// Base of the dedicated EFI runtime-services window — PML4[383].
+/// `SetVirtualAddressMap` maps the firmware's runtime code/data
+/// here (VA = base + phys) instead of the direct map, because the
+/// direct map is built at a boot-chosen slot with NX 1-GiB leaves
+/// and cannot execute firmware code, and the SVAM call itself must
+/// run before `init_mmu` on boot.S's executable identity map.
+/// PML4[383] is free: the direct map starts at slot 384 and the
+/// per-domain private range ends at 271. One slot = 512 GiB, so
+/// every runtime region (firmware memory below 4 GiB) fits.
+#[cfg(target_arch = "x86_64")]
+pub const EFI_RUNTIME_WINDOW_BASE: u64 = 0xFFFF_BF80_0000_0000;
+
+/// Size of the EFI runtime-services window (one PML4 slot).
+#[cfg(target_arch = "x86_64")]
+pub const EFI_RUNTIME_WINDOW_SIZE: u64 = 512u64 << 30;
+
+/// Base of the dedicated EFI runtime-services window — TTBR1
+/// L0[511] L1[2], i.e. `KERNEL_PHYS_OFFSET + 2 GiB`. `SetVirtualAddressMap`
+/// maps the firmware's runtime code/data here (VA = base + phys)
+/// instead of the direct map, because the direct map (L1[1]) is built
+/// with all PXN|UXN and cannot execute firmware code. L1[2..3] are
+/// free: L1[0] is the Device window, L1[1] is the RAM linear map, and
+/// the kernel image lives under L0[510], not L0[511]. Two slots =
+/// 2 GiB, so every runtime region in the first 2 GiB of physical
+/// memory fits; a region above that is skipped gracefully by the
+/// SVAM path (the runtime stays unavailable).
+#[cfg(target_arch = "aarch64")]
+pub const EFI_RUNTIME_WINDOW_BASE: u64 = 0xFFFF_FF80_8000_0000;
+
+/// Size of the EFI runtime-services window (two L1 slots).
+#[cfg(target_arch = "aarch64")]
+pub const EFI_RUNTIME_WINDOW_SIZE: u64 = 2u64 << 30;
+
 /// False until `init_mmu` has installed the high-half direct map and
 /// swapped CR3. While false, [`PhysAddr::kernel_mut_ptr`] uses the boot
 /// identity map — correct because every frame that exists before the

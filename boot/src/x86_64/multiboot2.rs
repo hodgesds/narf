@@ -21,6 +21,7 @@
 //! |  13  | `smbios`          | copy of an SMBIOS entry-point struct   |
 //! |  14  | `acpi_old_rsdp`   | 20-byte RSDP v1 copy                   |
 //! |  15  | `acpi_new_rsdp`   | XSDP (v2+); preferred over tag 14      |
+//! |  17  | `efi_mmap`        | final EFI memory map (SVAM input)      |
 //!
 //! Tag header is 8 bytes (`u32 type, u32 size`); payload starts
 //! right after; tags are 8-byte aligned (the next tag begins at
@@ -45,6 +46,7 @@ const TAG_EFI64: u32 = 12;
 const TAG_SMBIOS: u32 = 13;
 const TAG_ACPI_OLD_RSDP: u32 = 14;
 const TAG_ACPI_NEW_RSDP: u32 = 15;
+const TAG_EFI_MEMMAP: u32 = 17;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -252,6 +254,62 @@ pub unsafe fn firmware_handoff(info_ptr: usize) -> crate::firmware::FirmwareHand
     h
 }
 
+/// Walk the information struct and copy the EFI memory map (tag 17)
+/// into `out`, returning `(count, descriptor_size, descriptor_version)`.
+///
+/// Tag 17 payload: `u32 descriptor_size, u32 descriptor_version`,
+/// then `descriptor_size`-strided `EFI_MEMORY_DESCRIPTOR` entries
+/// (40-byte version-1 prefix). Only the 40-byte prefix of each
+/// entry is copied — the firmware's stride may be larger than the
+/// canonical descriptor. `Ok(None)` when the tag is absent (a
+/// non-EFI boot); `Err` when the tag is malformed or the map is
+/// larger than `out`.
+///
+/// # Safety
+/// `info_ptr` must point at a valid multiboot2 info struct; `out`
+/// must be writable for its full length.
+pub unsafe fn parse_efi_memory_map(
+    info_ptr: usize,
+    out: &mut [narf_efi::runtime::EfiMemoryDescriptor],
+) -> Result<Option<(usize, usize, u32)>, BootError> {
+    use narf_efi::runtime::EfiMemoryDescriptor;
+    // SAFETY: caller contract.
+    for (ty, size, payload) in unsafe { TagIter::new(info_ptr) } {
+        if ty != TAG_EFI_MEMMAP {
+            continue;
+        }
+        if size < 16 {
+            return Err(BootError::MalformedBootInfo);
+        }
+        // SAFETY: tag bounded by total_size; the prefix is 8 bytes.
+        let descriptor_size = unsafe { (payload as *const u32).read_unaligned() } as usize;
+        let descriptor_version =
+            unsafe { (payload as *const u32).wrapping_add(1).read_unaligned() };
+        let desc_size = core::mem::size_of::<EfiMemoryDescriptor>();
+        if descriptor_size < desc_size {
+            return Err(BootError::MalformedBootInfo);
+        }
+        let body_len = (size as usize).saturating_sub(16);
+        if body_len % descriptor_size != 0 {
+            return Err(BootError::MalformedBootInfo);
+        }
+        let n = body_len / descriptor_size;
+        if n > out.len() {
+            return Err(BootError::MemoryMapTooLarge);
+        }
+        let body = payload + 8;
+        for i in 0..n {
+            let entry_ptr = body + i * descriptor_size;
+            // SAFETY: bounds-checked above; only the 40-byte prefix
+            // is read, so a wider firmware stride is safe.
+            let d = unsafe { (entry_ptr as *const EfiMemoryDescriptor).read_unaligned() };
+            out[i] = d;
+        }
+        return Ok(Some((n, descriptor_size, descriptor_version)));
+    }
+    Ok(None)
+}
+
 /// Walk the module list and return the first module whose cmdline is
 /// `"initramfs"` (case-insensitive). Returns `(start, size)` in bytes.
 ///
@@ -456,4 +514,87 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/firmware", smoke_mb2_firmware_handoff_absent);
+
+    /// Tag 17 (EFI memory map) is copied with the firmware's stride
+    /// and descriptor size/version; only the 40-byte prefix of each
+    /// entry is kept.
+    fn smoke_mb2_efi_memory_map() -> TestResult {
+        let mut buf = [0u64; 64];
+        // SAFETY: a u64 array viewed as bytes, same lifetime.
+        let img = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 512) };
+        let mut at = 8;
+        // Two descriptors at a 48-byte firmware stride (40-byte
+        // prefix + 8 reserved bytes each).
+        let mut payload = [0u8; 8 + 48 * 2];
+        payload[0..4].copy_from_slice(&48u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+        // Descriptor 0: runtime code, phys 0x1000, 1 page, RUNTIME.
+        payload[8..12].copy_from_slice(&5u32.to_le_bytes());
+        payload[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        payload[32..40].copy_from_slice(&1u64.to_le_bytes());
+        payload[40..48].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+        // Descriptor 1: conventional, phys 0x2000, 4 pages.
+        payload[56..60].copy_from_slice(&7u32.to_le_bytes());
+        payload[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        payload[80..88].copy_from_slice(&4u64.to_le_bytes());
+        tag(img, &mut at, TAG_EFI_MEMMAP, &payload);
+        tag(img, &mut at, TAG_END, &[]);
+        img[0..4].copy_from_slice(&(at as u32).to_le_bytes());
+
+        let mut out = [narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: 0,
+            physical_start: 0,
+            virtual_start: 0,
+            number_of_pages: 0,
+            attribute: 0,
+        }; 4];
+        // SAFETY: `img` is a well-formed mbi built above.
+        let parsed = unsafe { parse_efi_memory_map(img.as_ptr() as usize, &mut out) };
+        let Ok(Some((n, desc_size, version))) = parsed else {
+            return TestResult::Fail("tag 17 not parsed");
+        };
+        if n != 2 || desc_size != 48 || version != 1 {
+            return TestResult::Fail("tag 17 count/size/version mismatch");
+        }
+        if out[0].memory_type != 5
+            || out[0].physical_start != 0x1000
+            || out[0].number_of_pages != 1
+            || !out[0].is_runtime()
+        {
+            return TestResult::Fail("descriptor 0 mismatch");
+        }
+        if out[1].memory_type != 7
+            || out[1].physical_start != 0x2000
+            || out[1].number_of_pages != 4
+            || out[1].is_runtime()
+        {
+            return TestResult::Fail("descriptor 1 mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/firmware", smoke_mb2_efi_memory_map);
+
+    /// A missing tag 17 reports absent (a non-EFI boot), not an error.
+    fn smoke_mb2_efi_memory_map_absent() -> TestResult {
+        let mut buf = [0u64; 16];
+        // SAFETY: a u64 array viewed as bytes, same lifetime.
+        let img = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 128) };
+        let mut at = 8;
+        tag(img, &mut at, TAG_END, &[]);
+        img[0..4].copy_from_slice(&(at as u32).to_le_bytes());
+        let mut out = [narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: 0,
+            physical_start: 0,
+            virtual_start: 0,
+            number_of_pages: 0,
+            attribute: 0,
+        }; 4];
+        // SAFETY: `img` is a well-formed mbi built above.
+        let parsed = unsafe { parse_efi_memory_map(img.as_ptr() as usize, &mut out) };
+        if parsed != Ok(None) {
+            return TestResult::Fail("missing tag 17 should report absent");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/firmware", smoke_mb2_efi_memory_map_absent);
 }

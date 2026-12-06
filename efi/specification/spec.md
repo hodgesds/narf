@@ -31,16 +31,18 @@ UEFI Runtime Services + variable + time codecs.
   decode_configuration_table}`.
 - `runtime::{install, is_available, get_time, get_variable,
   get_variable_with_attributes, get_next_variable, list_variables,
-  set_variable, query_variable_info, reset_system}` provides the validated
-  and allocation-bounded dispatch surface.
-  It is currently dormant in production: no supported boot path preserves
-  and installs the runtime-services table plus its memory descriptors.
+  set_variable, query_variable_info, reset_system,
+  set_virtual_address_map, validate_table, EfiMemoryDescriptor}`
+  provides the validated and allocation-bounded dispatch surface.
+  The runtime is live on EFI boots: the boot path preserves the
+  final EFI memory map (Multiboot2 tag 17 on x86_64, the
+  `linux,uefi-*` `/chosen` properties on aarch64), the frame
+  performs `SetVirtualAddressMap` through a dedicated firmware
+  window and installs the table at its window address. On a
+  non-EFI boot no map is preserved and the runtime stays
+  unavailable, exactly as before this wiring.
 
 ## Out of scope
 
-- `SetVirtualAddressMap` and architecture page-table pinning for EFI
-  runtime code/data. Enabling the dispatch surface requires a boot-ABI
-  extension carrying the final EFI memory map without violating the
-  aarch64 Linux `x0 = dtb` entry contract.
 - BootServices — not callable post-`ExitBootServices`, not used by
   the kernel.

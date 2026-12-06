@@ -26,6 +26,14 @@ const ET_EXEC: u16 = 2;
 const EV_CURRENT: u32 = 1;
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_HEADER_SIZE: usize = 40;
+/// Slack reserved past the DTB's `totalsize` in the relocated copy
+/// for the `/chosen` EFI handoff properties written after
+/// `ExitBootServices` (`linux,uefi-system-table`,
+/// `linux,uefi-mmap-start`, `linux,uefi-mmap-size`,
+/// `linux,uefi-mmap-desc-size`, `linux,uefi-mmap-desc-ver` — five
+/// properties, ~205 bytes total including new strings-block
+/// entries). 1 KiB is ample headroom.
+const DTB_SLACK: usize = 1024;
 // ArmVirt EDK2 may expand QEMU's supplied tree with firmware nodes and slack;
 // current Ubuntu firmware publishes a little over 2 MiB. Keep a strict bound
 // while allowing that real configuration-table payload.
@@ -208,7 +216,6 @@ fn load_and_start() -> Result<(), LoadError> {
         );
     }
     let dtb_size = validate_dtb_header(dtb_header)?;
-    let dtb_end = dtb.checked_add(dtb_size).ok_or(LoadError::Arithmetic)?;
 
     // Stream the kernel instead of reading the whole ELF into a pool-backed
     // Vec. A large pool allocation may occupy pages inside the kernel's fixed
@@ -279,30 +286,17 @@ fn load_and_start() -> Result<(), LoadError> {
         );
         return Err(LoadError::InvalidElf);
     }
-    // The firmware-placed DTB may sit inside the load span: AAVMF parks it
-    // at 0x47df5000 on the smoke path, past the file-backed end, in the
-    // span's .bss tail — that overlap refusal is hang sighting #49 onward
-    // (issue #2125). Relocate the DTB instead of refusing: copy it to
-    // LOADER_DATA pages outside the span while boot services are live and
-    // hand the kernel the new address. The kernel parses the DTB from x0
-    // first and reserves its range before its allocator runs
-    // (boot/src/aarch64/mod.rs `parse_raw`), so the relocation preserves
-    // the handoff contract. No home for it is a loud refusal, not a
-    // silent boot.
-    let dtb = if ranges_overlap(page_start as usize, page_end as usize, dtb, dtb_end) {
-        #[cfg(not(test))]
-        uefi::println!(
-            "NARF UEFI loader: DTB {:#x}-{:#x} overlaps load span {:#x}-{:#x} (file-backed end {:#x})",
-            dtb,
-            dtb_end,
-            page_start,
-            page_end,
-            elf.file_backed_end
-        );
-        relocate_dtb(&map, dtb, dtb_size, page_start, page_end)?
-    } else {
-        dtb
-    };
+    // The DTB is always relocated to a writable LOADER_DATA copy
+    // with `DTB_SLACK` bytes of slack: the firmware DTB has no room
+    // to grow and is not ours to write, and the `/chosen` EFI
+    // properties are written into that slack after ExitBootServices.
+    // (Previously the copy happened only when the DTB overlapped the
+    // load span; the EFI handoff needs the copy unconditionally.)
+    // The kernel parses the DTB from x0 first and reserves its range
+    // before its allocator runs (boot/src/aarch64/mod.rs `parse_raw`),
+    // so the relocation preserves the handoff contract. No home for
+    // it is a loud refusal, not a silent boot.
+    let dtb = relocate_dtb(&map, dtb, dtb_size, DTB_SLACK, page_start, page_end)?;
 
     // Allocate only the FILE-backed prefix, not the whole memsz span.
     //
@@ -489,7 +483,33 @@ fn load_and_start() -> Result<(), LoadError> {
     // SAFETY: filesystem protocols and all pool-backed objects were dropped;
     // loaded pages and the firmware-owned DTB intentionally remain live.
     let memory_map = unsafe { boot::exit_boot_services(None) };
+    // The final memory map is the SetVirtualAddressMap input: hand its
+    // address/size plus the system-table address to the kernel through
+    // Linux's `/chosen` EFI properties, written into the relocated
+    // DTB's slack. Best-effort — a failure here leaves the runtime
+    // unavailable, exactly as on a device-tree-only boot; the kernel
+    // boots either way.
+    let meta = memory_map.meta();
+    let mmap_start = memory_map.buffer().as_ptr() as u64;
+    let systab = uefi::table::system_table_raw().map(|p| p.as_ptr() as u64);
     core::mem::forget(memory_map);
+    if let Some(systab) = systab {
+        // Unreachable in practice (the map is tens of KiB); a
+        // failure here just means no EFI handoff.
+        if let (Ok(mmap_size), Ok(desc_size)) =
+            (u32::try_from(meta.map_size), u32::try_from(meta.desc_size))
+        {
+            write_efi_handoff(
+                dtb,
+                dtb_size,
+                systab,
+                mmap_start,
+                mmap_size,
+                desc_size,
+                meta.desc_version,
+            );
+        }
+    }
 
     // The staged hole bytes go in first: the staging buffers may sit inside
     // the .bss tail, so they are copied before the tail zeroing below wipes
@@ -827,15 +847,6 @@ fn validate_dtb_header(bytes: &[u8]) -> Result<usize, LoadError> {
     Ok(size)
 }
 
-const fn ranges_overlap(
-    left_start: usize,
-    left_end: usize,
-    right_start: usize,
-    right_end: usize,
-) -> bool {
-    left_start < right_end && right_start < left_end
-}
-
 /// Find a home for the DTB outside the kernel load span.
 ///
 /// Returns the start of the lowest CONVENTIONAL run that fits the
@@ -881,11 +892,14 @@ fn find_dtb_relocation(
 /// allocation and hole-fill staging below, so neither can reuse it; after
 /// ExitBootServices it is ordinary OS-owned memory, and the kernel
 /// reserves the DTB range before its allocator runs
-/// (boot/src/aarch64/mod.rs `parse_raw`).
+/// (boot/src/aarch64/mod.rs `parse_raw`). `slack` extra bytes are
+/// reserved past the DTB's `totalsize` for the `/chosen` EFI properties
+/// written after ExitBootServices.
 fn relocate_dtb(
     map: &impl MemoryMap,
     dtb: usize,
     dtb_size: usize,
+    slack: usize,
     page_start: u64,
     page_end: u64,
 ) -> Result<usize, LoadError> {
@@ -897,7 +911,7 @@ fn relocate_dtb(
                 .saturating_add(d.page_count.saturating_mul(PAGE_SIZE)),
             ty: d.ty,
         }),
-        dtb_size,
+        dtb_size + slack,
         page_start,
         page_end,
     ) else {
@@ -906,12 +920,13 @@ fn relocate_dtb(
             "NARF UEFI loader: no CONVENTIONAL home outside load span {:#x}-{:#x} for the {:#x}-byte DTB",
             page_start,
             page_end,
-            dtb_size
+            dtb_size + slack
         );
         return Err(LoadError::InvalidElf);
     };
     let pages = usize::try_from(
-        align_up(dtb_size as u64, PAGE_SIZE).ok_or(LoadError::Arithmetic)? / PAGE_SIZE,
+        align_up(dtb_size as u64 + slack as u64, PAGE_SIZE).ok_or(LoadError::Arithmetic)?
+            / PAGE_SIZE,
     )
     .map_err(|_| LoadError::Arithmetic)?;
     let allocation =
@@ -942,6 +957,33 @@ fn relocate_dtb(
             .ok_or(LoadError::Arithmetic)?
     );
     Ok(dest as usize)
+}
+
+/// Write Linux's `/chosen` EFI handoff properties into the relocated
+/// DTB: the system-table address and the final EFI memory map
+/// (start, size, descriptor size, descriptor version) returned by
+/// `ExitBootServices`. The DTB buffer was relocated with `DTB_SLACK`
+/// bytes of slack for exactly this. Best-effort: any failure is
+/// ignored — the kernel boots without the runtime, as on a
+/// device-tree-only boot.
+fn write_efi_handoff(
+    dtb: usize,
+    dtb_size: usize,
+    systab: u64,
+    mmap_start: u64,
+    mmap_size: u32,
+    desc_size: u32,
+    desc_version: u32,
+) {
+    use narf_firmware_fdt::writer::{insert_chosen_u32_prop, insert_chosen_u64_prop};
+    // SAFETY: the relocated DTB is LOADER_DATA owned by this loader,
+    // `dtb_size + DTB_SLACK` bytes long; the buffer outlives this call.
+    let buf = unsafe { slice::from_raw_parts_mut(dtb as *mut u8, dtb_size + DTB_SLACK) };
+    let _ = insert_chosen_u64_prop(buf, "linux,uefi-system-table", systab);
+    let _ = insert_chosen_u64_prop(buf, "linux,uefi-mmap-start", mmap_start);
+    let _ = insert_chosen_u32_prop(buf, "linux,uefi-mmap-size", mmap_size);
+    let _ = insert_chosen_u32_prop(buf, "linux,uefi-mmap-desc-size", desc_size);
+    let _ = insert_chosen_u32_prop(buf, "linux,uefi-mmap-desc-ver", desc_version);
 }
 
 /// Memory the OS owns after ExitBootServices, so the loader may write it

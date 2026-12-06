@@ -61,6 +61,7 @@ mod host_test_shims;
 pub mod nvmem;
 pub mod pci;
 mod tests;
+pub mod writer;
 pub use dma::{
     default_shared_dma_pool, node_dma_coherence, pci_function_dma_pool,
     pci_host_bridge_dma_coherence, shared_dma_pool, DmaCoherenceProp, SharedDmaPool,
@@ -640,6 +641,87 @@ pub fn chosen_initrd_range(blob: &[u8]) -> Option<Reservation> {
         (Some(addr), Some(limit)) if limit > addr => Some(Reservation {
             addr,
             size: limit - addr,
+        }),
+        _ => None,
+    }
+}
+
+/// The five `/chosen` properties the UEFI loader writes for the
+/// kernel (Linux names, `drivers/firmware/efi/libstub/fdt.c`):
+/// the EFI system table address and the final EFI memory map
+/// (start, size, descriptor size, descriptor version) after
+/// `ExitBootServices`. 32- and 64-bit encodings are accepted for
+/// the addresses, matching Linux's early FDT scanner; the sizes
+/// are `u32` in the Linux ABI and are read as such.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChosenEfiParams {
+    /// Physical address of the EFI system table.
+    pub system_table: u64,
+    /// Physical address of the first `EFI_MEMORY_DESCRIPTOR`.
+    pub mmap_start: u64,
+    /// Byte length of the descriptor array.
+    pub mmap_size: u32,
+    /// Stride between descriptors (`EFI_MEMORY_DESCRIPTOR`
+    /// version 1 is 40 bytes).
+    pub desc_size: u32,
+    /// `EFI_MEMORY_DESCRIPTOR` version (1).
+    pub desc_ver: u32,
+}
+
+/// Read the UEFI handoff properties from `/chosen`. `None` when
+/// any of the five is missing — the boot was not handed an EFI
+/// map (e.g. a device-tree-only boot).
+pub fn chosen_efi_params(blob: &[u8]) -> Option<ChosenEfiParams> {
+    fn read_addr(value: &[u8]) -> Option<u64> {
+        match value.len() {
+            4 => Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as u64),
+            8 => Some(u64::from_be_bytes([
+                value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+            ])),
+            _ => None,
+        }
+    }
+    fn read_u32(value: &[u8]) -> Option<u32> {
+        if value.len() >= 4 {
+            Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]))
+        } else {
+            None
+        }
+    }
+
+    let mut system_table = None;
+    let mut mmap_start = None;
+    let mut mmap_size = None;
+    let mut desc_size = None;
+    let mut desc_ver = None;
+    walk_nodes(blob, |path, props| {
+        if !path.matches(&["chosen"]) {
+            return;
+        }
+        for (name, value) in props {
+            match name {
+                "linux,uefi-system-table" => system_table = read_addr(value),
+                "linux,uefi-mmap-start" => mmap_start = read_addr(value),
+                "linux,uefi-mmap-size" => mmap_size = read_u32(value),
+                "linux,uefi-mmap-desc-size" => desc_size = read_u32(value),
+                "linux,uefi-mmap-desc-ver" => desc_ver = read_u32(value),
+                _ => {}
+            }
+        }
+    });
+    match (system_table, mmap_start, mmap_size, desc_size, desc_ver) {
+        (
+            Some(system_table),
+            Some(mmap_start),
+            Some(mmap_size),
+            Some(desc_size),
+            Some(desc_ver),
+        ) => Some(ChosenEfiParams {
+            system_table,
+            mmap_start,
+            mmap_size,
+            desc_size,
+            desc_ver,
         }),
         _ => None,
     }
