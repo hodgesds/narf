@@ -158,7 +158,7 @@
 //! position is published via `set_cursor_abs_px` so the kernel
 //! cursor sits at the true finger position.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
@@ -248,6 +248,11 @@ pub struct State {
     /// classified strict/relaxed from its first full packet
     /// (Linux `synaptics_detect_pkt_type`).
     syn_pkt_type: AtomicU8,
+    /// Monotonic cycle count of the last byte the feed path saw
+    /// (Linux `psmouse->last`): a partial packet older than
+    /// `PSMOUSE_RESYNC_STALE_MS` is dropped and the device is
+    /// resynced (see [`feed_byte`]).
+    last_byte_cycles: AtomicU64,
     initialized: core::sync::atomic::AtomicBool,
 }
 
@@ -276,6 +281,7 @@ impl State {
             syn_prev_pressure: AtomicI32::new(-1),
             syn_prev_fingers: AtomicI32::new(-1),
             syn_pkt_type: AtomicU8::new(0),
+            last_byte_cycles: AtomicU64::new(0),
             initialized: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -288,6 +294,161 @@ impl Default for State {
 }
 
 pub static STATE: State = State::new();
+
+// ── Error recovery (issue #2835) ────────────────────────────────────────────
+//
+// Linux `psmouse-base.c` (`psmouse_receive_byte` /
+// `psmouse_handle_byte` / `psmouse_resync` / `__psmouse_reconnect`,
+// v7.4-rc5): a bad packet counts toward `resetafter` (default 5)
+// and then reconnects, a stale partial packet resyncs, and a BAT
+// announcement (`0xAA 0x00`) mid-stream reconnects at once. The
+// pure transitions live in [`psmouse::PsmouseRecovery`]; this
+// section is the IRQ-safe half — the feed path records the event
+// and raises a request, and the task-context worker
+// ([`recovery_task`]) runs the port I/O. The IRQ path never
+// touches the ports and never blocks: a byte that arrives while
+// a resync/reconnect is running is either fed normally (the
+// protocol is unchanged) or dropped by the usual rules.
+
+/// Recovery state machine (see [`psmouse::PsmouseRecovery`]).
+/// Only ever taken for a few integer ops, so IRQ context is
+/// safe — same shape as `ELANTECH_STATE` above.
+static RECOVERY: narf_lib::sync::IrqSafeSpinLock<psmouse::PsmouseRecovery> =
+    narf_lib::sync::IrqSafeSpinLock::new(psmouse::PsmouseRecovery::new());
+
+/// Pending recovery work for [`recovery_task`]: 0 = none,
+/// 1 = resync, 2 = reconnect. Reconnect dominates resync (a BAT
+/// arriving while a resync is pending upgrades the request).
+/// Stored as a plain `u8` so the values stay in sync with
+/// [`psmouse::RecoveryRequest`] by construction below.
+static RECOVERY_REQUEST: AtomicU8 = AtomicU8::new(0);
+
+/// The recovery worker was spawned (once, from `init()`).
+static RECOVERY_TASK_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// A `0xAA` byte arrived at phase 0 and is being held pending
+/// the next byte (Linux `psmouse_receive_byte`: `packet[0] ==
+/// PSMOUSE_RET_BAT && pktcnt <= 2` — wait for the second byte
+/// before deciding BAT vs. packet data).
+static BAT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Stale-partial threshold in cycles (Linux `HZ/2` = 500 ms).
+fn stale_cycles() -> u64 {
+    narf_time::ns_to_cycles(psmouse::PSMOUSE_RESYNC_STALE_MS.saturating_mul(1_000_000))
+}
+
+/// Raise a recovery request, upgrading but never downgrading
+/// (a pending reconnect stays a reconnect).
+fn request_recovery(req: psmouse::RecoveryRequest) {
+    let want = match req {
+        psmouse::RecoveryRequest::None => return,
+        psmouse::RecoveryRequest::Resync => 1,
+        psmouse::RecoveryRequest::Reconnect => 2,
+    };
+    let _ = RECOVERY_REQUEST.fetch_max(want, Ordering::AcqRel);
+}
+
+/// Take the pending recovery request for the worker (0 = none).
+fn take_recovery_request() -> u8 {
+    RECOVERY_REQUEST.swap(0, Ordering::AcqRel)
+}
+
+/// Drop a partial packet wholesale: phase, the ALPS
+/// interleave/extension state, and the Elantech v3 head stash
+/// (Linux `__psmouse_set_state` resets `pktcnt`; the
+/// per-protocol partial state is NARF's equivalent of the
+/// packet buffer it clears).
+fn drop_partial_packet() {
+    STATE.phase.store(0, Ordering::Release);
+    if ALPS_ACTIVE.load(Ordering::Acquire) {
+        let mut alps = ALPS.lock();
+        alps.pending_interleaved = None;
+        alps.ext = [0; 3];
+        alps.ext_phase = 0;
+        alps.extending = false;
+        alps.interleaved_collecting = false;
+        alps.bare_candidate = false;
+        alps.stash_ns = 0;
+    }
+    ELANTECH_STATE.lock().v3_head_pending = false;
+}
+
+/// Reset all recovery state (fresh probe starts clean). Called
+/// from `drop_stale_registration` (re-probe) and `resume()`.
+fn reset_recovery_state() {
+    *RECOVERY.lock() = psmouse::PsmouseRecovery::new();
+    RECOVERY_REQUEST.store(0, Ordering::Release);
+    BAT_PENDING.store(false, Ordering::Release);
+}
+
+/// One bad packet arrived (a drop site in the feed functions
+/// below). Counts toward the reconnect threshold; no-ops until
+/// the device is streaming (`initialized`), so probe bytes and
+/// fixtures that never initialised cannot trip recovery.
+fn note_bad_data() {
+    if !STATE.initialized.load(Ordering::Acquire) {
+        return;
+    }
+    let req = RECOVERY.lock().on_bad_data();
+    if req == psmouse::RecoveryRequest::Reconnect {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i8042-mouse: lost sync, requesting reconnect"
+        );
+        request_recovery(req);
+    }
+}
+
+/// One full packet arrived. Clears the bad-packet count, and
+/// notes the resync when this packet is the one that got the
+/// stream back (Linux `psmouse_handle_byte`: "driver
+/// resynced"). No-ops until streaming, as in [`note_bad_data`].
+fn note_full_packet() {
+    if !STATE.initialized.load(Ordering::Acquire) {
+        return;
+    }
+    if RECOVERY.lock().on_full_packet() {
+        use core::fmt::Write as _;
+        let _ = writeln!(narf_console::Writer, "  i8042-mouse: resynced");
+    }
+}
+
+/// Test-only: peek at the pending recovery request (0 = none,
+/// 1 = resync, 2 = reconnect).
+pub fn recovery_request_for_test() -> u8 {
+    RECOVERY_REQUEST.load(Ordering::Acquire)
+}
+
+/// Test-only: the current bad-packet count.
+pub fn recovery_out_of_sync_for_test() -> u32 {
+    RECOVERY.lock().out_of_sync_cnt
+}
+
+/// Test-only: the current recovery state.
+pub fn recovery_state_for_test() -> psmouse::PsmouseState {
+    RECOVERY.lock().state
+}
+
+/// Test-only: force the recovery state (lets resync fixtures
+/// enter `Resyncing` without a device). Restored by
+/// `__reset_for_test`.
+pub fn __set_recovery_state_for_test(state: psmouse::PsmouseState) {
+    RECOVERY.lock().set_state(state);
+}
+
+/// Test-only: mark the device streaming so the feed path runs
+/// its recovery rules (BAT, stale partial, bad-data counting).
+/// Restored by `__reset_for_test`.
+pub fn __set_initialized_for_test(initialized: bool) {
+    STATE.initialized.store(initialized, Ordering::Release);
+}
+
+/// Test-only: backdate the last-fed-byte timestamp so the next
+/// fed byte trips the stale-partial rule deterministically.
+pub fn __set_last_byte_cycles_for_test(cycles: u64) {
+    STATE.last_byte_cycles.store(cycles, Ordering::Release);
+}
 
 /// Evdev device node for the PS/2 mouse. Registered in `init()`.
 static MOUSE_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
@@ -1087,6 +1248,12 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         }
     }
 
+    // Bytes that arrived during the probe (e.g. while a probe
+    // wait drained the port) are pre-stream garbage in the old
+    // framing; drop any partial packet so the first streamed
+    // packet starts clean.
+    STATE.phase.store(0, Ordering::Release);
+
     Ok(reporting_ok)
 }
 
@@ -1127,6 +1294,14 @@ pub unsafe fn init() -> Result<(), InitError> {
     MOUSE_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
     *MOUSE_EVDEV_NODE.lock() = Some(node_arc);
     *MOUSE_EVDEV_ID.lock() = Some(dev_id);
+
+    // The recovery worker (issue #2835): drains the
+    // resync/reconnect requests the IRQ feed path raises and
+    // runs the port I/O in task context. Spawned once; a failed
+    // re-probe leaves the worker polling for the next request.
+    if !RECOVERY_TASK_STARTED.swap(true, Ordering::AcqRel) {
+        narf_scheduler::spawn(recovery_task());
+    }
 
     Ok(())
 }
@@ -1450,6 +1625,9 @@ pub(crate) fn resume() {
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
     STATE.syn_pkt_type.store(0, Ordering::Release);
+    // A resume re-probes the device, so any pending recovery
+    // request is stale — the fresh bring-up supersedes it.
+    reset_recovery_state();
     if MOUSE_NODE_PTR.load(Ordering::Acquire).is_null() {
         return;
     }
@@ -1482,6 +1660,7 @@ fn drop_stale_registration() {
     STATE.rel_hwheel_acc.store(0, Ordering::Release);
     STATE.prev_buttons.store(0, Ordering::Release);
     STATE.initialized.store(false, Ordering::Release);
+    reset_recovery_state();
 }
 
 /// Re-probe the PS/2 mouse (AUX) channel after boot (issue
@@ -1518,6 +1697,162 @@ pub fn __seed_mouse_registration_for_test(id: DeviceId, node: Arc<DeviceNode>) {
 #[doc(hidden)]
 pub fn __drop_stale_mouse_registration_for_test() {
     drop_stale_registration();
+}
+
+// ── Error recovery worker (issue #2835) ─────────────────────────────────────
+
+/// One polled packet for the resync validation (Linux
+/// `psmouse_resync`: `psmouse->poll()` + feed the reply through
+/// the protocol handler). Sends `0xEB`, reads one packet, and
+/// feeds each byte through the decoder directly — bypassing the
+/// BAT/stale prelude in [`feed_byte`], exactly as Linux feeds
+/// the poll reply through the protocol handler rather than
+/// `psmouse_receive_byte`. A full packet must land for the poll
+/// to count. `false` when the device does not answer (a reset
+/// device answers short) or the packet is bad.
+fn poll_packet<T: Ps2Transport>(t: &mut T) -> bool {
+    if !t.send(psmouse::CMD_POLL) {
+        return false;
+    }
+    let len = psmouse::packet_len();
+    for _ in 0..len {
+        match t.recv() {
+            Some(byte) => feed_byte_inner(byte),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The resync sequence (Linux `psmouse_resync`), over any
+/// transport so fixtures can drive it with canned replies; the
+/// worker below passes the real AUX transport.
+///
+/// 1. DISABLE (Linux `ps2_sendbyte`, no long ACK wait — NARF's
+///    transport waits up to 200 ms for the ACK where Linux
+///    waits 20 ms; same outcome, slower on a mouse that is
+///    mid-packet, and the transport owns its timeout).
+///    A missed ACK fails the resync unless this is the third
+///    or later resync and the device never ACKed disable
+///    (the ALPS quirk — see `PsmouseRecovery`).
+/// 2. Poll + validate: one packet must decode.
+/// 3. Re-enable, up to 5 attempts, 200 ms apart — even when the
+///    poll failed, otherwise the mouse may be left disabled.
+///
+/// Returns `true` when the protocol re-validated and the device
+/// is streaming again. On `false` the caller reconnects.
+/// A stale request (state no longer `Resyncing` — another path
+/// already recovered the device) succeeds trivially.
+pub(crate) async fn resync_with_transport<T: Ps2Transport>(t: &mut T) -> bool {
+    {
+        let mut recovery = RECOVERY.lock();
+        if recovery.state != psmouse::PsmouseState::Resyncing {
+            return true;
+        }
+        recovery.num_resyncs += 1;
+    }
+    let disable_acked = t.send(psmouse::CMD_DISABLE);
+    let mut failed = false;
+    {
+        let mut recovery = RECOVERY.lock();
+        if disable_acked {
+            recovery.acks_disable_command = true;
+        } else if recovery.disable_ack_failed() {
+            failed = true;
+        }
+    }
+    if !failed {
+        drop_partial_packet();
+        BAT_PENDING.store(false, Ordering::Release);
+        let before = narf_input::I8042_MOUSE_PACKET_COUNT.load(Ordering::Acquire);
+        let polled = poll_packet(t);
+        let after = narf_input::I8042_MOUSE_PACKET_COUNT.load(Ordering::Acquire);
+        if !polled || after <= before {
+            failed = true;
+        }
+    }
+    let mut enabled = false;
+    for _ in 0..psmouse::PSMOUSE_RESYNC_ENABLE_TRIES {
+        if t.send(psmouse::CMD_ENABLE) {
+            enabled = true;
+            break;
+        }
+        narf_time::sleep_ms(psmouse::PSMOUSE_RESYNC_ENABLE_DELAY_MS).await;
+    }
+    if !enabled {
+        failed = true;
+    }
+    let mut recovery = RECOVERY.lock();
+    if failed {
+        recovery.resync_failed();
+        false
+    } else {
+        recovery.resync_succeeded();
+        true
+    }
+}
+
+/// The reconnect sequence (Linux `serio_reconnect()` →
+/// `__psmouse_reconnect`: reset + probe + re-detect, failing
+/// when the device changed type). NARF's equivalent is the
+/// full re-probe (`reprobe()`, issue #771): drop the stale
+/// registration and re-run `init()`, which re-negotiates from
+/// scratch and accepts a changed protocol — strictly more
+/// capable than Linux's same-type check, and the same path
+/// `resume()` already relies on. Best-effort: a failed probe
+/// leaves no node behind and the state at `Ignore`, so a later
+/// manual re-probe can retry.
+fn reconnect_channel() {
+    // Drain any request raised while a resync was running
+    // (e.g. a BAT pair in the polled packet) — this reconnect
+    // covers it.
+    let _ = take_recovery_request();
+    use core::fmt::Write as _;
+    // SAFETY: task context, never IRQ context; the worker is
+    // the only agent driving the 8042 ports during recovery,
+    // and `reprobe` documents the same contract.
+    let ok = unsafe { reprobe() }.is_ok();
+    {
+        let mut recovery = RECOVERY.lock();
+        if ok {
+            recovery.set_state(psmouse::PsmouseState::Activated);
+        } else {
+            recovery.set_state(psmouse::PsmouseState::Ignore);
+        }
+    }
+    let _ = writeln!(
+        narf_console::Writer,
+        "  i8042-mouse: reconnect {}",
+        if ok { "succeeded" } else { "failed" },
+    );
+}
+
+/// Recovery worker (issue #2835): drains the requests the IRQ
+/// feed path raises and runs the port I/O in task context —
+/// the IRQ path never touches the ports (Linux `psmouse_resync`
+/// runs as a workqueue item, `serio_reconnect` from process
+/// context, for the same reason).
+///
+/// * Resync → `resync_with_transport` on the AUX channel; on
+///   failure fall through to the reconnect, as Linux does
+///   (`psmouse_resync` failure arm issues the reconnect).
+/// * Reconnect → `reconnect_channel` (full re-probe).
+///
+/// Polls every 25 ms: error recovery is not latency-critical,
+/// and a quiet device must cost the worker nothing but a
+/// periodic wakeup.
+async fn recovery_task() {
+    loop {
+        match take_recovery_request() {
+            0 => narf_time::sleep_ms(25).await,
+            1 => {
+                if !resync_with_transport(&mut AuxTransport).await {
+                    reconnect_channel();
+                }
+            }
+            _ => reconnect_channel(),
+        }
+    }
 }
 
 /// Route a decoded packet (`dx`/`dy` motion, wheel deltas, full
@@ -2191,7 +2526,68 @@ fn decode_absolute_packet() {
 /// Synaptics absolute packets take their own branch too: bytes
 /// 0..=4 are validated per packet type and a bad byte drops the
 /// partial packet (Linux `synaptics_validate_byte`).
+///
+/// Recovery prelude (Linux `psmouse_receive_byte`, issue #2835)
+/// — only while streaming (`initialized`); probe bytes and
+/// uninitialised fixtures pass straight through to the decoder:
+///
+/// * Stale partial packet: a packet started over
+///   `PSMOUSE_RESYNC_STALE_MS` (500 ms, Linux `HZ/2`) ago is
+///   thrown away and the device is resynced ("lost
+///   synchronization, throwing N bytes away" → `RESYNCING` +
+///   resync work). A lone `0xAA` held for a BAT decision does
+///   not count — it is not a partial packet yet.
+/// * BAT announcement: a `0xAA` at phase 0 is held for the next
+///   byte; `0xAA 0x00` means the device reset itself and the
+///   stream is dead → reconnect at once. Any other second byte
+///   replays the held `0xAA` as packet byte 0 (a real packet can
+///   legitimately start with `0xAA` — all buttons + Y overflow)
+///   and then feeds the new byte normally, exactly as Linux
+///   does.
 fn feed_byte(byte: u8) {
+    if STATE.initialized.load(Ordering::Acquire) {
+        let now = narf_time::now_cycles();
+        if STATE.phase.load(Ordering::Acquire) > 0 {
+            let last = STATE.last_byte_cycles.load(Ordering::Acquire);
+            if now.saturating_sub(last) > stale_cycles() {
+                use core::fmt::Write as _;
+                let phase = STATE.phase.load(Ordering::Acquire);
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i8042-mouse: lost synchronization, throwing {} bytes away",
+                    phase,
+                );
+                let badbyte = STATE.pkt[0].load(Ordering::Acquire);
+                drop_partial_packet();
+                RECOVERY.lock().begin_resync(badbyte);
+                request_recovery(psmouse::RecoveryRequest::Resync);
+            }
+        }
+        STATE.last_byte_cycles.store(now, Ordering::Release);
+        if BAT_PENDING.load(Ordering::Acquire) {
+            BAT_PENDING.store(false, Ordering::Release);
+            if byte == psmouse::RET_ID {
+                RECOVERY.lock().on_bat_announcement();
+                request_recovery(psmouse::RecoveryRequest::Reconnect);
+                return;
+            }
+            // Not a BAT: replay the held 0xAA, then this byte.
+            feed_byte_inner(psmouse::BAT_OK);
+            feed_byte_inner(byte);
+            return;
+        }
+        // Re-read: a stale drop above reset the phase, so a
+        // 0xAA arriving right after one still gets the BAT hold.
+        if STATE.phase.load(Ordering::Acquire) == 0 && byte == psmouse::BAT_OK {
+            BAT_PENDING.store(true, Ordering::Release);
+            STATE.pkt[0].store(byte, Ordering::Release);
+            return;
+        }
+    }
+    feed_byte_inner(byte);
+}
+
+fn feed_byte_inner(byte: u8) {
     if ALPS_ACTIVE.load(Ordering::Acquire) {
         feed_byte_alps(byte);
     } else {
@@ -2220,7 +2616,12 @@ fn feed_synaptics_byte(byte: u8) {
         let pkt_type =
             psmouse::SynapticsPktType::from_u8(STATE.syn_pkt_type.load(Ordering::Acquire));
         if !psmouse::synaptics_validate_byte(&probe, phase, pkt_type) {
+            // Linux `synaptics_process_byte`: a byte failing
+            // validation is `PSMOUSE_BAD_DATA` — drop the
+            // partial packet and count it toward the reconnect
+            // threshold (see `note_bad_data`).
             STATE.phase.store(0, Ordering::Release);
+            note_bad_data();
             return;
         }
     }
@@ -2232,6 +2633,7 @@ fn feed_synaptics_byte(byte: u8) {
     }
     STATE.phase.store(0, Ordering::Release);
     decode_absolute_packet();
+    note_full_packet();
 }
 
 /// Elantech absolute-packet feed: collect `packet_len` bytes with
@@ -2263,6 +2665,7 @@ fn feed_elantech_byte(byte: u8) {
             psmouse::PsmouseProtocol::ElantechV1 => {
                 let p4 = [raw[0], raw[1], raw[2], raw[3]];
                 if !psmouse::elantech_packet_check_v1(&p4, info.fw_version) {
+                    note_bad_data();
                     return;
                 }
                 psmouse::decode_elantech_v1(
@@ -2280,14 +2683,23 @@ fn feed_elantech_byte(byte: u8) {
                         return;
                     }
                     if !psmouse::elantech_packet_check_v2(&raw, info.reports_pressure) {
+                        note_bad_data();
                         return;
                     }
                     Some(psmouse::decode_elantech_v2(&mut state, &raw, info.y_max))
                 } else if info.hw_version == 3 {
                     match psmouse::elantech_packet_check_v3(&raw, info.crc_enabled) {
-                        psmouse::ElantechPacket::Unknown
-                        | psmouse::ElantechPacket::Debounce
-                        | psmouse::ElantechPacket::Trackpoint => return,
+                        // Debounce and trackpoint packets are
+                        // consumed, not bad data (Linux
+                        // `elantech_process_byte` returns
+                        // `PSMOUSE_GOOD_DATA` for both).
+                        psmouse::ElantechPacket::Debounce | psmouse::ElantechPacket::Trackpoint => {
+                            return
+                        }
+                        psmouse::ElantechPacket::Unknown => {
+                            note_bad_data();
+                            return;
+                        }
                         t => psmouse::decode_elantech_v3(
                             &mut state,
                             &raw,
@@ -2304,8 +2716,10 @@ fn feed_elantech_byte(byte: u8) {
                         info.samples_1,
                         info.has_trackpoint,
                     ) {
-                        psmouse::ElantechPacket::Unknown | psmouse::ElantechPacket::Trackpoint => {
-                            return
+                        psmouse::ElantechPacket::Trackpoint => return,
+                        psmouse::ElantechPacket::Unknown => {
+                            note_bad_data();
+                            return;
                         }
                         t => psmouse::decode_elantech_v4(
                             &mut state,
@@ -2321,10 +2735,16 @@ fn feed_elantech_byte(byte: u8) {
         }
     };
     let Some(frame) = frame else {
+        // The packet was valid and consumed, but produced no
+        // frame yet (a v3 head packet stashed for its tail, or a
+        // v1 jumpy-cursor discard) — Linux still counts it as a
+        // full packet (`PSMOUSE_FULL_PACKET`).
+        note_full_packet();
         return;
     };
     narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
     dispatch_elantech_frame(&frame, &info);
+    note_full_packet();
 }
 
 /// Route one decoded Elantech frame: absolute X/Y for the primary
@@ -2446,7 +2866,13 @@ fn feed_relative_byte(byte: u8) {
         && (byte & 0x08) == 0
         && psmouse::hardware() != psmouse::PsmouseHardware::TrackPoint
     {
-        // Sync bit not set — drop until we re-sync.
+        // Sync bit not set — drop until we re-sync. This is
+        // NARF's bad-data detector for the relative path (Linux
+        // has none for the base protocol — its BAD_DATA comes
+        // from the per-protocol handlers — but a byte that
+        // cannot start a packet is a lost-sync event all the
+        // same): count it toward the reconnect threshold.
+        note_bad_data();
         return;
     }
     STATE.pkt[phase as usize].store(byte, Ordering::Release);
@@ -2548,6 +2974,7 @@ fn feed_relative_byte(byte: u8) {
 
     // Evdev routing — motion + wheel + button edges in one frame.
     dispatch_packet_to_evdev(dx, dy, wheel, hwheel, buttons);
+    note_full_packet();
 }
 
 /// IRQ-12 handler. Reads one byte from 0x60 and feeds it through
@@ -2599,6 +3026,15 @@ pub fn __reset_for_test() {
     STATE.syn_prev_pressure.store(-1, Ordering::Release);
     STATE.syn_prev_fingers.store(-1, Ordering::Release);
     STATE.syn_pkt_type.store(0, Ordering::Release);
+    STATE
+        .last_byte_cycles
+        .store(narf_time::now_cycles(), Ordering::Release);
+    // Fixtures run uninitialised unless they opt into the
+    // streaming recovery rules via
+    // `__set_initialized_for_test`; recovery state never leaks
+    // between tests.
+    STATE.initialized.store(false, Ordering::Release);
+    reset_recovery_state();
     *ELANTECH_STATE.lock() = psmouse::ElantechState::new();
     *ELANTECH_PREV.lock() = [psmouse::ElantechSlot::new(); 5];
     *ELANTECH_TRACKING.lock() = psmouse::Ps2SlotTracking::new();

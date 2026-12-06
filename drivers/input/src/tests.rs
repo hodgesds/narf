@@ -10210,7 +10210,8 @@ mod psmouse_smokes {
         elantech_is_debounce_v2, elantech_is_signature_valid, elantech_packet_check_v1,
         elantech_packet_check_v2, elantech_packet_check_v3, elantech_packet_check_v4,
         negotiate_protocol, synaptics_invert_y, synaptics_validate_byte, ElantechPacket,
-        ElantechState, Ps2Transport, PsmouseHardware, PsmouseProtocol, SynapticsPktType,
+        ElantechState, Ps2Transport, PsmouseHardware, PsmouseProtocol, PsmouseRecovery,
+        PsmouseState, RecoveryRequest, SynapticsPktType,
     };
 
     /// Fake PS/2 device: records every byte sent, replays canned
@@ -10249,6 +10250,404 @@ mod psmouse_smokes {
             self.replies.pop_front()
         }
     }
+
+    // ── PS/2 error recovery (issue #2835) ────────────────────────────────────────
+    //
+    // Linux `psmouse-base.c` (v7.4-rc5): BAD_DATA counts toward
+    // `resetafter` (default 5) and then reconnects, a full packet
+    // clears the count, a BAT announcement reconnects at once, a
+    // stale partial packet resyncs, and the resync sequence is
+    // DISABLE → poll → validate → ENABLE (up to 5 tries).
+
+    fn smoke_psmouse_recovery_bad_data_counts_to_reconnect() -> TestResult {
+        let mut r = PsmouseRecovery::new();
+        for _ in 0..4 {
+            if r.on_bad_data() != RecoveryRequest::None {
+                return TestResult::Fail("first four bad packets must not request a reconnect");
+            }
+        }
+        if r.out_of_sync_cnt != 4 {
+            return TestResult::Fail("four bad packets must count to four");
+        }
+        if r.on_bad_data() != RecoveryRequest::Reconnect || r.state != PsmouseState::Ignore {
+            return TestResult::Fail(
+                "fifth bad packet must request a reconnect and ignore the stream",
+            );
+        }
+        // Outside Activated the count no longer runs.
+        if r.on_bad_data() != RecoveryRequest::None {
+            return TestResult::Fail("bad data while ignored must not request anything");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_psmouse_recovery_bad_data_counts_to_reconnect
+    );
+
+    fn smoke_psmouse_recovery_full_packet_clears_count() -> TestResult {
+        let mut r = PsmouseRecovery::new();
+        for _ in 0..3 {
+            r.on_bad_data();
+        }
+        if !r.on_full_packet() {
+            return TestResult::Fail("a full packet after bad ones must report resync");
+        }
+        if r.out_of_sync_cnt != 0 {
+            return TestResult::Fail("a full packet must clear the bad count");
+        }
+        if r.on_full_packet() {
+            return TestResult::Fail("a full packet with a clean count must not report resync");
+        }
+        for _ in 0..4 {
+            r.on_bad_data();
+        }
+        if r.on_bad_data() != RecoveryRequest::Reconnect {
+            return TestResult::Fail("the count must restart from zero after the good packet");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_psmouse_recovery_full_packet_clears_count
+    );
+
+    fn smoke_psmouse_recovery_bat_and_resync_cycle() -> TestResult {
+        // A BAT announcement reconnects at once, whatever the count.
+        let mut r = PsmouseRecovery::new();
+        r.on_bad_data();
+        if r.on_bat_announcement() != RecoveryRequest::Reconnect || r.state != PsmouseState::Ignore
+        {
+            return TestResult::Fail("BAT announcement must request a reconnect at once");
+        }
+        // resetafter 0 means never.
+        let mut r = PsmouseRecovery::new();
+        r.resetafter = 0;
+        for _ in 0..10 {
+            if r.on_bad_data() != RecoveryRequest::None {
+                return TestResult::Fail("resetafter 0 must never request a reconnect");
+            }
+        }
+        // Resync cycle: stale drop enters Resyncing and records the
+        // bad byte; the DISABLE-ACK grace and the ALPS quirk follow.
+        let mut r = PsmouseRecovery::new();
+        r.on_bad_data();
+        r.begin_resync(0x08);
+        if r.state != PsmouseState::Resyncing || r.badbyte != 0x08 || r.out_of_sync_cnt != 0 {
+            return TestResult::Fail("begin_resync must enter Resyncing and clear the count");
+        }
+        if !r.disable_ack_failed() {
+            return TestResult::Fail("first resync must fail a missed DISABLE ACK");
+        }
+        r.num_resyncs = 3;
+        if r.disable_ack_failed() {
+            return TestResult::Fail("third resync must tolerate a missed DISABLE ACK");
+        }
+        r.acks_disable_command = true;
+        if !r.disable_ack_failed() {
+            return TestResult::Fail("an ACKed disable must fail a later missed ACK (ALPS quirk)");
+        }
+        r.resync_succeeded();
+        if r.state != PsmouseState::Activated {
+            return TestResult::Fail("successful resync must return to Activated");
+        }
+        if r.resync_failed() != RecoveryRequest::Reconnect || r.state != PsmouseState::Ignore {
+            return TestResult::Fail("failed resync must request a reconnect");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_psmouse_recovery_bat_and_resync_cycle);
+
+    fn smoke_i8042_mouse_bad_data_reconnects_after_five() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        // A byte that cannot start a packet is a bad packet.
+        for _ in 0..4 {
+            i8042_mouse::feed_byte_for_test(0x00);
+        }
+        if i8042_mouse::recovery_out_of_sync_for_test() != 4
+            || i8042_mouse::recovery_request_for_test() != 0
+        {
+            return TestResult::Fail("four bad bytes must count to four without a request");
+        }
+        i8042_mouse::feed_byte_for_test(0x00);
+        if i8042_mouse::recovery_request_for_test() != 2
+            || i8042_mouse::recovery_state_for_test() != PsmouseState::Ignore
+        {
+            return TestResult::Fail("fifth bad byte must request a reconnect");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_bad_data_reconnects_after_five
+    );
+
+    fn smoke_i8042_mouse_good_packet_clears_bad_count() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        for _ in 0..4 {
+            i8042_mouse::feed_byte_for_test(0x00);
+        }
+        // One good packet: [0x08, 0x00, 0x00].
+        for b in [0x08u8, 0x00, 0x00] {
+            i8042_mouse::feed_byte_for_test(b);
+        }
+        if i8042_mouse::recovery_out_of_sync_for_test() != 0 {
+            return TestResult::Fail("a good packet must clear the bad count");
+        }
+        for _ in 0..4 {
+            i8042_mouse::feed_byte_for_test(0x00);
+        }
+        if i8042_mouse::recovery_out_of_sync_for_test() != 4
+            || i8042_mouse::recovery_request_for_test() != 0
+        {
+            return TestResult::Fail("the count must restart after the good packet");
+        }
+        i8042_mouse::feed_byte_for_test(0x00);
+        if i8042_mouse::recovery_request_for_test() != 2 {
+            return TestResult::Fail("fifth bad byte after the restart must request a reconnect");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_good_packet_clears_bad_count
+    );
+
+    fn smoke_i8042_mouse_bat_announcement_reconnects() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        // One good packet first, so the stream is alive.
+        for b in [0x08u8, 0x00, 0x00] {
+            i8042_mouse::feed_byte_for_test(b);
+        }
+        while pop_global().is_some() {}
+        i8042_mouse::feed_byte_for_test(0xAA);
+        if i8042_mouse::recovery_request_for_test() != 0 {
+            return TestResult::Fail("a lone 0xAA must wait for the second byte");
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("a held 0xAA must not report");
+        }
+        i8042_mouse::feed_byte_for_test(0x00);
+        if i8042_mouse::recovery_request_for_test() != 2
+            || i8042_mouse::recovery_state_for_test() != PsmouseState::Ignore
+        {
+            return TestResult::Fail("0xAA 0x00 must request a reconnect");
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("a BAT pair must not report");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_bat_announcement_reconnects
+    );
+
+    fn smoke_i8042_mouse_bat_false_alarm_replays_packet() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global, InputEvent};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        // 0xAA followed by a non-zero byte is a real packet starting
+        // with 0xAA, not a BAT: the held byte replays as byte 0.
+        i8042_mouse::feed_byte_for_test(0xAA);
+        i8042_mouse::feed_byte_for_test(0x08);
+        i8042_mouse::feed_byte_for_test(0x00);
+        match pop_global() {
+            Some(InputEvent::Pointer(p))
+                if p.dx == 8
+                    && p.dy == 0
+                    && p.buttons.contains(narf_input::PointerButtons::RIGHT) => {}
+            _ => {
+                return TestResult::Fail(
+                    "0xAA followed by a non-zero byte must replay as a packet",
+                );
+            }
+        }
+        if i8042_mouse::recovery_request_for_test() != 0 {
+            return TestResult::Fail("a replayed packet must not request recovery");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_bat_false_alarm_replays_packet
+    );
+
+    fn smoke_i8042_mouse_stale_partial_resyncs() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        i8042_mouse::feed_byte_for_test(0x08);
+        // Backdate the last-fed-byte timestamp: the next byte finds
+        // a partial packet older than 500 ms.
+        i8042_mouse::__set_last_byte_cycles_for_test(0);
+        i8042_mouse::feed_byte_for_test(0x00);
+        if i8042_mouse::recovery_request_for_test() != 1
+            || i8042_mouse::recovery_state_for_test() != PsmouseState::Resyncing
+        {
+            return TestResult::Fail("a stale partial packet must request a resync");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_i8042_mouse_stale_partial_resyncs);
+
+    fn smoke_i8042_mouse_resync_validates_polled_packet() -> TestResult {
+        use crate::i8042_mouse;
+        use core::sync::atomic::Ordering;
+        use narf_input::{
+            __reset_global_ring_for_test, init_global_ring, I8042_MOUSE_PACKET_COUNT,
+        };
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+        let before = I8042_MOUSE_PACKET_COUNT.load(Ordering::Acquire);
+        super::i2c_hid_smokes::run_async(async move {
+            let mut fake = FakePs2::new(&[0x08, 0x00, 0x00]);
+            let ok = i8042_mouse::resync_with_transport(&mut fake).await;
+            if !ok {
+                return TestResult::Fail("resync with a valid polled packet must succeed");
+            }
+            if fake.sent.as_slice() != [0xF5, 0xEB, 0xF4] {
+                return TestResult::Fail("resync must send DISABLE, POLL, ENABLE");
+            }
+            if !fake.replies.is_empty() {
+                return TestResult::Fail("resync must consume the whole polled packet");
+            }
+            if i8042_mouse::recovery_state_for_test() != PsmouseState::Activated {
+                return TestResult::Fail("successful resync must return to Activated");
+            }
+            if I8042_MOUSE_PACKET_COUNT.load(Ordering::Acquire) <= before {
+                return TestResult::Fail("the polled packet must land as a decoded packet");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_resync_validates_polled_packet
+    );
+
+    fn smoke_i8042_mouse_resync_fails_on_short_poll() -> TestResult {
+        use crate::i8042_mouse;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+        super::i2c_hid_smokes::run_async(async move {
+            // One byte, then silence: the poll reply is short.
+            let mut fake = FakePs2::new(&[0x08]);
+            let ok = i8042_mouse::resync_with_transport(&mut fake).await;
+            if ok {
+                return TestResult::Fail("resync with a short poll reply must fail");
+            }
+            if i8042_mouse::recovery_state_for_test() != PsmouseState::Ignore {
+                return TestResult::Fail("failed resync must leave the state at Ignore");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input",
+        smoke_i8042_mouse_resync_fails_on_short_poll
+    );
+
+    fn smoke_i8042_mouse_resync_disable_ack_quirk() -> TestResult {
+        use crate::i8042_mouse;
+        use crate::psmouse::CMD_DISABLE;
+        use narf_input::{__reset_global_ring_for_test, init_global_ring};
+        init_global_ring(8);
+        __reset_global_ring_for_test();
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::__set_initialized_for_test(true);
+        /// Fake PS/2 device whose DISABLE ACKs only when told to;
+        /// POLL and ENABLE always ACK, replies replay in order.
+        struct NoAckPs2 {
+            sent: Vec<u8>,
+            replies: VecDeque<u8>,
+            ack_disable: bool,
+        }
+        impl NoAckPs2 {
+            fn new(replies: &[u8], ack_disable: bool) -> Self {
+                Self {
+                    sent: Vec::new(),
+                    replies: replies.iter().copied().collect(),
+                    ack_disable,
+                }
+            }
+        }
+        impl Ps2Transport for NoAckPs2 {
+            fn send(&mut self, byte: u8) -> bool {
+                self.sent.push(byte);
+                if byte == CMD_DISABLE {
+                    self.ack_disable
+                } else {
+                    true
+                }
+            }
+            fn recv(&mut self) -> Option<u8> {
+                self.replies.pop_front()
+            }
+        }
+        super::i2c_hid_smokes::run_async(async move {
+            // Runs 1-2: never ACKed, resyncs 1-2 < 3 — a missed
+            // DISABLE ACK fails the resync.
+            for _ in 0..2 {
+                i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+                let mut fake = NoAckPs2::new(&[0x08, 0x00, 0x00], false);
+                if i8042_mouse::resync_with_transport(&mut fake).await {
+                    return TestResult::Fail("early resync must fail a missed DISABLE ACK");
+                }
+                if i8042_mouse::recovery_state_for_test() != PsmouseState::Ignore {
+                    return TestResult::Fail("failed resync must leave the state at Ignore");
+                }
+            }
+            // Run 3: the third resync tolerates the missed ACK.
+            i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+            let mut fake = NoAckPs2::new(&[0x08, 0x00, 0x00], false);
+            if !i8042_mouse::resync_with_transport(&mut fake).await {
+                return TestResult::Fail("third resync must tolerate a missed DISABLE ACK");
+            }
+            // Run 4: the device ACKs disable once...
+            i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+            let mut fake = NoAckPs2::new(&[0x08, 0x00, 0x00], true);
+            if !i8042_mouse::resync_with_transport(&mut fake).await {
+                return TestResult::Fail("resync with an ACKed DISABLE must succeed");
+            }
+            // Run 5: ...so a later missed ACK fails again (ALPS quirk).
+            i8042_mouse::__set_recovery_state_for_test(PsmouseState::Resyncing);
+            let mut fake = NoAckPs2::new(&[0x08, 0x00, 0x00], false);
+            if i8042_mouse::resync_with_transport(&mut fake).await {
+                return TestResult::Fail("a missed DISABLE ACK after an ACKed one must fail");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("drivers/input", smoke_i8042_mouse_resync_disable_ack_quirk);
 
     // This is the actual negotiation/capability/decoder route. Elan's
     // secondary ID must claim the device before FF and wheel knocks; its

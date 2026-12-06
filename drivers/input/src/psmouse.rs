@@ -3084,6 +3084,212 @@ pub fn synaptics_mt_assign_slots(
     mt_assign_set_slots(prev, &red, npos)
 }
 
+/// Poll command (0xEB) — request one packet (Linux `psmouse.h`:
+/// `PSMOUSE_CMD_POLL`; the caller sets the number of bytes to
+/// receive, here the negotiated packet length).
+pub const CMD_POLL: u8 = 0xEB;
+
+/// Second byte of a BAT announcement (Linux `psmouse.h`:
+/// `PSMOUSE_RET_ID` = 0x00). A `0xAA 0x00` pair arriving
+/// mid-stream means the device reset itself.
+pub const RET_ID: u8 = 0x00;
+
+// ── Error recovery (pure) ──────────────────────────────────────────────────
+//
+// From Linux `drivers/input/mouse/psmouse-base.c` (`psmouse.h` for
+// the state enum and return codes): `psmouse_handle_byte`
+// (BAD_DATA counting + `resetafter` reconnect),
+// `psmouse_receive_byte` (stale-partial resync + BAT
+// announcement), `psmouse_resync` (the resync work) and
+// `__psmouse_reconnect` (the reconnect path).
+//
+// The state machine itself is pure — the IRQ feed path in
+// `i8042_mouse` owns one behind a lock and asks it what to do on
+// each event; the resync/reconnect work that talks to the device
+// runs in task context (`i8042_mouse::recovery_task`).
+
+/// Bad packets before the device is reconnected (Linux module
+/// parameter `psmouse_resetafter`, default 5; 0 = never — see
+/// [`PsmouseRecovery::on_bad_data`]).
+pub const PSMOUSE_RESET_AFTER: u32 = 5;
+/// Idle gap that marks a partial packet stale (Linux
+/// `psmouse_receive_byte`: `time_after(jiffies, last + HZ/2)`).
+pub const PSMOUSE_RESYNC_STALE_MS: u64 = 500;
+/// DISABLE ACK wait during resync (Linux `psmouse_resync`:
+/// `ps2_sendbyte(..., PSMOUSE_CMD_DISABLE, 20)` — a short wait,
+/// because the mouse may be mid-packet and never ACK).
+pub const PSMOUSE_RESYNC_DISABLE_TIMEOUT_MS: u64 = 20;
+/// ENABLE attempts during resync (Linux `psmouse_resync`).
+pub const PSMOUSE_RESYNC_ENABLE_TRIES: u32 = 5;
+/// Delay between ENABLE attempts, in ms (Linux `psmouse_resync`:
+/// `msleep(200)`).
+pub const PSMOUSE_RESYNC_ENABLE_DELAY_MS: u64 = 200;
+/// Resyncs before a missed DISABLE ACK is tolerated (Linux
+/// `psmouse_resync`: `num_resyncs < 3` — some mice never ACK
+/// disable, so after three resyncs a missing ACK stops failing
+/// the resync; but once a mouse has ACKed disable at least once,
+/// a later missing ACK fails it — the ALPS quirk, where a
+/// non-ACKed disable can also stop the pad reporting taps).
+pub const PSMOUSE_RESYNC_DISABLE_GRACE: u32 = 3;
+
+/// Streaming state (Linux `enum psmouse_state` in `psmouse.h`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PsmouseState {
+    /// Error recovery gave up; the device is being reconnected
+    /// (or is gone). Bytes are dropped until the re-probe
+    /// finishes — Linux `PSMOUSE_IGNORE`.
+    Ignore,
+    /// Re-probe in progress — Linux `PSMOUSE_INITIALIZING`.
+    Initializing,
+    /// A resync is running — Linux `PSMOUSE_RESYNCING`.
+    Resyncing,
+    /// Commands in flight, not streaming — Linux
+    /// `PSMOUSE_CMD_MODE`.
+    CmdMode,
+    /// Streaming packets — Linux `PSMOUSE_ACTIVATED`.
+    #[default]
+    Activated,
+}
+
+/// What the recovery state machine asks the feed path / worker
+/// to do next.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryRequest {
+    /// Nothing to do.
+    None,
+    /// Run the resync sequence (DISABLE → poll → validate →
+    /// ENABLE) — Linux `schedule_work(&resync_work)`.
+    Resync,
+    /// Run the reconnect sequence (full re-probe) — Linux
+    /// `serio_reconnect()`.
+    Reconnect,
+}
+
+/// Error-recovery state for one PS/2 device (Linux fields of
+/// `struct psmouse` in `psmouse.h`: `state`, `out_of_sync_cnt`,
+/// `num_resyncs`, `acks_disable_command`, `badbyte`,
+/// `resetafter`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PsmouseRecovery {
+    /// Streaming state.
+    pub state: PsmouseState,
+    /// Consecutive bad packets since the last good one (Linux
+    /// `out_of_sync_cnt`).
+    pub out_of_sync_cnt: u32,
+    /// Resyncs run so far (Linux `num_resyncs`).
+    pub num_resyncs: u32,
+    /// The device ACKed a DISABLE at least once (Linux
+    /// `acks_disable_command`).
+    pub acks_disable_command: bool,
+    /// First byte of the partial packet that triggered the
+    /// current resync (Linux `badbyte`).
+    pub badbyte: u8,
+    /// Bad packets before a reconnect (Linux `resetafter`).
+    pub resetafter: u32,
+}
+
+impl Default for PsmouseRecovery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PsmouseRecovery {
+    /// Fresh state: streaming, no bad packets yet, Linux
+    /// defaults (`resetafter` = 5).
+    pub const fn new() -> Self {
+        Self {
+            state: PsmouseState::Activated,
+            out_of_sync_cnt: 0,
+            num_resyncs: 0,
+            acks_disable_command: false,
+            badbyte: 0,
+            resetafter: PSMOUSE_RESET_AFTER,
+        }
+    }
+
+    /// Set a new state, clearing the bad-packet count (Linux
+    /// `__psmouse_set_state`: resets `pktcnt` and
+    /// `out_of_sync_cnt` on every transition; the packet count
+    /// itself lives in the feed path, not here).
+    pub fn set_state(&mut self, state: PsmouseState) {
+        self.state = state;
+        self.out_of_sync_cnt = 0;
+    }
+
+    /// One bad packet arrived (Linux `psmouse_handle_byte`,
+    /// `PSMOUSE_BAD_DATA` arm): while streaming, count it; at
+    /// `resetafter` consecutive bad packets give up on the
+    /// stream and ask for a reconnect. A `resetafter` of 0
+    /// means never (Linux: `++cnt == 0` is unreachable).
+    /// Outside `Activated` the packet is just dropped — the
+    /// count only runs while streaming.
+    pub fn on_bad_data(&mut self) -> RecoveryRequest {
+        if self.state != PsmouseState::Activated || self.resetafter == 0 {
+            return RecoveryRequest::None;
+        }
+        self.out_of_sync_cnt += 1;
+        if self.out_of_sync_cnt >= self.resetafter {
+            self.state = PsmouseState::Ignore;
+            return RecoveryRequest::Reconnect;
+        }
+        RecoveryRequest::None
+    }
+
+    /// One full packet arrived (Linux `psmouse_handle_byte`,
+    /// `PSMOUSE_FULL_PACKET` arm): clear the bad-packet count.
+    /// Returns `true` when this packet resynchronised the
+    /// stream (the count was non-zero — Linux prints its
+    /// "driver resynced" notice on exactly this transition).
+    pub fn on_full_packet(&mut self) -> bool {
+        if self.out_of_sync_cnt != 0 {
+            self.out_of_sync_cnt = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A BAT announcement (`0xAA 0x00`) arrived mid-stream
+    /// (Linux `psmouse_receive_byte`): the device reset itself,
+    /// so the stream is dead — ask for a reconnect at once,
+    /// whatever the bad-packet count is.
+    pub fn on_bat_announcement(&mut self) -> RecoveryRequest {
+        self.state = PsmouseState::Ignore;
+        RecoveryRequest::Reconnect
+    }
+
+    /// Enter the resync state after dropping a stale partial
+    /// packet (Linux `psmouse_receive_byte`: "lost
+    /// synchronization, throwing N bytes away" → `RESYNCING`).
+    pub fn begin_resync(&mut self, badbyte: u8) {
+        self.set_state(PsmouseState::Resyncing);
+        self.badbyte = badbyte;
+    }
+
+    /// The resync sequence re-validated the protocol — back to
+    /// streaming (Linux `psmouse_resync` success arm).
+    pub fn resync_succeeded(&mut self) {
+        self.state = PsmouseState::Activated;
+    }
+
+    /// The resync sequence failed — give up on the stream and
+    /// ask for a reconnect (Linux `psmouse_resync` failure arm:
+    /// `IGNORE` + `serio_reconnect()`).
+    pub fn resync_failed(&mut self) -> RecoveryRequest {
+        self.state = PsmouseState::Ignore;
+        RecoveryRequest::Reconnect
+    }
+
+    /// Whether a missed DISABLE ACK fails this resync (Linux
+    /// `psmouse_resync`: fail when `num_resyncs < 3` or the
+    /// device has ACKed disable before — see
+    /// [`PSMOUSE_RESYNC_DISABLE_GRACE`]).
+    pub fn disable_ack_failed(&self) -> bool {
+        self.num_resyncs < PSMOUSE_RESYNC_DISABLE_GRACE || self.acks_disable_command
+    }
+}
+
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Subsys, "psmouse", || {

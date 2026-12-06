@@ -72,6 +72,24 @@ between trios. The single-touch axes follow the oldest live contact
 (`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
 packets carry no touchpad frame and leave the slot table untouched.
 
+PS/2 mouse error recovery (issue #2835, Linux v7.4-rc5
+`drivers/input/mouse/psmouse-base.c` / `psmouse.h`): the IRQ feed
+path counts bad packets toward `resetafter` (default 5) and then
+requests a reconnect, drops a partial packet older than 500 ms
+and requests a resync, and treats a `0xAA 0x00` BAT announcement
+mid-stream as an immediate reconnect (a lone `0xAA` is held for
+the next byte; any other second byte replays it as packet byte
+0). A full packet clears the bad-packet count. The feed path
+only raises requests; a task-context worker runs the port I/O —
+resync (DISABLE → POLL one packet → validate → ENABLE, up to 5
+attempts 200 ms apart, falling through to the reconnect on
+failure) or the full re-probe (`i8042_mouse::reprobe()`). The
+pure transitions live in `psmouse::PsmouseRecovery`; the worker
+is spawned once from `i8042_mouse::init()`. ALPS packets are
+excluded from the shared count: issue #2828 gave ALPS its own
+`resetafter` (`pktsize * 2`, Linux `alps_init`) and its own
+reconnect request, serviced from `poll()`.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not
