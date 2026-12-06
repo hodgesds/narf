@@ -362,9 +362,12 @@ fn caps_ok(s: &Session) -> R {
     );
     let ext = find(wiphy, 217).ok_or("ext features")?;
     let bit = |b: usize| ext.get(b / 8).is_some_and(|o| o & (1 << (b % 8)) != 0);
+    // #3072: ath11k offloads SAE (`supports_sae_offload`), so SAE_OFFLOAD
+    // (38) is advertised; the PSK 4-way is still userspace over the
+    // control port, so 4WAY_HANDSHAKE_STA_PSK (15) stays clear.
     ensure!(
-        bit(26) && bit(42) && bit(48) && !bit(15) && !bit(38),
-        "CONTROL_PORT_OVER_NL80211 + TX status + NO_PREAUTH, no handshake offloads"
+        bit(26) && bit(42) && bit(48) && !bit(15) && bit(38),
+        "CONTROL_PORT_OVER_NL80211 + TX status + NO_PREAUTH, SAE offloaded, PSK 4-way in userspace"
     );
     ensure!(
         find(wiphy, 143).is_some_and(|f| u32::from_ne_bytes(f.try_into().unwrap()) & (1 << 5) == 0),
