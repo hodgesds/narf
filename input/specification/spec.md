@@ -63,6 +63,30 @@ All code is derived strictly from the references below.
   Producers fill the identity from their discovering transport;
   `DeviceCaps::default()` keeps the historical synthetic identity
   (`narf-input`, `BUS_VIRTUAL`, ids 0) for producers not yet plumbed.
+- ALPS PS/2 publication (Linux `alps_init` /
+  `alps_do_register_bare_ps2_mouse`, `drivers/input/mouse/alps.c`,
+  v7.4-rc5): one serio publishes up to three evdev nodes. Dev1 is
+  the touchpad (`"PS/2 ALPS TouchPad"`, `isa0060/serio1/input0`,
+  absolute/MT caps, `INPUT_PROP_BUTTONPAD` exactly when the
+  negotiated flags carry `ALPS_BUTTONPAD`). Dev2 is the trackstick
+  (`"AlpsPS/2 ALPS DualPoint Stick"`, `input1`, `BUS_I8042 /
+  0x0002 / PSMOUSE_ALPS / proto_version`, `REL_X`/`REL_Y` +
+  `BTN_LEFT/RIGHT/MIDDLE`, `ABS_PRESSURE` 0..127 only with
+  `ALPS_DUALPOINT_WITH_PRESSURE`, props `INPUT_PROP_POINTER |
+  INPUT_PROP_POINTING_STICK`), registered at init for DUALPOINT
+  pads. Dev3 is the bare pass-through mouse (`"PS/2 ALPS Mouse"`,
+  `input2` with a stick node else `input1`, `BUS_I8042 / 0x0002 /
+  PSMOUSE_PS2 / 0`, same relative caps, `INPUT_PROP_POINTER`),
+  registered lazily on the first bare packet — which itself
+  produces no evdev event — except on V2 DUALPOINT pads, where
+  bare packets report on dev2 and dev3 is never registered. Buttons:
+  left/right/middle follow Linux `alps_report_buttons` on v1/v2 —
+  each is reported on the device that last reported it pressed, else
+  on the event's device — and are reported directly on their owning
+  device on v3+ (pad buttons on dev1, `ts_*` and v6 touchpad buttons
+  on dev2, bare buttons on dev2/dev3); forward/back and `BTN_0..BTN_3`
+  are dev1-only. The legacy ring still carries a single merged
+  PointerEvent. The re-probe hook unregisters dev2/dev3 with dev1.
 - `evdev::Router::set_device_change_hook` installs one synchronous
   publication observer. It receives `Added` after insertion and `Removed`
   after removal and reader wakeup, with both router and observer locks

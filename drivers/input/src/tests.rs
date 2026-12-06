@@ -19216,32 +19216,71 @@ mod alps_smokes {
         i8042_mouse::__reset_for_test();
     }
 
+    /// Attach the ALPS trackstick device (dev2) for an emit
+    /// fixture, as `init()` registers it for a DUALPOINT pad
+    /// (Linux `alps_init`, v7.4-rc5). Returns the `(device id,
+    /// reader)` pair; tear down with `alps_emit_teardown_both`
+    /// — the shared `__reset_for_test` clears the cached dev2
+    /// pointer, so only the router registration needs undoing.
+    fn alps_emit_attach_dev2(
+        protocol: AlpsProtocol,
+    ) -> (narf_input::evdev::DeviceId, narf_input::evdev::Reader) {
+        use narf_input::evdev::ROUTER;
+        let info = crate::psmouse::AlpsInfo {
+            protocol,
+            dev_id: [0; 3],
+        };
+        let (id, node) = ROUTER.register_device(i8042_mouse::alps_trackstick_caps(&info));
+        let reader = ROUTER.open_reader(id).expect("dev2 reader");
+        i8042_mouse::__set_alps_dev2_node_for_test(id, &node);
+        (id, reader)
+    }
+
+    /// Unregister pad + stick fixture nodes (see
+    /// `alps_emit_setup` / `alps_emit_attach_dev2`).
+    fn alps_emit_teardown_both(id: narf_input::evdev::DeviceId, id2: narf_input::evdev::DeviceId) {
+        use narf_input::evdev::ROUTER;
+        ROUTER.unregister_device(id2);
+        alps_emit_teardown(id);
+    }
+
     fn smoke_alps_emit_v3_trackstick_buttons_from_pad() -> TestResult {
         // Linux `alps_process_touchpad_packet_v3_v5` (v7.4-rc5)
         // reports the `ts_*` bits on dev2 while the
         // trackstick-buttons quirk is unlatched; NARF dropped
-        // them in the emit path (#2830/G4.1). v3 ST packets
-        // (same vector as `smoke_alps_decode_v3_pinnacle`,
-        // p[3] varied for the button bits).
+        // them in the emit path (#2830/G4.1). With the separate
+        // trackstick device (#2831) they land on the dev2
+        // reader, not the pad's — the ring still carries them
+        // in its merged mask. v3 ST packets (same vector as
+        // `smoke_alps_decode_v3_pinnacle`, p[3] varied for the
+        // button bits).
         let (id, reader) = alps_emit_setup(ALPS_V3_PROTOCOL, [0; 3]);
+        let (id2, reader2) = alps_emit_attach_dev2(ALPS_V3_PROTOCOL);
         // ts_left only — no pad buttons at all.
         feed(&[0x8f, 0x3e, 0x32, 0x10, 0x20, 0x3c]);
         match pop_pointer() {
             Some(p) => {
                 if p.buttons != PointerButtons::LEFT {
-                    alps_emit_teardown(id);
+                    alps_emit_teardown_both(id, id2);
                     return TestResult::Fail("ts_left must surface as LEFT on the ring");
                 }
             }
             None => {
-                alps_emit_teardown(id);
+                alps_emit_teardown_both(id, id2);
                 return TestResult::Fail("ts_left packet produced no Pointer event");
             }
         }
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("ts_left must report BTN_LEFT on evdev");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("ts_left must report BTN_LEFT on the dev2 reader");
+        }
+        // The pad reader sees nothing: the stick button is not
+        // the pad's.
+        let events = alps_drain_evdev(&reader);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("ts_left must not report BTN_LEFT on the pad reader");
         }
         // ts_middle only: the middle button rides the same
         // shared state (the pad's middle is untouched).
@@ -19251,30 +19290,30 @@ mod alps_smokes {
                 if !p.buttons.contains(PointerButtons::MIDDLE)
                     || p.buttons.contains(PointerButtons::LEFT)
                 {
-                    alps_emit_teardown(id);
+                    alps_emit_teardown_both(id, id2);
                     return TestResult::Fail("ts_middle must surface as MIDDLE, LEFT released");
                 }
             }
             None => {
-                alps_emit_teardown(id);
+                alps_emit_teardown_both(id, id2);
                 return TestResult::Fail("ts_middle packet produced no Pointer event");
             }
         }
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
             || !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0)
         {
-            alps_emit_teardown(id);
-            return TestResult::Fail("ts_middle must report BTN_MIDDLE + BTN_LEFT release");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("ts_middle must report BTN_MIDDLE + BTN_LEFT release on dev2");
         }
         // All buttons up.
         feed(&[0x8f, 0x3e, 0x32, 0x00, 0x20, 0x3c]);
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 0) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("ts_middle release must report BTN_MIDDLE 0");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("ts_middle release must report BTN_MIDDLE 0 on dev2");
         }
-        alps_emit_teardown(id);
+        alps_emit_teardown_both(id, id2);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -19283,57 +19322,96 @@ mod alps_smokes {
     );
 
     fn smoke_alps_emit_shared_button_routing() -> TestResult {
-        // Linux `alps_report_buttons` (v7.4-rc5): left/right/
-        // middle are shared across the pad and stick devices —
-        // a button pressed on one stream and released on the
-        // other must still produce its release, and a packet
+        // Linux `alps_report_buttons` + the v3 direct reports
+        // (v7.4-rc5): left/right/middle are shared across the
+        // pad and stick devices — a button pressed on one stream
+        // and released on the other must still produce its
+        // release, on the device that holds it, and a packet
         // that does not carry a button must not clear it
-        // (#2830/G4.2).
+        // (#2830/G4.2). With the separate trackstick device
+        // (#2831) the two presses coexist on different readers:
+        // the v3 pad packet reports its left directly on dev1,
+        // the stick packet reports its left directly on dev2
+        // (once the trackstick-buttons quirk latches), so each
+        // release lands on its own device and the ring drops
+        // LEFT only when both are up.
         let (id, reader) = alps_emit_setup(ALPS_V3_PROTOCOL, [0; 3]);
-        // Pad left down.
+        let (id2, reader2) = alps_emit_attach_dev2(ALPS_V3_PROTOCOL);
+        // Pad left down: dev1 only.
         feed(&[0x8f, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
         let events = alps_drain_evdev(&reader);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("pad left must report BTN_LEFT 1");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("pad left must report BTN_LEFT 1 on dev1");
         }
+        let events = alps_drain_evdev(&reader2);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("pad left must not report BTN_LEFT on dev2");
+        }
+        while pop_pointer().is_some() {}
         // Stick motion with no buttons: the pad-held left must
         // not flap off — neither on the ring nor on evdev.
         feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
         match pop_pointer() {
             Some(p) => {
                 if !p.buttons.contains(PointerButtons::LEFT) {
-                    alps_emit_teardown(id);
+                    alps_emit_teardown_both(id, id2);
                     return TestResult::Fail("stick motion must keep pad-held LEFT on the ring");
                 }
             }
             None => {
-                alps_emit_teardown(id);
+                alps_emit_teardown_both(id, id2);
                 return TestResult::Fail("stick motion produced no Pointer event");
             }
         }
         let events = alps_drain_evdev(&reader);
         if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
-            alps_emit_teardown(id);
+            alps_emit_teardown_both(id, id2);
             return TestResult::Fail("stick motion must not release pad-held LEFT on evdev");
         }
-        // Stick left down too, then the pad releases: the
-        // stick still holds it, so no release edge yet.
+        // Stick left down: the quirk latches and the press lands
+        // on dev2, alongside the pad-held press on dev1.
         feed(&[0xef, 0x10, 0x08, 0x01, 0x20, 0x3f]);
+        let events = alps_drain_evdev(&reader2);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("stick left must report BTN_LEFT 1 on dev2");
+        }
+        while pop_pointer().is_some() {}
+        // The pad releases: dev1 releases, dev2 still holds.
         feed(&[0x8f, 0x3e, 0x32, 0x00, 0x20, 0x3c]);
         let events = alps_drain_evdev(&reader);
-        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("pad release must not release stick-held LEFT on evdev");
-        }
-        // Stick release: now the release edge must arrive.
-        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
-        let events = alps_drain_evdev(&reader);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("stick release must report BTN_LEFT 0");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("pad release must report BTN_LEFT 0 on dev1");
         }
-        alps_emit_teardown(id);
+        let events = alps_drain_evdev(&reader2);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("pad release must not release stick-held LEFT on dev2");
+        }
+        // Stick release: now the dev2 release edge arrives, and
+        // the ring drops LEFT.
+        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
+        let events = alps_drain_evdev(&reader2);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("stick release must report BTN_LEFT 0 on dev2");
+        }
+        match pop_pointer() {
+            Some(p) => {
+                if p.buttons.contains(PointerButtons::LEFT) {
+                    alps_emit_teardown_both(id, id2);
+                    return TestResult::Fail("stick release must drop LEFT from the ring");
+                }
+            }
+            None => {
+                alps_emit_teardown_both(id, id2);
+                return TestResult::Fail("stick release produced no Pointer event");
+            }
+        }
+        alps_emit_teardown_both(id, id2);
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_alps_emit_shared_button_routing);
@@ -19469,36 +19547,44 @@ mod alps_smokes {
         // touchpad buttons on the trackstick device (dev2) —
         // the same device the trackpoint packets use — so a
         // trackpoint packet clears a touchpad button press
-        // (#2830/G4.5). Dell XT2 row.
+        // (#2830/G4.5). With the separate trackstick device
+        // (#2831) both land on the dev2 reader, never on the
+        // pad's. Dell XT2 row.
         let proto = lookup_model(&[0x73, 0x00, 0x14]).unwrap().protocol();
         let (id, reader) = alps_emit_setup(proto, [0x73, 0x00, 0x14]);
-        // Touchpad left down.
+        let (id2, reader2) = alps_emit_attach_dev2(proto);
+        // Touchpad left down: dev2, not dev1.
         feed(&[0xff, 0xe8, 0x20, 0x39, 0x30, 0x32]);
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
-            alps_emit_teardown(id);
-            return TestResult::Fail("v6 touchpad left must report BTN_LEFT 1");
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("v6 touchpad left must report BTN_LEFT 1 on dev2");
         }
-        // Trackpoint motion with no buttons: same source, so
+        let events = alps_drain_evdev(&reader);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown_both(id, id2);
+            return TestResult::Fail("v6 touchpad left must not report BTN_LEFT on dev1");
+        }
+        // Trackpoint motion with no buttons: same device, so
         // the press must clear here.
         feed(&[0xff, 0x10, 0x08, 0x00, 0x20, 0x7f]);
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
-            alps_emit_teardown(id);
+            alps_emit_teardown_both(id, id2);
             return TestResult::Fail("v6 trackpoint packet must release the touchpad LEFT");
         }
         // The touchpad has no middle button (byte 3 bit 2 is
         // masked in the decode): a packet with the bit set
         // reports LEFT only.
         feed(&[0xff, 0xe8, 0x20, 0x3d, 0x30, 0x32]);
-        let events = alps_drain_evdev(&reader);
+        let events = alps_drain_evdev(&reader2);
         if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1)
             || alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
         {
-            alps_emit_teardown(id);
+            alps_emit_teardown_both(id, id2);
             return TestResult::Fail("v6 touchpad packet must report LEFT only, never MIDDLE");
         }
-        alps_emit_teardown(id);
+        alps_emit_teardown_both(id, id2);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -19608,6 +19694,303 @@ mod alps_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_alps_emit_buttonpad_left_only);
+
+    // ── Issue #2831: separate trackstick / bare-mouse evdev
+    // devices + input props (Linux `alps_init` /
+    // `alps_do_register_bare_ps2_mouse`, v7.4-rc5) ─────────────
+
+    fn smoke_alps_secondary_device_caps() -> TestResult {
+        use crate::psmouse::AlpsInfo;
+        use narf_input::evdev::{bus, key, prop, rel, EventType};
+
+        // DUALPOINT v3 (the identify-fallback protocol, which
+        // also carries DUALPOINT_WITH_PRESSURE): dev2 is a
+        // relative stick with POINTING_STICK and ABS_PRESSURE.
+        let info = AlpsInfo {
+            protocol: ALPS_V3_PROTOCOL,
+            dev_id: [0x88, 0x07, 0x95],
+        };
+        let caps = i8042_mouse::alps_trackstick_caps(&info);
+        if caps.name != "AlpsPS/2 ALPS DualPoint Stick"
+            || caps.phys != "isa0060/serio1/input1"
+            || caps.id.bustype != bus::I8042
+            || caps.id.vendor != 0x0002
+            || caps.id.product != 8 // Linux PSMOUSE_ALPS
+            || caps.id.version != 0x300
+            || !caps.has(EventType::Rel, rel::REL_X)
+            || !caps.has(EventType::Rel, rel::REL_Y)
+            || ![key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE]
+                .into_iter()
+                .all(|k| caps.has(EventType::Key, k))
+            || !caps.has_prop(prop::POINTER)
+            || !caps.has_prop(prop::POINTING_STICK)
+            || !caps.has(EventType::Abs, abs::ABS_PRESSURE)
+        {
+            return TestResult::Fail("ALPS dev2 caps wrong for DUALPOINT_WITH_PRESSURE v3");
+        }
+        match caps.abs_info(abs::ABS_PRESSURE) {
+            Some(axis) if axis.min == 0 && axis.max == 127 => {}
+            _ => return TestResult::Fail("ALPS dev2 ABS_PRESSURE must span 0..127"),
+        }
+        // Same pad without the pressure flag: no ABS_PRESSURE.
+        let no_pressure = AlpsInfo {
+            protocol: AlpsProtocol {
+                version: AlpsVersion::V3,
+                byte0: 0x8f,
+                mask0: 0x8f,
+                flags: FLAG_DUALPOINT,
+            },
+            dev_id: [0x88, 0x07, 0x95],
+        };
+        if i8042_mouse::alps_trackstick_caps(&no_pressure).has(EventType::Abs, abs::ABS_PRESSURE) {
+            return TestResult::Fail("ALPS dev2 must not declare ABS_PRESSURE without the flag");
+        }
+        // Bare mouse (dev3): POINTER only, phys input2 with a
+        // stick node present, input1 without one.
+        let bare = i8042_mouse::alps_bare_mouse_caps(true);
+        if bare.name != "PS/2 ALPS Mouse"
+            || bare.phys != "isa0060/serio1/input2"
+            || bare.id.bustype != bus::I8042
+            || bare.id.vendor != 0x0002
+            || bare.id.product != 1 // Linux PSMOUSE_PS2
+            || bare.id.version != 0
+            || !bare.has(EventType::Rel, rel::REL_X)
+            || !bare.has(EventType::Rel, rel::REL_Y)
+            || ![key::BTN_LEFT, key::BTN_RIGHT, key::BTN_MIDDLE]
+                .into_iter()
+                .all(|k| bare.has(EventType::Key, k))
+            || !bare.has_prop(prop::POINTER)
+            || bare.has_prop(prop::POINTING_STICK)
+        {
+            return TestResult::Fail("ALPS dev3 caps wrong (with stick)");
+        }
+        if i8042_mouse::alps_bare_mouse_caps(false).phys != "isa0060/serio1/input1" {
+            return TestResult::Fail("ALPS dev3 phys must be input1 without a stick node");
+        }
+        // Dev1 BUTTONPAD prop: present exactly when the
+        // negotiated flags carry FLAG_BUTTONPAD (the flag itself
+        // is set by the per-version setup in #2826).
+        reset_ring_and_mouse();
+        let clickpad = AlpsInfo {
+            protocol: AlpsProtocol {
+                version: AlpsVersion::V3,
+                byte0: 0x8f,
+                mask0: 0x8f,
+                flags: FLAG_DUALPOINT | FLAG_BUTTONPAD,
+            },
+            dev_id: [0x88, 0x07, 0x95],
+        };
+        crate::psmouse::set_detected(
+            crate::psmouse::PsmouseHardware::Alps,
+            crate::psmouse::PsmouseProtocol::Alps,
+        );
+        crate::psmouse::set_alps_info_for_test(&clickpad);
+        if !i8042_mouse::mouse_evdev_caps().has_prop(prop::BUTTONPAD) {
+            return TestResult::Fail("ALPS dev1 must carry BUTTONPAD for a clickpad pad");
+        }
+        crate::psmouse::set_alps_info_for_test(&info);
+        if i8042_mouse::mouse_evdev_caps().has_prop(prop::BUTTONPAD) {
+            return TestResult::Fail("ALPS dev1 must not carry BUTTONPAD without the flag");
+        }
+        i8042_mouse::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_secondary_device_caps);
+
+    fn smoke_alps_trackstick_routes_to_dev2() -> TestResult {
+        use crate::psmouse::{AlpsInfo, PsmouseHardware, PsmouseProtocol};
+        use narf_input::evdev::{rel, syn, EventType, ROUTER};
+
+        reset_ring_and_mouse();
+        // Negotiated v3 pad (DUALPOINT + pressure): the stick
+        // packet below decodes to dx=-14 dy=-1 pressure=32 (see
+        // `smoke_alps_decode_v3_trackstick`).
+        let info = AlpsInfo {
+            protocol: ALPS_V3_PROTOCOL,
+            dev_id: [0x88, 0x07, 0x95],
+        };
+        crate::psmouse::set_detected(PsmouseHardware::Alps, PsmouseProtocol::Alps);
+        crate::psmouse::set_alps_info_for_test(&info);
+        i8042_mouse::set_alps_protocol(info.protocol, info.dev_id);
+        // Dev1 (pad) + dev2 (stick), as `init()` registers them.
+        let (id1, node1) = ROUTER.register_device(i8042_mouse::mouse_evdev_caps());
+        let reader1 = ROUTER.open_reader(id1).expect("dev1 reader");
+        i8042_mouse::__seed_mouse_registration_for_test(id1, node1);
+        let (id2, node2) = ROUTER.register_device(i8042_mouse::alps_trackstick_caps(&info));
+        let reader2 = ROUTER.open_reader(id2).expect("dev2 reader");
+        i8042_mouse::__set_alps_dev2_node_for_test(id2, &node2);
+        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
+        // The stick frame lands on dev2 only: REL_X/REL_Y +
+        // ABS_PRESSURE, one SYN_REPORT.
+        let mut events = alloc::vec::Vec::new();
+        while let Some(event) = reader2.poll_event() {
+            events.push(event);
+        }
+        let has = |type_, code, value| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Rel, rel::REL_X, -14)
+            && has(EventType::Rel, rel::REL_Y, -1)
+            && has(EventType::Abs, abs::ABS_PRESSURE, 32)
+            && has(EventType::Syn, syn::SYN_REPORT, 0);
+        if !ok {
+            return TestResult::Fail("trackstick frame missing or wrong on dev2");
+        }
+        if reader1.poll_event().is_some() {
+            return TestResult::Fail("trackstick packet must not reach dev1");
+        }
+        // Re-probe teardown unregisters the stick node too.
+        i8042_mouse::__drop_stale_mouse_registration_for_test();
+        if ROUTER.caps(id2).is_some() {
+            return TestResult::Fail("re-probe teardown must unregister dev2");
+        }
+        i8042_mouse::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_trackstick_routes_to_dev2);
+
+    fn smoke_alps_bare_ps2_lazy_dev3() -> TestResult {
+        use crate::psmouse::{AlpsInfo, PsmouseHardware, PsmouseProtocol};
+        use narf_input::evdev::{key, rel, EventType, ROUTER};
+
+        reset_ring_and_mouse();
+        // PASS without DUALPOINT: no model-table row carries
+        // this combination (every PASS row is V2 + DUALPOINT,
+        // which Linux routes to dev2), so the protocol is built
+        // directly to exercise the Linux dev3 branch of
+        // `alps_report_bare_ps2_packet`.
+        let info = AlpsInfo {
+            protocol: AlpsProtocol {
+                version: AlpsVersion::V2,
+                byte0: 0xf8,
+                mask0: 0xf8,
+                flags: FLAG_PASS,
+            },
+            dev_id: [0x22, 0x02, 0x0a],
+        };
+        crate::psmouse::set_detected(PsmouseHardware::Alps, PsmouseProtocol::Alps);
+        crate::psmouse::set_alps_info_for_test(&info);
+        i8042_mouse::set_alps_protocol(info.protocol, info.dev_id);
+        let (id1, node1) = ROUTER.register_device(i8042_mouse::mouse_evdev_caps());
+        let reader1 = ROUTER.open_reader(id1).expect("dev1 reader");
+        i8042_mouse::__seed_mouse_registration_for_test(id1, node1);
+        // First bare packet (0x09: left pressed, dx=5, dy=-3):
+        // no evdev event anywhere — Linux drops it — but dev3
+        // is registered for the next one.
+        feed(&[0x09, 5, 3]);
+        if reader1.poll_event().is_some() {
+            return TestResult::Fail("first bare packet must not reach dev1");
+        }
+        let dev3_id = match ROUTER.device_ids().into_iter().find(|id| {
+            ROUTER
+                .caps(*id)
+                .is_some_and(|c| c.name == "PS/2 ALPS Mouse")
+        }) {
+            Some(id) => id,
+            None => return TestResult::Fail("first bare packet must register dev3"),
+        };
+        let reader3 = ROUTER.open_reader(dev3_id).expect("dev3 reader");
+        // Second bare packet, same buttons held: motion + the
+        // left-press edge (the dropped packet never reported it,
+        // so it still reads as a fresh edge on dev3).
+        feed(&[0x09, 5, 3]);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(event) = reader3.poll_event() {
+            events.push(event);
+        }
+        let has = |type_, code, value| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        if !has(EventType::Rel, rel::REL_X, 5)
+            || !has(EventType::Rel, rel::REL_Y, -3)
+            || !has(EventType::Key, key::BTN_LEFT, 1)
+        {
+            return TestResult::Fail("second bare packet missing or wrong on dev3");
+        }
+        if reader1.poll_event().is_some() {
+            return TestResult::Fail("bare packet must not reach dev1");
+        }
+        // Release: all buttons up, no motion — the release edge
+        // still frames (no empty-frame suppression).
+        feed(&[0x08, 0, 0]);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(event) = reader3.poll_event() {
+            events.push(event);
+        }
+        if !events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_LEFT && e.value == 0)
+        {
+            return TestResult::Fail("bare release edge missing on dev3");
+        }
+        i8042_mouse::__drop_stale_mouse_registration_for_test();
+        if ROUTER.caps(dev3_id).is_some() {
+            return TestResult::Fail("re-probe teardown must unregister dev3");
+        }
+        i8042_mouse::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_bare_ps2_lazy_dev3);
+
+    fn smoke_alps_bare_ps2_v2_dualpoint_goes_to_dev2() -> TestResult {
+        use crate::psmouse::{AlpsInfo, PsmouseHardware, PsmouseProtocol};
+        use narf_input::evdev::{key, rel, EventType, ROUTER};
+
+        reset_ring_and_mouse();
+        // V2 PASS + DUALPOINT (model-table row 22-02-0a): Linux
+        // routes bare packets to the stick, never to dev3.
+        let proto = lookup_model(&[0x22, 0x02, 0x0a]).unwrap().protocol();
+        let info = AlpsInfo {
+            protocol: proto,
+            dev_id: [0x22, 0x02, 0x0a],
+        };
+        crate::psmouse::set_detected(PsmouseHardware::Alps, PsmouseProtocol::Alps);
+        crate::psmouse::set_alps_info_for_test(&info);
+        i8042_mouse::set_alps_protocol(info.protocol, info.dev_id);
+        let (id1, node1) = ROUTER.register_device(i8042_mouse::mouse_evdev_caps());
+        let reader1 = ROUTER.open_reader(id1).expect("dev1 reader");
+        i8042_mouse::__seed_mouse_registration_for_test(id1, node1);
+        let (id2, node2) = ROUTER.register_device(i8042_mouse::alps_trackstick_caps(&info));
+        let reader2 = ROUTER.open_reader(id2).expect("dev2 reader");
+        i8042_mouse::__set_alps_dev2_node_for_test(id2, &node2);
+        feed(&[0x09, 5, 3]);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(event) = reader2.poll_event() {
+            events.push(event);
+        }
+        let has = |type_, code, value| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        if !has(EventType::Rel, rel::REL_X, 5)
+            || !has(EventType::Rel, rel::REL_Y, -3)
+            || !has(EventType::Key, key::BTN_LEFT, 1)
+        {
+            return TestResult::Fail("V2 DUALPOINT bare packet missing or wrong on dev2");
+        }
+        if reader1.poll_event().is_some() {
+            return TestResult::Fail("V2 DUALPOINT bare packet must not reach dev1");
+        }
+        if ROUTER
+            .device_ids()
+            .into_iter()
+            .any(|id| ROUTER.caps(id).is_some_and(|c| c.name == "PS/2 ALPS Mouse"))
+        {
+            return TestResult::Fail("V2 DUALPOINT bare packet must not register dev3");
+        }
+        i8042_mouse::__drop_stale_mouse_registration_for_test();
+        i8042_mouse::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_bare_ps2_v2_dualpoint_goes_to_dev2
+    );
 }
 // ── Synaptics absolute-mode enablement (#1675) ─────────────────────────────
 //
