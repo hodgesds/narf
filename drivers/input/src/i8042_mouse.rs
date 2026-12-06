@@ -1323,6 +1323,16 @@ impl Ps2Transport for AuxTransport {
         wait_output_ms(MOUSE_REPLY_MS, true)
     }
 
+    fn sleep_ms(&mut self, ms: u64) {
+        // Probe-retry delay: spin on the monotonic clock (the probe
+        // runs before the executor exists, so there is no async
+        // sleep to await here).
+        let deadline = deadline_cycles(ms);
+        while narf_time::now_cycles() < deadline {
+            core::hint::spin_loop();
+        }
+    }
+
     fn reset(&mut self) -> bool {
         aux_reset()
     }

@@ -265,6 +265,25 @@ the `(value * 10 + 790) * 10 / 254` arithmetic, so `0x80`
 yields -19 dots/mm (wrapping on the `unsigned int` return);
 real firmware bytes are small, so the branch is latent.
 
+Elantech PS/2 probe (issue #2834, Linux v7.4-rc5
+`drivers/input/mouse/elantech.c` / `elantech.h`): `negotiate_protocol`
+runs the Elantech detect with the machine's DMI quirks
+(`ElantechDmiQuirks`, read from firmware SMBIOS Type 1 at probe time;
+`negotiate_protocol_with_dmi_quirks` takes them explicitly for tests).
+The quirks are exact vendor + product matches: `no_hw_resolution`
+(Gigabyte U2442 — hw-v3 register 0x10 is `0x01`, not `0x0b`) and
+`force_crc` (nine Fujitsu models — `crc_enabled` is forced on).
+`Ps2Transport::sleep_ms` carries the Linux retry delays: 500 ms
+(`ETP_PS2_COMMAND_DELAY`) between command retries and 2000 ms
+(`ETP_READ_BACK_DELAY`) between register-0x10 read-back tries.
+`ElantechInfo` also carries the hw-v4-only query extras: the IC-body
+version (`ETP_ICBODY_QUERY`, when `pattern` is nonzero), the product
+ID, the trackpoint report-ID change (IC `0x0011` + product
+`0x08/0x09/0x0d/0x0e` — a failed switch aborts the probe), the
+resolution query (default 31 units/mm), and the trace counts. The
+resolution values are stored, not yet advertised on the evdev caps
+(issue #2842 owns that).
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not

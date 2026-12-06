@@ -79,8 +79,14 @@
 //!   Linux from mis-detecting standard/Logitech mice (their `GETINFO`
 //!   reply parses as a plausible version triple, e.g. `00.02.64`,
 //!   and fails the signature: `param[0] == 0` is invalid, and a
-//!   `param[2]` that is a sample rate is invalid). Absolute-mode
-//!   packet decoders for v1 (4-byte) and v2/v3/v4 (6-byte) follow
+//!   `param[2]` that is a sample rate is invalid). The probe also
+//!   carries the Linux DMI quirks (`ElantechDmiQuirks`: v3 reg 0x10
+//!   `0x01` on `no_hw_res` machines, forced CRC on the Fujitsu
+//!   table), the retry delays (`ETP_PS2_COMMAND_DELAY` /
+//!   `ETP_READ_BACK_DELAY` between attempts), and the hw-v4-only
+//!   query extras (IC-body query, product ID, trackpoint
+//!   report-ID change, resolution query).
+//!   Absolute-mode packet decoders for v1 (4-byte) and v2/v3/v4 (6-byte) follow
 //!   `elantech_report_absolute_v1/v2/v3/v4` + the per-version
 //!   packet checks, verbatim from the same file.
 //! * Synaptics absolute-packet *decoders* (NEWABS / OLDABS, from Linux
@@ -456,6 +462,10 @@ pub const ETP_FW_ID_QUERY: u8 = 0x00;
 pub const ETP_FW_VERSION_QUERY: u8 = 0x01;
 pub const ETP_CAPABILITIES_QUERY: u8 = 0x02;
 pub const ETP_SAMPLE_QUERY: u8 = 0x03;
+/// Resolution query (hw v4, Linux `elantech_get_resolution_v4`).
+pub const ETP_RESOLUTION_QUERY: u8 = 0x04;
+/// IC-body query (hw v4 with `pattern`, Linux `elantech_query_info`).
+pub const ETP_ICBODY_QUERY: u8 = 0x05;
 /// Elantech custom PS/2 command prefix (0xF8) for register access (hw v2+).
 pub const ETP_PS2_CUSTOM_COMMAND: u8 = 0xF8;
 /// Register read/write command values (sliced for v1, after 0xF8 for v2+).
@@ -476,6 +486,9 @@ pub const ELANTECH_MAGIC_1: u8 = 0x03;
 pub const PSMOUSE_ELANTECH_PRODUCT: u16 = 14;
 /// Retries per register byte (Linux `ETP_PS2_COMMAND_TRIES`).
 pub const ETP_PS2_COMMAND_TRIES: u32 = 3;
+/// Milliseconds to sleep between command retries (Linux
+/// `ETP_PS2_COMMAND_DELAY` in `elantech_ps2_command`).
+pub const ETP_PS2_COMMAND_DELAY_MS: u64 = 500;
 /// Read-back attempts for register 0x10 after the mode set
 /// (Linux `ETP_READ_BACK_TRIES`).
 pub const ETP_READ_BACK_TRIES: u32 = 5;
@@ -526,6 +539,12 @@ fn elantech_system_has_middle_button() -> bool {
     }
     elantech_dmi_has_middle_button(&sys[0].manufacturer, &sys[0].product_name)
 }
+/// Milliseconds to sleep between register 0x10 read-back tries
+/// (Linux `ETP_READ_BACK_DELAY` in `elantech_set_absolute_mode`).
+pub const ETP_READ_BACK_DELAY_MS: u64 = 2000;
+/// Default axis resolution in units/mm (Linux `elantech_query_info`:
+/// `x_res = y_res = 31`; hw v4 overrides it with the queried value).
+pub const ETP_RESOLUTION_DEFAULT: u32 = 31;
 
 /// Hardware version 1 axis ranges (Linux `elantech.h`:
 /// 0..576 / 0..384 minus the 32-unit edge fuzz).
@@ -827,15 +846,19 @@ fn clear_synaptics_info() {
 /// param[2]`), the derived hardware version, the axis ranges the
 /// decoders invert Y against, and the flags the packet checks and
 /// the evdev caps need. All of it comes from Linux
-/// `elantech_query_info` + `elantech_set_properties`.
+/// `elantech_query_info` + `elantech_set_properties`, including the
+/// DMI-gated quirks ([`ElantechDmiQuirks`]) and the hw-v4-only
+/// query extras (IC-body, product ID, resolution).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ElantechInfo {
     /// Hardware version 1–4 (`elantech_set_properties`).
     pub hw_version: u8,
     /// Firmware version (`ETP_FW_VERSION_QUERY` reply as one word).
     pub fw_version: u32,
-    /// IC-body version (`(fw_version & 0x0f0000) >> 16`).
-    pub ic_version: u8,
+    /// IC-body version: `(fw_version & 0x0f0000) >> 16`, replaced
+    /// by the `ETP_ICBODY_QUERY` result on hw v4 pads with a
+    /// nonzero `pattern` (Linux `elantech_query_info`).
+    pub ic_version: u32,
     /// Absolute X maximum (device units; min is 0, except v1's
     /// 32-unit edge fuzz which the decoders do not subtract —
     /// Linux reports the fuzzed range via `ETP_XMIN_V1` but the
@@ -847,7 +870,8 @@ pub struct ElantechInfo {
     pub width: u32,
     /// Firmware reports pressure/width (hw > 1 and fw >= 0x020800).
     pub reports_pressure: bool,
-    /// Packet signatures use the CRC form (`fw_version & 0x4000`).
+    /// Packet signatures use the CRC form (`fw_version & 0x4000`,
+    /// or forced by the DMI quirk — see [`ElantechDmiQuirks`]).
     pub crc_enabled: bool,
     /// Clickpad: both buttons map to `BTN_LEFT` (fw bit 12).
     pub buttonpad: bool,
@@ -870,19 +894,115 @@ pub struct ElantechInfo {
     /// `0x020022` / `0x020600`): the first two single-finger
     /// reports are discarded (Linux `jumpy_cursor`).
     pub jumpy_cursor: bool,
+    /// hw v3 may use the real hardware resolution in register
+    /// 0x10 (`0x0b`); the DMI quirk clears it (`0x01`) — Linux
+    /// `elantech_set_properties` (`set_hw_resolution`).
+    pub set_hw_resolution: bool,
+    /// X resolution in units/mm (Linux default 31; hw v4 queries
+    /// the real value with `ETP_RESOLUTION_QUERY`).
+    pub x_res: u32,
+    /// Y resolution in units/mm (same source as `x_res`).
+    pub y_res: u32,
+    /// Bus byte from the hw-v4 resolution query
+    /// (`ETP_BUS_*`); 0 when unqueried.
+    pub bus: u32,
+    /// hw-v4 column trace count (`capabilities[1]`); 0 for hw < 4.
+    pub x_traces: u32,
+    /// hw-v4 row trace count (`capabilities[2]`, when it is a
+    /// plausible count); 0 for hw < 4 or out of range.
+    pub y_traces: u32,
+    /// Product ID from the SAMPLE query (`be16` of its first two
+    /// bytes, masked to the low byte when `pattern` is 0).
+    pub product_id: u32,
 }
 
 use core::sync::atomic::AtomicU32;
 
+/// DMI-gated Elantech probe quirks (Linux `elantech.c` DMI tables,
+/// `dmi_check_system` semantics: an entry matches only when the
+/// machine's system vendor *and* product name both equal the
+/// table strings exactly).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElantechDmiQuirks {
+    /// hw v3 goes into error state when bits 3 and/or 1 of
+    /// register 0x10 are set: write `0x01` there instead of
+    /// `0x0b` (Linux `no_hw_res_dmi_table`).
+    pub no_hw_resolution: bool,
+    /// The pad does not work with CRC disabled: force
+    /// `crc_enabled` on (Linux `elantech_dmi_force_crc_enabled`).
+    pub force_crc: bool,
+}
+
+/// DMI table: hw-v3 pads that must not get the hardware-resolution
+/// bit in register 0x10 (Linux `no_hw_res_dmi_table`).
+const ELANTECH_NO_HW_RES_DMI: &[(&str, &str)] = &[
+    // Gigabyte U2442.
+    ("GIGABYTE", "U2442"),
+];
+
+/// DMI table: pads that do not work with `crc_enabled == 0`
+/// (Linux `elantech_dmi_force_crc_enabled`).
+const ELANTECH_FORCE_CRC_DMI: &[(&str, &str)] = &[
+    // Fujitsu H730 / H760 do not work with crc_enabled == 0.
+    ("FUJITSU", "CELSIUS H730"),
+    ("FUJITSU", "CELSIUS H760"),
+    // Fujitsu LIFEBOOK E544 / E546 / E547 / E554 / E556 / E557 /
+    // U745 do not work with crc_enabled == 0.
+    ("FUJITSU", "LIFEBOOK E544"),
+    ("FUJITSU", "LIFEBOOK E546"),
+    ("FUJITSU", "LIFEBOOK E547"),
+    ("FUJITSU", "LIFEBOOK E554"),
+    ("FUJITSU", "LIFEBOOK E556"),
+    ("FUJITSU", "LIFEBOOK E557"),
+    ("FUJITSU", "LIFEBOOK U745"),
+];
+
+/// Pure DMI-table lookup for the Elantech probe quirks: exact
+/// (`strcmp`) match on system vendor + product name, as Linux
+/// `dmi_check_system` does. Pure so the tables are unit-testable
+/// without firmware SMBIOS.
+pub fn elantech_dmi_quirks(sys_vendor: &str, product_name: &str) -> ElantechDmiQuirks {
+    ElantechDmiQuirks {
+        no_hw_resolution: ELANTECH_NO_HW_RES_DMI
+            .iter()
+            .any(|&(v, p)| v == sys_vendor && p == product_name),
+        force_crc: ELANTECH_FORCE_CRC_DMI
+            .iter()
+            .any(|&(v, p)| v == sys_vendor && p == product_name),
+    }
+}
+
+/// This machine's Elantech probe quirks, from the firmware SMBIOS
+/// Type 1 system vendor / product name. No SMBIOS record means no
+/// quirk (the tables only name machines Linux knows need them).
+fn elantech_dmi_quirks_from_firmware() -> ElantechDmiQuirks {
+    fn text(bytes: &[u8]) -> &str {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        core::str::from_utf8(&bytes[..end]).unwrap_or("")
+    }
+    let mut sys = [narf_firmware_smbios::SmbiosSystem::ZERO];
+    if narf_firmware_smbios::copy_system(&mut sys) == 0 {
+        return ElantechDmiQuirks::default();
+    }
+    elantech_dmi_quirks(text(&sys[0].manufacturer), text(&sys[0].product_name))
+}
+
 static ELANTECH_HW_VERSION: AtomicU8 = AtomicU8::new(0);
 static ELANTECH_FW_VERSION: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_IC_VERSION: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_X_MAX: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_Y_MAX: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_WIDTH: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_X_RES: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_Y_RES: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_BUS: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_X_TRACES: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_Y_TRACES: AtomicU32 = AtomicU32::new(0);
+static ELANTECH_PRODUCT_ID: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_SAMPLES_1: AtomicU8 = AtomicU8::new(0);
 /// Bit 0 reports_pressure, bit 1 crc_enabled, bit 2 buttonpad,
 /// bit 3 has_trackpoint, bit 4 jumpy_cursor, bit 5 has_rocker,
-/// bit 6 has_middle_button.
+/// bit 6 has_middle_button, bit 7 set_hw_resolution.
 static ELANTECH_FLAGS: AtomicU8 = AtomicU8::new(0);
 
 /// Snapshot of the negotiated Elantech info, or `None` when no
@@ -897,7 +1017,7 @@ pub fn elantech_info() -> Option<ElantechInfo> {
     Some(ElantechInfo {
         hw_version,
         fw_version,
-        ic_version: ((fw_version & 0x0f0000) >> 16) as u8,
+        ic_version: ELANTECH_IC_VERSION.load(Ordering::Acquire),
         x_max: ELANTECH_X_MAX.load(Ordering::Acquire),
         y_max: ELANTECH_Y_MAX.load(Ordering::Acquire),
         width: ELANTECH_WIDTH.load(Ordering::Acquire),
@@ -909,15 +1029,29 @@ pub fn elantech_info() -> Option<ElantechInfo> {
         jumpy_cursor: flags & 0x10 != 0,
         has_rocker: flags & 0x20 != 0,
         has_middle_button: flags & 0x40 != 0,
+        set_hw_resolution: flags & 0x80 != 0,
+        x_res: ELANTECH_X_RES.load(Ordering::Acquire),
+        y_res: ELANTECH_Y_RES.load(Ordering::Acquire),
+        bus: ELANTECH_BUS.load(Ordering::Acquire),
+        x_traces: ELANTECH_X_TRACES.load(Ordering::Acquire),
+        y_traces: ELANTECH_Y_TRACES.load(Ordering::Acquire),
+        product_id: ELANTECH_PRODUCT_ID.load(Ordering::Acquire),
     })
 }
 
 pub fn set_elantech_info(info: &ElantechInfo) {
     ELANTECH_HW_VERSION.store(info.hw_version, Ordering::Release);
     ELANTECH_FW_VERSION.store(info.fw_version, Ordering::Release);
+    ELANTECH_IC_VERSION.store(info.ic_version, Ordering::Release);
     ELANTECH_X_MAX.store(info.x_max, Ordering::Release);
     ELANTECH_Y_MAX.store(info.y_max, Ordering::Release);
     ELANTECH_WIDTH.store(info.width, Ordering::Release);
+    ELANTECH_X_RES.store(info.x_res, Ordering::Release);
+    ELANTECH_Y_RES.store(info.y_res, Ordering::Release);
+    ELANTECH_BUS.store(info.bus, Ordering::Release);
+    ELANTECH_X_TRACES.store(info.x_traces, Ordering::Release);
+    ELANTECH_Y_TRACES.store(info.y_traces, Ordering::Release);
+    ELANTECH_PRODUCT_ID.store(info.product_id, Ordering::Release);
     ELANTECH_SAMPLES_1.store(info.samples_1, Ordering::Release);
     let mut flags = 0u8;
     if info.reports_pressure {
@@ -941,6 +1075,9 @@ pub fn set_elantech_info(info: &ElantechInfo) {
     if info.has_middle_button {
         flags |= 0x40;
     }
+    if info.set_hw_resolution {
+        flags |= 0x80;
+    }
     ELANTECH_FLAGS.store(flags, Ordering::Release);
 }
 
@@ -954,9 +1091,16 @@ pub fn set_elantech_info_for_test(info: &ElantechInfo) {
 fn clear_elantech_info() {
     ELANTECH_HW_VERSION.store(0, Ordering::Release);
     ELANTECH_FW_VERSION.store(0, Ordering::Release);
+    ELANTECH_IC_VERSION.store(0, Ordering::Release);
     ELANTECH_X_MAX.store(0, Ordering::Release);
     ELANTECH_Y_MAX.store(0, Ordering::Release);
     ELANTECH_WIDTH.store(0, Ordering::Release);
+    ELANTECH_X_RES.store(0, Ordering::Release);
+    ELANTECH_Y_RES.store(0, Ordering::Release);
+    ELANTECH_BUS.store(0, Ordering::Release);
+    ELANTECH_X_TRACES.store(0, Ordering::Release);
+    ELANTECH_Y_TRACES.store(0, Ordering::Release);
+    ELANTECH_PRODUCT_ID.store(0, Ordering::Release);
     ELANTECH_SAMPLES_1.store(0, Ordering::Release);
     ELANTECH_FLAGS.store(0, Ordering::Release);
 }
@@ -1171,6 +1315,13 @@ pub trait Ps2Transport {
 
     /// Read one reply byte, if one arrives within the transport's timeout.
     fn recv(&mut self) -> Option<u8>;
+
+    /// Sleep for `ms` milliseconds. The Elantech probe retries sleep
+    /// between attempts (Linux `ETP_PS2_COMMAND_DELAY` /
+    /// `ETP_READ_BACK_DELAY`); a transport without a clock must
+    /// still implement this (the real AUX transport spins on the
+    /// monotonic clock, the test fixture records the sleeps).
+    fn sleep_ms(&mut self, ms: u64);
 
     /// Send a command byte followed by one parameter byte.
     fn send_param(&mut self, cmd: u8, param: u8) -> bool {
@@ -1681,13 +1832,15 @@ fn elantech_query<T: Ps2Transport>(t: &mut T, hw_version: u8, cmd: u8, out: &mut
 }
 
 /// Send one byte with up to 3 attempts (Linux
-/// `elantech_ps2_command`: `ETP_PS2_COMMAND_TRIES` = 3; no delay
-/// between tries here — the transport owns its timeout).
+/// `elantech_ps2_command`: `ETP_PS2_COMMAND_TRIES` = 3), sleeping
+/// `ETP_PS2_COMMAND_DELAY` between tries — the delay is what lets a
+/// still-initializing pad answer the retry.
 fn send_retry<T: Ps2Transport>(t: &mut T, byte: u8) -> bool {
     for _ in 0..ETP_PS2_COMMAND_TRIES {
         if t.send(byte) {
             return true;
         }
+        t.sleep_ms(ETP_PS2_COMMAND_DELAY_MS);
     }
     false
 }
@@ -1780,6 +1933,70 @@ fn elantech_read_reg<T: Ps2Transport>(t: &mut T, hw_version: u8, reg: u8) -> Opt
     Some(if hw_version == 4 { param[1] } else { param[0] })
 }
 
+/// Write two register bytes (Linux `elantech_write_reg_params`):
+/// the `0xF8`/`READWRITE` form with both parameter bytes, each
+/// step retried. Used by the hw-v4 trackpoint report-ID change.
+fn elantech_write_reg_params<T: Ps2Transport>(t: &mut T, reg: u8, param: &[u8; 2]) -> bool {
+    send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, ETP_REGISTER_READWRITE)
+        && send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, reg)
+        && send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, param[0])
+        && send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, param[1])
+        && send_retry(t, CMD_SET_SCALE11)
+}
+
+/// Read a register's full 3-byte `GETINFO` reply (Linux
+/// `elantech_read_reg_params`): the `0xF8`/`READWRITE` form.
+/// Used by the hw-v4 trackpoint report-ID change.
+fn elantech_read_reg_params<T: Ps2Transport>(t: &mut T, reg: u8, param: &mut [u8; 3]) -> bool {
+    send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, ETP_REGISTER_READWRITE)
+        && send_retry(t, ETP_PS2_CUSTOM_COMMAND)
+        && send_retry(t, reg)
+        && send_retry(t, CMD_GET_INFO)
+        && t.recv_exact(param)
+}
+
+/// Change report ID 0x5E to 0x5F (Linux
+/// `elantech_change_report_id`): write `{0x10, 0x03}` to register
+/// 0x07, read it back, and require the same two bytes. Some
+/// trackpoint modules return invalid data in SMBus mode unless
+/// the report ID is switched; a failed switch aborts the probe.
+fn elantech_change_report_id<T: Ps2Transport>(t: &mut T) -> bool {
+    let param = [0x10u8, 0x03];
+    let mut read_back = [0u8; 3];
+    elantech_write_reg_params(t, 0x07, &param)
+        && elantech_read_reg_params(t, 0x07, &mut read_back)
+        && read_back[0] == 0x10
+        && read_back[1] == 0x03
+}
+
+/// Resolution conversion (Linux `elantech_convert_res`):
+/// `(value from firmware) * 10 + 790 = dpi`, converted to
+/// dots/mm (`*10/254` to avoid floating point).
+fn elantech_convert_res(val: u32) -> u32 {
+    (val * 10 + 790) * 10 / 254
+}
+
+/// Query the hw-v4 resolution (Linux `elantech_get_resolution_v4`):
+/// `ETP_RESOLUTION_QUERY` returns the X/Y resolution nibbles in
+/// `param[1]` and the bus byte in `param[2]`. `None` on query
+/// failure — the caller keeps the default 31 units/mm.
+fn elantech_get_resolution_v4<T: Ps2Transport>(t: &mut T) -> Option<(u32, u32, u32)> {
+    let mut param = [0u8; 3];
+    if !elantech_query(t, 4, ETP_RESOLUTION_QUERY, &mut param) {
+        return None;
+    }
+    Some((
+        elantech_convert_res((param[1] & 0x0f) as u32),
+        elantech_convert_res(((param[1] & 0xf0) >> 4) as u32),
+        param[2] as u32,
+    ))
+}
+
 /// Put the pad into absolute mode (Linux
 /// `elantech_set_absolute_mode`): the per-version register values,
 /// then a read-back of register 0x10 (up to 5 attempts; v4 has no
@@ -1794,9 +2011,11 @@ fn set_elantech_absolute_mode<T: Ps2Transport>(t: &mut T, info: &ElantechInfo) -
                 && elantech_write_reg(t, 2, 0x11, 0x88)
                 && elantech_write_reg(t, 2, 0x21, 0x60)
         }
-        // set_hw_resolution is always on here (no DMI blacklist in
-        // NARF), so reg 0x10 is 0x0b, not 0x01.
-        3 => elantech_write_reg(t, 3, 0x10, 0x0b),
+        // hw v3 writes 0x0b to reg 0x10 only when the machine may
+        // use the real hardware resolution; the DMI quirk
+        // (`no_hw_res_dmi_table`, e.g. Gigabyte U2442) forces 0x01
+        // because those pads go into error state on bits 3/1.
+        3 => elantech_write_reg(t, 3, 0x10, if info.set_hw_resolution { 0x0b } else { 0x01 }),
         4 => elantech_write_reg(t, 4, 0x07, 0x01),
         _ => return false,
     };
@@ -1815,7 +2034,9 @@ fn set_elantech_absolute_mode<T: Ps2Transport>(t: &mut T, info: &ElantechInfo) -
                 }
                 return true;
             }
-            None => continue,
+            // A still-initializing pad answers the retry after the
+            // read-back delay (Linux `ETP_READ_BACK_DELAY`).
+            None => t.sleep_ms(ETP_READ_BACK_DELAY_MS),
         }
     }
     false
@@ -1823,13 +2044,14 @@ fn set_elantech_absolute_mode<T: Ps2Transport>(t: &mut T, info: &ElantechInfo) -
 
 /// Query capabilities / samples / firmware id and derive the axis
 /// ranges (Linux `elantech_query_info`, PS/2-relevant subset — the
-/// SMBus companion setup, IC-body query and resolution query are
-/// not applicable here). Any query failure aborts: Linux returns
-/// `-EINVAL` and falls back to standard PS/2, and so do we.
+/// SMBus companion setup is not applicable here). Any query failure
+/// aborts: Linux returns `-EINVAL` and falls back to standard PS/2,
+/// and so do we.
 fn query_elantech_info<T: Ps2Transport>(
     t: &mut T,
     hw_version: u8,
     fw_version: u32,
+    quirks: ElantechDmiQuirks,
 ) -> Option<ElantechInfo> {
     let mut caps = [0u8; 3];
     if !elantech_query(t, hw_version, ETP_CAPABILITIES_QUERY, &mut caps) {
@@ -1843,6 +2065,51 @@ fn query_elantech_info<T: Ps2Transport>(
         // This module has a bug which makes absolute mode unusable,
         // so let's abort so we'll be using standard PS/2 protocol.
         return None;
+    }
+    // IC-body version (Linux `elantech_set_properties`): the
+    // firmware-derived nibble, replaced by the ICBODY query on hw
+    // v4 pads whose `pattern` is nonzero.
+    let ic_version_fw = (fw_version & 0x0f0000) >> 16;
+    let pattern = if ic_version_fw == 0x0f && (fw_version & 0xff) <= 0x02 {
+        (fw_version & 0xff) as u8
+    } else {
+        0
+    };
+    let mut ic_version = ic_version_fw;
+    if pattern > 0 && ic_version == 0x0f {
+        let mut ic_body = [0u8; 3];
+        if !elantech_query(t, hw_version, ETP_ICBODY_QUERY, &mut ic_body) {
+            return None;
+        }
+        ic_version = u16::from_be_bytes([ic_body[0], ic_body[1]]) as u32;
+    }
+    // Product ID from the SAMPLE query (Linux `elantech_query_info`).
+    let mut product_id = u16::from_be_bytes([samples[0], samples[1]]) as u32;
+    if pattern == 0 {
+        product_id &= 0xff;
+    }
+    // The MSB indicates the presence of the trackpoint.
+    let has_trackpoint = caps[0] & 0x80 != 0;
+    if has_trackpoint
+        && ic_version == 0x0011
+        && matches!(product_id, 0x08 | 0x09 | 0x0d | 0x0e)
+        && !elantech_change_report_id(t)
+    {
+        // This module's trackpoint returns invalid data unless
+        // the report ID is switched from 0x5e to 0x5f; abort so
+        // we'll be using standard PS/2 protocol.
+        return None;
+    }
+    // Axis resolution defaults to 31 units/mm; hw v4 queries the
+    // real values (a failed query keeps the defaults — Linux only
+    // warns there).
+    let (mut x_res, mut y_res, mut bus) = (ETP_RESOLUTION_DEFAULT, ETP_RESOLUTION_DEFAULT, 0);
+    if hw_version == 4 {
+        if let Some((xr, yr, b)) = elantech_get_resolution_v4(t) {
+            x_res = xr;
+            y_res = yr;
+            bus = b;
+        }
     }
     let (x_max, y_max, width) = match hw_version {
         1 => (ETP_XMAX_V1, ETP_YMAX_V1, 0),
@@ -1904,10 +2171,19 @@ fn query_elantech_info<T: Ps2Transport>(
     };
     // Clickpad: both buttons map to `BTN_LEFT` (fw bit 12).
     let buttonpad = fw_version & 0x001000 != 0;
+    // hw-v4 trace counts (Linux `elantech_query_info`): the column
+    // count is `capabilities[1]`; the row count is
+    // `capabilities[2]` when it is a plausible count.
+    let (x_traces, y_traces) = if hw_version == 4 {
+        let y = caps[2] as u32;
+        (caps[1] as u32, if (2..=y_max).contains(&y) { y } else { 0 })
+    } else {
+        (0, 0)
+    };
     Some(ElantechInfo {
         hw_version,
         fw_version,
-        ic_version: ((fw_version & 0x0f0000) >> 16) as u8,
+        ic_version,
         x_max,
         y_max,
         width,
@@ -1915,11 +2191,12 @@ fn query_elantech_info<T: Ps2Transport>(
         // (Linux `elantech_set_properties`).
         reports_pressure: hw_version > 1 && fw_version >= 0x020800,
         // The signatures of v3 and v4 packets change depending on
-        // the value of this hardware flag.
-        crc_enabled: fw_version & 0x4000 == 0x4000,
+        // the value of this hardware flag (fw bit 0x4000, or the
+        // DMI quirk for pads that need CRC on).
+        crc_enabled: fw_version & 0x4000 == 0x4000 || quirks.force_crc,
         buttonpad,
         // The MSB indicates the presence of the trackpoint.
-        has_trackpoint: caps[0] & 0x80 != 0,
+        has_trackpoint,
         // Capabilities byte 0 bit 2: rocker button.
         has_rocker: caps[0] & ETP_CAP_HAS_ROCKER != 0,
         // DMI-listed model or new-IC SMBus host-notify firmware
@@ -1931,6 +2208,13 @@ fn query_elantech_info<T: Ps2Transport>(
         ),
         samples_1: samples[1],
         jumpy_cursor: fw_version == 0x020022 || fw_version == 0x020600,
+        set_hw_resolution: !quirks.no_hw_resolution,
+        x_res,
+        y_res,
+        bus,
+        x_traces,
+        y_traces,
+        product_id,
     })
 }
 
@@ -1948,7 +2232,11 @@ fn query_elantech_info<T: Ps2Transport>(
 /// hw v4 pads fail to activate absolute mode on resume without
 /// it. A plain probe never runs the cycle — Linux's connect path
 /// has no equivalent step.
-fn detect_elantech<T: Ps2Transport>(t: &mut T, mode: NegotiateMode<'_>) -> Option<ElantechInfo> {
+fn detect_elantech<T: Ps2Transport>(
+    t: &mut T,
+    mode: NegotiateMode<'_>,
+    quirks: ElantechDmiQuirks,
+) -> Option<ElantechInfo> {
     // Use magic knock to detect Elantech touchpad. RESET_DIS is
     // 0xF6 (`CMD_SET_DEFAULTS`).
     let _ = t.send(CMD_SET_DEFAULTS);
@@ -1984,7 +2272,7 @@ fn detect_elantech<T: Ps2Transport>(t: &mut T, mode: NegotiateMode<'_>) -> Optio
     }
     let fw_version = ((fw[0] as u32) << 16) | ((fw[1] as u32) << 8) | fw[2] as u32;
     let hw_version = elantech_hw_version(fw_version)?;
-    let info = query_elantech_info(t, hw_version, fw_version)?;
+    let info = query_elantech_info(t, hw_version, fw_version, quirks)?;
     if let NegotiateMode::Reconnect {
         dmi_vendor,
         dmi_product,
@@ -2069,16 +2357,38 @@ pub fn elantech_needs_reenable(dmi_vendor: &str, dmi_product: &str) -> bool {
 /// first is what lets Linux tell a real wheel mouse from a pad in
 /// relative mode. The post-probe reset is Linux's "reset to defaults
 /// in case the device got confused by extended protocol probes".
-///
 /// `mode` selects the entry path: [`NegotiateMode::Probe`] for a
 /// fresh probe, [`NegotiateMode::Reconnect`] for a resume
 /// reconnect (Linux `__psmouse_reconnect`, which re-runs the same
 /// extensions with `set_properties = false` — in NARF the evdev
 /// capabilities live at registration, not in negotiation, so the
 /// reconnect differs from a probe only by the Elantech N24 cycle).
+///
+/// The Elantech DMI quirks come from firmware SMBIOS Type 1 on a
+/// fresh probe, and from the reconnect's DMI strings on a resume
+/// reconnect (the caller already read them for the N24 decision).
 pub fn negotiate_protocol<T: Ps2Transport>(
     t: &mut T,
     mode: NegotiateMode<'_>,
+) -> (PsmouseHardware, PsmouseProtocol) {
+    let quirks = match mode {
+        NegotiateMode::Probe => elantech_dmi_quirks_from_firmware(),
+        NegotiateMode::Reconnect {
+            dmi_vendor,
+            dmi_product,
+        } => elantech_dmi_quirks(dmi_vendor, dmi_product),
+    };
+    negotiate_protocol_with_dmi_quirks(t, mode, quirks)
+}
+
+/// [`negotiate_protocol`] with the Elantech DMI quirks supplied by
+/// the caller instead of read from firmware SMBIOS — the probe is
+/// otherwise identical. Tests use this to drive the quirk paths
+/// (v3 reg 0x10 `0x01`, forced CRC) without firmware.
+pub fn negotiate_protocol_with_dmi_quirks<T: Ps2Transport>(
+    t: &mut T,
+    mode: NegotiateMode<'_>,
+    quirks: ElantechDmiQuirks,
 ) -> (PsmouseHardware, PsmouseProtocol) {
     // Negotiation owns the Elantech info: it is set if and only
     // if this call returns Elantech, so a failed probe can never
@@ -2125,7 +2435,7 @@ pub fn negotiate_protocol<T: Ps2Transport>(
     // firmware signature is Elantech, whatever the earlier probes
     // thought. Absolute mode is already enabled on return, so the
     // wheel knocks must not run afterwards.
-    if let Some(info) = detect_elantech(t, mode) {
+    if let Some(info) = detect_elantech(t, mode, quirks) {
         set_elantech_info(&info);
         let proto = if info.hw_version == 1 {
             PsmouseProtocol::ElantechV1

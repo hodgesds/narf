@@ -713,6 +713,13 @@ fn elantech_v2_info_for_test() -> crate::psmouse::ElantechInfo {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     }
 }
 
@@ -1059,6 +1066,13 @@ fn smoke_i8042_mouse_elantech_v1_jumpy_discards_first_two() -> TestResult {
         jumpy_cursor: true,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::ElantechV1, &info);
 
@@ -1120,6 +1134,13 @@ fn smoke_i8042_mouse_elantech_v4_head_motion_status() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 24,
+        y_traces: 12,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
 
@@ -1208,6 +1229,13 @@ fn smoke_i8042_mouse_elantech_v3_head_tail_pair() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
 
@@ -1312,6 +1340,13 @@ fn smoke_i8042_mouse_elantech_button_caps() -> TestResult {
         jumpy_cursor: false,
         has_rocker: true,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
     if !has(&caps, key::BTN_FORWARD) || !has(&caps, key::BTN_BACK) {
@@ -1432,6 +1467,13 @@ fn smoke_i8042_mouse_elantech_v1_rocker_irq() -> TestResult {
         jumpy_cursor: false,
         has_rocker: true,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::ElantechV1, &info);
     // Rocker up + left, 2 fingers at (100, 50).
@@ -14604,16 +14646,17 @@ mod psmouse_smokes {
     use crate::psmouse::{
         alps_info, decode_elantech_v1, decode_elantech_v2, decode_elantech_v3, decode_elantech_v4,
         decode_synaptics_newabs, decode_synaptics_oldabs, elantech_dmi_has_middle_button,
-        elantech_has_middle_button, elantech_hw_version, elantech_info, elantech_is_debounce_v2,
-        elantech_is_signature_valid, elantech_needs_reenable, elantech_new_ic_smbus_host_notify,
-        elantech_packet_check_v1, elantech_packet_check_v2, elantech_packet_check_v3,
-        elantech_packet_check_v4, negotiate_protocol, syn_cap_clickpad, syn_cap_four_button,
+        elantech_dmi_quirks, elantech_has_middle_button, elantech_hw_version, elantech_info,
+        elantech_is_debounce_v2, elantech_is_signature_valid, elantech_needs_reenable,
+        elantech_new_ic_smbus_host_notify, elantech_packet_check_v1, elantech_packet_check_v2,
+        elantech_packet_check_v3, elantech_packet_check_v4, negotiate_protocol,
+        negotiate_protocol_with_dmi_quirks, syn_cap_clickpad, syn_cap_four_button,
         syn_cap_middle_button, synaptics_ext_button_states, synaptics_forcepad_left,
         synaptics_invert_y, synaptics_parse_ext_buttons, synaptics_resolve_buttons,
-        synaptics_scroll_pulses, synaptics_validate_byte, ElantechPacket, ElantechState,
-        NegotiateMode, Ps2Transport, PsmouseHardware, PsmouseProtocol, PsmouseRecovery,
-        PsmouseState, RecoveryRequest, SynapticsButtonCaps, SynapticsForcePadState,
-        SynapticsPktType,
+        synaptics_scroll_pulses, synaptics_validate_byte, ElantechDmiQuirks, ElantechPacket,
+        ElantechState, NegotiateMode, Ps2Transport, PsmouseHardware, PsmouseProtocol,
+        PsmouseRecovery, PsmouseState, RecoveryRequest, SynapticsButtonCaps,
+        SynapticsForcePadState, SynapticsPktType,
     };
 
     /// Fake PS/2 device: records every byte sent, replays canned
@@ -14623,6 +14666,12 @@ mod psmouse_smokes {
         sent: Vec<u8>,
         replies: VecDeque<u8>,
         trackpoint: Option<[u8; 2]>,
+        /// `sleep_ms` calls, in order (lets the probe-retry
+        /// delay tests assert the Linux delays were taken).
+        sleeps: Vec<u64>,
+        /// Fail the first `n` sends of this byte, then succeed
+        /// (lets a test force exactly one `send_retry` retry).
+        fail_byte: Option<(u8, usize)>,
     }
 
     impl FakePs2 {
@@ -14631,6 +14680,8 @@ mod psmouse_smokes {
                 sent: Vec::new(),
                 replies: replies.iter().copied().collect(),
                 trackpoint: None,
+                sleeps: Vec::new(),
+                fail_byte: None,
             }
         }
     }
@@ -14638,6 +14689,12 @@ mod psmouse_smokes {
     impl Ps2Transport for FakePs2 {
         fn send(&mut self, byte: u8) -> bool {
             self.sent.push(byte);
+            if let Some((fail, ref mut n)) = self.fail_byte {
+                if byte == fail && *n > 0 {
+                    *n -= 1;
+                    return false;
+                }
+            }
             if byte == 0xE1 {
                 let Some(reply) = self.trackpoint else {
                     return false;
@@ -14650,6 +14707,10 @@ mod psmouse_smokes {
 
         fn recv(&mut self) -> Option<u8> {
             self.replies.pop_front()
+        }
+
+        fn sleep_ms(&mut self, ms: u64) {
+            self.sleeps.push(ms);
         }
     }
 
@@ -15014,6 +15075,8 @@ mod psmouse_smokes {
             fn recv(&mut self) -> Option<u8> {
                 self.replies.pop_front()
             }
+
+            fn sleep_ms(&mut self, _ms: u64) {}
         }
         super::i2c_hid_smokes::run_async(async move {
             // Runs 1-2: never ACKed, resyncs 1-2 < 3 — a missed
@@ -16222,7 +16285,9 @@ mod psmouse_smokes {
         // accepts the signature, and hw v3+ uses the fast (0xF8)
         // query commands. FW_ID 34-B0-20 gives ranges 1200x800
         // with 24 traces, so width is 1200/23 = 52. No reg 0x10
-        // read-back exists on v4.
+        // read-back exists on v4. The v4 resolution query
+        // (param 00-44-00) reports 32 units/mm on both axes with
+        // bus 0, and the row trace count (caps[2] = 12) is kept.
         let replies = [
             0x00, 0x00, 0x00, // Synaptics GETINFO
             0x00, 0x00, 0x00, // ALPS E6 GETINFO
@@ -16230,6 +16295,7 @@ mod psmouse_smokes {
             0x46, 0x0F, 0x02, // FW version query
             0x00, 0x18, 0x0C, // Capabilities query (24 traces)
             0x00, 0x00, 0x00, // Sample query
+            0x00, 0x44, 0x00, // Resolution query
             0x34, 0xB0, 0x20, // FW ID query (1200x800)
         ];
         let mut fake = FakePs2::new(&replies);
@@ -16242,13 +16308,21 @@ mod psmouse_smokes {
         };
         if info.hw_version != 4
             || info.fw_version != 0x460f02
+            || info.ic_version != 6
             || info.x_max != 1200
             || info.y_max != 800
             || info.width != 52
             || !info.reports_pressure
             || info.crc_enabled
+            || !info.set_hw_resolution
+            || info.x_res != 32
+            || info.y_res != 32
+            || info.bus != 0
+            || info.x_traces != 24
+            || info.y_traces != 12
+            || info.product_id != 0
         {
-            return TestResult::Fail("Elantech v4 info (ranges/width/flags) wrong");
+            return TestResult::Fail("Elantech v4 info (ranges/width/flags/res) wrong");
         }
         let mut want = probe_prefix_sent();
         // Elantech returns before the TrackPoint probe, RESET_DIS,
@@ -16261,6 +16335,8 @@ mod psmouse_smokes {
         // Fast queries (hw v3+): F8, cmd, GETINFO.
         want.extend_from_slice(&[0xF8, 0x02, 0xE9]);
         want.extend_from_slice(&[0xF8, 0x03, 0xE9]);
+        // v4 resolution query, before the FW ID query.
+        want.extend_from_slice(&[0xF8, 0x04, 0xE9]);
         want.extend_from_slice(&[0xF8, 0x00, 0xE9]);
         // Absolute mode, v4: write reg 0x07=0x01
         // (F8 00 F8 07 F8 00 F8 01 E6), no read-back.
@@ -16450,6 +16526,315 @@ mod psmouse_smokes {
     kernel_test_in!(
         "drivers/input/psmouse",
         smoke_psmouse_elantech_detect_v1_knock
+    );
+
+    /// The DMI tables behind [`ElantechDmiQuirks`] (Linux
+    /// `elantech.c: no_hw_res_dmi_table`,
+    /// `elantech_dmi_force_crc_enabled`): exact vendor + product
+    /// matches only; near-misses and unrelated machines match
+    /// nothing.
+    fn smoke_elantech_dmi_quirks_tables() -> TestResult {
+        let no_hw = elantech_dmi_quirks("GIGABYTE", "U2442");
+        if !no_hw.no_hw_resolution || no_hw.force_crc {
+            return TestResult::Fail("Gigabyte U2442 must set no_hw_resolution only");
+        }
+        for product in [
+            "CELSIUS H730",
+            "CELSIUS H760",
+            "LIFEBOOK E544",
+            "LIFEBOOK E546",
+            "LIFEBOOK E547",
+            "LIFEBOOK E554",
+            "LIFEBOOK E556",
+            "LIFEBOOK E557",
+            "LIFEBOOK U745",
+        ] {
+            let q = elantech_dmi_quirks("FUJITSU", product);
+            if !q.force_crc || q.no_hw_resolution {
+                return TestResult::Fail("Fujitsu CRC table entry must force CRC only");
+            }
+        }
+        for (vendor, product) in [
+            ("FUJITSU", "CELSIUS H780"),
+            ("FUJITSU", "CELSIUS H730X"),
+            ("GIGABYTE", "U2442V"),
+            ("LENOVO", "81AF"),
+            ("", ""),
+        ] {
+            let q = elantech_dmi_quirks(vendor, product);
+            if q != ElantechDmiQuirks::default() {
+                return TestResult::Fail("near-miss DMI strings must match no quirk");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_elantech_dmi_quirks_tables);
+
+    /// Elantech v3 pad, firmware 35.0F.02: fast queries, FW_ID
+    /// 34-B0-20 gives ranges 1200x800, absolute mode writes reg
+    /// 0x10 = 0x0b (hardware resolution on) and reads it back.
+    /// Replies/wire shared by the DMI-quirk variant below.
+    fn elantech_v3_replies() -> [u8; 24] {
+        [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x35, 0x0F, 0x02, // FW version query
+            0x00, 0x18, 0x0C, // Capabilities query
+            0x00, 0x00, 0x00, // Sample query
+            0x34, 0xB0, 0x20, // FW ID query (1200x800)
+            0x0B, 0x00, 0x00, // Reg 0x10 read-back
+        ]
+    }
+
+    fn elantech_v3_wire(reg10: u8) -> Vec<u8> {
+        let mut want = probe_prefix_sent();
+        // Elantech returns before the TrackPoint probe and the reset.
+        want.pop();
+        want.pop();
+        want.extend_from_slice(&sliced_cmd(0x01));
+        want.push(0xE9);
+        // Fast queries (hw v3+): F8, cmd, GETINFO.
+        want.extend_from_slice(&[0xF8, 0x02, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x03, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xE9]);
+        // Absolute mode, v3: write reg 0x10, then read it back
+        // (F8 00 F8 10 E9).
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x10, 0xF8, reg10, 0xE6]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x10, 0xE9]);
+        want
+    }
+
+    fn smoke_psmouse_elantech_detect_v3_reg10() -> TestResult {
+        let mut fake = FakePs2::new(&elantech_v3_replies());
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v3 pad must negotiate Elantech");
+        }
+        let Some(info) = elantech_info() else {
+            return TestResult::Fail("Elantech info must be recorded after detection");
+        };
+        if info.hw_version != 3
+            || info.fw_version != 0x350f02
+            || info.ic_version != 5
+            || info.x_max != 1200
+            || info.y_max != 800
+            || !info.set_hw_resolution
+            || info.x_res != 31
+            || info.y_res != 31
+            || info.product_id != 0
+        {
+            return TestResult::Fail("Elantech v3 info (ranges/hw-res) wrong");
+        }
+        if fake.sent != elantech_v3_wire(0x0b) {
+            return TestResult::Fail("Elantech v3 detect wire sequence wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_detect_v3_reg10
+    );
+
+    fn smoke_psmouse_elantech_detect_v3_reg10_no_hw_res() -> TestResult {
+        // Same pad, but the DMI quirk says the machine must not
+        // get the hardware-resolution bit: reg 0x10 is 0x01.
+        let mut fake = FakePs2::new(&elantech_v3_replies());
+        let quirks = ElantechDmiQuirks {
+            no_hw_resolution: true,
+            force_crc: false,
+        };
+        let (hw, proto) =
+            negotiate_protocol_with_dmi_quirks(&mut fake, NegotiateMode::Probe, quirks);
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v3 pad must negotiate Elantech");
+        }
+        let Some(info) = elantech_info() else {
+            return TestResult::Fail("Elantech info must be recorded after detection");
+        };
+        if info.set_hw_resolution {
+            return TestResult::Fail("DMI quirk must clear set_hw_resolution");
+        }
+        if fake.sent != elantech_v3_wire(0x01) {
+            return TestResult::Fail("quirked v3 pad must write reg 0x10 = 0x01");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_detect_v3_reg10_no_hw_res
+    );
+
+    fn smoke_psmouse_elantech_detect_v4_crc_forced() -> TestResult {
+        // Same v4 pad as the knock test, but the DMI quirk forces
+        // CRC on even though firmware bit 0x4000 is clear.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x46, 0x0F, 0x02, // FW version query
+            0x00, 0x18, 0x0C, // Capabilities query (24 traces)
+            0x00, 0x00, 0x00, // Sample query
+            0x00, 0x44, 0x00, // Resolution query
+            0x34, 0xB0, 0x20, // FW ID query (1200x800)
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let quirks = ElantechDmiQuirks {
+            no_hw_resolution: false,
+            force_crc: true,
+        };
+        let (hw, proto) =
+            negotiate_protocol_with_dmi_quirks(&mut fake, NegotiateMode::Probe, quirks);
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v4 pad must negotiate Elantech");
+        }
+        let Some(info) = elantech_info() else {
+            return TestResult::Fail("Elantech info must be recorded after detection");
+        };
+        if !info.crc_enabled {
+            return TestResult::Fail("DMI quirk must force crc_enabled on");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_detect_v4_crc_forced
+    );
+
+    fn smoke_psmouse_elantech_detect_v4_icbody_report_id() -> TestResult {
+        // Elantech v4 pad, firmware 4F.0F.01: IC version 0x0f with
+        // a nonzero pattern, so the ICBODY query runs and reports
+        // IC 0x0011; the trackpoint bit is set and the product ID
+        // is 0x09, so the report-ID change (0x5e -> 0x5f) runs;
+        // the resolution query reports 32 units/mm, bus 3.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x4F, 0x0F, 0x01, // FW version query
+            0x80, 0x18, 0x0C, // Capabilities query (trackpoint, 24 traces)
+            0x00, 0x09, 0x00, // Sample query (product ID 0x09)
+            0x00, 0x11, 0x00, // IC-body query (IC 0x0011)
+            0x10, 0x03, 0x00, // Report-ID read-back (0x10, 0x03)
+            0x00, 0x44, 0x03, // Resolution query (32/mm, bus 3)
+            0x34, 0xB0, 0x20, // FW ID query (1200x800)
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v4 pad must negotiate Elantech");
+        }
+        let Some(info) = elantech_info() else {
+            return TestResult::Fail("Elantech info must be recorded after detection");
+        };
+        if info.hw_version != 4
+            || info.fw_version != 0x4f0f01
+            || info.ic_version != 0x11
+            || info.x_max != 1200
+            || info.y_max != 800
+            || info.width != 52
+            || info.x_traces != 24
+            || info.y_traces != 12
+            || info.product_id != 0x09
+            || !info.has_trackpoint
+            || info.x_res != 32
+            || info.y_res != 32
+            || info.bus != 3
+            || !info.reports_pressure
+            || info.crc_enabled
+        {
+            return TestResult::Fail("Elantech v4 IC-body/report-ID/res info wrong");
+        }
+        let mut want = probe_prefix_sent();
+        want.pop();
+        want.pop();
+        want.extend_from_slice(&sliced_cmd(0x01));
+        want.push(0xE9);
+        want.extend_from_slice(&[0xF8, 0x02, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x03, 0xE9]);
+        // IC-body query.
+        want.extend_from_slice(&[0xF8, 0x05, 0xE9]);
+        // Report-ID change: write reg 0x07 = {0x10, 0x03},
+        // then read reg 0x07 back.
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x10, 0xF8, 0x03, 0xE6]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x07, 0xE9]);
+        // Resolution query, then FW ID query.
+        want.extend_from_slice(&[0xF8, 0x04, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xE9]);
+        // Absolute mode, v4: write reg 0x07=0x01, no read-back.
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6]);
+        if fake.sent != want {
+            return TestResult::Fail("Elantech v4 IC-body wire sequence wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_detect_v4_icbody_report_id
+    );
+
+    fn smoke_psmouse_elantech_command_retry_delay() -> TestResult {
+        // Elantech v2 pad whose first 0xF8 byte is NAKed once:
+        // the retry must sleep ETP_PS2_COMMAND_DELAY (500 ms)
+        // before the retry succeeds, and the pad still negotiates.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x02, 0x08, 0x00, // FW version query
+            0x00, 0x16, 0x0C, // Capabilities query
+            0x00, 0x00, 0x00, // Sample query
+            0x54, 0x00, 0x00, // Reg 0x10 read-back
+        ];
+        let mut fake = FakePs2::new(&replies);
+        fake.fail_byte = Some((0xF8, 1));
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v2 pad must negotiate Elantech after a retry");
+        }
+        if fake.sleeps != [500] {
+            return TestResult::Fail("one failed command must sleep 500 ms before retrying");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_command_retry_delay
+    );
+
+    fn smoke_psmouse_elantech_readback_delay() -> TestResult {
+        // Elantech v3 pad whose reg 0x10 read-back never answers:
+        // each of the 5 read-back tries must sleep
+        // ETP_READ_BACK_DELAY (2000 ms), then the probe fails and
+        // the device falls back to standard PS/2 with no Elantech
+        // info recorded.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x35, 0x0F, 0x02, // FW version query
+            0x00, 0x18, 0x0C, // Capabilities query
+            0x00, 0x00, 0x00, // Sample query
+            0x34, 0xB0,
+            0x20, // FW ID query (1200x800)
+                  // No read-back reply: the transport runs dry.
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
+        if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::Standard {
+            return TestResult::Fail("unanswered read-back must fall back to Standard");
+        }
+        if elantech_info().is_some() {
+            return TestResult::Fail("no Elantech info may be recorded after a failed probe");
+        }
+        if fake.sleeps != [2000, 2000, 2000, 2000, 2000] {
+            return TestResult::Fail("each failed read-back must sleep 2000 ms");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_readback_delay
     );
 
     fn smoke_elantech_v1_decode() -> TestResult {
@@ -19123,6 +19508,10 @@ mod alps_smokes {
         fn recv(&mut self) -> Option<u8> {
             self.0.recv()
         }
+
+        fn sleep_ms(&mut self, _ms: u64) {
+            // The ALPS path never retries through the transport.
+        }
     }
 
     /// First Touchpad report in a decode, if any.
@@ -21630,6 +22019,10 @@ impl crate::psmouse::Ps2Transport for FakePs2 {
 
     fn recv(&mut self) -> Option<u8> {
         self.replies.pop_front()
+    }
+
+    fn sleep_ms(&mut self, _ms: u64) {
+        // The presence-probe path never retries through the transport.
     }
 }
 
