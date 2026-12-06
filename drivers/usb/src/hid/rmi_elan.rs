@@ -203,15 +203,15 @@ pub enum VendorKind {
 /// Classify a USB device by VID/PID. Returns `None` when neither
 /// vendor table claims it — the attach cascade then continues to
 /// the PTP / consumer / mouse binders. Elan rows whose table bus
-/// is `I2cHid` (e.g. the Toshiba Click L9W) never match on USB.
+/// is `I2cHid` (e.g. the Toshiba Click L9W) never match on USB:
+/// `elan::match_device` takes the bus, so the match itself
+/// enforces it (issue #2847) and no separate bus check is needed.
 pub fn classify(vendor: u16, product: u16) -> Option<VendorKind> {
     if let Some(m) = rmi::match_device(vendor, product) {
         return Some(VendorKind::Rmi { quirks: m.quirks });
     }
-    if let Some(m) = elan::match_device(vendor, product) {
-        if m.bus == ElanBus::Usb {
-            return Some(VendorKind::Elan { quirks: m.quirks });
-        }
+    if let Some(m) = elan::match_device(ElanBus::Usb, vendor, product) {
+        return Some(VendorKind::Elan { quirks: m.quirks });
     }
     None
 }
@@ -2462,13 +2462,13 @@ pub(crate) mod tests {
             _ => return TestResult::Fail("HP X2 must classify as Elan"),
         }
         // Elan I2C-HID rows must NOT match on USB: the Toshiba
-        // Click L9W (0x0401) and Lenovo ThinkBook (0x301A) are
+        // Click L9W (0x0401) and SB974D (0x0400) are
         // i2c-HID devices and would be misbound here.
         if classify(USB_VENDOR_ID_ELAN, 0x0401).is_some() {
             return TestResult::Fail("Toshiba Click L9W (I2cHid) must not classify on USB");
         }
-        if classify(USB_VENDOR_ID_ELAN, 0x301A).is_some() {
-            return TestResult::Fail("Lenovo ThinkBook (I2cHid) must not classify on USB");
+        if classify(USB_VENDOR_ID_ELAN, 0x0400).is_some() {
+            return TestResult::Fail("SB974D (I2cHid) must not classify on USB");
         }
         // Unknown VID/PID falls through to the PTP / generic
         // binders below.
