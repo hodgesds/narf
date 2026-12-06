@@ -5900,11 +5900,8 @@ mod i2c_hid_touch_smokes {
             // NACK the first probe transfer (the MAX_X query SET);
             // a NACK is non-transient, so `xfer` does not retry.
             bus_for_check.fail_next_with(1, I2cError::Nack);
-            match elan_probe(&drv).await {
-                Ok(_) => {
-                    return TestResult::Fail("Elan probe must fail on a NACKed parameter query")
-                }
-                Err(_) => {}
+            if elan_probe(&drv).await.is_ok() {
+                return TestResult::Fail("Elan probe must fail on a NACKed parameter query");
             }
             let writes = bus_for_check.writes();
             if first_write_with(&writes, &[0x0D, 0x00, 0x03, 0x21, 0x00]).is_some() {
@@ -5990,13 +5987,8 @@ mod i2c_hid_touch_smokes {
             // Fail the absolute-mode SET on all three `xfer`
             // attempts (`XFER_MAX_ATTEMPTS`).
             bus_for_check.fail_next_matching_write_n(abs_frame, 3);
-            match elan_probe(&drv).await {
-                Ok(_) => {
-                    return TestResult::Fail(
-                        "Elan probe must fail when the absolute-mode SET fails",
-                    )
-                }
-                Err(_) => {}
+            if elan_probe(&drv).await.is_ok() {
+                return TestResult::Fail("Elan probe must fail when the absolute-mode SET fails");
             }
             // The parameter queries ran first: all three query
             // SETs are on the wire ahead of the failed mode switch.
