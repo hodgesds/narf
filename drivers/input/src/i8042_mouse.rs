@@ -156,12 +156,12 @@
 //! the second-contact state and each SGM packet reports two
 //! semi-MT slots (Linux `synaptics_report_semi_mt_data`: min/max
 //! corners) plus `ABS_PRESSURE` and the `BTN_TOOL_*` finger-count
-//! keys — the MT frame carries `ABS_X`/`ABS_Y`/`BTN_TOUCH` via the
-//! shared slot-protocol-B emitter, so on two-finger frames those
-//! follow the oldest live contact rather than the SGM contact, and
-//! `BTN_TOUCH` tracks "any live slot" rather
-//! than the `z` hysteresis (single-finger frames are identical
-//! to Linux either way).
+//! keys, all in one `SYN_REPORT` frame (Linux
+//! `synaptics_process_packet`: a single `input_sync` at the tail).
+//! The frame tail reports the SGM contact's `ABS_X`/`ABS_Y` and
+//! `BTN_TOUCH` from the `z` hysteresis (`z > 30` on / `z < 25`
+//! off), not the oldest live contact / "any live slot" the shared
+//! slot-protocol-B emitter would default to.
 //! The legacy global ring still gets pixel-scale relative deltas
 //! derived from successive absolute samples (same shape as the
 //! virtio-tablet `abs_to_px` bridge), and the absolute cursor
@@ -178,7 +178,7 @@ use narf_input::{
         dispatch_abs_to_node, dispatch_key_to_node, dispatch_pointer_to_node,
         dispatch_pointer_wheel_to_node, dispatch_syn_report_to_node,
         dispatch_synaptics_abs_to_node, key, prop, rel, DeviceCaps, DeviceId, DeviceNode,
-        EvdevEvent, EventType, MtContactUpdate, MtEvdevState, ROUTER,
+        EvdevEvent, EventType, MtContactUpdate, MtEvdevState, MtFrameTail, ROUTER,
     },
     push_global, scanout_dims, set_cursor_abs_px, AbsoluteEvent, AxisInfo, InputEvent,
     PointerButtons, PointerEvent, ScrollEvent, TouchEvent, TouchState,
@@ -243,16 +243,10 @@ pub struct State {
     prev_abs_px: AtomicI32,
     prev_abs_py: AtomicI32,
     /// BTN_TOUCH hysteresis state (Linux `synaptics_process_packet`:
-    /// asserts when `z > 30`, releases when `z < 25`).
+    /// asserts when `z > 30`, releases when `z < 25`). Shared by
+    /// the single-finger path and the AGM semi-MT path — a pad
+    /// takes exactly one of them.
     touch_pressed: core::sync::atomic::AtomicBool,
-    /// Last `ABS_PRESSURE` value emitted on the Synaptics AGM
-    /// (semi-MT) path, for edge-only emission; `-1` = none yet.
-    /// The single-finger path reports pressure on every frame
-    /// instead (via `dispatch_synaptics_abs_to_node`).
-    syn_prev_pressure: AtomicI32,
-    /// Last SGM finger count emitted on the Synaptics AGM path,
-    /// for edge-only `BTN_TOOL_*` emission; `-1` = none yet.
-    syn_prev_fingers: AtomicI32,
     /// Streaming Synaptics packet type, as a
     /// [`psmouse::SynapticsPktType`] discriminant (0=NewAbs,
     /// 1=Strict, 2=Relaxed, 3=OldAbs). Starts as
@@ -290,8 +284,6 @@ impl State {
             prev_abs_px: AtomicI32::new(i32::MIN),
             prev_abs_py: AtomicI32::new(i32::MIN),
             touch_pressed: core::sync::atomic::AtomicBool::new(false),
-            syn_prev_pressure: AtomicI32::new(-1),
-            syn_prev_fingers: AtomicI32::new(-1),
             syn_pkt_type: AtomicU8::new(0),
             last_byte_cycles: AtomicU64::new(0),
             initialized: core::sync::atomic::AtomicBool::new(false),
@@ -2439,13 +2431,13 @@ fn dispatch_absolute_to_evdev(
 /// (Linux `synaptics_report_semi_mt_data` + the
 /// `synaptics_process_packet` tail: `ABS_PRESSURE` from the SGM
 /// pressure, `BTN_TOOL_FINGER` / `BTN_TOOL_DOUBLETAP` /
-/// `BTN_TOOL_TRIPLETAP` from the finger count). The MT frame owns
-/// `ABS_X`/`ABS_Y`/`BTN_TOUCH`/buttons (`MtEvdevState` wire
-/// rules); pressure and the tool keys ride in a second
-/// SYN-terminated frame, exactly as Linux emits two `input_sync`s
-/// per packet on AGM pads (`synaptics_report_semi_mt_data` syncs,
-/// then the process-packet tail syncs again). A no-change frame
-/// emits nothing on evdev.
+/// `BTN_TOOL_TRIPLETAP` from the finger count). The whole packet
+/// is one frame with one `SYN_REPORT` (Linux has a single
+/// `input_sync` at the tail of `synaptics_process_packet`): the
+/// MT slots carry the min/max corners, and the frame tail carries
+/// the SGM contact's `ABS_X`/`ABS_Y` (not the min corner),
+/// `BTN_TOUCH` from the `z` hysteresis, the frame `ABS_PRESSURE`,
+/// and the tool keys. A no-change frame emits nothing on evdev.
 ///
 /// Per-slot pressure is not defined by Linux's semi-MT report
 /// (it carries no `ABS_MT_PRESSURE`), so the MT updates carry
@@ -2538,48 +2530,42 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             distance: None,
         },
     ];
-    mt.dispatch_frame(node_ref, &updates, hw.left, hw.right, false);
-    // Second frame (Linux's second `input_sync`): `ABS_PRESSURE`
-    // + `BTN_TOOL_*`, edge-only like the single-finger path's
-    // hysteresis/button edges.
-    let now = narf_time::monotonic_ns();
-    let mut emitted = 0;
-    let mut push = |type_: EventType, code: u16, value: i32| {
-        node_ref.dispatch(EvdevEvent {
-            time: now,
-            type_,
-            code,
-            value,
-        });
-        emitted += 1;
-    };
-    let prev_pressure = STATE.syn_prev_pressure.swap(hw.z as i32, Ordering::AcqRel);
-    if prev_pressure != hw.z as i32 {
-        push(EventType::Abs, abs::ABS_PRESSURE, hw.z as i32);
-    }
-    let prev_fingers = STATE
-        .syn_prev_fingers
-        .swap(num_fingers as i32, Ordering::AcqRel);
-    if prev_fingers != num_fingers as i32 {
-        push(
-            EventType::Key,
-            key::BTN_TOOL_FINGER,
-            if num_fingers == 1 { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_DOUBLETAP,
-            if num_fingers == 2 { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_TRIPLETAP,
-            if num_fingers == 3 { 1 } else { 0 },
-        );
-    }
-    if emitted > 0 {
-        node_ref.dispatch(EvdevEvent::syn_report(now));
-    }
+    mt.dispatch_frame_with_tail(
+        node_ref,
+        &updates,
+        hw.left,
+        hw.right,
+        false,
+        Some(MtFrameTail {
+            // Frame tail (Linux `synaptics_process_packet`):
+            // `ABS_PRESSURE` is the SGM `z`; the tool keys follow
+            // the pad-reported finger count (up to 3 on the
+            // semi-MT path — the live slot count would cap at 2);
+            // `BTN_TOUCH` is the `z` hysteresis (`z > 30` on,
+            // `z < 25` off, held between — the same state the
+            // single-finger path keeps in `STATE.touch_pressed`);
+            // `ABS_X`/`ABS_Y` are the SGM contact's position while
+            // a finger is down, not the min corner.
+            pressure: Some(hw.z as i32),
+            tool_finger_count: Some(num_fingers),
+            touch: Some({
+                let touch = if hw.z > psmouse::SYN_TOUCH_ON_Z {
+                    true
+                } else if hw.z < psmouse::SYN_TOUCH_OFF_Z {
+                    false
+                } else {
+                    STATE.touch_pressed.load(Ordering::Acquire)
+                };
+                STATE.touch_pressed.store(touch, Ordering::Release);
+                touch
+            }),
+            primary: if num_fingers > 0 {
+                Some((hw.x, psmouse::synaptics_invert_y(hw.y)))
+            } else {
+                None
+            },
+        }),
+    );
 }
 
 /// Route one decoded Synaptics SGM packet on an image-sensor pad:
@@ -2590,10 +2576,13 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
 /// slots by best-match tracking (`input_mt_assign_slots`,
 /// `DMAX * x_res`), each slot reports its own `ABS_MT_PRESSURE`,
 /// and the `BTN_TOOL_*` keys follow the finger count (up to
-/// `QUINTTAP`). The MT frame owns `ABS_X`/`ABS_Y`/`BTN_TOUCH`/
-/// buttons (`MtEvdevState` wire rules); `ABS_PRESSURE` and the
-/// tool keys ride in a second SYN-terminated frame, exactly as on
-/// the semi-MT path. A no-change frame emits nothing on evdev.
+/// `QUINTTAP`). The whole packet is one frame with one
+/// `SYN_REPORT` (Linux syncs once per packet): the MT slots carry
+/// the tracked contacts with per-contact `ABS_MT_PRESSURE`, and
+/// the frame tail carries the `ABS_PRESSURE` and the tool keys.
+/// The MT frame owns `ABS_X`/`ABS_Y`/`BTN_TOUCH`/buttons
+/// (`MtEvdevState` wire rules — the oldest live contact, #2837).
+/// A no-change frame emits nothing on evdev.
 ///
 /// Tracking ids are stable per contact: a contact that stays on
 /// its slot keeps its id, a new contact gets the next id, a
@@ -2801,63 +2790,27 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
     // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
     // so the pointee outlives this borrow. Non-null checked just above.
     let node_ref: &DeviceNode = unsafe { &*raw };
-    mt.dispatch_frame(node_ref, &updates[..n_updates], hw.left, hw.right, false);
-    // Second frame (Linux's pointer-emulation + finger-count
-    // tail): `ABS_PRESSURE` from the SGM pressure and the
-    // `BTN_TOOL_*` keys from the finger count, edge-only like the
-    // semi-MT path. (Linux's pointer emulation takes the pressure
-    // from the oldest slot; the SGM contact is the oldest whenever
-    // both contacts land in the same frame, and the semi-MT path
-    // already reports the SGM pressure here.)
-    let now = narf_time::monotonic_ns();
-    let mut emitted = 0;
-    let mut push = |type_: EventType, code: u16, value: i32| {
-        node_ref.dispatch(EvdevEvent {
-            time: now,
-            type_,
-            code,
-            value,
-        });
-        emitted += 1;
-    };
-    let prev_pressure = STATE.syn_prev_pressure.swap(hw.z as i32, Ordering::AcqRel);
-    if prev_pressure != hw.z as i32 {
-        push(EventType::Abs, abs::ABS_PRESSURE, hw.z as i32);
-    }
-    let prev_fingers = STATE
-        .syn_prev_fingers
-        .swap(num_fingers as i32, Ordering::AcqRel);
-    if prev_fingers != num_fingers as i32 {
-        let keys = psmouse::synaptics_mt_tool_keys(num_fingers);
-        push(
-            EventType::Key,
-            key::BTN_TOOL_FINGER,
-            if keys[0] { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_DOUBLETAP,
-            if keys[1] { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_TRIPLETAP,
-            if keys[2] { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_QUADTAP,
-            if keys[3] { 1 } else { 0 },
-        );
-        push(
-            EventType::Key,
-            BTN_TOOL_QUINTTAP,
-            if keys[4] { 1 } else { 0 },
-        );
-    }
-    if emitted > 0 {
-        node_ref.dispatch(EvdevEvent::syn_report(now));
-    }
+    mt.dispatch_frame_with_tail(
+        node_ref,
+        &updates[..n_updates],
+        hw.left,
+        hw.right,
+        false,
+        Some(MtFrameTail {
+            // Frame tail (Linux's pointer-emulation + finger-count
+            // tail, in the same frame): `ABS_PRESSURE` from the
+            // SGM pressure — the SGM contact is the oldest
+            // whenever both contacts land in the same frame — and
+            // the `BTN_TOOL_*` keys from the finger count (up to
+            // QUINTTAP — the count can exceed the two live slots).
+            // `ABS_X`/`ABS_Y`/`BTN_TOUCH` stay on the emitter's
+            // standing rules (oldest live contact, #2837).
+            pressure: Some(hw.z as i32),
+            tool_finger_count: Some(num_fingers),
+            touch: None,
+            primary: None,
+        }),
+    );
 }
 
 /// Map an absolute sample onto the on-screen pixel `span` of its
@@ -3559,8 +3512,6 @@ pub fn __reset_for_test() {
     STATE.prev_abs_px.store(i32::MIN, Ordering::Release);
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
-    STATE.syn_prev_pressure.store(-1, Ordering::Release);
-    STATE.syn_prev_fingers.store(-1, Ordering::Release);
     STATE.syn_pkt_type.store(0, Ordering::Release);
     STATE
         .last_byte_cycles

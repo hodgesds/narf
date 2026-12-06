@@ -129,6 +129,17 @@ All code is derived strictly from the references below.
   `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
   and clears them on final release. Nodes without those capabilities, including
   touchscreens, receive no finger-tool events.
+  `dispatch_frame_with_tail` takes an optional `MtFrameTail` whose
+  fields override the standing rules for one frame only (issue
+  #2843, Linux `synaptics_process_packet` tail,
+  `drivers/input/mouse/synaptics.c` v7.4-rc5): `primary` for the
+  single-touch position (the SGM contact, not the lowest live
+  slot), `touch` for `BTN_TOUCH` (the `z` hysteresis, not "any
+  contact down"), `pressure` for frame `ABS_PRESSURE`
+  (change-gated), and `tool_finger_count` for the `BTN_TOOL_*`
+  count (the pad-reported count, which may exceed the live slot
+  count). `dispatch_frame` is the no-tail form with the standing
+  rules. A tail field left `None` keeps its standing rule.
 - The ALPS PS/2 producer does not use the MT emitter's
   integrated buttons: it passes `(false, false)` for the
   frame's primary/secondary buttons and owns the pad +
