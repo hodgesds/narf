@@ -401,6 +401,86 @@ impl ElanReport {
     }
 }
 
+// ── USB-format report dispatch (shared by both pumps) ──────────────
+
+/// Stateful dispatch for the 8-byte USB-format Elan reports
+/// (0x81 single finger, 0x82 first-finger half, 0x83
+/// second-finger half) — Linux `elan_usb_report_input()`
+/// (`drivers/hid/hid-elan.c:232-317`, v7.4-rc5), as entered
+/// through `elan_raw_event()`.
+///
+/// Linux dispatches these IDs on either bus (issue #2851), so
+/// the i2c-HID pump feeds its 8-byte Elan reports here while the
+/// USB pump keeps its own inline copy of the same logic. The
+/// 0x82 stash is the shared state: Linux `memcpy`s the
+/// first-finger half into `prev_report` and never clears it, so
+/// a 0x83 completes from whatever 0x82 arrived last — including
+/// a repeated 0x83 re-emitting the same pair — until the next
+/// 0x82 overwrites it.
+#[derive(Clone, Debug, Default)]
+pub struct ElanUsbReportDispatch {
+    /// Stashed 0x82 first-finger half, completed by the next
+    /// 0x83. Kept (never consumed) on a completed pair, exactly
+    /// as Linux keeps `prev_report`.
+    prev_first: Option<[u8; ELAN_INPUT_REPORT_SIZE]>,
+}
+
+impl ElanUsbReportDispatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one report. Returns the decoded frame, or `None`
+    /// when the report is stashed (0x82), incomplete (a lone
+    /// 0x83 with no stashed 0x82), or not an 8-byte USB-format
+    /// Elan report at all (wrong size, 0x5D, or another ID).
+    /// The caller owns the size gate's fall-through: Linux
+    /// `elan_raw_event()` returns 0 for a wrong-size report, so
+    /// it continues to normal HID processing instead of being
+    /// consumed here.
+    pub fn feed(&mut self, data: &[u8], max_y: u16) -> Option<ElanReport> {
+        if data.len() != ELAN_INPUT_REPORT_SIZE {
+            return None;
+        }
+        match data[0] {
+            ELAN_SINGLE_FINGER => ElanReport::decode_usb_single_finger(data, max_y),
+            ELAN_MT_FIRST_FINGER => {
+                let mut prev = [0u8; ELAN_INPUT_REPORT_SIZE];
+                prev.copy_from_slice(&data[..ELAN_INPUT_REPORT_SIZE]);
+                self.prev_first = Some(prev);
+                None
+            }
+            ELAN_MT_SECOND_FINGER => {
+                let prev = self.prev_first.as_ref()?;
+                if prev[0] != ELAN_MT_FIRST_FINGER {
+                    return None;
+                }
+                let mut fingers = Vec::with_capacity(ELAN_MAX_FINGERS);
+                let mut seen_first = false;
+                for i in 0..ELAN_MAX_FINGERS {
+                    if prev[2] & (1 << (i + 3)) != 0 {
+                        if !seen_first {
+                            seen_first = true;
+                            fingers
+                                .push(ElanFinger::decode(&prev[3..8], max_y).unwrap_or_default());
+                        } else {
+                            fingers
+                                .push(ElanFinger::decode(&data[1..6], max_y).unwrap_or_default());
+                        }
+                    } else {
+                        fingers.push(ElanFinger::default());
+                    }
+                }
+                Some(ElanReport {
+                    fingers,
+                    btn_left: (prev[2] & 0x01) != 0,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 // ── ElanHid transport surface ──────────────────────────────────────
 //
 // Modeled the same way as `HidIo` in [`crate::hid_rmi`] — the
