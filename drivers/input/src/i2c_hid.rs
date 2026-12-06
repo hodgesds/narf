@@ -54,6 +54,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 
+use crate::i2c_hid_quirks::I2cHidQuirks;
+
 // ── HID-over-I2C protocol constants ────────────────────────────────
 
 /// Length of the HID descriptor as published by every spec-compliant
@@ -441,6 +443,19 @@ impl I2cHidDriver {
         self.bufsize
     }
 
+    /// The i2c-hid quirk set for this device (issue #2813),
+    /// looked up from the HID descriptor VID:PID in Linux
+    /// `i2c_hid_quirks[]` ([`crate::i2c_hid_quirks`]). Empty
+    /// before any descriptor read — callers that run before
+    /// `read_descriptor` (or `from_descriptor`) get no quirks,
+    /// matching a Linux device whose identity is not known yet.
+    fn quirks(&self) -> I2cHidQuirks {
+        match self.descriptor {
+            Some(d) => crate::i2c_hid_quirks::quirks_for(d.w_vendor_id, d.w_product_id),
+            None => I2cHidQuirks::empty(),
+        }
+    }
+
     /// Read + decode the HID descriptor. Idempotent — repeated calls
     /// re-read from the device, which is what the RESET sequence
     /// expects (the descriptor is allowed to change after reset).
@@ -501,6 +516,15 @@ impl I2cHidDriver {
             // return the original error.
             let _ = self.set_power(POWER_SLEEP).await;
             return Err(e);
+        }
+        // `I2C_HID_QUIRK_NO_IRQ_AFTER_RESET` (issue #2813, Linux
+        // `i2c_hid_finish_hwreset`): the device never raises the
+        // reset-completion IRQ, so there is no sentinel to wait
+        // for — sleep 100 ms and report success instead of
+        // burning the full 1000 ms poll and failing.
+        if self.quirks().contains(I2cHidQuirks::NO_IRQ_AFTER_RESET) {
+            narf_time::sleep_ms(100).await;
+            return Ok(());
         }
         // Input is a receive-only transaction, including reset completion.
         // Consume a complete input packet so a nonzero report is not left
@@ -648,12 +672,27 @@ impl I2cHidDriver {
         // start an unrelated host write before consuming the pending report.
         let mut ops = [I2cOp::Read(&mut total)];
         self.xfer(&mut ops).await?;
-        let len = u16::from_le_bytes([total[0], total[1]]) as usize;
+        let mut len = u16::from_le_bytes([total[0], total[1]]) as usize;
         if len == 0 {
             return Ok(0);
         }
-        if len < 2 {
-            return Err(I2cHidError::ShortReport);
+        let quirks = self.quirks();
+        // `I2C_HID_QUIRK_BOGUS_IRQ` (issue #2813, Linux
+        // `i2c_hid_get_input`): an IRQ with no data behind it
+        // (`ret_size == 0xffff`) is dropped, not an error.
+        if len == 0xffff && quirks.contains(I2cHidQuirks::BOGUS_IRQ) {
+            return Ok(0);
+        }
+        // `I2C_HID_QUIRK_BAD_INPUT_SIZE` (issue #2813, Linux
+        // `i2c_hid_get_input`): the device reports a bogus
+        // length — clamp to the bytes actually read instead of
+        // dropping the report as short.
+        if len < 2 || len > total.len() {
+            if quirks.contains(I2cHidQuirks::BAD_INPUT_SIZE) {
+                len = total.len();
+            } else {
+                return Err(I2cHidError::ShortReport);
+            }
         }
         let payload = len - 2;
         if payload > buf.len() {

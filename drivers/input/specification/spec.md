@@ -41,6 +41,30 @@ power-down step for i2c-hid yet (Linux powers down when
 used: ACPI I2C devices have no `BusDevice`, so the source record lives
 in the i2c-hid PM snapshot.
 
+Device matching (issue #2813) keys on the HID descriptor VID:PID and the
+report descriptor, never on an ACPI `_HID` prefix. `i2c_hid_quirks::quirks_for`
+is Linux `i2c_hid_quirks[]` (`i2c-hid-core.c`, v7.4-rc5) in full; the driver
+applies `NO_IRQ_AFTER_RESET` (100 ms sleep instead of the reset-IRQ wait),
+`BAD_INPUT_SIZE` (clamp a bogus input length to the bytes read) and
+`BOGUS_IRQ` (drop a `0xffff` length) on the transport path, and
+`DELAY_WAKEUP_AFTER_RESUME` (1500 ms before the resume wakeup) on the PM
+path. `NO_WAKEUP_AFTER_RESET` needs no separate consumer: `reset()` powers
+on before RESET and the same-state short-circuit in `set_power` means no
+second wakeup is ever sent. `RESET_ON_RESUME`, `NO_SLEEP_ON_SUSPEND` and
+`RE_POWER_ON` rows are present in the table but their behaviour lives on
+the suspend/resume/probe paths (issues #2815/#2816).
+`i2c_hid_quirks::is_acpi_blacklisted` is Linux `i2c_hid_acpi_blacklist[]`
+(`CHPN0001`, `IDEA5002`); `bind_one` refuses those `_HID`s before any bus
+work. Goodix touchscreen `_HID`s (`GDIX1001`, `GDIX1002`, `GDIX1003`,
+`GDX9110`, Linux `goodix.c:goodix_acpi_match`) are routed to the Goodix
+touchscreen driver, never probed as HID-over-I2C; a Goodix touchpad
+(GT7868Q, `0x27C6:0x01E8/0x01E9`) enumerates as generic `PNP0C50` and rides
+the PTP branch. Vendor-format classification is table-only for Elan, and
+for RMI the table plus the descriptor-based `HID_GROUP_RMI` route
+(`hid_rmi::classify_group`: Synaptics VID with a Generic Desktop Pointer
+collection and a vendor-page collection, unless a Digitizer Contact ID
+input assigns the device to multitouch).
+
 Once the report descriptor is parsed, the pump computes the HID device group
 (`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the
 descriptor's usages plus the descriptor VID:PID and routes on it, never on
