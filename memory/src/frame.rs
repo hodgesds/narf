@@ -6415,19 +6415,14 @@ fn smoke_zone_watermark_reserve_inner() -> narf_kernel_test::TestResult {
     if held.try_reserve_exact(64).is_err() {
         return TestResult::Fail("cannot reserve the probe holdings");
     }
-    loop {
-        match alloc_pages_zoned(buddy::Zone::Normal, 0) {
-            Ok(f) => {
-                if f.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
-                    for f in held {
-                        free_pages(f, 0);
-                    }
-                    return TestResult::Fail("Normal allocation returned a frame below 4 GiB");
-                }
-                held.push(f);
+    while let Ok(f) = alloc_pages_zoned(buddy::Zone::Normal, 0) {
+        if f.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
+            for f in held {
+                free_pages(f, 0);
             }
-            Err(_) => break,
+            return TestResult::Fail("Normal allocation returned a frame below 4 GiB");
         }
+        held.push(f);
         if held.len() > 4096 {
             for f in held {
                 free_pages(f, 0);
