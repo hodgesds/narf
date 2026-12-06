@@ -119,6 +119,18 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
         Ok(())
     }
 
+    /// The interrupt vector this controller's pins deliver on
+    /// (`None` when routing failed or the controller never routes
+    /// pins through the interrupt controller). One shared vector
+    /// per controller — the handler demuxes pins behind it — so it
+    /// is the IRQ line Linux arms with `enable_irq_wake` for a
+    /// wake-capable GPIO IRQ (`dev_pm_set_wake_irq`, issue #2823).
+    /// The default is `None`: controllers that do not route pins
+    /// (test fakes) report no wake vector.
+    fn irq_vector(&self) -> Option<u8> {
+        None
+    }
+
     /// Mask the pin's interrupt + drop its handler. Idempotent.
     fn unregister_irq(&self, pin: u16);
 }

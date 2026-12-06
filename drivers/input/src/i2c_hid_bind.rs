@@ -483,6 +483,11 @@ fn bind_one(path: &str) -> bool {
     let mut gpio_pin: Option<u16> = None;
     let mut gpio_irq_cfg: Option<GpioIrqConfig> = None;
     let mut gpio_pull: GpioPull = GpioPull::Default;
+    // The `_CRS` GpioInt wake bit (SharedAndWake / ExclusiveAndWake):
+    // Linux's wake capability for the IRQ (`acpi_dev_gpio_irq_wake_get`,
+    // `drivers/gpio/gpiolib-acpi-core.c:1014-1015`), read here for the
+    // wakeup-source configuration (issue #2823).
+    let mut gpio_wake = false;
 
     for it in &items {
         match it {
@@ -500,10 +505,12 @@ fn bind_one(path: &str) -> bool {
                 pin_config,
                 pins,
                 resource_source,
+                wake,
                 ..
             } => {
                 gpio_path = Some(resource_source.clone());
                 gpio_pin = pins.first().copied();
+                gpio_wake = *wake;
                 gpio_irq_cfg = Some(GpioIrqConfig {
                     level_triggered: *level_triggered,
                     polarity: *polarity,
@@ -593,6 +600,29 @@ fn bind_one(path: &str) -> bool {
         );
     }
 
+    // Wakeup-source configuration (issue #2823, Linux
+    // `i2c_device_probe`): the device may wake the system when its
+    // `_CRS` GpioInt resource carries the wake bit AND an IRQ was
+    // registered — Linux sets `I2C_CLIENT_WAKE` only `if (irq > 0
+    // && wake_capable)`. The wake IRQ is the GPIO controller's
+    // shared vector. A polled device (no IRQ) never wakes, even
+    // with the wake bit set.
+    let wakeup = match &gpio_line {
+        Some(line) => crate::i2c_hid_pm::I2cHidWakeup {
+            may_wakeup: gpio_wake,
+            vector: line.controller.irq_vector(),
+        },
+        None => crate::i2c_hid_pm::I2cHidWakeup::default(),
+    };
+    if wakeup.may_wakeup {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-bind: {}: GpioInt wake-capable; wake vector {:?}",
+            path,
+            wakeup.vector
+        );
+    }
+
     let device_path = path.to_string();
     let driver = I2cHidDriver::new(bus, addr, hid_desc_register);
     // Identity context for the evdev nodes the pump registers: the
@@ -621,6 +651,7 @@ fn bind_one(path: &str) -> bool {
         wake_flag,
         gpio_line,
         gpio_pin,
+        wakeup,
     ));
     true
 }
@@ -805,8 +836,17 @@ async fn pump_task(
     wake: &'static GpioWake,
     gpio_line: Option<GpioIrqLine>,
     gpio_pin: Option<u16>,
+    wakeup: crate::i2c_hid_pm::I2cHidWakeup,
 ) {
-    pump_task_inner(path.clone(), identity, driver, wake, gpio_line.as_ref()).await;
+    pump_task_inner(
+        path.clone(),
+        identity,
+        driver,
+        wake,
+        gpio_line.as_ref(),
+        wakeup,
+    )
+    .await;
     drop(gpio_line);
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
@@ -820,6 +860,7 @@ async fn pump_task_inner(
     mut driver: I2cHidDriver,
     wake: &'static GpioWake,
     gpio_line: Option<&GpioIrqLine>,
+    wakeup: crate::i2c_hid_pm::I2cHidWakeup,
 ) {
     // Bounded bring-up (issue #771): descriptor + RESET with
     // retry/backoff + POWER_ON. A device that cannot RESET after
@@ -1168,6 +1209,7 @@ async fn pump_task_inner(
         ptp.as_ref().and_then(|p| {
             narf_hid::ptp::build_mode_feature_report(p, narf_hid::ptp::mode::MULTI_TOUCH)
         }),
+        wakeup,
     );
 
     // MT class driver attach (issue #2799): Linux `mt_probe`
@@ -1380,7 +1422,20 @@ async fn pump_task_inner(
             continue;
         }
 
+        // Linux `i2c_hid_get_input` (`i2c-hid-core.c:579-581`): an
+        // input report on a started device is a wakeup event —
+        // except RMI, whose own `rmi_input_event`
+        // (`hid-rmi.c:341-350`) reports only ATTN reports. The pump
+        // loop only runs after bring-up marked the transport
+        // started, so every report read here is a started-device
+        // report; the RMI branches below drop non-ATTN reports
+        // before they could count.
         let payload = &buf[..n];
+        let is_rmi_attn =
+            rmi_probe.is_some() && payload.first() == Some(&crate::hid_rmi::RMI_ATTN_REPORT_ID);
+        if rmi_probe.is_none() || is_rmi_attn {
+            crate::i2c_hid_pm::note_input_wakeup_event(&driver);
+        }
         // Every report, unparsed, to raw HID users first
         // (`hid_input_report` → `hidraw_report_event`).
         hid.0.report_in(payload);

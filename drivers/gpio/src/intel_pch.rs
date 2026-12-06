@@ -278,6 +278,20 @@ impl GpioController for IntelPchGpio {
         &self.name
     }
 
+    fn irq_vector(&self) -> Option<u8> {
+        // `try_route_gsi` leaks each probed device's controllers
+        // under the vector it routed their shared GSI to; find the
+        // entry holding this controller. `None` on aarch64 (no GSI
+        // routing) or when the probe never routed a GSI.
+        let me = self as *const IntelPchGpio;
+        GSI_MAPPING.lock().iter().find_map(|(vector, ctrls)| {
+            ctrls
+                .iter()
+                .any(|c| Arc::as_ptr(c) == me)
+                .then_some(*vector)
+        })
+    }
+
     fn pin_count(&self) -> u16 {
         self.pin_count
     }

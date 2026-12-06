@@ -26,6 +26,21 @@ Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
 bus-error backoff/reset behavior and its immediate recovery retry remain intact.
 The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
+Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
+`i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
+GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
+configures the device's wakeup source — `may_wakeup` plus the GPIO
+controller's shared interrupt vector — recorded in the PM snapshot. Suspend
+arms that vector (`enable_irq_wake`) after a successful SET_POWER(SLEEP)
+when the device may wake, and never arms it otherwise; resume disarms it
+before the RESET. An input report on a started non-RMI device — or an RMI
+ATTN report — records a wakeup event on the device's source; without a
+configured source the event is a no-op. There is no regulator/GPIO
+power-down step for i2c-hid yet (Linux powers down when
+`!device_may_wakeup`), and the bus crate's wakeup-source table is not
+used: ACPI I2C devices have no `BusDevice`, so the source record lives
+in the i2c-hid PM snapshot.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not
