@@ -1791,7 +1791,15 @@ fn query_elantech_info<T: Ps2Transport>(
 ///   queries, and the absolute-mode register writes. `None` on any
 ///   failure — the caller falls through to the reset + wheel knocks,
 ///   exactly as Linux falls back to standard PS/2.
-fn detect_elantech<T: Ps2Transport>(t: &mut T) -> Option<ElantechInfo> {
+///
+/// On a resume reconnect (`mode` is [`NegotiateMode::Reconnect`])
+/// whose DMI matches [`elantech_needs_reenable`], the N24
+/// disable/enable cycle (Linux `elantech_reconnect`) runs after
+/// the info queries and before the absolute-mode writes: some
+/// hw v4 pads fail to activate absolute mode on resume without
+/// it. A plain probe never runs the cycle — Linux's connect path
+/// has no equivalent step.
+fn detect_elantech<T: Ps2Transport>(t: &mut T, mode: NegotiateMode<'_>) -> Option<ElantechInfo> {
     // Use magic knock to detect Elantech touchpad. RESET_DIS is
     // 0xF6 (`CMD_SET_DEFAULTS`).
     let _ = t.send(CMD_SET_DEFAULTS);
@@ -1828,6 +1836,20 @@ fn detect_elantech<T: Ps2Transport>(t: &mut T) -> Option<ElantechInfo> {
     let fw_version = ((fw[0] as u32) << 16) | ((fw[1] as u32) << 8) | fw[2] as u32;
     let hw_version = elantech_hw_version(fw_version)?;
     let info = query_elantech_info(t, hw_version, fw_version)?;
+    if let NegotiateMode::Reconnect {
+        dmi_vendor,
+        dmi_product,
+    } = mode
+    {
+        if elantech_needs_reenable(dmi_vendor, dmi_product) {
+            // Linux `elantech_reconnect`'s N24 cycle: DISABLE
+            // (0xF5) then ENABLE (0xF4). Best-effort, as in Linux
+            // (a failed cycle only warns there); the absolute-mode
+            // writes below still decide whether the pad comes up.
+            let _ = t.send(CMD_DISABLE);
+            let _ = t.send(CMD_ENABLE);
+        }
+    }
     if !set_elantech_absolute_mode(t, &info) {
         return None;
     }
@@ -1845,6 +1867,38 @@ fn knock_get_id<T: Ps2Transport>(t: &mut T, rates: &[u8]) -> Option<u8> {
         return None;
     }
     t.recv()
+}
+
+/// How [`negotiate_protocol`] was entered: a fresh probe
+/// (`init()` / rescan), or a resume reconnect (`resume()`).
+/// The reconnect case carries the machine's DMI system vendor
+/// and product name, so the Elantech N24 disable/enable cycle
+/// can be decided from the calling context instead of a global
+/// — fixtures pass the DMI strings directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegotiateMode<'a> {
+    /// Fresh probe: no resume-only steps run.
+    Probe,
+    /// Resume reconnect: the N24 cycle runs when
+    /// [`elantech_needs_reenable`] matches the DMI strings.
+    Reconnect {
+        /// SMBIOS Type-1 manufacturer (Linux `DMI_SYS_VENDOR`).
+        dmi_vendor: &'a str,
+        /// SMBIOS Type-1 product name (Linux `DMI_PRODUCT_NAME`).
+        dmi_product: &'a str,
+    },
+}
+
+/// Whether this machine needs the Elantech resume re-enable
+/// cycle: Linux `elantech_needs_reenable`
+/// (`drivers/input/mouse/elantech.c`, v7.4-rc5) matches exactly
+/// one DMI entry — vendor LENOVO, product 81AF (the Lenovo N24,
+/// whose hw v4 pad fails to activate absolute mode on resume
+/// without a disable/enable cycle). Substring match, mirroring
+/// Linux `DMI_MATCH` semantics as NARF uses them
+/// (`drivers/platform/src/intel_hid.rs::dmi_entry_matches`).
+pub fn elantech_needs_reenable(dmi_vendor: &str, dmi_product: &str) -> bool {
+    dmi_vendor.contains("LENOVO") && dmi_product.contains("81AF")
 }
 
 /// Negotiate the active protocol, in Linux `psmouse_extensions()`
@@ -1866,7 +1920,17 @@ fn knock_get_id<T: Ps2Transport>(t: &mut T, rates: &[u8]) -> Option<u8> {
 /// first is what lets Linux tell a real wheel mouse from a pad in
 /// relative mode. The post-probe reset is Linux's "reset to defaults
 /// in case the device got confused by extended protocol probes".
-pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, PsmouseProtocol) {
+///
+/// `mode` selects the entry path: [`NegotiateMode::Probe`] for a
+/// fresh probe, [`NegotiateMode::Reconnect`] for a resume
+/// reconnect (Linux `__psmouse_reconnect`, which re-runs the same
+/// extensions with `set_properties = false` — in NARF the evdev
+/// capabilities live at registration, not in negotiation, so the
+/// reconnect differs from a probe only by the Elantech N24 cycle).
+pub fn negotiate_protocol<T: Ps2Transport>(
+    t: &mut T,
+    mode: NegotiateMode<'_>,
+) -> (PsmouseHardware, PsmouseProtocol) {
     // Negotiation owns the Elantech info: it is set if and only
     // if this call returns Elantech, so a failed probe can never
     // leave a stale info behind for the IRQ path (or a later test)
@@ -1912,7 +1976,7 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
     // firmware signature is Elantech, whatever the earlier probes
     // thought. Absolute mode is already enabled on return, so the
     // wheel knocks must not run afterwards.
-    if let Some(info) = detect_elantech(t) {
+    if let Some(info) = detect_elantech(t, mode) {
         set_elantech_info(&info);
         let proto = if info.hw_version == 1 {
             PsmouseProtocol::ElantechV1

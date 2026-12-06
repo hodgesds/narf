@@ -136,6 +136,34 @@ the device on demand — userspace `EV_LED` write, lock-key press, or LED-class
 brightness write — instead of waiting for the next input report of the
 matching class.
 
+PS/2 resume (issue #2840, Linux v7.4-rc5 `drivers/input/mouse/
+psmouse-base.c::{__psmouse_reconnect,psmouse_reconnect}`,
+`drivers/input/serio/serio.c::{serio_resume,serio_reconnect_port}`,
+`drivers/input/serio/i8042.c::{i8042_start,i8042_pm_suspend,
+i8042_pm_resume}`, `drivers/input/mouse/elantech.c::
+{elantech_reconnect,elantech_needs_reenable}`): `i8042_mouse::
+resume()` re-runs the channel bring-up as a reconnect
+negotiation and then applies the four Linux resume steps.
+Protocol-change check: the pre-suspend (hardware, protocol) pair
+is compared after the bring-up; a mismatch fails the reconnect
+and the resume falls back to a full rescan (drop the stale evdev
+registration, re-run `init()`, re-register with the new
+protocol's capabilities) instead of keeping the old caps.
+Reconnect retry: a failed bring-up is retried once (the
+synchronous analogue of Linux queueing a full reconnect to
+kseriod after a failed fast reconnect); a still-failed bring-up
+rescans as well, so at most three bring-up attempts run.
+N24 cycle: on a reconnect whose SMBIOS Type-1 vendor/product
+matches LENOVO/81AF, an Elantech pad gets the disable (0xF5) /
+enable (0xF4) cycle after its info queries and before its
+absolute-mode writes; a plain probe never runs the cycle.
+Wakeup source: the AUX port is wakeup-capable once IRQ 12 is
+routed (the vector stashed in `I8042_MOUSE_IRQ_VECTOR` is the
+record); suspend arms it (`enable_irq_wake`) when the port may
+wake, resume disarms it before any channel bring-up, and
+each AUX byte delivered on IRQ 12 records a wakeup event. The
+keyboard port's wakeup marking is out of scope (atkbd item).
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not
