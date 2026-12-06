@@ -5756,7 +5756,7 @@ mod i2c_hid_touch_smokes {
     // SETs precede the absolute-mode SET on the wire.
     fn smoke_fake_i2c_hid_elan_probe_params_before_absolute_mode() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_elan::classify_device;
+        use crate::hid_elan::{classify_device, ElanBus};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use crate::i2c_hid_bind::elan_probe;
         use alloc::sync::Arc;
@@ -5801,7 +5801,14 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+            if classify_device(
+                "PNP0C50",
+                ElanBus::I2cHid,
+                desc.w_vendor_id,
+                desc.w_product_id,
+            )
+            .is_none()
+            {
                 return TestResult::Fail("Elan device did not classify");
             }
             let params = match elan_probe(&drv).await {
@@ -5847,7 +5854,7 @@ mod i2c_hid_touch_smokes {
     // mode first.
     fn smoke_fake_i2c_hid_elan_probe_param_failure_no_absolute_mode() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_elan::classify_device;
+        use crate::hid_elan::{classify_device, ElanBus};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use crate::i2c_hid_bind::elan_probe;
         use alloc::sync::Arc;
@@ -5880,17 +5887,21 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+            if classify_device(
+                "PNP0C50",
+                ElanBus::I2cHid,
+                desc.w_vendor_id,
+                desc.w_product_id,
+            )
+            .is_none()
+            {
                 return TestResult::Fail("Elan device did not classify");
             }
             // NACK the first probe transfer (the MAX_X query SET);
             // a NACK is non-transient, so `xfer` does not retry.
             bus_for_check.fail_next_with(1, I2cError::Nack);
-            match elan_probe(&drv).await {
-                Ok(_) => {
-                    return TestResult::Fail("Elan probe must fail on a NACKed parameter query")
-                }
-                Err(_) => {}
+            if elan_probe(&drv).await.is_ok() {
+                return TestResult::Fail("Elan probe must fail on a NACKed parameter query");
             }
             let writes = bus_for_check.writes();
             if first_write_with(&writes, &[0x0D, 0x00, 0x03, 0x21, 0x00]).is_some() {
@@ -5913,7 +5924,7 @@ mod i2c_hid_touch_smokes {
     // queries.
     fn smoke_fake_i2c_hid_elan_probe_absolute_mode_failure() -> TestResult {
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_elan::classify_device;
+        use crate::hid_elan::{classify_device, ElanBus};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use crate::i2c_hid_bind::elan_probe;
         use alloc::sync::Arc;
@@ -5963,19 +5974,21 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+            if classify_device(
+                "PNP0C50",
+                ElanBus::I2cHid,
+                desc.w_vendor_id,
+                desc.w_product_id,
+            )
+            .is_none()
+            {
                 return TestResult::Fail("Elan device did not classify");
             }
             // Fail the absolute-mode SET on all three `xfer`
             // attempts (`XFER_MAX_ATTEMPTS`).
             bus_for_check.fail_next_matching_write_n(abs_frame, 3);
-            match elan_probe(&drv).await {
-                Ok(_) => {
-                    return TestResult::Fail(
-                        "Elan probe must fail when the absolute-mode SET fails",
-                    )
-                }
-                Err(_) => {}
+            if elan_probe(&drv).await.is_ok() {
+                return TestResult::Fail("Elan probe must fail when the absolute-mode SET fails");
             }
             // The parameter queries ran first: all three query
             // SETs are on the wire ahead of the failed mode switch.
