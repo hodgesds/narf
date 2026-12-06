@@ -1187,9 +1187,13 @@ async fn pump_task_inner(
     // signals (issue #2813, Linux `hid-rmi.c:1447`). The three
     // RMI reports are validated (`validate_rmi_reports`)
     // BEFORE the session is built (issue #2791), so no mode-set
-    // traffic reaches an unvalidated device. A failed vendor
+    // traffic reaches an unvalidated device. A failed RMI vendor
     // probe falls back to the generic routing instead of
-    // dropping the device.
+    // dropping the device. A failed Elan probe does NOT fall
+    // back (issue #2846): Linux `hid-elan.c` fails the probe
+    // (`goto err` → `hid_hw_stop`), so the pump exits below and
+    // the device stays unbound instead of binding as a generic
+    // device, possibly in mouse-emulation mode.
     //
     // Goodix GT7868Q is a Win8 PTP device, so it needs no vendor
     // session here — it rides the generic PTP branch below. The
@@ -1342,12 +1346,22 @@ async fn pump_task_inner(
                 elan_params = Some(params);
             }
             Err(e) => {
+                // Fail the probe, no generic fallback (issue
+                // #2846, Linux `hid-elan.c` `elan_probe` `goto
+                // err` → `hid_hw_stop`): the pump exits, which
+                // drops the `HidRegistration` (unregistering the
+                // HID device) and frees the bound path so a later
+                // `bind_all()` re-run can re-bind fresh. Binding
+                // as generic HID here would leave a live device
+                // possibly in mouse-emulation mode after the
+                // absolute-mode SET already landed.
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  i2c-hid-pump: {}: Elan probe failed ({:?}); falling back to generic HID",
+                    "  i2c-hid-pump: {}: Elan probe failed ({:?}); pump exiting, no generic fallback",
                     path,
                     e
                 );
+                return;
             }
         }
     }
@@ -2210,14 +2224,20 @@ pub async fn apply_mt_feature_modes(
 
 // ── Vendor-transport probe + pump helpers (issue #765) ─────────────
 
-/// Elan probe over the async I2C-HID driver: switch the device
-/// into absolute multi-touch mode, then run the SET+GET parameter
-/// cycle for max-X / max-Y / resolution. Mirrors
+/// Elan probe over the async I2C-HID driver: run the SET+GET
+/// parameter cycle for max-X / max-Y / resolution first, then
+/// switch the device into absolute multi-touch mode. Mirrors
 /// `hid_elan::read_device_params` / `enable_absolute_mode`, which
 /// are written against the sync `ElanHidIo` trait the async
-/// driver cannot implement. A failure here means the device does
-/// not answer the vendor protocol; the caller falls back to
-/// generic HID routing.
+/// driver cannot implement. The order is Linux's
+/// (`drivers/hid/hid-elan.c`, v7.4-rc5): `elan_input_configured`
+/// queries the parameters during `hid_hw_start`, and only after
+/// that does `elan_probe` enable absolute mode via
+/// `elan_start_multitouch` — so a param-query failure returns
+/// before the mode switch ever lands. A failure here means the
+/// device does not answer the vendor protocol; the caller fails
+/// the probe (Linux `elan_probe` `goto err` → `hid_hw_stop`),
+/// it does not fall back to generic HID (issue #2846).
 pub(crate) async fn elan_probe(
     driver: &I2cHidDriver,
 ) -> Result<crate::hid_elan::ElanDeviceParams, I2cHidError> {
@@ -2225,10 +2245,6 @@ pub(crate) async fn elan_probe(
         convert_resolution, encode_absolute_mode_feature, encode_param_query, param,
         ElanDeviceParams, ELAN_FEATURE_REPORT, ELAN_FEATURE_SIZE,
     };
-    let abs_body = encode_absolute_mode_feature();
-    driver
-        .set_feature_report(ELAN_FEATURE_REPORT, &abs_body[1..])
-        .await?;
     let max_x = elan_read_one_param(driver, param::MAX_X).await?;
     let max_y = elan_read_one_param(driver, param::MAX_Y).await?;
     let set = encode_param_query(param::RES);
@@ -2241,6 +2257,13 @@ pub(crate) async fn elan_probe(
     }
     let res_x = convert_resolution(resp[3]);
     let res_y = convert_resolution(resp[4]);
+    // Absolute mode last (Linux `elan_start_multitouch`, after
+    // the parameters): a device that fails the queries above is
+    // never switched out of mouse-emulation mode.
+    let abs_body = encode_absolute_mode_feature();
+    driver
+        .set_feature_report(ELAN_FEATURE_REPORT, &abs_body[1..])
+        .await?;
     Ok(ElanDeviceParams {
         max_x,
         max_y,
