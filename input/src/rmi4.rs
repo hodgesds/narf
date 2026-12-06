@@ -27,12 +27,17 @@
 //! describing one *Function* implemented on that page. Walking
 //! consists of:
 //!
-//!   1. Set page = 0.
-//!   2. Read PDT entries from `0xE9` downwards in 6-byte chunks
-//!      until you hit one whose Function Number is 0 (terminator).
+//!   1. Scan pages `0..=RMI4_MAX_PAGE`, high-to-low within a page
+//!      from `0xE9` down to `0x0005` in 6-byte chunks, until a
+//!      0x00 or 0xFF function number ends the page's table.
+//!   2. Stop after two consecutive empty pages, or as soon as a
+//!      function reports bootloader mode (Linux
+//!      `rmi_scan_pdt` / `rmi_scan_pdt_page`, `rmi_driver.c:504`).
 //!   3. For each entry, the Function Number identifies the
 //!      register block (e.g. F$01 = Device Control, F$11 = 2D
 //!      Touchpad Sensor, F$30 = GPIO/LED, F$34 = Flash Reflash).
+//!      Base registers are page-relative: combine them with the
+//!      entry's page (see [`PdtEntry::addr`]) to form an address.
 //!
 //! ## PDT entry layout (6 bytes)
 //!
@@ -56,6 +61,23 @@ pub const PDT_ENTRY_SIZE: usize = 6;
 /// Highest PDT slot offset on classic 256-byte pages.
 pub const PDT_LAST_SLOT_OFFSET: u16 = 0x00E9;
 
+/// Highest RMI4 page number (Linux `RMI4_MAX_PAGE`,
+/// `drivers/input/rmi4/rmi_driver.c:30`).
+pub const RMI4_MAX_PAGE: u8 = 0xFF;
+
+/// PDT properties register (Linux `PDT_PROPERTIES_LOCATION`,
+/// `drivers/input/rmi4/rmi_driver.h:23`). Read once after the
+/// PDT scan; a failed read assumes 0x00 (Linux warns and
+/// continues, `rmi_driver.c:1221`).
+pub const PDT_PROPERTIES_LOCATION: u16 = 0x00EF;
+
+/// PDT-properties bit (Linux `RMI_PDT_PROPS_HAS_BSR`,
+/// `drivers/input/rmi4/rmi_driver.h:26`). Linux reads and
+/// stores the properties byte but consumes no bit of it in the
+/// RMI core; NARF does the same — the value is exposed, not
+/// acted on.
+pub const RMI_PDT_PROPS_HAS_BSR: u8 = 0x02;
+
 // ── Function Numbers (a representative subset) ─────────────────────
 
 pub const F01_DEVICE_CONTROL: u8 = 0x01;
@@ -76,6 +98,12 @@ pub enum Rmi4Error {
 /// One Page Description Table entry.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PdtEntry {
+    /// Page the entry was found on (Linux `pdt_entry.page_start`).
+    /// Base registers are page-relative: combine them with this
+    /// page via [`PdtEntry::addr`] to form a 16-bit address.
+    /// Page 0 for entries decoded before multi-page scanning
+    /// (the `Default`).
+    pub page: u8,
     pub function_number: u8,
     pub function_version: u8,
     pub interrupt_source_count: u8,
@@ -86,23 +114,48 @@ pub struct PdtEntry {
 }
 
 impl PdtEntry {
-    /// Decode one 6-byte PDT entry. Returns `None` for an empty slot
-    /// (function number == 0x00 marks end-of-table).
-    pub fn decode(buf: &[u8]) -> Result<Option<Self>, Rmi4Error> {
+    /// 16-bit address of a page-relative base register (Linux
+    /// `pdt->page_start + base`, `rmi_driver.c:464`).
+    pub const fn addr(&self, base: u8) -> u16 {
+        ((self.page as u16) << 8) | base as u16
+    }
+
+    /// 16-bit address of the query base register.
+    pub const fn query_addr(&self) -> u16 {
+        self.addr(self.query_base)
+    }
+
+    /// 16-bit address of the command base register.
+    pub const fn command_addr(&self) -> u16 {
+        self.addr(self.command_base)
+    }
+
+    /// 16-bit address of the control base register.
+    pub const fn control_addr(&self) -> u16 {
+        self.addr(self.control_base)
+    }
+
+    /// 16-bit address of the data base register.
+    pub const fn data_addr(&self) -> u16 {
+        self.addr(self.data_base)
+    }
+
+    /// Decode one 6-byte PDT entry found on `page`. Returns `None`
+    /// for an empty slot (function number == 0x00 or 0xFF marks
+    /// end-of-table per Linux `RMI4_END_OF_PDT`,
+    /// `rmi_driver.h:36`).
+    pub fn decode(buf: &[u8], page: u8) -> Result<Option<Self>, Rmi4Error> {
         if buf.len() < PDT_ENTRY_SIZE {
             return Err(Rmi4Error::Short);
         }
         let function_number = buf[5];
-        if function_number == 0 {
-            return Ok(None);
-        }
-        if function_number == 0xFF {
-            // Empty slot but more entries may follow.
+        if function_number == 0 || function_number == 0xFF {
             return Ok(None);
         }
         let interrupt_source_count = buf[4] & 0x07;
         let function_version = (buf[4] >> 5) & 0x03;
         Ok(Some(Self {
+            page,
             function_number,
             function_version,
             interrupt_source_count,
@@ -126,6 +179,11 @@ pub const F01_NOSLEEP: u8 = 1 << 2;
 pub const F01_REPORT_RATE_HIGH: u8 = 1 << 6;
 pub const F01_CONFIGURED: u8 = 1 << 7;
 
+/// Sleep-mode bits of the F$01 control register byte 0
+/// (Linux `RMI_F01_CTRL0_SLEEP_MODE_MASK`, `rmi_f01.c`,
+/// torvalds/linux v7.4-rc5 `fe6ff8d5`).
+pub const F01_SLEEP_MODE_MASK: u8 = 0x03;
+
 /// Build the F$01 control register byte 0 (Device Control).
 pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_high: bool) -> u8 {
     let mut v = sleep_mode & 0x03;
@@ -136,6 +194,24 @@ pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_hig
         v |= F01_CONFIGURED;
     }
     v
+}
+
+/// Compute the F$01 control byte the host writes at probe /
+/// bring-up / recovery from the byte the device currently
+/// holds (Linux `rmi_f01_probe`, `rmi_f01.c:740-810`):
+/// clear a stale sleep mode left over from a crash or a
+/// reboot without a power cycle, preserve every other bit
+/// (NOSLEEP, charger, report-rate, reserved — NARF holds no
+/// platform data, so NOSLEEP stays whatever the device
+/// holds, Linux's `RMI_REG_STATE_DEFAULT` arm), and set
+/// CONFIGURED. Returns the new byte and whether a stale
+/// sleep mode was cleared (the caller logs Linux's
+/// "Non-zero sleep mode found. Clearing..." warning).
+pub fn f01_probe_ctrl0(current: u8) -> (u8, bool) {
+    let stale = (current & F01_SLEEP_MODE_MASK) != F01_SLEEP_NORMAL;
+    let mut next = current & !F01_SLEEP_MODE_MASK;
+    next |= F01_CONFIGURED;
+    (next, stale)
 }
 
 /// Decoded F$01 status byte 0 (Device Status, §4.5.5):
@@ -326,6 +402,120 @@ impl TouchpadReport {
     }
 }
 
+/// F$11 Query 1 capability bits (Linux `RMI_F11_HAS_REL` /
+/// `RMI_F11_HAS_ABS` in `drivers/input/rmi4/rmi_f11.c`,
+/// torvalds/linux fe6ff8d5). Query 1 is the first query
+/// register, at `query_base`; the finger count is its low 3
+/// bits (`RMI_F11_NR_FINGERS_MASK`).
+pub const F11_QUERY_HAS_REL: u8 = 1 << 3;
+pub const F11_QUERY_HAS_ABS: u8 = 1 << 4;
+
+/// One finger's relative motion as reported by an F$11
+/// rel-only sensor: two signed bytes (X, Y) per finger
+/// (Linux `rmi_f11_rel_pos_report`, `rmi_f11.c:548` — each
+/// byte is an `s8` delta, already in the `[-128, 127]`
+/// range `rmi_2d_sensor_rel_report` clamps to).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelFinger {
+    pub x: i8,
+    pub y: i8,
+}
+
+/// Decode an F$11 relative-motion report. The data packet
+/// layout is the finger-state header (`ceil(n/4)` bytes),
+/// then the absolute finger blocks (`5` bytes each, only
+/// when the sensor has absolute reporting), then `2` bytes
+/// per finger of relative motion (Linux
+/// `f11_2d_construct_data`, `rmi_f11.c:660` — `rel_pos`
+/// follows `abs_pos` in the packet, and `pkt_size` counts
+/// both). A rel-only sensor (`has_abs` false) carries no
+/// absolute blocks, so the rel bytes start right after the
+/// state header.
+///
+/// Linux's rel branch (`rmi_f11_finger_handler`,
+/// `rmi_f11.c:644`) reports relative motion for every
+/// finger whose delta is non-zero and never consults the
+/// finger-state bits, so this parse does not either: it
+/// returns every complete 2-byte pair. A short/truncated
+/// block reports the complete pairs it carries instead of
+/// failing the whole frame (the same clamp Linux applies
+/// via `rel_fingers = (size - abs_size) / 2`). `Err(Short)`
+/// survives only when the block does not even hold the
+/// finger-state header, so the rel offset cannot be
+/// located at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct F11RelReport {
+    pub fingers: Vec<RelFinger>,
+}
+
+impl F11RelReport {
+    /// Full F$11 rel frame size for `max_fingers` finger
+    /// slots: the finger-state bytes plus the absolute
+    /// blocks (when `has_abs`) plus 2 bytes per finger.
+    /// Linux `f11_2d_construct_data`: `pkt_size =
+    /// DIV_ROUND_UP(nbr_fingers, 4) + nbr_fingers * 5`
+    /// (abs only when `has_abs`) `+ nbr_fingers * 2` (rel
+    /// only when `has_rel`).
+    pub const fn rel_frame_size(max_fingers: usize, has_abs: bool) -> usize {
+        let abs = if has_abs {
+            max_fingers * Finger::REPORT_SIZE
+        } else {
+            0
+        };
+        max_fingers.div_ceil(4) + abs + max_fingers * 2
+    }
+
+    /// Parse an F$11 data block as relative motion.
+    /// `has_abs` selects whether absolute finger blocks
+    /// precede the rel bytes (a sensor that reports both
+    /// but has absolute reporting disabled still sends the
+    /// abs bytes — Linux's rel branch skips `abs_size`
+    /// bytes to reach `rel_pos`).
+    pub fn parse(buf: &[u8], max_fingers: usize, has_abs: bool) -> Result<Self, Rmi4Error> {
+        if max_fingers == 0 {
+            return Err(Rmi4Error::BadEntry);
+        }
+        let state_bytes = max_fingers.div_ceil(4); // 2 bits per finger
+        if buf.len() < state_bytes {
+            return Err(Rmi4Error::Short);
+        }
+        let abs_bytes = if has_abs {
+            max_fingers * Finger::REPORT_SIZE
+        } else {
+            0
+        };
+        let rel_off = state_bytes + abs_bytes;
+        if buf.len() <= rel_off {
+            return Ok(Self {
+                fingers: Vec::new(),
+            });
+        }
+        // Complete 2-byte pairs only; a trailing odd byte
+        // is a truncated finger, not a delta.
+        let complete = ((buf.len() - rel_off) / 2).min(max_fingers);
+        let mut fingers = Vec::with_capacity(complete);
+        for i in 0..complete {
+            let off = rel_off + i * 2;
+            fingers.push(RelFinger {
+                x: buf[off] as i8,
+                y: buf[off + 1] as i8,
+            });
+        }
+        Ok(Self { fingers })
+    }
+
+    /// Net relative motion of the frame: the sum of every
+    /// finger's delta. Linux reports each finger's
+    /// `REL_X`/`REL_Y` separately and the input core
+    /// accumulates them, so the consumer-visible motion of
+    /// one frame is this sum.
+    pub fn summed_delta(&self) -> (i32, i32) {
+        self.fingers.iter().fold((0i32, 0i32), |(ax, ay), f| {
+            (ax + f.x as i32, ay + f.y as i32)
+        })
+    }
+}
+
 // ── F$34 Flash Reflash ─────────────────────────────────────────────
 
 /// F$34 command codes (§4.10.4 of the public Synaptics RMI4 docs).
@@ -336,3 +526,9 @@ pub const F34_CMD_WRITE_CONFIG_BLOCK: u8 = 0x06;
 pub const F34_CMD_ERASE_CONFIG: u8 = 0x07;
 pub const F34_CMD_DISABLE_FLASH_PROG: u8 = 0x08;
 pub const F34_CMD_ENABLE_FLASH_PROG: u8 = 0x0F;
+
+/// F$34 status bit 7: the device is in bootloader
+/// (flash-programming) mode (Linux `rmi_check_bootloader_mode`,
+/// `drivers/input/rmi4/rmi_driver.c:790` — set only for F$34
+/// entries with function version > 1).
+pub const F34_STATUS_BOOTLOADER_MODE: u8 = 1 << 7;

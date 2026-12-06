@@ -1184,8 +1184,11 @@ async fn pump_task_inner(
     // Detection keys off the explicit VID:PID table, plus — for
     // RMI only — the HID-group route: an unlisted Synaptics VID
     // whose report descriptor carries the `HID_GROUP_RMI`
-    // signals (issue #2813, Linux `hid-rmi.c:1447`). A failed
-    // vendor probe falls back to the generic routing instead of
+    // signals (issue #2813, Linux `hid-rmi.c:1447`). The three
+    // RMI reports are validated (`validate_rmi_reports`)
+    // BEFORE the session is built (issue #2791), so no mode-set
+    // traffic reaches an unvalidated device. A failed vendor
+    // probe falls back to the generic routing instead of
     // dropping the device.
     //
     // Goodix GT7868Q is a Win8 PTP device, so it needs no vendor
@@ -1232,38 +1235,60 @@ async fn pump_task_inner(
     )
     .or_else(|| crate::hid_rmi::classify_group(hid_desc.w_vendor_id, &parsed));
     if let Some(quirks) = rmi_match {
-        let mut session = crate::hid_rmi::HidRmiSession::new(
-            &driver,
-            hid_desc.w_max_output_length as usize,
-            quirks,
-        );
-        match session.probe().await {
-            Ok(probe) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  i2c-hid-pump: {}: RMI4-over-HID bound (manufacturer={}, f11={}, f12={}, f30={}, max={}x{}, slots={})",
-                    path,
-                    probe.product.manufacturer_id,
-                    probe.f11.is_some(),
-                    probe.f12.is_some(),
-                    probe.f30.is_some(),
-                    probe.sensor_axis_maxima().0,
-                    probe.sensor_axis_maxima().1,
-                    probe.sensor_slots(),
-                );
-                let caps = crate::i2c_hid_touch::build_rmi_caps(
-                    &probe,
-                    &identity.caps("Touchpad", &hid_desc),
-                );
-                let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
-                rmi_node = Some(node);
-                rmi_probe = Some(probe);
-                rmi_session = Some(session);
+        // Report validation BEFORE the session exists (issue
+        // #2791; Linux `rmi_probe` validates the 0x0F/0x0C/0x09
+        // reports + sizes before `rmi_input_configured` sets
+        // ATTN mode). A failure falls back to generic HID —
+        // exactly Linux's `goto start` — and no RMI traffic
+        // is sent to the device.
+        match crate::hid_rmi::validate_rmi_reports(&parsed) {
+            Ok(rmi_sizes) => {
+                let mut session = crate::hid_rmi::HidRmiSession::new(&driver, rmi_sizes, quirks);
+                match session.probe().await {
+                    Ok(probe) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  i2c-hid-pump: {}: RMI4-over-HID bound (manufacturer={}, f11={}, f12={}, f30={}, max={}x{}, slots={}, out={}B in={}B)",
+                            path,
+                            probe.product.manufacturer_id,
+                            probe.f11.is_some(),
+                            probe.f12.is_some(),
+                            probe.f30.is_some(),
+                            probe.sensor_axis_maxima().0,
+                            probe.sensor_axis_maxima().1,
+                            probe.sensor_slots(),
+                            rmi_sizes.output_report_size,
+                            rmi_sizes.input_report_size,
+                        );
+                        let caps = crate::i2c_hid_touch::build_rmi_caps(
+                            &probe,
+                            &identity.caps("Touchpad", &hid_desc),
+                        );
+                        let (_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+                        // Size the pump's slot table to the advertised
+                        // object/finger count (issue #2787): the old
+                        // fixed 10-slot table silently dropped contacts
+                        // past the 10th on >10-object parts.
+                        rmi_state =
+                            crate::rmi4_core::Rmi4PumpState::new_with_slots(probe.sensor_slots());
+                        rmi_node = Some(node);
+                        rmi_probe = Some(probe);
+                        rmi_session = Some(session);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  i2c-hid-pump: {}: RMI4 probe failed ({:?}); falling back to generic HID",
+                            path,
+                            e
+                        );
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  i2c-hid-pump: {}: RMI4 probe failed ({:?}); falling back to generic HID",
+                    "  i2c-hid-pump: {}: RMI report validation failed ({:?}); falling back to generic HID",
                     path,
                     e
                 );
@@ -2261,30 +2286,37 @@ pub(crate) async fn pump_rmi_attn(
     node: Option<&narf_input::evdev::DeviceNode>,
 ) {
     use crate::rmi4_core::{
-        decode_f12_data1, f01_device_control_byte, f12_packed_object_count, find_function,
-        F01DeviceStatus, Rmi4Contact, F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD,
-        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
+        decode_f12_data1, f12_packed_object_count, find_function, flip_y_axis, F01DeviceStatus,
+        Rmi4Contact, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE,
     };
-    use narf_input::rmi4::TouchpadReport;
+    use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
-    let sources = attn.interrupt_sources;
+    // The ATTN report carries one interrupt-status byte; AND
+    // it with the probe's host-side enabled mask before
+    // dispatch, the way Linux `rmi_process_interrupt_requests`
+    // ANDs the status registers with `fn_irq_bits`
+    // (`rmi_driver.c:151-152`) — sources Linux disabled (an
+    // F$11/F$12 rel source, F$54) must not dispatch here
+    // either (issue #2786).
+    let sources = attn.interrupt_sources as u32 & probe.enabled_irq_mask();
 
     // F$01-source ATTN: the device's own status changed — read
     // the device-status byte (issue #2774, Linux
-    // `rmi_f01_attention`, `rmi_f01.c:682`). On a reset, recover
+    // `rmi_f01_attention`, `rmi_f01.c:1244`). On a reset, recover
     // the way Linux `rmi_hid_reset` (`hid-rmi.c:507`) does:
     // re-set ATTN mode + the core reset handler — here: drop the
     // stale page cache, re-set ATTN mode, release stale
-    // contacts, and re-apply the F$01 control byte. The pass
-    // ends here: any packed data in this ATTN is pre-reset
-    // state. A failed status read falls through to normal
-    // pumping — a wedged status byte must not wedge the pump.
+    // contacts, and re-run the whole per-function config (issue
+    // #2776). The pass ends here: any packed data in this ATTN
+    // is pre-reset state. A failed status read falls through to
+    // normal pumping — a wedged status byte must not wedge the
+    // pump.
     let f01_mask = probe.source_mask_for(F01_DEVICE_CONTROL);
     if f01_mask != 0 && sources & f01_mask != 0 {
         if let Some(f01) = find_function(&probe.table, F01_DEVICE_CONTROL) {
             let mut status = [0u8; 1];
             if session
-                .read_block(f01.data_base as u16, &mut status)
+                .read_block(f01.data_addr(), &mut status)
                 .await
                 .is_ok()
             {
@@ -2294,9 +2326,18 @@ pub(crate) async fn pump_rmi_attn(
                     let _ = session
                         .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
                         .await;
-                    state.release_all(node, probe.sensor_bounds());
-                    let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-                    let _ = session.write_block(f01.control_base as u16, &[ctrl]).await;
+                    // Rel-only sensors track no contacts —
+                    // release just the button (issue #2788).
+                    if probe.f11_report_rel() {
+                        state.release_rel(node);
+                    } else {
+                        state.release_all(node, probe.sensor_bounds());
+                    }
+                    // A failed config is ignored here, as the
+                    // blind control-byte write was before: the
+                    // pump must not wedge on it, and the next
+                    // F$01-source ATTN retries the recovery.
+                    let _ = session.configure_functions(probe).await;
                     return;
                 }
             }
@@ -2306,6 +2347,17 @@ pub(crate) async fn pump_rmi_attn(
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
     let buttons = read_rmi_buttons(session, probe, sources).await;
+    // Rel-only F$11 pump takes the left button alone (issue
+    // #2788) — same projection as the SMBus pump.
+    let btn_left = buttons.map(|(left, _, _)| left);
+
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum — the same bounds the pump normalises
+    // against. Flipped here, at contact construction, not in the
+    // shared pump: the Elan caller shares that pump and its
+    // contacts arrive already flipped from the Elan decoder.
+    let bounds = probe.sensor_bounds();
+    let max_y = bounds.y_max;
 
     // F$12 (modern 2D sensor) takes precedence — a device never
     // exposes both F$11 and F$12 as its touch sensor.
@@ -2337,7 +2389,7 @@ pub(crate) async fn pump_rmi_attn(
                 // error and returns `IRQ_RETVAL(error)`.
                 let nobj = probe.f12_max_objects();
                 let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-                match session.read_block(f12.data_base as u16, &mut buf).await {
+                match session.read_block(f12.data_addr(), &mut buf).await {
                     Ok(()) => decode_f12_data1(&buf, nobj).ok(),
                     Err(e) => {
                         let _ = writeln!(
@@ -2355,7 +2407,7 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|o| Rmi4Contact {
                         present: o.present && o.is_touching_finger(),
                         x: o.x as i32,
-                        y: o.y as i32,
+                        y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
                     })
                     .collect();
@@ -2367,6 +2419,31 @@ pub(crate) async fn pump_rmi_attn(
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
             let single_source = sources == f11_mask;
+            let max_fingers = probe.f11_max_fingers();
+            if probe.f11_report_rel() {
+                // Rel-only F$11 sensor (issue #2788): the frame
+                // is `ceil(n/4)` finger-state bytes + 2 bytes of
+                // relative motion per finger — no absolute blocks
+                // (`F11RelReport::rel_frame_size` with `has_abs`
+                // false, Linux `f11_2d_construct_data`). The
+                // single-source path parses the device-supplied
+                // ATTN bytes as-is; the multi-source path reads
+                // the rel frame back from the data register.
+                let decoded = if single_source {
+                    F11RelReport::parse(attn.data, max_fingers, false).ok()
+                } else {
+                    let mut buf =
+                        alloc::vec![0u8; F11RelReport::rel_frame_size(max_fingers, false)];
+                    match session.read_block(f11.data_base as u16, &mut buf).await {
+                        Ok(()) => F11RelReport::parse(&buf, max_fingers, false).ok(),
+                        Err(_) => None,
+                    }
+                };
+                if let Some(rep) = decoded {
+                    state.pump_rel(node, &rep.fingers, btn_left);
+                }
+                return;
+            }
             // F$11 frame: `TouchpadReport::frame_size` —
             // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
@@ -2378,12 +2455,11 @@ pub(crate) async fn pump_rmi_attn(
             // device-supplied ATTN bytes as-is; a short ATTN
             // now reports its complete fingers instead of
             // dropping the frame (`TouchpadReport::parse`).
-            let max_fingers = probe.f11_max_fingers();
             let decoded = if single_source {
                 TouchpadReport::parse(attn.data, max_fingers).ok()
             } else {
                 let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(max_fingers)];
-                match session.read_block(f11.data_base as u16, &mut buf).await {
+                match session.read_block(f11.data_addr(), &mut buf).await {
                     Ok(()) => TouchpadReport::parse(&buf, max_fingers).ok(),
                     Err(e) => {
                         let _ = writeln!(
@@ -2402,7 +2478,7 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|f| Rmi4Contact {
                         present: f.present,
                         x: f.x as i32,
-                        y: f.y as i32,
+                        y: flip_y_axis(f.y as i32, max_y),
                         pressure: 0,
                     })
                     .collect();
@@ -2423,7 +2499,7 @@ pub(crate) async fn pump_rmi_attn(
 async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
-    sources: u8,
+    sources: u32,
 ) -> Option<(bool, bool, bool)> {
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};
     let f30 = probe.f30.as_ref()?;
@@ -2435,11 +2511,7 @@ async fn read_rmi_buttons(
     // (capped at 32 lines / 4 bytes).
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if session
-        .read_block(f30.data_base as u16, &mut buf)
-        .await
-        .is_err()
-    {
+    if session.read_block(f30.data_addr(), &mut buf).await.is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
