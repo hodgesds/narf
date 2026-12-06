@@ -333,6 +333,47 @@ fn on_gpio_irq(pin: u16) {
     }
 }
 
+/// Pump wakes the LED sink may signal (issue #2824, G42). The
+/// input core's LED hook is a bare `fn(u16)` — it carries no
+/// per-device context — so one wake per live I2C-HID pump is
+/// registered here and the sink signals all of them; each pump
+/// then diffs its own node's LED state and only the pump whose
+/// state moved touches the bus. A laptop has one or two such
+/// pumps, so the spurious wake is one extra bus read per pump
+/// per LED change, not a fan-out.
+static LED_PUMP_WAKES: IrqSafeSpinLock<Vec<&'static GpioWake>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `DeviceNode::set_led_sink` hook for I2C-HID nodes (issue
+/// #2824, G42): an LED-state change — userspace `EV_LED` write,
+/// lock-key press, or the `elan:red:mute` LED-class brightness
+/// write — wakes the pumps so the new state is driven to the
+/// device at once, instead of waiting for the next input report
+/// of the matching class. The hook itself does no bus I/O: it
+/// only signals the wakes; the pump's LED diff (which no-ops
+/// when nothing moved) runs in task context on the next loop
+/// pass. IRQ-safe: `GpioWake::signal` is IRQ-safe and drop-free.
+fn led_sink_wake_pumps(_bitmap: u16) {
+    for wake in LED_PUMP_WAKES.lock().iter() {
+        wake.signal();
+    }
+}
+
+/// Register one pump's wake for LED-change signalling.
+/// Called by `pump_task` before the inner pump runs; the
+/// matching removal runs when the pump exits.
+fn register_led_pump_wake(wake: &'static GpioWake) {
+    LED_PUMP_WAKES.lock().push(wake);
+}
+
+/// Remove one pump's wake from the LED-change signalling set
+/// (pump exit). The flag itself is leaked by design
+/// (`Box::leak` in `bind_one`); only the lookup entry is
+/// removed so a rebound device does not accumulate stale
+/// entries.
+fn remove_led_pump_wake(wake: &'static GpioWake) {
+    LED_PUMP_WAKES.lock().retain(|w| !core::ptr::eq(*w, wake));
+}
+
 /// Drop one pin → wake-flag entry (pump exit, or the
 /// `register_irq` failure path in `bind_one`). The flag itself is
 /// leaked by design (`Box::leak` in `bind_one`); only the lookup
@@ -774,6 +815,43 @@ pub(crate) fn route_sensor_report(
     false
 }
 
+/// Linux `i2c_hid_open` / `i2c_hid_close` analogue (issue
+/// #2824, G39): an evdev node receives reports only while a
+/// reader has it open. Linux `i2c_hid_get_input`
+/// (`drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5) delivers a
+/// report to the HID core only while `I2C_HID_STARTED` is set,
+/// and that bit is set by `i2c_hid_open` — when a handle (input
+/// or hidraw) opens the device — and cleared by `i2c_hid_close`.
+/// The transport-level STARTED gate on bus I/O already exists
+/// (issue #2814); this is the delivery half: without it the pump
+/// queues events into a node's ring from bind time, and a reader
+/// opening later replays stale touch/key state Linux never
+/// queued.
+///
+/// The gate is per node, and it gates only the evdev-node
+/// dispatch — never the global-ring feeds or the hidraw tee:
+/// the pointer ring's consumer is the always-on in-kernel fb
+/// cursor pump, which never opens an evdev node, and the hidraw
+/// bridge already drops reports while no fd is open
+/// (`filesystem/src/hidraw.rs`, `report_event` iterates open
+/// lists only). So a touchpad keeps driving the cursor with no
+/// evdev reader, while its `/dev/input/event*` node stays silent
+/// until libinput opens it — exactly Linux's split between the
+/// always-bound input handlers and the per-client evdev queue.
+///
+/// Callers use the `Option` form where the pump fn already takes
+/// one (`pump_contacts`, the touchscreen/pen pumps): `None`
+/// keeps the shared slot bookkeeping + global-ring stream
+/// advancing and skips only the node dispatch, so the next frame
+/// after open re-reports every live contact in full. Callers
+/// whose pump fn is evdev-only (keyboard, consumer, PTP) skip
+/// the call outright on `None`, freezing the diff baseline —
+/// a key held across the closed→open boundary then reports its
+/// press on open, as Linux's never-having-seen-it driver does.
+fn evdev_open(node: &narf_input::evdev::DeviceNode) -> bool {
+    node.reader_count() > 0
+}
+
 /// Push the keyboard node's LED state to the device when it moved
 /// since the last successful send. Runs in pump (task) context —
 /// the pump owns the driver, so unlike the i8042 path no sink hook
@@ -837,6 +915,30 @@ pub(crate) async fn sync_elan_mute_led(
     }
 }
 
+/// Flush pending LED output on a wake that produced no input
+/// report (issue #2824, G42). The LED sink
+/// (`led_sink_wake_pumps`) wakes the pump on every LED-state
+/// change; the wake usually arrives with no report behind it,
+/// so the loop's `n == 0` arm runs this instead of waiting for
+/// the next report of the matching class. Both syncs diff
+/// against their last driven state and no-op when nothing
+/// moved, so calling this on every empty read is cheap.
+async fn sync_leds_on_wake(
+    driver: &I2cHidDriver,
+    kbd_node: &Option<Arc<narf_input::evdev::DeviceNode>>,
+    led_profile: &Option<narf_hid::keyboard::LedOutputProfile>,
+    kbd_led_sent: &mut u16,
+    elan_node: &Option<Arc<narf_input::evdev::DeviceNode>>,
+    elan_mute_led: &mut Option<crate::hid_elan::ElanMuteLed>,
+) {
+    if let Some(node) = kbd_node {
+        sync_kbd_leds(driver, node, led_profile, kbd_led_sent).await;
+    }
+    if let (Some(node), Some(led)) = (elan_node, elan_mute_led.as_mut()) {
+        sync_elan_mute_led(driver, node, led).await;
+    }
+}
+
 /// Per-device pump future. Owns the driver. Loops forever — exits
 /// only if the bus returns a fatal error.
 ///
@@ -855,6 +957,11 @@ async fn pump_task(
     gpio_pin: Option<u16>,
     wakeup: crate::i2c_hid_pm::I2cHidWakeup,
 ) {
+    // LED-change wakes (issue #2824, G42): the pump's wake is
+    // signalled by the LED sink while the pump lives, and
+    // removed when it exits, mirroring the GPIO pin-wake
+    // bookkeeping below.
+    register_led_pump_wake(wake);
     pump_task_inner(
         path.clone(),
         identity,
@@ -864,6 +971,7 @@ async fn pump_task(
         wakeup,
     )
     .await;
+    remove_led_pump_wake(wake);
     drop(gpio_line);
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
@@ -1158,6 +1266,10 @@ async fn pump_task_inner(
                     // brightness writes land on the node's LED_MUTE
                     // bit, which the pump syncs to hardware below.
                     crate::hid_elan::register_mute_led(node.clone());
+                    // LED-change wake (issue #2824, G42): the
+                    // class device's brightness write must reach
+                    // the device even when no Elan report follows.
+                    node.set_led_sink(led_sink_wake_pumps);
                 }
                 elan_mute_led = Some(crate::hid_elan::ElanMuteLed::new(elan_has_led));
                 elan_node = Some(node);
@@ -1189,6 +1301,10 @@ async fn pump_task_inner(
         let template = identity.caps("Keyboard", &hid_desc);
         caps.set_identity(&template.name, &template.phys, &template.uniq, template.id);
         let node = bound.register(caps);
+        // LED-change wake (issue #2824, G42): a userspace EV_LED
+        // write or a lock-key press must reach the device even
+        // when no keyboard report follows it.
+        node.set_led_sink(led_sink_wake_pumps);
         if let Some(kp) = &keyboard {
             crate::i2c_hid_keyboard::log_boot_summary(
                 &path,
@@ -1570,6 +1686,18 @@ async fn pump_task_inner(
             Err(_) => continue,
         };
         if n == 0 {
+            // LED-only wake (issue #2824, G42): the LED sink woke
+            // the pump for a state change with no report behind
+            // it — flush the pending LED output, then park again.
+            sync_leds_on_wake(
+                &driver,
+                &kbd_node,
+                &led_profile,
+                &mut kbd_led_sent,
+                &elan_node,
+                &mut elan_mute_led,
+            )
+            .await;
             continue;
         }
 
@@ -1602,7 +1730,13 @@ async fn pump_task_inner(
         if let (Some(profile), Some(node)) = (&keyboard, &kbd_node) {
             if profile.input_report_id == 0 || payload.first() == Some(&profile.input_report_id) {
                 if let Ok(decoded) = narf_hid::keyboard::decode_input(profile, payload) {
-                    crate::i2c_hid_keyboard::pump_report(node, &mut kbd_state, &decoded);
+                    // Delivery gate (issue #2824, G39): the
+                    // diff baseline freezes while the node is
+                    // closed, so a key held across open reports
+                    // its press then, as Linux's driver does.
+                    if evdev_open(node) {
+                        crate::i2c_hid_keyboard::pump_report(node, &mut kbd_state, &decoded);
+                    }
                     sync_kbd_leds(&driver, node, &led_profile, &mut kbd_led_sent).await;
                     continue;
                 }
@@ -1611,11 +1745,16 @@ async fn pump_task_inner(
         if let (Some(profile), Some(node)) = (&consumer, &kbd_node) {
             if payload.first() == Some(&profile.input_report_id) {
                 if let Ok(active) = narf_hid::keyboard::decode_consumer(profile, payload) {
-                    crate::i2c_hid_keyboard::pump_consumer_report(
-                        node,
-                        &mut consumer_state,
-                        &active,
-                    );
+                    // Delivery gate (issue #2824, G39): same
+                    // freeze-the-baseline rule as the keyboard
+                    // row above.
+                    if evdev_open(node) {
+                        crate::i2c_hid_keyboard::pump_consumer_report(
+                            node,
+                            &mut consumer_state,
+                            &active,
+                        );
+                    }
                     sync_kbd_leds(&driver, node, &led_profile, &mut kbd_led_sent).await;
                     continue;
                 }
@@ -1637,7 +1776,12 @@ async fn pump_task_inner(
                 let len = crate::hid_rmi::sanitize_report_len(payload);
                 if len >= 2 {
                     if let Some(attn) = crate::hid_rmi::AttnReport::decode(&payload[..len]) {
-                        pump_rmi_attn(session, probe, &attn, &mut rmi_state, node).await;
+                        // Delivery gate (issue #2824, G39):
+                        // `None` keeps the slot bookkeeping +
+                        // global-ring stream advancing and skips
+                        // only the evdev dispatch.
+                        let evdev = evdev_open(node).then_some(node.as_ref());
+                        pump_rmi_attn(session, probe, &attn, &mut rmi_state, evdev).await;
                     }
                 }
                 continue;
@@ -1668,8 +1812,13 @@ async fn pump_task_inner(
                             pressure: f.pressure as i32,
                         })
                         .collect();
+                    // Delivery gate (issue #2824, G39):
+                    // `None` keeps the slot bookkeeping +
+                    // global-ring stream advancing and skips
+                    // only the evdev dispatch.
+                    let evdev = evdev_open(node).then_some(node.as_ref());
                     elan_state.pump_contacts(
-                        Some(node.as_ref()),
+                        evdev,
                         &contacts,
                         Some((report.btn_left, false, false)),
                         crate::rmi4_core::Rmi4PumpBounds {
@@ -1704,13 +1853,20 @@ async fn pump_task_inner(
                         mt.pump_ptp(&decoded);
                     }
                     push_ptp_pointer(&decoded, &mut last_x, &mut last_y, &mut last_button);
+                    // Delivery gate (issue #2824, G39): the
+                    // frame accumulator freezes while the node
+                    // is closed — the class driver + relative
+                    // pointer feed above stay live, so the
+                    // cursor keeps moving.
                     if let Some(node) = &ptp_node {
-                        crate::i2c_hid_touch::pump_ptp_report_to_evdev(
-                            profile,
-                            &mut ptp_state,
-                            node,
-                            &decoded,
-                        );
+                        if evdev_open(node) {
+                            crate::i2c_hid_touch::pump_ptp_report_to_evdev(
+                                profile,
+                                &mut ptp_state,
+                                node,
+                                &decoded,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -1724,6 +1880,12 @@ async fn pump_task_inner(
                 || payload.first() == Some(&ts_profile.input_report_id)
             {
                 if let Ok(decoded) = narf_hid::touchscreen::decode_input(ts_profile, payload) {
+                    // Delivery gate (issue #2824, G39): the
+                    // node reaches the pumps only while a
+                    // reader has it open; `None` keeps the slot
+                    // bookkeeping + global-ring stream advancing
+                    // and skips only the evdev dispatch.
+                    let evdev = touch_node.as_deref().filter(|n| evdev_open(n));
                     match &mt_screen {
                         // MT class driver (issue #2799): it owns
                         // the global-ring `TouchEvent` stream now,
@@ -1736,7 +1898,7 @@ async fn pump_task_inner(
                                 ts_profile,
                                 &mut touch_state,
                                 &decoded,
-                                touch_node.as_deref(),
+                                evdev,
                             );
                         }
                         // No class device (attach failed): the
@@ -1747,7 +1909,7 @@ async fn pump_task_inner(
                                 ts_profile,
                                 &mut touch_state,
                                 &decoded,
-                                touch_node.as_deref(),
+                                evdev,
                             );
                         }
                     }
@@ -1760,10 +1922,13 @@ async fn pump_task_inner(
             // devices; the decode rejects mismatched IDs for us.
             if payload.first() == Some(&pen_profile.input_report_id) {
                 if let Ok(decoded) = narf_hid::pen::decode_input(pen_profile, payload) {
+                    // Delivery gate (issue #2824, G39): `None`
+                    // keeps the global-ring stream advancing and
+                    // skips only the evdev dispatch.
                     crate::i2c_hid_touch::pump_pen_report_to_evdev(
                         &mut pen_state,
                         &decoded,
-                        pen_node.as_deref(),
+                        pen_node.as_deref().filter(|n| evdev_open(n)),
                     );
                 }
             }
@@ -1789,7 +1954,11 @@ async fn pump_task_inner(
                 let _ = session
                     .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
                     .await;
-                rmi_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                // Delivery gate (issue #2824, G39): the release
+                // still forgets the slots; only the evdev
+                // dispatch is skipped while the node is closed.
+                let evdev = evdev_open(node).then_some(node.as_ref());
+                rmi_state.release_all(evdev, probe.sensor_bounds());
                 continue;
             }
         }
@@ -2039,12 +2208,19 @@ async fn elan_read_one_param(driver: &I2cHidDriver, param_code: u8) -> Result<u1
 /// register instead — correct regardless of packing. Buttons
 /// always come from an F$30 register read when the F$30 source
 /// bit is set, never from the packed tail.
+/// `node` is `Some` while a reader has the evdev node open
+/// and `None` while it is closed (issue #2824, G39): the
+/// slot bookkeeping + global-ring stream advance either way,
+/// and only the evdev dispatch is skipped — the pump loop
+/// passes the gated node, never a live one, when closed.
+/// Transport maintenance in this fn (F$01 status read, mode
+/// re-set, control-byte rewrite) runs regardless of the gate.
 pub(crate) async fn pump_rmi_attn(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
     attn: &crate::hid_rmi::AttnReport<'_>,
     state: &mut crate::rmi4_core::Rmi4PumpState,
-    node: &narf_input::evdev::DeviceNode,
+    node: Option<&narf_input::evdev::DeviceNode>,
 ) {
     use crate::rmi4_core::{
         decode_f12_data1, f01_device_control_byte, f12_packed_object_count, find_function,
@@ -2080,7 +2256,7 @@ pub(crate) async fn pump_rmi_attn(
                     let _ = session
                         .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
                         .await;
-                    state.release_all(Some(node), probe.sensor_bounds());
+                    state.release_all(node, probe.sensor_bounds());
                     let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
                     let _ = session.write_block(f01.control_base as u16, &[ctrl]).await;
                     return;
@@ -2145,7 +2321,7 @@ pub(crate) async fn pump_rmi_attn(
                         pressure: o.z as i32,
                     })
                     .collect();
-                state.pump_contacts(Some(node), &contacts, buttons, probe.sensor_bounds());
+                state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
             }
         }
         return;
@@ -2192,7 +2368,7 @@ pub(crate) async fn pump_rmi_attn(
                         pressure: 0,
                     })
                     .collect();
-                state.pump_contacts(Some(node), &contacts, buttons, probe.sensor_bounds());
+                state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
             }
         }
     }
@@ -2615,6 +2791,128 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input", smoke_i2c_hid_mt_attach_binds_goodix_class);
+
+    // ── Issue #2824, G39: evdev delivery gate ─────────────────
+    //
+    // The gate predicate the pump loop keys on: a node reads open
+    // exactly while a reader has it open, and closed again once
+    // the last reader drops. The loop's branch wiring (skip the
+    // evdev-only pumps while closed, pass `None` to the
+    // `Option`-taking ones) is inspection-verified — no harness
+    // runs the never-returning pump loop — but the predicate it
+    // keys on is proven here against the real router.
+
+    fn smoke_i2c_hid_evdev_delivery_gate_follows_readers() -> TestResult {
+        use narf_input::evdev::{DeviceCaps, ROUTER};
+        let (id, node) = ROUTER.register_device(DeviceCaps::new());
+        if evdev_open(&node) {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("evdev node with no reader must read closed");
+        }
+        let reader = match ROUTER.open_reader(id) {
+            Some(r) => r,
+            None => {
+                ROUTER.unregister_device(id);
+                return TestResult::Fail("open_reader failed on a live node");
+            }
+        };
+        if !evdev_open(&node) {
+            return TestResult::Fail("evdev node with a reader must read open");
+        }
+        drop(reader);
+        if evdev_open(&node) {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("evdev node must read closed after the last reader drops");
+        }
+        ROUTER.unregister_device(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_evdev_delivery_gate_follows_readers
+    );
+
+    // ── Issue #2824, G42: LED-change wake ─────────────────────
+    //
+    // The LED sink wakes a parked pump: register this pump's wake,
+    // arm the wait, dispatch an `EV_LED` change on the node, and
+    // the wait must complete. A repeat of the same value changes
+    // nothing, so the sink must not fire twice. The wake is
+    // leaked exactly like production (`Box::leak` in `bind_one`);
+    // only the table entry is removed, mirroring `pump_task`.
+
+    #[derive(Default)]
+    struct LedWakeCount(core::sync::atomic::AtomicU32);
+
+    impl alloc::task::Wake for LedWakeCount {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn smoke_i2c_hid_led_sink_wakes_pump() -> TestResult {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll, Waker};
+        use narf_input::evdev::{led, DeviceCaps, EvdevEvent, EventType, ROUTER};
+
+        let wake: &'static GpioWake =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(GpioWake::new()));
+        register_led_pump_wake(wake);
+
+        let mut caps = DeviceCaps::new();
+        caps.add_led(led::LED_CAPSL);
+        let (id, node) = ROUTER.register_device(caps);
+        node.set_led_sink(led_sink_wake_pumps);
+
+        let count = alloc::sync::Arc::new(LedWakeCount::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = wake.wait();
+        if Pin::new(&mut waiting).poll(&mut cx) != Poll::Pending {
+            remove_led_pump_wake(wake);
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("pump wait must park before the LED change");
+        }
+        node.dispatch(EvdevEvent {
+            time: narf_time::monotonic_ns(),
+            type_: EventType::Led,
+            code: led::LED_CAPSL,
+            value: 1,
+        });
+        if count.0.load(Ordering::Relaxed) != 1 {
+            remove_led_pump_wake(wake);
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("LED change did not wake the pump");
+        }
+        if Pin::new(&mut waiting).poll(&mut cx) != Poll::Ready(())
+            || wake.waiters.waiter_count() != 0
+        {
+            remove_led_pump_wake(wake);
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("LED wake did not complete and disarm the pump wait");
+        }
+        // Same value again: no state change, so no second wake.
+        node.dispatch(EvdevEvent {
+            time: narf_time::monotonic_ns(),
+            type_: EventType::Led,
+            code: led::LED_CAPSL,
+            value: 1,
+        });
+        if count.0.load(Ordering::Relaxed) != 1 {
+            remove_led_pump_wake(wake);
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("unchanged LED value must not re-wake the pump");
+        }
+        remove_led_pump_wake(wake);
+        ROUTER.unregister_device(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/i2c-hid", smoke_i2c_hid_led_sink_wakes_pump);
 }
 
 #[path = "i2c_hid_irq_wait_tests.rs"]

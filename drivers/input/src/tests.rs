@@ -5420,8 +5420,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn1,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             // Raw 0x1000/0x2000 scaled through the decoded
             // sensor maxima (0..0x2000 / 0..0x4000) → 0x7FFF
             // on both axes.
@@ -5429,6 +5435,25 @@ mod i2c_hid_touch_smokes {
                 Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0x7FFF => {}
                 Some(_) => return TestResult::Fail("phase 1: expected Down at 0x7FFF/0x7FFF"),
                 None => return TestResult::Fail("phase 1: no TouchEvent in ring"),
+            }
+            // Delivery gate (issue #2824, G39): the same ATTN
+            // with no evdev node still reaches the global ring
+            // (a held contact's Move) but queues nothing on the
+            // node — with no reader there is nobody to replay
+            // the frame to later.
+            let reader = narf_input::evdev::ROUTER
+                .open_reader(evdev_id)
+                .expect("reader");
+            while reader.poll_event().is_some() {}
+            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, None)
+                .await;
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Move => {}
+                Some(_) => return TestResult::Fail("gated phase: expected Move on held contact"),
+                None => return TestResult::Fail("gated phase: no TouchEvent in ring"),
+            }
+            if reader.poll_event().is_some() {
+                return TestResult::Fail("gated phase: closed node must receive no evdev events");
             }
             // Phase 2: multi-source ATTN (F$12 + F$30) — the
             // register-read fallback + clickpad button.
@@ -5443,8 +5468,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 2)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn2,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             match pop_touch() {
                 Some(t) if t.state == TouchState::Move => {}
                 Some(_) => return TestResult::Fail("phase 2: expected Move on held contact"),
@@ -5479,8 +5510,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 2b)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2b, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn2b,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             match pop_touch() {
                 Some(t) if t.state == TouchState::Move => {}
                 Some(_) => return TestResult::Fail("phase 2b: expected Move on held contact"),
@@ -5503,8 +5540,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 3)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn3, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn3,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             match pop_touch() {
                 Some(t) if t.state == TouchState::Up => {}
                 Some(_) => return TestResult::Fail("phase 3: expected Up from reset recovery"),
@@ -5524,8 +5567,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 4)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn4, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn4,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             match pop_touch() {
                 Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0x7FFF => {}
                 Some(_) => return TestResult::Fail("phase 4: expected Down at 0x7FFF/0x7FFF"),
@@ -5564,8 +5613,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 5)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn5, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn5,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             match pop_touch() {
                 Some(t) if t.state == TouchState::Move => {}
                 Some(_) => return TestResult::Fail("phase 5: expected Move on held contact"),
@@ -5834,8 +5889,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn1, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn1,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             let mut prev_x = -1i32;
             for slot in 0..4 {
                 match pop_touch() {
@@ -5867,8 +5928,14 @@ mod i2c_hid_touch_smokes {
                 Some(a) => a,
                 None => return TestResult::Fail("ATTN decode failed (phase 2)"),
             };
-            crate::i2c_hid_bind::pump_rmi_attn(&mut session, &probe, &attn2, &mut state, &node)
-                .await;
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn2,
+                &mut state,
+                Some(&node),
+            )
+            .await;
             for slot in 0..4 {
                 match pop_touch() {
                     Some(t) if t.state == TouchState::Move && t.slot == slot => {}

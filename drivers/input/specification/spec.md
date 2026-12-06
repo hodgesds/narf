@@ -1,197 +1,137 @@
-# narf-input — input event types + RMI4 codec
+# Input hardware driver scheduling
 
-## Sources (public only)
+## 1. Purpose and scope
 
-All code is derived strictly from the references below.
-**No GPL Linux source consulted.**
+Scheduling and wake lifetime for the HID-over-I2C report pump. Event vocabulary,
+report decoding, multitouch, button and TrackPoint routing retain their owning
+input/HID contracts.
 
-### Event ring + key/pointer/scroll types
+## 2. Assumptions
 
-- `evdev` user-space ABI — Linux's stable user-facing input event
-  numbering and key-code conventions (the public ABI documented in
-  `linux/input.h`'s comments / userspace-facing portion only — this
-  is the *kernel-facing API*, not the kernel's GPL implementation).
-  Used as a structural reference for the per-driver translation
-  table shape.
+A bound device has one input pump. Firmware supplies its I2C address and GPIO
+resource. GPIO controllers mask a level interrupt until the consumer explicitly
+rearms it after servicing the device.
 
-### Goodix GT911 (touchscreen)
+## 3. Public interface
 
-- **GT911 Programming Guide, Version 0.1** (March 2014) — Goodix
-  Technology. Public document distributed by panel integrators
-  (Hantick, Waveshare, Adafruit). I²C address pair (0x5D / 0x14)
-  determined by INT pin state at reset, 16-bit register addressing.
-- **GT911 Datasheet, Revision 0.9** — Goodix. Public.
-  §3.5 (I²C protocol). §4.4 (Coordinate Reporting Layout — 5-touch
-  data block at 0x814E with 1-byte status + N×8-byte point
-  records). §6 (Configuration register block 0x8047..0x80FF with
-  the 8-bit checksum at 0x80FF and the 1-byte "config-fresh"
-  trigger at 0x8100).
+`i2c_hid_bind::bind_all()` binds each device once and starts its report pump.
+With a GPIO IRQ, the pump rearms the line and waits on a per-device queue;
+it does not self-wake while the source flag is false. The IRQ publishes the
+flag before waking registered consumers. The waiter registers before consuming
+and rechecking the flag, making delivery before or during registration durable.
+Ready completion and cancellation both remove the waiter; cancellation does not
+consume an undelivered source flag. One report read follows each consumed flag.
 
-### Synaptics RMI4 (touchpad)
+Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
+bus-error backoff/reset behavior and its immediate recovery retry remain intact.
+The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
-- **Synaptics PS/2 ↔ SMBus + RMI4 Application Note** — Synaptics,
-  public PDF (document number "511-000405-01"). Describes the RMI4
-  transport layer that ClickPad / Force touchpads expose over
-  SMBus. §4.4 Page Description Table walk. §4.5 F$01 Device Control
-  control + status registers. §4.6 F$11 2D Touchpad finger
-  position packing (12-bit X/Y across two bytes + a shared low-
-  nibble byte). §4.10 F$34 Flash Reflash command codes.
-- **Synaptics SMBus Touchpad Communication Application Note** —
-  rev D, 2008. Public PDF. Covers the SMBus bring-up sequence
-  modern Lenovo / Dell / HP laptop touchpads use to switch out of
-  PS/2 mode into RMI4.
+Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
+`i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
+GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
+configures the device's wakeup source — `may_wakeup` plus the GPIO
+controller's shared interrupt vector — recorded in the PM snapshot. Suspend
+arms that vector (`enable_irq_wake`) after a successful SET_POWER(SLEEP)
+when the device may wake, and never arms it otherwise; resume disarms it
+before the RESET. An input report on a started non-RMI device — or an RMI
+ATTN report — records a wakeup event on the device's source; without a
+configured source the event is a no-op. There is no regulator/GPIO
+power-down step for i2c-hid yet (Linux powers down when
+`!device_may_wakeup`), and the bus crate's wakeup-source table is not
+used: ACPI I2C devices have no `BusDevice`, so the source record lives
+in the i2c-hid PM snapshot.
 
-## Scope
+Once the report descriptor is parsed, the pump computes the HID device group
+(`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the
+descriptor's usages plus the descriptor VID:PID and routes on it, never on
+the ACPI `_HID` string: RMI vendor sessions only for group RMI, the
+hid-multitouch attach only for groups Multitouch / MultitouchWin8. The
+pad-vs-screen split inside the multitouch group comes from the descriptor's
+top-level Application usage (Digitizer TouchPad vs TouchScreen) — a `GDIX*`
+touchscreen takes the touchscreen path and a Goodix PTP touchpad takes the
+PTP path by descriptor alone (issue #2822). Bind-time matching (which ACPI
+IDs enter the pump at all) is a separate concern; see issue #2813.
 
-### Landed
-- `KeyEvent` / `PointerEvent` / `ScrollEvent` types + `EventRing`
-  with the `narf-capabilities`-gated subscriber handle.
-- `ButtonEvent` (generic `BTN_*` codes, `btn` module) and
-  `SwitchEvent` (binary `SW_*` state changes — tablet mode, dock,
-  lid, rfkill-all; `sw` module constants and the
-  `InputEvent::Switch` variant, routed through their own
-  per-class ring). `SW_*` numbering follows the same public
-  evdev UAPI convention as the `btn` / `abs` code tables
-  (Linux UAPI, per `LICENSES/exceptions/Linux-syscall-note`).
-- `evdev` per-device publication surface: `Router::register_device`
-  takes a `DeviceCaps` carrying the device's userspace-visible
-  identity — `name`, `phys`, `uniq`, `InputId` (`bustype` / `vendor`
-  / `product` / `version`, Linux `struct input_id`) — plus an
-  `INPUT_PROP_*` property bitmap (`propbit`), including `POINTING_STICK`
-  for a detected relative pointing stick, alongside the existing
-  key/rel/abs capability bitmaps and per-axis `AxisInfo` ranges.
-  Producers fill the identity from their discovering transport;
-  `DeviceCaps::default()` keeps the historical synthetic identity
-  (`narf-input`, `BUS_VIRTUAL`, ids 0) for producers not yet plumbed.
-- `evdev::Router::set_device_change_hook` installs one synchronous
-  publication observer. It receives `Added` after insertion and `Removed`
-  after removal and reader wakeup, with both router and observer locks
-  released. It may query the router, but must not sleep or await. The
-  filesystem installs its observer before taking the initial snapshot;
-  devices registered later receive the same sysfs discovery topology and
-  udev notifications as devices present at boot.
-- `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
-  `add_led`) advertises `EV_LED` codes. The input core owns the
-  per-device LED state (`DeviceNode::led_state`, the bitmap
-  `EVIOCGLED` returns, indexed by Linux `EV_LED` code):
-  `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
-  toggles the matching bit on a lock-key (Caps/Num/Scroll) press.
-  On every change the core invokes the producer's registered LED
-  sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
-  producer polls `led_state` from its own pump (I2C-HID). evdev
-  `write()` on a hardware device accepts *only* a pure `EV_LED`
-  buffer of codes the device declares (validated whole before any
-  dispatch) — the blanket denial of hardware writes otherwise
-  stands, so arbitrary input injection stays impossible. Wire
-  encodings are producer-local and differ from the core order:
-  i8042's Set-LEDs data byte is Scroll/Num/Caps at bits 0/1/2;
-  a HID LED Output report follows descriptor usage order.
-  The filesystem layer answers `EVIOCGID` / `EVIOCGNAME` /
-  `EVIOCGPHYS` / `EVIOCGUNIQ` / `EVIOCGPROP` from these fields and
-  synthesises `/dev/input/by-id` / `/dev/input/by-path` aliases and
-  the sysfs `name` / `phys` / `uniq` + `PRODUCT=` uevent fields from
-  them.
-- `evdev::MtEvdevState`: transport-neutral multi-touch emitter
-  implementing Linux slot protocol B. The producer resolves wire
-  contact ids to MT slots; the emitter owns the wire rules —
-  per-slot `ABS_MT_SLOT` / `ABS_MT_TRACKING_ID` (`-1` on release) /
-  `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` /
-  `ABS_MT_DISTANCE` (emitted on change, 0 = touching, 1 = hovering,
-  only for producers whose class carries the `HOVERING` quirk;
-  the axis is declared 0..=1), single-touch
-  `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the oldest
-  live contact (contact age stamped when the contact goes down,
-  Linux `input_mt_report_pointer_emulation`: the contact whose
-  tracking id was issued earliest, not the lowest-numbered live
-  slot), integrated-button edges, and exactly one `SYN_REPORT` per
-  non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
-  `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
-  and clears them on final release. Nodes without those capabilities, including
-  touchscreens, receive no finger-tool events.
-- The ALPS PS/2 producer does not use the MT emitter's
-  integrated buttons: it passes `(false, false)` for the
-  frame's primary/secondary buttons and owns the pad +
-  trackstick button state itself — one shared level per
-  button, the OR of the pad source and the stick source
-  (Linux `alps_report_buttons`,
-  `drivers/input/mouse/alps.c` v7.4-rc5) — reporting
-  `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`/`BTN_FORWARD`/
-  `BTN_BACK` plus the v1/v2 `BTN_0..BTN_3` direction buttons
-  on change, and the v1/v2 wheel as `REL_WHEEL`. A synthetic
-  tap-and-drag lift frame reports position/pressure only,
-  never button edges. A separate trackstick evdev device is
-  out of scope here; the single node carries the merged
-  button level until that device lands.
-- `TouchEvent.distance` mirrors Linux `ABS_MT_DISTANCE`: 0 while
-  the contact touches the surface, 1 while it hovers in range
-  without touching. A hovering contact keeps its slot alive (its
-  `state` is `Down` on first sight, `Move` afterwards) and is
-  released only by an explicit lift, the `NOT_SEEN_MEANS_UP`
-  sweep, or the sticky-finger timeout — never by the hover
-  itself. Devices without the `HOVERING` quirk always report 0.
-- `goodix`: clean-room GT911 codec. I²C address constants,
-  status-byte decoder (buffer-ready / large-detect / have-key /
-  4-bit touch count), TouchPoint parser (track-id + LE 16-bit
-  X/Y/size), CoordReport multi-finger decoder, command-register
-  values (read coord / soft reset / baseline update /
-  calibration / screen off), config-block 8-bit checksum builder
-  + verifier.
-- `rmi4`: Page Description Table entry decoder, Function-Number
-  constants for F$01 / F$11 / F$12 / F$30 / F$34 / F$54, F$01
-  Device Control byte builder + Device Status decoder, F$11 finger
-  parser (12-bit X/Y packing, touch widths) and multi-finger
-  Touchpad Report decoder. F$34 command-code constants.
-- `hid_device`: the transport-neutral HID device registry (Linux
-  `struct hid_device` + `hid_ll_driver`). A transport registers each
-  bound device with `register(HidInfo, Arc<dyn HidTransport>)` —
-  bus, 32-bit vendor/product/version, country, name/phys/uniq, the
-  raw report descriptor (capped at `HID_MAX_DESCRIPTOR_SIZE`) and the
-  sysfs path of its transport parent (empty = publisher's platform
-  fallback) — tees every input report, unparsed and report ID first,
-  into `HidDevice::report_in`, and calls `unregister` on unbind.
-  `HidTransport::output_report` is `hid_hw_output_report`
-  (`Err(Unsupported)` = no interrupt-OUT path, which makes hidraw fall
-  back to SET_REPORT); `raw_request` is `hid_hw_raw_request` with
-  `buf[0]` the report ID. `HidIoError` carries the transport errno.
-  The one change hook (`set_change_hook`, installed by the
-  filesystem's hidraw publisher) sees `Added` / `Removed`, with
-  devices registered before it replayed; it runs with no registry
-  lock held.
-- `hid_scan::scan_group(rdesc, vendor, product)`: Linux
-  `hid_scan_report` — the `HID_GROUP_*` a report descriptor implies
-  (GENERIC, MULTITOUCH for a non-constant Contact ID input,
-  MULTITOUCH_WIN_8 with the Win8 certification feature, SENSOR_HUB,
-  VIVALDI, and the Wacom / Synaptics-RMI vendor rules). It is the `g`
-  field of the HID device's `MODALIAS`. Malformed items are skipped as
-  Linux skips them. LINUX-GAP: no quirk table, so
-  `HID_QUIRK_HAVE_SPECIAL_DRIVER` devices are scanned too.
-- `key_to_ascii(code, modifiers)` (`keymap`): the US-QWERTY translation
-  shared by the console line discipline and the boot credential prompt.
-  Caps Lock inverts Shift for letters only, as Linux's default keymap
-  does (`kbd_keycode` flips the shift map for `KT_LETTER` only).
-- Secret key entry (`secret`), for a credential prompt that runs in the
-  kernel before PID 1. `begin_secret_entry()` returns the single
-  `SecretEntry` guard (`None` while another prompt holds it). While it is
-  held:
-  - every `InputEvent::Key` reaching `push_global` goes to a private
-    64-entry queue read by `pop_secret_key()`, not to the key ring;
-  - `DeviceNode::dispatch` drops keyboard `EV_KEY` codes (everything
-    outside `BTN_MISC..KEY_OK`, 0x100..0x160) and every `EV_MSC` event,
-    so no evdev ring keeps a keystroke for a later reader. Pointer
-    buttons and other event classes still pass.
+ALPS PS/2 touchpad slot tracking (`alps::AlpsDecoder`, Linux
+`drivers/input/mouse/alps.c` + `drivers/input/input-mt.c`, v7.4-rc5): the
+decoder owns a slot table of `ALPS_MAX_TOUCHES` (4) slots, one tracking id per
+live slot, and a monotonic id counter (`input_mt_new_trkid`: `trkid++ &
+TRKID_MAX`, `TRKID_MAX` 0xffff). Every Touchpad frame reports per-slot
+tracking ids (`AlpsFields::tracking_ids`) and the ids released in that frame
+(`released_ids`, Linux `input_mt_drop_unused`); a slot that goes live gets a
+fresh id, a slot that stays live keeps its id, and a re-touch never reuses the
+previous contact's id. v7/v8 assign contacts to slots by best match (Linux
+`input_mt_assign_slots`, dmax 0), so a surviving contact keeps its slot when
+the other finger lifts; v3/v4/v5 use fixed positional slots 0/1 and v1/v2/v6
+the single slot 0 (Linux semi-MT / single-touch reporting). The v7 slot count
+is the non-zero `mt` count (`alps_get_mt_count`), never `fingers` (a MULTI
+packet reports 3–6 fingers but only two positions); v8 clamps to 4. v4
+intermediate packets carry the previous trio's finger count and contact
+positions (Linux `priv->f` persists), so the second touch does not flicker
+between trios. The single-touch axes follow the oldest live contact
+(`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
+packets carry no touchpad frame and leave the slot table untouched.
 
-  Slots are wiped (volatile stores) as they are popped and when the guard
-  drops. A full queue drops the key (`secret_keys_dropped()`); the key
-  never falls through to the public ring.
-- Keyboard pollers: `register_keyboard_poller(fn())` (at most four, no
-  duplicates) and `poll_keyboards()`, which runs each one once with no
-  lock held. A controller driver registers a function that moves pending
-  bytes through its normal decoder, so a prompt running with interrupts
-  masked still receives keys.
+Delivery gating (issue #2824): a report reaches an evdev node only while a
+reader has that node open — the NARF analogue of Linux `i2c_hid_open` /
+`i2c_hid_close` setting `I2C_HID_STARTED` (`drivers/hid/i2c-hid/i2c-hid-core.c`,
+v7.4-rc5). The transport-level STARTED gate on bus I/O (issue #2814) is
+separate; this gates delivery. The gate is per node and covers only the
+evdev-node dispatch: the global-ring feeds (the fb cursor pump's pointer
+ring) and the hidraw tee stay live — the ring's consumers are always-open
+in-kernel handlers, and the hidraw bridge already drops reports while no fd
+is open. Evdev-only pumps (keyboard, consumer, PTP) skip the call while
+closed, freezing their diff baseline; pumps that take `Option<&DeviceNode>`
+(touchscreen, pen, RMI, Elan) receive `None`, which keeps the shared slot
+bookkeeping and global-ring stream advancing and skips only the node
+dispatch, so the next frame after open re-reports every live contact.
 
-### Out of scope (deferred)
-- F$12 next-generation touchpad function (extends F$11 with
-  "Sensor Report Format" descriptor — lands when a target Force
-  Touch surface needs it).
-- Force Touch / haptic-feedback path (Synaptics F$54 self-test +
-  F$30 GPIO/LED wiring). Surface kept but not exercised end-to-end.
+LED output (issue #2824): the pump registers the LED sink
+(`DeviceNode::set_led_sink`) on its keyboard and Elan-mute-LED nodes; an
+LED-state change wakes every live I2C-HID pump, and a wake that produces no
+input report flushes the pending LED output (diffed against the last driven
+state, so an unchanged state touches no bus). LED changes therefore reach
+the device on demand — userspace `EV_LED` write, lock-key press, or LED-class
+brightness write — instead of waiting for the next input report of the
+matching class.
+
+## 4. Invariants
+
+Exactly one wait future consumes each device's wake source. Pending does not
+call wake_by_ref. GPIO callbacks perform only flag publication and the existing
+IRQ-safe, drop-free WaitQueue notification; report I/O stays in task context.
+No GPIO/table/queue guard crosses an await. The GPIO registration remains owned
+by the pump, and its existing teardown unregisters the line. No report/protocol,
+button mapping or input-device capability behavior changes.
+
+## 5. Architecture
+
+The waiter is architecture neutral and uses narf_lib::readiness::WaitQueue.
+GPIO configuration and rearm remain controller-specific. IRQ waits have no
+periodic fallback timer; only devices without a usable IRQ use timer polling.
+
+## 6. Dependencies and provenance
+
+narf_lib readiness/synchronization, narf_time sleep, the GPIO and I2C registries,
+and the existing input/HID report pipeline.
+
+Semantic reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
+`drivers/hid/i2c-hid/i2c-hid-core.c::{i2c_hid_init_irq,i2c_hid_irq,
+i2c_hid_core_remove,i2c_hid_core_probe}` (threaded IRQF_ONESHOT delivery,
+removal and required IRQ), `kernel/irq/manage.c::{irq_wait_for_interrupt,
+irq_finalize_oneshot}` (sleep/rearm), and
+`kernel/sched/wait.c::{prepare_to_wait_event,finish_wait}` (registration and
+cleanup). NARF expresses these scheduling semantics through its existing Rust
+queue primitive; no Linux C code is copied.
+
+## 7. Stage assignment and verification
+
+Stage 5 native laptop input. Compile-only regression fixtures exercise an idle
+consumer without self-wakes, IRQ delivery before/after registration, one-time
+flag consumption and cancellation without retained wakers or lost input.
+
+## 8. Open questions
+
+The existing pin lookup assumes one GPIO controller. Multi-controller routing
+needs a controller identity in that key. The per-device wake allocation retains
+its existing static lifetime; waiter cancellation releases task-owned wakers.
