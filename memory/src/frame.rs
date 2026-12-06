@@ -214,6 +214,13 @@ pub struct FrameAllocator {
     /// completes. Unlike the zone free counts this does not decrease on
     /// allocation, so it is suitable for sysfs MemTotal reporting.
     node_total_frames: [AtomicUsize; MAX_NUMA_NODES],
+    /// Managed base pages per (node, zone): the zone dimension of
+    /// `node_total_frames`, set at the same points (donation,
+    /// rebalance, hotplug online/offline) and likewise frozen
+    /// against allocation. Lets the boot-shape test and `/proc`
+    /// readers check the Dma32/Normal split accounts for every
+    /// managed frame.
+    node_total_frames_zoned: [[AtomicUsize; buddy::NUM_ZONES]; MAX_NUMA_NODES],
     /// Free base pages per node, including frames held in per-CPU caches.
     /// Successful ownership handoff updates this once per allocation/free, so
     /// watermark checks do not have to lock and walk every buddy zone.
@@ -229,6 +236,8 @@ pub struct FrameAllocator {
 
 static ALLOC: FrameAllocator = FrameAllocator {
     node_total_frames: [const { AtomicUsize::new(0) }; MAX_NUMA_NODES],
+    node_total_frames_zoned: [const { [const { AtomicUsize::new(0) }; buddy::NUM_ZONES] };
+        MAX_NUMA_NODES],
     node_free_frames: [const { AtomicUsize::new(0) }; MAX_NUMA_NODES],
     initialised: AtomicBool::new(false),
     total_frames: AtomicUsize::new(0),
@@ -1317,9 +1326,17 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
     for node in 0..MAX_NUMA_NODES {
         ALLOC.node_total_frames[node].store(0, Ordering::Relaxed);
         ALLOC.node_free_frames[node].store(0, Ordering::Relaxed);
+        for zone in 0..buddy::NUM_ZONES {
+            ALLOC.node_total_frames_zoned[node][zone].store(0, Ordering::Relaxed);
+        }
     }
-    let free = zone0_dma.free_frame_count() + zone0_normal.free_frame_count();
+    let dma_free = zone0_dma.free_frame_count();
+    let normal_free = zone0_normal.free_frame_count();
+    let free = dma_free + normal_free;
     ALLOC.node_total_frames[0].store(free, Ordering::Relaxed);
+    ALLOC.node_total_frames_zoned[0][buddy::Zone::Dma32.index()].store(dma_free, Ordering::Relaxed);
+    ALLOC.node_total_frames_zoned[0][buddy::Zone::Normal.index()]
+        .store(normal_free, Ordering::Relaxed);
     ALLOC.node_free_frames[0].store(free, Ordering::Relaxed);
     ALLOC.total_frames.store(total, Ordering::Relaxed);
     ALLOC.reserved_frames.store(reserved, Ordering::Relaxed);
@@ -1688,10 +1705,12 @@ pub fn rebalance_to_topology() {
         }
     }
     for (node, zones) in ZONES.iter().enumerate() {
-        let total: usize = zones
-            .iter()
-            .map(|zone| zone.0.lock().free_frame_count())
-            .sum();
+        let mut total = 0usize;
+        for (zi, zone) in zones.iter().enumerate() {
+            let zone_total = zone.0.lock().free_frame_count();
+            ALLOC.node_total_frames_zoned[node][zi].store(zone_total, Ordering::Relaxed);
+            total += zone_total;
+        }
         ALLOC.node_total_frames[node].store(total, Ordering::Relaxed);
         ALLOC.node_free_frames[node].store(total, Ordering::Relaxed);
     }
@@ -1832,6 +1851,15 @@ pub unsafe fn online_memory_range(
     }
     account_freed_frames(node, frame_count as usize);
     ALLOC.node_total_frames[node].fetch_add(frame_count as usize, Ordering::Relaxed);
+    // The range was split at 4 GiB above; credit each half to its zone.
+    if first_frame < dma_end {
+        ALLOC.node_total_frames_zoned[node][buddy::Zone::Dma32.index()]
+            .fetch_add((dma_end - first_frame) as usize, Ordering::Relaxed);
+    }
+    if normal_start < end_frame {
+        ALLOC.node_total_frames_zoned[node][buddy::Zone::Normal.index()]
+            .fetch_add((end_frame - normal_start) as usize, Ordering::Relaxed);
+    }
     ALLOC
         .total_frames
         .fetch_add(frame_count as usize, Ordering::Relaxed);
@@ -1890,6 +1918,15 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     let remaining = ALLOC.node_total_frames[range.node]
         .fetch_sub(frame_count as usize, Ordering::Relaxed)
         - frame_count as usize;
+    // The range was split at 4 GiB above; debit each half from its zone.
+    if first_frame < dma_end {
+        ALLOC.node_total_frames_zoned[range.node][buddy::Zone::Dma32.index()]
+            .fetch_sub((dma_end - first_frame) as usize, Ordering::Relaxed);
+    }
+    if normal_start < end_frame {
+        ALLOC.node_total_frames_zoned[range.node][buddy::Zone::Normal.index()]
+            .fetch_sub((end_frame - normal_start) as usize, Ordering::Relaxed);
+    }
     ALLOC
         .total_frames
         .fetch_sub(frame_count as usize, Ordering::Relaxed);
@@ -3338,6 +3375,7 @@ pub fn alloc_pages_on_ctx_zoned(
     let r = retry_after_direct_compaction(r, node, zone, order, ctx.migrate_type());
     if r.is_err() {
         note_block_failure(order, BLOCK_FAIL_BUDDY);
+        note_masked_alloc_failure(zone, order);
     }
     commit_user_charge(charge, &r, charge_bytes);
     r
@@ -3353,6 +3391,35 @@ static LAST_BLOCK_FAILURE: AtomicU64 = AtomicU64::new(0);
 #[cold]
 fn note_block_failure(order: u8, reason: u64) {
     LAST_BLOCK_FAILURE.store(reason << 8 | u64::from(order), Ordering::Relaxed);
+}
+
+/// Masked-allocation failures since boot, per (zone, order): how many
+/// times a request that could only be served from `zone` found no block
+/// of `order` there after the full retry ladder (slab reclaim, cache
+/// drain, compaction). `alloc_pages_below` counts here only when the
+/// mask admits Dma32 alone (a wider limit could also be served from
+/// Normal, so its failure is not attributable to one zone);
+/// `alloc_pages_on_ctx_zoned` counts under its requested zone. Read
+/// via [`masked_alloc_failures`]; the Dma32-exhaustion fixture asserts
+/// it moves. (Design §2.8: no in-tree counter reported below-mask
+/// free-block counts before this.)
+static MASKED_ALLOC_FAILURES: [[AtomicU64; BUDDY_ORDER_COUNT]; buddy::NUM_ZONES] =
+    [const { [const { AtomicU64::new(0) }; BUDDY_ORDER_COUNT] }; buddy::NUM_ZONES];
+
+/// Masked-allocation failures for `zone` at `order` since boot.
+/// `order > MAX_ORDER` reads 0.
+pub fn masked_alloc_failures(zone: buddy::Zone, order: u8) -> u64 {
+    if order as usize >= BUDDY_ORDER_COUNT {
+        return 0;
+    }
+    MASKED_ALLOC_FAILURES[zone.index()][order as usize].load(Ordering::Relaxed)
+}
+
+#[cold]
+fn note_masked_alloc_failure(zone: buddy::Zone, order: u8) {
+    if (order as usize) < BUDDY_ORDER_COUNT {
+        MASKED_ALLOC_FAILURES[zone.index()][order as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// If a higher-order allocation failed, run synchronous direct compaction on
@@ -3652,6 +3719,13 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     // the reclaimer so the reserve can be refilled before the caller retries.
     if reserve_blocked.get() {
         crate::reclaim::request_reclaim(preferred, 1usize << order);
+    }
+    // A 32-bit mask admits Dma32 alone, so this is a Dma32 exhaustion:
+    // count it. A wider limit could have been served from either zone,
+    // so its failure is not attributable to one zone and is not counted
+    // here.
+    if !try_normal {
+        note_masked_alloc_failure(buddy::Zone::Dma32, order);
     }
     Err(FrameAllocError::Exhausted)
 }
@@ -6082,22 +6156,75 @@ pub fn node_zone_free(node: usize, zone: buddy::Zone) -> usize {
         + 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed)
 }
 
+/// Managed base pages for `node`'s `zone`, the zone dimension of
+/// [`node_total`]. Frozen against allocation like `node_total`;
+/// the two zones of a node sum to `node_total(node)`.
+pub fn node_total_zoned(node: usize, zone: buddy::Zone) -> usize {
+    if node >= MAX_NUMA_NODES {
+        return 0;
+    }
+    ALLOC.node_total_frames_zoned[node][zone.index()].load(Ordering::Relaxed)
+}
+
 /// Snapshot the number of free buddy blocks at every order for `node`.
-/// Sums both address zones (the per-zone split is Lane C's
-/// observability work); the shape is unchanged for `/proc/buddyinfo`.
+/// Sums both address zones (see [`node_free_blocks_zoned`] for the
+/// per-zone split); the shape is unchanged for `/proc/buddyinfo`.
 pub fn node_free_blocks(node: usize) -> [usize; BUDDY_ORDER_COUNT] {
     let mut counts = [0usize; BUDDY_ORDER_COUNT];
     if node >= MAX_NUMA_NODES {
         return counts;
     }
-    for zone in &ZONES[node] {
-        let zone = zone.0.lock();
-        for (order, count) in counts.iter_mut().enumerate() {
-            *count += zone.free_block_count(order as u8);
+    for zone in [buddy::Zone::Dma32, buddy::Zone::Normal] {
+        for (order, count) in node_free_blocks_zoned(node, zone).iter().enumerate() {
+            counts[order] += count;
         }
     }
-    counts[0] += node_cache_free(node);
-    counts[1] += node_pair_cache_free(node);
+    counts
+}
+
+/// Snapshot the number of free buddy blocks at every order for one
+/// (`node`, `zone`). Order 0 counts the per-CPU cached frames of
+/// that zone and order 1 its cached pairs, exactly as
+/// [`node_free_blocks`] does for the whole node; higher orders are
+/// the zone's free lists alone. `/proc/buddyinfo` prints one line
+/// per zone from this.
+pub fn node_free_blocks_zoned(node: usize, zone: buddy::Zone) -> [usize; BUDDY_ORDER_COUNT] {
+    let mut counts = [0usize; BUDDY_ORDER_COUNT];
+    if node >= MAX_NUMA_NODES {
+        return counts;
+    }
+    let zi = zone.index();
+    let zone = ZONES[node][zi].0.lock();
+    for (order, count) in counts.iter_mut().enumerate() {
+        *count = zone.free_block_count(order as u8);
+    }
+    counts[0] += FRAME_CACHE_FREE[node][zi].load(Ordering::Relaxed);
+    counts[1] += PAIR_CACHE_FREE[node][zi].load(Ordering::Relaxed);
+    counts
+}
+
+/// Snapshot the number of free buddy blocks at every order for one
+/// (`node`, `zone`) in migratetype `mt`'s partition. `/proc/pagetypeinfo`
+/// prints one row per zone and migratetype from this.
+///
+/// Per-CPU cached frames are deliberately NOT counted here: the caches
+/// do not record a block's migratetype, and Linux's `pagetypeinfo`
+/// likewise counts free-list blocks only, not its per-CPU pagesets.
+/// The counts therefore undercount free pages by the cached frames
+/// (visible in `/proc/buddyinfo` orders 0–1 instead).
+pub fn node_free_blocks_zoned_mt(
+    node: usize,
+    zone: buddy::Zone,
+    mt: buddy::MigrateType,
+) -> [usize; BUDDY_ORDER_COUNT] {
+    let mut counts = [0usize; BUDDY_ORDER_COUNT];
+    if node >= MAX_NUMA_NODES {
+        return counts;
+    }
+    let zone = ZONES[node][zone.index()].0.lock();
+    for (order, count) in counts.iter_mut().enumerate() {
+        *count = zone.free_block_count_mt(order as u8, mt);
+    }
     counts
 }
 
@@ -6651,6 +6778,151 @@ narf_kernel_test::kernel_test_in!(
     "memory/frame",
     smoke_lowmem_reserve_blocks_wide_mask_dma32_leg
 );
+
+/// Dma32 exhaustion, fragmented-region shape (Phase 1 Lane C): after
+/// draining Dma32's large runs, `alloc_pages_below(order 8)` must fail
+/// while `alloc_pages_below(order 0)` still succeeds — the step-172
+/// shape, where a 1 MiB refill fails in a low region that still has
+/// single pages. Also asserts the masked-allocation failure counter
+/// moves: the drain's terminal failure and the explicit order-8
+/// failure both count under Dma32/order 8.
+///
+/// Construction, in order (each step's determinism is load-bearing):
+/// 1. Reserve one order-0 Dma32 frame first. It is the guaranteed
+///    order-0 witness: freeing it into the per-CPU cache cannot
+///    coalesce it back into an order-8 block (caches hold order-0/1
+///    only), and the masked allocator drains the cache on retry, so
+///    the order-0 request after the drain succeeds through it even
+///    when the buddy holds no smaller fragment at all.
+/// 2. Drain order-8 Dma32 blocks until `Exhausted`, holding them.
+///    The drain's own terminal failure proves no order-8 block can be
+///    formed even after draining the caches and reclaiming empty slab
+///    frames, so the explicit order-8 check below is a
+///    re-confirmation, not a hope. (At most 2^12 such blocks exist:
+///    the whole Dma32 range is 2^20 frames.)
+/// 3. Assert order-8 fails, then free the witness and assert order-0
+///    succeeds. The order matters: the witness is freed only after
+///    the order-8 check, so no merge chain it could start can rescue
+///    an order-8 allocation.
+/// 4. Assert the Dma32/order-8 failure counter grew across the drain
+///    and the explicit check (a delta, not an absolute — other tests
+///    may legitimately fail masked allocations too).
+///
+/// Everything held is freed before returning, on every path.
+#[cfg(feature = "kernel-test")]
+fn smoke_dma32_exhaustion_fragmented_shape() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    const DMA32: u64 = 0xffff_ffff;
+    // The witness first: one order-0 Dma32 frame held through the drain.
+    let witness = match alloc_pages_below(0, DMA32) {
+        Ok(f) => f,
+        Err(_) => return TestResult::Skip("no free Dma32 frame for the witness"),
+    };
+    let failures_before = masked_alloc_failures(buddy::Zone::Dma32, 8);
+    // Drain Dma32's order-8 blocks to exhaustion, holding them.
+    let mut held: Vec<PhysFrame> = Vec::new();
+    if held.try_reserve_exact(1 << 12).is_err() {
+        free_pages(witness, 0);
+        return TestResult::Skip("cannot reserve the probe holding");
+    }
+    let mut drained = 0usize;
+    while let Ok(f) = alloc_pages_below(8, DMA32) {
+        held.push(f);
+        drained += 1;
+    }
+    if drained == 0 {
+        // No order-8 block existed to drain: the fragmented shape is
+        // already the steady state, but the fixture cannot prove the
+        // order-0 half without a drained block to lean on.
+        free_pages(witness, 0);
+        return TestResult::Skip("no Dma32 order-8 block to drain");
+    }
+    // Order-8 must fail now: the drain proved no such block can be
+    // formed, and nothing has been freed since.
+    let order8 = alloc_pages_below(8, DMA32);
+    // Free the witness into the per-CPU cache, then order-0 must succeed.
+    free_pages(witness, 0);
+    let order0 = alloc_pages_below(0, DMA32);
+    let failures_after = masked_alloc_failures(buddy::Zone::Dma32, 8);
+    // Cleanup before judging: free the probe order-0 first, then the drain.
+    if let Ok(f) = order0 {
+        free_pages(f, 0);
+    }
+    for f in held {
+        free_pages(f, 8);
+    }
+    if order8.is_ok() {
+        return TestResult::Fail(
+            "alloc_pages_below(order 8) succeeded after draining Dma32's large runs",
+        );
+    }
+    if order0.is_err() {
+        return TestResult::Fail(
+            "alloc_pages_below(order 0) failed in the fragmented Dma32 region",
+        );
+    }
+    if failures_after <= failures_before {
+        return TestResult::Fail(
+            "masked-allocation failure counter did not move across the Dma32 exhaustion",
+        );
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_dma32_exhaustion_fragmented_shape);
+
+/// Boot-shape (Phase 1 Lane C): the Dma32/Normal split established at
+/// donation must account for every managed frame. Per node, the two
+/// zones' managed totals sum to the node's total; Dma32's total never
+/// exceeds the 4 GiB range (2^20 frames); node 0 — which always holds
+/// low RAM — has a non-empty Dma32 zone. On a guest with RAM above
+/// 4 GiB the Normal zone must be non-empty too, else the test skips
+/// (a small guest legitimately has no Normal zone).
+///
+/// Limitation, stated honestly: the allocator does not retain the boot
+/// memory map after donation (the boot crate keeps it privately, with
+/// no public accessor), so this is a conservation + bounds check on
+/// the split, not a literal per-region e820 comparison. It still gates
+/// the failure that matters here — a donation bug filing frames into
+/// the wrong zone, or dropping a zone's frames from the totals, fails
+/// the sum or the bound.
+#[cfg(feature = "kernel-test")]
+fn smoke_zone_split_matches_boot_map() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    let mut normal_total = 0usize;
+    for node in 0..MAX_NUMA_NODES {
+        let total = node_total(node);
+        if total == 0 {
+            continue;
+        }
+        let dma = node_total_zoned(node, buddy::Zone::Dma32);
+        let normal = node_total_zoned(node, buddy::Zone::Normal);
+        if dma + normal != total {
+            return TestResult::Fail("zone managed totals do not sum to the node total");
+        }
+        if dma > (buddy::Zone::DMA32_LIMIT_FRAME as usize) {
+            return TestResult::Fail("Dma32 managed total exceeds the 4 GiB range");
+        }
+        normal_total += normal;
+    }
+    if node_total_zoned(0, buddy::Zone::Dma32) == 0 {
+        return TestResult::Fail("node 0 has no managed Dma32 frames");
+    }
+    if normal_total == 0 {
+        return TestResult::Skip("no RAM above 4 GiB in this guest");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_split_matches_boot_map);
 
 /// `alloc_pages_below` must see frames the slab is parking, not only the
 /// buddy: a masked allocation whose buddy (and per-CPU caches) hold nothing

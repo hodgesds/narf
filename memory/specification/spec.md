@@ -347,6 +347,21 @@ pub fn firmware_node_count() -> u32;
 /// Free-block counts by buddy order, including cached base pages and pairs
 /// in orders 0 and 1 respectively.
 pub fn node_free_blocks(node: usize) -> [usize; BUDDY_ORDER_COUNT];
+/// Free-block counts by buddy order for one (node, zone), including that
+/// zone's cached base pages and pairs in orders 0 and 1 respectively.
+/// The two zones of a node sum to `node_free_blocks(node)`.
+pub fn node_free_blocks_zoned(node: usize, zone: Zone) -> [usize; BUDDY_ORDER_COUNT];
+/// Free-block counts by buddy order for one (node, zone) in migratetype
+/// `mt`'s partition. Free-list blocks only — per-CPU cached frames are
+/// excluded (the caches do not record a migratetype).
+pub fn node_free_blocks_zoned_mt(node: usize, zone: Zone, mt: MigrateType) -> [usize; BUDDY_ORDER_COUNT];
+/// Managed base pages for one (node, zone), the zone dimension of
+/// `node_total`. The two zones of a node sum to `node_total(node)`.
+pub fn node_total_zoned(node: usize, zone: Zone) -> usize;
+/// Masked-allocation failures for `zone` at `order` since boot: requests
+/// servable only from that zone that found no block there after the full
+/// retry ladder.
+pub fn masked_alloc_failures(zone: Zone, order: u8) -> u64;
 /// Frees the buddy allocator has refused since boot because the frame's
 /// free-state word showed it was already free (a double free). 0 in a
 /// correct kernel.
