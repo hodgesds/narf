@@ -174,8 +174,25 @@ fn smoke_rcu_retire_box_advance_epoch_reclaims() -> TestResult {
     // The executor hook publishes the next epoch (bucket non-empty and
     // this CPU already reported under the current one) …
     crate::advance_epoch_if_pending();
-    // … and the next quiescent report drains the now-elapsed entry.
-    crate::report_quiescent();
+    // … but reclaiming the entry ALSO needs every other CPU past the
+    // retire epoch, and a peer mid-poll — or descheduled under a loaded
+    // host — still reports the old one. A single report here only ever
+    // reclaimed when every peer happened to be idle at that instant (the
+    // same instant-pass as #2669's `sync_until(0)`). The executor repeats
+    // this pair every round, so wait for the reclaim the same way,
+    // bounded: one second is 10x the 100 ms stall-warning threshold, and
+    // a genuinely stuck peer still fails instead of passing silently.
+    // One advance suffices — the entry is stamped at the retire epoch,
+    // so any peer report under the new epoch (or later) releases it once
+    // this CPU reports again and drains.
+    let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+    while DROPS.load(Ordering::Relaxed) != 1 {
+        crate::report_quiescent();
+        if narf_time::monotonic_ns() >= deadline {
+            break;
+        }
+        core::hint::spin_loop();
+    }
     if DROPS.load(Ordering::Relaxed) != 1 {
         return TestResult::Fail("retire_box not reclaimed after epoch advance + quiescence");
     }
