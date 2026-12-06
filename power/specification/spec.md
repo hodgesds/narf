@@ -314,9 +314,12 @@ desired performance stays zero. CPUs that advertise EPP receive the policy's
 preference. AMD CPPC follows Linux amd-pstate in ACTIVE (EPP) mode: under
 `Balanced`, `Powersave`, and `Userspace` it writes `desired_perf = 0` and
 leaves frequency selection to the firmware under the EPP hint, inside the
-`[min, max]` window; only `Performance` writes an explicit desired (the
-capped max), and only the legacy `_PSS` backend keeps an explicit graded
-target. The utilisation signal is graded run-time accounting, Linux
+`[min, max]` window; `Performance` does the same on CPPC (desired 0,
+EPP 0) — an experiment to let the firmware balance all cores at peak,
+matching Linux amd-pstate EPP mode — while Intel HWP keeps an explicit
+desired (the capped max) under `Performance`, and only the legacy `_PSS`
+backend keeps an explicit graded target. The utilisation signal is
+graded run-time accounting, Linux
 `schedutil` style: `cpu_times` deltas (busy over busy + idle + iowait)
 since the last sample, re-anchored at every scheduler Idle↔Active edge.
 The sample is event-driven — the scheduler calls the governor's edge hook

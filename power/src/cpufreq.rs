@@ -10,8 +10,11 @@
 //! to autonomously pick a P-state inside the supplied window. This
 //! module applies policy and thermal bounds on the owning CPU. Intel HWP
 //! and AMD CPPC select performance autonomously within that window
-//! under Balanced and Powersave (desired 0, EPP hint). Performance and
-//! an explicit userspace target request a thermally bounded performance level.
+//! under Balanced and Powersave (desired 0, EPP hint); CPPC does the
+//! same under Performance (desired 0, EPP 0x00), matching Linux
+//! amd-pstate EPP mode, while HWP keeps an explicit desired there.
+//! An explicit userspace target requests a thermally bounded
+//! performance level.
 //!
 //! ## Backend priority
 //!
@@ -66,12 +69,17 @@
 //! the CPPC backend writes `desired_perf = 0`, exactly like
 //! Linux amd-pstate in ACTIVE (EPP) mode ("set desired perf as
 //! zero to allow EPP firmware control"): the firmware picks inside
-//! the `[min, max]` window under the EPP hint. Only the
-//! `Performance` policy writes an explicit desired (the capped
-//! max), and only the legacy `_PSS` backend — which has no
-//! autonomous firmware selector — keeps the explicit graded
-//! schedutil target. The HWP path already wrote desired 0 for
-//! these policies. A CPPC request that recomputes to the same
+//! the `[min, max]` window under the EPP hint. `Performance` does
+//! the same on CPPC (desired 0, EPP 0x00), matching Linux
+//! amd-pstate EPP mode — an experiment: the narf.12 per-core split
+//! coincided with explicit-desired requests, and autonomous
+//! selection may let the firmware hold every core at peak; it needs
+//! a hardware A/B before it is treated as a fix, see
+//! `update_cppc_request`. The HWP backend keeps an explicit
+//! desired for `Performance`, and only the legacy `_PSS` backend —
+//! which has no autonomous firmware selector — keeps the explicit
+//! graded schedutil target. The HWP path already wrote desired 0
+//! for these policies. A CPPC request that recomputes to the same
 //! bytes as the last write skips the WRMSR, the amd-pstate request
 //! cache.
 //!
@@ -1509,7 +1517,23 @@ fn update_cppc_request(
     // As with HWP: the CPPC request's max bounds autonomous
     // selection, so the thermal ceiling applies to it as well.
     let max = thermal_capped_max(slot.min_perf, slot.max_perf);
-    let desired = hardware_target(slot, max);
+    // Performance on CPPC requests autonomous selection (desired 0),
+    // exactly like Linux amd-pstate in ACTIVE (EPP) mode, with EPP
+    // 0x00 carried in the request: the firmware picks inside
+    // [min, max] under the hint. This is an experiment, not a proven
+    // fix: the narf.12 per-core split (some cores at ~4.2 GHz while
+    // others held ~5.2 GHz) coincided with explicit-desired requests,
+    // and narf.11's autonomous desired produced uniform-fast
+    // frequencies — but the mechanism is unverified firmware
+    // behavior, so this needs a hardware A/B (benchmarks + htop +
+    // FPS) before it is treated as a fix. HWP keeps the explicit
+    // Performance desired via `hardware_target`; Balanced/Powersave
+    // already request 0 there.
+    let desired = if slot.policy == Policy::Performance {
+        0
+    } else {
+        hardware_target(slot, max)
+    };
     let req = CppcRequest::build(slot.min_perf, max, desired, slot.epp).0;
     if slot.last_cppc_request == Some(req) {
         return Ok(0);
@@ -1955,8 +1979,9 @@ mod smoke_tests {
     /// under Balanced the request carries desired 0 (firmware
     /// decides inside [min, max] under the EPP hint), a recomputed
     /// identical request skips the WRMSR, and the thermal ceiling
-    /// still binds max while desired stays 0. Performance writes
-    /// the explicit capped max.
+    /// still binds max while desired stays 0. Performance on CPPC
+    /// also writes desired 0 (autonomous, EPP 0x00); the explicit
+    /// capped max survives only on HWP / the legacy `_PSS` path.
     fn smoke_cpufreq_cppc_autonomous_desired() -> TestResult {
         __reset_for_test();
         let cpu = narf_lib::percpu::current_cpu();
@@ -2035,7 +2060,7 @@ mod smoke_tests {
             __reset_for_test();
             return TestResult::Fail("capped CPPC request must be (20, 110, desired 0)");
         }
-        // Performance: explicit desired at the (uncapped) max.
+        // Performance: autonomous desired 0 in the (uncapped) max window, EPP 0x00.
         set_thermal_limit_permille(1000);
         {
             let mut pc = PERCPU.lock();
@@ -2061,11 +2086,11 @@ mod smoke_tests {
             perf.max_perf(),
             perf.desired_perf(),
             perf.energy_performance_preference(),
-        ) != (100, 200, 200, cppc_epp::PERFORMANCE)
+        ) != (100, 200, 0, cppc_epp::PERFORMANCE)
         {
             __reset_for_test();
             return TestResult::Fail(
-                "performance CPPC request must be (100, 200, desired 200, EPP 0x00)",
+                "performance CPPC request must be (100, 200, desired 0, EPP 0x00)",
             );
         }
         {
