@@ -71,11 +71,12 @@
 //! zero to allow EPP firmware control"): the firmware picks inside
 //! the `[min, max]` window under the EPP hint. `Performance` does
 //! the same on CPPC (desired 0, EPP 0x00), matching Linux
-//! amd-pstate EPP mode — an experiment: the narf.12 per-core split
-//! coincided with explicit-desired requests, and autonomous
-//! selection may let the firmware hold every core at peak; it needs
-//! a hardware A/B before it is treated as a fix, see
-//! `update_cppc_request`. The HWP backend keeps an explicit
+//! amd-pstate EPP mode. Whether autonomous selection restores uniform
+//! boosting on the narf.12 per-core split is unverified firmware
+//! behavior; it needs a hardware A/B before it is treated as a fix,
+//! see `update_cppc_request`. The `Performance` floor is the
+//! BIOS-programmed CPPC request min when nonzero, else the nominal
+//! (Linux's `bios_min_perf ?: nominal_perf`). The HWP backend keeps an explicit
 //! desired for `Performance`, and only the legacy `_PSS` backend —
 //! which has no autonomous firmware selector — keeps the explicit
 //! graded schedutil target. The HWP path already wrote desired 0
@@ -135,7 +136,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cppc::{
     epp as cppc_epp, Cap1 as CppcCap1, Request as CppcRequest, ENABLE_BIT, MSR_AMD_CPPC_CAP1,
-    MSR_AMD_CPPC_ENABLE, MSR_AMD_CPPC_REQ,
+    MSR_AMD_CPPC_ENABLE, MSR_AMD_CPPC_REQ, MSR_AMD_PERF_CTL,
 };
 use crate::hwp::HwpCapabilities;
 use crate::pstate::{MSR_IA32_HWP_CAPABILITIES, MSR_IA32_HWP_REQUEST, MSR_IA32_PM_ENABLE};
@@ -248,6 +249,13 @@ struct PerCpu {
     hw_min_perf: u8,
     nominal_perf: u8,
     hw_max_perf: u8,
+    /// Minimum performance the BIOS programmed into `MSR_AMD_CPPC_REQ`
+    /// at boot (Linux `bios_min_perf`, read from the request's min
+    /// field by `msr_init_perf`): the Performance floor is this value
+    /// when nonzero, else the nominal (see `apply_policy_to_slot`).
+    /// Zero means "not programmed" — the seed read has not run, or
+    /// the BIOS left the field clear.
+    bios_min_perf: u8,
     /// Active policy request.
     userspace_speed: Option<(u32, u8)>,
     min_perf: u8,
@@ -266,6 +274,7 @@ static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
         hw_min_perf: 0,
         nominal_perf: 0,
         hw_max_perf: 0,
+        bios_min_perf: 0,
         userspace_speed: None,
         min_perf: 0,
         max_perf: 0,
@@ -660,10 +669,19 @@ fn apply_policy_to_slot(s: &mut PerCpu, policy: Policy) {
     s.policy = policy;
     match policy {
         Policy::Performance => {
-            // Linux amd-pstate uses nominal rather than highest as
-            // the performance-policy floor: min=max=highest can
-            // throttle on package-power-limited systems.
-            s.min_perf = s.nominal_perf;
+            // Linux amd-pstate `amd_pstate_update_min_max_limit`
+            // (drivers/cpufreq/amd-pstate.c): the performance-policy
+            // floor is `bios_min_perf ?: nominal_perf`, capped at
+            // max — nominal rather than highest, because
+            // min=max=highest can throttle on package-power-limited
+            // systems (commit 0c411b39e4f4c). A zero BIOS min means
+            // "not programmed", so nominal is the floor.
+            s.min_perf = if s.bios_min_perf != 0 {
+                s.bios_min_perf
+            } else {
+                s.nominal_perf
+            }
+            .min(s.hw_max_perf);
             s.max_perf = s.hw_max_perf;
             s.epp = cppc_epp::PERFORMANCE;
         }
@@ -1081,6 +1099,9 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
         caps.lowest_perf,
         caps.guaranteed_perf,
         caps.highest_perf,
+        // HWP has no BIOS CPPC request min; a zero BIOS min falls
+        // back to the nominal floor.
+        0,
     );
     slot.hwp_epp_supported = crate::hwp::HwpFeatures::probe().epp;
     // Apply the initial range on each logical CPU before its first timer tick.
@@ -1088,11 +1109,28 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
 }
 
 fn seed_amd_cppc_current() -> Result<(), CpuFreqError> {
-    wrmsr_or_gp(MSR_AMD_CPPC_ENABLE, ENABLE_BIT).map_err(|_| CpuFreqError::EnableGp)?;
+    // Linux `amd_pstate_epp_cpu_init` / `amd_pstate_cpu_init`
+    // (drivers/cpufreq/amd-pstate.c) reset `MSR_AMD_PERF_CTL` to 0
+    // (P0) before reading capabilities; the reset's return is ignored
+    // there, so a fault here must not fail seeding either.
+    let _ = wrmsr_or_gp(MSR_AMD_PERF_CTL, 0);
     let raw = rdmsr_or_gp(MSR_AMD_CPPC_CAP1).map_err(|_| CpuFreqError::CapabilitiesGp)?;
     let caps = CppcCap1(raw);
     validate_window(caps.lowest_perf(), caps.nominal_perf(), caps.highest_perf())?;
-    seed_current_window(caps.lowest_perf(), caps.nominal_perf(), caps.highest_perf());
+    // Linux caches the BIOS-programmed `MSR_AMD_CPPC_REQ` min field as
+    // `bios_min_perf` (`msr_init_perf`); the Performance floor is that
+    // value when nonzero, else the nominal. A failed read fails seeding,
+    // as it fails `amd_pstate_init_perf` on Linux.
+    let bios_min =
+        CppcRequest(rdmsr_or_gp(MSR_AMD_CPPC_REQ).map_err(|_| CpuFreqError::CapabilitiesGp)?)
+            .min_perf();
+    wrmsr_or_gp(MSR_AMD_CPPC_ENABLE, ENABLE_BIT).map_err(|_| CpuFreqError::EnableGp)?;
+    seed_current_window(
+        caps.lowest_perf(),
+        caps.nominal_perf(),
+        caps.highest_perf(),
+        bios_min,
+    );
     Ok(())
 }
 
@@ -1157,28 +1195,31 @@ fn read_pss_package(path: &str) -> Option<narf_aml::Value> {
     None
 }
 
-fn seed_current_window(lowest: u8, nominal: u8, highest: u8) {
+fn seed_current_window(lowest: u8, nominal: u8, highest: u8, bios_min: u8) {
     let cpu = narf_lib::percpu::current_cpu();
     if cpu >= MAX_CPUS {
         return;
     }
     let mut pc = PERCPU.lock();
-    seed_slot(&mut pc[cpu], lowest, nominal, highest);
+    seed_slot(&mut pc[cpu], lowest, nominal, highest, bios_min);
 }
 
 fn seed_all_windows(lowest: u8, nominal: u8, highest: u8) {
     let cpus = narf_lib::smp::cpu_count() as usize;
     let mut pc = PERCPU.lock();
     for cpu in 0..cpus.min(MAX_CPUS) {
-        seed_slot(&mut pc[cpu], lowest, nominal, highest);
+        // The `_PSS` fallback has no BIOS CPPC request to read; a zero
+        // BIOS min falls back to the nominal floor, as on Linux.
+        seed_slot(&mut pc[cpu], lowest, nominal, highest, 0);
     }
 }
 
-fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
+fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8, bios_min: u8) {
     slot.userspace_speed = None;
     slot.hw_min_perf = lowest;
     slot.nominal_perf = nominal;
     slot.hw_max_perf = highest;
+    slot.bios_min_perf = bios_min;
     slot.last_desired = 0;
     slot.last_cppc_request = None;
     slot.last_hwp_request = None;
@@ -1520,15 +1561,19 @@ fn update_cppc_request(
     // Performance on CPPC requests autonomous selection (desired 0),
     // exactly like Linux amd-pstate in ACTIVE (EPP) mode, with EPP
     // 0x00 carried in the request: the firmware picks inside
-    // [min, max] under the hint. This is an experiment, not a proven
-    // fix: the narf.12 per-core split (some cores at ~4.2 GHz while
-    // others held ~5.2 GHz) coincided with explicit-desired requests,
-    // and narf.11's autonomous desired produced uniform-fast
-    // frequencies — but the mechanism is unverified firmware
-    // behavior, so this needs a hardware A/B (benchmarks + htop +
-    // FPS) before it is treated as a fix. HWP keeps the explicit
-    // Performance desired via `hardware_target`; Balanced/Powersave
-    // already request 0 there.
+    // [min, max] under the hint. Linux citations
+    // (drivers/cpufreq/amd-pstate.c): ACTIVE mode runs the EPP driver
+    // (`amd_pstate_set_driver`: ACTIVE -> `amd_pstate_epp_driver`;
+    // default mode 3 = Active, Kconfig `X86_AMD_PSTATE_DEFAULT_MODE`),
+    // whose `amd_pstate_epp_update_limit` writes
+    // (min_limit_perf, desired 0, max_limit_perf, epp 0) under the
+    // PERFORMANCE policy. The desired-0 branch in `amd_pstate_update`
+    // is GUIDED-mode-only and does not apply here — ACTIVE mode has no
+    // governor tick at all. Whether this restores uniform boosting on
+    // the narf.12 per-core split is still unverified firmware behavior,
+    // so this needs a hardware A/B (benchmarks + htop + FPS) before it
+    // is treated as a fix. HWP keeps the explicit Performance desired
+    // via `hardware_target`; Balanced/Powersave already request 0 there.
     let desired = if slot.policy == Policy::Performance {
         0
     } else {
@@ -1684,7 +1729,7 @@ pub fn __seed_slot_for_test(cpu: u32, lowest: u8, nominal: u8, highest: u8) {
     }
     let mut pc = PERCPU.lock();
     if let Some(slot) = pc.get_mut(cpu) {
-        seed_slot(slot, lowest, nominal, highest);
+        seed_slot(slot, lowest, nominal, highest, 0);
     }
 }
 
@@ -1698,7 +1743,7 @@ mod smoke_tests {
     // requiring the hypervisor to expose Intel HWP MSRs.
     fn smoke_intel_hwp_autonomous_window() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 13, 56);
+        seed_slot(&mut slot, 1, 13, 56, 0);
         // The seeded default is Performance; pin Balanced here so
         // this test exercises the autonomous (desired 0) request
         // path rather than the explicit-desired one.
@@ -1737,7 +1782,7 @@ mod smoke_tests {
 
     fn smoke_intel_hwp_policy_and_retry() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 13, 56);
+        seed_slot(&mut slot, 1, 13, 56, 0);
         for (policy, limit, expected) in [
             (Policy::Performance, 1000, [13, 56, 56, 0]),
             (Policy::Performance, 500, [13, 34, 34, 0]),
@@ -1987,7 +2032,7 @@ mod smoke_tests {
         let cpu = narf_lib::percpu::current_cpu();
         {
             let mut pc = PERCPU.lock();
-            seed_slot(&mut pc[cpu], 20, 100, 200);
+            seed_slot(&mut pc[cpu], 20, 100, 200, 0);
             apply_policy_to_slot(&mut pc[cpu], Policy::Balanced);
         }
         set_thermal_limit_permille(1000);
@@ -2117,7 +2162,7 @@ mod smoke_tests {
 
     fn smoke_userspace_frequency_limits() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 10, 100, 200);
+        seed_slot(&mut slot, 10, 100, 200, 0);
         apply_policy_to_slot(&mut slot, Policy::Userspace);
         slot.userspace_speed = Some((3_800_000, 100));
         for (min, max, thermal, target) in [
@@ -2198,7 +2243,7 @@ mod smoke_tests {
 
     fn smoke_cpufreq_policy_windows() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 20, 100, 200);
+        seed_slot(&mut slot, 20, 100, 200, 0);
 
         apply_policy_to_slot(&mut slot, Policy::Performance);
         if (slot.min_perf, slot.max_perf, slot.epp) != (100, 200, cppc_epp::PERFORMANCE) {
@@ -2225,6 +2270,39 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_policy_windows);
 
+    /// Linux amd-pstate (`amd_pstate_update_min_max_limit`): the
+    /// Performance floor is `bios_min_perf ?: nominal_perf`, capped
+    /// at max. A zero BIOS min means "not programmed", so nominal is
+    /// the floor; a programmed BIOS min wins; a BIOS min above max
+    /// caps at max. Other policies ignore the BIOS min.
+    fn smoke_cpufreq_performance_min_follows_bios_min() -> TestResult {
+        let mut slot = PerCpu::default();
+        seed_slot(&mut slot, 20, 100, 200, 0);
+        apply_policy_to_slot(&mut slot, Policy::Performance);
+        if slot.min_perf != 100 {
+            return TestResult::Fail("zero BIOS min must fall back to nominal");
+        }
+        seed_slot(&mut slot, 20, 100, 200, 20);
+        apply_policy_to_slot(&mut slot, Policy::Performance);
+        if slot.min_perf != 20 {
+            return TestResult::Fail("programmed BIOS min must be the floor");
+        }
+        seed_slot(&mut slot, 20, 100, 200, 250);
+        apply_policy_to_slot(&mut slot, Policy::Performance);
+        if slot.min_perf != 200 {
+            return TestResult::Fail("BIOS min above max must cap at max");
+        }
+        apply_policy_to_slot(&mut slot, Policy::Balanced);
+        if slot.min_perf != 20 {
+            return TestResult::Fail("Balanced must keep the hardware floor");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/cpufreq",
+        smoke_cpufreq_performance_min_follows_bios_min
+    );
+
     /// The boot default is Performance: `Policy::default()` and a
     /// freshly seeded slot both land on the nominal..max window
     /// with EPP 0x00. Balanced stays available via `set_policy`
@@ -2234,7 +2312,7 @@ mod smoke_tests {
             return TestResult::Fail("Policy::default must be Performance");
         }
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 100, 200);
+        seed_slot(&mut slot, 1, 100, 200, 0);
         if slot.policy != Policy::Performance
             || (slot.min_perf, slot.max_perf, slot.epp) != (100, 200, cppc_epp::PERFORMANCE)
         {
@@ -2359,7 +2437,7 @@ mod smoke_tests {
         let cpu = narf_lib::percpu::current_cpu();
         {
             let mut pc = PERCPU.lock();
-            seed_slot(&mut pc[cpu], 20, 100, 200);
+            seed_slot(&mut pc[cpu], 20, 100, 200, 0);
             apply_policy_to_slot(&mut pc[cpu], Policy::Performance);
         }
         ENABLED.store(1, Ordering::Release);
