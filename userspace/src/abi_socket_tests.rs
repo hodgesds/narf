@@ -36,6 +36,16 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const ENOTSOCK_ERR: i64 = -88;
 const EMSGSIZE_ERR: i64 = -90;
 const MSG_CMSG_COMPAT: u64 = 0x8000_0000;
+/// A pointer outside the user half, so an import of it fails Linux
+/// access_ok() with -EFAULT before any fd lookup or dequeue. The user half
+/// ends at TASK_SIZE_MAX — 1 << 47 on x86_64, 1 << VA_BITS = 1 << 48 on
+/// aarch64 (48-bit VA) — so the first non-user address is arch-specific.
+/// 1 << 47 is a legitimate (if unmapped) user address on aarch64: a recvmsg
+/// probe using it passes validation, the message is dequeued, and the fault
+/// only surfaces at scatter time — after the data is consumed.
+#[cfg(target_arch = "aarch64")]
+const BAD_USER_PTR: u64 = 1 << 48;
+#[cfg(not(target_arch = "aarch64"))]
 const BAD_USER_PTR: u64 = 1 << 47;
 
 // A clearly-invalid fd that no freshly-created table will ever hand out.

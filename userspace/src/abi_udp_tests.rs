@@ -46,6 +46,14 @@ const POLLERR: u16 = 0x8;
 const POLLHUP: u16 = 0x10;
 const SIOCINQ: u64 = 0x541B;
 const SIGPIPE: u64 = 13;
+/// A pointer outside the user half, so an import of it fails Linux
+/// access_ok() with -EFAULT before any fd lookup. The user half ends at
+/// TASK_SIZE_MAX — 1 << 47 on x86_64, 1 << VA_BITS = 1 << 48 on aarch64
+/// (48-bit VA) — so the first non-user address is arch-specific; 1 << 47
+/// is a legitimate (if unmapped) user address on aarch64.
+#[cfg(target_arch = "aarch64")]
+const BAD_USER_PTR: u64 = 1 << 48;
+#[cfg(not(target_arch = "aarch64"))]
 const BAD_USER_PTR: u64 = 1 << 47;
 const BAD_FD: u64 = 4096;
 
