@@ -33,7 +33,9 @@
 //! - [`time`] — `EFI_TIME` / `EFI_TIME_CAPABILITIES` structs.
 //! - [`variable`] — Variable Attributes, well-known GUIDs, name
 //!   wide-string encoder/decoder, signature-list (EFI_SIGNATURE_LIST)
-//!   walker for SecureBoot db / dbx.
+//!   walker for SecureBoot db / dbx, load options
+//!   (`EFI_LOAD_OPTION` encode/decode, device-path builder,
+//!   `BootOrder` / `BootNext` codecs).
 //! - [`reset`] — `EfiResetType` enum + status codes.
 //! - [`system_table`] — `EFI_SYSTEM_TABLE` / `EFI_TABLE_HEADER`
 //!   decoders, signature constants, CRC32 verification helper.
